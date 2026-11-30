@@ -318,6 +318,7 @@ little code.
 | `scalar` | Everything. The reference for the others. | Plain loops the compiler vectorizes. |
 | `avx2` | x86-64 with AVX2, FMA and F16C | `vpmaddubsw`, `vpmaddwd` |
 | `avx2+vnni` | x86-64 with AVX-VNNI as well: Intel since the 12th generation and the N100, AMD since Zen 5 | `vpdpbusd` for tiles |
+| `avx2+avx512vnni` | x86-64 with AVX-512's form of it: AMD's Zen 4, Intel's 10th and 11th generation Core | `vpdpbusd` for tiles, in registers of 256 bits |
 | `neon` | Every ARM64 CPU | `smull` and pairwise adds |
 | `neon+dotprod` | ARM64 with the dot product extension, such as the Raspberry Pi 5 and the RK3588 | `sdot` |
 | `exact` | Everything. For measuring accuracy. | None: weights are expanded to floats. |
