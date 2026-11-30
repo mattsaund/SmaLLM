@@ -25,11 +25,11 @@
 //! convolution's inputs at the last `conv_kernel - 1` positions, then each
 //! head's matrix, one row per element of the value.
 //!
-//! [`RecurrentState`]: super::RecurrentState
+//! [`RecurrentState`]: crate::model::recurrent::RecurrentState
 
 use std::ops::Range;
 
-use super::mamba::{convolve, softplus, split};
+use super::mamba::{active_rows, convolve_part, softplus, split};
 use super::{LayerRun, Pass, Phase, SharedOutput, rms_norm_in_place};
 use crate::kernels::Kernels;
 use crate::model::config::{DeltaNet, Mixer};
@@ -71,7 +71,7 @@ impl DeltaScratch {
     }
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     /// A gated delta net. Reads the normalized inputs in `h`, folds every
     /// token into the block's state, and leaves the block's output for the
     /// active rows at the start of `h`.
@@ -126,12 +126,13 @@ impl Pass<'_> {
             }
         }
 
-        let state = self.recurrent.block(run.index);
-        let (conv_state, state) = state.split_at_mut(rows * channels);
-        history[..rows * channels].copy_from_slice(conv_state);
         let signal = &mut s.signal[..count * channels];
-        convolve(pool, history, &w.conv, &w.conv_bias, signal);
-        conv_state.copy_from_slice(&history[count * channels..]);
+        for part in self.parts.iter_mut() {
+            let state = part.context.recurrent.block(run.index);
+            let kernel = (&w.conv[..], &w.conv_bias[..]);
+            let conv_state = &mut state[..rows * channels];
+            convolve_part(pool, &part.rows, history, kernel, conv_state, signal);
+        }
 
         // Queries and keys have unit length per head.
         let key_width = 2 * shape.key_heads * shape.width;
@@ -142,19 +143,26 @@ impl Pass<'_> {
             }
         }
         let (betas, alphas) = s.gates[..count * 2 * heads].split_at(count * heads);
-        let scan = Scan {
-            kernels,
-            shape,
-            signal,
-            betas,
-            alphas,
-            rates: &w.rates,
-            alpha_bias: &w.alpha_bias,
-            count,
-            active: run.active.clone(),
-        };
         let y = &mut s.y[..n_active * value_dim];
-        scan.run(pool, state, y);
+        for part in self.parts.iter_mut() {
+            let tokens = part.rows.clone();
+            let of = |width: usize| tokens.start * width..tokens.end * width;
+            let (active, outputs) = active_rows(&tokens, &run.active);
+            let scan = Scan {
+                kernels,
+                shape,
+                signal: &signal[of(channels)],
+                betas: &betas[of(heads)],
+                alphas: &alphas[of(heads)],
+                rates: &w.rates,
+                alpha_bias: &w.alpha_bias,
+                count: tokens.len(),
+                active,
+            };
+            let state = &mut part.context.recurrent.block(run.index)[rows * channels..];
+            let y = &mut y[outputs.start * value_dim..outputs.end * value_dim];
+            scan.run(pool, state, y);
+        }
 
         // The output of each head, normalized, under the SiLU of z.
         for head in y.chunks_exact_mut(shape.width) {

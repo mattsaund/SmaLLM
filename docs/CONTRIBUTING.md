@@ -107,6 +107,9 @@ SmaLLM/
 │   │   │   ├── meta.rs      reading metadata under an architecture's prefix
 │   │   │   └── tests.rs     its tests
 │   │   ├── weights.rs       binds tensors to their roles, checks shapes
+│   │   ├── session.rs       the Session type: one conversation
+│   │   ├── shared.rs        sessions that share their threads and run together
+│   │   ├── context.rs       what a model keeps of one conversation
 │   │   ├── kv.rs            the key/value cache
 │   │   ├── conv.rs          short convolution state, with rollback
 │   │   ├── recurrent.rs     recurrent block states, with saved copies
@@ -116,7 +119,9 @@ SmaLLM/
 │   │   ├── embed.rs         embedding and reranking, with either kind of model
 │   │   ├── encoder.rs       encoder models (BERT)
 │   │   ├── matmul.rs        the parallel matrix multiply
-│   │   ├── forward.rs       the forward pass and the Session type
+│   │   ├── rope.rs          rotary positions
+│   │   ├── profile.rs       where the time of the passes goes
+│   │   ├── forward.rs       the forward pass
 │   │   ├── forward/altup.rs Gemma 3n's residual streams
 │   │   ├── forward/delta.rs gated delta nets (Qwen3.5, Qwen3-Next)
 │   │   ├── forward/mamba.rs Mamba blocks: the convolution and the scan
@@ -143,7 +148,8 @@ SmaLLM/
 │       │   ├── api.rs       the endpoints
 │       │   ├── request.rs   what a completion request asks for
 │       │   ├── response.rs  the responses to one
-│       │   └── slots.rs     shows, saves and loads the context
+│       │   ├── pool.rs      the contexts, and which request gets which
+│       │   └── slots.rs     shows, saves and loads the contexts
 │       ├── models.rs        where downloaded models live
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads

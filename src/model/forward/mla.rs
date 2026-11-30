@@ -36,12 +36,10 @@
 use std::ops::Range;
 
 use super::{
-    AttentionScratch, INLINE_ATTENTION_WORK, LayerRun, Pass, Phase, SharedOutput, Slots, read_row,
-    rms_norm_in_place, rotate,
+    AttentionScratch, INLINE_ATTENTION_WORK, LayerRun, Part, Pass, Phase, SharedOutput, Slots,
+    part_of, read_row, rms_norm_in_place, rotate,
 };
 use crate::model::Model;
-use crate::model::config::LayerSpec;
-use crate::model::kv::KvCache;
 use crate::model::matmul::{Engine, Target};
 use crate::model::weights::{Absorb, HeadMatrix, Linear, MixerWeights, MlaWeights};
 
@@ -141,7 +139,7 @@ impl Widths {
     }
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     /// A latent attention block. Reads the normalized inputs in `h` and
     /// leaves the block's output for the active rows at the start of `h`.
     pub(super) fn latent_attention(
@@ -186,13 +184,16 @@ impl Pass<'_> {
         self.lap(Phase::Project);
 
         // Cache rows: the rotated key first, then the normalized latent.
-        for (token, row) in projected.chunks_exact_mut(at.row).enumerate() {
-            row.rotate_right(at.rotary);
-            let (key, latent) = row.split_at_mut(at.rotary);
-            rotate(key, rope.row(run.index, token), config.rope);
-            rms_norm_in_place(kernels, latent, &w.kv_a_norm, eps);
-            self.kv
-                .write(run.index, self.first_position + token, row, &[]);
+        for part in self.parts.iter_mut() {
+            for token in part.rows.clone() {
+                let row = &mut projected[token * at.row..(token + 1) * at.row];
+                row.rotate_right(at.rotary);
+                let (key, latent) = row.split_at_mut(at.rotary);
+                rotate(key, rope.row(run.index, token), config.rope);
+                rms_norm_in_place(kernels, latent, &w.kv_a_norm, eps);
+                let position = part.position(token);
+                part.context.kv.write(run.index, position, row, &[]);
+            }
         }
         if n_active == 0 {
             self.lap(Phase::Rotate);
@@ -224,17 +225,7 @@ impl Pass<'_> {
         self.lap(Phase::Project);
 
         let attended = &mut a.attended[..n_active * at.n_head * at.row];
-        let first_position = self.first_position + run.active.start;
-        attend_latent(
-            &self.engine,
-            self.kv,
-            run.index,
-            spec,
-            queries,
-            first_position,
-            &a.slots,
-            attended,
-        );
+        attend_latent(&self.engine, self.parts, run, queries, &a.slots, attended);
         self.lap(Phase::Attention);
 
         // Each head's value is its attended latent through the value half of
@@ -336,7 +327,7 @@ impl Pass<'_> {
 /// head, head after head, at the start of `heads.inputs`. Returns the
 /// outputs, in the same order.
 fn per_head_multiply<'h>(
-    pass: &mut Pass<'_>,
+    pass: &mut Pass<'_, '_>,
     matrices: &HeadMatrix,
     n_head: usize,
     n_active: usize,
@@ -397,18 +388,15 @@ fn gather_by_token(
 /// over the rows. When there are few tokens, as in generation, units get
 /// fewer heads so that every thread has work. The models with latent
 /// attention have no window and no cap on scores.
-#[allow(clippy::too_many_arguments)]
 fn attend_latent(
     engine: &Engine<'_>,
-    kv: &KvCache,
-    layer: usize,
-    spec: &LayerSpec,
+    parts: &[Part<'_>],
+    run: &LayerRun<'_>,
     queries: &[f32],
-    first_position: usize,
     slots: &Slots,
     out: &mut [f32],
 ) {
-    let kernels = engine.kernels;
+    let (kernels, layer, spec) = (engine.kernels, run.index, run.spec);
     let (n_head, width) = (spec.n_head, spec.head_dim);
     let tokens = queries.len() / (n_head * width);
     let per_unit = (tokens * n_head / engine.pool.threads()).clamp(1, 4);
@@ -418,7 +406,9 @@ fn attend_latent(
     let unit = |index: usize, slot: usize| {
         let (token, chunk) = (index / chunks, index % chunks);
         let heads: Range<usize> = chunk * per_unit..((chunk + 1) * per_unit).min(n_head);
-        let visible = first_position + token + 1;
+        let row = run.active.start + token;
+        let part = part_of(parts, row);
+        let (kv, visible) = (&part.context.kv, part.position(row) + 1);
         let start = (token * n_head + heads.start) * width;
         let len = heads.len() * width;
 
@@ -450,7 +440,10 @@ fn attend_latent(
     };
 
     let units = tokens * chunks;
-    let work_per_unit = 2 * (first_position + tokens) * per_unit * width;
+    let longest = parts
+        .iter()
+        .map(|part| part.first_position + part.rows.len());
+    let work_per_unit = 2 * longest.max().unwrap_or(0) * per_unit * width;
     if units * work_per_unit <= INLINE_ATTENTION_WORK {
         (0..units).for_each(|index| unit(index, 0));
     } else {

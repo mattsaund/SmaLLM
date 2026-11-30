@@ -17,6 +17,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   at 988 tokens per second against llama.cpp's 622 and generates 49 against
   35, Falcon-H1 0.5B 1025 against 673 and 79 against 50, and Gemma 3n E2B 386
   against 181 and 23 against 18.
+- **Requests at the same time.** The server answers four at once
+  (`--parallel` changes that), each in a context of its own. Their tokens run
+  as one batch, so four clients of Llama 3.2 1B get 132 tokens per second
+  together where one gets 41 (llama-server b12711: 126 and 36, i7-14700K, 8
+  threads). Answers do not depend on what else runs. Contexts beyond the
+  first only take memory when requests really come at once. `/slots` shows,
+  saves and loads each of them. In the library, `Session::sibling` starts
+  another conversation that shares the threads and buffers of the first.
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`

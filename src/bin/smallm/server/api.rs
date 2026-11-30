@@ -11,12 +11,13 @@
 //! | POST   | `/apply-template`      | A conversation as the model's prompt. |
 //! | POST   | `/v1/embeddings`       | Embeds texts.                     |
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
-//! | GET    | `/slots`               | What the context holds.           |
-//! | POST   | `/slots/0?action=`     | Saves, restores or erases it.     |
+//! | GET    | `/slots`               | What the contexts hold.           |
+//! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
-//! One model is loaded and requests take turns with it. The session keeps
-//! its context between requests, so a chat that grows by one message only
-//! pays for the new message.
+//! One model is loaded. Requests that come at the same time run together, as
+//! many as there are contexts, and the others wait. Contexts are kept between
+//! requests, so a chat that grows by one message only pays for the new
+//! message. See `pool.rs`.
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -32,6 +33,7 @@ use smallm::model::{Embedder, Pooling, normalize};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Request};
+use super::pool::Pool;
 use super::request::{Input, Job, Kind, ToolChoice};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 
@@ -47,8 +49,9 @@ const ANSWER_RESERVE: usize = 256;
 
 /// Everything the request handlers share.
 pub struct Server {
-    /// The session of a model that generates text. `None` for an encoder.
-    pub session: Option<Mutex<Session>>,
+    /// The contexts of a model that generates text. `None` for an embedding
+    /// model.
+    pub pool: Option<Pool>,
     /// The embedder of an embedding or reranking model.
     pub embedder: Option<Mutex<Embedder>>,
     /// The model either of them runs.
@@ -81,18 +84,19 @@ pub struct Server {
 
 impl Server {
     pub fn new(
-        session: Session,
+        model: Arc<Model>,
+        pool: Pool,
         template: Option<Format>,
         model_id: String,
         api_key: Option<String>,
     ) -> Server {
         Server {
-            model: Arc::clone(session.model()),
-            sampler: SamplerConfig::from_model_file(session.model().gguf()),
+            sampler: SamplerConfig::from_model_file(model.gguf()),
+            model,
             seed: None,
             guess: None,
             slot_folder: None,
-            session: Some(Mutex::new(session)),
+            pool: Some(pool),
             embedder: None,
             template,
             model_id,
@@ -204,7 +208,7 @@ impl Server {
     pub fn for_embedder(embedder: Embedder, model_id: String, api_key: Option<String>) -> Server {
         Server {
             model: Arc::clone(embedder.model()),
-            session: None,
+            pool: None,
             embedder: Some(Mutex::new(embedder)),
             template: None,
             model_id,
@@ -492,21 +496,19 @@ impl Server {
             Err(message) => return send_error(out, 400, &message),
         };
 
-        let Some(session) = &self.session else {
+        let Some(pool) = &self.pool else {
             return send_error(
                 out,
                 400,
                 "this model makes embeddings or scores: use /v1/embeddings or /v1/rerank",
             );
         };
-        // Requests take turns with the one session.
-        let mut session = session.lock().unwrap_or_else(|poison| poison.into_inner());
         let format = match &job.input {
             Input::Chat(_) => self.format(&mut job),
             Input::Text(_) => None,
         };
         let (tokens, system) = match &job.input {
-            Input::Text(prompt) => (session.model().tokenizer().encode(prompt, true, true), None),
+            Input::Text(prompt) => (self.model.tokenizer().encode(prompt, true, true), None),
             Input::Chat(messages) => {
                 let Some(template) = format else {
                     return send_error(
@@ -515,12 +517,12 @@ impl Server {
                         "this model has no chat format. Use /v1/completions.",
                     );
                 };
-                let tokenizer = session.model().tokenizer();
+                let tokenizer = self.model.tokenizer();
                 let fitting = generate::chat_tokens_fitting(
                     tokenizer,
                     &template,
                     messages,
-                    session.n_ctx(),
+                    pool.n_ctx(),
                     ANSWER_RESERVE,
                     self.overflow,
                 );
@@ -541,9 +543,10 @@ impl Server {
         if tokens.is_empty() {
             return send_error(out, 400, "the prompt is empty");
         }
-        if tokens.len() >= session.n_ctx() && self.overflow == Overflow::Stop {
+        if tokens.len() >= pool.n_ctx() && self.overflow == Overflow::Stop {
             return send_error(out, 400, "the prompt does not fit in the context window");
         }
+        let mut session = pool.take(&tokens);
 
         let id = format!(
             "{}-{:x}",

@@ -87,7 +87,7 @@ pub(super) fn sparsify(row: &mut [f32], spread: f32) {
     row.iter_mut().for_each(|v| *v = (*v - bar).max(0.0));
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     /// Runs every block on the embeddings in `x`, and leaves the merged
     /// hidden state of the `wanted` rows there.
     pub(super) fn altup(

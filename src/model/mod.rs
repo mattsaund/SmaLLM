@@ -15,6 +15,7 @@
 //! | `rwkv.rs`          | RWKV blocks: time and channel mixing with a state.       |
 
 mod config;
+mod context;
 mod conv;
 mod embed;
 mod encoder;
@@ -22,8 +23,12 @@ mod forward;
 mod inkling;
 mod kv;
 mod matmul;
+mod profile;
 mod recurrent;
+mod rope;
 mod rwkv;
+mod session;
+mod shared;
 mod state;
 mod weights;
 
@@ -45,8 +50,9 @@ pub use config::{
 };
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
-pub use forward::{Phase, Profile, Session, SessionConfig};
 pub use kv::CacheType;
+pub use profile::{Phase, Profile};
+pub use session::{Session, SessionConfig};
 pub use weights::{
     Absorb, Altup, AltupLayer, AttentionWeights, ChannelMix, ConvWeights, DeltaGates, DeltaWeights,
     Dense, ExpertMatrix, Experts, FeedForward, Head, HeadMatrix, Layer, Linear, LowRank,

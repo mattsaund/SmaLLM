@@ -343,6 +343,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
+Requests that come at the same time run together, four by default
+(`--parallel`). Their tokens share one pass over the weights, so four answers
+at once take little longer than one.
+
 Each release has the library for Linux, macOS and Windows, shared and
 static, with the header and the Python binding.
 [capi/README.md](capi/README.md) covers the C API, and

@@ -42,8 +42,9 @@ use crate::kernels::exp_approx;
 use crate::threads::ThreadPool;
 
 use super::config::Config;
-use super::forward::{LayerRun, Pass, Phase};
+use super::forward::{LayerRun, Pass};
 use super::matmul::Target;
+use super::profile::Phase;
 use super::weights::{
     FeedForward, Layer, Linear, MixerWeights, TimeMix, TimeMix6, TimeMix7, TimeMixVersion, Weights,
 };
@@ -128,7 +129,7 @@ impl RwkvScratch {
     }
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     /// One RWKV block. Every row of `x` goes through the time mixing, which
     /// the state needs, and the active rows through the channel mixing.
     /// `h` and `ffn` are scratch, `ffn` as wide as the channel mixing.
@@ -148,9 +149,10 @@ impl Pass<'_> {
         let (d, eps, count) = (config.n_embd, config.norm_eps, self.count);
         let rows = count * d;
         let norm = layer.attn_norm.as_ref().expect("RWKV blocks have norms");
-        let state = self.recurrent.block(run.index);
+        let pool = self.engine.pool;
+        let state = self.only().0.recurrent.block(run.index);
         norm_and_shift(
-            self.engine.pool,
+            pool,
             &x[..rows],
             (&norm.gain, &norm.bias),
             eps,
@@ -310,7 +312,8 @@ impl Pass<'_> {
         });
         self.lap(Phase::Rotate);
 
-        let state = &mut self.recurrent.block(run.index)[2 * d..];
+        let pool = self.engine.pool;
+        let state = &mut self.only().0.recurrent.block(run.index)[2 * d..];
         let inputs = Wkv7 {
             r,
             w: decay,
@@ -319,7 +322,7 @@ impl Pass<'_> {
             kk,
             b: rate,
         };
-        wkv7(self.engine.pool, state, head_size, d, &inputs, normed);
+        wkv7(pool, state, head_size, d, &inputs, normed);
         self.lap(Phase::Attention);
 
         // Each head's output: normalized, plus a bonus for the current
@@ -463,7 +466,8 @@ impl Pass<'_> {
         self.lap(Phase::Rotate);
 
         let head_size = config.rwkv.map_or(d, |rwkv| rwkv.head_size);
-        let state = &mut self.recurrent.block(run.index)[2 * d..];
+        let pool = self.engine.pool;
+        let state = &mut self.only().0.recurrent.block(run.index)[2 * d..];
         let inputs = Wkv6 {
             r,
             w: decay,
@@ -471,7 +475,7 @@ impl Pass<'_> {
             v,
             u: &w.first,
         };
-        wkv6(self.engine.pool, state, head_size, d, &inputs, normed);
+        wkv6(pool, state, head_size, d, &inputs, normed);
         self.lap(Phase::Attention);
 
         let (norm_weight, norm_bias) = &time_mix.head_norm;
@@ -511,9 +515,10 @@ impl Pass<'_> {
         let normed = &mut s.normed[..rows];
         let shift = &mut s.shift[..rows];
         let norm = layer.ffn_norm.as_ref().expect("RWKV blocks have norms");
-        let state = self.recurrent.block(run.index);
+        let pool = self.engine.pool;
+        let state = self.only().0.recurrent.block(run.index);
         norm_and_shift(
-            self.engine.pool,
+            pool,
             &x[..rows],
             (&norm.gain, &norm.bias),
             eps,

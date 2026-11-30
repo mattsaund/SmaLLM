@@ -1,5 +1,5 @@
-//! The server's context as a thing clients can see, save and load, in the
-//! shape llama.cpp's server gave it. There is one slot, number 0.
+//! The server's contexts as things clients can see, save and load, in the
+//! shape llama.cpp's server gave them.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -13,47 +13,54 @@ use super::api::{Server, send_error, send_json};
 use super::http::Request;
 
 impl Server {
-    /// Handles `GET /slots`: what the slot holds, and whether it is busy.
+    /// Handles `GET /slots`: what each slot holds, and whether it is busy.
     pub(super) fn slots(&self, out: &mut impl Write) -> std::io::Result<()> {
-        let Some(session) = &self.session else {
+        let Some(pool) = &self.pool else {
             return send_json(out, 200, &Json::Array(Vec::new()));
         };
-        // A busy slot is not waited for.
-        let mut slot = vec![("id".to_string(), Json::Number(0.0))];
-        let busy = match session.try_lock() {
-            Ok(session) => {
-                let count = |n: usize| Json::Number(n as f64);
-                slot.push(("n_ctx".to_string(), count(session.n_ctx())));
+        let count = |n: usize| Json::Number(n as f64);
+        let mut slots = pool.each(|session| {
+            let mut slot = vec![("n_ctx".to_string(), count(pool.n_ctx()))];
+            if let Some(session) = session {
                 slot.push(("n_tokens".to_string(), count(session.tokens().len())));
                 slot.push(("n_bytes".to_string(), count(session.cache_bytes())));
-                false
             }
-            Err(_) => true,
-        };
-        slot.push(("is_processing".to_string(), Json::Bool(busy)));
-        send_json(out, 200, &Json::Array(vec![Json::Object(slot)]))
+            let busy = Json::Bool(session.is_none());
+            slot.push(("is_processing".to_string(), busy));
+            slot
+        });
+        for (index, slot) in slots.iter_mut().enumerate() {
+            slot.insert(0, ("id".to_string(), count(index)));
+        }
+        let slots = slots.into_iter().map(Json::Object).collect();
+        send_json(out, 200, &Json::Array(slots))
     }
 
-    /// Handles `POST /slots/0?action=...`: `save` and `restore` the context,
+    /// Handles `POST /slots/N?action=...`: `save` and `restore` a context,
     /// to and from the file `{"filename": name}` in the folder the server
-    /// was given, and `erase` it.
+    /// was given, and `erase` it. A busy slot is waited for.
     pub(super) fn slot(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
-        let Some(session) = &self.session else {
+        let Some(pool) = &self.pool else {
             return send_error(out, 400, "this model keeps no context");
         };
-        if request.path != "/slots/0" {
-            return send_error(out, 400, "there is one slot, number 0");
-        }
+        let number = request.path.strip_prefix("/slots/");
+        let number = number.and_then(|number| number.parse::<usize>().ok());
+        let Some(number) = number.filter(|&number| number < pool.len()) else {
+            let message = format!("there are {} slots, from number 0", pool.len());
+            return send_error(out, 400, &message);
+        };
         let action = request.query_value("action").unwrap_or_default();
         if action == "erase" {
-            let mut session = session.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(mut session) = pool.take_slot(number) else {
+                return send_error(out, 400, "there is no such slot");
+            };
             let erased = session.tokens().len();
             session.clear();
             return send_json(
                 out,
                 200,
                 &Json::object([
-                    ("id_slot", Json::Number(0.0)),
+                    ("id_slot", Json::Number(number as f64)),
                     ("n_erased", Json::Number(erased as f64)),
                 ]),
             );
@@ -74,7 +81,9 @@ impl Server {
             (Some(name), Some(folder)) if is_plain(name) => folder.join(name),
             _ => return send_error(out, 400, "'filename' must be a plain file name"),
         };
-        let mut session = session.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(mut session) = pool.take_slot(number) else {
+            return send_error(out, 400, "there is no such slot");
+        };
         let start = Instant::now();
         let result = match action {
             "save" => save(&session, &path),
@@ -95,7 +104,7 @@ impl Server {
             out,
             200,
             &Json::object([
-                ("id_slot", Json::Number(0.0)),
+                ("id_slot", Json::Number(number as f64)),
                 ("filename", name),
                 (count, tokens),
                 (size, bytes),

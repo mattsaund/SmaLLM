@@ -139,7 +139,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
 | Other APIs | Embeddings, rerank | Plus Anthropic Messages, OpenAI Responses, infill, transcription, TTS | Native Ollama API |
-| Parallel requests | No, requests queue | Yes (slots, continuous batching) | Yes |
+| Parallel requests | Yes, in shared batches (`--parallel`, 4 by default) | Yes (slots, continuous batching) | Yes |
 | Several models, loaded on demand | No | Yes | Yes |
 | Web UI, metrics | No | Both | Desktop app |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
@@ -163,7 +163,7 @@ reranking, reasoning output, and full-context handling.
 1. No GPU or NPU backend. It decides speed on any machine with a GPU.
 2. No image or audio input. About half of llama.cpp's architectures, with
    the widely used ones among them.
-3. The server handles one request at a time, and one model.
+3. The server runs one model at a time.
 4. LoRA, and converting or quantizing models.
 
 **On ARM** (one board so far, the A733): memory is as far ahead as on x86.

@@ -532,7 +532,7 @@ masked and a second token picked. Drawing by probability, the two steps
 together choose each token as often as drawing from the fitting ones alone
 would. The mask walks the vocabulary in sorted order, so tokens with the
 same beginning share its work, and a beginning that does not fit skips all
-of them. For Llama 3's 128,256 tokens that takes 0.5 ms on average and 2 ms
+of them. For Llama 3's 128,256 tokens that takes 0.7 ms on average and 3 ms
 inside a string (Intel Core i7-14700K), and the masks of 64 states are kept.
 
 Reasoning is not constrained, when it is told from the answer. An answer
@@ -561,6 +561,34 @@ measures what a guessed token adds to the time of a batch, and how often
 each kind of guess was right of late. A token is guessed while the chance
 that it is reached and right is above its cost. Models with a recurrent
 state cannot take tokens back for free, and do not guess.
+
+### Several conversations at once
+
+Sessions can share what runs the model, its threads and buffers
+(`Session::sibling`), and be used from different threads. The server keeps
+four contexts that way and answers as many requests at once.
+
+Each thread runs the generation loop for its own session and knows nothing
+of the others. They meet in `model/shared.rs`. A step, one token or a few
+guesses, waits there for the steps of the others, and one of the waiting
+threads runs all of them as one batch. Streaming the weights past the cores
+takes most of the time, and it is done once for all. Everything else, such
+as a part of a prompt, runs alone, and the two take turns. So a long prompt
+holds up the others for one batch of it at a time.
+
+Sessions that generate come back for their next step as soon as their token
+is sampled. The first one waits for those that were there the last time, at
+most an eighth of what the last step took and never more than 4 ms. One that
+stays away longer is not waited for until it comes back.
+
+A batch of steps has at most seven rows, few enough to compute exactly as
+single tokens do. So an answer does not depend on what else runs, which a
+test checks to the last bit for every architecture. With several sessions
+the guesses of each are cut to what fits. RWKV's and Inkling's blocks run one
+conversation at a time, so their steps take turns.
+
+On Llama 3.2 1B (i7-14700K, 8 threads) one session generates 45 tokens per
+second, two 86 together, four 150 and six 188.
 
 ### Chat formats
 

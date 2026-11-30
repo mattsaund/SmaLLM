@@ -177,7 +177,7 @@ pub(super) struct Buffers<'b> {
     pub(super) inkling: &'b mut InklingScratch,
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     /// Runs every block of an Inkling model over the batch. `x` holds the
     /// token embeddings and ends with the last block's output. The rows in
     /// `wanted` end as the final mix of the streams, ready for the output
@@ -201,10 +201,11 @@ impl Pass<'_> {
         }
         // Full-attention queries grow with the log of the position:
         // `1 + alpha * ln(max(1, (position + 1) / floor))`.
+        let first_position = self.only().1;
         let s = &mut *b.inkling;
         s.tau.clear();
         for token in 0..count {
-            let position = (self.first_position + token + 1) as f32;
+            let position = (first_position + token + 1) as f32;
             let ratio = (position / inkling.log_floor).max(1.0);
             s.tau.push(1.0 + inkling.log_alpha * ratio.ln());
         }
@@ -409,11 +410,9 @@ impl Pass<'_> {
         // Keys and values go through their convolutions, with the rows the
         // slot kept from earlier positions.
         let history = &mut s.history[..(taps - 1 + count) * channels];
-        self.conv.read(
-            slot,
-            self.first_position,
-            &mut history[..(taps - 1) * channels],
-        );
+        let (context, first_position) = self.only();
+        let kept = &mut history[..(taps - 1) * channels];
+        context.conv.read(slot, first_position, kept);
         let at = |token: usize, column: usize| (taps - 1 + token) * channels + column;
         let (k, v) = (&mut a.k[..count * kv_dim], &mut a.v[..count * kv_dim]);
         for (token, (key, value)) in k
@@ -464,15 +463,16 @@ impl Pass<'_> {
             for head in value.chunks_exact_mut(head_dim) {
                 rms_norm_unit(kernels, head, eps);
             }
-            self.kv.write(slot, self.first_position + token, key, value);
+            let (context, first_position) = self.only();
+            context.kv.write(slot, first_position + token, key, value);
         }
         self.lap(Phase::Rotate);
 
         let out = &mut a.attended[..count * q_dim];
         let query = Query {
             q: &a.q[..count * q_dim],
-            first_position: self.first_position,
-            total: None,
+            first_row: 0,
+            causal: true,
             window: spec.window,
             chunked: false,
             softcap: 0.0,
@@ -484,7 +484,7 @@ impl Pass<'_> {
                 len: rel_len,
             }),
         };
-        attend(&self.engine, self.kv, slot, spec, &query, &a.slots, out);
+        attend(&self.engine, self.parts, slot, spec, &query, &a.slots, out);
         self.lap(Phase::Attention);
 
         // A sigmoid gate on every channel, the output projection, and its
@@ -570,7 +570,8 @@ impl Pass<'_> {
         for ((x, input), out) in x.iter_mut().zip(&s.input[..rows]).zip(&s.out[..rows]) {
             *x = input + out;
         }
-        self.conv.write(slot, self.first_position, count, history);
+        let (context, first_position) = self.only();
+        context.conv.write(slot, first_position, count, history);
         self.lap(Phase::Norm);
     }
 

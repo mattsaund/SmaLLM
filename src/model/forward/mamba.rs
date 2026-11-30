@@ -34,7 +34,7 @@
 //! Mamba 1 keeps one row of `inner` floats per element of the state, which
 //! suits its loops (see [`Scan::mamba1`]).
 //!
-//! [`RecurrentState`]: super::RecurrentState
+//! [`RecurrentState`]: crate::model::recurrent::RecurrentState
 
 use std::ops::Range;
 
@@ -96,7 +96,7 @@ impl MambaScratch {
     }
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     /// A Mamba block. Reads the normalized inputs in `h`, folds every token
     /// into the block's state, and leaves the block's output for the active
     /// rows at the start of `h`.
@@ -130,12 +130,13 @@ impl Pass<'_> {
         self.project(h, run, kept, vec![Target::new(&w.z, &mut *z)]);
         self.lap(Phase::Project);
 
-        let state = self.recurrent.block(run.index);
-        let conv_state = &mut state[..rows * channels];
-        history[..rows * channels].copy_from_slice(conv_state);
         let signal = &mut s.signal[..count * channels];
-        convolve(pool, history, &w.conv, &w.conv_bias, signal);
-        conv_state.copy_from_slice(&history[count * channels..]);
+        for part in self.parts.iter_mut() {
+            let state = part.context.recurrent.block(run.index);
+            let kernel = (&w.conv[..], &w.conv_bias[..]);
+            let conv_state = &mut state[..rows * channels];
+            convolve_part(pool, &part.rows, history, kernel, conv_state, signal);
+        }
         self.lap(Phase::Attention);
 
         // Mamba 1 projects the convolved signal to the time step in
@@ -179,24 +180,31 @@ impl Pass<'_> {
             None => (&[][..], &[][..]),
         };
 
-        let state = &mut self.recurrent.block(run.index)[rows * channels..];
-        let scan = Scan {
-            kernels,
-            ssm,
-            signal,
-            b,
-            c,
-            dt,
-            a: &w.a,
-            d: &w.d,
-            count,
-            active: run.active.clone(),
-        };
         let y = &mut s.y[..n_active * inner];
-        if ssm.mamba2 {
-            scan.mamba2(pool, state, y);
-        } else {
-            scan.mamba1(pool, state, y);
+        for part in self.parts.iter_mut() {
+            let tokens = part.rows.clone();
+            let of = |width: usize| tokens.start * width..tokens.end * width;
+            let per = if ssm.mamba2 { 0 } else { ssm.state };
+            let (active, outputs) = active_rows(&tokens, &run.active);
+            let scan = Scan {
+                kernels,
+                ssm,
+                signal: &signal[of(channels)],
+                b: &b[of(per)],
+                c: &c[of(per)],
+                dt: &dt[of(heads)],
+                a: &w.a,
+                d: &w.d,
+                count: tokens.len(),
+                active,
+            };
+            let state = &mut part.context.recurrent.block(run.index)[rows * channels..];
+            let y = &mut y[outputs.start * inner..outputs.end * inner];
+            if ssm.mamba2 {
+                scan.mamba2(pool, state, y);
+            } else {
+                scan.mamba1(pool, state, y);
+            }
         }
 
         // The output, gated by the SiLU of z. Mamba 2 normalizes each
@@ -214,6 +222,43 @@ impl Pass<'_> {
         self.multiply(z, inner, &mut [Target::new(&w.out, &mut h[..n_active * d])]);
         self.lap(Phase::AttentionOut);
     }
+}
+
+/// The rows of a conversation, `tokens` of the batch, whose output is wanted,
+/// counted from its first one, and the rows of the output they are.
+pub(super) fn active_rows(
+    tokens: &Range<usize>,
+    active: &Range<usize>,
+) -> (Range<usize>, Range<usize>) {
+    let start = tokens.start.max(active.start);
+    let end = tokens.end.min(active.end).max(start);
+    (
+        start - tokens.start..end - tokens.start,
+        start - active.start..end - active.start,
+    )
+}
+
+/// [`convolve`] for the rows of one conversation, `tokens` of the batch.
+///
+/// `history` has room for the inputs a conversation keeps, then one row per
+/// token of the batch. Those kept are read from `state` and written back. A
+/// later conversation's take the place of the last rows of the one before
+/// it, which is done with them by then.
+pub(super) fn convolve_part(
+    pool: &ThreadPool,
+    tokens: &Range<usize>,
+    history: &mut [f32],
+    (kernel, bias): (&[f32], &[f32]),
+    state: &mut [f32],
+    signal: &mut [f32],
+) {
+    let (channels, kept) = (bias.len(), state.len());
+    let from = tokens.start * channels;
+    let history = &mut history[from..from + kept + tokens.len() * channels];
+    history[..kept].copy_from_slice(state);
+    let signal = &mut signal[from..tokens.end * channels];
+    convolve(pool, history, kernel, bias, signal);
+    state.copy_from_slice(&history[tokens.len() * channels..]);
 }
 
 /// Splits `units` independent units of `work` floats each into pieces for
@@ -236,13 +281,7 @@ pub(super) fn split(
 /// channel. `history` holds the saved inputs, then one row per token.
 ///
 /// The channels are independent, so threads split them.
-pub(super) fn convolve(
-    pool: &ThreadPool,
-    history: &[f32],
-    kernel: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-) {
+fn convolve(pool: &ThreadPool, history: &[f32], kernel: &[f32], bias: &[f32], out: &mut [f32]) {
     let channels = bias.len();
     let (count, taps) = (out.len() / channels, kernel.len() / channels);
     let output = SharedOutput(out.as_mut_ptr());

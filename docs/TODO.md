@@ -133,7 +133,7 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] A half-precision key/value cache, to halve the memory of long contexts.
 - [x] Grammar-constrained output (GBNF), and JSON that follows a schema, from the command line (`--grammar`,
       `--json-schema`) and in the server (`response_format`, `grammar`, `json_schema`). A check takes about a
-      microsecond per token, and masking 128,256 tokens 0.5 ms.
+      microsecond per token, and masking 128,256 tokens 0.7 ms.
 - [ ] Grammars in the C API and the Python binding.
 - [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
 - [x] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the tokens
@@ -154,7 +154,7 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
       measured while generating, so it should stop where it does not pay.
 - [ ] EAGLE3 and multi-token prediction heads as drafters.
-- [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots/0` in the
+- [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
       instead of 3.8.
 - [ ] An 8-bit and a 4-bit key/value cache, for long contexts. High value on boards.
@@ -232,7 +232,12 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 ## Server
 
 - [x] Endpoints for embeddings and reranking.
-- [ ] Several requests at once.
+- [x] Several requests at once, each in a context of its own, with their tokens in one batch. Four clients of Llama
+      3.2 1B get 132 tokens per second together where one gets 41, against llama-server's 126 and 36 (i7-14700K, 8
+      threads). An answer does not depend on what else runs.
+- [ ] Batches of several conversations for RWKV and Inkling, whose steps take turns today.
+- [ ] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each.
+- [ ] Several answers to one request (`n`).
 - [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
       held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5 and Granite 4.0, and on Gemma 3 and SmolLM2, whose
       templates have no tools.

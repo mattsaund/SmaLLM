@@ -417,6 +417,8 @@ pub fn run_tokens_with(
     let draft = drafter.as_deref_mut();
     let result = run_drafted(session, draft, prompt, options, &mut on_piece);
     session.put_drafter(drafter);
+    // Sessions that share what runs the model need not wait for this one.
+    session.rest();
     result
 }
 
@@ -534,7 +536,9 @@ fn run_drafted(
                 0 => usize::MAX,
                 max => max - generated - 1,
             };
-            let room = guesser.room(room.min(left));
+            // Guesses that would crowd out other sessions cost more than
+            // they bring.
+            let room = guesser.room(room.min(left)).min(session.free_rows() - 1);
             if let (Some(rail), true) = (&mut rail, room > 0 && channels.answering()) {
                 rail.forced(room, &mut guesses);
                 source = Source::Forced;

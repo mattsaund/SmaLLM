@@ -14,8 +14,12 @@ use super::{
 };
 use crate::args::{self, Args, Spec, value};
 use crate::server::api::Server;
+use crate::server::pool::Pool;
 
-const SPECS: [Spec; 5] = [
+/// Requests answered at once when the command line does not say.
+const PARALLEL: usize = 4;
+
+const SPECS: [Spec; 6] = [
     value(
         "host",
         None,
@@ -23,6 +27,11 @@ const SPECS: [Spec; 5] = [
     ),
     value("port", Some('p'), "Port to listen on (default: 8080)"),
     value("api-key", None, "Require this key as a bearer token"),
+    value(
+        "parallel",
+        None,
+        "Requests answered at once, each in a context of its own (default: 4, and contexts not in use are shared)",
+    ),
     value(
         "slot-save-path",
         None,
@@ -110,7 +119,13 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             session.n_ctx(),
             template.as_ref().map_or("none", |format| format.name())
         );
-        let mut server = Server::new(session, template, model_id, api_key.clone());
+        let parallel: Option<usize> = args.number("parallel")?;
+        let count = parallel.unwrap_or(PARALLEL);
+        if !(1..=64).contains(&count) {
+            return Err("--parallel must be 1 to 64".into());
+        }
+        let pool = Pool::new(session, count, parallel.is_some());
+        let mut server = Server::new(model.clone(), pool, template, model_id, api_key.clone());
         (server.overflow, server.keep) = overflow_options(&args)?;
         server.sampler = sampler_config(&args, model)?;
         server.seed = args.number("seed")?;

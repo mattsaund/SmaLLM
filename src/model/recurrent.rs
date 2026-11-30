@@ -69,11 +69,6 @@ impl RecurrentState {
         }
     }
 
-    /// Whether block `layer` keeps a recurrent state.
-    pub fn has(&self, layer: usize) -> bool {
-        self.slots.get(layer).is_some_and(|&(_, size)| size > 0)
-    }
-
     /// Whether no block keeps one.
     pub fn is_empty(&self) -> bool {
         self.state.is_empty()
@@ -207,8 +202,6 @@ mod tests {
     #[test]
     fn blocks_get_their_own_states() {
         let mut state = RecurrentState::new(&[2, 0, 3]);
-        assert!(state.has(0) && !state.has(1) && state.has(2));
-
         state.block(0).fill(1.0);
         state.block(2).fill(2.0);
         assert_eq!(state.block(0), [1.0, 1.0]);

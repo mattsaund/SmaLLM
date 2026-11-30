@@ -2903,3 +2903,120 @@ fn a_chunked_window_is_a_part_of_the_context() {
         assert!(relative_error(&got, &expected) < 2e-4);
     }
 }
+
+/// What each of `jobs` sessions that share their threads computes while the
+/// others do: the logits after its prompt and after each of its tokens.
+fn together(model: &Arc<Model>, jobs: &[(Vec<u32>, Vec<u32>)]) -> Vec<Vec<Vec<f32>>> {
+    let first = session(model, 2, 16, None);
+    let mut sessions: Vec<Session> = (1..jobs.len()).map(|_| first.sibling()).collect();
+    sessions.push(first);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = sessions
+            .into_iter()
+            .zip(jobs)
+            .map(|(mut session, (prompt, tokens))| {
+                scope.spawn(move || {
+                    session.eval(prompt).unwrap();
+                    let mut seen = vec![session.logits().to_vec()];
+                    for token in tokens {
+                        session.eval(&[*token]).unwrap();
+                        seen.push(session.logits().to_vec());
+                    }
+                    session.rest();
+                    seen
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    })
+}
+
+#[test]
+fn sessions_that_share_compute_what_they_would_alone() {
+    let mut rng = Rng(77);
+    let mut specs: Vec<TinyModel> = ARCHS
+        .iter()
+        .map(|arch| TinyModel::new(arch, TensorType::Q4K))
+        .collect();
+    specs.extend(mamba_models(TensorType::Q8_0));
+    for spec in specs {
+        let model = load(&spec);
+        // More of them than fit in one batch, at different positions.
+        let jobs: Vec<(Vec<u32>, Vec<u32>)> = (0..9)
+            .map(|index| {
+                let prompt = random_tokens(&mut rng, 3 + 5 * index);
+                (prompt, random_tokens(&mut rng, 6))
+            })
+            .collect();
+        for (index, (seen, (prompt, tokens))) in
+            together(&model, &jobs).iter().zip(&jobs).enumerate()
+        {
+            let mut alone = session(&model, 2, 16, None);
+            alone.eval(prompt).unwrap();
+            let what = format!("{} session {index}", spec.arch);
+            assert!(seen[0] == alone.logits(), "{what}: the prompt differs");
+            for (token, seen) in tokens.iter().zip(&seen[1..]) {
+                alone.eval(&[*token]).unwrap();
+                assert!(seen == alone.logits(), "{what}: a token differs");
+            }
+        }
+    }
+}
+
+#[test]
+fn guesses_of_several_sessions_share_a_batch() {
+    let model = load(&TinyModel::new("qwen3", TensorType::Q4_0));
+    let first = session(&model, 2, 16, None);
+    let others: Vec<Session> = (0..4).map(|_| first.sibling()).collect();
+    let mut alone = session(&model, 2, 16, None);
+    alone.eval(&PROMPT).unwrap();
+    alone.eval_rows(&[4, 5, 6]).unwrap();
+    let expected: Vec<Vec<f32>> = (0..3).map(|row| alone.row_logits(row).to_vec()).collect();
+    std::thread::scope(|scope| {
+        for mut session in others.into_iter().chain([first]) {
+            let expected = &expected;
+            scope.spawn(move || {
+                session.eval(&PROMPT).unwrap();
+                for _ in 0..5 {
+                    session.eval_rows(&[4, 5, 6]).unwrap();
+                    for (row, expected) in expected.iter().enumerate() {
+                        assert!(session.row_logits(row) == expected);
+                    }
+                    assert!(session.logits() == expected[2]);
+                    session.truncate(PROMPT.len());
+                    // One guess fewer than none is still a row.
+                    session.eval_rows(&[4]).unwrap();
+                    assert!(session.row_logits(0) == expected[0]);
+                    session.truncate(PROMPT.len());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_session_that_stays_away_holds_nobody_up() {
+    let model = load(&TinyModel::new("llama", TensorType::F32));
+    let mut first = session(&model, 1, 16, None);
+    let mut second = first.sibling();
+    // The second one steps once and never again, without saying so.
+    second.eval(&PROMPT).unwrap();
+    second.eval(&[3]).unwrap();
+    first.eval(&PROMPT).unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        first.eval(&[4]).unwrap();
+    }
+    assert!(start.elapsed().as_secs_f64() < 2.0);
+    // A long prompt of one lets the steps of the other through.
+    let prompt: Vec<u32> = (0..1500u32).map(|i| 3 + i % 37).collect();
+    std::thread::scope(|scope| {
+        scope.spawn(move || second.eval(&prompt).unwrap());
+        for _ in 0..50 {
+            first.eval(&[5]).unwrap();
+        }
+    });
+}

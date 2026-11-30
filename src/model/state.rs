@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 
-use super::forward::Session;
+use super::session::Session;
 use crate::error::{Error, Result};
 
 /// What a file starts with. The last byte is the version of the layout.
