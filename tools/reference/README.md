@@ -9,6 +9,7 @@ side of that comparison.
 | `golden.sh` | Runs `ref` over a table of models and writes `tests/golden/*.golden`. |
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
+| `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -105,6 +106,21 @@ smallm bench model.gguf -p 256 -n 96 -t 4
 Both read the same synthetic prompt and generate greedily. Run each several
 times, taking turns, and keep the best run of each. A busy machine only ever
 makes a run slower.
+
+## Compare architectures
+
+Many architectures only exist as models too large to test with. `tiny.py`
+writes a random model of a few hundred kilobytes for each, runs both engines
+on it and prints how far apart their logits are. It needs no packages.
+
+```sh
+python3 tools/reference/tiny.py tiny --ref ./ref            # every entry
+python3 tools/reference/tiny.py tiny --ref ./ref glm4 falcon
+```
+
+The weights are 32-bit floats, so the engines should agree to about four
+digits. The last column is llama.cpp against SmaLLM in exact float math with
+a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
 
 ## Compare accuracy
 

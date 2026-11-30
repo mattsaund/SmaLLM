@@ -282,9 +282,24 @@ pub(crate) struct TinyModel {
     /// gpt-oss: attention sinks, an output bias, biases on the router and
     /// on every expert, and the feed-forward norm under another name.
     pub gpt_oss: bool,
-    /// Phi-2: LayerNorm with biases, attention and an ungated network side
-    /// by side, biases on every projection and on the output.
-    pub phi2: bool,
+    /// Norms of what each half of a block reads (not in OLMo 2).
+    pub pre_norms: bool,
+    /// The feed-forward network has a norm of its own (not in Phi-2).
+    pub ffn_norm: bool,
+    /// Norms have gains (not in OLMo 1), and biases (Phi-2).
+    pub gains: bool,
+    pub norm_bias: bool,
+    /// The feed-forward network has no gate.
+    pub ungated: bool,
+    /// Biases on the attention output, on an ungated network and on the
+    /// model's output.
+    pub out_bias: bool,
+    /// A learned vector per position (GPT-2).
+    pub positions: bool,
+    /// The largest query, key and value (OLMo 1). Zero for no limit.
+    pub clamp: f32,
+    /// Queries that grow with the position (Mistral 3). Zero for none.
+    pub temperature: f32,
     /// Floats of state per channel of the Mamba blocks. Zero for models
     /// without them, which [`build`](Self::build) writes in another way.
     pub ssm_state: usize,
@@ -311,11 +326,28 @@ impl TinyModel {
             n_vocab: 40,
             qk_norm: matches!(
                 arch,
-                "qwen3" | "qwen3moe" | "gemma3" | "gemma4" | "lfm2" | "lfm2moe" | "lfm3" | "olmoe"
+                "qwen3"
+                    | "qwen3moe"
+                    | "gemma3"
+                    | "gemma4"
+                    | "lfm2"
+                    | "lfm2moe"
+                    | "lfm3"
+                    | "olmoe"
+                    | "olmo2"
+                    | "exaone4"
+                    | "hunyuan-dense"
+                    | "apertus"
             ),
-            post_norm: matches!(arch, "gemma2" | "gemma3" | "gemma4" | "lfm3"),
-            bias: matches!(arch, "qwen2" | "qwen2moe" | "gpt-oss" | "phi2"),
-            fused: false,
+            post_norm: matches!(
+                arch,
+                "gemma2" | "gemma3" | "gemma4" | "lfm3" | "olmo2" | "exaone4" | "glm4"
+            ),
+            bias: matches!(
+                arch,
+                "qwen2" | "qwen2moe" | "gpt-oss" | "phi2" | "gptneox" | "gpt2" | "glm4"
+            ),
+            fused: matches!(arch, "glm4"),
             window: 0,
             rope_factors: false,
             rope_dims: 0,
@@ -335,10 +367,13 @@ impl TinyModel {
             shared_expert: false,
             shared_gate: true,
             fused_experts: false,
-            wide_qk_norm: arch == "olmoe",
+            wide_qk_norm: matches!(arch, "olmoe" | "olmo2"),
             granite_scales: matches!(arch, "granite" | "granitemoe"),
             longrope: arch == "phi3",
-            yarn: matches!(arch, "qwen3" | "gpt-oss" | "deepseek2"),
+            yarn: matches!(
+                arch,
+                "qwen3" | "gpt-oss" | "deepseek2" | "olmo2" | "mistral3"
+            ),
             expert_groups: 0,
             groups_used: 0,
             expert_scale: 1.0,
@@ -349,7 +384,21 @@ impl TinyModel {
             value_dims: 0,
             split_kv_b: false,
             gpt_oss: arch == "gpt-oss",
-            phi2: arch == "phi2",
+            pre_norms: !matches!(arch, "olmo2" | "exaone4"),
+            ffn_norm: !matches!(arch, "phi2" | "command-r" | "cohere2" | "plamo"),
+            gains: arch != "olmo",
+            norm_bias: matches!(
+                arch,
+                "phi2" | "gptneox" | "gpt2" | "nemotron" | "starcoder2" | "stablelm"
+            ),
+            ungated: matches!(
+                arch,
+                "phi2" | "gptneox" | "gpt2" | "nemotron" | "starcoder2" | "arcee" | "apertus"
+            ),
+            out_bias: matches!(arch, "phi2" | "gptneox" | "gpt2" | "starcoder2"),
+            positions: arch == "gpt2",
+            clamp: if arch == "olmo" { 0.4 } else { 0.0 },
+            temperature: if arch == "mistral3" { 0.3 } else { 0.0 },
             ssm_state: 0,
             ssm_groups: 1,
             ssm_norms: false,
@@ -406,8 +455,16 @@ impl TinyModel {
             // Phi-3 stores query, key and value together, and the gate
             // with `up`.
             "phi3" => model.fused = true,
-            // Phi-2 rotates part of each head.
-            "phi2" => model.rope_dims = model.head_dim() / 2,
+            // These rotate part of each head.
+            "phi2" | "gptneox" | "stablelm" | "nemotron" | "glm4" => {
+                model.rope_dims = model.head_dim() / 2;
+            }
+            // Three of four layers are windowed. In Cohere 2 only those
+            // rotate, in OLMo 3 only the others are stretched.
+            "cohere2" | "olmo2" => {
+                model.n_layer = 4;
+                model.window = 3;
+            }
             // Every other layer of Gemma 2 and gpt-oss is windowed.
             "gemma2" | "gpt-oss" => {
                 model.n_layer = 4;
@@ -520,11 +577,13 @@ impl TinyModel {
         let mut rng = Rng(self.seed);
         let arch = self.arch;
         let d = self.n_embd;
+        // Learned positions reach as far as the tests' sessions.
+        let n_ctx = if self.positions { 2048 } else { 512 };
         let mut builder = Builder::new();
         builder
             .string("general.architecture", arch)
             .string("general.name", "tiny test model")
-            .u32(&format!("{arch}.context_length"), 512)
+            .u32(&format!("{arch}.context_length"), n_ctx)
             .u32(&format!("{arch}.embedding_length"), d as u32)
             .u32(&format!("{arch}.block_count"), self.n_layer as u32)
             .u32(&format!("{arch}.attention.head_count"), self.n_head as u32)
@@ -678,6 +737,30 @@ impl TinyModel {
                 .f32(&format!("{arch}.attn_logit_softcapping"), 5.0)
                 .f32(&format!("{arch}.final_logit_softcapping"), 10.0);
         }
+        if self.clamp > 0.0 {
+            builder.f32(&format!("{arch}.attention.clamp_kqv"), self.clamp);
+        }
+        if self.temperature > 0.0 {
+            builder
+                .f32(
+                    &format!("{arch}.attention.temperature_scale"),
+                    self.temperature,
+                )
+                .f32(&format!("{arch}.rope.scaling.yarn_log_multiplier"), 1.0);
+        }
+        if matches!(arch, "command-r" | "cohere2") {
+            builder.f32(&format!("{arch}.logit_scale"), 0.25);
+        }
+        if arch == "apertus" {
+            for (key, value) in [
+                ("xielu.alpha_n", 0.3),
+                ("xielu.alpha_p", 0.6),
+                ("xielu.beta", 0.5),
+                ("xielu.eps", -0.1),
+            ] {
+                builder.f32(key, value);
+            }
+        }
         if self.longrope {
             builder
                 .u32(&format!("{arch}.rope.scaling.original_context_length"), 256)
@@ -687,7 +770,10 @@ impl TinyModel {
             builder
                 .string(&format!("{arch}.rope.scaling.type"), "yarn")
                 .f32(&format!("{arch}.rope.scaling.factor"), 4.0)
-                .u32(&format!("{arch}.rope.scaling.original_context_length"), 64);
+                .u32(
+                    &format!("{arch}.rope.scaling.original_context_length"),
+                    if arch == "mistral3" { 4 } else { 64 },
+                );
             if arch == "deepseek2" {
                 // As DeepSeek V2 files store it: a tenth of `mscale_all_dim`.
                 builder.f32(&format!("{arch}.rope.scaling.yarn_log_multiplier"), 0.0707);
@@ -730,6 +816,10 @@ impl TinyModel {
         let weight_scale = 1.5 / (d as f32).sqrt();
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d, 1.0);
         matrix(&mut builder, "output.weight", self.n_vocab, d, weight_scale);
+        if self.positions {
+            let rows = n_ctx as usize;
+            matrix(&mut builder, "position_embd.weight", rows, d, 0.5);
+        }
         if self.per_layer > 0 {
             let width = self.per_layer * self.n_layer;
             matrix(
@@ -930,7 +1020,7 @@ impl TinyModel {
                         weight_scale,
                     );
                 }
-            } else if self.phi2 {
+            } else if self.ungated {
                 matrix(&mut builder, &name("ffn_up.weight"), n_ff, d, weight_scale);
                 matrix(
                     &mut builder,
@@ -989,9 +1079,13 @@ impl TinyModel {
         } else {
             "output_norm.weight"
         };
-        vector(&mut builder, output_norm, d, 0.5, 1.5);
-        if self.phi2 {
+        if self.gains {
+            vector(&mut builder, output_norm, d, 0.5, 1.5);
+        }
+        if self.norm_bias {
             vector(&mut builder, "output_norm.bias", d, -0.2, 0.2);
+        }
+        if arch == "phi2" {
             vector(&mut builder, "output.bias", self.n_vocab, -0.2, 0.2);
         }
         if self.rope_factors {
@@ -1028,23 +1122,27 @@ impl TinyModel {
             let name = |part: &str| format!("blk.{layer}.{part}");
             let head_dim = self.layer_head_dim(layer);
             let (q_dim, kv_dim) = (self.n_head * head_dim, self.n_head_kv * head_dim);
-            vector(&mut builder, &name("attn_norm.weight"), d, 0.5, 1.5);
-            if self.phi2 {
-                // One LayerNorm, before attention and the network both.
+            // gpt-oss calls its feed-forward norm the post-attention norm.
+            let ffn_norm = if self.gpt_oss {
+                "post_attention_norm"
+            } else {
+                "ffn_norm"
+            };
+            for (part, present) in [("attn_norm", true), (ffn_norm, self.ffn_norm)] {
+                if !present || !self.pre_norms || !self.gains {
+                    continue;
+                }
+                let (gain, bias) = (format!("{part}.weight"), format!("{part}.bias"));
+                vector(&mut builder, &name(&gain), d, 0.5, 1.5);
+                if self.norm_bias {
+                    vector(&mut builder, &name(&bias), d, -0.2, 0.2);
+                }
+            }
+            if self.out_bias {
                 let n_ff = self.layer_n_ff(layer);
-                vector(&mut builder, &name("attn_norm.bias"), d, -0.2, 0.2);
                 vector(&mut builder, &name("attn_output.bias"), d, -0.2, 0.2);
                 vector(&mut builder, &name("ffn_up.bias"), n_ff, -0.2, 0.2);
                 vector(&mut builder, &name("ffn_down.bias"), d, -0.2, 0.2);
-            } else {
-                // gpt-oss calls its feed-forward norm the post-attention
-                // norm.
-                let ffn_norm = if self.gpt_oss {
-                    "post_attention_norm.weight"
-                } else {
-                    "ffn_norm.weight"
-                };
-                vector(&mut builder, &name(ffn_norm), d, 0.5, 1.5);
             }
             if self.gpt_oss {
                 let n_ff = self.layer_n_ff(layer);

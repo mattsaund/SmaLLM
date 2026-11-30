@@ -147,15 +147,12 @@ impl Pass<'_> {
         let config = self.config;
         let (d, eps, count) = (config.n_embd, config.norm_eps, self.count);
         let rows = count * d;
-        let bias = layer
-            .attn_norm_bias
-            .as_deref()
-            .expect("RWKV blocks are bound with layer norms");
+        let norm = layer.attn_norm.as_ref().expect("RWKV blocks have norms");
         let state = self.recurrent.block(run.index);
         norm_and_shift(
             self.engine.pool,
             &x[..rows],
-            (&layer.attn_norm, bias),
+            (&norm.gain, &norm.bias),
             eps,
             &mut s.normed[..rows],
             &mut state[..d],
@@ -513,11 +510,12 @@ impl Pass<'_> {
         let rows = count * d;
         let normed = &mut s.normed[..rows];
         let shift = &mut s.shift[..rows];
+        let norm = layer.ffn_norm.as_ref().expect("RWKV blocks have norms");
         let state = self.recurrent.block(run.index);
         norm_and_shift(
             self.engine.pool,
             &x[..rows],
-            (&layer.ffn_norm, &mix.norm_bias),
+            (&norm.gain, &norm.bias),
             eps,
             normed,
             &mut state[d..2 * d],

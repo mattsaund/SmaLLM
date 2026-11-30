@@ -102,6 +102,10 @@ SmaLLM/
 │   ├── model/               the neural networks
 │   │   ├── mod.rs           the Model type
 │   │   ├── config.rs        hyperparameters, the shape of every layer
+│   │   ├── config/
+│   │   │   ├── arch.rs      the architectures, and the rules of each one
+│   │   │   ├── meta.rs      reading metadata under an architecture's prefix
+│   │   │   └── tests.rs     its tests
 │   │   ├── weights.rs       binds tensors to their roles, checks shapes
 │   │   ├── kv.rs            the key/value cache
 │   │   ├── conv.rs          short convolution state, with rollback
@@ -195,6 +199,8 @@ SmaLLM/
 │       ├── ref.c            the llama.cpp side of the golden tests
 │       ├── golden.sh        runs ref over the models
 │       ├── jinja.py         renders chat templates with Python's jinja2
+│       ├── tiny.py          tiny random models of many architectures, to
+│       │                    compare the engines on
 │       └── quant.c          the vectors in tests/golden/quant
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why
@@ -214,7 +220,7 @@ engine and explains the design choices.
 
 | To | Edit |
 |---|---|
-| support a new architecture | `ARCHITECTURES` and the `match` in `model/config.rs`, which sets the model-wide switches and each layer's `LayerSpec`. New tensors go in `model/weights.rs`, new math in `model/forward.rs` and the oracle in `model/tests.rs`. Check it with `tests/compare.rs` and add a golden file from a real model |
+| support a new architecture | `ARCHITECTURES` and the `match` in `model/config/arch.rs`, which sets the model-wide switches and each layer's `LayerSpec`. New tensors go in `model/weights.rs`, new math in `model/forward.rs` and the oracle in `model/tests.rs`. Add an entry to `tools/reference/tiny.py`, which compares it with llama.cpp on a random model, and a golden file from a real model |
 | support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml |
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |

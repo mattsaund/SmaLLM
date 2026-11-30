@@ -14,7 +14,7 @@ use crate::tensor::TensorType;
 use crate::testing::{Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 22] = [
+const ARCHS: [&str; 38] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -37,6 +37,22 @@ const ARCHS: [&str; 22] = [
     "deepseek2",
     "rwkv6",
     "rwkv7",
+    "gemma",
+    "olmo",
+    "olmo2",
+    "exaone4",
+    "mistral3",
+    "glm4",
+    "hunyuan-dense",
+    "command-r",
+    "cohere2",
+    "stablelm",
+    "gptneox",
+    "gpt2",
+    "starcoder2",
+    "nemotron",
+    "arcee",
+    "apertus",
 ];
 
 const QUANT_TYPES: [TensorType; 25] = [
@@ -120,6 +136,7 @@ fn relative_error(got: &[f32], expected: &[f64]) -> f64 {
 
 /// A direct implementation of the model in f64.
 mod oracle {
+    use super::super::weights::Norm;
     use super::super::*;
     use crate::tensor::quant::dequantize_row;
 
@@ -165,18 +182,23 @@ mod oracle {
             .collect()
     }
 
-    /// LayerNorm when there is a bias, RMS norm otherwise.
-    fn norm(x: &[f64], weight: &[f32], bias: Option<&[f32]>, eps: f32) -> Vec<f64> {
-        let Some(bias) = bias else {
-            return rms_norm(x, Some(weight), eps);
-        };
+    /// LayerNorm or RMS norm, as the model has it, with what was learned.
+    fn norm(x: &[f64], norm: &Norm, config: &Config) -> Vec<f64> {
+        let eps = config.norm_eps as f64;
         let n = x.len() as f64;
-        let mean = x.iter().sum::<f64>() / n;
+        let mean = match config.layer_norm {
+            true => x.iter().sum::<f64>() / n,
+            false => 0.0,
+        };
         let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+        let learned = |values: &[f32], i: usize, default: f64| {
+            values.get(i).map_or(default, |value| *value as f64)
+        };
         x.iter()
             .enumerate()
             .map(|(i, v)| {
-                (v - mean) / (variance + eps as f64).sqrt() * weight[i] as f64 + bias[i] as f64
+                (v - mean) / (variance + eps).sqrt() * learned(&norm.gain, i, 1.0)
+                    + learned(&norm.bias, i, 0.0)
             })
             .collect()
     }
@@ -189,11 +211,14 @@ mod oracle {
         factors: Option<&[f32]>,
     ) {
         let n = spec.rope_dims;
-        let mut scale = config.rope_attn_factor as f64;
+        let mut scale = match spec.stretched {
+            true => config.rope_attn_factor as f64,
+            false => 1.0,
+        };
         // YaRN as Hugging Face's transformers writes it: the correction
         // range, then a linear ramp between interpolated and extrapolated
         // frequencies.
-        let ramp = config.yarn.map(|yarn| {
+        let ramp = config.yarn.filter(|_| spec.stretched).map(|yarn| {
             let correction_dim = |rotations: f32| {
                 let context = yarn.original_context as f64;
                 n as f64 * (context / (rotations as f64 * 2.0 * std::f64::consts::PI)).ln()
@@ -262,6 +287,20 @@ mod oracle {
                     up
                 };
                 beta * (gate / beta).tanh() / (1.0 + (-gate).exp()) * up
+            }
+            Activation::ReluSquared => gate.max(0.0).powi(2) * up,
+            Activation::Xielu {
+                alpha_n,
+                alpha_p,
+                beta,
+                eps,
+            } => {
+                let curve = if gate > 0.0 {
+                    alpha_p as f64 * gate * gate
+                } else {
+                    (gate.min(eps as f64).exp() - 1.0 - gate) * alpha_n as f64
+                };
+                (curve + beta as f64 * gate) * up
             }
         }
     }
@@ -394,25 +433,41 @@ mod oracle {
         let spec = &c.layers[index];
         let hd = spec.head_dim;
         let factors = factors_of(model, spec);
+        let clamp = |values: &mut Vec<f64>| {
+            if c.clamp_qkv > 0.0 {
+                let limit = c.clamp_qkv as f64;
+                values.iter_mut().for_each(|v| *v = v.clamp(-limit, limit));
+            }
+        };
+        // A norm as wide as all heads applies to the whole vector.
+        let prepare = |mut row: Vec<f64>, weight: &Option<Vec<f32>>, position: usize| {
+            clamp(&mut row);
+            if let Some(weight) = weight.as_deref().filter(|w| w.len() != hd) {
+                row = rms_norm(&row, Some(weight), c.norm_eps);
+            }
+            for head in row.chunks_exact_mut(hd) {
+                let own = weight.as_deref().filter(|w| w.len() == hd);
+                if let Some(weight) = own.filter(|_| !c.norm_after_rotation) {
+                    head.copy_from_slice(&rms_norm(head, Some(weight), c.norm_eps));
+                }
+                rotate(head, position, spec, c, factors);
+                if let Some(weight) = own.filter(|_| c.norm_after_rotation) {
+                    head.copy_from_slice(&rms_norm(head, Some(weight), c.norm_eps));
+                }
+            }
+            row
+        };
         if let Some((wk, wv)) = &a.kv {
             let mut keys = Vec::new();
             let mut values = Vec::new();
             for (position, h) in inputs.iter().enumerate() {
-                let mut k = apply(model, wk, h);
+                let k = apply(model, wk, h);
                 let mut v = match wv {
                     Some(wv) => apply(model, wv, h),
                     None => k.clone(),
                 };
-                // A norm as wide as all heads applies to the whole vector.
-                if let Some(weight) = a.k_norm.as_deref().filter(|w| w.len() != hd) {
-                    k = rms_norm(&k, Some(weight), c.norm_eps);
-                }
-                for head in k.chunks_exact_mut(hd) {
-                    if let Some(weight) = a.k_norm.as_deref().filter(|w| w.len() == hd) {
-                        head.copy_from_slice(&rms_norm(head, Some(weight), c.norm_eps));
-                    }
-                    rotate(head, position, spec, c, factors);
-                }
+                let k = prepare(k, &a.k_norm, position);
+                clamp(&mut v);
                 if c.value_norm {
                     for head in v.chunks_exact_mut(hd) {
                         head.copy_from_slice(&rms_norm(head, None, c.norm_eps));
@@ -431,15 +486,12 @@ mod oracle {
             .iter()
             .enumerate()
             .map(|(position, h)| {
-                let mut q = apply(model, &a.q, h);
-                if let Some(weight) = a.q_norm.as_deref().filter(|w| w.len() != hd) {
-                    q = rms_norm(&q, Some(weight), c.norm_eps);
-                }
-                for head in q.chunks_exact_mut(hd) {
-                    if let Some(weight) = a.q_norm.as_deref().filter(|w| w.len() == hd) {
-                        head.copy_from_slice(&rms_norm(head, Some(weight), c.norm_eps));
-                    }
-                    rotate(head, position, spec, c, factors);
+                let mut q = prepare(apply(model, &a.q, h), &a.q_norm, position);
+                if let Some(temperature) = &c.temperature {
+                    let steps =
+                        (position as f64 + temperature.offset as f64) / temperature.floor as f64;
+                    let scale = 1.0 + temperature.scale as f64 * (1.0 + steps.floor()).ln();
+                    q.iter_mut().for_each(|value| *value *= scale);
                 }
                 let first = match spec.window {
                     0 => 0,
@@ -1077,6 +1129,11 @@ mod oracle {
                     .collect()
             })
             .collect();
+        if let Some(positions) = &w.positions {
+            for (position, row) in x.iter_mut().enumerate() {
+                add(row, &row_of(model, positions, position));
+            }
+        }
 
         // Gemma 4: each token's input to every layer.
         let per = c.per_layer_embd;
@@ -1112,8 +1169,12 @@ mod oracle {
         for (index, layer) in w.layers.iter().enumerate() {
             let inputs: Vec<Vec<f64>> = x
                 .iter()
-                .map(|row| norm(row, &layer.attn_norm, layer.attn_norm_bias.as_deref(), eps))
+                .map(|row| match &layer.attn_norm {
+                    Some(weights) => norm(row, weights, c),
+                    None => row.clone(),
+                })
                 .collect();
+            let before = x.clone();
             let updates = match &layer.mixer {
                 MixerWeights::Attention(a) => attention(model, index, a, &inputs, &mut caches),
                 MixerWeights::ShortConv(cw) => short_conv(model, index, cw, &inputs),
@@ -1134,19 +1195,23 @@ mod oracle {
                 if let FeedForward::None = layer.ffn {
                     continue;
                 }
-                // A parallel block's network reads the block's input.
-                let h = if c.parallel {
-                    inputs[position].clone()
-                } else {
-                    rms_norm(&x[position], Some(&layer.ffn_norm), eps)
+                // Side by side with attention, the network reads what that
+                // reads, or the block's input behind a norm of its own.
+                let h = match (&layer.ffn_norm, c.parallel) {
+                    (None, true) => inputs[position].clone(),
+                    (Some(weights), true) => norm(&before[position], weights, c),
+                    (Some(weights), false) => norm(&x[position], weights, c),
+                    (None, false) => x[position].clone(),
                 };
                 let mut update = match &layer.ffn {
                     FeedForward::Dense(dense) => feed_forward(model, dense, &h),
                     FeedForward::Experts(experts) => mixture(model, experts, &h),
                     FeedForward::Plain(plain) => {
+                        let own = c.layers[index].activation;
+                        let activation = own.unwrap_or(c.activation);
                         let up: Vec<f64> = apply(model, &plain.up, &h)
                             .iter()
-                            .map(|&u| activate(u, 1.0, c.activation))
+                            .map(|&u| activate(u, 1.0, activation))
                             .collect();
                         apply(model, &plain.down, &up)
                     }
@@ -1181,12 +1246,7 @@ mod oracle {
             }
         }
 
-        let last = norm(
-            x.last().expect("at least one token"),
-            &w.output_norm,
-            w.output_norm_bias.as_deref(),
-            eps,
-        );
+        let last = norm(x.last().expect("at least one token"), &w.output_norm, c);
         let mut logits = apply(model, &w.output, &last);
         logits
             .iter_mut()
@@ -2058,7 +2118,18 @@ fn shifting_the_context_matches_a_fresh_start_in_one_layer() {
     // position, so after a shift the session holds exactly what a fresh one
     // reading the kept tokens would. Rotating keys back must get there.
     let tokens: Vec<u32> = (0..300u32).map(|i| 3 + (i * 7) % 37).collect();
-    for arch in ["llama", "qwen3", "gemma3", "lfm2", "smollm3", "deepseek2"] {
+    // Hunyuan's keys are normalized after they are rotated. GPT-2's carry
+    // their position another way, so its tokens are read again.
+    for arch in [
+        "llama",
+        "qwen3",
+        "gemma3",
+        "lfm2",
+        "smollm3",
+        "deepseek2",
+        "hunyuan-dense",
+        "gpt2",
+    ] {
         let mut spec = TinyModel::new(arch, TensorType::F32);
         spec.n_layer = 1;
         spec.rope_factors = arch == "llama";
@@ -2150,6 +2221,19 @@ fn limits_are_enforced() {
     assert_eq!(session.n_ctx(), 512);
     assert!(matches!(session.eval(&[40]), Err(Error::Invalid(_))));
     assert!(session.tokens().is_empty());
+
+    // Learned positions end where they were learned to.
+    let model = load(&TinyModel::new("gpt2", TensorType::F32));
+    let with = |n_ctx: usize| {
+        let config = SessionConfig {
+            n_ctx,
+            threads: 1,
+            ..Default::default()
+        };
+        Session::new(Arc::clone(&model), config)
+    };
+    assert!(with(2048).is_ok());
+    assert!(matches!(with(2049), Err(Error::Invalid(_))));
 }
 
 #[test]

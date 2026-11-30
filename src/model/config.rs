@@ -5,41 +5,17 @@
 //! short convolution, and then runs a feed-forward network. This file turns
 //! the architecture name and its metadata into a few model-wide switches and
 //! one [`LayerSpec`] per block, so the forward pass has no per-architecture
-//! code.
+//! code. The rules of each architecture are in `config/arch.rs`.
+
+mod arch;
+mod meta;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 
-/// Architectures this engine runs, as named in `general.architecture`.
-pub const ARCHITECTURES: [&str; 27] = [
-    "llama",
-    "qwen2",
-    "qwen3",
-    "qwen2moe",
-    "qwen3moe",
-    "gemma3",
-    "gemma4",
-    "lfm2",
-    "lfm2moe",
-    "lfm3",
-    "granite",
-    "granitemoe",
-    "olmoe",
-    "smollm3",
-    "gemma2",
-    "phi3",
-    "gpt-oss",
-    "phi2",
-    "deepseek",
-    "deepseek2",
-    "mamba",
-    "mamba2",
-    "granitehybrid",
-    "rwkv6",
-    "rwkv7",
-    "inkling2",
-    "inkling2_loop",
-];
+pub use arch::ARCHITECTURES;
+use arch::Settings;
+use meta::Meta;
 
 /// Which two elements of an attention head a rotary embedding rotates
 /// together.
@@ -67,6 +43,35 @@ pub enum Activation {
         beta: f32,
         linear: f32,
     },
+    /// The square of the positive part.
+    ReluSquared,
+    /// Apertus's xIELU: a quadratic above zero and an integrated exponential
+    /// below, with learned parameters.
+    Xielu {
+        alpha_n: f32,
+        alpha_p: f32,
+        beta: f32,
+        eps: f32,
+    },
+}
+
+/// Queries scaled up with the position (Mistral 3), so that attention stays
+/// sharp over long contexts: `1 + scale * ln(1 + floor((position + offset) /
+/// floor))`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Temperature {
+    pub scale: f32,
+    pub offset: f32,
+    /// Positions before the scale changes.
+    pub floor: f32,
+}
+
+impl Temperature {
+    /// The factor on the query at `position`.
+    pub fn at(&self, position: usize) -> f32 {
+        let steps = ((position as f32 + self.offset) / self.floor).floor();
+        ((steps as f64 + 1.0).ln() * self.scale as f64 + 1.0) as f32
+    }
 }
 
 /// How a mixture of experts turns the router's scores into weights.
@@ -319,6 +324,9 @@ pub struct LayerSpec {
     pub rope_scale: f32,
     /// Divide the rotary frequencies by the model's `rope_freqs.weight`.
     pub rope_factors: bool,
+    /// YaRN and the rotary attention factor apply to the layer. They do not
+    /// in OLMo 3's windowed layers.
+    pub stretched: bool,
     /// Positions the layer looks back, itself included. Zero for all.
     pub window: usize,
     /// The layer whose keys and values this layer reads, when it computes
@@ -326,6 +334,9 @@ pub struct LayerSpec {
     pub kv_source: Option<usize>,
     /// Multiplier on attention scores before the softmax.
     pub attention_scale: f32,
+    /// The layer's own feed-forward activation, when its parameters differ
+    /// from layer to layer (Apertus). `None` for the model's.
+    pub activation: Option<Activation>,
     /// Width of the feed-forward layer. Zero until the weights are bound,
     /// when the file does not state it. In a mixture-of-experts layer it is
     /// the width of the shared expert, or zero when there is none.
@@ -336,6 +347,27 @@ pub struct LayerSpec {
 }
 
 impl LayerSpec {
+    /// An attention block that rotates whole heads, at the usual base.
+    pub(super) fn plain(n_head: usize, n_head_kv: usize, head_dim: usize) -> LayerSpec {
+        LayerSpec {
+            mixer: Mixer::Attention,
+            n_head,
+            n_head_kv,
+            head_dim,
+            rope_dims: head_dim,
+            rope_base: 10000.0,
+            rope_scale: 1.0,
+            rope_factors: true,
+            stretched: true,
+            window: 0,
+            kv_source: None,
+            attention_scale: 1.0 / (head_dim as f32).sqrt(),
+            activation: None,
+            n_ff: 0,
+            n_ff_expert: 0,
+        }
+    }
+
     /// Width of the query projection: all heads side by side.
     pub fn q_dim(&self) -> usize {
         self.n_head * self.head_dim
@@ -405,10 +437,29 @@ pub struct Config {
     pub long_context_after: usize,
     /// YaRN's settings, for models that stretch their positions that way.
     pub yarn: Option<Yarn>,
-    /// LayerNorm with a bias, where most models use RMS norm (Phi-2).
+    /// LayerNorm, where most models use RMS norm (Phi-2).
     pub layer_norm: bool,
-    /// Attention and the feed-forward network read the same normalized
-    /// input, and both add to the hidden state (Phi-2).
+    /// Norms have learned gains. OLMo 1's have none.
+    pub learned_gains: bool,
+    /// Blocks normalize what their halves read. OLMo 2 and EXAONE 4 only
+    /// normalize what they put out.
+    pub pre_norms: bool,
+    /// The tensors of the norms before attention and before the feed-forward
+    /// network, which some models name after their place.
+    pub attn_norm: &'static str,
+    pub ffn_norm: &'static str,
+    /// Query and key norms come after rotation (Hunyuan).
+    pub norm_after_rotation: bool,
+    /// Queries, keys and values are clamped to this (OLMo 1). Zero for
+    /// unclamped.
+    pub clamp_qkv: f32,
+    /// Queries grow with the position, for models trained that way.
+    pub temperature: Option<Temperature>,
+    /// A learned vector per position joins the embeddings (GPT-2).
+    pub learned_positions: bool,
+    /// Attention and the feed-forward network run side by side, and both add
+    /// to the hidden state (Phi-2). The network reads what attention reads,
+    /// or the hidden state behind a norm of its own (GPT-NeoX).
     pub parallel: bool,
     /// The feed-forward network is `down(act(up(x)))`, without a gate
     /// (Phi-2).
@@ -425,6 +476,55 @@ pub struct Config {
 }
 
 impl Config {
+    /// A model that differs in nothing from what most of them have.
+    pub(super) fn plain(
+        file: &Gguf,
+        arch: &str,
+        n_vocab: usize,
+        n_ctx_train: usize,
+        n_embd: usize,
+        layers: Vec<LayerSpec>,
+    ) -> Config {
+        Config {
+            arch: arch.to_string(),
+            name: file.get_str("general.name").unwrap_or("").to_string(),
+            n_vocab,
+            n_ctx_train,
+            n_embd,
+            n_layer: layers.len(),
+            layers,
+            norm_eps: 1e-5,
+            rope: Rope::Halves,
+            activation: Activation::Silu,
+            embedding_scale: 1.0,
+            logit_softcap: 0.0,
+            value_norm: false,
+            conv_kernel: 0,
+            per_layer_embd: 0,
+            residual_scale: 1.0,
+            logit_scale: 1.0,
+            attention_softcap: 0.0,
+            rope_attn_factor: 1.0,
+            long_context_after: 0,
+            yarn: None,
+            layer_norm: false,
+            learned_gains: true,
+            pre_norms: true,
+            attn_norm: "attn_norm",
+            ffn_norm: "ffn_norm",
+            norm_after_rotation: false,
+            clamp_qkv: 0.0,
+            temperature: None,
+            learned_positions: false,
+            parallel: false,
+            ungated: false,
+            routing: None,
+            rwkv: None,
+            mla: None,
+            inkling: None,
+        }
+    }
+
     /// Reads the configuration of a model file. `n_vocab` comes from the
     /// tokenizer, which is loaded first.
     pub fn from_gguf(file: &Gguf, n_vocab: usize) -> Result<Config> {
@@ -494,7 +594,8 @@ impl Config {
             ("attention.value_length_swa", head_dim_local),
         ] {
             // Latent attention has values of their own width, see `Mla`.
-            if arch != "deepseek2" && meta.usize(key).is_some_and(|value| value != width) {
+            let latent = matches!(arch.as_str(), "deepseek2" | "mistral4");
+            if !latent && meta.usize(key).is_some_and(|value| value != width) {
                 return Err(Error::unsupported(
                     "attention with different key and value widths",
                 ));
@@ -505,391 +606,45 @@ impl Config {
             .usize("rope.dimension_count_swa")
             .unwrap_or(head_dim_local.min(rope_dims));
         let rope_base = meta.f32("rope.freq_base").unwrap_or(10000.0);
-        // Gemma 2's windowed layers rotate like its others, unless the file
-        // says otherwise. Elsewhere they default to a base of 10000.
-        let default_local_base = if matches!(arch.as_str(), "gemma2" | "gpt-oss") {
-            rope_base
-        } else {
-            10000.0
+        // The windowed layers of these rotate like their others, unless the
+        // file says otherwise. Elsewhere they default to a base of 10000.
+        let default_local_base = match arch.as_str() {
+            "gemma2" | "gpt-oss" | "olmo2" | "exaone4" | "cohere2" | "mellum" => rope_base,
+            _ => 10000.0,
         };
         let rope_base_local = meta.f32("rope.freq_base_swa").unwrap_or(default_local_base);
         let rope_scale = meta.rope_scale()?;
         let window = meta.usize("attention.sliding_window").unwrap_or(0);
 
+        let layers = (0..n_layer)
+            .map(|layer| LayerSpec {
+                rope_dims,
+                rope_base,
+                rope_scale,
+                n_ff: n_ff[layer],
+                ..LayerSpec::plain(n_head[layer], n_head_kv[layer], head_dim)
+            })
+            .collect();
         let mut config = Config {
-            name: file.get_str("general.name").unwrap_or("").to_string(),
-            n_vocab,
-            n_ctx_train,
-            n_embd,
-            n_layer,
-            layers: (0..n_layer)
-                .map(|layer| LayerSpec {
-                    mixer: Mixer::Attention,
-                    n_head: n_head[layer],
-                    n_head_kv: n_head_kv[layer],
-                    head_dim,
-                    rope_dims,
-                    rope_base,
-                    rope_scale,
-                    rope_factors: true,
-                    window: 0,
-                    kv_source: None,
-                    attention_scale: 1.0 / (head_dim as f32).sqrt(),
-                    n_ff: n_ff[layer],
-                    n_ff_expert: 0,
-                })
-                .collect(),
             norm_eps: meta.f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
-            rope: Rope::Halves,
-            activation: Activation::Silu,
-            embedding_scale: 1.0,
-            logit_softcap: 0.0,
-            value_norm: false,
-            conv_kernel: 0,
-            per_layer_embd: 0,
-            residual_scale: 1.0,
-            logit_scale: 1.0,
-            attention_softcap: 0.0,
             rope_attn_factor: meta.f32("rope.scaling.attn_factor").unwrap_or(1.0),
-            long_context_after: 0,
+            long_context_after: meta
+                .usize("rope.scaling.original_context_length")
+                .unwrap_or(n_ctx_train),
             yarn: meta.yarn(n_ctx_train),
-            layer_norm: false,
-            parallel: false,
-            ungated: false,
             routing,
-            mla: None,
-            rwkv: None,
-            inkling: None,
-            arch: arch.clone(),
+            ..Config::plain(file, &arch, n_vocab, n_ctx_train, n_embd, layers)
         };
-
-        // Turns layer `index` into a sliding-window layer with the widths
-        // and rotary settings those layers use.
-        let make_local = |layer: &mut LayerSpec| {
-            layer.window = window;
-            layer.head_dim = head_dim_local;
-            layer.rope_dims = rope_dims_local;
-            layer.rope_base = rope_base_local;
-            layer.rope_scale = 1.0;
-            layer.rope_factors = false;
-            layer.attention_scale = 1.0 / (head_dim_local as f32).sqrt();
+        let settings = Settings {
+            meta,
+            window,
+            rope_scale,
+            local_head_dim: head_dim_local,
+            local_rope_dims: rope_dims_local,
+            local_rope_base: rope_base_local,
+            rwkv_head_size,
         };
-        // Turns a layer into a Mamba block, which has no attention heads.
-        let make_mamba = |layer: &mut LayerSpec, ssm: Ssm| {
-            layer.mixer = Mixer::Mamba(ssm);
-            layer.n_head = 0;
-            layer.n_head_kv = 0;
-            layer.rope_dims = 0;
-            layer.rope_factors = false;
-        };
-
-        match arch.as_str() {
-            // Llama weights are stored so that neighbors rotate together.
-            // Mixtral is a Llama with experts.
-            "llama" => config.rope = Rope::Pairs,
-            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" => {}
-            // SmolLM3 leaves every fourth layer unrotated.
-            "smollm3" => {
-                config.rope = Rope::Pairs;
-                for layer in config.layers.iter_mut().skip(3).step_by(4) {
-                    layer.rope_dims = 0;
-                }
-            }
-            "granite" | "granitemoe" | "granitehybrid" => {
-                config.rope = Rope::Pairs;
-                config.embedding_scale = meta.f32("embedding_scale").unwrap_or(1.0);
-                config.residual_scale = meta.f32("residual_scale").unwrap_or(1.0);
-                config.logit_scale = meta.f32("logit_scale").unwrap_or(1.0);
-                if let Some(scale) = meta.f32("attention.scale").filter(|&scale| scale != 0.0) {
-                    for layer in &mut config.layers {
-                        layer.attention_scale = scale;
-                    }
-                }
-                // Granite 4.0 H: a layer without key/value heads is a
-                // Mamba 2 block. The attention blocks rotate only when the
-                // file says the model was trained with rotation, as llama.cpp
-                // reads it.
-                if arch == "granitehybrid" {
-                    let ssm = meta.ssm(true)?;
-                    let rotates = file
-                        .get_bool(&meta.key("rope.scaling.finetuned"))
-                        .unwrap_or(true);
-                    for layer in &mut config.layers {
-                        if layer.n_head_kv == 0 {
-                            make_mamba(layer, ssm);
-                        } else if !rotates {
-                            layer.rope_dims = 0;
-                            layer.rope_factors = false;
-                        }
-                    }
-                }
-            }
-            // Mamba, Falcon Mamba and Mamba 2: every block is a Mamba block,
-            // with no feed-forward network after it.
-            "mamba" | "mamba2" => {
-                let ssm = meta.ssm(arch == "mamba2")?;
-                for layer in &mut config.layers {
-                    make_mamba(layer, ssm);
-                }
-            }
-            "gemma2" => {
-                config.activation = Activation::Gelu;
-                config.embedding_scale = (n_embd as f32).sqrt();
-                config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(30.0);
-                config.attention_softcap = meta.f32("attn_logit_softcapping").unwrap_or(50.0);
-                // Every other layer looks back over a window, by default
-                // 4096 positions.
-                let window = if window > 0 { window } else { 4096 };
-                for (layer, local) in config
-                    .layers
-                    .iter_mut()
-                    .zip(meta.window_pattern(n_layer, 2))
-                {
-                    if local {
-                        make_local(layer);
-                        layer.window = window;
-                        layer.rope_scale = rope_scale;
-                    }
-                }
-                // The largest Gemma 2 scales attention by its nominal head
-                // width, which differs from the stored key width, in every
-                // layer. So this comes after the windowed layers are set.
-                if n_layer == 46 {
-                    let scale = 1.0 / ((n_embd / n_head[0]) as f32).sqrt();
-                    config
-                        .layers
-                        .iter_mut()
-                        .for_each(|layer| layer.attention_scale = scale);
-                }
-            }
-            // gpt-oss: every other layer looks back over a short window, and
-            // rotates like the others, YaRN included. Its experts are
-            // weighed by a softmax over the chosen ones, and their gate is
-            // OpenAI's clamped SwiGLU.
-            "gpt-oss" => {
-                config.activation = Activation::SwigluOai;
-                for (layer, local) in config
-                    .layers
-                    .iter_mut()
-                    .zip(meta.window_pattern(n_layer, 2))
-                {
-                    if local {
-                        make_local(layer);
-                        layer.rope_scale = rope_scale;
-                    }
-                }
-                if let Some(routing) = &mut config.routing {
-                    routing.gating = Gating::SoftmaxChosen;
-                }
-            }
-            // Phi-2 (and Phi-1.5) is built like GPT-J: LayerNorm, attention
-            // and an ungated GELU network side by side, part of each head
-            // rotated.
-            "phi2" => {
-                config.layer_norm = true;
-                config.parallel = true;
-                config.ungated = true;
-                config.activation = Activation::Gelu;
-                config.norm_eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(1e-5);
-            }
-            // Phi-3 rotates halves. Its long-context versions bring two sets
-            // of rotary divisors, chosen by the length of the session.
-            "phi3" => {
-                config.long_context_after = meta
-                    .usize("rope.scaling.original_context_length")
-                    .unwrap_or(n_ctx_train);
-            }
-            "gemma3" => {
-                config.activation = Activation::Gelu;
-                config.embedding_scale = (n_embd as f32).sqrt();
-                config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
-                if window > 0 {
-                    for (layer, local) in config
-                        .layers
-                        .iter_mut()
-                        .zip(meta.window_pattern(n_layer, 6))
-                    {
-                        if local {
-                            make_local(layer);
-                        }
-                    }
-                }
-                // The largest Gemma 3 scales attention by its nominal head
-                // width, which differs from the stored key width, in every
-                // layer. So this comes after the windowed layers are set.
-                if n_layer == 62 {
-                    let scale = 1.0 / ((n_embd / n_head[0]) as f32).sqrt();
-                    config
-                        .layers
-                        .iter_mut()
-                        .for_each(|layer| layer.attention_scale = scale);
-                }
-            }
-            "gemma4" => {
-                config.activation = Activation::Gelu;
-                config.embedding_scale = (n_embd as f32).sqrt();
-                config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
-                config.value_norm = true;
-                config.per_layer_embd = meta.usize("embedding_length_per_layer_input").unwrap_or(0);
-                for (layer, local) in config
-                    .layers
-                    .iter_mut()
-                    .zip(meta.window_pattern(n_layer, 0))
-                {
-                    if local {
-                        make_local(layer);
-                    }
-                }
-                // Queries and keys are normalized, so scores need no scale.
-                config
-                    .layers
-                    .iter_mut()
-                    .for_each(|layer| layer.attention_scale = 1.0);
-                // The last layers read the keys and values of the last
-                // layer of their kind that has its own.
-                let shared = meta.usize("attention.shared_kv_layers").unwrap_or(0);
-                let first_shared = n_layer.saturating_sub(shared);
-                if shared > 0 && first_shared < 2 {
-                    return Err(Error::format("too many layers share their keys and values"));
-                }
-                for layer in &mut config.layers[first_shared..] {
-                    let local = layer.window > 0;
-                    layer.kv_source = Some(first_shared - if local { 2 } else { 1 });
-                }
-            }
-            "lfm2" | "lfm2moe" | "lfm3" => {
-                config.conv_kernel = meta.required("shortconv.l_cache")?;
-                for layer in &mut config.layers {
-                    if layer.n_head_kv == 0 {
-                        layer.mixer = Mixer::ShortConv;
-                        layer.n_head = 0;
-                        layer.rope_dims = 0;
-                        layer.rope_factors = false;
-                    }
-                }
-                if arch == "lfm3" {
-                    for (layer, local) in config
-                        .layers
-                        .iter_mut()
-                        .zip(meta.window_pattern(n_layer, 0))
-                    {
-                        if local && layer.mixer == Mixer::Attention {
-                            make_local(layer);
-                        }
-                    }
-                } else if window > 0 {
-                    // LFM2 can window every attention layer.
-                    for layer in &mut config.layers {
-                        if layer.mixer == Mixer::Attention {
-                            layer.window = window;
-                        }
-                    }
-                }
-            }
-            // Every RWKV block mixes time with a recurrent state and
-            // normalizes with layer norms.
-            "rwkv6" | "rwkv7" => {
-                let head_size = rwkv_head_size;
-                if head_size == 0 || n_embd % head_size != 0 || head_size > 1024 {
-                    return Err(Error::format(format!(
-                        "RWKV heads of {head_size} do not fit a width of {n_embd}"
-                    )));
-                }
-                config.rwkv = Some(Rwkv {
-                    head_size,
-                    rescale_every: meta.usize("rescale_every_n_layers").unwrap_or(0),
-                });
-                config.layer_norm = true;
-                config.norm_eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(1e-5);
-                let mixer = if arch == "rwkv6" {
-                    Mixer::Rwkv6
-                } else {
-                    Mixer::Rwkv7
-                };
-                for layer in &mut config.layers {
-                    layer.mixer = mixer;
-                    layer.n_head = 0;
-                    layer.n_head_kv = 0;
-                    layer.rope_dims = 0;
-                    layer.rope_factors = false;
-                }
-            }
-            // DeepSeek-MoE: a Llama with experts. llama.cpp weighs them by a
-            // softmax and never normalizes, whatever the file says.
-            "deepseek" => {
-                config.rope = Rope::Pairs;
-                if let Some(routing) = &mut config.routing {
-                    routing.gating = Gating::Softmax;
-                    routing.normalize = false;
-                }
-            }
-            // DeepSeek V2 and V3, and the models converted to their shape:
-            // latent attention, rotated in pairs, and experts.
-            "deepseek2" => {
-                config.rope = Rope::Pairs;
-                let mla = meta.mla(rope_dims)?;
-                let (rotary, score_scale) = meta.deepseek2_scales(
-                    1.0 / rope_scale,
-                    mla.nope_dims + rope_dims,
-                    config.rope_attn_factor,
-                    config.yarn.is_some(),
-                );
-                if let Some(yarn) = &mut config.yarn {
-                    yarn.attn_factor = rotary;
-                }
-                for layer in &mut config.layers {
-                    layer.n_head_kv = 1;
-                    layer.head_dim = rope_dims + mla.kv_rank;
-                    layer.attention_scale = score_scale;
-                }
-                config.mla = Some(mla);
-                // Files without a gating function weigh experts by a
-                // softmax, except GLM 4.7 Lite, which llama.cpp knows by
-                // its shape.
-                let unnamed = matches!(meta.usize("expert_gating_func"), None | Some(0));
-                if unnamed && matches!(n_layer, 47 | 48) && n_vocab == 154880 {
-                    if let Some(routing) = &mut config.routing {
-                        routing.gating = Gating::Sigmoid;
-                    }
-                }
-            }
-            // Inkling 2 and Inkling 2 Mini. Positions come from a learned
-            // bias on distances, not rotation. The experts are weighed by
-            // sigmoids and normalized, which llama.cpp hard-codes for these
-            // models rather than reading it from the file.
-            "inkling2" | "inkling2_loop" => {
-                let inkling = meta.inkling(n_vocab, n_layer, arch == "inkling2_loop")?;
-                let beta = meta.f32("activation.situ_beta").unwrap_or(0.0);
-                let linear = meta.f32("activation.situ_linear_beta").unwrap_or(0.0);
-                if !(beta.is_finite() && beta > 0.0 && linear.is_finite() && linear >= 0.0) {
-                    return Err(Error::format("Inkling: invalid SiTU activation settings"));
-                }
-                config.activation = Activation::Situ { beta, linear };
-                config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
-                if window == 0 {
-                    return Err(Error::format("Inkling: missing attention window"));
-                }
-                for (layer, local) in config
-                    .layers
-                    .iter_mut()
-                    .zip(meta.window_pattern(n_layer, 0))
-                {
-                    layer.rope_dims = 0;
-                    layer.rope_factors = false;
-                    if local {
-                        layer.window = window;
-                    }
-                }
-                let routing = config
-                    .routing
-                    .as_mut()
-                    .ok_or_else(|| Error::format("Inkling without experts"))?;
-                routing.gating = Gating::Sigmoid;
-                routing.normalize = true;
-                config.inkling = Some(inkling);
-            }
-            _ => unreachable!("architecture was checked above"),
-        }
+        arch::apply(&mut config, &settings)?;
         config.check()?;
         Ok(config)
     }
@@ -1004,769 +759,5 @@ impl Config {
     }
 }
 
-/// Reads metadata keys under the architecture's prefix.
-struct Meta<'a> {
-    file: &'a Gguf,
-    arch: &'a str,
-}
-
-impl Meta<'_> {
-    fn key(&self, suffix: &str) -> String {
-        format!("{}.{suffix}", self.arch)
-    }
-
-    fn usize(&self, suffix: &str) -> Option<usize> {
-        self.file.get_usize(&self.key(suffix))
-    }
-
-    fn f32(&self, suffix: &str) -> Option<f32> {
-        self.file.get_f32(&self.key(suffix))
-    }
-
-    /// Inkling's settings, checked as llama.cpp checks them. `looped` reads
-    /// the loop of Inkling 2 Mini.
-    fn inkling(&self, n_vocab: usize, n_layer: usize, looped: bool) -> Result<Inkling> {
-        let bad = |what: &str| Error::format(format!("Inkling: invalid {what}"));
-        let positive = |suffix: &str| {
-            self.f32(suffix)
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .ok_or_else(|| bad(suffix))
-        };
-        let inkling = Inkling {
-            rel_len: self.required("attention.relative_length")?,
-            rel_extent: self.required("attention.relative_extent")?,
-            qk_clip: positive("attention.qk_clip")?,
-            rel_clip: positive("attention.relative_clip")?,
-            log_floor: self.required("attention.log_scale_floor")? as f32,
-            log_alpha: self
-                .f32("attention.log_scale_alpha")
-                .filter(|alpha| alpha.is_finite() && *alpha >= 0.0)
-                .ok_or_else(|| bad("logarithmic scale"))?,
-            block: self.required("attn_res.block_size")?,
-            conv_taps: self.required("shortconv.l_cache")?,
-            n_vocab_padded: self.required("vocab_size")?,
-            looped: None,
-        };
-        // The bias table and the convolutions are read into memory, so
-        // their sizes are bounded.
-        if inkling.rel_len > 1024 || inkling.rel_extent > 1 << 20 {
-            return Err(bad("relative-position bias size"));
-        }
-        if !(2..=64).contains(&inkling.conv_taps) {
-            return Err(bad("convolution width"));
-        }
-        let unpadded = self.usize("vocab_size_unpadded").unwrap_or(0);
-        if unpadded != n_vocab || n_vocab > inkling.n_vocab_padded {
-            return Err(bad(
-                "vocabulary size: the tokenizer must have the unpadded size",
-            ));
-        }
-        if !looped {
-            return Ok(inkling);
-        }
-        if self
-            .file
-            .get_bool(&self.key("loop.varying"))
-            .unwrap_or(false)
-        {
-            return Err(Error::unsupported("Inkling loops of varying length"));
-        }
-        let lp = Loop {
-            start: self.required("loop.start")?,
-            end: self.required("loop.end")?,
-            passes: self.required("loop.count")?,
-            rank: self.required("loop.gate_rank")?,
-        };
-        let block = inkling.block;
-        if lp.passes < 2
-            || lp.passes > 64
-            || lp.start >= lp.end
-            || lp.end > n_layer
-            || lp.start % block != 0
-            || lp.end % block != 0
-        {
-            return Err(bad("loop"));
-        }
-        Ok(Inkling {
-            looped: Some(lp),
-            ..inkling
-        })
-    }
-
-    fn required(&self, suffix: &str) -> Result<usize> {
-        self.usize(suffix)
-            .filter(|&value| value > 0)
-            .ok_or_else(|| {
-                Error::format(format!("missing or invalid metadata: {}", self.key(suffix)))
-            })
-    }
-
-    /// A number that is either one value for every layer, or an array with
-    /// one value per layer.
-    fn per_layer(&self, suffix: &str, n_layer: usize) -> Result<Vec<usize>> {
-        let key = self.key(suffix);
-        if let Some(array) = self.file.get_array(&key) {
-            if array.len() < n_layer {
-                return Err(Error::format(format!("{key} has fewer values than layers")));
-            }
-            return (0..n_layer)
-                .map(|layer| {
-                    array
-                        .number(layer)
-                        .filter(|value| *value >= 0.0 && *value <= u32::MAX as f64)
-                        .map(|value| value as usize)
-                        .ok_or_else(|| Error::format(format!("{key} holds a bad value")))
-                })
-                .collect();
-        }
-        self.file
-            .get_usize(&key)
-            .map(|value| vec![value; n_layer])
-            .ok_or_else(|| Error::format(format!("missing or invalid metadata: {key}")))
-    }
-
-    /// Which layers use the sliding window. The file holds one flag per
-    /// layer, or a period: in every run of `period` layers, all but the last
-    /// are windowed. `default_period` applies when it holds neither, and
-    /// zero then means no layer is windowed.
-    fn window_pattern(&self, n_layer: usize, default_period: usize) -> Vec<bool> {
-        let key = self.key("attention.sliding_window_pattern");
-        if let Some(flags) = self.file.get_array(&key) {
-            return (0..n_layer)
-                .map(|layer| flags.number(layer).unwrap_or(0.0) != 0.0)
-                .collect();
-        }
-        match self.file.get_usize(&key).unwrap_or(default_period) {
-            0 => vec![false; n_layer],
-            period => (0..n_layer)
-                .map(|layer| layer % period < period - 1)
-                .collect(),
-        }
-    }
-
-    /// The expert settings, when the model has experts. The defaults are
-    /// those of each architecture in llama.cpp.
-    fn routing(&self) -> Result<Option<Routing>> {
-        let count = self.usize("expert_count").unwrap_or(0);
-        if count == 0 {
-            return Ok(None);
-        }
-        let used = self.required("expert_used_count")?;
-        let gating = match self.usize("expert_gating_func") {
-            None | Some(0) | Some(1) => Gating::Softmax,
-            Some(2) => Gating::Sigmoid,
-            Some(3) => Gating::SoftmaxChosen,
-            Some(other) => {
-                return Err(Error::unsupported(format!(
-                    "expert gating function {other}"
-                )));
-            }
-        };
-        let normalize = self
-            .file
-            .get_bool(&self.key("expert_weights_norm"))
-            .unwrap_or(!matches!(
-                self.arch,
-                "qwen2moe" | "olmoe" | "gpt-oss" | "deepseek" | "deepseek2"
-            ));
-        Ok(Some(Routing {
-            count,
-            used,
-            gating,
-            normalize,
-            scale: self
-                .f32("expert_weights_scale")
-                .filter(|&scale| scale != 0.0)
-                .unwrap_or(1.0),
-            groups: self.usize("expert_group_count").unwrap_or(0),
-            groups_used: self.usize("expert_group_used_count").unwrap_or(0),
-        }))
-    }
-
-    /// The latent attention shape of a DeepSeek V2 model. Older files give
-    /// the widths of a key and a value head as `key_length` and
-    /// `value_length`. Newer ones, which store the up-projection in two
-    /// halves, give the cache's widths there and the heads' widths as
-    /// `key_length_mla` and `value_length_mla`.
-    fn mla(&self, rope_dims: usize) -> Result<Mla> {
-        let kv_rank = self.required("attention.kv_lora_rank")?;
-        let (key, value) = match self.usize("attention.key_length_mla") {
-            Some(key) => (key, self.required("attention.value_length_mla")?),
-            None => (
-                self.required("attention.key_length")?,
-                self.required("attention.value_length")?,
-            ),
-        };
-        let mla = Mla {
-            kv_rank,
-            nope_dims: key.saturating_sub(rope_dims),
-            value_dims: value,
-        };
-        let sizes = [mla.kv_rank, mla.nope_dims, mla.value_dims];
-        if sizes.iter().any(|&size| size == 0 || size > 1 << 16) {
-            return Err(Error::format(format!(
-                "latent attention of rank {kv_rank} with keys of {key} and values of {value}"
-            )));
-        }
-        Ok(mla)
-    }
-
-    /// DeepSeek V2's YaRN corrections, made as llama.cpp makes them.
-    /// Returns YaRN's factor on rotated values and the scale on attention
-    /// scores.
-    ///
-    /// The file's `yarn_log_multiplier` is a tenth of the model's
-    /// `mscale_all_dim`. `llama-context.cpp` picks a rotary factor that
-    /// cancels the magnitude YaRN adds to rotated values, for DeepSeek V2
-    /// and V3 entirely. `deepseek2.cpp` takes that factor back out and puts
-    /// `mscale` on both sides of the query-key product instead, as the
-    /// square in the score scale. `stretch` is the YaRN or linear factor,
-    /// one for none, and `key_width` the width of a key head.
-    fn deepseek2_scales(
-        &self,
-        stretch: f32,
-        key_width: usize,
-        rope_attn_factor: f32,
-        yarn: bool,
-    ) -> (f32, f32) {
-        let log_mul = self
-            .f32("rope.scaling.yarn_log_multiplier")
-            .map_or(0.0, |tenth| tenth / 0.1);
-        // The magnitude YaRN gives to a stretch of `scale`.
-        let magnitude = |scale: f32, mscale: f32| {
-            if scale <= 1.0 {
-                1.0
-            } else {
-                0.1 * mscale * scale.ln() + 1.0
-            }
-        };
-        let rotary = if yarn {
-            let ratio = if log_mul != 0.0 {
-                // llama.cpp reads DeepSeek V2's `mscale` as equal to its
-                // `mscale_all_dim`, unless that is one.
-                let mscale = if log_mul != 1.0 { log_mul } else { 1.0 };
-                magnitude(stretch, mscale) / magnitude(stretch, log_mul)
-            } else {
-                magnitude(stretch, 1.0)
-            };
-            ratio * (1.0 / (1.0 + 0.1 * stretch.ln()))
-        } else {
-            1.0
-        };
-        let original = rotary * rope_attn_factor * (1.0 + 0.1 * stretch.ln());
-        let mscale = original * (1.0 + 0.1 * log_mul * stretch.ln());
-        (rotary, mscale * mscale / (key_width as f32).sqrt())
-    }
-
-    /// The shape of the model's Mamba blocks, checked so that the buffers
-    /// and loops of the forward pass can rely on it.
-    fn ssm(&self, mamba2: bool) -> Result<Ssm> {
-        let ssm = Ssm {
-            mamba2,
-            inner: self.required("ssm.inner_size")?,
-            state: self.required("ssm.state_size")?,
-            conv_kernel: self.required("ssm.conv_kernel")?,
-            dt_rank: self.required("ssm.time_step_rank")?,
-            groups: if mamba2 {
-                self.required("ssm.group_count")?
-            } else {
-                1
-            },
-            dt_b_c_norm: self
-                .file
-                .get_bool(&self.key("ssm.dt_b_c_rms"))
-                .unwrap_or(false),
-        };
-        let heads = ssm.heads();
-        let fits = ssm.inner <= 1 << 16
-            && ssm.state <= 1 << 12
-            && ssm.inner * ssm.state <= 1 << 24
-            && ssm.conv_kernel <= 64
-            && ssm.dt_rank <= ssm.inner
-            && ssm.inner % heads == 0
-            && heads % ssm.groups == 0;
-        if !fits {
-            return Err(Error::format(format!(
-                "a Mamba block of {} channels with a state of {}, a convolution of {}, \
-                 {} heads and {} groups",
-                ssm.inner, ssm.state, ssm.conv_kernel, heads, ssm.groups
-            )));
-        }
-        Ok(ssm)
-    }
-
-    /// The rotary scaling type the file names, linear by default.
-    fn rope_scaling(&self) -> &str {
-        self.file
-            .get_str(&self.key("rope.scaling.type"))
-            .unwrap_or("linear")
-    }
-
-    /// YaRN's settings, when the file asks for it. `n_ctx_train` is the
-    /// original context when the file does not give one.
-    fn yarn(&self, n_ctx_train: usize) -> Option<Yarn> {
-        (self.rope_scaling() == "yarn").then(|| Yarn {
-            original_context: self
-                .usize("rope.scaling.original_context_length")
-                .unwrap_or(n_ctx_train),
-            beta_fast: self.f32("rope.scaling.yarn_beta_fast").unwrap_or(32.0),
-            beta_slow: self.f32("rope.scaling.yarn_beta_slow").unwrap_or(1.0),
-            attn_factor: 1.0,
-        })
-    }
-
-    /// The position scaling, as a multiplier on rotary angles. YaRN scales
-    /// angles too, and adds a ramp that `yarn` describes.
-    fn rope_scale(&self) -> Result<f32> {
-        match self.rope_scaling() {
-            "none" | "linear" | "yarn" => {
-                let factor = self
-                    .f32("rope.scaling.factor")
-                    .or_else(|| self.f32("rope.scale_linear"))
-                    .unwrap_or(0.0);
-                Ok(if factor != 0.0 { 1.0 / factor } else { 1.0 })
-            }
-            other => Err(Error::unsupported(format!(
-                "rotary position scaling '{other}'"
-            ))),
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gguf::testing::Builder;
-
-    fn base(arch: &str) -> Builder {
-        with_kv_heads(arch, 4)
-    }
-
-    fn with_kv_heads(arch: &str, kv_heads: u32) -> Builder {
-        let mut builder = Builder::new();
-        builder
-            .string("general.architecture", arch)
-            .u32(&format!("{arch}.context_length"), 2048)
-            .u32(&format!("{arch}.embedding_length"), 64)
-            .u32(&format!("{arch}.block_count"), 12)
-            .u32(&format!("{arch}.attention.head_count"), 8)
-            .u32(&format!("{arch}.attention.head_count_kv"), kv_heads);
-        builder
-    }
-
-    fn config(builder: &Builder) -> Result<Config> {
-        Config::from_gguf(&Gguf::from_bytes(builder.build()).unwrap(), 100)
-    }
-
-    #[test]
-    fn llama_defaults() {
-        let c = config(&base("llama")).unwrap();
-        let layer = &c.layers[0];
-        assert_eq!(
-            (
-                c.n_embd,
-                c.n_layer,
-                layer.n_head,
-                layer.n_head_kv,
-                layer.head_dim
-            ),
-            (64, 12, 8, 4, 8)
-        );
-        assert_eq!((layer.q_dim(), layer.kv_dim()), (64, 32));
-        assert_eq!(c.rope, Rope::Pairs);
-        assert_eq!(c.activation, Activation::Silu);
-        assert_eq!(layer.rope_base, 10000.0);
-        assert!((layer.attention_scale - 1.0 / 8f32.sqrt()).abs() < 1e-7);
-        assert!(
-            c.layers
-                .iter()
-                .all(|layer| layer.window == 0 && layer.owns_kv())
-        );
-        assert_eq!(c.mixers(), (12, 0));
-    }
-
-    #[test]
-    fn qwen_rotates_halves() {
-        assert_eq!(config(&base("qwen2")).unwrap().rope, Rope::Halves);
-        assert_eq!(config(&base("qwen3")).unwrap().rope, Rope::Halves);
-    }
-
-    #[test]
-    fn gemma3_switches() {
-        let mut builder = base("gemma3");
-        builder
-            .u32("gemma3.attention.sliding_window", 512)
-            .f32("gemma3.rope.freq_base", 1e6);
-        let c = config(&builder).unwrap();
-        assert_eq!(c.activation, Activation::Gelu);
-        assert_eq!(c.embedding_scale, 8.0);
-        // Every sixth layer sees the whole context, with the global base.
-        for (index, layer) in c.layers.iter().enumerate() {
-            let local = index % 6 != 5;
-            assert_eq!(layer.window, if local { 512 } else { 0 });
-            assert_eq!(layer.rope_base, if local { 10000.0 } else { 1e6 });
-        }
-    }
-
-    #[test]
-    fn the_largest_gemmas_scale_every_layer_alike() {
-        for (arch, n_layer) in [("gemma3", 62), ("gemma2", 46)] {
-            let mut builder = Builder::new();
-            builder
-                .string("general.architecture", arch)
-                .u32(&format!("{arch}.context_length"), 2048)
-                .u32(&format!("{arch}.embedding_length"), 96)
-                .u32(&format!("{arch}.block_count"), n_layer)
-                .u32(&format!("{arch}.attention.head_count"), 4)
-                .u32(&format!("{arch}.attention.head_count_kv"), 2)
-                .u32(&format!("{arch}.attention.key_length"), 32)
-                .u32(&format!("{arch}.attention.sliding_window"), 64);
-            let c = config(&builder).unwrap();
-            // The nominal head width is 96 / 4 = 24, not the stored 32.
-            let scale = 1.0 / 24f32.sqrt();
-            assert!(
-                c.layers.iter().all(|layer| layer.attention_scale == scale),
-                "{arch}"
-            );
-            assert!(c.layers.iter().any(|layer| layer.window > 0), "{arch}");
-        }
-    }
-
-    #[test]
-    fn lfm_models_mix_convolution_and_attention() {
-        let mut builder = Builder::new();
-        builder
-            .string("general.architecture", "lfm2")
-            .u32("lfm2.context_length", 2048)
-            .u32("lfm2.embedding_length", 64)
-            .u32("lfm2.block_count", 4)
-            .u32("lfm2.attention.head_count", 8)
-            .i32s("lfm2.attention.head_count_kv", &[0, 0, 4, 0])
-            .u32("lfm2.shortconv.l_cache", 3);
-        let c = config(&builder).unwrap();
-        let mixers: Vec<Mixer> = c.layers.iter().map(|layer| layer.mixer).collect();
-        use Mixer::*;
-        assert_eq!(mixers, [ShortConv, ShortConv, Attention, ShortConv]);
-        assert_eq!((c.conv_kernel, c.mixers()), (3, (1, 3)));
-    }
-
-    /// A Mamba model's metadata, with the shape of its blocks: `[inner,
-    /// state, time step rank or heads, groups]`, and `heads` of attention.
-    fn mamba(arch: &str, shape: [u32; 4], heads: u32) -> Builder {
-        let key = |suffix: &str| format!("{arch}.{suffix}");
-        let mut builder = Builder::new();
-        builder
-            .string("general.architecture", arch)
-            .u32(&key("context_length"), 2048)
-            .u32(&key("embedding_length"), 64)
-            .u32(&key("block_count"), 3)
-            .u32(&key("attention.head_count"), heads)
-            .u32(&key("ssm.conv_kernel"), 4)
-            .u32(&key("ssm.inner_size"), shape[0])
-            .u32(&key("ssm.state_size"), shape[1])
-            .u32(&key("ssm.time_step_rank"), shape[2])
-            .u32(&key("ssm.group_count"), shape[3]);
-        builder
-    }
-
-    #[test]
-    fn mamba_blocks_have_their_shape() {
-        let c = config(&mamba("mamba2", [128, 16, 8, 2], 0)).unwrap();
-        let ssm = Ssm {
-            mamba2: true,
-            inner: 128,
-            state: 16,
-            conv_kernel: 4,
-            dt_rank: 8,
-            groups: 2,
-            dt_b_c_norm: false,
-        };
-        assert!(
-            c.layers
-                .iter()
-                .all(|layer| layer.mixer == Mixer::Mamba(ssm))
-        );
-        // B and C of each group go through the convolution with the signal.
-        assert_eq!(
-            (ssm.heads(), ssm.conv_channels(), ssm.state_floats()),
-            (8, 192, 3 * 192 + 128 * 16)
-        );
-        // Mamba 1 makes every channel a head, and ignores groups.
-        let mut builder = mamba("mamba", [128, 16, 4, 3], 0);
-        builder.bool("mamba.ssm.dt_b_c_rms", true);
-        let Mixer::Mamba(ssm) = config(&builder).unwrap().layers[0].mixer else {
-            panic!("a Mamba block");
-        };
-        assert_eq!((ssm.heads(), ssm.groups, ssm.dt_b_c_norm), (128, 1, true));
-        assert_eq!(ssm.state_floats(), 3 * 128 + 128 * 16);
-
-        // Heads must split the channels, and groups the heads.
-        for shape in [
-            [128, 16, 7, 1],
-            [128, 16, 8, 3],
-            [128, 0, 8, 1],
-            [1 << 20, 16, 8, 1],
-        ] {
-            assert!(config(&mamba("mamba2", shape, 0)).is_err(), "{shape:?}");
-        }
-    }
-
-    #[test]
-    fn granite_hybrids_mix_mamba_and_attention() {
-        let mut builder = mamba("granitehybrid", [128, 16, 8, 1], 8);
-        builder
-            .i32s("granitehybrid.attention.head_count_kv", &[0, 4, 0])
-            .bool("granitehybrid.rope.scaling.finetuned", false)
-            .f32("granitehybrid.residual_scale", 0.25);
-        let c = config(&builder).unwrap();
-        assert!(matches!(c.layers[0].mixer, Mixer::Mamba(ssm) if ssm.mamba2));
-        assert!(matches!(c.layers[2].mixer, Mixer::Mamba(_)));
-        // The attention block does not rotate, as the file asks.
-        let attention = &c.layers[1];
-        assert_eq!(attention.mixer, Mixer::Attention);
-        assert_eq!((attention.n_head_kv, attention.rope_dims), (4, 0));
-        assert_eq!((c.rope, c.residual_scale), (Rope::Pairs, 0.25));
-    }
-
-    #[test]
-    fn rwkv_heads_come_from_the_head_size() {
-        let rwkv = |head_size: u32| {
-            let mut builder = Builder::new();
-            builder
-                .string("general.architecture", "rwkv7")
-                .u32("rwkv7.context_length", 1 << 20)
-                .u32("rwkv7.embedding_length", 64)
-                .u32("rwkv7.block_count", 3)
-                .u32("rwkv7.attention.head_count", 0)
-                .u32("rwkv7.wkv.head_size", head_size)
-                .f32("rwkv7.attention.layer_norm_epsilon", 1e-4);
-            config(&builder)
-        };
-        let c = rwkv(16).unwrap();
-        assert_eq!(c.rwkv.map(|rwkv| rwkv.head_size), Some(16));
-        assert!(c.layers.iter().all(|layer| layer.mixer == Mixer::Rwkv7));
-        assert_eq!((c.max_q_dim(), c.max_kv_dim(), c.mixers()), (0, 0, (0, 0)));
-        assert_eq!(c.norm_eps, 1e-4);
-        assert!(c.attention().is_none());
-        // Heads must divide the width.
-        assert!(rwkv(24).is_err());
-    }
-
-    #[test]
-    fn gemma4_layers_differ_by_kind_and_share_caches() {
-        let mut builder = Builder::new();
-        builder
-            .string("general.architecture", "gemma4")
-            .u32("gemma4.context_length", 2048)
-            .u32("gemma4.embedding_length", 64)
-            .u32("gemma4.block_count", 6)
-            .u32("gemma4.attention.head_count", 4)
-            .u32("gemma4.attention.head_count_kv", 1)
-            .u32("gemma4.attention.key_length", 32)
-            .u32("gemma4.attention.key_length_swa", 16)
-            .u32("gemma4.attention.sliding_window", 8)
-            .u32("gemma4.attention.shared_kv_layers", 2)
-            .bools(
-                "gemma4.attention.sliding_window_pattern",
-                &[true, false, true, false, true, false],
-            )
-            .i32s("gemma4.feed_forward_length", &[32, 32, 32, 64, 64, 64]);
-        let c = config(&builder).unwrap();
-        let heads: Vec<usize> = c.layers.iter().map(|layer| layer.head_dim).collect();
-        assert_eq!(heads, [16, 32, 16, 32, 16, 32]);
-        let sources: Vec<Option<usize>> = c.layers.iter().map(|layer| layer.kv_source).collect();
-        // Layers 4 and 5 read layers 2 and 3, the last of their kinds.
-        assert_eq!(sources, [None, None, None, None, Some(2), Some(3)]);
-        assert_eq!(c.layers[5].n_ff, 64);
-        assert!(c.value_norm && c.layers.iter().all(|layer| layer.attention_scale == 1.0));
-    }
-
-    #[test]
-    fn unsupported_models_are_named() {
-        let error = config(&base("bloom")).unwrap_err().to_string();
-        assert!(
-            error.contains("bloom") && error.contains("qwen2"),
-            "{error}"
-        );
-
-        let mut builder = base("llama");
-        builder.u32("llama.expert_count", 8);
-        assert!(config(&builder).is_err(), "experts need a used count");
-        builder.u32("llama.expert_used_count", 9);
-        assert!(config(&builder).is_err(), "more used than there are");
-
-        let mut builder = base("llama");
-        builder.string("llama.rope.scaling.type", "dynamic");
-        assert!(config(&builder).is_err());
-    }
-
-    #[test]
-    fn inconsistent_shapes_are_rejected() {
-        let mut builder = Builder::new();
-        builder
-            .string("general.architecture", "llama")
-            .u32("llama.context_length", 8);
-        assert!(config(&builder).is_err());
-
-        assert!(config(&with_kv_heads("llama", 3)).is_err());
-
-        let mut builder = base("llama");
-        builder.u32("llama.attention.key_length", 7);
-        assert!(config(&builder).is_err());
-
-        let mut builder = base("llama");
-        builder.u32("llama.rope.dimension_count", 12);
-        assert!(config(&builder).is_err());
-    }
-
-    #[test]
-    fn linear_position_scaling_is_applied() {
-        let mut builder = base("llama");
-        builder.f32("llama.rope.scaling.factor", 4.0);
-        assert_eq!(config(&builder).unwrap().layers[0].rope_scale, 0.25);
-        assert_eq!(config(&builder).unwrap().yarn, None);
-    }
-
-    /// DeepSeek V2 Lite's metadata. `newer` states the widths as files with
-    /// a split up-projection do, and `yarn` adds the model's YaRN.
-    fn deepseek2_lite(newer: bool, yarn: bool) -> Builder {
-        let mut builder = Builder::new();
-        builder
-            .string("general.architecture", "deepseek2")
-            .u32("deepseek2.context_length", 163840)
-            .u32("deepseek2.embedding_length", 2048)
-            .u32("deepseek2.block_count", 27)
-            .u32("deepseek2.feed_forward_length", 10944)
-            .u32("deepseek2.attention.head_count", 16)
-            .u32("deepseek2.attention.kv_lora_rank", 512)
-            .u32("deepseek2.rope.dimension_count", 64)
-            .u32("deepseek2.expert_count", 64)
-            .u32("deepseek2.expert_used_count", 6);
-        if newer {
-            builder
-                .u32("deepseek2.attention.head_count_kv", 1)
-                .u32("deepseek2.attention.key_length", 576)
-                .u32("deepseek2.attention.value_length", 512)
-                .u32("deepseek2.attention.key_length_mla", 192)
-                .u32("deepseek2.attention.value_length_mla", 192);
-        } else {
-            builder
-                .u32("deepseek2.attention.head_count_kv", 16)
-                .u32("deepseek2.attention.key_length", 192)
-                .u32("deepseek2.attention.value_length", 128);
-        }
-        if yarn {
-            builder
-                .string("deepseek2.rope.scaling.type", "yarn")
-                .f32("deepseek2.rope.scaling.factor", 40.0)
-                .u32("deepseek2.rope.scaling.original_context_length", 4096)
-                .f32("deepseek2.rope.scaling.yarn_log_multiplier", 0.0707);
-        }
-        builder
-    }
-
-    #[test]
-    fn deepseek2_attends_through_a_latent() {
-        let c = config(&deepseek2_lite(false, true)).unwrap();
-        let mla = c.mla.unwrap();
-        assert_eq!(
-            (mla.kv_rank, mla.nope_dims, mla.value_dims),
-            (512, 128, 128)
-        );
-        let layer = &c.layers[0];
-        assert_eq!(
-            (layer.n_head, layer.n_head_kv, layer.head_dim),
-            (16, 1, 576)
-        );
-        assert_eq!((layer.rope_dims, c.rope), (64, Rope::Pairs));
-        // llama.cpp's numbers for this model: YaRN's magnitude on rotated
-        // values is canceled, and the scores take mscale twice.
-        let stretch = 40f64.ln();
-        let mscale = 1.0 + 0.1 * 0.707 * stretch;
-        let expected = mscale * mscale / 192f64.sqrt();
-        assert!((layer.attention_scale as f64 - expected).abs() < 1e-6);
-        let rotary = c.yarn.unwrap().attn_factor as f64;
-        assert!((rotary * (1.0 + 0.1 * stretch) - 1.0).abs() < 1e-6);
-        // Experts are weighed by a softmax and not normalized by default.
-        let routing = c.routing.unwrap();
-        assert_eq!(
-            (routing.gating, routing.normalize, routing.groups),
-            (Gating::Softmax, false, 0)
-        );
-    }
-
-    #[test]
-    fn newer_deepseek2_files_give_the_cache_widths() {
-        // The split up-projection's files, V3's routing and no YaRN.
-        let groups = |count: u32, used: u32| {
-            let mut builder = deepseek2_lite(true, false);
-            builder
-                .u32("deepseek2.expert_gating_func", 2)
-                .bool("deepseek2.expert_weights_norm", true)
-                .u32("deepseek2.expert_group_count", count)
-                .u32("deepseek2.expert_group_used_count", used);
-            config(&builder)
-        };
-        let c = groups(8, 3).unwrap();
-        let mla = c.mla.unwrap();
-        assert_eq!(
-            (mla.kv_rank, mla.nope_dims, mla.value_dims),
-            (512, 128, 192)
-        );
-        assert_eq!(c.layers[0].head_dim, 576);
-        assert!((c.layers[0].attention_scale - 1.0 / 192f32.sqrt()).abs() < 1e-7);
-        let routing = c.routing.unwrap();
-        assert_eq!((routing.gating, routing.normalize), (Gating::Sigmoid, true));
-        assert_eq!((routing.groups, routing.groups_used), (8, 3));
-
-        // Groups must divide the experts and hold enough of them.
-        assert!(groups(5, 3).is_err());
-        assert!(groups(8, 0).is_err());
-        assert!(groups(32, 1).is_err(), "two experts cannot give six");
-        assert!(groups(32, 3).is_ok());
-    }
-
-    #[test]
-    fn prediction_blocks_are_not_layers() {
-        let with = |blocks: u32| {
-            let mut builder = deepseek2_lite(false, true);
-            builder.u32("deepseek2.nextn_predict_layers", blocks);
-            config(&builder)
-        };
-        assert_eq!(with(1).unwrap().n_layer, 26);
-        assert!(with(27).is_err());
-    }
-
-    #[test]
-    fn deepseek_moe_neither_normalizes_nor_uses_a_sigmoid() {
-        let mut builder = base("deepseek");
-        builder
-            .u32("deepseek.expert_count", 8)
-            .u32("deepseek.expert_used_count", 2)
-            .u32("deepseek.expert_gating_func", 2)
-            .bool("deepseek.expert_weights_norm", true);
-        let c = config(&builder).unwrap();
-        let routing = c.routing.unwrap();
-        assert_eq!(
-            (routing.gating, routing.normalize),
-            (Gating::Softmax, false)
-        );
-        assert_eq!((c.rope, c.mla), (Rope::Pairs, None));
-    }
-
-    #[test]
-    fn yarn_settings_are_read() {
-        let mut builder = base("llama");
-        builder
-            .string("llama.rope.scaling.type", "yarn")
-            .f32("llama.rope.scaling.factor", 4.0)
-            .f32("llama.rope.scaling.yarn_beta_fast", 16.0);
-        let c = config(&builder).unwrap();
-        assert_eq!(c.layers[0].rope_scale, 0.25);
-        let yarn = c.yarn.unwrap();
-        assert_eq!(yarn.original_context, c.n_ctx_train);
-        assert_eq!((yarn.beta_fast, yarn.beta_slow), (16.0, 1.0));
-        builder.u32("llama.rope.scaling.original_context_length", 64);
-        assert_eq!(config(&builder).unwrap().yarn.unwrap().original_context, 64);
-    }
-}
+mod tests;

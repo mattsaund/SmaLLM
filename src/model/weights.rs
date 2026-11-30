@@ -45,6 +45,15 @@ pub struct Linear {
     pub bias: Option<Vec<f32>>,
 }
 
+/// The learned part of a norm. Either may be missing.
+#[derive(Default)]
+pub struct Norm {
+    /// One factor per channel. Empty for none.
+    pub gain: Vec<f32>,
+    /// Added after it. Empty for none.
+    pub bias: Vec<f32>,
+}
+
 /// The weights of an attention block.
 pub struct AttentionWeights {
     pub q: Linear,
@@ -338,8 +347,6 @@ pub struct Plain {
 /// `value(relu(key(x))^2)`. Its inputs move toward the previous token's, as
 /// in the time mixing.
 pub struct ChannelMix {
-    /// The bias of the norm before it, which makes it a layer norm.
-    pub norm_bias: Vec<f32>,
     /// How far the key's input moves toward the previous token.
     pub lerp_k: Vec<f32>,
     pub key: Linear,
@@ -362,14 +369,15 @@ pub enum FeedForward {
 
 /// The weights of one block.
 pub struct Layer {
-    pub attn_norm: Vec<f32>,
-    /// The bias of a LayerNorm (Phi-2).
-    pub attn_norm_bias: Option<Vec<f32>>,
+    /// The norm of what the mixer reads. `None` in models that normalize
+    /// only what it puts out.
+    pub attn_norm: Option<Norm>,
     pub mixer: MixerWeights,
     /// Normalization of the mixer's output, when the model has it.
     pub attn_post_norm: Option<Vec<f32>>,
-    /// Empty when attention and the feed-forward network share one norm.
-    pub ffn_norm: Vec<f32>,
+    /// The norm of what the feed-forward network reads. `None` when it reads
+    /// what attention reads, or the hidden state as it is.
+    pub ffn_norm: Option<Norm>,
     pub ffn: FeedForward,
     /// Normalization of the feed-forward output, when the model has it.
     pub ffn_post_norm: Option<Vec<f32>>,
@@ -395,9 +403,9 @@ pub struct Weights {
     /// The output projection. The same matrix as `token_embd` when the
     /// model ties them.
     pub output: Linear,
-    pub output_norm: Vec<f32>,
-    /// The bias of a final LayerNorm (Phi-2).
-    pub output_norm_bias: Option<Vec<f32>>,
+    pub output_norm: Norm,
+    /// A learned vector per position, added to the embeddings (GPT-2).
+    pub positions: Option<Matrix>,
     /// Per-frequency divisors for rotary angles, when the model has them.
     pub rope_factors: Option<Vec<f32>>,
     /// The divisors a LongRoPE model uses past its original context. Its
@@ -436,13 +444,13 @@ impl Weights {
         };
         // LFM2 files name the final norm after the embeddings.
         let output_norm = match file.tensor("output_norm.weight") {
-            Some(_) => vector(file, "output_norm.weight", d)?,
-            None => vector(file, "token_embd_norm.weight", d)?,
+            None if config.learned_gains => norm(file, "token_embd_norm", d)?,
+            None => Norm::default(),
+            Some(_) => norm(file, "output_norm", d)?,
         };
-        let output_norm_bias = if config.layer_norm {
-            Some(vector(file, "output_norm.bias", d)?)
-        } else {
-            None
+        let positions = match config.learned_positions {
+            true => Some(matrix(file, "position_embd.weight", config.n_ctx_train, d)?),
+            false => None,
         };
         if config.inkling.is_some() {
             let inkling = super::inkling::bind(file, config)?;
@@ -450,7 +458,7 @@ impl Weights {
                 token_embd,
                 output,
                 output_norm,
-                output_norm_bias,
+                positions,
                 rope_factors: None,
                 rope_factors_long: None,
                 layers: Vec::new(),
@@ -559,6 +567,10 @@ impl Weights {
                         };
                         (q, kv)
                     };
+                    // Norms of queries and keys are RMS norms here.
+                    if config.layer_norm && file.tensor(&name("attn_q_norm.weight")).is_some() {
+                        return Err(Error::unsupported("LayerNorm of queries and keys"));
+                    }
                     MixerWeights::Attention(AttentionWeights {
                         q,
                         kv: if owns_kv { kv } else { None },
@@ -666,35 +678,44 @@ impl Weights {
                 None
             };
 
-            // gpt-oss names its feed-forward norm "post_attention_norm",
-            // which elsewhere normalizes the attention output. RWKV names
-            // the norm before its channel mix after attention. Blocks that run
-            // both halves on one norm (Phi-2), and Mamba blocks without a
-            // feed-forward network, have no norm of it.
-            let (attn_post_norm, ffn_norm) = if config.arch == "gpt-oss" {
-                (None, vector(file, &name("post_attention_norm.weight"), d)?)
-            } else if matches!(ffn, FeedForward::ChannelMix(_)) {
-                (None, vector(file, &name("attn_norm_2.weight"), d)?)
-            } else if config.parallel || bare {
-                (None, Vec::new())
+            // RWKV's layer norms always have biases.
+            if matches!(spec.mixer, Mixer::Rwkv6 | Mixer::Rwkv7) {
+                for part in [config.attn_norm, config.ffn_norm] {
+                    vector(file, &name(&format!("{part}.bias")), d)?;
+                }
+            }
+            // Mamba blocks without a feed-forward network, and blocks that
+            // run both halves side by side on one norm (Phi-2), have no norm
+            // before it. A norm after attention is of its output, unless the
+            // feed-forward norm goes by that name (gpt-oss).
+            let part_norm = |part: &str| -> Result<Norm> {
+                match config.learned_gains {
+                    true => norm(file, &name(part), d),
+                    false => Ok(Norm::default()),
+                }
+            };
+            let ffn_tensor = gains(file, &name(config.ffn_norm));
+            let shares = config.parallel && file.tensor(&ffn_tensor).is_none();
+            let ffn_norm = if bare || shares || !config.pre_norms {
+                None
             } else {
-                (
-                    optional_vector(file, &name("post_attention_norm.weight"), d)?,
-                    vector(file, &name("ffn_norm.weight"), d)?,
-                )
+                Some(part_norm(config.ffn_norm)?)
+            };
+            let attn_post_norm = if config.ffn_norm == "post_attention_norm" {
+                None
+            } else {
+                optional_vector(file, &gains(file, &name("post_attention_norm")), d)?
             };
             layers.push(Layer {
-                attn_norm: vector(file, &name("attn_norm.weight"), d)?,
-                attn_norm_bias: if config.layer_norm {
-                    Some(vector(file, &name("attn_norm.bias"), d)?)
-                } else {
-                    None
+                attn_norm: match config.pre_norms {
+                    true => Some(part_norm(config.attn_norm)?),
+                    false => None,
                 },
                 mixer,
                 attn_post_norm,
                 ffn_norm,
                 ffn,
-                ffn_post_norm: optional_vector(file, &name("post_ffw_norm.weight"), d)?,
+                ffn_post_norm: optional_vector(file, &gains(file, &name("post_ffw_norm")), d)?,
                 per_layer: per_layer_weights,
                 output_scale: optional_vector(file, &name("layer_output_scale.weight"), 1)?
                     .map(|scale| scale[0]),
@@ -704,7 +725,7 @@ impl Weights {
             token_embd,
             output,
             output_norm,
-            output_norm_bias,
+            positions,
             rope_factors,
             rope_factors_long,
             layers,
@@ -727,8 +748,8 @@ impl Weights {
                 rows: token_embd.rows,
                 bias: None,
             },
-            output_norm: Vec::new(),
-            output_norm_bias: None,
+            output_norm: Norm::default(),
+            positions: None,
             rope_factors: None,
             rope_factors_long: None,
             layers: Vec::new(),
@@ -871,7 +892,6 @@ fn channel_mix(file: &Gguf, index: usize, d: usize, mixer: Mixer) -> Result<Chan
         _ => None,
     };
     Ok(ChannelMix {
-        norm_bias: vector(file, &name("attn_norm_2.bias"), d)?,
         lerp_k: vector(file, &name("channel_mix_lerp_k.weight"), d)?,
         value: whole(file, &name("channel_mix_value"), d, key.rows)?,
         key,
@@ -1188,6 +1208,23 @@ pub(super) fn matrix(file: &Gguf, name: &str, rows: usize, cols: usize) -> Resul
         cols,
         offset: tensor.offset,
         row_bytes,
+    })
+}
+
+/// The tensor of a norm's gains: `{name}.weight`, or just `{name}` as the
+/// files of some models have it (PLaMo 3, Falcon-H1).
+fn gains(file: &Gguf, name: &str) -> String {
+    match file.tensor(name) {
+        Some(_) => name.to_string(),
+        None => format!("{name}.weight"),
+    }
+}
+
+/// Reads the norm `{name}.weight`, with `{name}.bias` when there is one.
+fn norm(file: &Gguf, name: &str, len: usize) -> Result<Norm> {
+    Ok(Norm {
+        gain: vector(file, &gains(file, name), len)?,
+        bias: optional_vector(file, &format!("{name}.bias"), len)?.unwrap_or_default(),
     })
 }
 

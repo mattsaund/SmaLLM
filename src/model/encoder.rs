@@ -27,7 +27,7 @@ use crate::tensor::quant::dequantize_row;
 use crate::threads::{ThreadPool, default_batch_threads};
 
 use super::Model;
-use super::config::{Activation, Config, LayerSpec, Mixer, Rope};
+use super::config::{Activation, Config, LayerSpec};
 use super::matmul::{ActScratch, Engine, Target};
 use super::weights::{Linear, Matrix, matrix, vector, whole};
 
@@ -255,49 +255,17 @@ impl Encoder {
         // Only the fields the program shows matter for an encoder: the
         // decoder's forward pass never runs it.
         let layer = LayerSpec {
-            mixer: Mixer::Attention,
-            n_head,
-            n_head_kv: n_head,
-            head_dim,
             rope_dims: if rope_base.is_some() { head_dim } else { 0 },
             rope_base: rope_base.unwrap_or(0.0),
-            rope_scale: 1.0,
             rope_factors: false,
-            window: 0,
-            kv_source: None,
-            attention_scale: 1.0 / (head_dim as f32).sqrt(),
             n_ff,
-            n_ff_expert: 0,
+            ..LayerSpec::plain(n_head, n_head, head_dim)
         };
         let config = Config {
-            arch: arch.to_string(),
-            name: file.get_str("general.name").unwrap_or("").to_string(),
-            n_vocab,
-            n_ctx_train,
-            n_embd: d,
-            n_layer,
-            layers: vec![layer; n_layer],
             norm_eps: eps,
-            rope: Rope::Halves,
             activation: Activation::Gelu,
-            embedding_scale: 1.0,
-            logit_softcap: 0.0,
-            value_norm: false,
-            conv_kernel: 0,
-            per_layer_embd: 0,
-            residual_scale: 1.0,
-            logit_scale: 1.0,
-            attention_softcap: 0.0,
-            rope_attn_factor: 1.0,
-            long_context_after: 0,
-            yarn: None,
             layer_norm: true,
-            parallel: false,
-            ungated: false,
-            routing: None,
-            rwkv: None,
-            mla: None,
-            inkling: None,
+            ..Config::plain(file, arch, n_vocab, n_ctx_train, d, vec![layer; n_layer])
         };
         Ok((config, encoder))
     }

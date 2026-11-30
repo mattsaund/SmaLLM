@@ -64,7 +64,7 @@ use super::recurrent::{self, RecurrentState};
 use super::rwkv::{self, RwkvScratch};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::{
-    AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights,
+    AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights, Norm,
     PerLayerInputs, PerLayerWeights, Plain, Weights,
 };
 use inkling::{Buffers, InklingScratch};
@@ -259,6 +259,7 @@ impl RopeTables {
                 layer.rope_base.to_bits(),
                 layer.rope_scale.to_bits(),
                 factors.is_some(),
+                layer.stretched,
             );
             let index = match settings.iter().position(|seen| *seen == key) {
                 Some(index) => index,
@@ -267,17 +268,22 @@ impl RopeTables {
                     // YaRN scales rotated values up by a tenth of the log of
                     // how far the layer stretches positions, as llama.cpp
                     // does.
-                    let scale = match &config.yarn {
+                    let yarn = config.yarn.as_ref().filter(|_| layer.stretched);
+                    let scale = match yarn {
                         Some(yarn) => {
                             let stretch = 1.0 / layer.rope_scale;
                             yarn.attn_factor * (1.0 + 0.1 * stretch.ln())
                         }
                         None => 1.0,
                     };
+                    let attn_factor = match layer.stretched {
+                        true => config.rope_attn_factor,
+                        false => 1.0,
+                    };
                     kinds.push(RopeKind {
                         dims: layer.rope_dims,
-                        freqs: frequencies(layer, factors, config.yarn.as_ref()),
-                        scale: scale * config.rope_attn_factor,
+                        freqs: frequencies(layer, factors, yarn),
+                        scale: scale * attn_factor,
                         table: Vec::new(),
                     });
                     kinds.len() - 1
@@ -405,31 +411,32 @@ fn rotate(vector: &mut [f32], table: &[f32], rope: Rope) {
     }
 }
 
-/// Normalizes `x` into `out`: LayerNorm when there is a bias, RMS norm
-/// otherwise.
-fn norm(
-    kernels: &Kernels,
-    x: &[f32],
-    weight: &[f32],
-    bias: Option<&[f32]>,
-    eps: f32,
-    out: &mut [f32],
-) {
-    match bias {
-        Some(bias) => layer_norm(x, weight, bias, eps, out),
-        None => rms_norm(kernels, x, weight, eps, out),
+/// Normalizes `x` into `out`, with LayerNorm or RMS norm as the model has
+/// it, and applies what was learned.
+fn normalize(kernels: &Kernels, config: &Config, x: &[f32], norm: &Norm, out: &mut [f32]) {
+    let eps = config.norm_eps;
+    if config.layer_norm {
+        standardize(x, eps, out);
+        for (value, gain) in out.iter_mut().zip(&norm.gain) {
+            *value *= gain;
+        }
+    } else {
+        rms_norm(kernels, x, &norm.gain, eps, out);
+    }
+    for (value, bias) in out.iter_mut().zip(&norm.bias) {
+        *value += bias;
     }
 }
 
-/// LayerNorm: `(x - mean) / sqrt(variance + eps) * weight + bias`. The sums
-/// are taken in double precision, as ggml takes them.
-fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [f32]) {
+/// LayerNorm without its learned part: `(x - mean) / sqrt(variance + eps)`.
+/// The sums are taken in double precision, as ggml takes them.
+fn standardize(x: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len() as f64;
     let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
     let variance = x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
     let scale = 1.0 / (variance + eps as f64).sqrt();
-    for (((out, &v), w), b) in out.iter_mut().zip(x).zip(weight).zip(bias) {
-        *out = ((v as f64 - mean) * scale) as f32 * w + b;
+    for (out, &v) in out.iter_mut().zip(x) {
+        *out = ((v as f64 - mean) * scale) as f32;
     }
 }
 
@@ -655,6 +662,12 @@ impl Session {
         } else {
             config.n_ctx
         };
+        if c.learned_positions && n_ctx > c.n_ctx_train {
+            return Err(Error::invalid(format!(
+                "this model has positions for {} tokens, not {n_ctx}",
+                c.n_ctx_train
+            )));
+        }
         let batch = match config.batch {
             0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS,
             0 => DEFAULT_BATCH,
@@ -1015,14 +1028,31 @@ impl Session {
         let config = model.config();
         let rope = &self.scratch.rope;
         let back = rope.back(discard);
-        let moved = self.kv.shift(keep, discard, |layer, key| {
-            // Inkling's loop has more cache slots than layers, and none of
-            // them rotates.
-            let dims = config.layers.get(layer).map_or(0, |spec| spec.rope_dims);
-            if dims > 0 {
+        // Learned positions are part of what the cache holds, and cannot be
+        // moved.
+        let movable = !config.learned_positions;
+        let moved = movable
+            && self.kv.shift(keep, discard, |layer, key| {
+                // Inkling's loop has more cache slots than layers, and none of
+                // them rotates.
+                let dims = config.layers.get(layer).map_or(0, |spec| spec.rope_dims);
+                if dims == 0 {
+                    return;
+                }
+                // A norm after rotation has gains of its own, which come off
+                // for the rotation.
+                let gains = match &model.weights().layers[layer].mixer {
+                    MixerWeights::Attention(w) if config.norm_after_rotation => w.k_norm.as_deref(),
+                    _ => None,
+                };
+                for (value, gain) in key.iter_mut().zip(gains.unwrap_or_default()) {
+                    *value /= gain;
+                }
                 rotate(&mut key[..dims], &back[rope.of_layer[layer]], config.rope);
-            }
-        });
+                for (value, gain) in key.iter_mut().zip(gains.unwrap_or_default()) {
+                    *value *= gain;
+                }
+            });
         if !moved {
             // A layer that attends over a window no longer holds what it
             // would need. Read the remaining tokens again.
@@ -1287,6 +1317,15 @@ impl Session {
                 rwkv::layer_norm(row, weight, bias, eps);
             }
         }
+        if let Some(positions) = &weights.positions {
+            let own = &mut h[..d];
+            for (index, row) in x.chunks_exact_mut(d).take(count).enumerate() {
+                read_row(map, positions, first_position + index, own);
+                for (value, learned) in row.iter_mut().zip(own.iter()) {
+                    *value += learned;
+                }
+            }
+        }
         rope.fill(first_position, count);
         kv.reserve(first_position + count);
         let mut pass = Pass {
@@ -1350,24 +1389,27 @@ impl Session {
             }
 
             // The mixer: attention or a convolution over positions.
-            let attn_norm_bias = layer.attn_norm_bias.as_deref();
             for token in run.inputs.clone() {
                 let row = token * d..(token + 1) * d;
-                norm(
-                    kernels,
-                    &x[row.clone()],
-                    &layer.attn_norm,
-                    attn_norm_bias,
-                    eps,
-                    &mut h[row],
-                );
+                match &layer.attn_norm {
+                    Some(norm) => {
+                        normalize(kernels, config, &x[row.clone()], norm, &mut h[row]);
+                    }
+                    None => h[row.clone()].copy_from_slice(&x[row]),
+                }
+            }
+            // Side by side with the mixer, the feed-forward network reads
+            // the same, or the block's input behind a norm of its own.
+            if config.parallel {
+                for (out, token) in parallel.chunks_exact_mut(d).zip(run.active.clone()) {
+                    let row = token * d..(token + 1) * d;
+                    match &layer.ffn_norm {
+                        Some(norm) => normalize(kernels, config, &x[row], norm, out),
+                        None => out.copy_from_slice(&h[row]),
+                    }
+                }
             }
             pass.lap(Phase::Norm);
-            // A parallel block's feed-forward network reads the same input.
-            if config.parallel {
-                let rows = run.active.start * d..run.active.end * d;
-                parallel[..rows.len()].copy_from_slice(&h[rows]);
-            }
             match &layer.mixer {
                 MixerWeights::Attention(weights) => pass.attention(&run, weights, h, attention),
                 MixerWeights::ShortConv(weights) => pass.short_conv(&run, weights, h, conv_scratch),
@@ -1399,17 +1441,19 @@ impl Session {
             }
 
             // Feed-forward: a gated network, or a mixture of them.
-            if config.parallel {
-                h_active.copy_from_slice(&parallel[..n_active * d]);
-            } else {
-                for (out, row) in h_active.chunks_exact_mut(d).zip(x_active.chunks_exact(d)) {
-                    rms_norm(kernels, row, &layer.ffn_norm, eps, out);
+            match &layer.ffn_norm {
+                _ if config.parallel => h_active.copy_from_slice(&parallel[..n_active * d]),
+                Some(norm) => {
+                    for (out, row) in h_active.chunks_exact_mut(d).zip(x_active.chunks_exact(d)) {
+                        normalize(kernels, config, row, norm, out);
+                    }
                 }
+                None => h_active.copy_from_slice(x_active),
             }
             pass.lap(Phase::Norm);
             match &layer.ffn {
                 FeedForward::Dense(dense) => pass.dense(dense, spec.n_ff, h_active, gate, up),
-                FeedForward::Plain(plain) => pass.plain(plain, spec.n_ff, h_active, gate, up),
+                FeedForward::Plain(plain) => pass.plain(plain, spec, h_active, gate, up),
                 FeedForward::Experts(weights) => {
                     pass.experts(weights, spec, h_active, (gate, up), experts)
                 }
@@ -1501,12 +1545,11 @@ impl Pass<'_> {
     /// scratch.
     fn logits(&mut self, x: &[f32], h: &mut [f32], rows: Range<usize>, out: &mut [f32]) {
         let (config, weights, kernels) = (self.config, self.weights, self.engine.kernels);
-        let (d, eps) = (config.n_embd, config.norm_eps);
+        let d = config.n_embd;
         let normalized = &mut h[..rows.len() * d];
-        let bias = weights.output_norm_bias.as_deref();
         let inputs = x[rows.start * d..rows.end * d].chunks_exact(d);
         for (row, normalized) in inputs.zip(normalized.chunks_exact_mut(d)) {
-            norm(kernels, row, &weights.output_norm, bias, eps, normalized);
+            normalize(kernels, config, row, &weights.output_norm, normalized);
         }
         self.multiply(
             normalized,
@@ -1584,23 +1627,38 @@ impl Pass<'_> {
         self.project(h, run, kept, queried);
         self.lap(Phase::Project);
 
-        // Per-head normalization, rotation by position, and the cache.
+        // Queries and keys are clamped, normalized over all heads or per
+        // head, and rotated by position.
+        let clamp = |values: &mut [f32]| {
+            if config.clamp_qkv > 0.0 {
+                let limit = config.clamp_qkv;
+                values.iter_mut().for_each(|v| *v = v.clamp(-limit, limit));
+            }
+        };
+        let prepare = |row: &mut [f32], norm: &Option<Vec<f32>>, angles: &[f32]| {
+            clamp(row);
+            if let Some(weight) = whole_norm(norm, head_dim) {
+                rms_norm_in_place(kernels, row, weight, eps);
+            }
+            let weight = head_norm(norm, head_dim);
+            for head in row.chunks_exact_mut(head_dim) {
+                if let Some(weight) = weight.filter(|_| !config.norm_after_rotation) {
+                    rms_norm_in_place(kernels, head, weight, eps);
+                }
+                rotate(&mut head[..spec.rope_dims], angles, config.rope);
+                if let Some(weight) = weight.filter(|_| config.norm_after_rotation) {
+                    rms_norm_in_place(kernels, head, weight, eps);
+                }
+            }
+        };
         if let Some((_, wv)) = &w.kv {
             if wv.is_none() {
                 v.copy_from_slice(k);
             }
             let rows = k.chunks_exact_mut(kv_dim).zip(v.chunks_exact_mut(kv_dim));
             for (token, (key, value)) in rows.enumerate() {
-                let angles = rope.row(run.index, token);
-                if let Some(weight) = whole_norm(&w.k_norm, head_dim) {
-                    rms_norm_in_place(kernels, key, weight, eps);
-                }
-                for head in key.chunks_exact_mut(head_dim) {
-                    if let Some(weight) = head_norm(&w.k_norm, head_dim) {
-                        rms_norm_in_place(kernels, head, weight, eps);
-                    }
-                    rotate(&mut head[..spec.rope_dims], angles, config.rope);
-                }
+                prepare(key, &w.k_norm, rope.row(run.index, token));
+                clamp(value);
                 if config.value_norm {
                     for head in value.chunks_exact_mut(head_dim) {
                         rms_norm_unit(kernels, head, eps);
@@ -1611,15 +1669,10 @@ impl Pass<'_> {
             }
         }
         for (row, token) in q.chunks_exact_mut(q_dim).zip(run.active.clone()) {
-            let angles = rope.row(run.index, token);
-            if let Some(weight) = whole_norm(&w.q_norm, head_dim) {
-                rms_norm_in_place(kernels, row, weight, eps);
-            }
-            for head in row.chunks_exact_mut(head_dim) {
-                if let Some(weight) = head_norm(&w.q_norm, head_dim) {
-                    rms_norm_in_place(kernels, head, weight, eps);
-                }
-                rotate(&mut head[..spec.rope_dims], angles, config.rope);
+            prepare(row, &w.q_norm, rope.row(run.index, token));
+            if let Some(temperature) = &config.temperature {
+                let scale = temperature.at(self.first_position + token);
+                row.iter_mut().for_each(|value| *value *= scale);
             }
         }
         self.lap(Phase::Rotate);
@@ -1705,24 +1758,32 @@ impl Pass<'_> {
         self.lap(Phase::AttentionOut);
     }
 
-    /// A gated feed-forward network on the rows of `h`, which it replaces
-    /// with its output.
     /// An ungated feed-forward network: `down(act(up(x)))`. The activation
     /// runs on the gate kernel, against ones.
-    fn plain(&mut self, w: &Plain, n_ff: usize, h: &mut [f32], act: &mut [f32], ones: &mut [f32]) {
-        let d = self.config.n_embd;
+    fn plain(
+        &mut self,
+        w: &Plain,
+        spec: &LayerSpec,
+        h: &mut [f32],
+        act: &mut [f32],
+        ones: &mut [f32],
+    ) {
+        let (d, n_ff) = (self.config.n_embd, spec.n_ff);
+        let activation = spec.activation.unwrap_or(self.config.activation);
         let rows = h.len() / d;
         let (act, ones) = (&mut act[..rows * n_ff], &mut ones[..rows * n_ff]);
         self.multiply(h, d, &mut [Target::new(&w.up, &mut *act)]);
         self.lap(Phase::FeedForwardUp);
         ones.fill(1.0);
         let (kernels, pool) = (self.engine.kernels, self.engine.pool);
-        apply_gate(kernels, pool, self.config.activation, act, ones);
+        apply_gate(kernels, pool, activation, act, ones);
         self.lap(Phase::Activation);
         self.multiply(act, n_ff, &mut [Target::new(&w.down, h)]);
         self.lap(Phase::FeedForwardDown);
     }
 
+    /// A gated feed-forward network on the rows of `h`, which it replaces
+    /// with its output.
     fn dense(&mut self, w: &Dense, n_ff: usize, h: &mut [f32], gate: &mut [f32], up: &mut [f32]) {
         let d = self.config.n_embd;
         let rows = h.len() / d;
@@ -2139,6 +2200,28 @@ fn apply_gate(
         Activation::Gelu => kernels.gelu_mul(gate, up),
         Activation::SwigluOai => swiglu_oai(kernels, gate, up),
         Activation::Situ { beta, linear } => situ(gate, up, beta, linear),
+        Activation::ReluSquared => {
+            for (g, &mut u) in gate.iter_mut().zip(up) {
+                let positive = g.max(0.0);
+                *g = positive * positive * u;
+            }
+        }
+        Activation::Xielu {
+            alpha_n,
+            alpha_p,
+            beta,
+            eps,
+        } => {
+            for (g, &mut u) in gate.iter_mut().zip(up) {
+                let x = *g;
+                let curve = if x > 0.0 {
+                    alpha_p * x * x
+                } else {
+                    (x.min(eps).exp_m1() - x) * alpha_n
+                };
+                *g = (curve + beta * x) * u;
+            }
+        }
     };
     let n = gate.len().min(up.len());
     if n <= GRAIN || pool.threads() == 1 {
