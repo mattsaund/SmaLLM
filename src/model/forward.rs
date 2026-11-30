@@ -753,25 +753,21 @@ impl Worker {
             let n_active = run.active.len();
             if !matches!(layer.mixer, MixerWeights::None) {
                 // The mixer: attention or a convolution over positions.
-                for token in run.inputs.clone() {
-                    let row = token * d..(token + 1) * d;
-                    match &layer.attn_norm {
-                        Some(norm) => {
-                            normalize(kernels, config, &x[row.clone()], norm, &mut h[row]);
-                        }
-                        None => h[row.clone()].copy_from_slice(&x[row]),
-                    }
+                let rows = run.inputs.start * d..run.inputs.end * d;
+                let (source, out) = (&x[rows.clone()], &mut h[rows]);
+                match &layer.attn_norm {
+                    Some(norm) => normalize_rows(kernels, pool, config, source, norm, out),
+                    None => out.copy_from_slice(source),
                 }
                 // Side by side with the mixer, the feed-forward network
                 // reads the same, or the block's input behind a norm of its
                 // own. A Mamba block beside the mixer reads the same.
                 if config.parallel {
-                    for (out, token) in parallel.chunks_exact_mut(d).zip(run.active.clone()) {
-                        let row = token * d..(token + 1) * d;
-                        match &layer.ffn_norm {
-                            Some(norm) => normalize(kernels, config, &x[row], norm, out),
-                            None => out.copy_from_slice(&h[row]),
-                        }
+                    let rows = run.active.start * d..run.active.end * d;
+                    let out = &mut parallel[..n_active * d];
+                    match &layer.ffn_norm {
+                        Some(norm) => normalize_rows(kernels, pool, config, &x[rows], norm, out),
+                        None => out.copy_from_slice(&h[rows]),
                     }
                 } else if layer.beside.is_some() {
                     let rows = run.inputs.start * d..run.inputs.end * d;
@@ -805,7 +801,7 @@ impl Worker {
             let h_active = &mut h[..n_active * d];
             if !matches!(layer.mixer, MixerWeights::None) {
                 add_residual(
-                    kernels,
+                    (kernels, pool),
                     x_active,
                     h_active,
                     layer.attn_post_norm.as_deref(),
@@ -824,11 +820,7 @@ impl Worker {
             // Feed-forward: a network, or a mixture of them.
             match &layer.ffn_norm {
                 _ if config.parallel => h_active.copy_from_slice(&parallel[..n_active * d]),
-                Some(norm) => {
-                    for (out, row) in h_active.chunks_exact_mut(d).zip(x_active.chunks_exact(d)) {
-                        normalize(kernels, config, row, norm, out);
-                    }
-                }
+                Some(norm) => normalize_rows(kernels, pool, config, x_active, norm, h_active),
                 None => h_active.copy_from_slice(x_active),
             }
             pass.lap(Phase::Norm);
@@ -841,7 +833,7 @@ impl Worker {
                 FeedForward::ChannelMix(_) => unreachable!("RWKV blocks took their own path"),
             }
             add_residual(
-                kernels,
+                (kernels, pool),
                 x_active,
                 h_active,
                 layer.ffn_post_norm.as_deref(),
@@ -1491,7 +1483,7 @@ impl Pass<'_, '_> {
         self.multiply(gate, per, &mut [Target::new(&w.proj, &mut *h)]);
         self.lap(Phase::FeedForwardDown);
         add_residual(
-            self.engine.kernels,
+            (self.engine.kernels, self.engine.pool),
             x,
             h,
             Some(&w.post_norm),
@@ -1738,7 +1730,7 @@ fn scale_experts(
 /// Adds a block's output to the hidden state, normalizing it first when the
 /// model has a post-norm, and scaling it when the model scales residuals.
 fn add_residual(
-    kernels: &Kernels,
+    (kernels, pool): (&Kernels, &ThreadPool),
     x: &mut [f32],
     update: &mut [f32],
     post_norm: Option<&[f32]>,
@@ -1746,7 +1738,14 @@ fn add_residual(
     eps: f32,
     scale: f32,
 ) {
-    for (row, update) in x.chunks_exact_mut(d).zip(update.chunks_exact_mut(d)) {
+    let rows = x.len().min(update.len()) / d;
+    let (x, update) = (
+        SharedOutput(x.as_mut_ptr()),
+        SharedOutput(update.as_mut_ptr()),
+    );
+    each_row(pool, rows, d, &|row| {
+        // SAFETY: both hold `rows` rows, and each goes to one thread.
+        let (row, update) = unsafe { (x.slice(row * d, d), update.slice(row * d, d)) };
         if let Some(weight) = post_norm {
             rms_norm_in_place(kernels, update, weight, eps);
         }
@@ -1756,7 +1755,42 @@ fn add_residual(
         for (value, delta) in row.iter_mut().zip(update.iter()) {
             *value += delta;
         }
-    }
+    });
+}
+
+/// Calls `body` for every row of a batch of rows that are `d` wide, split
+/// between the threads of `pool` where the rows are worth waking them for.
+fn each_row(pool: &ThreadPool, rows: usize, d: usize, body: &(dyn Fn(usize) + Sync)) {
+    /// Elements a thread takes at once, and the most that one thread does
+    /// alone. A thread passes over a few elements per nanosecond, and waking
+    /// the others costs about a microsecond.
+    const GRAIN: usize = 4 * 1024;
+    const ALONE: usize = 16 * 1024;
+    let grain = match rows * d {
+        ..=ALONE => rows,
+        _ => GRAIN.div_ceil(d.max(1)),
+    };
+    pool.ranges(rows, grain, &|range| range.for_each(body));
+}
+
+/// [`normalize`] for every row of `x`, split between the threads of `pool`.
+fn normalize_rows(
+    kernels: &Kernels,
+    pool: &ThreadPool,
+    config: &Config,
+    x: &[f32],
+    norm: &Norm,
+    out: &mut [f32],
+) {
+    let d = config.n_embd;
+    assert_eq!(x.len(), out.len());
+    let out = SharedOutput(out.as_mut_ptr());
+    each_row(pool, x.len() / d, d, &|row| {
+        let part = row * d..(row + 1) * d;
+        // SAFETY: `out` is as long as `x`, and each row goes to one thread.
+        let out = unsafe { out.slice(part.start, d) };
+        normalize(kernels, config, &x[part], norm, out);
+    });
 }
 
 /// The queries of one attention call.

@@ -2669,8 +2669,10 @@ unsafe fn four_entries(table: *const u64, places: [usize; 4]) -> __m256i {
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
 unsafe fn eight_words(words: [u32; 8]) -> __m256i {
-    let [a, b, c, d, e, f, g, h] = words.map(|word| word as i32);
-    _mm256_setr_epi32(a, b, c, d, e, f, g, h)
+    let [a, b, c, d, e, f, g, h] = words;
+    _mm256_setr_epi32(
+        a as i32, b as i32, c as i32, d as i32, e as i32, f as i32, g as i32, h as i32,
+    )
 }
 
 /// A shuffle that repeats each of four bytes eight times, where both halves

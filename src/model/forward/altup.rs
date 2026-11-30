@@ -255,7 +255,7 @@ impl Pass<'_, '_> {
         let h = &mut b.h[..n_active * d];
         block.copy_from_slice(&s.predictions[active.clone()]);
         let post = layer.attn_post_norm.as_deref();
-        add_residual(kernels, block, h, post, d, eps, 1.0);
+        add_residual((kernels, self.engine.pool), block, h, post, d, eps, 1.0);
         for (value, laurel) in block.iter_mut().zip(&s.laurel) {
             *value = (*value + laurel) * std::f32::consts::FRAC_1_SQRT_2;
         }
@@ -268,7 +268,7 @@ impl Pass<'_, '_> {
             _ => unreachable!("Gemma 3n's networks are gated"),
         }
         let post = layer.ffn_post_norm.as_deref();
-        add_residual(kernels, block, h, post, d, eps, 1.0);
+        add_residual((kernels, self.engine.pool), block, h, post, d, eps, 1.0);
 
         // How far the active stream came from its prediction corrects every
         // stream, by what the router says.

@@ -167,9 +167,10 @@ pub(crate) unsafe fn scales<const F: u8>(block: *const u8) -> Scales {
             Q2_K => {
                 out.scale = f16_to_f32(short(80));
                 out.minimum = f16_to_f32(short(82));
-                let packed: [u8; 16] = (block as *const [u8; 16]).read();
-                out.factors = packed.map(|byte| (byte & 15) as i16);
-                out.minimums = packed.map(|byte| (byte >> 4) as i16);
+                for sub in 0..16 {
+                    out.factors[sub] = (byte(sub) & 15) as i16;
+                    out.minimums[sub] = (byte(sub) >> 4) as i16;
+                }
             }
             Q3_K => {
                 out.scale = f16_to_f32(short(108));
@@ -190,7 +191,7 @@ pub(crate) unsafe fn scales<const F: u8>(block: *const u8) -> Scales {
                 }
             }
             IQ1_M => {
-                let words = [48, 50, 52, 54].map(short);
+                let words = [short(48), short(50), short(52), short(54)];
                 let bits = (words[0] >> 12)
                     | ((words[1] >> 8) & 0x00f0)
                     | ((words[2] >> 4) & 0x0f00)
@@ -213,10 +214,10 @@ pub(crate) unsafe fn scales<const F: u8>(block: *const u8) -> Scales {
             IQ2_XS | IQ2_S => {
                 let first = if F == IQ2_XS { 66 } else { 74 };
                 out.scale = f16_to_f32(short(0)) * 0.125;
-                let packed: [u8; 8] = (block.add(first) as *const [u8; 8]).read();
-                for (two, byte) in out.factors.chunks_exact_mut(2).zip(packed) {
-                    two[0] = odd((byte & 15) as u32);
-                    two[1] = odd((byte >> 4) as u32);
+                for run in 0..8 {
+                    let nibbles = byte(first + run) as u32;
+                    out.factors[2 * run] = odd(nibbles & 15);
+                    out.factors[2 * run + 1] = odd(nibbles >> 4);
                 }
             }
             _ => {
@@ -254,7 +255,12 @@ pub(crate) unsafe fn places<const F: u8>(block: *const u8, run: usize) -> [usize
             }
             IQ2_XS => {
                 let at = 2 + 8 * run;
-                [short(at), short(at + 2), short(at + 4), short(at + 6)].map(|bits| bits & 511)
+                [
+                    short(at) & 511,
+                    short(at + 2) & 511,
+                    short(at + 4) & 511,
+                    short(at + 6) & 511,
+                ]
             }
             IQ2_S => {
                 let at = 2 + 4 * run;
@@ -302,7 +308,12 @@ pub(crate) unsafe fn sign_places<const F: u8>(block: *const u8, run: usize) -> [
         if F == IQ2_XS {
             let short = |at: usize| (block.add(at) as *const u16).read_unaligned().to_le() as usize;
             let at = 2 + 8 * run;
-            return [short(at), short(at + 2), short(at + 4), short(at + 6)].map(|bits| bits >> 9);
+            return [
+                short(at) >> 9,
+                short(at + 2) >> 9,
+                short(at + 4) >> 9,
+                short(at + 6) >> 9,
+            ];
         }
         let word = match F {
             IQ2_XXS => block.add(6 + 8 * run),
@@ -343,12 +354,17 @@ pub(crate) unsafe fn sign_bits<const F: u8>(block: *const u8, run: usize) -> u32
 pub(crate) unsafe fn iq3_words<const F: u8>(block: *const u8, run: usize) -> [u32; 8] {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        let byte = |k: usize| *block.add(2 + 8 * run + k) as usize;
-        if F == IQ3_XXS {
-            return [0, 1, 2, 3, 4, 5, 6, 7].map(|k| IQ3XXS_GRID[byte(k)]);
+        let mut words = [0; 8];
+        for (k, word) in words.iter_mut().enumerate() {
+            let byte = *block.add(2 + 8 * run + k) as usize;
+            *word = if F == IQ3_XXS {
+                IQ3XXS_GRID[byte]
+            } else {
+                let high = (*block.add(66 + run) as usize) << 8;
+                IQ3S_GRID[byte | high >> k & 0x100]
+            };
         }
-        let high = (*block.add(66 + run) as usize) << 8;
-        [0, 1, 2, 3, 4, 5, 6, 7].map(|k| IQ3S_GRID[byte(k) | high >> k & 0x100])
+        words
     }
 }
 
