@@ -16,11 +16,11 @@ use smallm::json::Json;
 use smallm::request::{Job, Kind};
 
 use super::api::{Server, parse_body, run, send_json};
-use super::http::{self, Request};
+use super::http::{self, Client, Request};
 
 impl Server {
     /// Handles `/v1/messages`.
-    pub(super) fn messages(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    pub(super) fn messages(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         let prepared = self
             .read_messages(request)
             .and_then(|mut job| Ok((self.prepare(&mut job)?, job)));
@@ -87,7 +87,7 @@ impl Server {
                 };
                 kind.push_str(piece.text);
                 calls.extend_from_slice(job.allowed_calls(piece.calls));
-                true
+                !out.gone()
             });
             let stats = match result {
                 Ok(stats) => stats,
@@ -118,7 +118,7 @@ impl Server {
     pub(super) fn count_tokens(
         &self,
         request: &Request,
-        out: &mut impl Write,
+        out: &mut impl Client,
     ) -> std::io::Result<()> {
         let counted = self
             .read_messages(request)
@@ -139,7 +139,7 @@ impl Server {
 }
 
 /// Sends an error in Anthropic's shape.
-fn refuse(out: &mut impl Write, message: &str) -> std::io::Result<()> {
+fn refuse(out: &mut impl Client, message: &str) -> std::io::Result<()> {
     send_json(out, 400, &error_body(message))
 }
 

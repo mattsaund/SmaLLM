@@ -65,6 +65,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   `/api/ps` and `/api/version` work as Ollama's do.
 - **Metrics.** `/metrics` counts requests, tokens and seconds for
   Prometheus.
+- **Requests that nobody waits for end.** The server notices when a client
+  goes away, also where the answer is not streamed, and an answer without a
+  limit ends after ten context windows.
 - **Several models in one server.** `smallm serve a.gguf b.gguf` serves
   both, and `smallm serve` every model that is downloaded. A request's
   `model` says which. They load when they are wanted, in about 20 ms, and two

@@ -13,7 +13,6 @@
 //! Requests are rewritten in the form of OpenAI's API. Answers are lines of
 //! JSON, one for each piece, unless the request asks for a single one.
 
-use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::ToolCall;
@@ -23,7 +22,7 @@ use smallm::model::{Pooling, normalize};
 use smallm::request::{Job, Kind};
 
 use super::api::{Server, parse_body, run, send_json};
-use super::http::{self, Request};
+use super::http::{self, Client, Request};
 
 /// A list of members under construction.
 type Members = Vec<(String, Json)>;
@@ -34,7 +33,7 @@ impl Server {
     pub(super) fn ollama_answer(
         &self,
         request: &Request,
-        out: &mut impl Write,
+        out: &mut impl Client,
         kind: Kind,
     ) -> std::io::Result<()> {
         let start = Instant::now();
@@ -75,7 +74,7 @@ impl Server {
                 false => text.push_str(piece.text),
             }
             calls.extend_from_slice(allowed);
-            true
+            !out.gone()
         });
         let stats = match result {
             Ok(stats) => stats,
@@ -149,7 +148,7 @@ impl Server {
     pub(super) fn ollama_embed(
         &self,
         request: &Request,
-        out: &mut impl Write,
+        out: &mut impl Client,
         one: bool,
     ) -> std::io::Result<()> {
         let start = Instant::now();
@@ -199,7 +198,7 @@ impl Server {
     }
 
     /// Handles `/api/show`.
-    pub(super) fn ollama_show(&self, out: &mut impl Write) -> std::io::Result<()> {
+    pub(super) fn ollama_show(&self, out: &mut impl Client) -> std::io::Result<()> {
         let model = &self.model;
         let file = model.gguf();
         let arch = file.get_str("general.architecture").unwrap_or("");
@@ -268,7 +267,7 @@ pub(super) fn entry(id: &str, bytes: u64, modified: Option<SystemTime>) -> Json 
 }
 
 /// Sends an error in Ollama's shape.
-fn refuse(out: &mut impl Write, message: &str) -> std::io::Result<()> {
+fn refuse(out: &mut impl Client, message: &str) -> std::io::Result<()> {
     send_json(out, 400, &Json::object([("error", Json::string(message))]))
 }
 

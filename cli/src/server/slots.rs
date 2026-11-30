@@ -2,7 +2,7 @@
 //! shape llama.cpp's server gave them.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -10,11 +10,11 @@ use smallm::Session;
 use smallm::json::Json;
 
 use super::api::{Server, send_error, send_json};
-use super::http::Request;
+use super::http::{Client, Request};
 
 impl Server {
     /// Handles `GET /slots`: what each slot holds, and whether it is busy.
-    pub(super) fn slots(&self, out: &mut impl Write) -> std::io::Result<()> {
+    pub(super) fn slots(&self, out: &mut impl Client) -> std::io::Result<()> {
         let Some(pool) = &self.pool else {
             return send_json(out, 200, &Json::Array(Vec::new()));
         };
@@ -39,7 +39,7 @@ impl Server {
     /// Handles `POST /slots/N?action=...`: `save` and `restore` a context,
     /// to and from the file `{"filename": name}` in the folder the server
     /// was given, and `erase` it. A busy slot is waited for.
-    pub(super) fn slot(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    pub(super) fn slot(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         let Some(pool) = &self.pool else {
             return send_error(out, 400, "this model keeps no context");
         };

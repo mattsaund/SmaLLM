@@ -19,7 +19,6 @@
 //! requests, so a chat that grows by one message only pays for the new
 //! message. See `pool.rs`.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,9 +31,12 @@ use smallm::model::{Embedder, Pooling, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
-use super::http::{self, Request};
+use super::http::{self, Client, Request};
 use super::pool::Pool;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
+
+/// The longest answer to a request that sets no limit, in contexts.
+const LONGEST: usize = 10;
 
 /// What the answers of a model took together.
 #[derive(Default)]
@@ -102,7 +104,7 @@ impl Server {
     }
 
     /// Sends a request to its handler.
-    pub fn route(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    pub fn route(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         match (request.method.as_str(), request.path.as_str()) {
             ("POST", "/v1/chat/completions") => self.generate(request, out, Kind::Chat),
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
@@ -168,7 +170,7 @@ impl Server {
     /// The embedder, or the error a request for one gets.
     pub(super) fn embedder(
         &self,
-        out: &mut impl Write,
+        out: &mut impl Client,
     ) -> std::io::Result<Option<std::sync::MutexGuard<'_, Embedder>>> {
         match &self.embedder {
             Some(embedder) => Ok(Some(
@@ -189,7 +191,7 @@ impl Server {
     /// list of texts, to one embedding of length one per text. `dimensions`
     /// keeps that many of its first floats, which models made for it allow,
     /// and `encoding_format` can ask for them as base64.
-    fn embeddings(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    fn embeddings(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         let body = match parse_body(request) {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
@@ -261,7 +263,7 @@ impl Server {
     /// Handles `/v1/rerank` in the shape llama.cpp's server and Jina use:
     /// `{"query": text, "documents": [texts], "top_n": n}` to the
     /// documents' indexes and scores, best first.
-    fn rerank(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    fn rerank(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         let body = match parse_body(request) {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
@@ -329,7 +331,12 @@ impl Server {
     ///   adds the tokens the model starts with, and `parse_special` reads
     ///   control tokens in the text. Both are off unless asked for.
     /// - Detokenize: `{"tokens": [ids]}` to `{"content": text}`.
-    fn tokens(&self, request: &Request, out: &mut impl Write, encode: bool) -> std::io::Result<()> {
+    fn tokens(
+        &self,
+        request: &Request,
+        out: &mut impl Client,
+        encode: bool,
+    ) -> std::io::Result<()> {
         let body = match parse_body(request) {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
@@ -363,7 +370,7 @@ impl Server {
 
     /// Handles `/apply-template`, as llama.cpp's server does: `{"messages":
     /// [...]}` to `{"prompt": text}`.
-    fn apply_template(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    fn apply_template(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         let parsed = parse_body(request)
             .and_then(|body| Job::from_json(&body, Kind::Chat, &self.sampler, self.seed));
         let mut job = match parsed {
@@ -393,6 +400,10 @@ impl Server {
         let tokens = job
             .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
             .map_err(|error| error.to_string())?;
+        // A model that never ends its answer would keep a context for good.
+        if job.options.max_tokens == 0 {
+            job.options.max_tokens = LONGEST * pool.n_ctx();
+        }
         job.options.guess = self.guess;
         if job.options.reasoning_budget.is_none() {
             job.options.reasoning_budget = self.reasoning_budget;
@@ -445,7 +456,12 @@ impl Server {
     }
 
     /// Handles both completion endpoints.
-    fn generate(&self, request: &Request, out: &mut impl Write, kind: Kind) -> std::io::Result<()> {
+    fn generate(
+        &self,
+        request: &Request,
+        out: &mut impl Client,
+        kind: Kind,
+    ) -> std::io::Result<()> {
         let parsed = parse_body(request)
             .and_then(|body| Job::from_json(&body, kind, &self.sampler, self.seed));
         let mut job = match parsed {
@@ -547,7 +563,7 @@ impl Server {
                 if let Some(tokens) = &mut answer.tokens {
                     tokens.extend(piece.tokens.iter().map(Scored::from));
                 }
-                true
+                !out.gone()
             });
             match result {
                 Ok(stats) => {
@@ -614,10 +630,10 @@ fn score_prompt(session: &mut Session, tokens: &[u32], top: usize) -> smallm::Re
     Ok(scored)
 }
 
-pub(super) fn send_json(out: &mut impl Write, status: u16, body: &Json) -> std::io::Result<()> {
+pub(super) fn send_json(out: &mut impl Client, status: u16, body: &Json) -> std::io::Result<()> {
     http::respond(out, status, "application/json", body.to_text().as_bytes())
 }
 
-pub(super) fn send_error(out: &mut impl Write, status: u16, message: &str) -> std::io::Result<()> {
+pub(super) fn send_error(out: &mut impl Client, status: u16, message: &str) -> std::io::Result<()> {
     send_json(out, status, &error_json(message))
 }

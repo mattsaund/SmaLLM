@@ -5,6 +5,7 @@
 //! connection does.
 
 use std::io::{self, BufRead, Read, Write};
+use std::net::TcpStream;
 
 /// The largest request head, in bytes.
 const MAX_HEAD: usize = 64 * 1024;
@@ -138,6 +139,35 @@ fn reason(status: u16) -> &'static str {
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Internal Server Error",
+    }
+}
+
+/// Where a response goes.
+pub trait Client: Write {
+    /// Whether nobody waits for it any more.
+    fn gone(&self) -> bool;
+}
+
+impl Client for TcpStream {
+    fn gone(&self) -> bool {
+        // A client that closed its side reads as the end of the stream. One
+        // that waits has nothing to read, which must not block.
+        if self.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let gone = match self.peek(&mut [0]) {
+            Ok(read) => read == 0,
+            Err(error) => error.kind() != io::ErrorKind::WouldBlock,
+        };
+        let _ = self.set_nonblocking(false);
+        gone
+    }
+}
+
+#[cfg(test)]
+impl Client for Vec<u8> {
+    fn gone(&self) -> bool {
+        false
     }
 }
 

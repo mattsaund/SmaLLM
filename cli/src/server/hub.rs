@@ -13,7 +13,7 @@
 //! loading takes milliseconds, and a loaded model costs what its contexts
 //! hold. The one that rested longest makes room for another.
 
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,7 +23,7 @@ use std::time::Duration;
 use smallm::json::Json;
 
 use super::api::{Server, send_error, send_json};
-use super::http::{self, Request};
+use super::http::{self, Client, Request};
 use super::ollama;
 use crate::models;
 
@@ -169,7 +169,7 @@ impl Hub {
     }
 
     /// Answers a request, or hands it to the model it is for.
-    fn route(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+    fn route(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         if let Some(key) = &self.api_key {
             let sent = request
                 .header("authorization")
