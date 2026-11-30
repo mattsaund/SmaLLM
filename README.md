@@ -84,7 +84,8 @@ The server returns it as `reasoning_content`, the field llama.cpp uses.
 `--think low`, `medium` or `high`. Inkling 2 sets its effort from the same
 choices: off is 0, which shortens its reasoning but does not end it. In the
 server, `chat_template_kwargs.enable_thinking` and `reasoning_effort` choose
-per request.
+per request. `--reasoning-budget 200` ends the reasoning after 200 tokens, so
+that the answer begins.
 
 **Structured output.** `--json-schema` (`-j`) keeps an answer to JSON that
 follows a schema, and `--grammar` to a grammar in llama.cpp's GBNF notation.
@@ -96,6 +97,10 @@ smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
   "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
   "required": ["name", "age"]}'
 ```
+
+**Adapters.** `--lora adapter.gguf` adds a LoRA adapter to a model, and
+`--lora adapter.gguf:0.5` half of it. `--control-vector` adds a control
+vector. Both are read in place.
 
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
@@ -268,8 +273,9 @@ b11846's CPU-only libraries total 7.7 MB on the same machine. llama.cpp has
 features SmaLLM lacks, listed in [docs/TODO.md](docs/TODO.md).
 
 Release builds compile the standard library for size (`-Z build-std` with
-`optimize_for_size`), which saves about 20 percent. A source build with
-stable Rust is about 1.7 MB.
+`optimize_for_size`), which saves about 20 percent. The program around the
+engine is always compiled for size. A source build with stable Rust is about
+2.3 MB.
 
 ## Context
 
@@ -336,6 +342,9 @@ session = model.session()
 print(session.chat([{"role": "user", "content": "Hello!"}]))
 ```
 
+JSON schemas, tools, reasoning and every sampling setting go through
+`session.request` (`smallm_request` in C), which takes what the server takes.
+
 **Anything that speaks HTTP**
 
 ```sh
@@ -345,8 +354,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 Requests that come at the same time run together, four by default
-(`--parallel`). Their tokens share one pass over the weights, so four answers
-at once take little longer than one.
+(`--parallel`). Their tokens share one pass over the weights: four answers at
+once from Llama 3.2 1B come at 132 tokens per second together, where one
+comes at 41 (i7-14700K, 8 threads). `smallm serve a.gguf b.gguf` serves both
+models, loaded when a request wants them. Clients made for Anthropic's and
+Ollama's APIs work too.
 
 Each release has the library for Linux, macOS and Windows, shared and
 static, with the header and the Python binding.
@@ -355,7 +367,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.4.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.5.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

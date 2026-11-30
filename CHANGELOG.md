@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## Unreleased
+## 0.5.0 - 2026-11-30
 
 - **Sixty-two more architectures, 89 in all.** Qwen3.5 and Qwen3-Next with
   their gated delta nets, Llama 4, Mistral 3, Gemma, Gemma 3n, OLMo 1 to 3,
@@ -138,6 +138,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   answer continues as before. A context cut back to before the answer reads
   its tokens again. `Session::start_prompt` and `Session::start_answer` say
   where those are, and without them nothing is freed.
+- **Smaller for what it does.** The program is compiled for size apart from
+  the engine, and Linux programs have their relocations packed and identical
+  functions merged. Together that is 123 KB off.
+- **Changes to the library.** `chat::Format` is no longer `Copy`.
+  `generate::chat`, `chat_tokens` and `chat_tokens_fitting` take `&Format` and
+  return errors, since a model's template can fail. `chat::Message` has
+  reasoning, tool calls and a tool call's id, and there is a `Role::Tool`.
+  `generate::Finish` has `Calls`, and `Piece`, `Stats`, `Options` and
+  `SamplerConfig` have new fields. `Model::chat_format` is the format of a
+  model. What `model` shows of a model's weights changed.
 
 ## 0.4.0 - 2026-11-25
 

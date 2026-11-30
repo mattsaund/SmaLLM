@@ -5,10 +5,10 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.4.0 (2026-11-25).
+State as of SmaLLM 0.5.0 (2026-11-30).
 
-- **llama.cpp:** counted from the source of b11846 (see "Keeping this page
-  current" below).
+- **llama.cpp:** counted from the source of b11846, and of b12711 where that
+  is named (see "Keeping this page current" below).
 - **Ollama:** from what is known of its features, not checked against its
   source. Treat that column as approximate.
 
@@ -22,8 +22,9 @@ x86 CPU, Intel Core i7-14700K, 8 threads, llama.cpp b11846 with its
 | Binary size | 0.89 to 1.40 MB, no dependencies | 7.7 MB of CPU libraries | Much larger, bundles GPU runtimes |
 | Anonymous memory, Llama 3.2 1B, 4K context | 24 MB | 636 MB | Not measured (built on llama.cpp) |
 | Anonymous memory, gpt-oss-20b | 59 MB | 9,966 MB | Not measured |
-| Generation speed | Faster on 10 of 10 models, by 8 to 33% | 5% faster on one thread (Llama 3.2 1B) | Not measured |
-| Prompt speed | Faster on 9 of 10, by 15 to 81%, RWKV-7 0.97x | | Not measured |
+| Generation speed | Faster on 15 of 15 models, by 8 to 64% | 5% faster on one thread (Llama 3.2 1B) | Not measured |
+| Prompt speed | Faster on 14 of 15, by 15 to 113%, RWKV-7 0.97x | | Not measured |
+| Four clients at once, Llama 3.2 1B | 132 tokens per second together | 126 (b12711) | Not measured |
 | ARM speed (A733, see below) | Q4_K_M prompts 1.8x as fast, generation 9% ahead. Q4_0 prompts 9% behind on 2 cores, ahead on all 8, generation 1% ahead | Mature NEON, i8mm and SVE kernels | llama.cpp's |
 
 Speed by model, tokens per second, 256-token prompt, 64 generated:
@@ -40,6 +41,16 @@ Speed by model, tokens per second, 256-token prompt, 64 generated:
 | Mamba 2.8B | 214 | 141 | 24.3 | 20.3 |
 | RWKV-7 1.5B | 423 | 435 | 43.8 | 33.5 |
 | Inkling 2 Mini (UD-Q2_K_XL) | 43.7 | 38.1 | 6.6 | 5.8 |
+
+The architectures added in 0.5.0, against llama.cpp b12711:
+
+| Model | Prompt: SmaLLM | Prompt: llama.cpp | Generation: SmaLLM | Generation: llama.cpp |
+|---|---|---|---|---|
+| Qwen3.5 0.8B | 988 | 622 | 49 | 35 |
+| Falcon-H1 0.5B | 1025 | 673 | 79 | 50 |
+| OLMo 2 1B | 610 | 367 | 34.5 | 27 |
+| Pythia 160M | 4953 | 3712 | 318 | 194 |
+| Gemma 3n E2B | 386 | 181 | 23 | 18 |
 
 Inkling 2 Mini is newer than b11846, so it was measured against llama.cpp
 b12711, while the desktop was in use (load 6 to 8). SmaLLM reads prompts 64
@@ -153,11 +164,15 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 ## Summary
 
 **Ahead:** memory (6 to 170 times less anonymous memory), size (about a
-sixth of llama.cpp's libraries), and CPU speed on x86.
+fifth of llama.cpp's libraries), and CPU speed on x86, with one client and
+with several.
 
 **At parity:** CPU inference for the most-used model families, every
-common weight format, tokenizers, the basic OpenAI API, embeddings and
-reranking, reasoning output, and full-context handling.
+common weight format, tokenizers, chat templates, tools, grammars and JSON
+schemas, samplers, speculative decoding, LoRA and control vectors, the OpenAI,
+Anthropic and Ollama APIs, requests at the same time, several models in one
+server, embeddings and reranking, reasoning output, and full-context
+handling.
 
 **Behind, ordered by how much each blocks users:**
 

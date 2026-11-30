@@ -33,6 +33,19 @@ and the engine matches llama.cpp on real models there.
 
 The desktop's numbers against llama.cpp are in the README.
 
+0.5.0 has not been measured on a board yet. New since 0.4.0, and worth
+measuring there first:
+
+- `--cache-type q8`. Its products use `sdot`, and it halves what attention
+  reads, so it should beat the 16-bit floats at long contexts. If it does,
+  it could be the default on boards.
+- Guessing ahead (`--draft-max 0` against the default), on code and on
+  prose. A wrong guess costs arithmetic, which a board has less of next to
+  its memory speed.
+- Several requests at once (`serve`, two and four clients).
+- The scan kernel of Mamba 2 blocks and gated delta nets (`scan_row`), and
+  the architectures that use it: Granite 4.0 H, Qwen3.5, Falcon-H1.
+
 ## Measure first
 
 Nothing below is worth changing until it is measured on the board.
