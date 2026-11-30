@@ -157,7 +157,12 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
       instead of 3.8.
-- [ ] An 8-bit and a 4-bit key/value cache, for long contexts. High value on boards.
+- [x] An 8-bit key/value cache (`--cache-type q8`), in 56 percent of the memory and with the perplexity of the 16-bit
+      one. Keys are rotated before they are rounded, as in llama.cpp. Qwen3 0.6B generates 12 percent faster with it
+      at 2,000 tokens and reads prompts 9 percent slower, Llama 3.2 1B 2 and 3 percent (i7-14700K, 6 threads).
+- [ ] The 8-bit cache measured on ARM boards. Its products use `sdot` there, which should beat the 16-bit floats.
+- [ ] Faster prompts with the 8-bit cache on x86: products of four queries at a time, and AVX-VNNI.
+- [ ] A 4-bit key/value cache.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the
       point where the answer starts. On Gemma 3 270M, 84 MB became 38 MB at 3,964 tokens. High value on boards:

@@ -215,7 +215,8 @@ The difference grows with the weights llama.cpp repacks. On gpt-oss-20b
   16-bit floats. llama.cpp allocates the whole context window when the
   session starts. Memory scales with the tokens in the context, not with
   the configured window. Layers that attend over a sliding window (Gemma,
-  gpt-oss, LFM2) also free the chunks that fall behind it.
+  gpt-oss, LFM2) also free the chunks that fall behind it. `--cache-type q8`
+  keeps 8-bit integers in 56 percent of the memory.
 - **Small working set.** Scratch buffers are sized for a 64-token batch,
   or 128 for models with experts. The vocabulary is read from the mapped
   file.

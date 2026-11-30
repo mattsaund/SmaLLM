@@ -112,6 +112,8 @@ pub struct Kernels {
     mix_rows: RowsFn,
     dot_rows_half: RowsHalfFn,
     mix_rows_half: RowsHalfFn,
+    dot_rows_q8: RowsQ8Fn,
+    mix_rows_q8: RowsQ8Fn,
     to_half: unsafe fn(x: *const f32, out: *mut u16, n: usize),
     silu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
     gelu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
@@ -162,12 +164,110 @@ type RowsHalfFn = unsafe fn(
     stride: usize,
 );
 
-/// Rows for the attention kernels, in 32-bit floats or in IEEE 16-bit
-/// floats stored as their bits.
+/// [`RowsFn`] with rows of 8-bit integers.
+type RowsQ8Fn = unsafe fn(
+    scalars: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    out: *mut f32,
+    stride: usize,
+);
+
+/// Rows of 8-bit integers, as [`Rows::Q8`] has them, for a [`RowsQ8Fn`].
+struct Q8Rows {
+    values: *const i8,
+    scales: *const f32,
+    /// How many rows there are.
+    n: usize,
+    /// Length of the blocks that were rotated, or 1.
+    rotation: usize,
+}
+
+/// Elements of a row of 8-bit integers that share a scale.
+pub const Q8_GROUP: usize = 32;
+
+/// Rounds a row to 8-bit integers, with a scale for every [`Q8_GROUP`] of
+/// them.
+///
+/// With `rotate` the row is rotated first: the Hadamard transform spreads
+/// what one element holds over many. A product of two vectors stays the same
+/// when both are rotated, and one that stands out no longer takes the bits
+/// of the others. That matters for keys: rounded as they are, those of
+/// Qwen3 0.6B changed its answers three times as much.
+pub fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotate: bool) {
+    let rotation = rotation(values.len(), rotate);
+    let mut own = [0.0f32; scalar::Q8_PIECE];
+    let pieces = values
+        .chunks(own.len())
+        .zip(out.chunks_mut(scalar::Q8_PIECE))
+        .zip(scales.chunks_mut(scalar::Q8_PIECE / Q8_GROUP));
+    for ((values, out), scales) in pieces {
+        let own = &mut own[..values.len()];
+        own.copy_from_slice(values);
+        if rotation > 1 {
+            scalar::hadamard_impl(own, rotation);
+        }
+        let groups = own.chunks(Q8_GROUP).zip(out.chunks_mut(Q8_GROUP));
+        for ((values, out), scale) in groups.zip(scales) {
+            *scale = scalar::to_q8_impl(values, out);
+        }
+    }
+}
+
+/// The row that [`to_q8`] rounded, near enough.
+pub fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotated: bool) {
+    let groups = out.chunks_mut(Q8_GROUP).zip(values.chunks(Q8_GROUP));
+    for ((out, values), scale) in groups.zip(scales) {
+        for (out, &value) in out.iter_mut().zip(values) {
+            *out = value as f32 * scale;
+        }
+    }
+    let rotation = rotation(out.len(), rotated);
+    if rotation > 1 {
+        scalar::hadamard_impl(out, rotation);
+        let spread = 1.0 / rotation as f32;
+        out.iter_mut().for_each(|value| *value *= spread);
+    }
+}
+
+/// Length of the blocks a row of `len` elements is rotated in: the largest
+/// power of two that divides it, within what is rounded at a time. 1 for a
+/// row that is not rotated.
+fn rotation(len: usize, rotated: bool) -> usize {
+    match rotated {
+        true => (1 << len.trailing_zeros()).min(scalar::Q8_PIECE),
+        false => 1,
+    }
+}
+
+/// Rows for the attention kernels, in 32-bit floats, in IEEE 16-bit floats
+/// stored as their bits, or in 8-bit integers with a scale for every
+/// [`Q8_GROUP`] of them.
 #[derive(Clone, Copy, Debug)]
 pub enum Rows<'a> {
     F32(&'a [f32]),
     F16(&'a [u16]),
+    Q8 {
+        values: &'a [i8],
+        scales: &'a [f32],
+        /// Whether the rows were rotated before they were rounded.
+        rotated: bool,
+    },
+}
+
+impl<'a> Rows<'a> {
+    /// Rows of `len` 8-bit integers as the kernels take them.
+    fn q8(values: &'a [i8], scales: &'a [f32], len: usize, rotated: bool) -> Q8Rows {
+        let n = values.len() / len;
+        assert!(scales.len() >= n * len.div_ceil(Q8_GROUP));
+        Q8Rows {
+            values: values.as_ptr(),
+            scales: scales.as_ptr(),
+            n,
+            rotation: rotation(len, rotated),
+        }
+    }
 }
 
 impl Rows<'_> {
@@ -176,6 +276,7 @@ impl Rows<'_> {
         match self {
             Rows::F32(rows) => rows.len(),
             Rows::F16(rows) => rows.len(),
+            Rows::Q8 { values, .. } => values.len(),
         }
     }
 
@@ -305,7 +406,8 @@ impl Kernels {
         }
     }
 
-    /// [`dot_rows`](Self::dot_rows) on rows of either precision.
+    /// [`dot_rows`](Self::dot_rows) on rows of any precision. With rows of
+    /// 8-bit integers, the queries are rounded the same way first.
     #[inline]
     pub fn dot_rows_any(
         &self,
@@ -315,30 +417,31 @@ impl Kernels {
         scores: &mut [f32],
         stride: usize,
     ) {
-        let rows = match rows {
-            Rows::F32(rows) => return self.dot_rows(queries, rows, len, scores, stride),
-            Rows::F16(rows) => rows,
-        };
         let (n_queries, n) = (queries.len() / len, rows.len() / len);
         if n_queries == 0 || n == 0 {
             return;
         }
         assert!(stride >= n && scores.len() >= (n_queries - 1) * stride + n);
-        // SAFETY: as in `dot_rows`.
-        unsafe {
-            (self.dot_rows_half)(
-                queries.as_ptr(),
-                n_queries,
-                rows.as_ptr(),
-                n,
-                len,
-                scores.as_mut_ptr(),
-                stride,
-            )
+        let (queries_at, out) = (queries.as_ptr(), scores.as_mut_ptr());
+        match rows {
+            Rows::F32(rows) => self.dot_rows(queries, rows, len, scores, stride),
+            // SAFETY: as in `dot_rows`.
+            Rows::F16(rows) => unsafe {
+                (self.dot_rows_half)(queries_at, n_queries, rows.as_ptr(), n, len, out, stride)
+            },
+            Rows::Q8 {
+                values,
+                scales,
+                rotated,
+            } => {
+                let rows = Rows::q8(values, scales, len, rotated);
+                // SAFETY: as in `dot_rows`, and every group has its scale.
+                unsafe { (self.dot_rows_q8)(queries_at, n_queries, &rows, len, out, stride) }
+            }
         }
     }
 
-    /// [`mix_rows`](Self::mix_rows) on rows of either precision.
+    /// [`mix_rows`](Self::mix_rows) on rows of any precision.
     #[inline]
     pub fn mix_rows_any(
         &self,
@@ -348,26 +451,28 @@ impl Kernels {
         outs: &mut [f32],
         stride: usize,
     ) {
-        let rows = match rows {
-            Rows::F32(rows) => return self.mix_rows(weights, rows, len, outs, stride),
-            Rows::F16(rows) => rows,
-        };
         let (n_queries, n) = (outs.len() / len, rows.len() / len);
         if n_queries == 0 || n == 0 {
             return;
         }
         assert!(stride >= n && weights.len() >= (n_queries - 1) * stride + n);
-        // SAFETY: as in `dot_rows`.
-        unsafe {
-            (self.mix_rows_half)(
-                weights.as_ptr(),
-                n_queries,
-                rows.as_ptr(),
-                n,
-                len,
-                outs.as_mut_ptr(),
-                stride,
-            )
+        let (weights_at, out) = (weights.as_ptr(), outs.as_mut_ptr());
+        match rows {
+            Rows::F32(rows) => self.mix_rows(weights, rows, len, outs, stride),
+            // SAFETY: as in `dot_rows`.
+            Rows::F16(rows) => unsafe {
+                (self.mix_rows_half)(weights_at, n_queries, rows.as_ptr(), n, len, out, stride)
+            },
+            Rows::Q8 {
+                values,
+                scales,
+                rotated,
+            } => {
+                debug_assert!(!rotated, "what is mixed would come out rotated");
+                let rows = Rows::q8(values, scales, len, rotated);
+                // SAFETY: as in `dot_rows`, and every group has its scale.
+                unsafe { (self.mix_rows_q8)(weights_at, n_queries, &rows, len, out, stride) }
+            }
         }
     }
 

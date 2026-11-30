@@ -9,7 +9,7 @@
 
 use std::slice;
 
-use super::{ActRef, DotQuant, Kernels};
+use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Group, Tile};
@@ -24,6 +24,8 @@ pub static KERNELS: Kernels = Kernels {
     mix_rows,
     dot_rows_half,
     mix_rows_half,
+    dot_rows_q8,
+    mix_rows_q8,
     to_half,
     silu_mul,
     gelu_mul,
@@ -56,6 +58,8 @@ pub static EXACT: Kernels = Kernels {
     mix_rows,
     dot_rows_half,
     mix_rows_half,
+    dot_rows_q8,
+    mix_rows_q8,
     to_half,
     silu_mul,
     gelu_mul,
@@ -258,6 +262,188 @@ pub(super) unsafe fn mix_rows_half_impl(
             };
             for (out, value) in out.iter_mut().zip(row) {
                 *out += weight * half_to_f32(*value);
+            }
+        }
+    }
+}
+
+/// Elements of a query that are rounded at a time.
+pub(super) const Q8_PIECE: usize = 8 * Q8_GROUP;
+
+/// The Hadamard transform of every block of `values`: each element becomes a
+/// sum of the whole block, with a pattern of signs of its own. A second time
+/// it gives the values back, times the length of a block. Blocks are a power
+/// of two long, and no longer than [`Q8_PIECE`].
+#[inline(always)]
+pub(super) fn hadamard_impl(values: &mut [f32], block: usize) {
+    let mut other = [0.0f32; Q8_PIECE];
+    for values in values.chunks_exact_mut(block) {
+        // Every stage pairs the two halves and writes the pairs side by
+        // side, so all stages have the same shape, which vectorizes.
+        let (mut from, mut to) = (&mut *values, &mut other[..block]);
+        for _ in 0..block.ilog2() {
+            let (low, high) = from.split_at(block / 2);
+            for ((pair, a), b) in to.chunks_exact_mut(2).zip(low).zip(high) {
+                pair[0] = a + b;
+                pair[1] = a - b;
+            }
+            std::mem::swap(&mut from, &mut to);
+        }
+        if block.ilog2() % 2 == 1 {
+            to.copy_from_slice(from);
+        }
+    }
+}
+
+/// Rounds `values` to 8-bit integers, and returns the scale that makes them
+/// `values` again, near enough.
+#[inline(always)]
+pub(super) fn to_q8_impl(values: &[f32], out: &mut [i8]) -> f32 {
+    // Kept apart per lane, so that the loop vectorizes.
+    let mut largest = [0.0f32; LANES];
+    let mut chunks = values.chunks_exact(LANES);
+    for chunk in &mut chunks {
+        for (largest, value) in largest.iter_mut().zip(chunk) {
+            *largest = largest.max(value.abs());
+        }
+    }
+    let rest = chunks.remainder().iter().map(|value| value.abs());
+    let largest = largest.into_iter().chain(rest).fold(0.0f32, f32::max);
+    let scale = largest / 127.0;
+    let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    for (out, value) in out.iter_mut().zip(values) {
+        // Adding this rounds to the nearest integer, which is then in the
+        // low bits. It is what vectorizes on every machine.
+        const ROUND: f32 = 12_582_912.0;
+        let bits = (value * inverse + ROUND).to_bits() as i32;
+        *out = ((bits & 0x007f_ffff) - 0x0040_0000) as i8;
+    }
+    scale
+}
+
+/// [`Kernels::dot_rows_any`] for rows of 8-bit integers: rotates and rounds
+/// each query as the rows are, and leaves the product of a piece of it with a
+/// piece of a row to `product`. That takes the query's integers and scales
+/// and the row's, whose length is the query's.
+#[inline(always)]
+pub(super) unsafe fn dot_rows_q8_with(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+    product: impl Fn(&[i8], &[f32], *const i8, *const f32) -> f32,
+) {
+    let &Q8Rows {
+        values,
+        scales,
+        n,
+        rotation,
+    } = rows;
+    let groups = len.div_ceil(Q8_GROUP);
+    // What a rotated product is too large by.
+    let spread = 1.0 / rotation.max(1) as f32;
+    let mut own = [0.0f32; Q8_PIECE];
+    let mut rounded = [0i8; Q8_PIECE];
+    let mut factors = [0.0f32; Q8_PIECE / Q8_GROUP];
+    for h in 0..n_queries {
+        // SAFETY: the caller guarantees `n_queries` queries of `len` floats,
+        // and room for every score.
+        let (query, scores) = unsafe {
+            (
+                slice::from_raw_parts(queries.add(h * len), len),
+                slice::from_raw_parts_mut(scores.add(h * stride), n),
+            )
+        };
+        scores.fill(0.0);
+        for (piece, query) in query.chunks(Q8_PIECE).enumerate() {
+            let own = &mut own[..query.len()];
+            own.copy_from_slice(query);
+            if rotation > 1 {
+                hadamard_impl(own, rotation);
+            }
+            let parts = own
+                .chunks(Q8_GROUP)
+                .zip(rounded.chunks_mut(Q8_GROUP))
+                .zip(&mut factors);
+            for ((values, out), factor) in parts {
+                *factor = to_q8_impl(values, out) * spread;
+            }
+            let query = &rounded[..query.len()];
+            let at = piece * Q8_PIECE;
+            for (j, score) in scores.iter_mut().enumerate() {
+                // SAFETY: the caller guarantees `n` rows of `len` integers,
+                // and a scale for every group of each.
+                let (row, scales) = unsafe {
+                    (
+                        values.add(j * len + at),
+                        scales.add(j * groups + at / Q8_GROUP),
+                    )
+                };
+                *score += product(query, &factors, row, scales);
+            }
+        }
+    }
+}
+
+/// The product of a piece of a query with a piece of a row, as
+/// [`dot_rows_q8_with`] takes it, from group `first` on.
+#[inline(always)]
+pub(super) unsafe fn product_q8_impl(
+    query: &[i8],
+    factors: &[f32],
+    row: *const i8,
+    scales: *const f32,
+    first: usize,
+) -> f32 {
+    let mut sum = 0.0;
+    let parts = query.chunks(Q8_GROUP).zip(factors).enumerate();
+    for (group, (query, factor)) in parts.skip(first) {
+        // SAFETY: the caller guarantees a row as long as the query, and a
+        // scale for every group of it.
+        let (row, scale) = unsafe {
+            (
+                slice::from_raw_parts(row.add(group * Q8_GROUP), query.len()),
+                *scales.add(group),
+            )
+        };
+        let products = query.iter().zip(row).map(|(q, r)| *q as i32 * *r as i32);
+        sum += products.sum::<i32>() as f32 * (factor * scale);
+    }
+    sum
+}
+
+/// See [`Kernels::mix_rows_any`], for rows of 8-bit integers.
+#[inline(always)]
+pub(super) unsafe fn mix_rows_q8_impl(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    let groups = len.div_ceil(Q8_GROUP);
+    for h in 0..n_queries {
+        // SAFETY: the caller guarantees `n_queries` outputs of `len` floats.
+        let out = unsafe { slice::from_raw_parts_mut(outs.add(h * len), len) };
+        for j in 0..rows.n {
+            // SAFETY: the caller guarantees a weight for every row, `len`
+            // integers in each and a scale for every group of them.
+            let (weight, row, scales) = unsafe {
+                (
+                    *weights.add(h * stride + j),
+                    slice::from_raw_parts(rows.values.add(j * len), len),
+                    slice::from_raw_parts(rows.scales.add(j * groups), groups),
+                )
+            };
+            let parts = out.chunks_mut(Q8_GROUP).zip(row.chunks(Q8_GROUP));
+            for ((out, row), scale) in parts.zip(scales) {
+                let factor = weight * scale;
+                for (out, value) in out.iter_mut().zip(row) {
+                    *out += factor * *value as f32;
+                }
             }
         }
     }
@@ -537,6 +723,40 @@ pub(super) unsafe fn mix_rows_half(
 ) {
     // SAFETY: forwarded contract.
     unsafe { mix_rows_half_impl(weights, n_queries, rows, n, len, outs, stride) }
+}
+
+pub(super) unsafe fn dot_rows_q8(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        dot_rows_q8_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |query, factors, row, scales| product_q8_impl(query, factors, row, scales, 0),
+        )
+    }
+}
+
+pub(super) unsafe fn mix_rows_q8(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: the caller upholds the contract of `mix_rows_q8_impl`.
+    unsafe { mix_rows_q8_impl(weights, n_queries, rows, len, outs, stride) }
 }
 
 /// See [`Kernels::to_half`].

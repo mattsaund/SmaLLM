@@ -50,7 +50,7 @@ pub const SESSION_SPECS: [Spec; 7] = [
     value(
         "cache-type",
         None,
-        "What the key/value cache keeps: f16 (default, half the memory) or f32",
+        "What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)",
     ),
     value(
         "cpus",
@@ -417,7 +417,7 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
         cache: match args.get("cache-type") {
             None => CacheType::default(),
             Some(name) => CacheType::from_name(name)
-                .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, f32"))?,
+                .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, f32"))?,
         },
     })
 }

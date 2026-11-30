@@ -25,6 +25,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   first only take memory when requests really come at once. `/slots` shows,
   saves and loads each of them. In the library, `Session::sibling` starts
   another conversation that shares the threads and buffers of the first.
+- **An 8-bit key/value cache.** `--cache-type q8` takes 56 percent of the
+  16-bit cache's memory and has its perplexity (Qwen3 0.6B 32.55 and 32.56).
+  Keys are rotated before they are rounded, as llama.cpp does. At 2,000
+  tokens Qwen3 0.6B generates 12 percent faster with it and reads the prompt
+  9 percent slower, Llama 3.2 1B 2 and 3 percent (i7-14700K, 6 threads).
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`

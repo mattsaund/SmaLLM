@@ -455,8 +455,12 @@ pub unsafe extern "C" fn smallm_session_new(
     let cache = match params.cache_type {
         0 => CacheType::F16,
         1 => CacheType::F32,
+        2 => CacheType::Q8,
         _ => {
-            fail(Status::Invalid, "cache_type is 0 (16-bit) or 1 (32-bit)");
+            fail(
+                Status::Invalid,
+                "cache_type is 0 (16-bit), 1 (32-bit) or 2 (8-bit)",
+            );
             return std::ptr::null_mut();
         }
     };

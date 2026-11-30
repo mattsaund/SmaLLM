@@ -63,6 +63,10 @@ impl<'a> Writer<'a> {
         self.slice(values, u32::to_le_bytes)
     }
 
+    pub fn i8s(&mut self, values: &[i8]) -> Result<()> {
+        self.slice(values, i8::to_le_bytes)
+    }
+
     pub fn f32s(&mut self, values: &[f32]) -> Result<()> {
         self.slice(values, f32::to_le_bytes)
     }
@@ -117,6 +121,10 @@ impl<'a> Reader<'a> {
 
     pub fn u32s(&mut self, values: &mut [u32]) -> Result<()> {
         self.slice(values, u32::from_le_bytes)
+    }
+
+    pub fn i8s(&mut self, values: &mut [i8]) -> Result<()> {
+        self.slice(values, i8::from_le_bytes)
     }
 
     pub fn f32s(&mut self, values: &mut [f32]) -> Result<()> {

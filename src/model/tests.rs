@@ -2180,20 +2180,23 @@ fn convolution_state_survives_rolling_back() {
     }
 }
 
-/// The models with Mamba blocks, in weights of type `ty`: Mamba, Falcon
-/// Mamba, Mamba 2 and Granite 4.0 H.
+/// The models with Mamba blocks, in weights of type `ty`.
 fn mamba_models(ty: TensorType) -> Vec<TinyModel> {
     let mut falcon = TinyModel::new("mamba", ty);
     falcon.ssm_norms = true;
-    // The first seed's weights happen to amplify rounding.
+    // With the first seed's weights, an activation of these two lies so
+    // close to the edge between two 8-bit values that the last bit of a
+    // sum decides. It is another one in a batch than alone on ARM.
     let mut beside = TinyModel::new("falcon-h1", ty);
     beside.seed = 5;
+    let mut jamba = TinyModel::new("jamba", ty);
+    jamba.seed = 2;
     vec![
         TinyModel::new("mamba", ty),
         falcon,
         TinyModel::new("mamba2", ty),
         TinyModel::new("granitehybrid", ty),
-        TinyModel::new("jamba", ty),
+        jamba,
         beside,
         TinyModel::new("nemotron_h", ty),
     ]
@@ -2664,6 +2667,49 @@ fn half_caches_stay_close_to_the_oracle() {
         } else {
             assert_eq!(session.cache_bytes() * 2, exact.cache_bytes(), "{arch}");
         }
+    }
+}
+
+#[test]
+fn caches_of_8_bit_integers_stay_close_to_the_oracle() {
+    for arch in ["llama", "qwen3", "gemma3", "gpt-oss", "deepseek2", "qwen35"] {
+        let model = load(&TinyModel::new(arch, TensorType::F32));
+        let expected = oracle::logits(&model, &LONG_PROMPT);
+        let with = |cache: CacheType| {
+            let config = SessionConfig {
+                n_ctx: 2048,
+                threads: 2,
+                cache,
+                ..Default::default()
+            };
+            let mut session = Session::new(Arc::clone(&model), config).unwrap();
+            session.eval(&LONG_PROMPT).unwrap();
+            session
+        };
+        let mut session = with(CacheType::Q8);
+        let error = relative_error(session.logits(), &expected);
+        assert!(error < 0.06, "{arch}: error {error}");
+        let half = with(CacheType::F16);
+        assert!(session.cache_bytes() < half.cache_bytes(), "{arch}");
+
+        // It can be cut back, shifted, saved and loaded like any other.
+        let whole = session.logits().to_vec();
+        session.truncate(20);
+        session.eval(&LONG_PROMPT[20..]).unwrap();
+        let again: Vec<f64> = whole.iter().map(|v| *v as f64).collect();
+        assert!(relative_error(session.logits(), &again) < 0.02, "{arch}");
+        let mut file = Vec::new();
+        session.save(&mut file, b"").unwrap();
+        let mut other = with(CacheType::Q8);
+        other.restore(&mut &file[..]).unwrap();
+        session.eval(&[5]).unwrap();
+        other.eval(&[5]).unwrap();
+        assert_eq!(session.logits(), other.logits(), "{arch}");
+        // But not by a session that keeps something else.
+        assert!(with(CacheType::F16).restore(&mut &file[..]).is_err());
+        session.shift(2, 10);
+        session.eval(&[6]).unwrap();
+        assert!(session.logits().iter().all(|logit| logit.is_finite()));
     }
 }
 

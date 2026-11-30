@@ -16,13 +16,14 @@
 //! Keys and values are stored as 16-bit floats by default, which halves the
 //! memory and the reading of a long context. That is the precision
 //! llama.cpp keeps too. 32-bit floats keep them exactly as computed, which
-//! the tests that compare against exact math use.
+//! the tests that compare against exact math use. 8-bit integers halve the
+//! memory once more, and cost a little accuracy.
 
 use std::ops::Range;
 
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
-use crate::kernels::{Kernels, Rows};
+use crate::kernels::{Kernels, Q8_GROUP, Rows, from_q8, to_q8};
 use crate::tensor::f16::f16_to_f32;
 
 /// Positions held by one chunk.
@@ -42,6 +43,8 @@ pub enum CacheType {
     F16,
     /// 32-bit floats, as computed.
     F32,
+    /// 8-bit integers, with a scale for every 32 of a key or a value.
+    Q8,
 }
 
 impl CacheType {
@@ -50,6 +53,7 @@ impl CacheType {
         match self {
             CacheType::F16 => "f16",
             CacheType::F32 => "f32",
+            CacheType::Q8 => "q8",
         }
     }
 
@@ -58,6 +62,8 @@ impl CacheType {
         match name {
             "f16" => Some(CacheType::F16),
             "f32" => Some(CacheType::F32),
+            // llama.cpp's name for its own.
+            "q8" | "q8_0" => Some(CacheType::Q8),
             _ => None,
         }
     }
@@ -67,22 +73,39 @@ impl CacheType {
 enum Chunk {
     F32(Box<[f32]>),
     F16(Box<[u16]>),
+    /// Rows of `dim` elements, and the scales of each row's groups. Keys are
+    /// rotated before they are rounded, see [`to_q8`].
+    Q8 {
+        values: Box<[i8]>,
+        scales: Box<[f32]>,
+        dim: usize,
+        rotated: bool,
+    },
 }
 
 impl Chunk {
-    /// A chunk of `len` zeros. An empty chunk allocates nothing.
-    fn new(ty: CacheType, len: usize) -> Chunk {
+    /// A chunk of `rows` rows of `dim` zeros. An empty chunk allocates
+    /// nothing. `rotated` is for rows that only take part in products.
+    fn new(ty: CacheType, rows: usize, dim: usize, rotated: bool) -> Chunk {
+        let len = rows * dim;
         match ty {
             CacheType::F32 => Chunk::F32(vec![0.0; len].into_boxed_slice()),
             CacheType::F16 => Chunk::F16(vec![0; len].into_boxed_slice()),
+            CacheType::Q8 => Chunk::Q8 {
+                values: vec![0; len].into_boxed_slice(),
+                scales: vec![0.0; rows * dim.div_ceil(Q8_GROUP)].into_boxed_slice(),
+                dim,
+                rotated,
+            },
         }
     }
 
     /// Bytes the chunk holds.
     fn bytes(&self) -> usize {
         match self {
-            Chunk::F32(values) => values.len() * size_of::<f32>(),
-            Chunk::F16(values) => values.len() * size_of::<u16>(),
+            Chunk::F32(values) => size_of_val(&**values),
+            Chunk::F16(values) => size_of_val(&**values),
+            Chunk::Q8 { values, scales, .. } => size_of_val(&**values) + size_of_val(&**scales),
         }
     }
 
@@ -92,18 +115,24 @@ impl Chunk {
         match self {
             Chunk::F32(values) => *values = Box::default(),
             Chunk::F16(values) => *values = Box::default(),
+            Chunk::Q8 { values, scales, .. } => {
+                *values = Box::default();
+                *scales = Box::default();
+            }
         }
     }
 
-    /// Makes room for `len` elements if the chunk was freed. What they hold
-    /// is not defined: the caller writes them.
-    fn ensure(&mut self, len: usize) {
+    /// Makes room for `rows` rows of `dim` elements if the chunk was freed.
+    /// What they hold is not defined: the caller writes them.
+    fn ensure(&mut self, rows: usize, dim: usize) {
         let allocate = match self {
             Chunk::F32(values) => values.is_empty(),
             Chunk::F16(values) => values.is_empty(),
+            Chunk::Q8 { values, .. } => values.is_empty(),
         };
-        if allocate && len > 0 {
-            *self = Chunk::new(self.ty(), len);
+        if allocate && rows * dim > 0 {
+            let rotated = matches!(self, Chunk::Q8 { rotated: true, .. });
+            *self = Chunk::new(self.ty(), rows, dim, rotated);
         }
     }
 
@@ -112,30 +141,60 @@ impl Chunk {
         match self {
             Chunk::F32(_) => CacheType::F32,
             Chunk::F16(_) => CacheType::F16,
+            Chunk::Q8 { .. } => CacheType::Q8,
         }
     }
 
-    /// The elements in `range`, for the attention kernels.
+    /// The elements in `range`, whole rows, for the attention kernels.
     fn rows(&self, range: Range<usize>) -> Rows<'_> {
         match self {
             Chunk::F32(values) => Rows::F32(&values[range]),
             Chunk::F16(values) => Rows::F16(&values[range]),
+            Chunk::Q8 {
+                values,
+                scales,
+                dim,
+                rotated,
+            } => Rows::Q8 {
+                scales: &scales[groups(&range, *dim)],
+                values: &values[range],
+                rotated: *rotated,
+            },
         }
     }
 
-    /// Stores `values` from element `at` on.
+    /// Stores `values`, one row, from element `at` on.
     fn put(&mut self, at: usize, values: &[f32], kernels: &Kernels) {
+        let range = at..at + values.len();
         match self {
-            Chunk::F32(stored) => stored[at..at + values.len()].copy_from_slice(values),
-            Chunk::F16(stored) => kernels.to_half(values, &mut stored[at..at + values.len()]),
+            Chunk::F32(stored) => stored[range].copy_from_slice(values),
+            Chunk::F16(stored) => kernels.to_half(values, &mut stored[range]),
+            Chunk::Q8 {
+                values: stored,
+                scales,
+                dim,
+                rotated,
+            } => {
+                let scales = &mut scales[groups(&range, *dim)];
+                to_q8(values, scales, &mut stored[range], *rotated);
+            }
         }
     }
 
-    /// Writes the elements in `range` as they are stored.
+    /// Writes the elements in `range`, whole rows, as they are stored.
     fn save(&self, range: Range<usize>, out: &mut Writer<'_>) -> Result<()> {
         match self {
             Chunk::F32(stored) => out.f32s(&stored[range]),
             Chunk::F16(stored) => out.u16s(&stored[range]),
+            Chunk::Q8 {
+                values,
+                scales,
+                dim,
+                ..
+            } => {
+                out.f32s(&scales[groups(&range, *dim)])?;
+                out.i8s(&values[range])
+            }
         }
     }
 
@@ -144,10 +203,19 @@ impl Chunk {
         match self {
             Chunk::F32(stored) => input.f32s(&mut stored[range]),
             Chunk::F16(stored) => input.u16s(&mut stored[range]),
+            Chunk::Q8 {
+                values,
+                scales,
+                dim,
+                ..
+            } => {
+                input.f32s(&mut scales[groups(&range, *dim)])?;
+                input.i8s(&mut values[range])
+            }
         }
     }
 
-    /// Reads `out.len()` elements from element `at` on, widened.
+    /// Reads `out.len()` elements, one row, from element `at` on, widened.
     fn get(&self, at: usize, out: &mut [f32]) {
         match self {
             Chunk::F32(stored) => out.copy_from_slice(&stored[at..at + out.len()]),
@@ -156,7 +224,26 @@ impl Chunk {
                     *out = f16_to_f32(half);
                 }
             }
+            Chunk::Q8 {
+                values,
+                scales,
+                dim,
+                rotated,
+            } => {
+                let range = at..at + out.len();
+                let scales = &scales[groups(&range, *dim)];
+                from_q8(&values[range], scales, out, *rotated);
+            }
         }
+    }
+}
+
+/// Where the scales of the elements in `range` are, whole rows of `dim`.
+fn groups(range: &Range<usize>, dim: usize) -> Range<usize> {
+    let each = dim.div_ceil(Q8_GROUP);
+    match dim {
+        0 => 0..0,
+        _ => range.start / dim * each..range.end / dim * each,
     }
 }
 
@@ -273,9 +360,10 @@ impl KvCache {
         let dims = self.head_dims.iter().zip(&self.value_dims);
         for (head, (&dim, &value_dim)) in self.heads.iter_mut().zip(dims) {
             while head.keys.len() < chunks {
-                head.keys.push(Chunk::new(self.ty, CHUNK_POSITIONS * dim));
-                head.values
-                    .push(Chunk::new(self.ty, CHUNK_POSITIONS * value_dim));
+                let keys = Chunk::new(self.ty, CHUNK_POSITIONS, dim, rotates(value_dim));
+                head.keys.push(keys);
+                let values = Chunk::new(self.ty, CHUNK_POSITIONS, value_dim, false);
+                head.values.push(values);
             }
         }
     }
@@ -436,16 +524,20 @@ impl KvCache {
             }
             for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
                 let chunks = len.div_ceil(CHUNK_POSITIONS);
-                head.keys.resize_with(chunks, || Chunk::new(self.ty, 0));
-                head.values.resize_with(chunks, || Chunk::new(self.ty, 0));
+                let (dim, value_dim) = (shape.head_dim, shape.value_dim);
+                let ty = self.ty;
+                head.keys
+                    .resize_with(chunks, || Chunk::new(ty, 0, dim, rotates(value_dim)));
+                head.values
+                    .resize_with(chunks, || Chunk::new(ty, 0, value_dim, false));
                 for range in &held {
                     for (chunk, rows) in chunk_rows(range.clone()) {
                         let scaled = |dim: usize| rows.start * dim..rows.end * dim;
                         let keys = &mut head.keys[chunk];
-                        keys.ensure(CHUNK_POSITIONS * shape.head_dim);
+                        keys.ensure(CHUNK_POSITIONS, shape.head_dim);
                         keys.restore(scaled(shape.head_dim), input)?;
                         let values = &mut head.values[chunk];
-                        values.ensure(CHUNK_POSITIONS * shape.value_dim);
+                        values.ensure(CHUNK_POSITIONS, shape.value_dim);
                         values.restore(scaled(shape.value_dim), input)?;
                     }
                 }
@@ -462,8 +554,8 @@ impl KvCache {
             .zip(self.head_dims.iter().zip(&self.value_dims))
         {
             if let (Some(keys), Some(values)) = (head.keys.last_mut(), head.values.last_mut()) {
-                keys.ensure(CHUNK_POSITIONS * dim);
-                values.ensure(CHUNK_POSITIONS * value_dim);
+                keys.ensure(CHUNK_POSITIONS, dim);
+                values.ensure(CHUNK_POSITIONS, value_dim);
             }
         }
         Ok(())
@@ -524,12 +616,12 @@ impl KvCache {
                         fix_key(layer, &mut row);
                         // A layer with a window may have freed the chunk the
                         // row moves to.
-                        head.keys[target].ensure(CHUNK_POSITIONS * dim);
+                        head.keys[target].ensure(CHUNK_POSITIONS, dim);
                         head.keys[target].put(place, &row, kernels);
                         let ((source, start), (target, place)) =
                             (at(from, value_dim), at(from - discard, value_dim));
                         head.values[source].get(start, &mut value_row);
-                        head.values[target].ensure(CHUNK_POSITIONS * value_dim);
+                        head.values[target].ensure(CHUNK_POSITIONS, value_dim);
                         head.values[target].put(place, &value_row, kernels);
                     }
                 }
@@ -596,6 +688,13 @@ impl KvCache {
             position = run_end;
         }
     }
+}
+
+/// Whether keys are rotated before they are rounded to 8-bit integers. Those
+/// that values are read out of are not, and those have no values beside
+/// them.
+fn rotates(value_dim: usize) -> bool {
+    value_dim > 0
 }
 
 /// The chunks that hold the positions in `range`, each with the rows of it
@@ -687,7 +786,54 @@ mod tests {
         match rows {
             Rows::F32(values) => values.to_vec(),
             Rows::F16(values) => values.iter().map(|&half| f16_to_f32(half)).collect(),
+            Rows::Q8 { .. } => unreachable!("no test reads these back"),
         }
+    }
+
+    #[test]
+    fn values_round_to_the_nearest_of_their_group() {
+        let mut rng = crate::testing::Rng(3);
+        for len in [1, 5, 32, 64, 80, 96, 300, 512] {
+            let values = rng.floats(len, -3.0, 3.0);
+            let mut bytes = vec![0i8; len];
+            let mut scales = vec![0.0f32; len.div_ceil(Q8_GROUP)];
+            let mut back = vec![0.0f32; len];
+            to_q8(&values, &mut scales, &mut bytes, false);
+            for (group, values) in values.chunks(Q8_GROUP).enumerate() {
+                let largest = values.iter().fold(0.0f32, |max, v| max.max(v.abs()));
+                assert!((scales[group] * 127.0 - largest).abs() < 1e-5);
+            }
+            from_q8(&bytes, &scales, &mut back, false);
+            for (index, (value, back)) in values.iter().zip(&back).enumerate() {
+                let error = (value - back).abs();
+                assert!(
+                    error <= scales[index / Q8_GROUP] * 0.5001,
+                    "{value} became {back}"
+                );
+            }
+            // Rotated they come back as near, over all.
+            to_q8(&values, &mut scales, &mut bytes, true);
+            from_q8(&bytes, &scales, &mut back, true);
+            let error: f32 = values.iter().zip(&back).map(|(a, b)| (a - b).powi(2)).sum();
+            let size: f32 = values.iter().map(|value| value * value).sum();
+            assert!(error < 1e-4 * size, "{len}: {error} of {size}");
+        }
+        // One that stands out wipes out its neighbors, but not when the row
+        // is rotated first.
+        let mut values = vec![0.01f32; 64];
+        values[5] = 1.0;
+        for rotated in [false, true] {
+            let (mut bytes, mut scales) = (vec![0i8; 64], vec![0.0f32; 2]);
+            let mut back = vec![0.0f32; 64];
+            to_q8(&values, &mut scales, &mut bytes, rotated);
+            from_q8(&bytes, &scales, &mut back, rotated);
+            let error: f32 = values.iter().zip(&back).map(|(a, b)| (a - b).powi(2)).sum();
+            assert_eq!(error.sqrt() < 0.005, rotated, "{error}");
+        }
+        // Zeros have no scale to divide by.
+        let (mut bytes, mut scales) = ([9i8; 4], [7.0f32]);
+        to_q8(&[0.0; 4], &mut scales, &mut bytes, true);
+        assert_eq!((bytes, scales), ([0; 4], [0.0]));
     }
 
     /// A recognizable vector for a layer, head and position.

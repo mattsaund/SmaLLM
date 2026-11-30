@@ -26,8 +26,9 @@ and the engine matches llama.cpp on real models there.
   `src/threads.rs` count them, by `cpu_capacity` on Linux, among the CPUs
   in the process's affinity mask. Physical cores are told apart by their
   sibling lists, since some boards number each cluster's cores from zero.
-- **Memory.** The key/value cache keeps 16-bit floats and grows in chunks
-  of 256 positions as the context fills. Recurrent models (Mamba, RWKV)
+- **Memory.** The key/value cache keeps 16-bit floats, or 8-bit integers
+  with `--cache-type q8`, and grows in chunks of 256 positions as the
+  context fills. Recurrent models (Mamba, RWKV)
   keep a fixed state plus one saved copy of it.
 
 The desktop's numbers against llama.cpp are in the README.

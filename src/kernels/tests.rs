@@ -993,6 +993,115 @@ fn half_attention_kernels_match_the_definition() {
 }
 
 #[test]
+fn attention_kernels_on_8_bit_rows_match_the_definition() {
+    let mut rng = Rng(29);
+    for kernels in available() {
+        for len in [1usize, 7, 8, 9, 24, 32, 40, 64, 71, 128] {
+            for n_queries in [1, 2, 3, 4, 5, 8] {
+                for n in [0, 1, 2, 5, 33] {
+                    let groups = len.div_ceil(Q8_GROUP);
+                    let queries = rng.floats(n_queries * len, -2.0, 2.0);
+                    let values: Vec<i8> = rng
+                        .bytes(n * len)
+                        .iter()
+                        .map(|&b| (b as i8).max(-127))
+                        .collect();
+                    let scales = rng.floats(n * groups, 0.001, 0.02);
+                    // What a query is rounded to.
+                    let round = |query: &[f32]| {
+                        let mut bytes = vec![0i8; len];
+                        let (mut scales, mut out) = (vec![0.0; groups], vec![0.0; len]);
+                        to_q8(query, &mut scales, &mut bytes, false);
+                        from_q8(&bytes, &scales, &mut out, false);
+                        out
+                    };
+                    let rounded: Vec<f32> = queries.chunks(len).flat_map(round).collect();
+                    let row = |j: usize, i: usize| {
+                        values[j * len + i] as f64 * scales[j * groups + i / Q8_GROUP] as f64
+                    };
+                    let rows = Rows::Q8 {
+                        values: &values,
+                        scales: &scales,
+                        rotated: false,
+                    };
+                    let stride = n + 1;
+                    let what = format!("{} len {len} queries {n_queries} rows {n}", kernels.name);
+
+                    let mut scores = vec![-7.0f32; n_queries * stride];
+                    kernels.dot_rows_any(&queries, rows, len, &mut scores, stride);
+                    for h in 0..n_queries {
+                        for j in 0..n {
+                            let expected: f64 = (0..len)
+                                .map(|i| rounded[h * len + i] as f64 * row(j, i))
+                                .sum();
+                            assert_close(scores[h * stride + j], expected, 3.0 * len as f64, &what);
+                        }
+                        assert_eq!(scores[h * stride + n], -7.0, "{what}: wrote past the rows");
+                    }
+
+                    let weights = rng.floats(n_queries * stride, -1.0, 1.0);
+                    let start = rng.floats(n_queries * len, -1.0, 1.0);
+                    let mut outs = start.clone();
+                    kernels.mix_rows_any(&weights, rows, len, &mut outs, stride);
+                    for h in 0..n_queries {
+                        for i in 0..len {
+                            let mixed: f64 = (0..n)
+                                .map(|j| weights[h * stride + j] as f64 * row(j, i))
+                                .sum();
+                            let expected = start[h * len + i] as f64 + mixed;
+                            assert_close(
+                                outs[h * len + i],
+                                expected,
+                                3.0 * (n as f64 + 1.0),
+                                &what,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_rows_keep_their_products() {
+    let mut rng = Rng(31);
+    for len in [1usize, 24, 32, 64, 80, 96, 128, 300, 512] {
+        let (n, n_queries, groups) = (9, 3, len.div_ceil(Q8_GROUP));
+        let mut rows = rng.floats(n * len, -1.0, 1.0);
+        // One element that stands out, as keys of real models have.
+        rows.chunks_mut(len).for_each(|row| row[len / 2] *= 40.0);
+        let queries = rng.floats(n_queries * len, -1.0, 1.0);
+        let (mut values, mut scales) = (vec![0i8; n * len], vec![0.0; n * groups]);
+        for (j, row) in rows.chunks(len).enumerate() {
+            let values = &mut values[j * len..][..len];
+            to_q8(row, &mut scales[j * groups..][..groups], values, true);
+        }
+        let stored = Rows::Q8 {
+            values: &values,
+            scales: &scales,
+            rotated: true,
+        };
+        let size = |row: &[f32]| row.iter().map(|value| value * value).sum::<f32>().sqrt();
+        for kernels in available() {
+            let mut scores = vec![0.0f32; n_queries * n];
+            kernels.dot_rows_any(&queries, stored, len, &mut scores, n);
+            for (index, score) in scores.iter().enumerate() {
+                let query = &queries[index / n * len..][..len];
+                let row = &rows[index % n * len..][..len];
+                let exact: f32 = query.iter().zip(row).map(|(a, b)| a * b).sum();
+                let bound = 0.012 * size(query) * size(row);
+                assert!(
+                    (score - exact).abs() <= bound,
+                    "{} len {len}: {score} for {exact}",
+                    kernels.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn half_conversions_are_exact() {
     // Every half widens exactly, through the branch-free conversion too.
     for half in 0..=u16::MAX {

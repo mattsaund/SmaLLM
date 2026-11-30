@@ -399,10 +399,32 @@ that has a cache. That halves both the memory and what attention reads, and
 at a 4,096-token context generation is about 14 percent faster than with
 32-bit floats. `--cache-type f32` keeps them exact, which the tests that
 compare against exact math use. DeepSeek's latent attention caches one
-compressed row per position instead of a key and a value per head. Layers that reuse another layer's cache, as the last
-twenty of Gemma 4 do, and convolution layers cost nothing per position. A
-conversation can be rolled back to any earlier position, which is how a
-chat that shares its beginning with the last one skips the shared part.
+compressed row per position instead of a key and a value per head. Layers
+that reuse another layer's cache, as the last twenty of Gemma 4 do, and
+convolution layers cost nothing per position. A conversation can be rolled
+back to any earlier position, which is how a chat that shares its beginning
+with the last one skips the shared part.
+
+`--cache-type q8` keeps 8-bit integers with a scale for every 32, which
+takes 56 percent of the memory. The query is rounded the same way, and the
+scores are integer products. Keys are rotated before they are rounded
+(`to_q8` in `kernels/mod.rs`): the Hadamard transform spreads an element
+that stands out over the whole row, where it no longer takes the precision
+of the 31 others in its group. Queries are rotated too, so the products stay
+the same. llama.cpp does this as well. Values are not rotated, since it made
+no difference there.
+
+| Qwen3 0.6B (Q4_K_M) | f16 | q8 | q8, keys not rotated |
+|---|---|---|---|
+| Perplexity (17,340 tokens) | 32.56 | 32.55 | 32.91 |
+| Mean KL divergence from f32 | 0.0143 | 0.0186 | 0.0563 |
+| Cache for 2,048 tokens | 235 MB | 132 MB | 132 MB |
+| Prompt of 2,000 tokens, tokens/s | 752 | 687 | |
+| Generation after it, tokens/s | 56.4 | 63.0 | |
+
+The 0.0143 is what any change in rounding does to this model. llama.cpp's
+8-bit cache measures 0.0178 against its own (i7-14700K, 6 threads, while the
+desktop was in use).
 
 Layers that attend over a window (Gemma 2, 3 and 4, gpt-oss, LFM2, Inkling)
 free the chunks that fall behind it. How far back a chunk may still be

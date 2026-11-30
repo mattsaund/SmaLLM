@@ -20,7 +20,7 @@ use std::arch::x86_64::*;
 use std::slice;
 
 use super::scalar;
-use super::{ActRef, DotQuant, Kernels, TileDot};
+use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, TileDot};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Decoder, Group, Tile};
@@ -43,6 +43,8 @@ const fn kernels(name: &'static str, tile_dot: TileDot) -> Kernels {
         mix_rows,
         dot_rows_half,
         mix_rows_half,
+        dot_rows_q8,
+        mix_rows_q8,
         to_half,
         silu_mul,
         gelu_mul,
@@ -1187,6 +1189,154 @@ unsafe fn dot_rows_half(
                 _ => dot_rows_half_group::<4>(q, rows, n, len, s, stride),
             }
             h += 4;
+        }
+    }
+}
+
+/// Eight 8-bit integers as floats.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn load_i8(p: *const i8) -> __m256 {
+    // SAFETY: the caller guarantees eight readable integers at `p`.
+    unsafe { _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p.cast()))) }
+}
+
+/// [`scalar::product_q8_impl`] with 32 integers at a time.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn product_q8(query: &[i8], factors: &[f32], row: *const i8, scales: *const f32) -> f32 {
+    let whole = query.len() / Q8_GROUP;
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    // SAFETY: the caller guarantees a row as long as the query, and a scale
+    // for every group of it.
+    unsafe {
+        for (group, &factor) in factors[..whole].iter().enumerate() {
+            let at = group * Q8_GROUP;
+            let q = _mm256_loadu_si256(query.as_ptr().add(at).cast());
+            let r = _mm256_loadu_si256(row.add(at).cast());
+            // `maddubs` takes unsigned bytes on one side, so the query's
+            // signs move to the row. Two products of 127 times 127 fit into
+            // 16 bits.
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(r, q));
+            let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+            acc = _mm256_fmadd_ps(sums, _mm256_set1_ps(factor * *scales.add(group)), acc);
+        }
+        match whole * Q8_GROUP == query.len() {
+            true => hsum(acc),
+            false => hsum(acc) + scalar::product_q8_impl(query, factors, row, scales, whole),
+        }
+    }
+}
+
+/// See [`Kernels::dot_rows_any`], for rows of 8-bit integers.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_rows_q8(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q8_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |query, factors, row, scales| product_q8(query, factors, row, scales),
+        )
+    }
+}
+
+/// Adds the weighted rows' integers from element `at` on to `G` outputs,
+/// `8 * K` of them, which are all of one group.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn mix_rows_q8_block<const G: usize, const K: usize>(
+    weights: *const f32,
+    rows: &Q8Rows,
+    [len, at]: [usize; 2],
+    outs: *mut f32,
+    stride: usize,
+) {
+    let groups = len.div_ceil(Q8_GROUP);
+    // SAFETY: as in `mix_rows_block`, with rows of integers and a scale for
+    // every group of each.
+    unsafe {
+        let mut acc = [[_mm256_setzero_ps(); K]; G];
+        for (g, out) in acc.iter_mut().enumerate() {
+            for (k, part) in out.iter_mut().enumerate() {
+                *part = _mm256_loadu_ps(outs.add(g * len + at + k * 8));
+            }
+        }
+        for j in 0..rows.n {
+            let row = rows.values.add(j * len + at);
+            let scale = *rows.scales.add(j * groups + at / Q8_GROUP);
+            let mut values = [_mm256_setzero_ps(); K];
+            for (k, value) in values.iter_mut().enumerate() {
+                *value = load_i8(row.add(k * 8));
+            }
+            for (g, out) in acc.iter_mut().enumerate() {
+                let weight = _mm256_set1_ps(*weights.add(g * stride + j) * scale);
+                for (part, value) in out.iter_mut().zip(&values) {
+                    *part = _mm256_fmadd_ps(weight, *value, *part);
+                }
+            }
+        }
+        for (g, out) in acc.iter().enumerate() {
+            for (k, part) in out.iter().enumerate() {
+                _mm256_storeu_ps(outs.add(g * len + at + k * 8), *part);
+            }
+        }
+    }
+}
+
+/// See [`Kernels::mix_rows_any`]. Outputs are taken three at a time, and a
+/// group of elements at a time, whose sums stay in registers across rows.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn mix_rows_q8(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    let groups = len.div_ceil(Q8_GROUP);
+    // SAFETY: forwarded contract. The blocks cover the whole groups and the
+    // eights of the last one, and the tail the rest.
+    unsafe {
+        let mut h = 0;
+        while h < n_queries {
+            let (w, o) = (weights.add(h * stride), outs.add(h * len));
+            let mut at = 0;
+            while at + 8 <= len {
+                let whole = at % Q8_GROUP == 0 && at + Q8_GROUP <= len;
+                match (n_queries - h, whole) {
+                    (1, true) => mix_rows_q8_block::<1, 4>(w, rows, [len, at], o, stride),
+                    (2, true) => mix_rows_q8_block::<2, 4>(w, rows, [len, at], o, stride),
+                    (_, true) => mix_rows_q8_block::<3, 4>(w, rows, [len, at], o, stride),
+                    (1, _) => mix_rows_q8_block::<1, 1>(w, rows, [len, at], o, stride),
+                    (2, _) => mix_rows_q8_block::<2, 1>(w, rows, [len, at], o, stride),
+                    (_, _) => mix_rows_q8_block::<3, 1>(w, rows, [len, at], o, stride),
+                }
+                at += if whole { Q8_GROUP } else { 8 };
+            }
+            for g in 0..(n_queries - h).min(3) {
+                for j in 0..rows.n {
+                    for t in at..len {
+                        let scale = *rows.scales.add(j * groups + t / Q8_GROUP);
+                        let weight = *w.add(g * stride + j) * scale;
+                        *o.add(g * len + t) += weight * *rows.values.add(j * len + t) as f32;
+                    }
+                }
+            }
+            h += 3;
         }
     }
 }

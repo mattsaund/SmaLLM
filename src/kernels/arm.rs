@@ -21,17 +21,18 @@ use std::arch::aarch64::*;
 use std::arch::asm;
 
 use super::scalar;
-use super::{ActRef, DotQuant, Kernels, TileDot, TileDot4};
+use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::quant::{self, Tile};
 
 /// Kernels for every AArch64 CPU.
-pub static KERNELS: Kernels = kernels("neon", row_quant_widening, tile_dot, None);
+pub static KERNELS: Kernels = kernels("neon", row_quant_widening, dot_rows_q8, tile_dot, None);
 
 /// Kernels for CPUs with the dot product extension.
 pub static KERNELS_DOTPROD: Kernels = kernels(
     "neon+dotprod",
     row_quant_sdot,
+    dot_rows_q8_sdot,
     tile_dot_sdot,
     Some(tile_dot4_sdot),
 );
@@ -41,6 +42,7 @@ pub static KERNELS_DOTPROD: Kernels = kernels(
 const fn kernels(
     name: &'static str,
     row_quant: fn(TensorType) -> DotQuant,
+    dot_rows_q8: RowsQ8Fn,
     tile_dot: TileDot,
     tile_dot4: Option<TileDot4>,
 ) -> Kernels {
@@ -57,6 +59,8 @@ const fn kernels(
         mix_rows,
         dot_rows_half,
         mix_rows_half,
+        dot_rows_q8,
+        mix_rows_q8,
         silu_mul,
         gelu_mul,
         softmax,
@@ -411,6 +415,155 @@ unsafe fn dot_rows_half(
 ) {
     // SAFETY: forwarded contract.
     unsafe { dot_rows_of(queries, n_queries, rows, n, len, scores, stride) }
+}
+
+/// Eight 8-bit integers as floats.
+#[inline(always)]
+unsafe fn eight_i8(p: *const i8) -> [float32x4_t; 2] {
+    // SAFETY: the caller guarantees eight readable integers at `p`.
+    unsafe {
+        let wide = vmovl_s8(vld1_s8(p));
+        [
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(wide))),
+        ]
+    }
+}
+
+/// [`scalar::product_q8_impl`] with 32 integers at a time.
+#[inline(always)]
+unsafe fn product_q8<D: ByteDot>(
+    query: &[i8],
+    factors: &[f32],
+    row: *const i8,
+    scales: *const f32,
+) -> f32 {
+    let whole = query.len() / Q8_GROUP;
+    // SAFETY: the caller guarantees a row as long as the query, and a scale
+    // for every group of it.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        for (group, &factor) in factors[..whole].iter().enumerate() {
+            let at = group * Q8_GROUP;
+            let mut sums = vdupq_n_s32(0);
+            for half in [0, 16] {
+                let q = vld1q_s8(query.as_ptr().add(at + half));
+                sums = D::add_products(sums, vld1q_s8(row.add(at + half)), q);
+            }
+            acc = vfmaq_n_f32(acc, vcvtq_f32_s32(sums), factor * *scales.add(group));
+        }
+        match whole * Q8_GROUP == query.len() {
+            true => vaddvq_f32(acc),
+            false => vaddvq_f32(acc) + scalar::product_q8_impl(query, factors, row, scales, whole),
+        }
+    }
+}
+
+/// See [`Kernels::dot_rows_any`], for rows of 8-bit integers.
+#[inline(always)]
+unsafe fn dot_rows_q8_of<D: ByteDot>(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q8_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |query, factors, row, scales| product_q8::<D>(query, factors, row, scales),
+        )
+    }
+}
+
+unsafe fn dot_rows_q8(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract.
+    unsafe { dot_rows_q8_of::<Widening>(queries, n_queries, rows, len, scores, stride) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_rows_q8_sdot(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract.
+    unsafe { dot_rows_q8_of::<Sdot>(queries, n_queries, rows, len, scores, stride) }
+}
+
+/// See [`Kernels::mix_rows_any`], for rows of 8-bit integers. Outputs are
+/// taken two at a time, and a group of elements at a time, whose sums stay in
+/// registers across rows.
+unsafe fn mix_rows_q8(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q8Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    let groups = len.div_ceil(Q8_GROUP);
+    // SAFETY: as in `dot_rows_q8`, with `n_queries` outputs of `len` floats.
+    unsafe {
+        let mut h = 0;
+        while h < n_queries {
+            let count = (n_queries - h).min(2);
+            for group in 0..groups {
+                let start = group * Q8_GROUP;
+                let end = (start + Q8_GROUP).min(len);
+                let eights = (end - start) / 8;
+                let mut acc = [[vdupq_n_f32(0.0); 8]; 2];
+                for (g, acc) in acc[..count].iter_mut().enumerate() {
+                    for (k, acc) in acc[..2 * eights].iter_mut().enumerate() {
+                        *acc = vld1q_f32(outs.add((h + g) * len + start + 4 * k));
+                    }
+                }
+                for j in 0..rows.n {
+                    let row = rows.values.add(j * len + start);
+                    let scale = *rows.scales.add(j * groups + group);
+                    let factors = [0, 1].map(|g| match g < count {
+                        true => *weights.add((h + g) * stride + j) * scale,
+                        false => 0.0,
+                    });
+                    for eight in 0..eights {
+                        let [low, high] = eight_i8(row.add(8 * eight));
+                        for (acc, &factor) in acc[..count].iter_mut().zip(&factors) {
+                            acc[2 * eight] = vfmaq_n_f32(acc[2 * eight], low, factor);
+                            acc[2 * eight + 1] = vfmaq_n_f32(acc[2 * eight + 1], high, factor);
+                        }
+                    }
+                    for t in 8 * eights..end - start {
+                        for (g, &factor) in factors[..count].iter().enumerate() {
+                            *outs.add((h + g) * len + start + t) += factor * *row.add(t) as f32;
+                        }
+                    }
+                }
+                for (g, acc) in acc[..count].iter().enumerate() {
+                    for (k, acc) in acc[..2 * eights].iter().enumerate() {
+                        vst1q_f32(outs.add((h + g) * len + start + 4 * k), *acc);
+                    }
+                }
+            }
+            h += 2;
+        }
+    }
 }
 
 /// Adds the weighted rows to `G` outputs, `4 * K` floats of each at a time.
