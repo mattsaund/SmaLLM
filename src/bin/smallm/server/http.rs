@@ -181,7 +181,7 @@ pub fn send_line(stream: &mut impl Write, line: &str) -> io::Result<()> {
 
 /// Sends one event with a name of its own.
 pub fn send_named_event(stream: &mut impl Write, name: &str, data: &str) -> io::Result<()> {
-    write!(stream, "event: {name}\n")?;
+    writeln!(stream, "event: {name}")?;
     send_event(stream, data)
 }
 
