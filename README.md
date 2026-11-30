@@ -8,8 +8,8 @@ configuration. Anonymous memory beyond the mapped model file is a few MB.
 **Binary size, release builds:**\
 1.66 MB Linux (x86_64), 1.37 MB Linux (arm64)\
 1.34 MB Linux (armv7), 1.09 MB Linux (riscv64)\
-1.57 MB macOS (Intel), 1.33 MB macOS (Apple silicon)\
-1.81 MB Windows (x86_64), 1.51 MB Windows (arm64)
+1.57 MB macOS (Intel), 1.35 MB macOS (Apple silicon)\
+1.82 MB Windows (x86_64), 1.51 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.6 MB. llama.cpp b12858: 637 MB. [Memory](#memory) has the method and the
@@ -273,8 +273,8 @@ llama.cpp b12858 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.09 to 1.81 MB depending on the
-platform. The engine as a shared library is 1.08 to 1.49 MB. llama.cpp
+The program (chat, server, downloader) is 1.09 to 1.82 MB depending on the
+platform. The engine as a shared library is 1.09 to 1.49 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -376,7 +376,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.5.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.6.1. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

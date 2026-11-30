@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## Unreleased
+## 0.6.1 - 2026-11-30
 
 - **Prompts are fast again on ARM64.** The ready-made 0.5.0 programs and
   libraries for ARM64 read prompts 2.3 times slower than they should have: a
@@ -38,6 +38,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   logits took a scalar `tanh` per vocabulary entry. Attention with one
   key/value head splits its query heads between threads that have nothing
   else to do, which makes Gemma 4 E2B 17 percent faster at 3,500 tokens.
+- **Several requests at once are faster.** A weight row is unpacked once for
+  four tokens of Q4_K and Q6_K weights, which is 40 percent less time per token
+  on x86 and 32 on an A76, for several requests and for guesses. Four clients
+  of Llama 3.2 1B get 183 tokens per second together on the i7-14700K (169 from
+  llama.cpp, 177 from Ollama) and 18.3 on the A733 (17.8 from llama.cpp).
+  Answers still do not depend on what else runs.
 - **AVX-512's byte multiply** where a CPU has no AVX-VNNI: AMD's Zen 4 and
   Intel's 10th and 11th generation Core. The multiplies of Q8_0, MXFP4 and
   the IQ formats take 28 percent less time with it in prompts (measured on an
@@ -55,8 +61,7 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   ones. Against the current llama.cpp and Ollama, SmaLLM reads prompts faster
   on all 29 models and formats measured. It generates faster than llama.cpp's
   release on 28 of them, and about as fast as Ollama and as llama.cpp with its
-  threads tuned. Four clients at once get 168 tokens per second together from
-  Llama 3.2 1B, 171 from llama.cpp and 179 from Ollama.
+  threads tuned.
 
 ## 0.5.0 - 2026-11-30
 

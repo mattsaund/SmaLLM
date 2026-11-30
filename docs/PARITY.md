@@ -21,12 +21,12 @@ generated after it. "Tuned" is llama.cpp with `OMP_WAIT_POLICY=active`,
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 1.09 to 1.81 MB, no dependencies | 8.5 MB of CPU libraries, 27 MB with its server | 45 MB, with 65 MB of CPU libraries |
+| Binary size | 1.09 to 1.82 MB, no dependencies | 8.5 MB of CPU libraries, 27 MB with its server | 45 MB, with 65 MB of CPU libraries |
 | A server's own memory, Llama 3.2 1B | 32 MB | 695 MB | 1,038 MB |
 | A server's own memory, gpt-oss-20b | 66 MB | 9,957 MB | 11,817 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.48 times as fast on average, 1.44 times tuned | SmaLLM is 1.52 times as fast |
 | Generation speed | Ahead of llama.cpp on 28, of llama.cpp tuned on 20, of Ollama on 21 | SmaLLM is 1.18 times as fast on average, 1.03 times tuned | SmaLLM is 1.04 times as fast |
-| Four clients at once, Llama 3.2 1B | 168 tokens per second together | 171, 177 tuned | 179 |
+| Four clients at once, Llama 3.2 1B | 183 tokens per second together | 169, 177 tuned | 177 |
 
 Tokens per second, the fastest in bold:
 
@@ -92,7 +92,40 @@ mapped:
 Mapped pages can be dropped and read again, and every process that maps the
 file shares them. The README's Memory section has the trade-offs.
 
-@@ARM@@
+## Measured on ARM
+
+Allwinner A733 (2 Cortex-A76 at 2.0 GHz and 6 Cortex-A55, dot product, no
+i8mm, 12 GB), on the two A76 cores with 2 threads. The same engines and method,
+with a 128-token prompt, each run started below 62°C, best of three. llama.cpp
+is the same within 1 percent with its threads tuned.
+[DEVELOPMENT.md](DEVELOPMENT.md) has the details.
+
+| Model | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|---|---|---|
+| SmolLM2 135M | **414** | 120 | 129 | **61.2** | 55.4 | 56.4 |
+| Gemma 3 270M | **437** | 139 | 148 | 31.7 | **31.8** | 31.6 |
+| LFM2.5 350M | **179** | 111 | 144 | **37.7** | 33.8 | 35.6 |
+| Granite 4.0 H 350M | **140** | 95.4 | 112 | **31.9** | 25.4 | 25.8 |
+| Falcon-H1 0.5B | **86.3** | 57.2 | 69.3 | **23.3** | 18.4 | 18.6 |
+| Qwen3 0.6B | **103** | 66.2 | 85.4 | **20.4** | 16.7 | 17.2 |
+| Qwen3.5 0.8B | **80.4** | 48.9 | 57.4 | **15.3** | 12.7 | 13.1 |
+| Llama 3.2 1B | **53.6** | 29.2 | 41.7 | **11.4** | 10.0 | 10.7 |
+| LFM3 1.7B (Q4_0) | 41.5 | **44.5** | 42.6 | **8.9** | 8.5 | 8.6 |
+| Nemotron 3.5 Bolt E4B | **19.5** | 8.4 | Not measured | **2.9** | 2.6 | Not measured |
+| Llama 3.2 1B (Q2_K) | **49.5** | 13.4 | Not measured | **10.7** | 8.6 | Not measured |
+| Llama 3.2 1B (Q3_K_M) | **52.3** | 13.3 | Not measured | **10.1** | 8.0 | Not measured |
+| Llama 3.2 1B (IQ3_M) | **47.7** | 7.2 | Not measured | **4.9** | 4.8 | Not measured |
+| Llama 3.2 1B (IQ2_XXS) | **51.6** | 10.1 | Not measured | **7.6** | 6.9 | Not measured |
+
+With prompts on all 8 cores, its default, SmaLLM reads them at 70.7 (Llama
+3.2 1B), 148 (Qwen3 0.6B), 56.9 (LFM3) and 24.7 (Nemotron) tokens per second.
+llama.cpp with 8 threads reads them at 46.9, 88.6 and 61.5 (the first three).
+Four clients at once get 18.3 tokens per second together from Llama 3.2 1B on
+the two fast cores, and 17.8 from llama.cpp, whose server holds 1,377 MB of
+its own then, SmaLLM's 37 MB.
+
+Memory reads 9.9 GB/s on this board with one core or two, so generation is
+near its ceiling on every engine.
 
 ## Hardware
 
@@ -160,9 +193,9 @@ file shares them. The README's Memory section has the trade-offs.
 
 **Ahead:** memory (6 to 150 times less of a process's own), size (a fifth of
 llama.cpp's libraries, a sixteenth with its server), and prompts on x86 and
-ARM, 1.4 to 1.5 times as fast on average on x86 and 1.4 to 7 times on ARM's
+ARM, 1.4 to 1.5 times as fast on average on x86 and 1.2 to 7 times on ARM's
 Q4_K_M and low-bit files. Generation is ahead of llama.cpp and Ollama as they
-are released.
+are released, with one client and with several.
 
 **At parity:** CPU inference for the most-used model families, every
 common weight format, tokenizers, chat templates, tools, grammars and JSON
@@ -177,11 +210,9 @@ handling.
 2. No image or audio input. About half of llama.cpp's architectures, with
    the widely used ones among them.
 3. Converting and quantizing models.
-4. Four clients at once, 2 percent behind llama.cpp's release and 6 behind
-   Ollama.
-5. Generation against a tuned llama.cpp on one x86 thread (4 percent), and
+4. Generation against a tuned llama.cpp on one x86 thread (4 percent), and
    with gpt-oss, IQ2_XXS and IQ1 files (4 to 16 percent).
-6. Q4_0 prompts on two ARM cores (7 percent).
+5. Q4_0 prompts on ARM (7 percent on two cores).
 
 ## Keeping this page current
 

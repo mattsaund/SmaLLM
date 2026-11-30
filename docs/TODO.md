@@ -35,7 +35,7 @@ default binary stays small.
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.5.0
+- [x] Tagged releases, the latest 0.6.1
 
 ## Fixes from board testing
 
@@ -53,9 +53,12 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] Speed and memory measured on a first ARM board, the Allwinner A733. Results in
       [DEVELOPMENT.md](DEVELOPMENT.md).
 - [x] Thread counts right on boards whose clusters number their cores from zero, and within the CPU affinity mask.
-- [ ] Llama 3.2 1B measured on a board, for the README's tables.
+- [x] Llama 3.2 1B measured on a board, for the README's tables.
 - [ ] More boards: the RK3588 and the Raspberry Pi 5.
-- [ ] The model-by-model comparison in PARITY.md repeated on ARM, against llama.cpp built on the board.
+- [x] The model-by-model comparison in PARITY.md repeated on ARM, against llama.cpp's release and Ollama.
+- [x] A comparison that anyone can repeat (`tools/reference/speed.py`), with the release builds of all three engines,
+      each from the same depth of context. The earlier one measured llama.cpp too slow.
+- [x] A check that released kernels call no other functions, after 0.5.0's ARM programs shipped with one that did.
 - [ ] Round the scales of 32-element activation groups to 16 bits, as ggml does. SmaLLM keeps them in 32 bits, which
       leaves its logits a little apart from llama.cpp's on the formats that use these groups (Q4_0, Q8_0, MXFP4,
       NVFP4, Q2_0). Rounding them moved Inkling 2 Mini's UD-Q2_K_XL logits from a cosine similarity of 0.9997 to
@@ -204,9 +207,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       token on the A733. With 16-bit keys and values widened by `fcvtl`, attention went from 1.52 to 0.38 ms per
       token, the SiLU gate from 0.39 to 0.26 and quantizing from 0.40 to 0.32. `quantize` gives exactly the
       portable bytes.
-- [ ] Q4_0 prompt reading on NEON, still 9 percent behind llama.cpp b12711 on the A733's two A76 cores (40.6
-      against 44.6 tokens per second), and 7 percent on one (21.1 against 22.8), though ahead on all 8 cores
-      (50.3). What was tried and what is left, in DEVELOPMENT.md:
+- [ ] Q4_0 prompt reading on NEON, still 7 percent behind llama.cpp b12858 on the A733's two A76 cores (41.5
+      against 44.5 tokens per second), and 2 to 8 percent on all 8 (56.9 against 57.5, or 61.5 tuned). What was
+      tried and what is left, in DEVELOPMENT.md:
       - [x] Zero the paired tile loops' sums with `fmov` from `xzr` instead of `movi`: 27.0 to 26.6 picoseconds
             per weight. In the other loops it cost more than it saved.
       - [x] Share each group of vectors between up to three tiles: 29.2 to 28.0 against a batch of 64, about 1
@@ -243,6 +246,10 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Inkling 2 Mini, which the newest llama.cpp read and generated faster: 48.6 and 8.1 tokens per second, 100 and
       12.8 now (llama.cpp b12858: 64 and 10.9, or 67 and 12.9 with its threads tuned).
 - [x] Norms and residual additions on every thread.
+- [x] Row kernels for four vectors (Q4_K and Q6_K, x86 and NEON), which unpack a row once for several requests or
+      guesses: 40 percent less time per vector on x86 and 32 on an A76. Four clients of Llama 3.2 1B get 183 tokens
+      per second together (164 before, llama.cpp 169 to 177, Ollama 177), and 18.3 on the A733 (13.9, 17.8).
+- [ ] The same for the other formats.
 - [ ] IQ1_M generation, 10 percent behind llama.cpp, and IQ3 on NEON, whose words are put together in general
       registers.
 - [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
@@ -260,7 +267,7 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 
 - [x] Endpoints for embeddings and reranking.
 - [x] Several requests at once, each in a context of its own, with their tokens in one batch. Four clients of Llama
-      3.2 1B get 132 tokens per second together where one gets 41, against llama-server's 126 and 36 (i7-14700K, 8
+      3.2 1B get 183 tokens per second together where one gets 53, against llama-server's 169 and 49 (i7-14700K, 8
       threads). An answer does not depend on what else runs.
 - [ ] Batches of several conversations for RWKV and Inkling, whose steps take turns today.
 - [x] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each, and

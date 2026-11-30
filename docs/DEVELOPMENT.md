@@ -13,9 +13,9 @@ first ARM board was measured on 2026-11-24: an Allwinner A733 (results
 below). CI runs every NEON kernel against the portable one on ARM runners,
 and the engine matches llama.cpp on real models there.
 
-- **Kernels.** AVX2, AVX2 with VNNI, NEON, and NEON with the dot product
-  extension. The RK3588's cores have that extension, so expect the engine
-  to report `neon+dotprod`.
+- **Kernels.** AVX2, AVX2 with VNNI (Intel's and AVX-512's), NEON, and NEON
+  with the dot product extension. The RK3588's cores have that extension, so
+  expect the engine to report `neon+dotprod`.
 - **Two routes through a quantized matrix** (see `src/model/matmul.rs`).
   The direct route takes one vector at a time, which is generation. Tiles
   take a batch of 8 or more vectors, which is prompt reading, with 4 rows
@@ -33,18 +33,14 @@ and the engine matches llama.cpp on real models there.
 
 The desktop's numbers against llama.cpp are in the README.
 
-0.5.0 has not been measured on a board yet. New since 0.4.0, and worth
-measuring there first:
+0.6.1 was measured on the A733 (see "0.6.1" below). Still to measure on a
+board:
 
-- `--cache-type q8`. Its products use `sdot`, and it halves what attention
-  reads, so it should beat the 16-bit floats at long contexts. If it does,
-  it could be the default on boards.
 - Guessing ahead (`--draft-max 0` against the default), on code and on
   prose. A wrong guess costs arithmetic, which a board has less of next to
   its memory speed.
-- Several requests at once (`serve`, two and four clients).
-- The scan kernel of Mamba 2 blocks and gated delta nets (`scan_row`), and
-  the architectures that use it: Granite 4.0 H, Qwen3.5, Falcon-H1.
+- `--cache-type q8` at contexts of several thousand tokens. At 1,500 it costs
+  nothing on the A733.
 
 ## Measure first
 
@@ -314,6 +310,44 @@ Findings:
   overlapped, and storing through shuffles and `st1` instead of `st4`
   gained nothing.
 
+### 0.6.1
+
+Measured 2026-11-30 on the A733, against llama.cpp b12858 and Ollama 0.40.18.
+[PARITY.md](PARITY.md) has the tables.
+
+- **Measure what ships.** The ready-made 0.5.0 program read LFM3's prompt at
+  17.9 tokens per second where a build from source read 41.0. Releases are
+  built with less inlining, and that had turned an array's `map` in the tile
+  kernel into a function call per 32 columns. A build from source uses the
+  same setting now, and `tools/check_kernels.py` looks for calls in kernels.
+- **Offsets were half of Q4_K's time.** Its tile kernel took 49.1 picoseconds
+  per weight and vector, and Q4_0's 27.2. The difference was a pass of its
+  own for the offsets, with every offset loaded again for each vector. The
+  two halves of 32 columns share theirs, so one multiply-add in the main loop
+  does the same work: 30.2. Llama 3.2 1B's prompts went from 39 to 54 tokens
+  per second, Nemotron's from 15 to 19.5. Ollama's build of llama.cpp reads
+  Q4_K_M prompts 1.4 times as fast as llama.cpp's own release here, which is
+  how the gap was found.
+- **The order of operations matters on an A76.** It looks ahead 128
+  instructions, about one pass of 32 columns for four vectors. Scaling the sums
+  by one more dependent operation made Q4_0 7 percent slower.
+- **Low-bit formats had no kernels.** Row kernels, picoseconds per weight
+  before and after: Q2_K 522 and 111, Q3_K 621 and 167, IQ3_XXS 793 and 272,
+  IQ3_S 782 and 375, IQ2_S 752 and 257, IQ2_XS 873 and 245, IQ2_XXS 838 and
+  218, IQ1_S 667 and 217, IQ1_M 781 and 296.
+- **A load that covers several fresh stores waits** for all of them to reach
+  the cache. Building a register through a small array costs more than
+  joining its parts in general registers.
+- **`--cache-type q8` is free here.** Qwen3 0.6B with a 1,500-token prompt
+  reads 44.1 and generates 13.0 tokens per second, and 43.4 and 12.9 with
+  16-bit floats, in 116 MB instead of 206 MB.
+- **Four clients at once** compute rather than wait for memory. A row kernel
+  that unpacks a row once for four vectors takes 60 picoseconds per weight and
+  vector for Q4_K where four single calls take 89: 18.3 tokens per second
+  together, 13.9 before, llama.cpp 17.8.
+- **All 8 cores** read Q4_K_M prompts 1.4 times as fast as the two A76s, 70.7
+  against 53.6 for Llama 3.2 1B. llama.cpp now gains from them too.
+
 ## Questions the board can answer
 
 1. **Is the tile route a win on these cores, and from which batch size?**
@@ -350,17 +384,15 @@ Findings:
 
 ## Known unfinished work
 
-- **Q4_0 prompt reading on NEON** is 9 percent behind llama.cpp on the
-  A733's two A76 cores (40.6 against 44.6 tokens per second; it was 3.6
-  times slower). It is still the largest gap on boards. See "After the NEON
-  work" above for what is left.
-- **NEON speed is measured only in part.** `kernel_speed` has timed every
-  format's kernels and fills on an A76, but only Q4_0 and Q4_K_M models
-  were timed end to end. The MXFP4, NVFP4, Q2_0, IQ4_NL and IQ4_XS kernels
-  were written without an ARM machine. CI shows they are correct.
-- **Formats without SIMD.** IQ1, IQ2 and IQ3, TQ1_0, Q2_K and Q3_K have no
-  NEON kernels, and use the portable tile fill on both backends. Q1_0 has
-  no SIMD kernels at all.
+- **Q4_0 prompt reading on NEON** is 7 percent behind llama.cpp on the
+  A733's two A76 cores (41.5 against 44.5 tokens per second; it was 3.6
+  times slower), and 2 to 8 percent on all eight. See "After the NEON work"
+  above for what is left.
+- **Formats without SIMD.** TQ1_0 and TQ2_0 have no NEON kernels, and the
+  ternary formats, Q1_0, Q4_1 and Q5_1 use the portable tile fill on both
+  backends.
+- **Row kernels for four vectors** exist for Q4_K and Q6_K. The other formats
+  unpack a row once per vector when several requests run together.
 - **32-bit ARM and RISC-V** run portable code only.
 - **Long contexts with latent attention** (DeepSeek). Each unit of work
   reads a layer's whole latent cache, eight times over during generation.
