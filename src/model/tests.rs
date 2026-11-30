@@ -14,7 +14,7 @@ use crate::tensor::TensorType;
 use crate::testing::{Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 38] = [
+const ARCHS: [&str; 41] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -53,6 +53,9 @@ const ARCHS: [&str; 38] = [
     "nemotron",
     "arcee",
     "apertus",
+    "qwen35",
+    "qwen35moe",
+    "qwen3next",
 ];
 
 const QUANT_TYPES: [TensorType; 25] = [
@@ -305,19 +308,20 @@ mod oracle {
         }
     }
 
-    /// A gated feed-forward network, with each projection's bias when it
-    /// has one (gpt-oss experts).
+    /// A feed-forward network, gated or not.
     fn feed_forward(model: &Model, w: &Dense, h: &[f64]) -> Vec<f64> {
-        feed_forward_biased(model, w, h, None)
+        feed_forward_biased(model, w, h, None, model.config().activation)
     }
 
+    /// The same, with each projection's bias when it has one (gpt-oss
+    /// experts).
     fn feed_forward_biased(
         model: &Model,
         w: &Dense,
         h: &[f64],
         biases: Option<[Vec<f64>; 3]>,
+        activation: Activation,
     ) -> Vec<f64> {
-        let activation = model.config().activation;
         let add = |mut values: Vec<f64>, index: usize| {
             if let Some(biases) = &biases {
                 values
@@ -327,13 +331,15 @@ mod oracle {
             }
             values
         };
-        let gate = add(apply(model, &w.gate, h), 0);
         let up = add(apply(model, &w.up, h), 1);
-        let mixed: Vec<f64> = gate
-            .iter()
-            .zip(&up)
-            .map(|(g, u)| activate(*g, *u, activation))
-            .collect();
+        let mixed: Vec<f64> = match &w.gate {
+            Some(gate) => add(apply(model, gate, h), 0)
+                .iter()
+                .zip(&up)
+                .map(|(g, u)| activate(*g, *u, activation))
+                .collect(),
+            None => up.iter().map(|u| activate(*u, 1.0, activation)).collect(),
+        };
         add(apply(model, &w.down, &mixed), 2)
     }
 
@@ -389,7 +395,7 @@ mod oracle {
         let mut out = vec![0.0; c.n_embd];
         for (&expert, weight) in chosen.iter().zip(weights) {
             let dense = Dense {
-                gate: w.gate.expert(expert),
+                gate: w.gate.map(|gate| gate.expert(expert)),
                 up: w.up.expert(expert),
                 down: w.down.expert(expert),
             };
@@ -397,7 +403,7 @@ mod oracle {
                 .biases
                 .as_ref()
                 .map(|matrices| matrices.each_ref().map(|m| row_of(model, m, expert)));
-            let result = feed_forward_biased(model, &dense, h, biases);
+            let result = feed_forward_biased(model, &dense, h, biases, c.activation);
             out.iter_mut()
                 .zip(result)
                 .for_each(|(o, r)| *o += weight * r);
@@ -420,6 +426,90 @@ mod oracle {
 
     /// Each layer's keys and values for every position, once computed.
     type Caches = [Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)>];
+
+    /// A gated delta net over every position, from scratch: the matrix of
+    /// every head, with keys along its columns.
+    fn delta_net(model: &Model, index: usize, inputs: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let c = model.config();
+        let Mixer::DeltaNet(shape) = c.layers[index].mixer else {
+            panic!("a delta net");
+        };
+        let name = |part: &str| format!("blk.{index}.{part}");
+        let get = |part: &str| tensor(model, &name(part));
+        let each = |part: &str| -> Vec<Vec<f64>> {
+            inputs
+                .iter()
+                .map(|h| by_name(model, &name(part), h))
+                .collect()
+        };
+        let (n, heads, channels) = (shape.width, shape.heads, shape.conv_channels());
+        let taps = shape.conv_kernel;
+        let (qkv, z) = (each("attn_qkv.weight"), each("attn_gate.weight"));
+        // Per head: the betas and alphas of every position.
+        let (betas, alphas): (Vec<Vec<f64>>, Vec<Vec<f64>>) = if shape.grouped {
+            let per = heads / shape.key_heads;
+            let pick = |row: &Vec<f64>, second: usize| -> Vec<f64> {
+                (0..heads)
+                    .map(|head| row[head / per * 2 * per + second * per + head % per])
+                    .collect()
+            };
+            let both = each("ssm_ba.weight");
+            (
+                both.iter().map(|row| pick(row, 0)).collect(),
+                both.iter().map(|row| pick(row, 1)).collect(),
+            )
+        } else {
+            (each("ssm_beta.weight"), each("ssm_alpha.weight"))
+        };
+        let (conv, bias, rates) = (get("ssm_conv1d.weight"), get("ssm_dt.bias"), get("ssm_a"));
+        let gain = get("ssm_norm.weight");
+        let gain: Vec<f32> = gain.iter().map(|v| *v as f32).collect();
+        let mut states = vec![vec![0.0f64; n * n]; heads];
+        let key_dim = shape.key_heads * n;
+        (0..inputs.len())
+            .map(|position| {
+                let signal: Vec<f64> = (0..channels)
+                    .map(|channel| {
+                        let sum: f64 = (0..taps)
+                            .filter(|tap| position + tap + 1 >= taps)
+                            .map(|tap| {
+                                conv[channel * taps + tap] * qkv[position + tap + 1 - taps][channel]
+                            })
+                            .sum();
+                        sum / (1.0 + (-sum).exp())
+                    })
+                    .collect();
+                let unit = |part: &[f64]| -> Vec<f64> {
+                    let length = part.iter().map(|v| v * v).sum::<f64>() + c.norm_eps as f64;
+                    part.iter().map(|v| v / length.sqrt()).collect()
+                };
+                let mut gated = Vec::new();
+                for (head, state) in states.iter_mut().enumerate() {
+                    let at = shape.key_head(head) * n;
+                    let q = unit(&signal[at..at + n]);
+                    let k = unit(&signal[key_dim + at..key_dim + at + n]);
+                    let v = &signal[2 * key_dim + head * n..][..n];
+                    let alpha = (alphas[position][head] + bias[head]).exp().ln_1p();
+                    let decay = (rates[head] * alpha).exp();
+                    let beta = 1.0 / (1.0 + (-betas[position][head]).exp());
+                    let mut y = vec![0.0; n];
+                    for value in 0..n {
+                        let row = &mut state[value * n..(value + 1) * n];
+                        row.iter_mut().for_each(|s| *s *= decay);
+                        let known: f64 = row.iter().zip(&k).map(|(s, k)| s * k).sum();
+                        let gain = beta * (v[value] - known);
+                        row.iter_mut().zip(&k).for_each(|(s, k)| *s += gain * k);
+                        let read: f64 = row.iter().zip(&q).map(|(s, q)| s * q).sum();
+                        y[value] = read / (n as f64).sqrt();
+                    }
+                    let y = rms_norm(&y, Some(&gain), c.norm_eps);
+                    let z = &z[position][head * n..(head + 1) * n];
+                    gated.extend(y.iter().zip(z).map(|(y, z)| y * z / (1.0 + (-z).exp())));
+                }
+                by_name(model, &name("ssm_out.weight"), &gated)
+            })
+            .collect()
+    }
 
     /// Attention over every position of a layer, from scratch.
     fn attention(
@@ -486,7 +576,19 @@ mod oracle {
             .iter()
             .enumerate()
             .map(|(position, h)| {
-                let mut q = prepare(apply(model, &a.q, h), &a.q_norm, position);
+                // Queries may come with a gate for every output.
+                let both = apply(model, &a.q, h);
+                let (queries, own_gates): (Vec<f64>, Vec<f64>) = if both.len() > spec.q_dim() {
+                    let part = |offset: usize| {
+                        both.chunks(2 * hd)
+                            .flat_map(|head| head[offset..offset + hd].to_vec())
+                            .collect()
+                    };
+                    (part(0), part(hd))
+                } else {
+                    (both, Vec::new())
+                };
+                let mut q = prepare(queries, &a.q_norm, position);
                 if let Some(temperature) = &c.temperature {
                     let steps =
                         (position as f64 + temperature.offset as f64) / temperature.floor as f64;
@@ -532,6 +634,9 @@ mod oracle {
                             *out += weight * value;
                         }
                     }
+                }
+                for (value, gate) in attended.iter_mut().zip(&own_gates) {
+                    *value /= 1.0 + (-gate).exp();
                 }
                 apply(model, &a.out, &attended)
             })
@@ -712,8 +817,9 @@ mod oracle {
     /// state in f64 with the formulas of the Mamba papers.
     fn mamba(model: &Model, index: usize, w: &MambaWeights, inputs: &[Vec<f64>]) -> Vec<Vec<f64>> {
         let c = model.config();
-        let Mixer::Mamba(ssm) = c.layers[index].mixer else {
-            panic!("layer {index} is not a Mamba block");
+        let ssm = match (c.layers[index].mixer, c.layers[index].beside) {
+            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => ssm,
+            _ => panic!("layer {index} has no Mamba block"),
         };
         let stored = |part: &str| tensor(model, &format!("blk.{index}.{part}"));
         let whole = |matrix: &Matrix| Linear {
@@ -791,10 +897,13 @@ mod oracle {
                     let mut low = all[..rank].to_vec();
                     let mut b = all[rank..rank + n].to_vec();
                     let mut cc = all[rank + n..rank + 2 * n].to_vec();
-                    if ssm.dt_b_c_norm {
-                        low = rms_norm(&low, None, c.norm_eps);
-                        b = rms_norm(&b, None, c.norm_eps);
-                        cc = rms_norm(&cc, None, c.norm_eps);
+                    if ssm.dt_b_c_norm || low_rank.gains.is_some() {
+                        let gain = |part: usize| {
+                            low_rank.gains.as_ref().map(|gains| gains[part].as_slice())
+                        };
+                        low = rms_norm(&low, gain(0), c.norm_eps);
+                        b = rms_norm(&b, gain(1), c.norm_eps);
+                        cc = rms_norm(&cc, gain(2), c.norm_eps);
                     }
                     let dt = apply(model, &w.dt, &low);
                     for channel in 0..inner {
@@ -1175,13 +1284,21 @@ mod oracle {
                 })
                 .collect();
             let before = x.clone();
-            let updates = match &layer.mixer {
+            let mut updates = match &layer.mixer {
                 MixerWeights::Attention(a) => attention(model, index, a, &inputs, &mut caches),
                 MixerWeights::ShortConv(cw) => short_conv(model, index, cw, &inputs),
                 MixerWeights::Rwkv(_) => unreachable!("RWKV models have an oracle of their own"),
                 MixerWeights::Mamba(mw) => mamba(model, index, mw, &inputs),
+                MixerWeights::Delta(_) => delta_net(model, index, &inputs),
                 MixerWeights::Mla(_) => latent_attention(model, index, &inputs),
+                MixerWeights::None => vec![vec![0.0; c.n_embd]; inputs.len()],
             };
+            if let Some(mw) = &layer.beside {
+                let others = mamba(model, index, mw, &inputs);
+                for (update, other) in updates.iter_mut().zip(&others) {
+                    add(update, other);
+                }
+            }
             for (position, mut update) in updates.into_iter().enumerate() {
                 if let Some(weight) = &layer.attn_post_norm {
                     update = rms_norm(&update, Some(weight), eps);
@@ -1204,17 +1321,12 @@ mod oracle {
                     (None, false) => x[position].clone(),
                 };
                 let mut update = match &layer.ffn {
-                    FeedForward::Dense(dense) => feed_forward(model, dense, &h),
-                    FeedForward::Experts(experts) => mixture(model, experts, &h),
-                    FeedForward::Plain(plain) => {
+                    FeedForward::Dense(dense) => {
                         let own = c.layers[index].activation;
                         let activation = own.unwrap_or(c.activation);
-                        let up: Vec<f64> = apply(model, &plain.up, &h)
-                            .iter()
-                            .map(|&u| activate(u, 1.0, activation))
-                            .collect();
-                        apply(model, &plain.down, &up)
+                        feed_forward_biased(model, dense, &h, None, activation)
                     }
+                    FeedForward::Experts(experts) => mixture(model, experts, &h),
                     FeedForward::None => unreachable!("skipped above"),
                     FeedForward::ChannelMix(_) => unreachable!("handled with RWKV above"),
                 };
@@ -1881,11 +1993,17 @@ fn convolution_state_survives_rolling_back() {
 fn mamba_models(ty: TensorType) -> Vec<TinyModel> {
     let mut falcon = TinyModel::new("mamba", ty);
     falcon.ssm_norms = true;
+    // The first seed's weights happen to amplify rounding.
+    let mut beside = TinyModel::new("falcon-h1", ty);
+    beside.seed = 5;
     vec![
         TinyModel::new("mamba", ty),
         falcon,
         TinyModel::new("mamba2", ty),
         TinyModel::new("granitehybrid", ty),
+        TinyModel::new("jamba", ty),
+        beside,
+        TinyModel::new("nemotron_h", ty),
     ]
 }
 

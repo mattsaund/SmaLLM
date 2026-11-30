@@ -13,7 +13,7 @@ use crate::gguf::{Gguf, TensorInfo};
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
 
-use super::config::{Config, LayerSpec, Mixer, Mla, Ssm};
+use super::config::{Config, DeltaNet, LayerSpec, Mixer, Mla, Ssm};
 use super::inkling::InklingWeights;
 
 /// A weight matrix stored in the model file, one row after another.
@@ -56,6 +56,8 @@ pub struct Norm {
 
 /// The weights of an attention block.
 pub struct AttentionWeights {
+    /// The queries. Twice as many rows when the model gates every output
+    /// (Qwen3-Next): each head's query, then its gate.
     pub q: Linear,
     /// Keys and values. `None` in a layer that reads another layer's cache.
     /// The value map is `None` when the keys, before their norm and
@@ -130,6 +132,39 @@ pub struct LowRank {
     pub dt: Linear,
     pub b: Linear,
     pub c: Linear,
+    /// The gains of the RMS norms they get before they are used (Jamba).
+    pub gains: Option<[Vec<f32>; 3]>,
+}
+
+/// The weights of a gated delta net.
+pub struct DeltaWeights {
+    /// Queries, keys and values, side by side.
+    pub qkv: Linear,
+    /// The output gate.
+    pub z: Linear,
+    /// Each head's correction and decay.
+    pub gates: DeltaGates,
+    /// Added to what the decay is made of, one per head.
+    pub alpha_bias: Vec<f32>,
+    /// Each head's decay rate, negative.
+    pub rates: Vec<f32>,
+    /// The convolution kernel, tap by tap: `conv[tap * channels + channel]`.
+    pub conv: Vec<f32>,
+    /// Zeros, the bias that the convolution does not have.
+    pub conv_bias: Vec<f32>,
+    /// The gain of the norm that each head's output gets.
+    pub norm: Vec<f32>,
+    pub out: Linear,
+}
+
+/// How a delta net's file stores what its heads' corrections (betas) and
+/// decays (alphas) are made of.
+pub enum DeltaGates {
+    /// Betas and alphas of all heads.
+    Apart(Linear, Linear),
+    /// For each key head, the betas of the heads that read it, then their
+    /// alphas (Qwen3-Next).
+    Grouped(Linear),
 }
 
 /// RWKV's time mixing, the part of an RWKV block that mixes positions.
@@ -269,6 +304,9 @@ pub enum MixerWeights {
     ShortConv(ConvWeights),
     Mla(MlaWeights),
     Mamba(Box<MambaWeights>),
+    Delta(Box<DeltaWeights>),
+    /// No mixer: the block is its feed-forward network alone (Nemotron-H).
+    None,
     /// RWKV blocks run a path of their own, in `rwkv.rs`.
     Rwkv(Box<TimeMix>),
 }
@@ -282,9 +320,10 @@ pub struct PerLayerWeights {
     pub post_norm: Vec<f32>,
 }
 
-/// A gated feed-forward network: `down(act(gate(x)) * up(x))`.
+/// A feed-forward network: `down(act(gate(x)) * up(x))`, or without a gate
+/// `down(act(up(x)))`.
 pub struct Dense {
-    pub gate: Linear,
+    pub gate: Option<Linear>,
     pub up: Linear,
     pub down: Linear,
 }
@@ -321,7 +360,8 @@ pub struct Experts {
     /// Added to the scores when experts are chosen, but not when their
     /// outputs are weighed (LFM2 MoE).
     pub choice_bias: Option<Vec<f32>>,
-    pub gate: ExpertMatrix,
+    /// `None` when the experts have no gates (Nemotron 3).
+    pub gate: Option<ExpertMatrix>,
     pub up: ExpertMatrix,
     pub down: ExpertMatrix,
     /// Each expert's biases on its gate, up and down projections (gpt-oss):
@@ -335,12 +375,6 @@ pub struct Experts {
     /// A network that every token goes through as well (Qwen2 MoE), with
     /// an optional gate: one score per token, through a sigmoid.
     pub shared: Option<(Dense, Option<Linear>)>,
-}
-
-/// An ungated feed-forward network: `down(act(up(x)))`.
-pub struct Plain {
-    pub up: Linear,
-    pub down: Linear,
 }
 
 /// RWKV's channel mixing, its feed-forward network:
@@ -360,7 +394,6 @@ pub struct ChannelMix {
 pub enum FeedForward {
     Dense(Box<Dense>),
     Experts(Box<Experts>),
-    Plain(Box<Plain>),
     /// No feed-forward network: the block is its mixer alone (Mamba).
     None,
     /// RWKV blocks run a path of their own, in `rwkv.rs`.
@@ -373,6 +406,9 @@ pub struct Layer {
     /// only what it puts out.
     pub attn_norm: Option<Norm>,
     pub mixer: MixerWeights,
+    /// A Mamba block that reads what the mixer reads and adds to what it
+    /// puts out (Falcon-H1).
+    pub beside: Option<Box<MambaWeights>>,
     /// Normalization of the mixer's output, when the model has it.
     pub attn_post_norm: Option<Vec<f32>>,
     /// The norm of what the feed-forward network reads. `None` when it reads
@@ -552,7 +588,13 @@ impl Weights {
                             Some((part(q_dim, kv_dim), Some(part(q_dim + kv_dim, kv_dim)))),
                         )
                     } else {
-                        let q = layer_whole("attn_q", q_dim, d)?;
+                        // With a gate for every output, each head's gate
+                        // rows follow its query rows.
+                        let gated = file
+                            .tensor(&name("attn_q.weight"))
+                            .is_some_and(|tensor| tensor.rows() == 2 * q_dim);
+                        let q_rows = if gated { 2 * q_dim } else { q_dim };
+                        let q = layer_whole("attn_q", q_rows, d)?;
                         let kv = if owns_kv {
                             let k = layer_whole("attn_k", kv_dim, d)?;
                             // Gemma 4 may leave out the values, and then the
@@ -591,15 +633,7 @@ impl Weights {
                 }
                 Mixer::ShortConv => {
                     let taps = config.conv_kernel;
-                    let stored = vector(file, &name("shortconv.conv.weight"), taps * d)?;
-                    // Stored channel by channel. The convolution reads it
-                    // tap by tap.
-                    let mut kernel = vec![0.0; taps * d];
-                    for channel in 0..d {
-                        for tap in 0..taps {
-                            kernel[tap * d + channel] = stored[channel * taps + tap];
-                        }
-                    }
+                    let kernel = taps_first(file, &name("shortconv.conv.weight"), taps, d)?;
                     let in_proj = layer_whole("shortconv.in_proj", 3 * d, d)?;
                     let part = |index: usize| Linear {
                         matrix: in_proj.matrix,
@@ -619,15 +653,27 @@ impl Weights {
                     })
                 }
                 Mixer::Mamba(ssm) => MixerWeights::Mamba(Box::new(mamba(file, index, d, &ssm)?)),
+                Mixer::DeltaNet(shape) => {
+                    MixerWeights::Delta(Box::new(delta_net(file, index, d, &shape)?))
+                }
                 Mixer::Rwkv6 | Mixer::Rwkv7 => {
                     MixerWeights::Rwkv(Box::new(time_mix(file, index, spec.mixer, d)?))
                 }
+                Mixer::None => MixerWeights::None,
+            };
+            let beside = match spec.beside {
+                Some(ssm) => Some(Box::new(mamba(file, index, d, &ssm)?)),
+                None => None,
             };
 
-            // Mamba and Mamba 2 blocks are their mixer alone. Granite 4.0 H
-            // gives its Mamba blocks a feed-forward network.
-            let bare = matches!(spec.mixer, Mixer::Mamba(_))
-                && file.tensor(&name("ffn_norm.weight")).is_none();
+            // Mamba and Mamba 2 blocks are their mixer alone, and so are most
+            // of Nemotron-H's. Granite 4.0 H gives its Mamba blocks a
+            // feed-forward network.
+            let alone = matches!(spec.mixer, Mixer::Mamba(_)) || config.halves;
+            let bare = match spec.mixer {
+                Mixer::None => false,
+                _ => alone && file.tensor(&name("ffn_norm.weight")).is_none(),
+            };
             let ffn = match &config.routing {
                 _ if bare => FeedForward::None,
                 // RWKV blocks end with a channel mix.
@@ -637,8 +683,8 @@ impl Weights {
                     FeedForward::ChannelMix(Box::new(mix))
                 }
                 Some(routing) if file.tensor(&name("ffn_gate_inp.weight")).is_some() => {
-                    let experts = experts(file, index, d, routing.count)?;
-                    spec.n_ff_expert = experts.gate.rows;
+                    let experts = experts(file, index, d, routing.count, config.ungated)?;
+                    spec.n_ff_expert = experts.up.rows;
                     spec.n_ff = experts
                         .shared
                         .as_ref()
@@ -657,14 +703,9 @@ impl Weights {
                                 ))
                             })?;
                     }
-                    if config.ungated {
-                        FeedForward::Plain(Box::new(Plain {
-                            up: layer_whole("ffn_up", spec.n_ff, d)?,
-                            down: layer_whole("ffn_down", d, spec.n_ff)?,
-                        }))
-                    } else {
-                        FeedForward::Dense(Box::new(dense(file, &name("ffn"), "", d, spec.n_ff)?))
-                    }
+                    let sizes = [d, spec.n_ff];
+                    let network = dense(file, &name("ffn"), "", sizes, config.ungated)?;
+                    FeedForward::Dense(Box::new(network))
                 }
             };
 
@@ -694,12 +735,18 @@ impl Weights {
                     false => Ok(Norm::default()),
                 }
             };
-            let ffn_tensor = gains(file, &name(config.ffn_norm));
+            // A block that is its feed-forward network alone has one norm,
+            // under the usual name of the first.
+            let ffn_norm = match spec.mixer {
+                Mixer::None => config.attn_norm,
+                _ => config.ffn_norm,
+            };
+            let ffn_tensor = gains(file, &name(ffn_norm));
             let shares = config.parallel && file.tensor(&ffn_tensor).is_none();
             let ffn_norm = if bare || shares || !config.pre_norms {
                 None
             } else {
-                Some(part_norm(config.ffn_norm)?)
+                Some(part_norm(ffn_norm)?)
             };
             let attn_post_norm = if config.ffn_norm == "post_attention_norm" {
                 None
@@ -707,11 +754,12 @@ impl Weights {
                 optional_vector(file, &gains(file, &name("post_attention_norm")), d)?
             };
             layers.push(Layer {
-                attn_norm: match config.pre_norms {
+                attn_norm: match config.pre_norms && spec.mixer != Mixer::None {
                     true => Some(part_norm(config.attn_norm)?),
                     false => None,
                 },
                 mixer,
+                beside,
                 attn_post_norm,
                 ffn_norm,
                 ffn,
@@ -899,14 +947,23 @@ fn channel_mix(file: &Gguf, index: usize, d: usize, mixer: Mixer) -> Result<Chan
     })
 }
 
-/// Binds a gated feed-forward network: `{prefix}_gate{suffix}`,
-/// `{prefix}_up{suffix}` and `{prefix}_down{suffix}`. The gate is its own
-/// tensor, or the first half of a double-height up matrix.
-fn dense(file: &Gguf, prefix: &str, suffix: &str, d: usize, n_ff: usize) -> Result<Dense> {
+/// Binds a feed-forward network of input and inner widths `[d, n_ff]`:
+/// `{prefix}_gate{suffix}`, `{prefix}_up{suffix}` and
+/// `{prefix}_down{suffix}`. The gate is its own tensor, or the first half of
+/// a double-height up matrix, unless there is none.
+fn dense(
+    file: &Gguf,
+    prefix: &str,
+    suffix: &str,
+    [d, n_ff]: [usize; 2],
+    ungated: bool,
+) -> Result<Dense> {
     let part = |role: &str| format!("{prefix}_{role}{suffix}");
-    let (gate, up) = if file.tensor(&format!("{}.weight", part("gate"))).is_some() {
+    let (gate, up) = if ungated {
+        (None, whole(file, &part("up"), n_ff, d)?)
+    } else if file.tensor(&format!("{}.weight", part("gate"))).is_some() {
         (
-            whole(file, &part("gate"), n_ff, d)?,
+            Some(whole(file, &part("gate"), n_ff, d)?),
             whole(file, &part("up"), n_ff, d)?,
         )
     } else {
@@ -917,7 +974,7 @@ fn dense(file: &Gguf, prefix: &str, suffix: &str, d: usize, n_ff: usize) -> Resu
             rows: n_ff,
             bias: None,
         };
-        (half(0), half(n_ff))
+        (Some(half(0)), half(n_ff))
     };
     Ok(Dense {
         gate,
@@ -927,7 +984,13 @@ fn dense(file: &Gguf, prefix: &str, suffix: &str, d: usize, n_ff: usize) -> Resu
 }
 
 /// Binds the experts of layer `index`, and its shared expert if it has one.
-pub(super) fn experts(file: &Gguf, index: usize, d: usize, count: usize) -> Result<Experts> {
+pub(super) fn experts(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    count: usize,
+    ungated: bool,
+) -> Result<Experts> {
     let name = |part: &str| format!("blk.{index}.{part}");
     let down = file.tensor(&name("ffn_down_exps.weight")).ok_or_else(|| {
         Error::format(format!("missing tensor: {}", name("ffn_down_exps.weight")))
@@ -955,7 +1018,7 @@ pub(super) fn experts(file: &Gguf, index: usize, d: usize, count: usize) -> Resu
             stride: 2 * n_ff,
             offset,
         };
-        (half(0), half(n_ff))
+        (Some(half(0)), half(n_ff))
     } else {
         let each = |part: &str| -> Result<ExpertMatrix> {
             Ok(ExpertMatrix {
@@ -965,7 +1028,11 @@ pub(super) fn experts(file: &Gguf, index: usize, d: usize, count: usize) -> Resu
                 offset: 0,
             })
         };
-        (each("ffn_gate_exps.weight")?, each("ffn_up_exps.weight")?)
+        let gate = match ungated {
+            true => None,
+            false => Some(each("ffn_gate_exps.weight")?),
+        };
+        (gate, each("ffn_up_exps.weight")?)
     };
     let shared = match file.tensor(&name("ffn_down_shexp.weight")) {
         Some(tensor) => {
@@ -974,10 +1041,16 @@ pub(super) fn experts(file: &Gguf, index: usize, d: usize, count: usize) -> Resu
                 Some(_) => Some(whole(file, &name("ffn_gate_inp_shexp"), 1, d)?),
                 None => None,
             };
-            Some((dense(file, &name("ffn"), "_shexp", d, n_shared)?, gate))
+            let sizes = [d, n_shared];
+            let network = dense(file, &name("ffn"), "_shexp", sizes, ungated)?;
+            Some((network, gate))
         }
         None => None,
     };
+    // Nemotron 3 Super runs its experts in a smaller space.
+    if file.tensor(&name("ffn_latent_down.weight")).is_some() {
+        return Err(Error::unsupported("experts in a latent space"));
+    }
     let biases = if file.tensor(&name("ffn_down_exps.bias")).is_some() {
         Some([
             matrix(file, &name("ffn_gate_exps.bias"), count, n_ff)?,
@@ -1005,6 +1078,73 @@ pub(super) fn experts(file: &Gguf, index: usize, d: usize, count: usize) -> Resu
     })
 }
 
+/// Reads the kernel of a short convolution over `channels` channels. It is
+/// stored channel by channel, and the convolution reads it tap by tap.
+fn taps_first(file: &Gguf, name: &str, taps: usize, channels: usize) -> Result<Vec<f32>> {
+    let stored = vector(file, name, taps * channels)?;
+    let mut kernel = vec![0.0; taps * channels];
+    for channel in 0..channels {
+        for tap in 0..taps {
+            kernel[tap * channels + channel] = stored[channel * taps + tap];
+        }
+    }
+    Ok(kernel)
+}
+
+/// Binds the gated delta net of layer `index`. Its projections are separate
+/// tensors, or fused in pairs: queries, keys and values with the output
+/// gate, and betas with alphas.
+fn delta_net(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<DeltaWeights> {
+    let name = |part: &str| format!("blk.{index}.{part}");
+    let (heads, value_dim, channels) = (shape.heads, shape.value_dim(), shape.conv_channels());
+    let halves = |part: &str, first: usize, second: usize| -> Result<(Linear, Linear)> {
+        let fused = matrix(file, &name(&format!("{part}.weight")), first + second, d)?;
+        let rows = |first_row: usize, rows: usize| Linear {
+            matrix: fused,
+            first_row,
+            rows,
+            bias: None,
+        };
+        Ok((rows(0, first), rows(first, second)))
+    };
+    let has = |part: &str| file.tensor(&name(part)).is_some();
+    let (qkv, z) = if has("attn_qkv_gate.weight") {
+        halves("attn_qkv_gate", channels, value_dim)?
+    } else {
+        (
+            whole(file, &name("attn_qkv"), channels, d)?,
+            whole(file, &name("attn_gate"), value_dim, d)?,
+        )
+    };
+    let gates = if has("ssm_ba.weight") {
+        DeltaGates::Grouped(whole(file, &name("ssm_ba"), 2 * heads, d)?)
+    } else if has("ssm_beta_alpha.weight") {
+        let (beta, alpha) = halves("ssm_beta_alpha", heads, heads)?;
+        DeltaGates::Apart(beta, alpha)
+    } else {
+        DeltaGates::Apart(
+            whole(file, &name("ssm_beta"), heads, d)?,
+            whole(file, &name("ssm_alpha"), heads, d)?,
+        )
+    };
+    Ok(DeltaWeights {
+        qkv,
+        z,
+        gates,
+        alpha_bias: vector(file, &name("ssm_dt.bias"), heads)?,
+        rates: vector(file, &name("ssm_a"), heads)?,
+        conv: taps_first(
+            file,
+            &name("ssm_conv1d.weight"),
+            shape.conv_kernel,
+            channels,
+        )?,
+        conv_bias: vec![0.0; channels],
+        norm: vector(file, &name("ssm_norm.weight"), shape.width)?,
+        out: whole(file, &name("ssm_out"), d, value_dim)?,
+    })
+}
+
 /// Binds the Mamba block of layer `index`. The input projection is split
 /// the way llama.cpp reads it: the signal, then the gate, in Mamba 1. The
 /// gate, then the signal with B and C, then the time steps, in Mamba 2.
@@ -1019,14 +1159,7 @@ fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights>
         bias: None,
     };
 
-    // Stored channel by channel. The convolution reads it tap by tap.
-    let stored = vector(file, &name("ssm_conv1d.weight"), taps * channels)?;
-    let mut conv = vec![0.0; taps * channels];
-    for channel in 0..channels {
-        for tap in 0..taps {
-            conv[tap * channels + channel] = stored[channel * taps + tap];
-        }
-    }
+    let conv = taps_first(file, &name("ssm_conv1d.weight"), taps, channels)?;
     let conv_bias = optional_vector(file, &name("ssm_conv1d.bias"), channels)?
         .unwrap_or_else(|| vec![0.0; channels]);
     let out = whole(file, &name("ssm_out"), d, inner)?;
@@ -1044,7 +1177,7 @@ fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights>
             dt,
             a: vector(file, &name("ssm_a"), heads)?,
             d: vector(file, &name("ssm_d"), heads)?,
-            norm: Some(vector(file, &name("ssm_norm.weight"), inner)?),
+            norm: optional_vector(file, &name("ssm_norm.weight"), inner)?,
             out,
         });
     }
@@ -1068,6 +1201,14 @@ fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights>
             dt: rows_of(x_proj, 0, rank),
             b: rows_of(x_proj, rank, state),
             c: rows_of(x_proj, rank + state, state),
+            gains: match file.tensor(&name("ssm_dt_norm.weight")) {
+                Some(_) => Some([
+                    vector(file, &name("ssm_dt_norm.weight"), rank)?,
+                    vector(file, &name("ssm_b_norm.weight"), state)?,
+                    vector(file, &name("ssm_c_norm.weight"), state)?,
+                ]),
+                None => None,
+            },
         }),
         dt: whole(file, &name("ssm_dt"), inner, rank)?,
         a,

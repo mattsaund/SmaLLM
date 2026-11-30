@@ -64,4 +64,10 @@ DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf deepseek2.txt 32
 Moonlight-16B-A3B-Instruct-Q4_K_M.gguf     kimi.txt    32
 deepseek-moe-16b-chat.Q4_K_M.gguf          deepseek2.txt 32
 Inkling-2-Mini-UD-Q2_K_XL.gguf             inkling.txt 32
+Qwen3.5-0.8B-Q4_K_M.gguf                   chatml.txt  32
+ERNIE-4.5-0.3B-PT-Q4_K_M.gguf              plain.txt   32
+Falcon-H1-0.5B-Instruct-Q4_K_M.gguf        chatml.txt  32
+tencent_Hunyuan-0.5B-Instruct-Q4_K_M.gguf  plain.txt   32
+OLMo-2-0425-1B-Instruct-Q4_K_M.gguf        zephyr.txt  32
+pythia-160m.Q4_K_M.gguf                    plain.txt   48
 TABLE

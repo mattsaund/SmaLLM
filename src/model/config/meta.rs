@@ -1,6 +1,6 @@
 //! Reads a model's metadata, under its architecture's prefix.
 
-use super::{Gating, Inkling, Loop, Mla, Routing, Ssm, Yarn};
+use super::{DeltaNet, Gating, Inkling, Loop, Mla, Routing, Ssm, Yarn};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 
@@ -351,6 +351,31 @@ impl Meta<'_> {
             )));
         }
         Ok(ssm)
+    }
+
+    /// The shape of the model's gated delta nets, checked like
+    /// [`ssm`](Self::ssm).
+    pub(super) fn delta_net(&self) -> Result<DeltaNet> {
+        let shape = DeltaNet {
+            heads: self.required("ssm.time_step_rank")?,
+            key_heads: self.required("ssm.group_count")?,
+            grouped: self.arch == "qwen3next",
+            width: self.required("ssm.state_size")?,
+            conv_kernel: self.required("ssm.conv_kernel")?,
+        };
+        let fits = shape.heads <= 1 << 12
+            && shape.width <= 1 << 12
+            && shape.heads * shape.width <= 1 << 18
+            && shape.conv_kernel <= 64
+            && shape.heads % shape.key_heads == 0
+            && self.required("ssm.inner_size")? == shape.value_dim();
+        if !fits {
+            return Err(Error::format(format!(
+                "a delta net of {} heads, {} key heads, {} wide, with a convolution of {}",
+                shape.heads, shape.key_heads, shape.width, shape.conv_kernel
+            )));
+        }
+        Ok(shape)
     }
 
     /// The rotary scaling type the file names, linear by default.

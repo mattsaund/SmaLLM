@@ -300,6 +300,10 @@ pub(crate) struct TinyModel {
     pub clamp: f32,
     /// Queries that grow with the position (Mistral 3). Zero for none.
     pub temperature: f32,
+    /// Heads of the gated delta nets that three of four layers are, with
+    /// half as many key heads. Zero for models without them. The attention
+    /// of the other layers has a gate for every output (Qwen3.5).
+    pub delta_heads: usize,
     /// Floats of state per channel of the Mamba blocks. Zero for models
     /// without them, which [`build`](Self::build) writes in another way.
     pub ssm_state: usize,
@@ -399,6 +403,7 @@ impl TinyModel {
             positions: arch == "gpt2",
             clamp: if arch == "olmo" { 0.4 } else { 0.0 },
             temperature: if arch == "mistral3" { 0.3 } else { 0.0 },
+            delta_heads: 0,
             ssm_state: 0,
             ssm_groups: 1,
             ssm_norms: false,
@@ -406,7 +411,14 @@ impl TinyModel {
         };
         if matches!(
             arch,
-            "qwen2moe" | "qwen3moe" | "olmoe" | "granitemoe" | "lfm2moe" | "gpt-oss"
+            "qwen2moe"
+                | "qwen3moe"
+                | "olmoe"
+                | "granitemoe"
+                | "lfm2moe"
+                | "gpt-oss"
+                | "qwen35moe"
+                | "qwen3next"
         ) {
             model.experts = 4;
             model.experts_used = 2;
@@ -424,6 +436,13 @@ impl TinyModel {
                 model.choice_bias = true;
             }
             "qwen2moe" => model.shared_expert = true,
+            "qwen35" | "qwen35moe" | "qwen3next" => {
+                model.n_layer = 4;
+                model.qk_norm = true;
+                model.key_length = 2 * model.head_dim();
+                model.delta_heads = 4;
+                model.shared_expert = model.experts > 0;
+            }
             // DeepSeek-MoE: a dense first layer, then experts with an
             // ungated shared expert.
             "deepseek" => {
@@ -501,12 +520,12 @@ impl TinyModel {
                 model.ssm_state = if arch == "mamba" { 12 } else { 20 };
                 model.ssm_groups = 2;
             }
-            // Two Mamba 2 blocks to every attention block.
-            "granitehybrid" => {
+            // Mamba blocks with attention.
+            "granitehybrid" | "jamba" | "falcon-h1" | "nemotron_h" => {
                 model.n_layer = 4;
-                model.ssm_state = 20;
+                model.ssm_state = if arch == "jamba" { 12 } else { 20 };
                 model.ssm_groups = 2;
-                model.granite_scales = true;
+                model.granite_scales = arch == "granitehybrid";
             }
             // Three blocks: RWKV-7's later blocks mix in the first one's
             // values, and RWKV-6 halves the state after the second.
@@ -524,6 +543,11 @@ impl TinyModel {
     /// True when layer `index` is a short convolution.
     pub fn is_conv(&self, index: usize) -> bool {
         self.conv_kernel > 0 && index % 2 == 0
+    }
+
+    /// True when layer `index` is a gated delta net.
+    pub fn is_delta(&self, index: usize) -> bool {
+        self.delta_heads > 0 && index % 4 != 3
     }
 
     /// True when layer `index` uses the sliding window, for the
@@ -563,7 +587,7 @@ impl TinyModel {
 
     /// True when layer `index` computes keys and values of its own.
     fn owns_kv(&self, index: usize) -> bool {
-        !self.is_conv(index) && index + self.shared_kv < self.n_layer
+        !self.is_conv(index) && !self.is_delta(index) && index + self.shared_kv < self.n_layer
     }
 
     /// Serializes the model as the bytes of a GGUF file.
@@ -731,6 +755,24 @@ impl TinyModel {
                     );
             }
         }
+        if self.delta_heads > 0 {
+            let width = self.n_embd as u32 / 2;
+            builder
+                .u32(&format!("{arch}.ssm.conv_kernel"), 3)
+                .u32(
+                    &format!("{arch}.ssm.inner_size"),
+                    self.delta_heads as u32 * width,
+                )
+                .u32(&format!("{arch}.ssm.state_size"), width)
+                .u32(
+                    &format!("{arch}.ssm.time_step_rank"),
+                    self.delta_heads as u32,
+                )
+                .u32(
+                    &format!("{arch}.ssm.group_count"),
+                    self.delta_heads as u32 / 2,
+                );
+        }
         if arch == "gemma2" {
             // Small caps, so that they matter for random weights.
             builder
@@ -857,6 +899,22 @@ impl TinyModel {
                     d,
                     weight_scale,
                 );
+            } else if self.is_delta(layer) {
+                // Queries and keys of half the heads, values of all.
+                let (heads, width) = (self.delta_heads, d / 2);
+                let (value, channels) = (heads * width, 2 * heads * width);
+                let mut square = |part: &str, rows: usize, cols: usize| {
+                    matrix(&mut builder, &name(part), rows, cols, weight_scale);
+                };
+                square("attn_qkv.weight", channels, d);
+                square("attn_gate.weight", value, d);
+                square("ssm_out.weight", d, value);
+                if arch == "qwen3next" {
+                    square("ssm_ba.weight", 2 * heads, d);
+                } else {
+                    square("ssm_beta.weight", heads, d);
+                    square("ssm_alpha.weight", heads, d);
+                }
             } else if self.kv_rank > 0 {
                 let (rank, rope) = (self.kv_rank, self.rope_dims);
                 let (nope, value) = (self.nope_dims, self.value_dims);
@@ -928,7 +986,15 @@ impl TinyModel {
                     weight_scale,
                 );
             } else {
-                matrix(&mut builder, &name("attn_q.weight"), q_dim, d, weight_scale);
+                // A gate for every output comes with the queries.
+                let q_rows = if self.delta_heads > 0 { 2 } else { 1 } * q_dim;
+                matrix(
+                    &mut builder,
+                    &name("attn_q.weight"),
+                    q_rows,
+                    d,
+                    weight_scale,
+                );
                 if self.owns_kv(layer) {
                     matrix(
                         &mut builder,
@@ -948,7 +1014,7 @@ impl TinyModel {
                     }
                 }
             }
-            if !self.is_conv(layer) {
+            if !self.is_conv(layer) && !self.is_delta(layer) {
                 // Latent attention's output reads its value heads.
                 let out_cols = if self.kv_rank > 0 {
                     self.n_head * self.value_dims
@@ -1122,8 +1188,8 @@ impl TinyModel {
             let name = |part: &str| format!("blk.{layer}.{part}");
             let head_dim = self.layer_head_dim(layer);
             let (q_dim, kv_dim) = (self.n_head * head_dim, self.n_head_kv * head_dim);
-            // gpt-oss calls its feed-forward norm the post-attention norm.
-            let ffn_norm = if self.gpt_oss {
+            // These call their feed-forward norm the post-attention norm.
+            let ffn_norm = if self.gpt_oss || self.delta_heads > 0 {
                 "post_attention_norm"
             } else {
                 "ffn_norm"
@@ -1178,6 +1244,15 @@ impl TinyModel {
                 let mut taps_rng = Rng(self.seed ^ (0xc0 + layer as u64));
                 let kernel = taps_rng.floats(self.conv_kernel * d, -1.0, 1.0);
                 builder.tensor_f32(&name("shortconv.conv.weight"), &[taps, d as u64], &kernel);
+            } else if self.is_delta(layer) {
+                let (heads, width) = (self.delta_heads, d / 2);
+                let channels = 2 * heads * width;
+                let mut taps_rng = Rng(self.seed ^ (0xd0 + layer as u64));
+                let kernel = taps_rng.floats(3 * channels, -1.0, 1.0);
+                builder.tensor_f32(&name("ssm_conv1d.weight"), &[3, channels as u64], &kernel);
+                vector(&mut builder, &name("ssm_dt.bias"), heads, -2.0, 0.0);
+                vector(&mut builder, &name("ssm_a"), heads, -2.0, -0.5);
+                vector(&mut builder, &name("ssm_norm.weight"), width, 0.5, 1.5);
             } else if self.qk_norm {
                 let (q_width, k_width) = if self.wide_qk_norm {
                     (q_dim, kv_dim)
@@ -1269,24 +1344,47 @@ impl TinyModel {
     }
 }
 
-/// Synthetic models with Mamba blocks: Mamba and Falcon Mamba, Mamba 2,
-/// and Granite 4.0 H, which mixes Mamba 2 blocks with attention blocks that
-/// do not rotate, and gives every block a feed-forward network.
+/// Synthetic models with Mamba blocks: Mamba and Falcon Mamba, Mamba 2, and
+/// the hybrids with attention. Granite 4.0 H and Jamba alternate the two and
+/// give every block a feed-forward network. Falcon-H1 runs them side by
+/// side. Nemotron-H's layers are one half of a block each.
 impl TinyModel {
     /// Channels of each Mamba 2 head.
     const SSM_HEAD_DIM: usize = 16;
 
-    /// True when layer `index` is a Mamba block. Granite 4.0 H has two of
-    /// them to every attention block.
+    /// True when layer `index` has a Mamba block.
     pub fn is_mamba(&self, index: usize) -> bool {
-        self.ssm_state > 0 && (self.arch != "granitehybrid" || index % 3 != 1)
+        self.ssm_state > 0
+            && match self.arch {
+                "granitehybrid" | "jamba" => index % 3 != 1,
+                "nemotron_h" => index % 3 == 0,
+                _ => true,
+            }
+    }
+
+    /// True when layer `index` of a model with Mamba blocks has attention.
+    fn attends(&self, index: usize) -> bool {
+        match self.arch {
+            "granitehybrid" | "jamba" => !self.is_mamba(index),
+            "nemotron_h" => index % 3 == 2,
+            arch => arch == "falcon-h1",
+        }
+    }
+
+    /// True when layer `index` of one has a feed-forward network.
+    fn has_network(&self, index: usize) -> bool {
+        match self.arch {
+            "granitehybrid" | "jamba" | "falcon-h1" => true,
+            arch => arch == "nemotron_h" && index % 3 == 1,
+        }
     }
 
     /// Serializes a model with Mamba blocks as the bytes of a GGUF file,
     /// with the tensor names and shapes of llama.cpp's converter.
     fn build_ssm(&self) -> Vec<u8> {
         let (arch, d) = (self.arch, self.n_embd);
-        let (mamba2, hybrid) = (arch != "mamba", arch == "granitehybrid");
+        let mamba2 = !matches!(arch, "mamba" | "jamba");
+        let hybrid = !matches!(arch, "mamba" | "mamba2");
         let (inner, state, groups) = (2 * d, self.ssm_state, self.ssm_groups);
         let heads = if mamba2 {
             inner / Self::SSM_HEAD_DIM
@@ -1312,7 +1410,6 @@ impl TinyModel {
             .u32(&key("embedding_length"), d as u32)
             .u32(&key("block_count"), self.n_layer as u32)
             .u32(&key("attention.head_count"), self.n_head as u32)
-            .u32(&key("feed_forward_length"), self.n_ff as u32)
             .f32(&key("attention.layer_norm_rms_epsilon"), 1e-5)
             .u32(&key("ssm.conv_kernel"), taps as u32)
             .u32(&key("ssm.inner_size"), inner as u32)
@@ -1323,21 +1420,24 @@ impl TinyModel {
         } else {
             builder.bool(&key("ssm.dt_b_c_rms"), self.ssm_norms);
         }
-        if hybrid {
-            // Attention layers have key/value heads, Mamba layers none.
-            let kv_heads: Vec<i32> = layers
+        // Layers without attention have no key/value heads, and Nemotron-H's
+        // layers without a feed-forward network no width of it.
+        let each = |present: &dyn Fn(usize) -> bool, value: usize| -> Vec<i32> {
+            layers
                 .clone()
-                .map(|i| {
-                    if self.is_mamba(i) {
-                        0
-                    } else {
-                        self.n_head_kv as i32
-                    }
-                })
-                .collect();
+                .map(|i| if present(i) { value as i32 } else { 0 })
+                .collect()
+        };
+        let widths = each(&|i| self.has_network(i) || arch != "nemotron_h", self.n_ff);
+        builder.i32s(&key("feed_forward_length"), &widths);
+        if hybrid {
+            let kv_heads = each(&|i| self.attends(i), self.n_head_kv);
             builder
                 .i32s(&key("attention.head_count_kv"), &kv_heads)
-                .f32(&key("rope.freq_base"), 10000.0)
+                .f32(&key("rope.freq_base"), 10000.0);
+        }
+        if arch == "granitehybrid" {
+            builder
                 .bool(&key("rope.scaling.finetuned"), false)
                 .f32(&key("embedding_scale"), 2.0)
                 .f32(&key("residual_scale"), 0.5)
@@ -1397,15 +1497,18 @@ impl TinyModel {
                     matrix(&mut builder, &name("ssm_dt.weight"), inner, rank);
                 }
                 matrix(&mut builder, &name("ssm_out.weight"), d, inner);
-            } else {
+            }
+            if self.attends(layer) {
                 let (q_dim, kv_dim) = (self.n_head * head_dim, self.n_head_kv * head_dim);
                 matrix(&mut builder, &name("attn_q.weight"), q_dim, d);
                 matrix(&mut builder, &name("attn_k.weight"), kv_dim, d);
                 matrix(&mut builder, &name("attn_v.weight"), kv_dim, d);
                 matrix(&mut builder, &name("attn_output.weight"), d, q_dim);
             }
-            if hybrid {
-                matrix(&mut builder, &name("ffn_gate.weight"), self.n_ff, d);
+            if self.has_network(layer) {
+                if arch != "nemotron_h" {
+                    matrix(&mut builder, &name("ffn_gate.weight"), self.n_ff, d);
+                }
                 matrix(&mut builder, &name("ffn_up.weight"), self.n_ff, d);
                 matrix(&mut builder, &name("ffn_down.weight"), d, self.n_ff);
             }
@@ -1424,11 +1527,25 @@ impl TinyModel {
         for layer in layers {
             let name = |part: &str| format!("blk.{layer}.{part}");
             vector(&mut builder, &name("attn_norm.weight"), &[d], 0.5, 1.5);
-            if hybrid {
-                vector(&mut builder, &name("ffn_norm.weight"), &[d], 0.5, 1.5);
+            if self.has_network(layer) && arch != "nemotron_h" {
+                // Falcon-H1's files leave the suffix off.
+                let ffn_norm = match arch {
+                    "falcon-h1" => "ffn_norm",
+                    _ => "ffn_norm.weight",
+                };
+                vector(&mut builder, &name(ffn_norm), &[d], 0.5, 1.5);
             }
             if !self.is_mamba(layer) {
                 continue;
+            }
+            if arch == "jamba" {
+                for (part, width) in [
+                    ("ssm_dt_norm.weight", rank),
+                    ("ssm_b_norm.weight", state),
+                    ("ssm_c_norm.weight", state),
+                ] {
+                    vector(&mut builder, &name(part), &[width], 0.5, 1.5);
+                }
             }
             let per_head = if mamba2 { 1 } else { state };
             let mut rates = Rng(self.seed ^ (0xa0 + layer as u64));

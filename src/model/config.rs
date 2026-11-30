@@ -151,6 +151,11 @@ pub enum Mixer {
     /// A Mamba block: a short convolution, then a scan that folds every
     /// position into a recurrent state of fixed size (see `forward/mamba.rs`).
     Mamba(Ssm),
+    /// A gated delta net: linear attention through a matrix per head that
+    /// every token decays and corrects (see `forward/delta.rs`).
+    DeltaNet(DeltaNet),
+    /// Nothing: the block is its feed-forward network alone (Nemotron-H).
+    None,
     /// RWKV-6's time mixing ("Finch"): a recurrent state per head that
     /// every token decays and adds to. See `rwkv.rs`.
     Rwkv6,
@@ -213,6 +218,48 @@ impl Ssm {
     /// the last `conv_kernel - 1` positions, then the scan's state.
     pub fn state_floats(&self) -> usize {
         (self.conv_kernel - 1) * self.conv_channels() + self.inner * self.state
+    }
+}
+
+/// The shape of a gated delta net (Qwen3-Next, Qwen3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaNet {
+    /// Heads, each with a matrix of its own.
+    pub heads: usize,
+    /// Heads of queries and keys. Fewer than `heads` when they are shared.
+    pub key_heads: usize,
+    /// Heads that share queries and keys lie next to each other
+    /// (Qwen3-Next). Otherwise the key heads repeat in order.
+    pub grouped: bool,
+    /// Width of a key and of a value head.
+    pub width: usize,
+    /// Positions the convolution sums, the current one included.
+    pub conv_kernel: usize,
+}
+
+impl DeltaNet {
+    /// Width of all heads' values.
+    pub fn value_dim(&self) -> usize {
+        self.heads * self.width
+    }
+
+    /// The query and key head that head `index` reads.
+    pub fn key_head(&self, index: usize) -> usize {
+        match self.grouped {
+            true => index / (self.heads / self.key_heads),
+            false => index % self.key_heads,
+        }
+    }
+
+    /// Channels the convolution mixes: queries, keys and values.
+    pub fn conv_channels(&self) -> usize {
+        2 * self.key_heads * self.width + self.value_dim()
+    }
+
+    /// Floats a block keeps between positions: the convolution's inputs at
+    /// the last `conv_kernel - 1` positions, then each head's matrix.
+    pub fn state_floats(&self) -> usize {
+        (self.conv_kernel - 1) * self.conv_channels() + self.heads * self.width * self.width
     }
 }
 
@@ -307,6 +354,9 @@ pub struct Rwkv {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSpec {
     pub mixer: Mixer,
+    /// A Mamba block beside the mixer, which adds to its output
+    /// (Falcon-H1).
+    pub beside: Option<Ssm>,
     /// Attention heads. Zero in convolution blocks.
     pub n_head: usize,
     /// Key and value heads. Fewer than `n_head` when query heads share them
@@ -351,6 +401,7 @@ impl LayerSpec {
     pub(super) fn plain(n_head: usize, n_head_kv: usize, head_dim: usize) -> LayerSpec {
         LayerSpec {
             mixer: Mixer::Attention,
+            beside: None,
             n_head,
             n_head_kv,
             head_dim,
@@ -462,8 +513,11 @@ pub struct Config {
     /// or the hidden state behind a norm of its own (GPT-NeoX).
     pub parallel: bool,
     /// The feed-forward network is `down(act(up(x)))`, without a gate
-    /// (Phi-2).
+    /// (Phi-2). So are the experts (Nemotron 3).
     pub ungated: bool,
+    /// Every block is one half of a usual one: a mixer alone or a
+    /// feed-forward network alone (Nemotron-H).
+    pub halves: bool,
     /// The expert settings, for models with mixture-of-experts layers.
     pub routing: Option<Routing>,
     /// The settings of RWKV blocks, for RWKV models.
@@ -518,6 +572,7 @@ impl Config {
             learned_positions: false,
             parallel: false,
             ungated: false,
+            halves: false,
             routing: None,
             rwkv: None,
             mla: None,
@@ -569,12 +624,15 @@ impl Config {
         let n_ff = meta
             .per_layer("feed_forward_length", n_layer)
             .unwrap_or_else(|_| vec![0; n_layer]);
-        // Mamba models have no attention, which their files say with zero
-        // heads.
-        let attention_free = matches!(arch.as_str(), "mamba" | "mamba2");
+        // Mamba models have no attention, and some hybrids none in some
+        // blocks, which their files say with zero heads.
+        let some_free = matches!(
+            arch.as_str(),
+            "mamba" | "mamba2" | "nemotron_h" | "nemotron_h_moe" | "jamba"
+        );
         if n_head
             .iter()
-            .any(|&heads| (heads == 0 && !attention_free) || heads > 1 << 16)
+            .any(|&heads| (heads == 0 && !some_free) || heads > 1 << 16)
         {
             return Err(Error::format(format!(
                 "missing or invalid metadata: {arch}.attention.head_count"
@@ -587,7 +645,7 @@ impl Config {
         let head_dim = meta
             .usize("attention.key_length")
             .filter(|&width| width > 0)
-            .unwrap_or(n_embd / n_head[0].max(1));
+            .unwrap_or_else(|| n_embd / n_head.iter().copied().max().unwrap_or(0).max(1));
         let head_dim_local = meta.usize("attention.key_length_swa").unwrap_or(head_dim);
         for (key, width) in [
             ("attention.value_length", head_dim),

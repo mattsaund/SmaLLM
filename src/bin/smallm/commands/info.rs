@@ -101,10 +101,30 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             format!("{n_attention} attention, {n_conv} short convolution"),
         );
     }
-    let mamba = config.layers.iter().filter_map(|layer| match layer.mixer {
-        Mixer::Mamba(ssm) => Some(ssm),
+    let delta = config.layers.iter().filter_map(|layer| match layer.mixer {
+        Mixer::DeltaNet(shape) => Some(shape),
         _ => None,
     });
+    if let Some(shape) = delta.clone().next() {
+        row(
+            "blocks",
+            format!("{n_attention} attention, {} gated delta net", delta.count()),
+        );
+        row(
+            "state",
+            format!(
+                "{} heads of {} by {} floats",
+                shape.heads, shape.width, shape.width
+            ),
+        );
+    }
+    let mamba = config
+        .layers
+        .iter()
+        .filter_map(|layer| match (layer.mixer, layer.beside) {
+            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => Some(ssm),
+            _ => None,
+        });
     if let Some(ssm) = mamba.clone().next() {
         let kind = if ssm.mamba2 { "Mamba 2" } else { "Mamba" };
         row(

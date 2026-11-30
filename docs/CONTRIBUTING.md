@@ -116,6 +116,7 @@ SmaLLM/
 │   │   ├── encoder.rs       embedding and reranking models (BERT)
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── forward.rs       the forward pass and the Session type
+│   │   ├── forward/delta.rs gated delta nets (Qwen3.5, Qwen3-Next)
 │   │   ├── forward/mamba.rs Mamba blocks: the convolution and the scan
 │   │   ├── forward/mla.rs   latent attention (DeepSeek V2 and V3)
 │   │   ├── forward/inkling.rs  Inkling 2: depth attention, its loop, relative bias

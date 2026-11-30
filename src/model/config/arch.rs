@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 76] = [
+pub const ARCHITECTURES: [&str; 83] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -23,7 +23,8 @@ pub const ARCHITECTURES: [&str; 76] = [
     "gpt2", "falcon", "nemotron", "arcee", "apertus", "qwen", "qwen2vl",
     "qwen3vl", "qwen3vlmoe", "bailingmoe", "bailingmoe2", "dots1", "phimoe",
     "minimax-m2", "mellum", "orion", "xverse", "baichuan", "codeshell",
-    "openelm", "plamo", "plamo3", "jais2", "maincoder", "granite_swa",
+    "openelm", "plamo", "plamo3", "jais2", "maincoder", "granite_swa", "qwen3next", "qwen35",
+    "qwen35moe", "falcon-h1", "jamba", "nemotron_h", "nemotron_h_moe",
 ];
 
 /// What the rules choose from: the file's metadata, and the settings every
@@ -187,6 +188,30 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.norm_after_rotation = true;
         }
         "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "exaone" | "openelm" => {}
+        // Qwen3-Next and Qwen3.5: three of four layers are gated delta nets.
+        // The attention of the others has a gate on every output.
+        "qwen3next" | "qwen35" | "qwen35moe" => {
+            config.ffn_norm = "post_attention_norm";
+            weigh_experts(config, Gating::Softmax, true);
+            let shape = meta.delta_net()?;
+            let interval = meta.usize("full_attention_interval").unwrap_or(4);
+            let recurrent = match meta.usize_array("attention.recurrent_layers") {
+                Some(flags) => (0..n_layer)
+                    .map(|layer| flags.get(layer).is_some_and(|flag| *flag != 0))
+                    .collect(),
+                None => (0..n_layer)
+                    .map(|layer| interval == 0 || (layer + 1) % interval != 0)
+                    .collect::<Vec<bool>>(),
+            };
+            for (layer, recurrent) in config.layers.iter_mut().zip(recurrent) {
+                if recurrent {
+                    layer.mixer = Mixer::DeltaNet(shape);
+                    layer.n_head = 0;
+                    layer.n_head_kv = 0;
+                    unrotated(layer);
+                }
+            }
+        }
         // The language models of image models. A text position is the same
         // along all their axes, so they rotate like the plain ones.
         "qwen2vl" | "qwen3vl" => {}
@@ -277,6 +302,52 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
                 if !rotates {
                     unrotated(layer);
+                }
+            }
+        }
+        // Falcon-H1: a Mamba 2 block beside attention in every layer.
+        "falcon-h1" => {
+            let ssm = meta.ssm(true)?;
+            for layer in &mut config.layers {
+                layer.beside = Some(ssm);
+            }
+        }
+        // Jamba: Mamba blocks, and attention without positions in the
+        // layers that have key/value heads.
+        "jamba" => {
+            let ssm = meta.ssm(false)?;
+            weigh_experts(config, Gating::Softmax, false);
+            for layer in &mut config.layers {
+                match layer.n_head_kv {
+                    0 => make_mamba(layer, ssm),
+                    _ => unrotated(layer),
+                }
+            }
+        }
+        // Nemotron-H: each layer is a Mamba 2 block, attention without
+        // positions, or a feed-forward network.
+        "nemotron_h" | "nemotron_h_moe" => {
+            let ssm = meta.ssm(true)?;
+            use_ungated(config, Activation::ReluSquared);
+            weigh_experts(
+                config,
+                Gating::Sigmoid,
+                meta.bool("expert_weights_norm").unwrap_or(false),
+            );
+            config.halves = true;
+            if meta.f32("attention.layer_norm_rms_epsilon").is_none() {
+                config.norm_eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(1e-5);
+            }
+            for layer in &mut config.layers {
+                unrotated(layer);
+                match (layer.n_head_kv, layer.n_ff) {
+                    (0, 0) => make_mamba(layer, ssm),
+                    (_, 0) => {}
+                    _ => {
+                        layer.mixer = Mixer::None;
+                        layer.n_head = 0;
+                        layer.n_head_kv = 0;
+                    }
                 }
             }
         }

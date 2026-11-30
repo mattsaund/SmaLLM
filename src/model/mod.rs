@@ -39,16 +39,17 @@ use crate::grammar::TokenBytes;
 use crate::tokenizer::Tokenizer;
 
 pub use config::{
-    ARCHITECTURES, Activation, Config, Gating, Inkling, LayerSpec, Loop, Mixer, Mla, Rope, Routing,
-    Rwkv, Ssm, Yarn,
+    ARCHITECTURES, Activation, Config, DeltaNet, Gating, Inkling, LayerSpec, Loop, Mixer, Mla,
+    Rope, Routing, Rwkv, Ssm, Temperature, Yarn,
 };
 pub use encoder::{ENCODERS, Embedder, Pooling, normalize};
 pub use forward::{Phase, Profile, Session, SessionConfig};
 pub use kv::CacheType;
 pub use weights::{
-    Absorb, AttentionWeights, ChannelMix, ConvWeights, Dense, ExpertMatrix, Experts, FeedForward,
-    HeadMatrix, Layer, Linear, LowRank, MambaWeights, Matrix, MixerWeights, MlaWeights,
-    PerLayerInputs, PerLayerWeights, Plain, TimeMix, TimeMix6, TimeMix7, TimeMixVersion, Weights,
+    Absorb, AttentionWeights, ChannelMix, ConvWeights, DeltaGates, DeltaWeights, Dense,
+    ExpertMatrix, Experts, FeedForward, HeadMatrix, Layer, Linear, LowRank, MambaWeights, Matrix,
+    MixerWeights, MlaWeights, Norm, PerLayerInputs, PerLayerWeights, TimeMix, TimeMix6, TimeMix7,
+    TimeMixVersion, Weights,
 };
 
 /// A model file, opened and ready to run.

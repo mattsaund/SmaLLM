@@ -18,6 +18,7 @@ pub static KERNELS: Kernels = Kernels {
     name: "scalar",
     dot,
     axpy,
+    scan_row,
     sum_squares,
     dot_rows,
     mix_rows,
@@ -49,6 +50,7 @@ pub static EXACT: Kernels = Kernels {
     name: "exact",
     dot,
     axpy,
+    scan_row,
     sum_squares,
     dot_rows,
     mix_rows,
@@ -108,6 +110,31 @@ pub(super) unsafe fn axpy_impl(alpha: f32, x: *const f32, y: *mut f32, n: usize)
     let (x, y) = unsafe { (slice::from_raw_parts(x, n), slice::from_raw_parts_mut(y, n)) };
     for (out, value) in y.iter_mut().zip(x) {
         *out += alpha * value;
+    }
+}
+
+/// See [`Kernels::scan_row`].
+///
+/// The update and the sum are two loops. As one, the compiler left the
+/// update unvectorized. A row is a few hundred bytes, so the second pass
+/// reads it from the core's own cache.
+#[inline(always)]
+pub(super) unsafe fn scan_row_impl(
+    row: *mut f32,
+    x: *const f32,
+    y: *const f32,
+    decay: f32,
+    gain: f32,
+    n: usize,
+) -> f32 {
+    // SAFETY: the caller guarantees `row` is valid for `n` writes, `x` and
+    // `y` for `n` reads, and that they do not overlap it.
+    unsafe {
+        let values = slice::from_raw_parts_mut(row, n);
+        for (value, x) in values.iter_mut().zip(slice::from_raw_parts(x, n)) {
+            *value = *value * decay + gain * x;
+        }
+        dot_impl(row, y, n)
     }
 }
 
@@ -454,6 +481,18 @@ pub(super) unsafe fn dot(a: *const f32, b: *const f32, n: usize) -> f32 {
 pub(super) unsafe fn axpy(alpha: f32, x: *const f32, y: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { axpy_impl(alpha, x, y, n) }
+}
+
+pub(super) unsafe fn scan_row(
+    row: *mut f32,
+    x: *const f32,
+    y: *const f32,
+    decay: f32,
+    gain: f32,
+    n: usize,
+) -> f32 {
+    // SAFETY: the caller upholds the contract of `scan_row_impl`.
+    unsafe { scan_row_impl(row, x, y, decay, gain, n) }
 }
 
 pub(super) unsafe fn sum_squares(x: *const f32, n: usize) -> f32 {

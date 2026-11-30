@@ -315,8 +315,44 @@ fn deepseek_moe_16b_q4_k_m() {
 }
 
 #[test]
+fn qwen3_5_0_8b_q4_k_m() {
+    check("Qwen3.5-0.8B-Q4_K_M");
+}
+
+#[test]
+fn ernie_4_5_0_3b_q4_k_m() {
+    check("ERNIE-4.5-0.3B-PT-Q4_K_M");
+}
+
+#[test]
+fn falcon_h1_0_5b_q4_k_m() {
+    check("Falcon-H1-0.5B-Instruct-Q4_K_M");
+}
+
+#[test]
+fn hunyuan_0_5b_q4_k_m() {
+    check("tencent_Hunyuan-0.5B-Instruct-Q4_K_M");
+}
+
+#[test]
+fn olmo_2_1b_q4_k_m() {
+    check("OLMo-2-0425-1B-Instruct-Q4_K_M");
+}
+
+#[test]
+fn pythia_160m_q4_k_m() {
+    check("pythia-160m.Q4_K_M");
+}
+
+#[test]
 fn every_golden_file_has_a_test() {
     let tested = [
+        "Qwen3.5-0.8B-Q4_K_M",
+        "ERNIE-4.5-0.3B-PT-Q4_K_M",
+        "Falcon-H1-0.5B-Instruct-Q4_K_M",
+        "tencent_Hunyuan-0.5B-Instruct-Q4_K_M",
+        "OLMo-2-0425-1B-Instruct-Q4_K_M",
+        "pythia-160m.Q4_K_M",
         "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M",
         "Moonlight-16B-A3B-Instruct-Q4_K_M",
         "deepseek-moe-16b-chat.Q4_K_M",

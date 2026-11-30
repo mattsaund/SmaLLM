@@ -40,6 +40,7 @@
 //! most Mamba models have no feed-forward network. `forward/mamba.rs` has
 //! its math.
 
+mod delta;
 mod inkling;
 mod mamba;
 mod mla;
@@ -51,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
-use crate::kernels::{self, Kernels};
+use crate::kernels::{self, Kernels, exp_approx};
 use crate::tensor::quant::dequantize_row;
 use crate::threads::{ThreadPool, default_batch_threads, default_threads};
 
@@ -65,8 +66,9 @@ use super::rwkv::{self, RwkvScratch};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::{
     AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights, Norm,
-    PerLayerInputs, PerLayerWeights, Plain, Weights,
+    PerLayerInputs, PerLayerWeights, Weights,
 };
+use delta::DeltaScratch;
 use inkling::{Buffers, InklingScratch};
 use mamba::MambaScratch;
 use mla::MlaScratch;
@@ -472,6 +474,21 @@ fn whole_norm(norm: &Option<Vec<f32>>, head_dim: usize) -> Option<&[f32]> {
     norm.as_deref().filter(|weight| weight.len() != head_dim)
 }
 
+/// Takes apart queries that come with a gate for every output. `rows` holds
+/// each token's heads, a query and then its gate. Afterwards the queries are
+/// side by side at its start, and the gates in `gates`.
+fn split_gates(rows: &mut [f32], gates: &mut [f32], q_dim: usize, head_dim: usize) {
+    for (token, gates) in gates.chunks_exact_mut(q_dim).enumerate() {
+        for (head, gates) in gates.chunks_exact_mut(head_dim).enumerate() {
+            let from = token * 2 * q_dim + head * 2 * head_dim;
+            gates.copy_from_slice(&rows[from + head_dim..from + 2 * head_dim]);
+            // Queries only move down, over what was taken already.
+            let to = token * q_dim + head * head_dim;
+            rows.copy_within(from..from + head_dim, to);
+        }
+    }
+}
+
 /// Reads row `row` of `matrix` as f32.
 fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
     let start = matrix.offset + row * matrix.row_bytes;
@@ -562,11 +579,13 @@ struct Scratch {
     attention: AttentionScratch,
     conv: ConvScratch,
     mamba: MambaScratch,
+    delta: DeltaScratch,
     /// The feed-forward gate and up projections.
     gate: Vec<f32>,
     up: Vec<f32>,
     /// The normalized input of a parallel block, kept for its feed-forward
-    /// network while attention runs. Empty for other models.
+    /// network or for a Mamba block beside attention, while attention runs.
+    /// Empty for other models.
     parallel: Vec<f32>,
     experts: ExpertScratch,
     per_layer: PerLayerScratch,
@@ -719,8 +738,16 @@ impl Session {
         let mamba = c
             .layers
             .iter()
+            .find_map(|layer| match (layer.mixer, layer.beside) {
+                (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => Some(MambaScratch::new(&ssm, batch)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let delta = c
+            .layers
+            .iter()
             .find_map(|layer| match layer.mixer {
-                Mixer::Mamba(ssm) => Some(MambaScratch::new(&ssm, batch)),
+                Mixer::DeltaNet(shape) => Some(DeltaScratch::new(&shape, batch)),
                 _ => None,
             })
             .unwrap_or_default();
@@ -734,17 +761,25 @@ impl Session {
         } else {
             PerLayerScratch::default()
         };
-        let gated_heads = model
+        // Gates per head or per output, and queries that come with theirs.
+        let attention = model
             .weights()
             .layers
             .iter()
             .zip(&c.layers)
-            .filter(|(layer, _)| {
-                matches!(&layer.mixer, MixerWeights::Attention(attention) if attention.gate.is_some())
-            })
-            .map(|(_, spec)| spec.n_head)
-            .max()
-            .unwrap_or(0);
+            .filter_map(|(layer, spec)| match &layer.mixer {
+                MixerWeights::Attention(weights) => Some((weights, spec)),
+                _ => None,
+            });
+        let (mut n_gates, mut n_query_rows) = (0, c.max_q_dim());
+        for (weights, spec) in attention {
+            let gates = match &weights.gate {
+                Some(_) => spec.n_head,
+                None => weights.q.rows - spec.q_dim(),
+            };
+            n_gates = n_gates.max(gates);
+            n_query_rows = n_query_rows.max(weights.q.rows);
+        }
         let (q_dim, kv_dim, n_ff) = (c.max_q_dim(), c.max_kv_dim(), c.max_n_ff());
         let experts = match &c.routing {
             Some(routing) => {
@@ -771,11 +806,11 @@ impl Session {
             x: vec![0.0; batch * d],
             h: vec![0.0; batch * d],
             attention: AttentionScratch {
-                q: vec![0.0; batch * q_dim],
+                q: vec![0.0; batch * n_query_rows],
                 k: vec![0.0; batch * kv_dim],
                 v: vec![0.0; batch * kv_dim],
                 attended: vec![0.0; batch * q_dim],
-                gates: vec![0.0; batch * gated_heads],
+                gates: vec![0.0; batch * n_gates],
                 slots: Slots(
                     (0..threads.max(batch_threads))
                         .map(|_| UnsafeCell::new((Vec::new(), Vec::new())))
@@ -784,10 +819,11 @@ impl Session {
             },
             conv: conv_scratch,
             mamba,
+            delta,
             gate: vec![0.0; batch * n_ff],
             // RWKV's channel mixing has no up projection.
             up: vec![0.0; if c.rwkv.is_some() { 0 } else { batch * n_ff }],
-            parallel: if c.parallel {
+            parallel: if c.parallel || c.layers.iter().any(|layer| layer.beside.is_some()) {
                 vec![0.0; batch * d]
             } else {
                 Vec::new()
@@ -1284,6 +1320,7 @@ impl Session {
             attention,
             conv: conv_scratch,
             mamba,
+            delta,
             gate,
             up,
             parallel,
@@ -1388,59 +1425,77 @@ impl Session {
                 continue;
             }
 
-            // The mixer: attention or a convolution over positions.
-            for token in run.inputs.clone() {
-                let row = token * d..(token + 1) * d;
-                match &layer.attn_norm {
-                    Some(norm) => {
-                        normalize(kernels, config, &x[row.clone()], norm, &mut h[row]);
-                    }
-                    None => h[row.clone()].copy_from_slice(&x[row]),
-                }
-            }
-            // Side by side with the mixer, the feed-forward network reads
-            // the same, or the block's input behind a norm of its own.
-            if config.parallel {
-                for (out, token) in parallel.chunks_exact_mut(d).zip(run.active.clone()) {
-                    let row = token * d..(token + 1) * d;
-                    match &layer.ffn_norm {
-                        Some(norm) => normalize(kernels, config, &x[row], norm, out),
-                        None => out.copy_from_slice(&h[row]),
-                    }
-                }
-            }
-            pass.lap(Phase::Norm);
-            match &layer.mixer {
-                MixerWeights::Attention(weights) => pass.attention(&run, weights, h, attention),
-                MixerWeights::ShortConv(weights) => pass.short_conv(&run, weights, h, conv_scratch),
-                MixerWeights::Mamba(weights) => pass.mamba(&run, weights, h, mamba),
-                MixerWeights::Rwkv(_) => unreachable!("RWKV blocks took their own path"),
-                MixerWeights::Mla(weights) => {
-                    pass.latent_attention(&run, weights, h, attention, mla_scratch)
-                }
-            }
             let n_active = run.active.len();
+            if !matches!(layer.mixer, MixerWeights::None) {
+                // The mixer: attention or a convolution over positions.
+                for token in run.inputs.clone() {
+                    let row = token * d..(token + 1) * d;
+                    match &layer.attn_norm {
+                        Some(norm) => {
+                            normalize(kernels, config, &x[row.clone()], norm, &mut h[row]);
+                        }
+                        None => h[row.clone()].copy_from_slice(&x[row]),
+                    }
+                }
+                // Side by side with the mixer, the feed-forward network
+                // reads the same, or the block's input behind a norm of its
+                // own. A Mamba block beside the mixer reads the same.
+                if config.parallel {
+                    for (out, token) in parallel.chunks_exact_mut(d).zip(run.active.clone()) {
+                        let row = token * d..(token + 1) * d;
+                        match &layer.ffn_norm {
+                            Some(norm) => normalize(kernels, config, &x[row], norm, out),
+                            None => out.copy_from_slice(&h[row]),
+                        }
+                    }
+                } else if layer.beside.is_some() {
+                    let rows = run.inputs.start * d..run.inputs.end * d;
+                    parallel[rows.clone()].copy_from_slice(&h[rows]);
+                }
+                pass.lap(Phase::Norm);
+                match &layer.mixer {
+                    MixerWeights::Attention(weights) => pass.attention(&run, weights, h, attention),
+                    MixerWeights::ShortConv(weights) => {
+                        pass.short_conv(&run, weights, h, conv_scratch)
+                    }
+                    MixerWeights::Mamba(weights) => pass.mamba(&run, weights, h, mamba),
+                    MixerWeights::Delta(weights) => pass.delta_net(&run, weights, h, delta),
+                    MixerWeights::Rwkv(_) => unreachable!("RWKV blocks took their own path"),
+                    MixerWeights::None => unreachable!("checked above"),
+                    MixerWeights::Mla(weights) => {
+                        pass.latent_attention(&run, weights, h, attention, mla_scratch)
+                    }
+                }
+                if let Some(weights) = &layer.beside {
+                    pass.mamba(&run, weights, parallel, mamba);
+                    for (value, other) in h[..n_active * d].iter_mut().zip(parallel.iter()) {
+                        *value += other;
+                    }
+                }
+            }
             if n_active == 0 {
                 continue;
             }
             let x_active = &mut x[run.active.start * d..run.active.end * d];
             let h_active = &mut h[..n_active * d];
-            add_residual(
-                kernels,
-                x_active,
-                h_active,
-                layer.attn_post_norm.as_deref(),
-                d,
-                eps,
-                config.residual_scale,
-            );
+            if !matches!(layer.mixer, MixerWeights::None) {
+                add_residual(
+                    kernels,
+                    x_active,
+                    h_active,
+                    layer.attn_post_norm.as_deref(),
+                    d,
+                    eps,
+                    config.residual_scale,
+                );
+            }
             // Mamba blocks are their mixer alone.
             if let FeedForward::None = layer.ffn {
                 pass.lap(Phase::Norm);
                 continue;
             }
 
-            // Feed-forward: a gated network, or a mixture of them.
+            // Feed-forward: a network, or a mixture of them.
             match &layer.ffn_norm {
                 _ if config.parallel => h_active.copy_from_slice(&parallel[..n_active * d]),
                 Some(norm) => {
@@ -1452,8 +1507,7 @@ impl Session {
             }
             pass.lap(Phase::Norm);
             match &layer.ffn {
-                FeedForward::Dense(dense) => pass.dense(dense, spec.n_ff, h_active, gate, up),
-                FeedForward::Plain(plain) => pass.plain(plain, spec, h_active, gate, up),
+                FeedForward::Dense(dense) => pass.dense(dense, spec, h_active, gate, up),
                 FeedForward::Experts(weights) => {
                     pass.experts(weights, spec, h_active, (gate, up), experts)
                 }
@@ -1604,8 +1658,12 @@ impl Pass<'_> {
         let (d, eps) = (config.n_embd, config.norm_eps);
         let (q_dim, kv_dim, head_dim) = (spec.q_dim(), spec.kv_dim(), spec.head_dim);
         let (count, n_active) = (self.count, run.active.len());
-        let n_gates = if w.gate.is_some() { spec.n_head } else { 0 };
-        let q = &mut s.q[..n_active * q_dim];
+        // One gate per head, or per output from the query projection.
+        let n_gates = match &w.gate {
+            Some(_) => spec.n_head,
+            None => w.q.rows - q_dim,
+        };
+        let q = &mut s.q[..n_active * w.q.rows];
         let k = &mut s.k[..count * kv_dim];
         let v = &mut s.v[..count * kv_dim];
         let gates = &mut s.gates[..n_active * n_gates];
@@ -1625,6 +1683,10 @@ impl Pass<'_> {
             queried.push(Target::new(wg, &mut *gates));
         }
         self.project(h, run, kept, queried);
+        if w.q.rows > q_dim {
+            split_gates(q, gates, q_dim, head_dim);
+        }
+        let q = &mut q[..n_active * q_dim];
         self.lap(Phase::Project);
 
         // Queries and keys are clamped, normalized over all heads or per
@@ -1694,8 +1756,13 @@ impl Pass<'_> {
         attend(&self.engine, self.kv, source, spec, &query, &s.slots, out);
         self.lap(Phase::Attention);
 
-        // Each head's output is scaled by the sigmoid of its gate.
-        if n_gates > 0 {
+        // The output is scaled by the sigmoid of its gates, one per element
+        // or one per head.
+        if n_gates == q_dim {
+            for (value, &gate) in out.iter_mut().zip(gates.iter()) {
+                *value /= 1.0 + exp_approx(-gate);
+            }
+        } else if n_gates > 0 {
             for (row, gates) in out.chunks_exact_mut(q_dim).zip(gates.chunks_exact(n_gates)) {
                 for (head, &gate) in row.chunks_exact_mut(head_dim).zip(gates) {
                     let scale = 1.0 / (1.0 + (-gate).exp());
@@ -1758,49 +1825,35 @@ impl Pass<'_> {
         self.lap(Phase::AttentionOut);
     }
 
-    /// An ungated feed-forward network: `down(act(up(x)))`. The activation
-    /// runs on the gate kernel, against ones.
-    fn plain(
+    /// A feed-forward network on the rows of `h`, which it replaces with its
+    /// output. Without a gate, the activation runs on the gate kernel with
+    /// the up projection as the gate, against ones.
+    fn dense(
         &mut self,
-        w: &Plain,
+        w: &Dense,
         spec: &LayerSpec,
         h: &mut [f32],
-        act: &mut [f32],
-        ones: &mut [f32],
+        gate: &mut [f32],
+        up: &mut [f32],
     ) {
         let (d, n_ff) = (self.config.n_embd, spec.n_ff);
-        let activation = spec.activation.unwrap_or(self.config.activation);
-        let rows = h.len() / d;
-        let (act, ones) = (&mut act[..rows * n_ff], &mut ones[..rows * n_ff]);
-        self.multiply(h, d, &mut [Target::new(&w.up, &mut *act)]);
-        self.lap(Phase::FeedForwardUp);
-        ones.fill(1.0);
-        let (kernels, pool) = (self.engine.kernels, self.engine.pool);
-        apply_gate(kernels, pool, activation, act, ones);
-        self.lap(Phase::Activation);
-        self.multiply(act, n_ff, &mut [Target::new(&w.down, h)]);
-        self.lap(Phase::FeedForwardDown);
-    }
-
-    /// A gated feed-forward network on the rows of `h`, which it replaces
-    /// with its output.
-    fn dense(&mut self, w: &Dense, n_ff: usize, h: &mut [f32], gate: &mut [f32], up: &mut [f32]) {
-        let d = self.config.n_embd;
         let rows = h.len() / d;
         let (gate, up) = (&mut gate[..rows * n_ff], &mut up[..rows * n_ff]);
-        let mut targets = [
-            Target::new(&w.gate, &mut *gate),
-            Target::new(&w.up, &mut *up),
-        ];
-        self.multiply(h, d, &mut targets);
+        match &w.gate {
+            Some(wg) => self.multiply(
+                h,
+                d,
+                &mut [Target::new(wg, &mut *gate), Target::new(&w.up, &mut *up)],
+            ),
+            None => {
+                self.multiply(h, d, &mut [Target::new(&w.up, &mut *gate)]);
+                up.fill(1.0);
+            }
+        }
         self.lap(Phase::FeedForwardUp);
-        apply_gate(
-            self.engine.kernels,
-            self.engine.pool,
-            self.config.activation,
-            gate,
-            up,
-        );
+        let activation = spec.activation.unwrap_or(self.config.activation);
+        let (kernels, pool) = (self.engine.kernels, self.engine.pool);
+        apply_gate(kernels, pool, activation, gate, up);
         self.lap(Phase::Activation);
         self.multiply(gate, n_ff, &mut [Target::new(&w.down, h)]);
         self.lap(Phase::FeedForwardDown);
@@ -1869,11 +1922,9 @@ impl Pass<'_> {
             if !group.is_empty() {
                 s.groups.push(group);
                 s.group_experts.push(expert);
-                s.linears.extend([
-                    w.gate.expert(expert),
-                    w.up.expert(expert),
-                    w.down.expert(expert),
-                ]);
+                s.linears.extend(w.gate.map(|gate| gate.expert(expert)));
+                s.linears
+                    .extend([w.up.expert(expert), w.down.expert(expert)]);
             }
         }
         let inputs = &mut s.inputs[..total * d];
@@ -1881,16 +1932,22 @@ impl Pass<'_> {
             input.copy_from_slice(&h[row * d..(row + 1) * d]);
         }
 
-        // Every expert's gate and up projections in one multiply.
+        // Every expert's gate and up projections in one multiply. Without
+        // gates, the up projections take their place, against ones.
+        let gated = w.gate.is_some();
+        let maps_each = if gated { 3 } else { 2 };
         let (gate, up) = (&mut s.gate[..total * n_ff], &mut s.up[..total * n_ff]);
+        if !gated {
+            up.fill(1.0);
+        }
         let mut targets = Vec::with_capacity(2 * s.groups.len());
         let (mut gate_rest, mut up_rest) = (&mut *gate, &mut *up);
-        for (group, maps) in s.groups.iter().zip(s.linears.chunks_exact(3)) {
+        for (group, maps) in s.groups.iter().zip(s.linears.chunks_exact(maps_each)) {
             let size = group.len() * n_ff;
             let (gate_part, gate_tail) = std::mem::take(&mut gate_rest).split_at_mut(size);
             let (up_part, up_tail) = std::mem::take(&mut up_rest).split_at_mut(size);
             (gate_rest, up_rest) = (gate_tail, up_tail);
-            for (linear, out) in [(&maps[0], gate_part), (&maps[1], up_part)] {
+            for (linear, out) in maps[..maps_each - 1].iter().zip([gate_part, up_part]) {
                 targets.push(Target {
                     linear,
                     out,
@@ -1933,11 +1990,11 @@ impl Pass<'_> {
         let out = &mut s.out[..total * d];
         let mut targets = Vec::with_capacity(s.groups.len());
         let mut rest = &mut *out;
-        for (group, maps) in s.groups.iter().zip(s.linears.chunks_exact(3)) {
+        for (group, maps) in s.groups.iter().zip(s.linears.chunks_exact(maps_each)) {
             let (part, tail) = std::mem::take(&mut rest).split_at_mut(group.len() * d);
             rest = tail;
             targets.push(Target {
-                linear: &maps[2],
+                linear: &maps[maps_each - 1],
                 out: part,
                 inputs: Some(group.clone()),
             });
@@ -1973,7 +2030,7 @@ impl Pass<'_> {
                     }
                     None => gates.fill(1.0),
                 }
-                self.dense(shared, spec.n_ff, h, dense.0, dense.1);
+                self.dense(shared, spec, h, dense.0, dense.1);
                 for (row, &g) in h.chunks_exact_mut(d).zip(gates.iter()) {
                     row.iter_mut().for_each(|value| *value *= g);
                 }

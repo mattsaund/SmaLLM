@@ -145,11 +145,11 @@ pub fn bind(file: &Gguf, config: &mut Config) -> Result<InklingWeights> {
         } else {
             None
         };
-        let experts = experts(file, index, d, routing.count)?;
+        let experts = experts(file, index, d, routing.count, false)?;
         if experts.shared.is_some() || experts.biases.is_some() {
             return Err(Error::format("Inkling experts with unexpected tensors"));
         }
-        spec.n_ff_expert = experts.gate.rows;
+        spec.n_ff_expert = experts.up.rows;
         layers.push(InklingLayer {
             q: whole(file, &name("attn_q"), q_dim, d)?,
             k: whole(file, &name("attn_k"), kv_dim, d)?,

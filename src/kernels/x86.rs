@@ -37,6 +37,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot) -> Kernels {
         name,
         dot,
         axpy,
+        scan_row,
         sum_squares,
         dot_rows,
         mix_rows,
@@ -898,6 +899,64 @@ unsafe fn axpy(alpha: f32, x: *const f32, y: *mut f32, n: usize) {
             *y.add(i) += alpha * *x.add(i);
             i += 1;
         }
+    }
+}
+
+/// Eight elements of [`scan_row`], whose products join `sum`.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn scan_step(
+    row: *mut f32,
+    x: *const f32,
+    y: *const f32,
+    decay: __m256,
+    gain: __m256,
+    sum: __m256,
+) -> __m256 {
+    // SAFETY: the caller guarantees eight elements at each pointer.
+    unsafe {
+        let kept = _mm256_mul_ps(decay, _mm256_loadu_ps(row));
+        let new = _mm256_fmadd_ps(gain, _mm256_loadu_ps(x), kept);
+        _mm256_storeu_ps(row, new);
+        _mm256_fmadd_ps(new, _mm256_loadu_ps(y), sum)
+    }
+}
+
+/// `row = row * decay + gain * x`, returning the new `row . y`.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn scan_row(
+    row: *mut f32,
+    x: *const f32,
+    y: *const f32,
+    decay: f32,
+    gain: f32,
+    n: usize,
+) -> f32 {
+    let (decays, gains) = (_mm256_set1_ps(decay), _mm256_set1_ps(gain));
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    // SAFETY: the caller guarantees `row` is valid for `n` writes, `x` and
+    // `y` for `n` reads, and every access below stays under `n`.
+    unsafe {
+        while i + 32 <= n {
+            for (lane, sum) in acc.iter_mut().enumerate() {
+                let at = i + 8 * lane;
+                *sum = scan_step(row.add(at), x.add(at), y.add(at), decays, gains, *sum);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
+            acc[0] = scan_step(row.add(i), x.add(i), y.add(i), decays, gains, acc[0]);
+            i += 8;
+        }
+        let [a, b, c, d] = acc;
+        let mut sum = hsum(_mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, d)));
+        while i < n {
+            *row.add(i) = *row.add(i) * decay + gain * *x.add(i);
+            sum += *row.add(i) * *y.add(i);
+            i += 1;
+        }
+        sum
     }
 }
 

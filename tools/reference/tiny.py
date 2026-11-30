@@ -355,10 +355,19 @@ ENTRIES = {
                                  attn={"bias": True, "out_bias": True}),
     "openelm": lambda: openelm(),
     "plamo": lambda: decoder("plamo", norms=("attn_norm",)),
-    "plamo3": lambda: bare_post_norms(decoder(
+    "plamo3": lambda: bare_names(decoder(
         "plamo3", post=POST, attn={"fused": True, "norm": "head"}, ffn={"kind": "fused"},
-        meta={"attention__sliding_window": 16})),
+        meta={"attention__sliding_window": 16}), *POST),
     "maincoder": lambda: decoder("maincoder", attn={"norm": "head"}, tied=True),
+    "qwen35": lambda: delta_net("qwen35"),
+    "qwen35-fused": lambda: delta_net("qwen35", fused=True, tied=True),
+    "qwen35moe": lambda: delta_net("qwen35moe", moe=True),
+    "qwen3next": lambda: delta_net("qwen3next", moe=True, grouped=True),
+    "falcon-h1": lambda: bare_names(decoder("falcon-h1", extra=mamba2, meta=MAMBA2),
+                                    "ffn_norm"),
+    "jamba": lambda: jamba(),
+    "nemotron_h": lambda: nemotron_h("nemotron_h"),
+    "nemotron_h_moe": lambda: nemotron_h("nemotron_h_moe"),
     "granite_swa": lambda: decoder("granite_swa", extra=sinks, meta={
         "attention__sliding_window": 16, "logit_scale": 2.0, "residual_scale": 0.5,
         "embedding_scale": 3.0, "attention__scale": 0.2,
@@ -382,10 +391,144 @@ def xielu(model):
     return model
 
 
-def bare_post_norms(model):
-    """PLaMo 3's files name these without the suffix."""
-    model.tensors = [(re.sub(r"(post_\w+_norm)\.weight", r"\1", name), dims, data)
+def bare_names(model, *norms):
+    """Names these norms without the suffix, as the files of some models do."""
+    pattern = r"(blk\.\d+\.(%s))\.weight" % "|".join(norms)
+    model.tensors = [(re.sub(pattern, r"\1", name), dims, data)
                      for name, dims, data in model.tensors]
+    return model
+
+
+def delta_net(arch, moe=False, grouped=False, fused=False, tied=False):
+    """Three gated delta nets to one attention layer whose every output is gated."""
+    layers, width, heads, key_heads = 8, 16, 4, 2
+    model = base(arch, layers=layers, head=32)
+    model.set(ssm__conv_kernel=4, ssm__inner_size=heads * width, ssm__state_size=width,
+              ssm__time_step_rank=heads, ssm__group_count=key_heads)
+    if arch != "qwen3next":
+        model.set(rope__dimension_sections=[6, 5, 5, 0])
+    if moe:
+        model.set(expert_count=6, expert_used_count=2, expert_feed_forward_length=48,
+                  expert_shared_feed_forward_length=64)
+    ends(model, tied=tied)
+    for i in range(layers):
+        name = "blk.%d." % i
+        model.norm(name + "attn_norm", D)
+        model.norm(name + "post_attention_norm", D)
+        if i % 4 == 3:
+            attention(model, i, head=32, norm="head", q_rows=2 * HEADS * 32)
+        else:
+            value = heads * width
+            channels = 2 * key_heads * width + value
+            if fused:
+                model.linear(name + "attn_qkv_gate", channels + value, D)
+                model.linear(name + "ssm_beta_alpha", 2 * heads, D)
+            else:
+                model.linear(name + "attn_qkv", channels, D)
+                model.linear(name + "attn_gate", value, D)
+            if grouped:
+                model.linear(name + "ssm_ba", 2 * heads, D)
+            elif not fused:
+                model.linear(name + "ssm_beta", heads, D)
+                model.linear(name + "ssm_alpha", heads, D)
+            model.add(name + "ssm_conv1d.weight", channels, 4, scale=0.5)
+            model.add(name + "ssm_dt.bias", heads, around=-1.0)
+            model.add(name + "ssm_a", heads, around=-1.5, scale=0.3)
+            model.norm(name + "ssm_norm", width)
+            model.linear(name + "ssm_out", D, value)
+        if moe:
+            experts(model, i, 6, shared=64, shared_gate=True)
+        else:
+            network(model, i)
+    return model
+
+
+def mamba2(model, i):
+    """A Mamba 2 block of 4 heads and 2 groups."""
+    name = "blk.%d." % i
+    inner, state, heads, groups = 64, 16, 4, 2
+    channels = inner + 2 * groups * state
+    model.linear(name + "ssm_in", inner + channels + heads, D)
+    model.add(name + "ssm_conv1d.weight", channels, 4, scale=0.5)
+    model.add(name + "ssm_conv1d.bias", channels, scale=0.1)
+    model.add(name + "ssm_dt.bias", heads, around=-1.0)
+    model.add(name + "ssm_a", heads, 1, around=-1.5, scale=0.3)
+    model.add(name + "ssm_d", heads, 1, around=1.0, scale=0.3)
+    model.add(name + "ssm_norm.weight", groups, inner // groups, around=1.0, scale=0.2)
+    model.linear(name + "ssm_out", D, inner)
+
+
+MAMBA2 = {"ssm__conv_kernel": 4, "ssm__inner_size": 64, "ssm__state_size": 16,
+          "ssm__time_step_rank": 4, "ssm__group_count": 2}
+
+
+def mamba1(model, i):
+    """A Mamba block whose time step, B and C are normalized, as in Jamba."""
+    name = "blk.%d." % i
+    inner, state, rank = 128, 16, 8
+    model.linear(name + "ssm_in", 2 * inner, D)
+    model.add(name + "ssm_conv1d.weight", inner, 4, scale=0.5)
+    model.add(name + "ssm_conv1d.bias", inner, scale=0.1)
+    model.linear(name + "ssm_x", rank + 2 * state, inner)
+    model.norm(name + "ssm_dt_norm", rank)
+    model.norm(name + "ssm_b_norm", state)
+    model.norm(name + "ssm_c_norm", state)
+    model.linear(name + "ssm_dt", inner, rank, True)
+    model.add(name + "ssm_a", inner, state, around=-1.5, scale=0.3)
+    model.add(name + "ssm_d", inner, around=1.0, scale=0.3)
+    model.linear(name + "ssm_out", D, inner)
+
+
+def jamba():
+    """Mamba blocks, one attention layer, and experts in some layers."""
+    kv = [0, 0, 2, 0]
+    model = base("jamba")
+    model.set(attention__head_count_kv=kv, ssm__conv_kernel=4, ssm__inner_size=128,
+              ssm__state_size=16, ssm__time_step_rank=8, expert_count=6, expert_used_count=2)
+    ends(model)
+    for i in range(LAYERS):
+        model.norm("blk.%d.attn_norm" % i, D)
+        model.norm("blk.%d.ffn_norm" % i, D)
+        if kv[i]:
+            attention(model, i)
+        else:
+            mamba1(model, i)
+        if i % 2:
+            experts(model, i, 6, ff=FF)
+        else:
+            network(model, i)
+    return model
+
+
+def nemotron_h(arch):
+    """Layers of one half each: Mamba 2, attention, or a feed-forward network."""
+    kinds = ["mamba", "ffn", "attention", "ffn", "mamba", "ffn"]
+    model = base(arch, layers=len(kinds), layer_norm=True)
+    moe = arch.endswith("moe")
+    model.set(attention__layer_norm_rms_epsilon=1e-6, **MAMBA2)
+    model.set(attention__head_count_kv=[KV if kind == "attention" else 0 for kind in kinds],
+              feed_forward_length=[FF if kind == "ffn" else 0 for kind in kinds])
+    if moe:
+        model.set(expert_count=6, expert_used_count=2, expert_feed_forward_length=48,
+                  expert_shared_feed_forward_length=64, expert_shared_count=1,
+                  expert_weights_norm=False, expert_weights_scale=2.0, expert_gating_func=2)
+    ends(model)
+    for i, kind in enumerate(kinds):
+        name = "blk.%d." % i
+        model.norm(name + "attn_norm", D)
+        if kind == "mamba":
+            mamba2(model, i)
+        elif kind == "attention":
+            attention(model, i)
+        elif moe:
+            model.linear(name + "ffn_gate_inp", 6, D)
+            model.add(name + "exp_probs_b.bias", 6, scale=0.2)
+            model.add(name + "ffn_up_exps.weight", 6, 48, D)
+            model.add(name + "ffn_down_exps.weight", 6, D, 48)
+            model.linear(name + "ffn_up_shexp", 64, D)
+            model.linear(name + "ffn_down_shexp", D, 64)
+        else:
+            network(model, i, kind="plain")
     return model
 
 

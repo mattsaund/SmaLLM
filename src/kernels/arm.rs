@@ -48,6 +48,7 @@ const fn kernels(
         name,
         dot,
         axpy,
+        scan_row,
         // NEON is always on, so these portable loops vectorize, and they
         // take little of the time.
         sum_squares: scalar::sum_squares,
@@ -166,6 +167,47 @@ unsafe fn axpy(alpha: f32, x: *const f32, y: *mut f32, n: usize) {
             *y.add(i) += alpha * *x.add(i);
             i += 1;
         }
+    }
+}
+
+/// `row = row * decay + gain * x`, returning the new `row . y`.
+unsafe fn scan_row(
+    row: *mut f32,
+    x: *const f32,
+    y: *const f32,
+    decay: f32,
+    gain: f32,
+    n: usize,
+) -> f32 {
+    // SAFETY: the caller guarantees `row` is valid for `n` writes, `x` and
+    // `y` for `n` reads, and every access below stays under `n`.
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let step = |at: usize, sum: float32x4_t| {
+            let kept = vmulq_n_f32(vld1q_f32(row.add(at)), decay);
+            let new = vfmaq_n_f32(kept, vld1q_f32(x.add(at)), gain);
+            vst1q_f32(row.add(at), new);
+            vfmaq_f32(sum, new, vld1q_f32(y.add(at)))
+        };
+        let mut i = 0;
+        while i + 16 <= n {
+            for (lane, sum) in acc.iter_mut().enumerate() {
+                *sum = step(i + 4 * lane, *sum);
+            }
+            i += 16;
+        }
+        while i + 4 <= n {
+            acc[0] = step(i, acc[0]);
+            i += 4;
+        }
+        let [a, b, c, d] = acc;
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
+        while i < n {
+            *row.add(i) = *row.add(i) * decay + gain * *x.add(i);
+            sum += *row.add(i) * *y.add(i);
+            i += 1;
+        }
+        sum
     }
 }
 

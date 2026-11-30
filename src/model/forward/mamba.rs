@@ -39,7 +39,7 @@
 use std::ops::Range;
 
 use super::{LayerRun, Pass, Phase, SharedOutput, rms_norm_in_place, rms_norm_unit};
-use crate::kernels::exp_approx;
+use crate::kernels::{Kernels, exp_approx};
 use crate::model::config::{Mixer, Ssm};
 use crate::model::matmul::Target;
 use crate::model::weights::MambaWeights;
@@ -48,10 +48,6 @@ use crate::threads::ThreadPool;
 /// Floats of state that one parallel piece of a loop handles at least.
 /// Smaller pieces cost more to hand to a thread than to compute.
 const MIN_PIECE: usize = 16 * 1024;
-
-/// Lanes of the running sums in Mamba 2's state loop. The sums are kept
-/// apart per lane so that the loop vectorizes without reordering additions.
-const LANES: usize = 8;
 
 /// Channels a piece of Mamba 1's scan takes through the tokens together.
 /// Their state, a few kilobytes, stays in the core's own cache.
@@ -111,8 +107,9 @@ impl Pass<'_> {
         h: &mut [f32],
         s: &mut MambaScratch,
     ) {
-        let Mixer::Mamba(ssm) = run.spec.mixer else {
-            unreachable!("Mamba weights belong to a Mamba block");
+        let ssm = match (run.spec.mixer, run.spec.beside) {
+            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => ssm,
+            _ => unreachable!("Mamba weights belong to a Mamba block"),
         };
         let (kernels, pool) = (self.engine.kernels, self.engine.pool);
         let (d, eps) = (self.config.n_embd, self.config.norm_eps);
@@ -158,7 +155,15 @@ impl Pass<'_> {
                         Target::new(&low_rank.c, &mut *c),
                     ],
                 );
-                if ssm.dt_b_c_norm {
+                if let Some([dt_gain, b_gain, c_gain]) = &low_rank.gains {
+                    for (values, gain) in
+                        [(&mut *low, dt_gain), (&mut *b, b_gain), (&mut *c, c_gain)]
+                    {
+                        for row in values.chunks_exact_mut(gain.len()) {
+                            rms_norm_in_place(kernels, row, gain, eps);
+                        }
+                    }
+                } else if ssm.dt_b_c_norm {
                     let rows = low
                         .chunks_exact_mut(rank)
                         .chain(b.chunks_exact_mut(ssm.state))
@@ -176,6 +181,7 @@ impl Pass<'_> {
 
         let state = &mut self.recurrent.block(run.index)[rows * channels..];
         let scan = Scan {
+            kernels,
             ssm,
             signal,
             b,
@@ -214,7 +220,12 @@ impl Pass<'_> {
 /// the threads: several per thread, so that a slow core does not hold up
 /// the rest, but none below [`MIN_PIECE`] floats. A small job stays on the
 /// calling thread.
-fn split(pool: &ThreadPool, units: usize, work: usize, body: &(dyn Fn(Range<usize>) + Sync)) {
+pub(super) fn split(
+    pool: &ThreadPool,
+    units: usize,
+    work: usize,
+    body: &(dyn Fn(Range<usize>) + Sync),
+) {
     let smallest = MIN_PIECE.div_ceil(work.max(1));
     let balanced = units.div_ceil(pool.threads() * 4);
     pool.ranges(units, smallest.max(balanced), body);
@@ -225,7 +236,13 @@ fn split(pool: &ThreadPool, units: usize, work: usize, body: &(dyn Fn(Range<usiz
 /// channel. `history` holds the saved inputs, then one row per token.
 ///
 /// The channels are independent, so threads split them.
-fn convolve(pool: &ThreadPool, history: &[f32], kernel: &[f32], bias: &[f32], out: &mut [f32]) {
+pub(super) fn convolve(
+    pool: &ThreadPool,
+    history: &[f32],
+    kernel: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+) {
     let channels = bias.len();
     let (count, taps) = (out.len() / channels, kernel.len() / channels);
     let output = SharedOutput(out.as_mut_ptr());
@@ -257,7 +274,7 @@ fn convolve(pool: &ThreadPool, history: &[f32], kernel: &[f32], bias: &[f32], ou
 /// that a loop of them vectorizes. Large inputs come out unchanged, as in
 /// llama.cpp.
 #[inline(always)]
-fn softplus(x: f32) -> f32 {
+pub(super) fn softplus(x: f32) -> f32 {
     x.max(0.0) + ln_1p_unit(exp_approx(-x.abs()))
 }
 
@@ -281,6 +298,7 @@ fn ln_1p_unit(t: f32) -> f32 {
 
 /// What a scan over one batch reads. Every thread shares it.
 struct Scan<'a> {
+    kernels: &'static Kernels,
     ssm: Ssm,
     /// The convolved signal of every token, `conv_channels` floats each.
     signal: &'a [f32],
@@ -389,7 +407,7 @@ impl Scan<'_> {
                     let x = &signal[first..first + head_dim];
                     let active = self.active.contains(&token);
                     for (index, (row, &x)) in rows.chunks_exact_mut(width).zip(x).enumerate() {
-                        let sum = decay_all(row, b, c, decay, x * delta);
+                        let sum = self.kernels.scan_row(row, b, c, decay, x * delta);
                         if active {
                             let at = (token - self.active.start) * inner + first + index;
                             // SAFETY: as above.
@@ -400,32 +418,6 @@ impl Scan<'_> {
             }
         });
     }
-}
-
-/// One step of a Mamba 2 state row: `row = row * decay + b * x_dt`, and
-/// returns the new `row . c`.
-///
-/// The update and the sum are two loops. As one, the compiler left the
-/// update unvectorized. The row is a few hundred bytes, so the second pass
-/// reads it from the core's own cache.
-#[inline(always)]
-fn decay_all(row: &mut [f32], b: &[f32], c: &[f32], decay: f32, x_dt: f32) -> f32 {
-    for (value, &b) in row.iter_mut().zip(b) {
-        *value = *value * decay + b * x_dt;
-    }
-    let mut sums = [0.0f32; LANES];
-    let mut rows = row.chunks_exact(LANES);
-    let mut cs = c.chunks_exact(LANES);
-    for (row, c) in (&mut rows).zip(&mut cs) {
-        for lane in 0..LANES {
-            sums[lane] += row[lane] * c[lane];
-        }
-    }
-    let mut sum: f32 = sums.iter().sum();
-    for (value, c) in rows.remainder().iter().zip(cs.remainder()) {
-        sum += value * c;
-    }
-    sum
 }
 
 #[cfg(test)]
