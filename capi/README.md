@@ -83,11 +83,23 @@ session.chat(messages, on_text=lambda piece: print(piece, end="", flush=True))
 The second call only reads the new messages. The session still holds the
 first exchange.
 
+`session.request` takes everything else, in the form of OpenAI's API:
+
+```python
+reply = session.request(
+    messages=[{"role": "user", "content": "Two colors, please."}],
+    response_format={"type": "json_schema", "json_schema": {"schema": {
+        "type": "array", "items": {"type": "string"}, "maxItems": 2}}},
+    temperature=0.2,
+)
+print(reply["text"])
+```
+
 ## From any other language
 
 Everything a binding needs is in the header: opaque pointers, plain structs
-of numbers, NUL-terminated UTF-8 strings and one callback type. The Python
-binding is about 400 lines and is a fair model for one in another language.
+of numbers, NUL-terminated UTF-8 strings and two callback types. The Python
+binding is about 600 lines and is a fair model for one in another language.
 
 ## The parts
 
@@ -96,12 +108,18 @@ binding is about 400 lines and is a fair model for one in another language.
 | `smallm_model` | `smallm_model_load` | The model file, mapped into memory. Shared by its sessions. |
 | `smallm_session` | `smallm_session_new` | One conversation: the context, its cache and the threads. |
 | `smallm_sampler` | `smallm_sampler_new` | The state of a random token choice. Only for the low-level loop. |
+| `smallm_embedder` | `smallm_embedder_new` | What makes embeddings or scores documents. |
 
-There are two ways to run a model.
+There are three ways to run a model.
 
 **The short way.** `smallm_generate` completes a text, and `smallm_chat`
 answers a conversation in the model's own chat format. Both stream the
 output to a callback and fill in a `smallm_stats`.
+
+**Requests.** `smallm_request` takes a request as JSON, in the form of
+OpenAI's API. That is where grammars, JSON schemas, tools, reasoning and
+every sampling setting are. The pieces of the answer say whether they are
+text, reasoning or tool calls.
 
 **The low-level loop.** `smallm_tokenize`, `smallm_eval`, `smallm_logits`,
 `smallm_sample` and `smallm_token_to_piece` are the steps the short way is
@@ -114,7 +132,10 @@ made of. Use them to drive generation yourself.
   calling thread.
 - **Threads.** A model can be used from several threads at once. A session
   or a sampler belongs to one thread at a time. A session runs its own
-  worker threads, so one session already uses every core it is given.
+  worker threads, so one session already uses every core it is given. For
+  several conversations at once, make the others with
+  `smallm_session_sibling`: they share those threads, and what they generate
+  at the same time is computed together.
 - **Memory.** Whatever a `_load` or `_new` function returns is released by
   its `_free` function. A model may be freed while its sessions live.
   Strings and buffers you pass in are only read during the call.

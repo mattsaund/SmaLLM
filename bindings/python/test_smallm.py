@@ -7,6 +7,8 @@ Exits with an error when a check fails. CI runs this on every platform.
 
 import os
 import sys
+import tempfile
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -47,6 +49,65 @@ def check(model_path):
     assert session.generate(text, max_tokens=24, temperature=0) == first
     print("generate:", repr(first))
 
+    # The same as a request, whose prompt the context still has.
+    reply = session.request(prompt=text, max_tokens=24, temperature=0)
+    assert reply["text"] == first and not reply["reasoning"] and not reply["tool_calls"]
+    # One that a grammar holds to a choice, with the pieces as they come.
+    kinds = []
+    reply = session.request(
+        on_piece=lambda kind, piece: kinds.append(kind),
+        prompt=text,
+        grammar='root ::= " one" | " two"',
+        max_tokens=24,
+    )
+    assert reply["text"] in (" one", " two") and set(kinds) == {"text"}, reply
+    print("request:", repr(reply["text"]))
+    try:
+        session.request(prompt=text, grammar="root ::= broken")
+    except smallm.SmallmError as error:
+        assert "broken" in str(error)
+    else:
+        raise AssertionError("a broken grammar was taken")
+
+    # Siblings answer as the session does, also at the same time.
+    answers = {}
+
+    def run(name, one):
+        answers[name] = one.generate(text, max_tokens=24, temperature=0)
+
+    others = [session.sibling() for _ in range(2)]
+    threads = [threading.Thread(target=run, args=item) for item in enumerate(others)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert answers == {0: first, 1: first}, answers
+
+    # A context goes to a file and back.
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "context")
+        others[0].save(path)
+        others[1].clear()
+        others[1].load(path)
+        assert others[1].n_tokens == others[0].n_tokens > 0
+        try:
+            others[1].load(os.path.join(folder, "nothing"))
+        except smallm.SmallmError as error:
+            assert "nothing" in str(error)
+        else:
+            raise AssertionError("a missing context loaded")
+
+    # Any model makes embeddings when told how to pool its output.
+    embedder = model.embedder(pooling="mean")
+    vector = embedder.embed(text)
+    assert abs(sum(value * value for value in vector) - 1) < 1e-3
+    try:
+        embedder.rerank("a", "b")
+    except smallm.SmallmError:
+        pass
+    else:
+        raise AssertionError("a model without a classifier scored a document")
+
     # A callback that returns False stops the run.
     session.generate(text, on_text=lambda piece: False, max_tokens=24, temperature=0)
     assert session.stats["finish"] == "canceled"
@@ -55,6 +116,18 @@ def check(model_path):
         answer = session.chat([{"role": "user", "content": "Name one color."}], max_tokens=16, temperature=0)
         assert answer.strip()
         print("chat:", repr(answer))
+        reply = session.request(
+            messages=[{"role": "user", "content": "Name one color."}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"schema": {"type": "object", "properties": {"color": {"type": "string"}},
+                                           "required": ["color"]}},
+            },
+            max_tokens=40,
+            temperature=0,
+        )
+        assert reply["text"].lstrip().startswith("{"), reply
+        print("request:", repr(reply["text"]))
     else:
         try:
             session.chat([{"role": "user", "content": "Hello"}])

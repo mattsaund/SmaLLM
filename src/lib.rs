@@ -22,6 +22,7 @@
 //! | [`jinja`]     | Runs the chat templates that model files carry.          |
 //! | [`chat`]      | Formats a conversation the way a model was trained on.   |
 //! | [`generate`]  | The generation loop: prompt in, text out.                |
+//! | [`request`]   | Requests as JSON, in the form of OpenAI's API.           |
 //!
 //! # Example
 //!
@@ -43,6 +44,7 @@ pub mod generate;
 pub mod gguf;
 pub mod kernels;
 pub mod model;
+pub mod request;
 pub mod sampler;
 pub mod tensor;
 pub mod threads;

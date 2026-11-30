@@ -27,6 +27,17 @@ pub enum Pooling {
 }
 
 impl Pooling {
+    /// The pooling an option names: mean, cls or last. Scores are for models
+    /// made to give them.
+    pub fn from_name(name: &str) -> Option<Pooling> {
+        match name {
+            "mean" => Some(Pooling::Mean),
+            "cls" => Some(Pooling::Cls),
+            "last" => Some(Pooling::Last),
+            _ => None,
+        }
+    }
+
     /// How a model file says its output is pooled, if it does.
     pub(super) fn of(file: &Gguf, arch: &str) -> Result<Option<Pooling>> {
         Ok(match file.get_usize(&format!("{arch}.pooling_type")) {

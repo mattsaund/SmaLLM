@@ -1,13 +1,21 @@
-//! Reads completion requests.
+//! Requests as JSON, in the form of OpenAI's API with llama.cpp's additions.
+//!
+//! The server reads them, and so do the C API and what is built on it. One
+//! request says what to answer and how: messages or a prompt, sampling
+//! settings, a grammar or a schema, tools, and whether to think.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use smallm::SamplerConfig;
-use smallm::chat::{Message, Role, Thinking, ToolCall};
-use smallm::generate::Options;
-use smallm::grammar::Grammar;
-use smallm::json::Json;
+use crate::chat::{Format, Message, Role, Thinking, ToolCall};
+use crate::error::{Error, Result as EngineResult};
+use crate::generate::{self, Options, Overflow, ToolUse};
+use crate::grammar::Grammar;
+use crate::json::Json;
+use crate::{Model, SamplerConfig};
+
+/// Tokens kept free for the answer when a long chat is trimmed to fit.
+const ANSWER_RESERVE: usize = 256;
 
 /// Reads a request's `logit_bias`: OpenAI's object of token ids and
 /// biases, or llama.cpp's list of `[token, bias]` pairs, where `false`
@@ -48,20 +56,13 @@ fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
 /// The most tokens whose probabilities a request may ask for at each place.
 const MAX_PROBABILITIES: usize = 100;
 
-/// Which completion endpoint a request came in on.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a request asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// The answer to a conversation.
     Chat,
+    /// What comes after a text.
     Text,
-}
-
-impl Kind {
-    pub fn id_prefix(self) -> &'static str {
-        match self {
-            Kind::Chat => "chatcmpl",
-            Kind::Text => "cmpl",
-        }
-    }
 }
 
 /// What to generate from.
@@ -95,6 +96,11 @@ pub struct Job {
 }
 
 impl Job {
+    /// Whether the request is for the answer to a conversation.
+    pub fn is_chat(&self) -> bool {
+        matches!(self.input, Input::Chat(_))
+    }
+
     /// The calls of an answer that the request allows.
     pub fn allowed_calls<'c>(&self, calls: &'c [ToolCall]) -> &'c [ToolCall] {
         match self.parallel_calls {
@@ -103,7 +109,100 @@ impl Job {
         }
     }
 
-    /// Reads a request body. Unknown fields are ignored, as API clients
+    /// The chat format for the request: `format` with the request's choices.
+    /// The tools become part of the job's options.
+    pub fn format(&mut self, mut format: Format) -> Format {
+        if let Some(thinking) = self.thinking {
+            format.thinking = thinking;
+        }
+        format.variables.extend(self.variables.iter().cloned());
+        if !self.tools.is_empty() && self.tool_choice != ToolChoice::None {
+            format.tools = Arc::clone(&self.tools);
+            let syntax = format.tool_syntax();
+            // A model that has to call a tool finds its call begun.
+            let begun = match &self.tool_choice {
+                ToolChoice::Required => syntax.prefill(None),
+                ToolChoice::Named(name) => syntax.prefill(Some(name)),
+                ToolChoice::Auto | ToolChoice::None => None,
+            };
+            self.options.tools = Some(Arc::new(ToolUse {
+                syntax,
+                tools: Arc::clone(&self.tools),
+                begun: begun.unwrap_or_default(),
+            }));
+        }
+        format
+    }
+
+    /// The prompt of the request as tokens, for a context of `n_ctx` of
+    /// them. A chat takes the model's `format`, and what does not fit is
+    /// left out as `overflow` says. `keep` is how much of the start stays
+    /// when the context is full, which is a chat's opening otherwise.
+    pub fn prompt(
+        &mut self,
+        model: &Model,
+        format: Option<&Format>,
+        n_ctx: usize,
+        overflow: Overflow,
+        keep: Option<usize>,
+    ) -> EngineResult<Vec<u32>> {
+        let tokenizer = model.tokenizer();
+        self.options.overflow = overflow;
+        self.options.keep = keep;
+        let format = match &self.input {
+            Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
+            Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
+        };
+        let format = self.format(format.clone());
+        let Input::Chat(messages) = &self.input else {
+            unreachable!("texts are done with above")
+        };
+        let (mut tokens, _) = generate::chat_tokens_fitting(
+            tokenizer,
+            &format,
+            messages,
+            n_ctx,
+            ANSWER_RESERVE,
+            overflow,
+        )?;
+        if keep.is_none() {
+            let opening = generate::opening_tokens(tokenizer, &format, messages, &tokens);
+            self.options.keep = Some(opening);
+        }
+        if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
+            tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
+        }
+        Ok(tokens)
+    }
+
+    /// The text of a chat's prompt.
+    pub fn prompt_text(&mut self, model: &Model, format: &Format) -> EngineResult<String> {
+        let format = self.format(format.clone());
+        let Input::Chat(messages) = &self.input else {
+            return Err(Error::invalid("a template is for chats"));
+        };
+        let tokenizer = model.tokenizer();
+        let eos = tokenizer.eos().map(|token| tokenizer.token_text(token));
+        let eos = String::from_utf8_lossy(eos.unwrap_or_default());
+        let parts = format.render(messages, true, &eos)?;
+        let mut prompt: String = parts.into_iter().map(|part| part.text).collect();
+        if let Some(tools) = &self.options.tools {
+            prompt.push_str(&tools.begun);
+        }
+        Ok(prompt)
+    }
+
+    /// Reads a request whose fields say which kind it is.
+    pub fn parse(text: &str, defaults: &SamplerConfig) -> Result<Job, String> {
+        let body = Json::parse(text)?;
+        let kind = match body.get("messages") {
+            Some(_) => Kind::Chat,
+            None => Kind::Text,
+        };
+        Job::from_json(&body, kind, defaults, None)
+    }
+
+    /// Reads a request. Unknown fields are ignored, as API clients
     /// send many that only matter to other servers. Sampling settings the
     /// request does not give come from `defaults`, and the seed from
     /// `seed` or the clock.
@@ -249,6 +348,33 @@ impl Job {
             include_usage,
         })
     }
+}
+
+/// Tool calls in the API's shape. The calls of a stream are numbered.
+pub fn calls_json(calls: &[ToolCall], numbered: bool) -> Json {
+    let calls = calls.iter().enumerate().map(|(index, call)| {
+        let mut members = vec![
+            ("id", Json::string(&call.id)),
+            ("type", Json::string("function")),
+            (
+                "function",
+                Json::object([
+                    ("name", Json::string(&call.name)),
+                    ("arguments", Json::string(&call.arguments)),
+                ]),
+            ),
+        ];
+        if numbered {
+            members.insert(0, ("index", Json::Number(index as f64)));
+        }
+        let members = members.into_iter();
+        Json::Object(
+            members
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        )
+    });
+    Json::Array(calls.collect())
 }
 
 /// How many of the most likely tokens to report for each one of the answer.

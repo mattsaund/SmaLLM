@@ -11,7 +11,12 @@ folder on PYTHONPATH.
     print(answer)
 
 Pass on_text=callback to chat or generate to receive the answer piece by
-piece while it is written.
+piece while it is written. Session.request takes everything else the engine
+does, such as JSON schemas and tools, in the form of OpenAI's API:
+
+    reply = session.request(messages=[{"role": "user", "content": "Two colors?"}],
+                            response_format={"type": "json_object"}, temperature=0)
+    print(reply["text"])
 
 The shared library is looked up in this order: the SMALLM_LIB environment
 variable, the folder of this file, then the system's library path.
@@ -19,10 +24,11 @@ variable, the folder of this file, then the system's library path.
 
 import ctypes
 import ctypes.util
+import json
 import os
 import sys
 
-__all__ = ["Model", "Session", "SmallmError", "version"]
+__all__ = ["Embedder", "Model", "Session", "SmallmError", "version"]
 
 
 class SmallmError(RuntimeError):
@@ -75,6 +81,13 @@ class _Stats(ctypes.Structure):
 
 
 _TextCallback = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.POINTER(ctypes.c_char), ctypes.c_size_t, ctypes.c_void_p)
+_PieceCallback = ctypes.CFUNCTYPE(
+    ctypes.c_bool, ctypes.c_int32, ctypes.POINTER(ctypes.c_char), ctypes.c_size_t, ctypes.c_void_p
+)
+
+# The names of smallm_piece values, and of cache_type values, by number.
+_PIECES = ["text", "reasoning", "tool_calls"]
+_CACHE_TYPES = ["f16", "f32", "q8"]
 
 # The names of smallm_finish values, by number.
 _FINISH = ["end", "length", "stop", "context", "canceled"]
@@ -132,7 +145,10 @@ def _load_library():
         "smallm_token_to_piece": ([c_void, c_int, ctypes.c_char_p, c_size, ctypes.c_bool], c_int),
         "smallm_token_is_end": ([c_void, c_int], ctypes.c_bool),
         "smallm_session_new": ([c_void, ctypes.POINTER(_SessionParams)], c_void),
+        "smallm_session_sibling": ([c_void], c_void),
         "smallm_session_free": ([c_void], None),
+        "smallm_session_save": ([c_void, c_char], c_int),
+        "smallm_session_load": ([c_void, c_char], c_int),
         "smallm_session_n_ctx": ([c_void], c_int),
         "smallm_session_n_tokens": ([c_void], c_int),
         "smallm_session_truncate": ([c_void, c_size], None),
@@ -156,6 +172,11 @@ def _load_library():
             ],
             c_int,
         ),
+        "smallm_request": ([c_void, c_char, _PieceCallback, c_void, ctypes.POINTER(_Stats)], c_int),
+        "smallm_embedder_new": ([c_void, c_char, ctypes.c_uint32], c_void),
+        "smallm_embedder_free": ([c_void], None),
+        "smallm_embed": ([c_void, c_char, ctypes.POINTER(ctypes.c_float), c_size], c_int),
+        "smallm_rerank": ([c_void, c_char, c_char, ctypes.POINTER(ctypes.c_float)], c_int),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(lib, name)
@@ -264,22 +285,59 @@ class Model:
         """True when the token ends a generation."""
         return _lib.smallm_token_is_end(self._handle, token)
 
-    def session(self, n_ctx=0, threads=0, batch=0):
-        """Starts an empty conversation. Zero lets the engine choose."""
-        return Session(self, n_ctx, threads, batch)
+    def session(self, n_ctx=0, threads=0, batch=0, cache_type="f16"):
+        """Starts an empty conversation. Zero lets the engine choose.
+
+        cache_type is what the key/value cache keeps: "f16", "q8" for about
+        half the memory, or "f32" for exactly what was computed.
+        """
+        return Session(self, n_ctx, threads, batch, cache_type)
+
+    def embedder(self, pooling=None, threads=0):
+        """Prepares to make embeddings, or to score documents.
+
+        pooling is "mean", "cls" or "last", or None for what the model's
+        file says.
+        """
+        return Embedder(self, pooling, threads)
 
 
 class Session:
     """One conversation with a model."""
 
-    def __init__(self, model, n_ctx=0, threads=0, batch=0):
+    def __init__(self, model, n_ctx=0, threads=0, batch=0, cache_type="f16"):
+        if cache_type not in _CACHE_TYPES:
+            raise SmallmError(f"cache_type is one of {', '.join(_CACHE_TYPES)}")
+        params = _SessionParams(n_ctx, threads, batch, 0, 0, _CACHE_TYPES.index(cache_type))
+        self._start(model, _lib.smallm_session_new(model._handle, ctypes.byref(params)))
+
+    def _start(self, model, handle):
         self.model = model
-        params = _SessionParams(n_ctx, threads, batch, 0)
-        self._handle = _lib.smallm_session_new(model._handle, ctypes.byref(params))
+        self._handle = handle
         if not self._handle:
             raise SmallmError(_last_error())
         #: What the last generation did, as a dict.
         self.stats = None
+
+    def sibling(self):
+        """Starts another conversation that shares this one's threads and buffers.
+
+        Siblings may be used from different threads, and what they generate
+        at the same time is computed together.
+        """
+        other = Session.__new__(Session)
+        other._start(self.model, _lib.smallm_session_sibling(self._handle))
+        return other
+
+    def save(self, path):
+        """Writes the context to a file."""
+        if _lib.smallm_session_save(self._handle, os.fsencode(path)) != 0:
+            raise SmallmError(_last_error())
+
+    def load(self, path):
+        """Replaces the context with one saved from the same model and settings."""
+        if _lib.smallm_session_load(self._handle, os.fsencode(path)) != 0:
+            raise SmallmError(_last_error())
 
     def close(self):
         """Releases the session."""
@@ -352,7 +410,10 @@ class Session:
             return on_text(piece) is not False
 
         stats = _Stats()
-        status = call(_TextCallback(receive), ctypes.byref(stats))
+        self._finish(call(_TextCallback(receive), ctypes.byref(stats)), stats)
+
+    def _finish(self, status, stats):
+        """Checks how a generation ended, and keeps what it did."""
         if status != 0:
             raise SmallmError(_last_error())
         self.stats = {
@@ -411,6 +472,77 @@ class Session:
             collect,
         )
         return "".join(pieces)
+
+
+    def request(self, on_piece=None, **fields):
+        """Answers a request in the form of OpenAI's API.
+
+        The fields are those of a chat completion (messages=...) or of a
+        plain completion (prompt=...): sampling settings, response_format,
+        grammar, tools, tool_choice, reasoning_effort, chat_template_kwargs
+        and the rest. Returns a dict with the "text", the "reasoning" and
+        the "tool_calls" of the answer.
+
+        on_piece, when given, receives the kind of each piece ("text",
+        "reasoning" or "tool_calls") and the piece, as they are produced.
+        Return False from it to stop early.
+        """
+        reply = {"text": "", "reasoning": "", "tool_calls": []}
+
+        def receive(kind, text, length, _user):
+            piece = ctypes.string_at(text, length).decode("utf-8", "replace")
+            name = _PIECES[kind]
+            if name == "tool_calls":
+                piece = json.loads(piece)
+            reply[name] += piece
+            return on_piece(name, piece) is not False if on_piece else True
+
+        stats = _Stats()
+        body = json.dumps(fields).encode("utf-8")
+        status = _lib.smallm_request(self._handle, body, _PieceCallback(receive), None, ctypes.byref(stats))
+        self._finish(status, stats)
+        return reply
+
+
+class Embedder:
+    """Makes embeddings with a model, or scores documents with a reranking one."""
+
+    def __init__(self, model, pooling=None, threads=0):
+        name = pooling.encode("utf-8") if pooling else None
+        self._handle = _lib.smallm_embedder_new(model._handle, name, threads)
+        if not self._handle:
+            raise SmallmError(_last_error())
+
+    def close(self):
+        """Releases the embedder."""
+        if self._handle:
+            _lib.smallm_embedder_free(self._handle)
+            self._handle = None
+
+    def __del__(self):
+        self.close()
+
+    def embed(self, text):
+        """The embedding of a text, a list of floats of length one."""
+        capacity = 1024
+        while True:
+            vector = (ctypes.c_float * capacity)()
+            count = _lib.smallm_embed(self._handle, text.encode("utf-8"), vector, capacity)
+            if count < 0:
+                raise SmallmError(_last_error())
+            if count <= capacity:
+                return list(vector[:count])
+            capacity = count
+
+    def rerank(self, query, document):
+        """How well a document answers a query."""
+        score = ctypes.c_float()
+        status = _lib.smallm_rerank(
+            self._handle, query.encode("utf-8"), document.encode("utf-8"), ctypes.byref(score)
+        )
+        if status != 0:
+            raise SmallmError(_last_error())
+        return score.value
 
 
 if __name__ == "__main__":

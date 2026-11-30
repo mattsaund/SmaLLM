@@ -138,7 +138,9 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] Grammar-constrained output (GBNF), and JSON that follows a schema, from the command line (`--grammar`,
       `--json-schema`) and in the server (`response_format`, `grammar`, `json_schema`). A check takes about a
       microsecond per token, and masking 128,256 tokens 0.7 ms.
-- [ ] Grammars in the C API and the Python binding.
+- [x] Grammars, tools, every sampler, the thinking switch and the model file's sampling defaults in the C API and the
+      Python binding: `smallm_request` takes the server's JSON requests. Also sibling sessions, saved contexts,
+      embeddings and reranking.
 - [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
 - [x] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the tokens
       are guessed and evaluated together.
@@ -186,8 +188,6 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] SmolLM3's system block (`## Metadata`, with its reasoning mode), which its own template writes.
 - [ ] `--max-tokens` counting reasoning and answer tokens apart, so that a small limit does not end before the
       answer begins. The help says today that the limit includes reasoning.
-- [ ] The new samplers, the thinking switch and the model file's sampling defaults in the C API and the Python
-      binding.
 
 ## Speed
 

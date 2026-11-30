@@ -41,6 +41,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   threads). The library has `Model::load_adapter` and
   `load_control_vector`, the C API `smallm_model_load_adapter` and
   `smallm_model_load_control_vector`, and the Python binding both on `Model`.
+- **The C API and the Python binding do what the server does.**
+  `smallm_request` and Python's `Session.request` take a request in the form
+  of OpenAI's API, with grammars, JSON schemas, tools, every sampler and the
+  thinking switch. New too are sibling sessions, saved contexts, embeddings,
+  reranking and the 8-bit cache. The library has them as `smallm::request`.
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`

@@ -27,14 +27,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::Format;
-use smallm::generate::{self, Choice, Finish, Overflow, Piece, Stats, ToolUse};
+use smallm::generate::{self, Choice, Finish, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::model::{Embedder, Pooling, normalize};
+use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Request};
 use super::pool::Pool;
-use super::request::{Input, Job, Kind, ToolChoice};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 
 /// Connections served at once. More than this are turned away, which keeps
@@ -43,9 +43,6 @@ const MAX_CONNECTIONS: usize = 32;
 
 /// How long a client may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Tokens kept free for the answer when a long chat is trimmed to fit.
-const ANSWER_RESERVE: usize = 256;
 
 /// Everything the request handlers share.
 pub struct Server {
@@ -429,32 +426,6 @@ impl Server {
         }
     }
 
-    /// The chat format for a request, with the request's choices. Its tools
-    /// become part of the job.
-    fn format(&self, job: &mut Job) -> Option<Format> {
-        let mut template = self.template.clone()?;
-        if let Some(thinking) = job.thinking {
-            template.thinking = thinking;
-        }
-        template.variables.extend(job.variables.iter().cloned());
-        if !job.tools.is_empty() && job.tool_choice != ToolChoice::None {
-            template.tools = Arc::clone(&job.tools);
-            let syntax = template.tool_syntax();
-            // A model that has to call a tool finds its call begun.
-            let begun = match &job.tool_choice {
-                ToolChoice::Required => syntax.prefill(None),
-                ToolChoice::Named(name) => syntax.prefill(Some(name)),
-                ToolChoice::Auto | ToolChoice::None => None,
-            };
-            job.options.tools = Some(Arc::new(ToolUse {
-                syntax,
-                tools: Arc::clone(&job.tools),
-                begun: begun.unwrap_or_default(),
-            }));
-        }
-        Some(template)
-    }
-
     /// Handles `/apply-template`, as llama.cpp's server does: `{"messages":
     /// [...]}` to `{"prompt": text}`.
     fn apply_template(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
@@ -466,21 +437,11 @@ impl Server {
             Ok(job) => job,
             Err(message) => return send_error(out, 400, &message),
         };
-        let format = self.format(&mut job);
-        let (Some(format), Input::Chat(messages)) = (format, &job.input) else {
+        let Some(format) = &self.template else {
             return send_error(out, 400, "this model has no chat format");
         };
-        let tokenizer = self.model.tokenizer();
-        let eos = tokenizer.eos().map(|token| tokenizer.token_text(token));
-        let eos = String::from_utf8_lossy(eos.unwrap_or_default());
-        match format.render(messages, true, &eos) {
-            Ok(parts) => {
-                let mut prompt: String = parts.into_iter().map(|part| part.text).collect();
-                if let Some(tools) = &job.options.tools {
-                    prompt.push_str(&tools.begun);
-                }
-                send_json(out, 200, &Json::object([("prompt", Json::string(prompt))]))
-            }
+        match job.prompt_text(&self.model, format) {
+            Ok(prompt) => send_json(out, 200, &Json::object([("prompt", Json::string(prompt))])),
             Err(error) => send_error(out, 400, &error.to_string()),
         }
     }
@@ -503,42 +464,16 @@ impl Server {
                 "this model makes embeddings or scores: use /v1/embeddings or /v1/rerank",
             );
         };
-        let format = match &job.input {
-            Input::Chat(_) => self.format(&mut job),
-            Input::Text(_) => None,
+        if kind == Kind::Chat && self.template.is_none() {
+            let message = "this model has no chat format. Use /v1/completions.";
+            return send_error(out, 400, message);
+        }
+        let format = self.template.as_ref();
+        let prompt = job.prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep);
+        let tokens = match prompt {
+            Ok(tokens) => tokens,
+            Err(error) => return send_error(out, 400, &error.to_string()),
         };
-        let (tokens, system) = match &job.input {
-            Input::Text(prompt) => (self.model.tokenizer().encode(prompt, true, true), None),
-            Input::Chat(messages) => {
-                let Some(template) = format else {
-                    return send_error(
-                        out,
-                        400,
-                        "this model has no chat format. Use /v1/completions.",
-                    );
-                };
-                let tokenizer = self.model.tokenizer();
-                let fitting = generate::chat_tokens_fitting(
-                    tokenizer,
-                    &template,
-                    messages,
-                    pool.n_ctx(),
-                    ANSWER_RESERVE,
-                    self.overflow,
-                );
-                let mut tokens = match fitting {
-                    Ok((tokens, _)) => tokens,
-                    Err(error) => return send_error(out, 400, &error.to_string()),
-                };
-                let system = generate::opening_tokens(tokenizer, &template, messages, &tokens);
-                if let Some(tools) = job.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
-                    tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
-                }
-                (tokens, Some(system))
-            }
-        };
-        job.options.overflow = self.overflow;
-        job.options.keep = self.keep.or(system);
         job.options.guess = self.guess;
         if tokens.is_empty() {
             return send_error(out, 400, "the prompt is empty");
@@ -550,7 +485,11 @@ impl Server {
 
         let id = format!(
             "{}-{:x}",
-            kind.id_prefix(),
+            if kind == Kind::Chat {
+                "chatcmpl"
+            } else {
+                "cmpl"
+            },
             self.next_id.fetch_add(1, Ordering::Relaxed)
         );
         let created = SystemTime::now()

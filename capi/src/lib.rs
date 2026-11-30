@@ -19,9 +19,10 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 
-use smallm::chat::{Message, Role};
-use smallm::generate::{self, Finish, Options, Overflow};
-use smallm::model::CacheType;
+use smallm::chat::{Format, Message, Role};
+use smallm::generate::{self, Finish, Options, Overflow, Piece, Stats};
+use smallm::model::{CacheType, Embedder, Pooling, normalize};
+use smallm::request::{Job, calls_json};
 use smallm::{Error, Model, Sampler, SamplerConfig, Session, SessionConfig};
 
 /// Result codes. Zero is success, negative values are failures.
@@ -105,8 +106,20 @@ unsafe fn copy_out(bytes: &[u8], buf: *mut c_char, len: usize) -> usize {
 /// A loaded model. Sessions share it, so it may be freed while they live.
 pub struct SmallmModel(Arc<Model>);
 
-/// One conversation with a model.
-pub struct SmallmSession(Session);
+/// One conversation with a model, and the model's chat format once it was
+/// needed. Reading its template takes a moment.
+pub struct SmallmSession(Session, Option<Option<Format>>);
+
+impl SmallmSession {
+    /// The model's chat format.
+    fn format(&mut self) -> Option<Format> {
+        let model = self.0.model();
+        self.1.get_or_insert_with(|| model.chat_format()).clone()
+    }
+}
+
+/// Makes embeddings, or scores documents.
+pub struct SmallmEmbedder(Embedder);
 
 /// A token sampler.
 pub struct SmallmSampler(Sampler);
@@ -192,6 +205,12 @@ pub struct SmallmStats {
 /// Receives each piece of generated text. Return false to stop.
 pub type SmallmTextCallback =
     Option<unsafe extern "C" fn(text: *const c_char, len: usize, user: *mut c_void) -> bool>;
+
+/// Receives each piece of an answer, and what it is: 0 for text, 1 for
+/// reasoning, 2 for tool calls as JSON. Return false to stop.
+pub type SmallmPieceCallback = Option<
+    unsafe extern "C" fn(kind: i32, text: *const c_char, len: usize, user: *mut c_void) -> bool,
+>;
 
 /// The version of the library, such as "0.1.0".
 #[unsafe(no_mangle)]
@@ -537,11 +556,86 @@ pub unsafe extern "C" fn smallm_session_new(
         cache,
     };
     match Session::new(Arc::clone(&model.0), config) {
-        Ok(session) => Box::into_raw(Box::new(SmallmSession(session))),
+        Ok(session) => Box::into_raw(Box::new(SmallmSession(session, None))),
         Err(error) => {
             fail_with(&error);
             std::ptr::null_mut()
         }
+    }
+}
+
+/// Starts another conversation that shares the threads and buffers of
+/// `session`, with the same settings. Sessions that share may be used from
+/// different threads, and what they generate at the same time is computed
+/// together. Returns null on failure.
+///
+/// # Safety
+///
+/// `session` must be null or a live session that no other thread is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_session_sibling(
+    session: *const SmallmSession,
+) -> *mut SmallmSession {
+    // SAFETY: guaranteed by the caller.
+    match unsafe { session.as_ref() } {
+        Some(session) => Box::into_raw(Box::new(SmallmSession(
+            session.0.sibling(),
+            session.1.clone(),
+        ))),
+        None => {
+            fail(Status::Invalid, "the session is null");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Writes the context of a session to a file, to be read back by
+/// [`smallm_session_load`]. Returns zero or a negative status.
+///
+/// # Safety
+///
+/// `session` must be null or a live session, and `path` null or a
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_session_save(
+    session: *const SmallmSession,
+    path: *const c_char,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (Some(session), Some(path)) = (unsafe { (session.as_ref(), text_arg(path)) }) else {
+        return fail(Status::Invalid, "the session or the path is null") as i32;
+    };
+    let saved = std::fs::File::create(&path)
+        .map_err(Error::from)
+        .and_then(|mut file| session.0.save(&mut file, b""));
+    match saved {
+        Ok(()) => Status::Ok as i32,
+        Err(error) => fail(fail_with(&error), format!("{path}: {error}")) as i32,
+    }
+}
+
+/// Replaces the context of a session with one that was saved from the same
+/// model and settings. Returns zero or a negative status.
+///
+/// # Safety
+///
+/// `session` must be null or a live session, and `path` null or a
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_session_load(
+    session: *mut SmallmSession,
+    path: *const c_char,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (Some(session), Some(path)) = (unsafe { (session.as_mut(), text_arg(path)) }) else {
+        return fail(Status::Invalid, "the session or the path is null") as i32;
+    };
+    let loaded = std::fs::File::open(&path)
+        .map_err(Error::from)
+        .and_then(|mut file| session.0.restore(&mut file));
+    match loaded {
+        Ok(_) => Status::Ok as i32,
+        Err(error) => fail(fail_with(&error), format!("{path}: {error}")) as i32,
     }
 }
 
@@ -774,6 +868,16 @@ unsafe fn run(
         Some(callback) => unsafe { callback(piece.as_ptr().cast(), piece.len(), user) },
         None => true,
     });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(result, stats) }
+}
+
+/// Hands the outcome of a generation to the caller.
+///
+/// # Safety
+///
+/// `stats` must be null or writable.
+unsafe fn report(result: smallm::Result<Stats>, stats: *mut SmallmStats) -> i32 {
     match result {
         Ok(done) => {
             // SAFETY: guaranteed by the caller.
@@ -871,7 +975,7 @@ pub unsafe extern "C" fn smallm_chat(
         return fail(Status::Invalid, "the conversation is empty") as i32;
     }
     let model = Arc::clone(session.0.model());
-    let Some(format) = model.chat_format() else {
+    let Some(format) = session.format() else {
         return fail(
             Status::NoChatFormat,
             "the model has no chat format. Use smallm_generate.",
@@ -918,6 +1022,193 @@ pub unsafe extern "C" fn smallm_chat(
     }
 }
 
+/// Answers a request in the form of OpenAI's API, as JSON text. One with
+/// `messages` is a chat, and one with `prompt` a text to complete. It takes
+/// what the server takes: sampling settings, `response_format`, `grammar`,
+/// `tools`, `reasoning_effort`, `chat_template_kwargs` and the rest.
+///
+/// `callback` receives each piece of the answer as it is produced. Reasoning
+/// comes apart from it, and tool calls at its end. It may be null, and so
+/// may `stats`. Returns zero or a negative status.
+///
+/// # Safety
+///
+/// `session` must be null or a live session, `request` null or
+/// NUL-terminated, and the other pointers null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_request(
+    session: *mut SmallmSession,
+    request: *const c_char,
+    callback: SmallmPieceCallback,
+    user: *mut c_void,
+    stats: *mut SmallmStats,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (Some(session), Some(request)) = (unsafe { (session.as_mut(), text_arg(request)) }) else {
+        return fail(Status::Invalid, "the session or the request is null") as i32;
+    };
+    let model = Arc::clone(session.0.model());
+    let defaults = SamplerConfig::from_model_file(model.gguf());
+    let mut job = match Job::parse(&request, &defaults) {
+        Ok(job) => job,
+        Err(message) => return fail(Status::Invalid, message) as i32,
+    };
+    let format = match job.is_chat() {
+        true => session.format(),
+        false => None,
+    };
+    if job.is_chat() && format.is_none() {
+        return fail(Status::NoChatFormat, "the model has no chat format") as i32;
+    }
+    let n_ctx = session.0.n_ctx();
+    let prompt = job.prompt(&model, format.as_ref(), n_ctx, Overflow::default(), None);
+    let tokens = match prompt {
+        Ok(tokens) if tokens.is_empty() => {
+            return fail(Status::Invalid, "the prompt is empty") as i32;
+        }
+        Ok(tokens) => tokens,
+        Err(error) => return fail_with(&error) as i32,
+    };
+    let send = |kind: i32, text: &str| match callback {
+        // SAFETY: the caller guarantees the callback accepts `user`.
+        Some(callback) => unsafe { callback(kind, text.as_ptr().cast(), text.len(), user) },
+        None => true,
+    };
+    let result =
+        generate::run_tokens_with(&mut session.0, &tokens, &job.options, |piece: Piece| {
+            if !piece.calls.is_empty() {
+                let calls = calls_json(job.allowed_calls(piece.calls), false);
+                return send(2, &calls.to_text());
+            }
+            send(i32::from(piece.reasoning), piece.text)
+        });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(result, stats) }
+}
+
+/// Prepares to make embeddings with a model, or to score documents with a
+/// reranking one. `pooling` is how the output becomes one vector: "mean",
+/// "cls" or "last", or null for what the model's file says. Zero threads
+/// picks one per physical core. Returns null on failure.
+///
+/// # Safety
+///
+/// `model` must be null or a live model, and `pooling` null or a
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_embedder_new(
+    model: *const SmallmModel,
+    pooling: *const c_char,
+    n_threads: u32,
+) -> *mut SmallmEmbedder {
+    // SAFETY: guaranteed by the caller.
+    let (model, pooling) = unsafe { (model.as_ref(), text_arg(pooling)) };
+    let Some(model) = model else {
+        fail(Status::Invalid, "the model is null");
+        return std::ptr::null_mut();
+    };
+    let (model, threads) = (Arc::clone(&model.0), n_threads as usize);
+    let made = match pooling.as_deref().map(Pooling::from_name) {
+        None => Embedder::new(model, threads),
+        Some(Some(pooling)) => Embedder::with_pooling(model, threads, pooling),
+        Some(None) => {
+            fail(Status::Invalid, "pooling is mean, cls or last");
+            return std::ptr::null_mut();
+        }
+    };
+    match made {
+        Ok(embedder) => Box::into_raw(Box::new(SmallmEmbedder(embedder))),
+        Err(error) => {
+            fail_with(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Releases an embedder.
+///
+/// # Safety
+///
+/// `embedder` must be null or a pointer from `smallm_embedder_new` that has
+/// not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_embedder_free(embedder: *mut SmallmEmbedder) {
+    if !embedder.is_null() {
+        // SAFETY: guaranteed by the caller.
+        drop(unsafe { Box::from_raw(embedder) });
+    }
+}
+
+/// Writes the embedding of `text`, of length one, to `out` and returns its
+/// number of floats, or a negative status. When that is more than `len`,
+/// nothing is written.
+///
+/// # Safety
+///
+/// `embedder` must be null or a live embedder, `text` null or
+/// NUL-terminated, and `out` null or `len` writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_embed(
+    embedder: *mut SmallmEmbedder,
+    text: *const c_char,
+    out: *mut f32,
+    len: usize,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (Some(embedder), Some(text)) = (unsafe { (embedder.as_mut(), text_arg(text)) }) else {
+        return fail(Status::Invalid, "the embedder or the text is null") as i32;
+    };
+    if embedder.0.pooling() == Pooling::Rank {
+        return fail(Status::Invalid, "this is a reranking model") as i32;
+    }
+    let tokens = embedder.0.tokens(&text);
+    match embedder.0.embed(&tokens) {
+        Ok(mut vector) => {
+            normalize(&mut vector);
+            if !out.is_null() && vector.len() <= len {
+                // SAFETY: the caller guarantees room for `len` floats.
+                unsafe { std::ptr::copy_nonoverlapping(vector.as_ptr(), out, vector.len()) };
+            }
+            vector.len() as i32
+        }
+        Err(error) => fail_with(&error) as i32,
+    }
+}
+
+/// Writes how well `document` answers `query` to `score`, by a reranking
+/// model. Returns zero or a negative status.
+///
+/// # Safety
+///
+/// `embedder` must be null or a live embedder, the texts null or
+/// NUL-terminated, and `score` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_rerank(
+    embedder: *mut SmallmEmbedder,
+    query: *const c_char,
+    document: *const c_char,
+    score: *mut f32,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let parts = unsafe { (embedder.as_mut(), text_arg(query), text_arg(document)) };
+    // SAFETY: guaranteed by the caller.
+    let score = unsafe { score.as_mut() };
+    let ((Some(embedder), Some(query), Some(document)), Some(score)) = (parts, score) else {
+        return fail(Status::Invalid, "an argument is null") as i32;
+    };
+    if embedder.0.pooling() != Pooling::Rank {
+        return fail(Status::Invalid, "this is not a reranking model") as i32;
+    }
+    let tokens = embedder.0.pair(&query, &document);
+    match embedder.0.embed(&tokens) {
+        Ok(scores) => {
+            *score = scores.first().copied().unwrap_or(0.0);
+            Status::Ok as i32
+        }
+        Err(error) => fail_with(&error) as i32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The C functions, called the way a C program would call them.
@@ -953,6 +1244,27 @@ mod tests {
                 None
             }
         }
+    }
+
+    /// Appends each piece of an answer to the `String` behind `user`, with
+    /// what it is in front.
+    unsafe extern "C" fn collect_pieces(
+        kind: i32,
+        text: *const c_char,
+        len: usize,
+        user: *mut c_void,
+    ) -> bool {
+        // SAFETY: the test passes a `String` as `user`, and the engine
+        // passes `len` readable bytes of UTF-8.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(text.cast::<u8>(), len);
+            let all = &mut *user.cast::<String>();
+            if kind != 0 {
+                all.push_str(&format!("[{kind}]"));
+            }
+            all.push_str(std::str::from_utf8(bytes).unwrap());
+        }
+        true
     }
 
     /// Appends each piece of generated text to the `String` behind `user`.
@@ -993,6 +1305,26 @@ mod tests {
             assert_eq!(smallm_model_n_ctx_train(null()), Status::Invalid as i32);
             assert_eq!(smallm_model_n_params(null()), 0);
             assert_eq!(smallm_model_meta(null(), null(), null_mut(), 0), 0);
+            assert!(smallm_session_sibling(null()).is_null());
+            assert_eq!(smallm_session_save(null(), null()), Status::Invalid as i32);
+            assert_eq!(
+                smallm_session_load(null_mut(), null()),
+                Status::Invalid as i32
+            );
+            assert_eq!(
+                smallm_request(null_mut(), null(), None, null_mut(), null_mut()),
+                Status::Invalid as i32
+            );
+            assert!(smallm_embedder_new(null(), null(), 0).is_null());
+            smallm_embedder_free(null_mut());
+            assert_eq!(
+                smallm_embed(null_mut(), null(), null_mut(), 0),
+                Status::Invalid as i32
+            );
+            assert_eq!(
+                smallm_rerank(null_mut(), null(), null(), null_mut()),
+                Status::Invalid as i32
+            );
             assert!(!smallm_model_has_chat_format(null()));
             assert_eq!(
                 smallm_tokenize(null(), null(), 0, null_mut(), 0, true, false),
@@ -1309,6 +1641,41 @@ mod tests {
             assert_eq!(status, 0, "{}", last_error());
             assert!(!answer.trim().is_empty());
             assert!(stats.generated_tokens > 0 && stats.prompt_tokens > 10);
+
+            // As a request, with a schema for the answer.
+            let request =
+                c"{\"messages\": [{\"role\": \"user\", \"content\": \"Name one color.\"}], \
+                \"json_schema\": {\"enum\": [\"red\", \"blue\"]}, \"temperature\": 0}";
+            let mut answer = String::new();
+            let user = (&raw mut answer).cast::<c_void>();
+            let status = smallm_request(
+                session,
+                request.as_ptr(),
+                Some(collect_pieces),
+                user,
+                &mut stats,
+            );
+            assert_eq!(status, 0, "{}", last_error());
+            assert!(
+                ["\"red\"", "\"blue\""].contains(&answer.as_str()),
+                "{answer}"
+            );
+            // A tool that has to be called, whose call comes as JSON.
+            let request = c"{\"messages\": [{\"role\": \"user\", \"content\": \"Weather in Oslo?\"}], \
+                \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"weather\", \
+                \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"enum\": [\"Oslo\"]}}, \
+                \"required\": [\"city\"]}}}], \"tool_choice\": \"required\", \"max_tokens\": 80}";
+            let mut answer = String::new();
+            let user = (&raw mut answer).cast::<c_void>();
+            let collect = Some(collect_pieces as _);
+            let status = smallm_request(session, request.as_ptr(), collect, user, &mut stats);
+            assert_eq!(status, 0, "{}", last_error());
+            assert!(answer.contains("[2][{"), "{answer}");
+            assert!(answer.contains("Oslo"), "{answer}");
+            for bad in [c"{", c"{\"messages\": []}", c"{\"prompt\": 3}"] {
+                let status = smallm_request(session, bad.as_ptr(), None, null_mut(), null_mut());
+                assert_eq!(status, Status::Invalid as i32);
+            }
 
             // An unknown role is refused with its position.
             let bad_roles = [c"narrator".as_ptr()];

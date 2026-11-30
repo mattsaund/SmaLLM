@@ -46,6 +46,9 @@ typedef struct smallm_session smallm_session;
 /* A token sampler. */
 typedef struct smallm_sampler smallm_sampler;
 
+/* Makes embeddings, or scores documents. */
+typedef struct smallm_embedder smallm_embedder;
+
 /* Result codes. Zero is success, negative values are failures. */
 typedef enum smallm_status {
     SMALLM_OK = 0,
@@ -115,6 +118,20 @@ typedef struct smallm_stats {
  * is not NUL-terminated. Return false to stop the generation.
  */
 typedef bool (*smallm_text_callback)(const char *text, size_t len, void *user);
+
+/* What a piece of an answer is. */
+typedef enum smallm_piece {
+    SMALLM_PIECE_TEXT = 0,
+    SMALLM_PIECE_REASONING = 1, /* What the model thinks before it answers. */
+    SMALLM_PIECE_TOOL_CALLS = 2 /* Calls, as OpenAI's tool_calls in JSON. */
+} smallm_piece;
+
+/*
+ * Receives each piece of an answer, which is a smallm_piece value. The text
+ * is len bytes long and is not NUL-terminated. Return false to stop.
+ */
+typedef bool (*smallm_piece_callback)(int32_t kind, const char *text,
+                                      size_t len, void *user);
 
 /* The version of the library, such as "0.1.0". */
 const char *smallm_version(void);
@@ -200,8 +217,23 @@ smallm_session_params smallm_session_default_params(void);
 /* Starts an empty conversation. params may be NULL. NULL on failure. */
 smallm_session *smallm_session_new(const smallm_model *model, const smallm_session_params *params);
 
+/*
+ * Starts another conversation that shares the threads and buffers of
+ * session, with the same settings. Sessions that share may be used from
+ * different threads, and what they generate at the same time is computed
+ * together. NULL on failure.
+ */
+smallm_session *smallm_session_sibling(const smallm_session *session);
+
 /* Releases a session. */
 void smallm_session_free(smallm_session *session);
+
+/*
+ * Writes the context to a file, or replaces it with one that was saved from
+ * the same model and settings. Returns SMALLM_OK or a negative status.
+ */
+int32_t smallm_session_save(const smallm_session *session, const char *path);
+int32_t smallm_session_load(smallm_session *session, const char *path);
 
 /* The context window in tokens, or a negative status. */
 int32_t smallm_session_n_ctx(const smallm_session *session);
@@ -263,6 +295,48 @@ int32_t smallm_generate(smallm_session *session, const char *prompt, const small
 int32_t smallm_chat(smallm_session *session, const char *const *roles, const char *const *contents,
                     size_t n_messages, const smallm_generate_params *params, smallm_text_callback callback,
                     void *user, smallm_stats *stats);
+
+/*
+ * Answers a request in the form of OpenAI's API, as JSON text. One with
+ * "messages" is a chat, and one with "prompt" a text to complete:
+ *
+ *     {"messages": [{"role": "user", "content": "Name three colors."}],
+ *      "temperature": 0.2, "max_tokens": 100,
+ *      "response_format": {"type": "json_object"}}
+ *
+ * It takes what the server takes: sampling settings, response_format,
+ * grammar, tools, tool_choice, reasoning_effort, chat_template_kwargs and
+ * the rest. What it leaves out is as the model's file recommends. callback
+ * and stats may be NULL. Returns SMALLM_OK or a negative status.
+ */
+int32_t smallm_request(smallm_session *session, const char *request, smallm_piece_callback callback,
+                       void *user, smallm_stats *stats);
+
+/* ---- Embeddings ------------------------------------------------------- */
+
+/*
+ * Prepares to make embeddings with a model, or to score documents with a
+ * reranking one. pooling is how the output becomes one vector: "mean", "cls"
+ * or "last", or NULL for what the model's file says. Zero threads picks one
+ * per physical core. NULL on failure.
+ */
+smallm_embedder *smallm_embedder_new(const smallm_model *model, const char *pooling, uint32_t n_threads);
+
+/* Releases an embedder. */
+void smallm_embedder_free(smallm_embedder *embedder);
+
+/*
+ * Writes the embedding of text, of length one, to out and returns its number
+ * of floats, or a negative status. When that is more than len, nothing is
+ * written.
+ */
+int32_t smallm_embed(smallm_embedder *embedder, const char *text, float *out, size_t len);
+
+/*
+ * Writes how well document answers query to score, by a reranking model.
+ * Returns SMALLM_OK or a negative status.
+ */
+int32_t smallm_rerank(smallm_embedder *embedder, const char *query, const char *document, float *score);
 
 #ifdef __cplusplus
 }

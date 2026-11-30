@@ -5,7 +5,7 @@ use smallm::chat::ToolCall;
 use smallm::generate::{Choice, Finish, Stats};
 use smallm::json::Json;
 
-use super::request::Kind;
+use smallm::request::{Kind, calls_json};
 
 /// What was generated, as far as a response reports it.
 #[derive(Default)]
@@ -73,7 +73,7 @@ impl Envelope<'_> {
                     message.push(("reasoning_content".to_string(), reasoning));
                 }
                 if !answer.calls.is_empty() {
-                    message.push(("tool_calls".to_string(), tool_calls(&answer.calls, false)));
+                    message.push(("tool_calls".to_string(), calls_json(&answer.calls, false)));
                 }
                 ("chat.completion", ("message", Json::Object(message)))
             }
@@ -201,7 +201,7 @@ impl Envelope<'_> {
 
     /// One event of a streamed chat answer that carries tool calls.
     pub fn calls_chunk(&self, calls: &[ToolCall]) -> Json {
-        let delta = Json::object([("tool_calls", tool_calls(calls, true))]);
+        let delta = Json::object([("tool_calls", calls_json(calls, true))]);
         let choice = Json::object([
             ("index", Json::Number(0.0)),
             ("delta", delta),
@@ -237,33 +237,6 @@ impl Envelope<'_> {
         members.push(("usage".to_string(), usage(stats)));
         Json::Object(members)
     }
-}
-
-/// Tool calls in the API's shape. The calls of a stream are numbered.
-fn tool_calls(calls: &[ToolCall], numbered: bool) -> Json {
-    let calls = calls.iter().enumerate().map(|(index, call)| {
-        let mut members = vec![
-            ("id", Json::string(&call.id)),
-            ("type", Json::string("function")),
-            (
-                "function",
-                Json::object([
-                    ("name", Json::string(&call.name)),
-                    ("arguments", Json::string(&call.arguments)),
-                ]),
-            ),
-        ];
-        if numbered {
-            members.insert(0, ("index", Json::Number(index as f64)));
-        }
-        let members = members.into_iter();
-        Json::Object(
-            members
-                .map(|(name, value)| (name.to_string(), value))
-                .collect(),
-        )
-    });
-    Json::Array(calls.collect())
 }
 
 fn usage(stats: &Stats) -> Json {

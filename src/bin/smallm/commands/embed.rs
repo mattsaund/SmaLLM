@@ -35,10 +35,10 @@ pub const POOLING: Spec = value(
 pub fn pooling(args: &Args, model: &Model) -> Result<Option<Pooling>, String> {
     match args.get("pooling") {
         None => Ok(model.pooling()),
-        Some("mean") => Ok(Some(Pooling::Mean)),
-        Some("cls") => Ok(Some(Pooling::Cls)),
-        Some("last") => Ok(Some(Pooling::Last)),
-        Some(other) => Err(format!("unknown pooling '{other}': use mean, cls or last")),
+        Some(name) => match Pooling::from_name(name) {
+            Some(pooling) => Ok(Some(pooling)),
+            None => Err(format!("unknown pooling '{name}': use mean, cls or last")),
+        },
     }
 }
 

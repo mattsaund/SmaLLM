@@ -132,6 +132,7 @@ SmaLLM/
 │   │   └── tests.rs         the forward pass against a slow oracle
 │   ├── sampler.rs           picks the next token
 │   ├── sampler/dry.rs       the penalty on repeated sequences
+│   ├── request.rs           requests as JSON, for the server and the C API
 │   ├── generate.rs          the generation loop
 │   ├── generate/            what the loop is made of
 │   │   ├── channels.rs      tells reasoning from the answer
@@ -148,7 +149,6 @@ SmaLLM/
 │       ├── server/          the OpenAI-compatible API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── api.rs       the endpoints
-│       │   ├── request.rs   what a completion request asks for
 │       │   ├── response.rs  the responses to one
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   └── slots.rs     shows, saves and loads the contexts
@@ -237,7 +237,7 @@ engine and explains the design choices.
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
 | run more of Jinja | a filter, test, method or function in `text/src/jinja/filters.rs`, with a case in its `tests.rs` that jinja2 confirms |
 | read another kind of tool call | `Syntax` in `text/src/chat/tools.rs`: learning it, reading it, and a case in the tests of `own.rs` |
-| add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`server/request.rs`) |
+| add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`request.rs`) |
 | follow another JSON schema keyword | `Converter` in `text/src/grammar/schema.rs`, with a case in its `tests.rs` |
 | add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
 | add a command | a file in `src/bin/smallm/commands/` and a line in `main.rs` |
