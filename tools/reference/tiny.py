@@ -224,6 +224,10 @@ BIASED = {"kind": "plain", "bias": True}
 POST = ("post_attention_norm", "post_ffw_norm")
 QUARTERS = [True, True, True, False]
 
+# Where llama.cpp's table of GELU values, read by 16-bit floats, adds up over
+# many layers.
+LOOSE = {"gemma3n": 0.03}
+
 ENTRIES = {
     "llama": lambda: decoder("llama"),
     "gemma": lambda: decoder("gemma", tied=True, base_args={"head": 24, "kv": 1}),
@@ -368,6 +372,20 @@ ENTRIES = {
     "jamba": lambda: jamba(),
     "nemotron_h": lambda: nemotron_h("nemotron_h"),
     "nemotron_h_moe": lambda: nemotron_h("nemotron_h_moe"),
+    "llama4": lambda: decoder("llama4", moe={"count": 16, "shared": 48}, meta={
+        "interleave_moe_layer_step": 1, "expert_shared_count": 1}),
+    "llama4-128": lambda: decoder("llama4", moe={"count": 128, "shared": 48}, meta={
+        "interleave_moe_layer_step": 1, "expert_shared_count": 1}),
+    "afmoe": lambda: decoder("afmoe", post=POST, dense_lead=1, extra=element_gate,
+                             attn={"norm": "head"},
+                             moe={"count": 6, "shared": 48, "choice_bias": True}, meta={
+                                 "attention__sliding_window": 16, "expert_shared_count": 1,
+                                 "leading_dense_block_count": 1, "expert_weights_norm": True,
+                                 "expert_weights_scale": 2.8}),
+    "spark2_5": lambda: decoder("spark2_5", extra=head_gate, meta={
+        "attention__sliding_window": 16, "attention__sliding_window_pattern": QUARTERS}),
+    "bitnet": lambda: decoder("bitnet", tied=True, extra=sub_norms),
+    "gemma3n": lambda: gemma3n(),
     "granite_swa": lambda: decoder("granite_swa", extra=sinks, meta={
         "attention__sliding_window": 16, "logit_scale": 2.0, "residual_scale": 0.5,
         "embedding_scale": 3.0, "attention__scale": 0.2,
@@ -532,6 +550,50 @@ def nemotron_h(arch):
     return model
 
 
+def gemma3n():
+    """Four residual streams. The layers from the twentieth on share caches."""
+    layers, streams, per, rank = 23, 4, 256, 64
+    model = base("gemma3n", layers=layers, head=HEAD)
+    model.set(attention__sliding_window=16, attention__layer_norm_rms_epsilon=1e-6,
+              rope__freq_base=1e6, rope__freq_base_swa=10000.0,
+              embedding_length_per_layer_input=per, final_logit_softcapping=30.0)
+    ends(model, tied=True)
+    model.add("altup_proj.weight", streams - 1, D, D)
+    model.add("altup_unembd_proj.weight", streams - 1, D, D)
+    model.add("per_layer_token_embd.weight", VOCAB, per * layers, scale=0.1)
+    model.linear("per_layer_model_proj", per * layers, D)
+    model.norm("per_layer_proj_norm", per)
+    for i in range(layers):
+        name = "blk.%d." % i
+        for part in ("attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm", "post_norm",
+                     "altup_router_norm", "laurel_post_norm"):
+            model.norm(name + part, D)
+        attention(model, i, norm="head")
+        network(model, i)
+        model.linear(name + "inp_gate", per, D)
+        model.linear(name + "proj", D, per)
+        model.add(name + "altup_correct_coef.weight", streams, streams, scale=0.05)
+        model.norm(name + "altup_correct_scale", D)
+        model.add(name + "altup_predict_coef.weight", streams * streams, streams, scale=0.03)
+        model.add(name + "altup_router.weight", streams, D, scale=2.0)
+        model.linear(name + "laurel_l", rank, D)
+        model.linear(name + "laurel_r", D, rank)
+    return model
+
+
+def element_gate(model, i):
+    model.linear("blk.%d.attn_gate" % i, HEADS * HEAD, D)
+
+
+def head_gate(model, i):
+    model.linear("blk.%d.attn_gate" % i, HEADS, D)
+
+
+def sub_norms(model, i):
+    model.norm("blk.%d.attn_sub_norm" % i, D)
+    model.norm("blk.%d.ffn_sub_norm" % i, FF)
+
+
 def sinks(model, i):
     model.add("blk.%d.attn_sinks.weight" % i, HEADS, scale=1.0)
 
@@ -596,7 +658,8 @@ def main():
             failed.append(name)
             continue
         worst = max(float(error) for error, _ in errors)
-        good = worst < 0.01 and exact and float(exact[0]) < 0.01
+        limit = LOOSE.get(name, 0.01)
+        good = worst < limit and exact and float(exact[0]) < limit
         print("%-16s max error %.4f, against float math %s%s" % (
             name, worst, exact[0] if exact else "?", "" if good else "   <-- DIFFERENT"))
         if not good:

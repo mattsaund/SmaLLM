@@ -1,23 +1,46 @@
-//! `smallm embed` and `smallm rerank`: run an encoder model.
+//! `smallm embed` and `smallm rerank`: run an embedding or reranking model.
 //!
 //! An embedding model turns a text into a vector, and texts of similar
 //! meaning get vectors that point the same way. A reranker scores how well
-//! each document answers a query. Both read a whole text at once, so these
-//! commands have no chat and no generation.
+//! each document answers a query. Both only read, so these commands have no
+//! chat and no generation.
 
 use std::io::BufRead;
 use std::sync::Arc;
 
+use smallm::Model;
 use smallm::model::{Embedder, Pooling, normalize};
 
 use super::load_model;
 use crate::args::{self, Args, Spec, value};
 
-const SPECS: [Spec; 1] = [value(
-    "threads",
-    Some('t'),
-    "Threads to compute with (default: every physical core)",
-)];
+const SPECS: [Spec; 2] = [
+    value(
+        "threads",
+        Some('t'),
+        "Threads to compute with (default: every physical core)",
+    ),
+    POOLING,
+];
+
+/// Shared with `smallm serve`.
+pub const POOLING: Spec = value(
+    "pooling",
+    None,
+    "Make one vector of a text's tokens by 'mean', 'cls' or 'last' (default: what the model asks for)",
+);
+
+/// How to pool the model's output: as chosen, or as its file asks. `None`
+/// for a model that generates text.
+pub fn pooling(args: &Args, model: &Model) -> Result<Option<Pooling>, String> {
+    match args.get("pooling") {
+        None => Ok(model.pooling()),
+        Some("mean") => Ok(Some(Pooling::Mean)),
+        Some("cls") => Ok(Some(Pooling::Cls)),
+        Some("last") => Ok(Some(Pooling::Last)),
+        Some(other) => Err(format!("unknown pooling '{other}': use mean, cls or last")),
+    }
+}
 
 pub fn embed_help() -> String {
     format!(
@@ -41,19 +64,20 @@ pub fn rerank_help() -> String {
     )
 }
 
-/// Loads an encoder model and makes its embedder.
+/// Loads a model and makes its embedder.
 fn embedder(args: &Args, usage: &str) -> Result<Embedder, String> {
     let name = args
         .positional(0)
         .ok_or(format!("which model? Usage: {usage}"))?;
     let loaded = load_model(name, args)?;
-    if !loaded.model.is_encoder() {
+    let Some(pooling) = pooling(args, &loaded.model)? else {
         return Err(format!(
-            "{name} generates text: use 'smallm run'. This command needs an embedding or reranking model"
+            "{name} generates text: use 'smallm run'. To make embeddings with it, choose a --pooling"
         ));
-    }
+    };
     let threads = args.number("threads")?.unwrap_or(0);
-    Embedder::new(Arc::clone(&loaded.model), threads).map_err(|error| error.to_string())
+    Embedder::with_pooling(Arc::clone(&loaded.model), threads, pooling)
+        .map_err(|error| error.to_string())
 }
 
 pub fn embed(raw: impl Iterator<Item = String>) -> Result<(), String> {
@@ -68,9 +92,8 @@ pub fn embed(raw: impl Iterator<Item = String>) -> Result<(), String> {
             texts.push(line.map_err(|error| format!("cannot read standard input: {error}"))?);
         }
     }
-    let model = Arc::clone(embedder.model());
     for text in texts {
-        let tokens = model.tokenizer().encode(&text, true, true);
+        let tokens = embedder.tokens(&text);
         let mut vector = embedder.embed(&tokens).map_err(|error| error.to_string())?;
         normalize(&mut vector);
         let numbers: Vec<String> = vector.iter().map(|v| format!("{v:.6}")).collect();
@@ -93,10 +116,9 @@ pub fn rerank(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if documents.is_empty() {
         return Err(format!("which documents? Usage: {usage}"));
     }
-    let model = Arc::clone(embedder.model());
     let mut scored = Vec::with_capacity(documents.len());
     for document in documents {
-        let tokens = model.tokenizer().encode_pair(query, document);
+        let tokens = embedder.pair(query, document);
         let scores = embedder.embed(&tokens).map_err(|error| error.to_string())?;
         scored.push((scores.first().copied().unwrap_or(0.0), document));
     }

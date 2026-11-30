@@ -16,6 +16,7 @@
 
 mod config;
 mod conv;
+mod embed;
 mod encoder;
 mod forward;
 mod inkling;
@@ -42,14 +43,15 @@ pub use config::{
     ARCHITECTURES, Activation, Config, DeltaNet, Gating, Inkling, LayerSpec, Loop, Mixer, Mla,
     Rope, Routing, Rwkv, Ssm, Temperature, Yarn,
 };
-pub use encoder::{ENCODERS, Embedder, Pooling, normalize};
+pub use embed::{Embedder, Pooling, normalize};
+pub use encoder::ENCODERS;
 pub use forward::{Phase, Profile, Session, SessionConfig};
 pub use kv::CacheType;
 pub use weights::{
-    Absorb, AttentionWeights, ChannelMix, ConvWeights, DeltaGates, DeltaWeights, Dense,
-    ExpertMatrix, Experts, FeedForward, HeadMatrix, Layer, Linear, LowRank, MambaWeights, Matrix,
-    MixerWeights, MlaWeights, Norm, PerLayerInputs, PerLayerWeights, TimeMix, TimeMix6, TimeMix7,
-    TimeMixVersion, Weights,
+    Absorb, Altup, AltupLayer, AttentionWeights, ChannelMix, ConvWeights, DeltaGates, DeltaWeights,
+    Dense, ExpertMatrix, Experts, FeedForward, Head, HeadMatrix, Layer, Linear, LowRank,
+    MambaWeights, Matrix, MixerWeights, MlaWeights, Norm, PerLayerInputs, PerLayerWeights, TimeMix,
+    TimeMix6, TimeMix7, TimeMixVersion, Weights,
 };
 
 /// A model file, opened and ready to run.
@@ -127,6 +129,15 @@ impl Model {
     /// in the place of a [`Session`].
     pub fn is_encoder(&self) -> bool {
         self.encoder.is_some()
+    }
+
+    /// How an embedding or reranking model pools its output. `None` for a
+    /// model that generates text.
+    pub fn pooling(&self) -> Option<Pooling> {
+        match &self.encoder {
+            Some(encoder) => Some(encoder.pooling()),
+            None => self.config.pooling,
+        }
     }
 
     /// The model's tokenizer.

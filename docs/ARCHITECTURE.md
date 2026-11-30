@@ -126,8 +126,9 @@ mix    = (c * y) * Wout
 ```
 
 Mamba blocks (Mamba, Falcon Mamba, Mamba 2, and most blocks of Granite 4.0
-H) carry a state of fixed size from one position to the next, and most
-Mamba models have no feed-forward network:
+H, Jamba and Nemotron-H) carry a state of fixed size from one position to
+the next. Pure Mamba models have no feed-forward network. Falcon-H1 runs a
+Mamba block beside attention in every layer, on the same input:
 
 ```
 x z    = h * Wx, h * Wz
@@ -143,16 +144,43 @@ batch while their state stays in its cache. The projections around it read
 the batch at once, like every other multiply. `model/forward/mamba.rs` has
 the details.
 
-A few architectures change the block a little. Switches cover them, not
-code of their own:
+Qwen3.5 and Qwen3-Next replace three of four attention layers with gated
+delta nets. Each head keeps a square matrix that maps keys to values. A token
+decays it, corrects what it answers for the token's key, and reads it with
+the token's query:
 
+```
+q k v  = silu(conv(h * Wqkv))            q and k of unit length per head
+S      = S * exp(a * softplus(h * Walpha + bias))
+S      = S + beta * (v - S k) k^T        beta = sigmoid(h * Wbeta)
+mix    = (norm(S q) * silu(h * Wz)) * Wout
+```
+
+It is split between threads like Mamba's scan, and the same kernel does the
+work in both: scale a row, add to it, and read it. `model/forward/delta.rs`
+has the details.
+
+Most architectures change the block a little. Switches cover them, not
+code of their own. `model/config/arch.rs` sets them, with an arm per
+architecture. Some of them:
+
+- Norms are RMS norms or LayerNorms, with or without gains and biases. OLMo
+  2 and EXAONE 4 normalize what each half of a block puts out, not what it
+  reads, and Gemma, GLM-4 and PLaMo 3 do both. BitNet also normalizes what
+  the output and down projections read.
+- Attention and the feed-forward network run one after the other, or side by
+  side on the same input (Phi-2, Command-R, Falcon), or side by side behind
+  norms of their own (GPT-NeoX). In Nemotron-H a layer is one of them alone.
+- Queries and keys are normalized per head or all together, before they
+  rotate or after (Hunyuan), or clamped (OLMo). Those of Mistral 3 and Llama 4
+  grow with the log of the position.
 - Gemma 2 caps attention scores, `cap * tanh(score / cap)`. gpt-oss gives
   each head a learned score, a sink, that joins the softmax with no value
-  behind it, so a head can attend to nothing.
-- Phi-2 normalizes with LayerNorm and biases, and runs attention and an
-  ungated network, `down(act(up(h)))`, side by side on the same input.
-- gpt-oss gives its experts biases and OpenAI's SwiGLU, which clamps the
-  gate and the up projection.
+  behind it, so a head can attend to nothing. Qwen3.5 and AFMoE scale every
+  element of the attention output by a gate, LFM3 every head.
+- The feed-forward network has a gate or none (`down(act(up(h)))`). gpt-oss
+  gives its experts biases and OpenAI's SwiGLU, which clamps the gate and the
+  up projection.
 
 Rotation is plain, linearly scaled, or stretched for long contexts in one
 of two ways. LongRoPE (Phi-3) divides each frequency by a factor from the
@@ -166,6 +194,11 @@ that matrix read with its receptance. RWKV-7 also removes what the matrix
 held for a key before it writes the new value. The blocks normalize with
 layer norms, and every input moves part of the way toward the previous
 token's. They run a path of their own, in `model/rwkv.rs`.
+
+Gemma 3n carries four residual streams at once. One is active, and attention
+and the network work on it. A learned router mixes the streams into a
+prediction of each before a block, and after it corrects all of them by what
+the block changed in the active one. `model/forward/altup.rs` has that path.
 
 Inkling 2 (Thinking Machines) runs a path of its own too, in
 `model/forward/inkling.rs`, with its weights bound by `model/inkling.rs`. Its
@@ -183,7 +216,7 @@ starts from the same input, takes gated messages mixed from the previous
 pass's outputs, and keeps its own key/value cache and convolution state, so
 the 24 layers have 48 cache slots.
 
-`model/config.rs` turns the architecture name and its metadata into a few
+`model/config.rs` turns the architecture name and its metadata into
 model-wide switches (how positions are rotated, the activation, embedding
 and logit scaling) and one `LayerSpec` per block. A layer's spec says how it
 mixes positions, how many heads it has and how wide they are, how much of
@@ -199,12 +232,13 @@ expert, so each expert multiplies all of its tokens at once, and every
 expert in use runs in the same multiply. A generated token wakes the
 threads twice per layer, whatever the number of experts it uses.
 
-Embedding and reranking models (BERT, nomic-bert) run on the same matrix
-engine through `model/encoder.rs`. They read a whole text at once, with
-attention that looks both ways, and put out one vector for the text instead
-of a next token: the mean of all positions, or the first or last one. A
-reranker reads a query and a document together and scores the pair with a
-small classifier on that vector.
+Embedding and reranking models put out one vector for a text instead of a
+next token: the mean of all positions, or the first or last one
+(`model/embed.rs`). Encoders (BERT, nomic-bert) read the whole text at once,
+with attention that looks both ways, through `model/encoder.rs`. Decoders
+(Qwen3-Embedding) read it like a prompt, and EmbeddingGemma runs as a decoder
+whose attention looks both ways, in one batch. A reranker reads a query and a
+document together and scores the pair with a small classifier on that vector.
 
 Three choices keep it fast:
 
@@ -610,8 +644,7 @@ are nearly tied.
 ## What the engine does not do
 
 - It computes on the CPU. GPUs and NPUs are planned as further backends.
-- It runs text models of twenty-seven architectures, and BERT and nomic-bert
-  models for embeddings and reranking. No image or audio input.
+- It runs text only: no image or audio input.
 - It reads one GGUF file per model. Models split across several files are
   not loaded.
 - It is little-endian only, like the GGUF files themselves.

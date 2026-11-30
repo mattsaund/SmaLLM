@@ -107,12 +107,12 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 27 decoders and 2 encoders | 164, including vision, audio and TTS | Most popular families |
-| Missing from SmaLLM | Llama 4, Qwen3.5, Qwen3-Next, GLM-4.x, Gemma 3n, Mistral 3, OLMo 2, Command-R, ERNIE 4.5, MiniMax, Jamba, Falcon-H1, BitNet, T5, StarCoder2 and more | Has them | Has most |
+| Architectures | 89 decoders and 2 encoders | 190 names in b12711, including vision, audio and TTS | Most popular families |
+| Missing from SmaLLM | DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Bloom, MPT, T5, RWKV's distillations of Qwen and more | Has them | Has some |
 | Image and audio input | No | Yes | Images |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV | Same, plus PLaMo 2 | Same |
-| Embeddings | BERT, nomic-bert | Many, including decoder-based embedding models | Yes |
+| Embeddings | BERT, nomic-bert, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same, and ModernBERT, Jina, NeoBERT, EuroBERT | Yes |
 | Reranking | Yes | Yes | No |
 
 ## Generation
@@ -161,8 +161,8 @@ reranking, reasoning output, and full-context handling.
 **Behind, ordered by how much each blocks users:**
 
 1. No GPU or NPU backend. It decides speed on any machine with a GPU.
-2. About a sixth of llama.cpp's architecture coverage, and no image input.
-   Llama 4, Qwen3.5, GLM-4.x, Gemma 3n and Mistral 3 matter most.
+2. No image or audio input. About half of llama.cpp's architectures, with
+   the widely used ones among them.
 3. The server handles one request at a time, and one model.
 4. LoRA, and converting or quantizing models.
 

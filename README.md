@@ -105,28 +105,31 @@ line wins over the file.
 
 ## What it runs
 
-**Models.** Twenty-seven architectures for chat and text:
+**Models.** Eighty-nine architectures:
 
-- Transformers: Llama, Qwen2, Qwen3, Gemma 2, Gemma 3, Gemma 4, Phi-2,
-  Phi-3, Granite, SmolLM3, and gpt-oss.
-- Mixtures of experts: Qwen2-MoE, Qwen3-MoE, OLMoE, Granite MoE, LFM2-MoE,
-  DeepSeek-MoE, DeepSeek V2 and V3 with their latent attention, and Inkling
-  2 and Inkling 2 Mini, whose blocks attend over the outputs of earlier
-  blocks and whose middle layers run three times.
-- Hybrids and models that are not transformers: LFM2 and LFM3 (attention
-  and short convolutions), Mamba, Mamba 2, Granite 4.0 H (Mamba 2 and
-  attention), RWKV-6 and RWKV-7.
+- Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
+  Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
+  OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
+  Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
+  Falcon, GPT-NeoX (Pythia), GPT-2, BitNet and more.
+- Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
+  GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
+  MiniMax M2, DeepSeek-MoE, DeepSeek V2 and V3 with their latent attention,
+  and Inkling 2 and Inkling 2 Mini, whose blocks attend over the outputs of
+  earlier blocks and whose middle layers run three times.
+- Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
+  (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
+  attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
+  attention), Mamba, Mamba 2, RWKV-6 and RWKV-7.
+- Embeddings and reranking: BERT, nomic-bert, EmbeddingGemma,
+  Qwen3-Embedding and Qwen3-Reranker. Any other decoder makes embeddings
+  with `--pooling`.
 
-That covers Llama 2 and 3, Mistral, Mixtral, TinyLlama, SmolLM2 and 3,
-Qwen2.5, Qwen3, the DeepSeek R1 distillations, Gemma 2, 3 and 4, Phi-2 to
-Phi-4-mini, gpt-oss, DeepSeek V2 and V3, Kimi and Moonlight, Granite 3 and
-4, OLMoE, Falcon Mamba, Liquid AI's LFM2, LFM2.5 and LFM3, and Thinking
-Machines' Inkling 2 Mini. BERT and nomic-bert models make embeddings and
-rerank. The engine is tested against llama.cpp on 28 models. Tokens match
-exactly, and greedy output matches up to near ties between two candidates.
-LFM3 is newer than the llama.cpp it is tested against, so it is checked
-against llama.cpp's source instead. Inkling 2 Mini is tested against
-llama.cpp b12711.
+The engine is tested against llama.cpp on 35 models. Tokens match exactly,
+and greedy output matches up to near ties between two candidates. Every
+architecture added since 0.4.0 is also compared with llama.cpp b12711 on a
+small random model ([tools/reference](tools/reference/README.md)). LFM3 is
+checked against llama.cpp's source.
 
 **Tokenizers.** SentencePiece, byte-level BPE with the word splitting rules
 of all 71 families llama.cpp knows, Gemma 4's, RWKV's World tokenizer, and

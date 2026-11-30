@@ -67,9 +67,12 @@ pub struct AttentionWeights {
     /// or over all heads at once when the weight is that wide.
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
-    /// One gate per head on the attention output, when the model has it:
-    /// each head's output is scaled by the sigmoid of its gate.
+    /// Gates on the attention output, when the model has them: one per head
+    /// or one per output, which is scaled by the sigmoid of its gate.
     pub gate: Option<Linear>,
+    /// The gains of an RMS norm of what the output projection reads
+    /// (BitNet).
+    pub sub_norm: Option<Vec<f32>>,
     /// One learned score per head that joins every softmax as if it were
     /// another position with no value (gpt-oss). It lets a head attend to
     /// nothing.
@@ -326,6 +329,8 @@ pub struct Dense {
     pub gate: Option<Linear>,
     pub up: Linear,
     pub down: Linear,
+    /// The gains of an RMS norm of what the down projection reads (BitNet).
+    pub sub_norm: Option<Vec<f32>>,
 }
 
 /// The same matrix of every expert, stored back to back in one tensor.
@@ -422,6 +427,114 @@ pub struct Layer {
     pub output_scale: Option<f32>,
 }
 
+/// The weights of Gemma 3n's residual streams. See `forward/altup.rs`.
+pub struct Altup {
+    /// Makes each stream after the first from the embeddings.
+    pub proj: Vec<Linear>,
+    /// Takes each of them back before they are merged.
+    pub unembed: Vec<Linear>,
+    pub layers: Vec<AltupLayer>,
+}
+
+impl Altup {
+    /// Residual streams, the active one included.
+    pub fn streams(&self) -> usize {
+        self.proj.len() + 1
+    }
+
+    fn bind(file: &Gguf, config: &Config) -> Result<Altup> {
+        let d = config.n_embd;
+        let streams = file
+            .tensor("blk.0.altup_router.weight")
+            .map_or(0, TensorInfo::rows);
+        if !(2..=16).contains(&streams) {
+            return Err(Error::format(format!("{streams} residual streams")));
+        }
+        let each = |name: &str| -> Result<Vec<Linear>> {
+            let matrix = stacked(file, name, streams - 1, d, d)?;
+            let map = |index: usize| Linear {
+                matrix,
+                first_row: index * d,
+                rows: d,
+                bias: None,
+            };
+            Ok((0..streams - 1).map(map).collect())
+        };
+        let layer = |index: usize| -> Result<AltupLayer> {
+            let name = |part: &str| format!("blk.{index}.{part}");
+            let rank = file
+                .tensor(&name("laurel_l.weight"))
+                .map_or(0, TensorInfo::rows);
+            Ok(AltupLayer {
+                router: whole(file, &name("altup_router"), streams, d)?,
+                router_norm: vector(file, &name("altup_router_norm.weight"), d)?,
+                predict: whole(
+                    file,
+                    &name("altup_predict_coef"),
+                    streams * streams,
+                    streams,
+                )?,
+                correct: whole(file, &name("altup_correct_coef"), streams, streams)?,
+                correct_scale: vector(file, &name("altup_correct_scale.weight"), d)?,
+                laurel_l: whole(file, &name("laurel_l"), rank, d)?,
+                laurel_r: whole(file, &name("laurel_r"), d, rank)?,
+                laurel_norm: vector(file, &name("laurel_post_norm.weight"), d)?,
+            })
+        };
+        Ok(Altup {
+            proj: each("altup_proj.weight")?,
+            unembed: each("altup_unembd_proj.weight")?,
+            layers: (0..config.n_layer).map(layer).collect::<Result<_>>()?,
+        })
+    }
+}
+
+/// What a block of Gemma 3n has on top of a usual one.
+pub struct AltupLayer {
+    /// Scores the streams for a token, from the active one.
+    pub router: Linear,
+    pub router_norm: Vec<f32>,
+    /// From those scores to how every stream predicts every other.
+    pub predict: Linear,
+    /// From those scores to how far each prediction is corrected.
+    pub correct: Linear,
+    /// What the active stream is scaled by before it gates the per-layer
+    /// input.
+    pub correct_scale: Vec<f32>,
+    /// The low-rank residual beside attention, down and up.
+    pub laurel_l: Linear,
+    pub laurel_r: Linear,
+    pub laurel_norm: Vec<f32>,
+}
+
+/// What an embedding or reranking model applies to its pooled output.
+pub struct Head {
+    /// Projections, one after the other (EmbeddingGemma).
+    pub dense: Vec<Linear>,
+    /// A reranker's scores.
+    pub classifier: Option<Linear>,
+}
+
+impl Head {
+    fn bind(file: &Gguf, d: usize) -> Result<Head> {
+        // The widths come from the tensors.
+        let mut width = d;
+        let mut next = |name: &str| -> Result<Option<Linear>> {
+            let Some(tensor) = file.tensor(&format!("{name}.weight")) else {
+                return Ok(None);
+            };
+            let linear = whole(file, name, tensor.rows(), width)?;
+            width = linear.rows;
+            Ok(Some(linear))
+        };
+        let dense = [next("dense_2")?, next("dense_3")?];
+        Ok(Head {
+            dense: dense.into_iter().flatten().collect(),
+            classifier: next("cls.output")?,
+        })
+    }
+}
+
 /// Token embeddings that give every layer its own extra input (Gemma 4).
 pub struct PerLayerInputs {
     /// One row per token: every layer's slice side by side.
@@ -442,6 +555,8 @@ pub struct Weights {
     pub output_norm: Norm,
     /// A learned vector per position, added to the embeddings (GPT-2).
     pub positions: Option<Matrix>,
+    /// What an embedding model applies to its pooled output.
+    pub head: Head,
     /// Per-frequency divisors for rotary angles, when the model has them.
     pub rope_factors: Option<Vec<f32>>,
     /// The divisors a LongRoPE model uses past its original context. Its
@@ -449,6 +564,8 @@ pub struct Weights {
     pub rope_factors_long: Option<Vec<f32>>,
     pub layers: Vec<Layer>,
     pub per_layer_inputs: Option<PerLayerInputs>,
+    /// The residual streams of Gemma 3n.
+    pub altup: Option<Altup>,
     /// Weight and bias of a layer norm of the token embeddings (RWKV).
     pub embd_norm: Option<(Vec<f32>, Vec<f32>)>,
     /// Everything else of an Inkling model, whose blocks are bound by
@@ -488,6 +605,7 @@ impl Weights {
             true => Some(matrix(file, "position_embd.weight", config.n_ctx_train, d)?),
             false => None,
         };
+        let head = Head::bind(file, d)?;
         if config.inkling.is_some() {
             let inkling = super::inkling::bind(file, config)?;
             return Ok(Weights {
@@ -495,10 +613,12 @@ impl Weights {
                 output,
                 output_norm,
                 positions,
+                head,
                 rope_factors: None,
                 rope_factors_long: None,
                 layers: Vec::new(),
                 per_layer_inputs: None,
+                altup: None,
                 embd_norm: None,
                 inkling: Some(inkling),
             });
@@ -609,6 +729,7 @@ impl Weights {
                         };
                         (q, kv)
                     };
+                    let unit_qk = config.unit_qk && spec.rope_dims > 0;
                     // Norms of queries and keys are RMS norms here.
                     if config.layer_norm && file.tensor(&name("attn_q_norm.weight")).is_some() {
                         return Err(Error::unsupported("LayerNorm of queries and keys"));
@@ -616,17 +737,28 @@ impl Weights {
                     MixerWeights::Attention(AttentionWeights {
                         q,
                         kv: if owns_kv { kv } else { None },
-                        q_norm: head_norm(file, &name("attn_q_norm.weight"), spec.head_dim, q_dim)?,
-                        k_norm: head_norm(
-                            file,
-                            &name("attn_k_norm.weight"),
-                            spec.head_dim,
-                            kv_dim,
-                        )?,
+                        q_norm: match unit_qk {
+                            true => Some(vec![1.0; spec.head_dim]),
+                            false => {
+                                let part = name("attn_q_norm.weight");
+                                head_norm(file, &part, spec.head_dim, q_dim)?
+                            }
+                        },
+                        k_norm: match unit_qk {
+                            true => Some(vec![1.0; spec.head_dim]),
+                            false => {
+                                let part = name("attn_k_norm.weight");
+                                head_norm(file, &part, spec.head_dim, kv_dim)?
+                            }
+                        },
                         gate: match file.tensor(&name("attn_gate.weight")) {
+                            Some(tensor) if tensor.rows() == q_dim => {
+                                Some(layer_whole("attn_gate", q_dim, d)?)
+                            }
                             Some(_) => Some(layer_whole("attn_gate", spec.n_head, d)?),
                             None => None,
                         },
+                        sub_norm: optional_vector(file, &name("attn_sub_norm.weight"), q_dim)?,
                         sinks: optional_vector(file, &name("attn_sinks.weight"), spec.n_head)?,
                         out: layer_whole("attn_output", d, q_dim)?,
                     })
@@ -774,10 +906,15 @@ impl Weights {
             output,
             output_norm,
             positions,
+            head,
             rope_factors,
             rope_factors_long,
             layers,
             per_layer_inputs,
+            altup: match config.altup {
+                true => Some(Altup::bind(file, config)?),
+                false => None,
+            },
             embd_norm,
             inkling: None,
         })
@@ -798,10 +935,15 @@ impl Weights {
             },
             output_norm: Norm::default(),
             positions: None,
+            head: Head {
+                dense: Vec::new(),
+                classifier: None,
+            },
             rope_factors: None,
             rope_factors_long: None,
             layers: Vec::new(),
             per_layer_inputs: None,
+            altup: None,
             embd_norm: None,
             inkling: None,
         }
@@ -976,10 +1118,15 @@ fn dense(
         };
         (Some(half(0)), half(n_ff))
     };
+    // Older BitNet files keep a scale apart from each matrix.
+    if file.tensor(&format!("{}.scale", part("up"))).is_some() {
+        return Err(Error::unsupported("matrices with scales of their own"));
+    }
     Ok(Dense {
         gate,
         up,
         down: whole(file, &part("down"), d, n_ff)?,
+        sub_norm: optional_vector(file, &format!("{}.weight", part("sub_norm")), n_ff)?,
     })
 }
 

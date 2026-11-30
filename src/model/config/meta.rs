@@ -214,6 +214,7 @@ impl Meta<'_> {
                     | "hy_v3"
                     | "bailingmoe"
                     | "bailingmoe2"
+                    | "afmoe"
                     | "dots1"
                     | "mellum"
             ));
@@ -226,6 +227,7 @@ impl Meta<'_> {
                 .f32("expert_weights_scale")
                 .filter(|&scale| scale != 0.0)
                 .unwrap_or(1.0),
+            weigh_inputs: self.arch == "llama4",
             groups: self.usize("expert_group_count").unwrap_or(0),
             groups_used: self.usize("expert_group_used_count").unwrap_or(0),
         }))

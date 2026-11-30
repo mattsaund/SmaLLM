@@ -13,6 +13,8 @@ mod meta;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 
+use super::embed::Pooling;
+
 pub use arch::ARCHITECTURES;
 use arch::Settings;
 use meta::Meta;
@@ -97,6 +99,9 @@ pub struct Routing {
     pub normalize: bool,
     /// Multiplier on the weights. One for none.
     pub scale: f32,
+    /// The weights multiply what the experts read, not what they put out
+    /// (Llama 4).
+    pub weigh_inputs: bool,
     /// Groups the experts are split into, for routing limited to the best
     /// groups (DeepSeek V3). Zero or one for no groups.
     pub groups: usize,
@@ -384,6 +389,9 @@ pub struct LayerSpec {
     pub kv_source: Option<usize>,
     /// Multiplier on attention scores before the softmax.
     pub attention_scale: f32,
+    /// Feed-forward gates below this many standard deviations over a row's
+    /// mean are dropped (Gemma 3n). Zero for none.
+    pub sparsity: f32,
     /// The layer's own feed-forward activation, when its parameters differ
     /// from layer to layer (Apertus). `None` for the model's.
     pub activation: Option<Activation>,
@@ -413,6 +421,7 @@ impl LayerSpec {
             window: 0,
             kv_source: None,
             attention_scale: 1.0 / (head_dim as f32).sqrt(),
+            sparsity: 0.0,
             activation: None,
             n_ff: 0,
             n_ff_expert: 0,
@@ -504,10 +513,26 @@ pub struct Config {
     /// Queries, keys and values are clamped to this (OLMo 1). Zero for
     /// unclamped.
     pub clamp_qkv: f32,
-    /// Queries grow with the position, for models trained that way.
+    /// Queries grow with the position, for models trained that way. In
+    /// Llama 4 only those of the layers without rotation do.
     pub temperature: Option<Temperature>,
+    /// Windowed layers see the part of the context that is as long as their
+    /// window and that the position falls in, not the last positions
+    /// (Llama 4).
+    pub chunked: bool,
+    /// Queries and keys of rotated layers are normalized, without learned
+    /// gains, after their rotation (Llama 4 Scout).
+    pub unit_qk: bool,
+    /// The model carries several residual streams (Gemma 3n). See
+    /// `forward/altup.rs`.
+    pub altup: bool,
     /// A learned vector per position joins the embeddings (GPT-2).
     pub learned_positions: bool,
+    /// Tokens only attend to earlier ones. Not so in some embedding models,
+    /// which read their whole input at once.
+    pub causal: bool,
+    /// How an embedding or reranking model pools its output.
+    pub pooling: Option<Pooling>,
     /// Attention and the feed-forward network run side by side, and both add
     /// to the hidden state (Phi-2). The network reads what attention reads,
     /// or the hidden state behind a norm of its own (GPT-NeoX).
@@ -569,7 +594,12 @@ impl Config {
             norm_after_rotation: false,
             clamp_qkv: 0.0,
             temperature: None,
+            chunked: false,
+            unit_qk: false,
+            altup: false,
             learned_positions: false,
+            causal: true,
+            pooling: None,
             parallel: false,
             ungated: false,
             halves: false,
@@ -667,7 +697,8 @@ impl Config {
         // The windowed layers of these rotate like their others, unless the
         // file says otherwise. Elsewhere they default to a base of 10000.
         let default_local_base = match arch.as_str() {
-            "gemma2" | "gpt-oss" | "olmo2" | "exaone4" | "cohere2" | "mellum" => rope_base,
+            "gemma2" | "gpt-oss" | "olmo2" | "exaone4" | "cohere2" | "mellum" | "llama4"
+            | "afmoe" | "spark2_5" => rope_base,
             _ => 10000.0,
         };
         let rope_base_local = meta.f32("rope.freq_base_swa").unwrap_or(default_local_base);
@@ -691,6 +722,8 @@ impl Config {
                 .unwrap_or(n_ctx_train),
             yarn: meta.yarn(n_ctx_train),
             routing,
+            causal: meta.bool("attention.causal").unwrap_or(true),
+            pooling: Pooling::of(file, &arch)?,
             ..Config::plain(file, &arch, n_vocab, n_ctx_train, n_embd, layers)
         };
         let settings = Settings {

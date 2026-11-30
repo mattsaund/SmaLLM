@@ -7,6 +7,7 @@ use std::sync::Arc;
 use smallm::Session;
 use smallm::model::{Embedder, Pooling};
 
+use super::embed::{POOLING, pooling};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
     describe, load_model, overflow_options, sampler_config, session_config,
@@ -14,7 +15,7 @@ use super::{
 use crate::args::{self, Args, Spec, value};
 use crate::server::api::Server;
 
-const SPECS: [Spec; 4] = [
+const SPECS: [Spec; 5] = [
     value(
         "host",
         None,
@@ -27,6 +28,7 @@ const SPECS: [Spec; 4] = [
         None,
         "Folder that clients may save the context to and load it from (default: none)",
     ),
+    POOLING,
 ];
 
 fn specs() -> Vec<Spec> {
@@ -46,8 +48,9 @@ pub fn help() -> String {
          Serves the model over HTTP, in the API that OpenAI clients speak:\n\
          /v1/chat/completions, /v1/completions and /v1/models.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\
-         /v1/embeddings, and a reranking model at /v1/rerank. The sampling\n\
-         options set the defaults for requests that do not give their own.\n\n\
+         /v1/embeddings, and so is any model with --pooling. A reranking\n\
+         model is served at /v1/rerank. The sampling options set the\n\
+         defaults for requests that do not give their own.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -82,19 +85,19 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .map_or_else(|_| format!("{host}:{port}"), |address| address.to_string());
     eprintln!("{}", describe(model));
 
-    // An encoder model serves embeddings or scores. Others generate.
-    let server = if model.is_encoder() {
+    // An embedding model serves embeddings or scores. Others generate.
+    let server = if let Some(pooling) = pooling(&args, model)? {
         let threads = args
             .number("threads-batch")?
             .or(args.number("threads")?)
             .unwrap_or(0);
-        let embedder = Embedder::new(model.clone(), threads).map_err(|error| error.to_string())?;
-        let endpoint = match embedder.pooling() {
-            Pooling::Rank => "/v1/rerank",
-            _ => "/v1/embeddings",
-        };
-        eprintln!("an encoder model, served at {endpoint}");
-        Server::for_encoder(embedder, model_id, api_key.clone())
+        let embedder = Embedder::with_pooling(model.clone(), threads, pooling)
+            .map_err(|error| error.to_string())?;
+        match pooling {
+            Pooling::Rank => eprintln!("a reranking model, served at /v1/rerank"),
+            _ => eprintln!("an embedding model, served at /v1/embeddings"),
+        }
+        Server::for_embedder(embedder, model_id, api_key.clone())
     } else {
         let template = chat_template(&args, model)?;
         let mut session = Session::new(model.clone(), session_config(&args)?)

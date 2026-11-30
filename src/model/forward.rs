@@ -40,6 +40,7 @@
 //! most Mamba models have no feed-forward network. `forward/mamba.rs` has
 //! its math.
 
+mod altup;
 mod delta;
 mod inkling;
 mod mamba;
@@ -68,6 +69,7 @@ use super::weights::{
     AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights, Norm,
     PerLayerInputs, PerLayerWeights, Weights,
 };
+use altup::AltupScratch;
 use delta::DeltaScratch;
 use inkling::{Buffers, InklingScratch};
 use mamba::MambaScratch;
@@ -92,8 +94,21 @@ const DEFAULT_BATCH_EXPERTS: usize = 128;
 /// a float per vocabulary entry, half a megabyte for the larger ones.
 const LOGIT_ROWS: usize = 8;
 
-/// Receives the logits after each token: the token's number and the scores.
+/// Receives what is computed for each token: the token's number and its
+/// floats.
 type Each<'e> = &'e mut dyn FnMut(usize, &[f32]);
+
+/// What an evaluation is for.
+enum Want<'e> {
+    /// What later tokens need, and nothing else.
+    State,
+    /// The logits after the last token.
+    Last,
+    /// The logits after every token.
+    Logits(Each<'e>),
+    /// The final hidden state of every token, normalized.
+    Hidden(Each<'e>),
+}
 
 /// Attention over fewer multiply-adds than this runs on the calling thread.
 const INLINE_ATTENTION_WORK: usize = 64 * 1024;
@@ -589,6 +604,7 @@ struct Scratch {
     parallel: Vec<f32>,
     experts: ExpertScratch,
     per_layer: PerLayerScratch,
+    altup: AltupScratch,
     rwkv: RwkvScratch,
     mla: MlaScratch,
     inkling: InklingScratch,
@@ -670,11 +686,17 @@ fn cache_windows(config: &Config) -> Vec<usize> {
 impl Session {
     /// Starts an empty conversation with `model`.
     pub fn new(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
-        if model.is_encoder() {
+        if model.is_encoder() || !model.config().causal {
             return Err(Error::invalid(
                 "this is an embedding or reranking model, which an Embedder runs",
             ));
         }
+        Session::unchecked(model, config)
+    }
+
+    /// Starts a session, also for a model that reads its whole input at
+    /// once. Such an input must fit in one batch.
+    pub(super) fn unchecked(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
         let c = model.config();
         let n_ctx = if config.n_ctx == 0 {
             c.n_ctx_train.min(DEFAULT_CONTEXT)
@@ -774,7 +796,7 @@ impl Session {
         let (mut n_gates, mut n_query_rows) = (0, c.max_q_dim());
         for (weights, spec) in attention {
             let gates = match &weights.gate {
-                Some(_) => spec.n_head,
+                Some(gate) => gate.rows,
                 None => weights.q.rows - spec.q_dim(),
             };
             n_gates = n_gates.max(gates);
@@ -830,6 +852,10 @@ impl Session {
             },
             experts,
             per_layer,
+            altup: match &model.weights().altup {
+                Some(altup) => AltupScratch::new(altup, batch, d, per),
+                None => AltupScratch::default(),
+            },
             rwkv: RwkvScratch::new(c, model.weights(), batch),
             mla: MlaScratch::new(&model, batch),
             inkling: InklingScratch::new(c, batch),
@@ -924,6 +950,11 @@ impl Session {
     /// The model this session runs.
     pub fn model(&self) -> &Arc<Model> {
         &self.model
+    }
+
+    /// Tokens evaluated together at most.
+    pub(super) fn batch(&self) -> usize {
+        self.batch
     }
 
     /// The context window in tokens.
@@ -1039,7 +1070,7 @@ impl Session {
         }
         let replay = self.tokens[resume..len].to_vec();
         self.tokens.truncate(resume);
-        self.run(&replay, false, None);
+        self.run(&replay, Want::State);
     }
 
     /// Removes tokens `keep..keep + discard` from the context and moves the
@@ -1095,7 +1126,7 @@ impl Session {
             let mut rest = self.tokens[..keep].to_vec();
             rest.extend_from_slice(&self.tokens[keep + discard..]);
             self.clear();
-            self.run(&rest, false, None);
+            self.run(&rest, Want::State);
             return;
         }
         // The anchor moves down with the tokens that follow the gap.
@@ -1175,9 +1206,37 @@ impl Session {
     pub fn eval(&mut self, tokens: &[u32]) -> Result<()> {
         self.check(tokens)?;
         if !tokens.is_empty() {
-            self.run(tokens, true, None);
+            self.run(tokens, Want::Last);
         }
         Ok(())
+    }
+
+    /// Evaluates `tokens` and calls `each` with the final hidden state of
+    /// every one, in order, normalized as the output matrix reads it. An
+    /// [`Embedder`](super::Embedder) pools them.
+    pub(super) fn eval_hidden(
+        &mut self,
+        tokens: &[u32],
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        self.check(tokens)?;
+        if !tokens.is_empty() {
+            self.run(tokens, Want::Hidden(&mut each));
+        }
+        Ok(())
+    }
+
+    /// Multiplies the vector `x` by `linear`, on this session's threads.
+    pub(super) fn apply(&mut self, linear: &Linear, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0; linear.rows];
+        let engine = Engine {
+            kernels: self.kernels,
+            pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
+            map: self.model.gguf().mapping(),
+        };
+        let mut targets = [Target::new(linear, &mut out)];
+        engine.multiply(&mut self.scratch.acts, x, linear.matrix.cols, &mut targets);
+        out
     }
 
     /// Like [`eval`](Self::eval), and calls `each` with the logits after
@@ -1186,7 +1245,7 @@ impl Session {
     pub fn eval_each(&mut self, tokens: &[u32], mut each: impl FnMut(usize, &[f32])) -> Result<()> {
         self.check(tokens)?;
         if !tokens.is_empty() {
-            self.run(tokens, true, Some(&mut each));
+            self.run(tokens, Want::Logits(&mut each));
         }
         Ok(())
     }
@@ -1214,7 +1273,7 @@ impl Session {
             return Err(Error::invalid("too many tokens for one batch of rows"));
         }
         if !tokens.is_empty() {
-            self.run(tokens, true, Some(&mut |_, _| {}));
+            self.run(tokens, Want::Logits(&mut |_, _| {}));
         }
         Ok(())
     }
@@ -1244,10 +1303,8 @@ impl Session {
         Ok(())
     }
 
-    /// Evaluates `tokens` in batches. The logits after the last token are
-    /// computed when `want_logits` is set, and those after every token when
-    /// there is an `each` to receive them.
-    fn run(&mut self, tokens: &[u32], want_logits: bool, mut each: Option<Each<'_>>) {
+    /// Evaluates `tokens` in batches.
+    fn run(&mut self, tokens: &[u32], mut want: Want<'_>) {
         // A recurrent state is saved just before the last token of a
         // prompt, where a later prompt is likely to go back to (see
         // `recurrent.rs`). Single generated tokens are not worth a copy.
@@ -1263,13 +1320,18 @@ impl Session {
                 left => &head[done..done + left.min(self.batch)],
             };
             let final_batch = done + batch.len() == tokens.len();
-            match &mut each {
+            match &mut want {
                 // The numbers of the tokens are those of the whole call.
-                Some(each) => {
+                Want::Logits(each) => {
                     let mut numbered = |index: usize, logits: &[f32]| each(done + index, logits);
-                    self.forward(batch, true, Some(&mut numbered));
+                    self.forward(batch, Want::Logits(&mut numbered));
                 }
-                None => self.forward(batch, want_logits && final_batch, None),
+                Want::Hidden(each) => {
+                    let mut numbered = |index: usize, hidden: &[f32]| each(done + index, hidden);
+                    self.forward(batch, Want::Hidden(&mut numbered));
+                }
+                Want::Last if final_batch => self.forward(batch, Want::Last),
+                Want::Last | Want::State => self.forward(batch, Want::State),
             }
             self.release_cache();
             done += batch.len();
@@ -1282,9 +1344,8 @@ impl Session {
         self.recurrent.saved()
     }
 
-    /// Runs one batch through the model, for the logits after its last token
-    /// or for those after every token.
-    fn forward(&mut self, tokens: &[u32], want_logits: bool, each: Option<Each<'_>>) {
+    /// Runs one batch through the model.
+    fn forward(&mut self, tokens: &[u32], want: Want<'_>) {
         let Session {
             model,
             kernels,
@@ -1326,6 +1387,7 @@ impl Session {
             parallel,
             experts,
             per_layer,
+            altup: altup_scratch,
             rwkv: rwkv_scratch,
             mla: mla_scratch,
             inkling: inkling_scratch,
@@ -1334,11 +1396,11 @@ impl Session {
         } = scratch;
 
         let count = tokens.len();
-        // The rows whose logits are wanted are the last ones of the batch.
-        let wanted = match (&each, want_logits) {
-            (Some(_), _) => 0..count,
-            (None, true) => count - 1..count,
-            (None, false) => count..count,
+        // The rows whose output is wanted are the last ones of the batch.
+        let wanted = match want {
+            Want::Logits(_) | Want::Hidden(_) => 0..count,
+            Want::Last => count - 1..count,
+            Want::State => count..count,
         };
         let first_position = kv.len();
         let (d, eps) = (config.n_embd, config.norm_eps);
@@ -1394,7 +1456,21 @@ impl Session {
         }
 
         let state_end = *state_end;
-        for (index, (layer, spec)) in weights.layers.iter().zip(&config.layers).enumerate() {
+        // So do Gemma 3n's, which are kept in the usual place.
+        let mut blocks = &weights.layers[..];
+        if let Some(altup) = &weights.altup {
+            blocks = &[];
+            let buffers = altup::Buffers {
+                h: &mut *h,
+                attention: &mut *attention,
+                gate: &mut *gate,
+                up: &mut *up,
+                per_layer: &*per_layer,
+            };
+            let rows = wanted.clone();
+            pass.altup(altup, x, altup_scratch, buffers, state_end, rows);
+        }
+        for (index, (layer, spec)) in blocks.iter().zip(&config.layers).enumerate() {
             // Before the last block that keeps state, every row matters.
             // From it on, only the rows whose logits are wanted do, though
             // that block still stores its state for every token.
@@ -1537,10 +1613,17 @@ impl Session {
         pass.recurrent.advance(first_position + count);
         history.extend_from_slice(tokens);
 
-        match each {
-            None if want_logits => pass.logits(x, h, wanted, logits),
-            None => {}
-            Some(each) => {
+        match want {
+            Want::State => {}
+            Want::Last => pass.logits(x, h, wanted, logits),
+            Want::Hidden(each) => {
+                for (row, hidden) in x.chunks_exact(d).take(count).enumerate() {
+                    let out = &mut h[..d];
+                    normalize(kernels, config, hidden, &weights.output_norm, out);
+                    each(row, out);
+                }
+            }
+            Want::Logits(each) => {
                 let n_vocab = config.n_vocab;
                 logit_rows.resize(LOGIT_ROWS * n_vocab, 0.0);
                 for start in wanted.step_by(LOGIT_ROWS) {
@@ -1660,7 +1743,7 @@ impl Pass<'_> {
         let (count, n_active) = (self.count, run.active.len());
         // One gate per head, or per output from the query projection.
         let n_gates = match &w.gate {
-            Some(_) => spec.n_head,
+            Some(gate) => gate.rows,
             None => w.q.rows - q_dim,
         };
         let q = &mut s.q[..n_active * w.q.rows];
@@ -1732,7 +1815,8 @@ impl Pass<'_> {
         }
         for (row, token) in q.chunks_exact_mut(q_dim).zip(run.active.clone()) {
             prepare(row, &w.q_norm, rope.row(run.index, token));
-            if let Some(temperature) = &config.temperature {
+            let still = !config.chunked || spec.rope_dims == 0;
+            if let Some(temperature) = config.temperature.filter(|_| still) {
                 let scale = temperature.at(self.first_position + token);
                 row.iter_mut().for_each(|value| *value *= scale);
             }
@@ -1747,7 +1831,12 @@ impl Pass<'_> {
         let query = Query {
             q,
             first_position: self.first_position + run.active.start,
+            total: match config.causal {
+                true => None,
+                false => Some(self.first_position + count),
+            },
             window: spec.window,
+            chunked: config.chunked,
             softcap: config.attention_softcap,
             sinks: w.sinks.as_deref(),
             bias: None,
@@ -1768,6 +1857,11 @@ impl Pass<'_> {
                     let scale = 1.0 / (1.0 + (-gate).exp());
                     head.iter_mut().for_each(|value| *value *= scale);
                 }
+            }
+        }
+        if let Some(gain) = &w.sub_norm {
+            for row in out.chunks_exact_mut(q_dim) {
+                rms_norm_in_place(kernels, row, gain, eps);
             }
         }
         self.multiply(
@@ -1850,10 +1944,20 @@ impl Pass<'_> {
                 up.fill(1.0);
             }
         }
+        if spec.sparsity > 0.0 {
+            for row in gate.chunks_exact_mut(n_ff) {
+                altup::sparsify(row, spec.sparsity);
+            }
+        }
         self.lap(Phase::FeedForwardUp);
         let activation = spec.activation.unwrap_or(self.config.activation);
         let (kernels, pool) = (self.engine.kernels, self.engine.pool);
         apply_gate(kernels, pool, activation, gate, up);
+        if let Some(gain) = &w.sub_norm {
+            for row in gate.chunks_exact_mut(n_ff) {
+                rms_norm_in_place(kernels, row, gain, self.config.norm_eps);
+            }
+        }
         self.lap(Phase::Activation);
         self.multiply(gate, n_ff, &mut [Target::new(&w.down, h)]);
         self.lap(Phase::FeedForwardDown);
@@ -1928,8 +2032,12 @@ impl Pass<'_> {
             }
         }
         let inputs = &mut s.inputs[..total * d];
-        for (input, &(row, _)) in inputs.chunks_exact_mut(d).zip(&s.pairs) {
-            input.copy_from_slice(&h[row * d..(row + 1) * d]);
+        for (input, (row, weight)) in inputs.chunks_exact_mut(d).zip(&mut s.pairs) {
+            input.copy_from_slice(&h[*row * d..(*row + 1) * d]);
+            if routing.weigh_inputs {
+                input.iter_mut().for_each(|value| *value *= *weight);
+                *weight = 1.0;
+            }
         }
 
         // Every expert's gate and up projections in one multiply. Without
@@ -2359,9 +2467,14 @@ struct Query<'a> {
     q: &'a [f32],
     /// Context position of the first row.
     first_position: usize,
-    /// How many positions a token may look back, itself included. Zero for
-    /// no limit.
+    /// The length of the whole input, when tokens also attend to later ones
+    /// (embedding models).
+    total: Option<usize>,
+    /// How many positions a token may look back, itself included, or both
+    /// ways. Zero for no limit.
     window: usize,
+    /// A window is the part of the context that the position falls in.
+    chunked: bool,
     /// Soft cap on the scores, `cap * tanh(score / cap)`. Zero for none.
     softcap: f32,
     /// Each query head's sink score, when the model has them.
@@ -2437,12 +2550,17 @@ fn attend(
     let unit = |index: usize, slot: usize| {
         let (token, kv_head) = (index / n_kv, index % n_kv);
         let position = query.first_position + token;
-        let first = if query.window > 0 {
-            (position + 1).saturating_sub(query.window)
-        } else {
-            0
+        let (first, end) = match (query.total, query.window) {
+            (None, 0) => (0, position + 1),
+            (None, window) if query.chunked => (position / window * window, position + 1),
+            (None, window) => ((position + 1).saturating_sub(window), position + 1),
+            (Some(total), 0) => (0, total),
+            // Half the window on each side.
+            (Some(total), window) => (
+                position.saturating_sub(window / 2),
+                (position + window / 2 + 1).min(total),
+            ),
         };
-        let end = position + 1;
         let visible = end - first;
         // Each head's scores, with room for its sink at the end.
         let stride = visible + usize::from(query.sinks.is_some());

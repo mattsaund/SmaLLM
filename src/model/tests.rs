@@ -14,7 +14,7 @@ use crate::tensor::TensorType;
 use crate::testing::{Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 41] = [
+const ARCHS: [&str; 46] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -56,6 +56,11 @@ const ARCHS: [&str; 41] = [
     "qwen35",
     "qwen35moe",
     "qwen3next",
+    "llama4",
+    "afmoe",
+    "spark2_5",
+    "bitnet",
+    "gemma3n",
 ];
 
 const QUANT_TYPES: [TensorType; 25] = [
@@ -340,6 +345,10 @@ mod oracle {
                 .collect(),
             None => up.iter().map(|u| activate(*u, 1.0, activation)).collect(),
         };
+        let mixed = match &w.sub_norm {
+            Some(gain) => rms_norm(&mixed, Some(gain), model.config().norm_eps),
+            None => mixed,
+        };
         add(apply(model, &w.down, &mixed), 2)
     }
 
@@ -398,15 +407,21 @@ mod oracle {
                 gate: w.gate.map(|gate| gate.expert(expert)),
                 up: w.up.expert(expert),
                 down: w.down.expert(expert),
+                sub_norm: None,
             };
             let biases = w
                 .biases
                 .as_ref()
                 .map(|matrices| matrices.each_ref().map(|m| row_of(model, m, expert)));
-            let result = feed_forward_biased(model, &dense, h, biases, c.activation);
+            let (inner, outer) = match routing.weigh_inputs {
+                true => (weight, 1.0),
+                false => (1.0, weight),
+            };
+            let h: Vec<f64> = h.iter().map(|value| value * inner).collect();
+            let result = feed_forward_biased(model, &dense, &h, biases, c.activation);
             out.iter_mut()
                 .zip(result)
-                .for_each(|(o, r)| *o += weight * r);
+                .for_each(|(o, r)| *o += outer * r);
         }
         if let Some((shared, gate)) = &w.shared {
             let g = gate
@@ -426,6 +441,132 @@ mod oracle {
 
     /// Each layer's keys and values for every position, once computed.
     type Caches = [Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)>];
+
+    /// Gemma 3n's blocks, on the embeddings `x`: the merged streams.
+    fn streams(
+        model: &Model,
+        w: &Altup,
+        x: &[Vec<f64>],
+        per_layer: &[Vec<f64>],
+        caches: &mut Caches,
+    ) -> Vec<Vec<f64>> {
+        let (c, eps) = (model.config(), model.config().norm_eps);
+        let (n, per) = (w.streams(), c.per_layer_embd);
+        let length = |row: &[f64]| row.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let as_long_as = |row: Vec<f64>, like: &[f64]| -> Vec<f64> {
+            let scale = length(like) / length(&row);
+            row.iter().map(|v| v * scale).collect()
+        };
+        let route = |layer: &AltupLayer, row: &[f64]| -> Vec<f64> {
+            let normed = rms_norm(row, Some(&layer.router_norm), eps);
+            let scaled: Vec<f64> = normed.iter().map(|v| v / c.n_embd as f64).collect();
+            apply(model, &layer.router, &scaled)
+                .iter()
+                .map(|v| v.tanh())
+                .collect()
+        };
+        // streams[stream][position]
+        let mut streams = vec![x.to_vec()];
+        for linear in &w.proj {
+            let project = |row: &Vec<f64>| as_long_as(apply(model, linear, row), row);
+            streams.push(x.iter().map(project).collect());
+        }
+        for (index, (layer, extra)) in model.weights().layers.iter().zip(&w.layers).enumerate() {
+            let mut predictions = streams.clone();
+            for position in 0..x.len() {
+                let modes = route(extra, &streams[0][position]);
+                let coefs = apply(model, &extra.predict, &modes);
+                for stream in 0..n {
+                    for other in 0..n {
+                        let coef = coefs[stream * n + other];
+                        let from: Vec<f64> =
+                            streams[other][position].iter().map(|v| v * coef).collect();
+                        add(&mut predictions[stream][position], &from);
+                    }
+                }
+            }
+            let attn_norm = layer.attn_norm.as_ref().unwrap();
+            let inputs: Vec<Vec<f64>> = predictions[0]
+                .iter()
+                .map(|row| norm(row, attn_norm, c))
+                .collect();
+            let MixerWeights::Attention(weights) = &layer.mixer else {
+                panic!("an attention block");
+            };
+            let attended = attention(model, index, weights, &inputs, caches);
+            for position in 0..x.len() {
+                let mut block = predictions[0][position].clone();
+                let update = rms_norm(&attended[position], layer.attn_post_norm.as_deref(), eps);
+                add(&mut block, &update);
+                let low = apply(model, &extra.laurel_l, &inputs[position]);
+                let up = apply(model, &extra.laurel_r, &low);
+                add(&mut block, &rms_norm(&up, Some(&extra.laurel_norm), eps));
+                add(&mut block, &inputs[position]);
+                block.iter_mut().for_each(|v| *v /= 2f64.sqrt());
+
+                let h = norm(&block, layer.ffn_norm.as_ref().unwrap(), c);
+                let FeedForward::Dense(dense) = &layer.ffn else {
+                    panic!("a gated network");
+                };
+                let mut gate = apply(model, dense.gate.as_ref().unwrap(), &h);
+                let spread = c.layers[index].sparsity as f64;
+                if spread > 0.0 {
+                    let count = gate.len() as f64;
+                    let mean = gate.iter().sum::<f64>() / count;
+                    let squares: f64 = gate.iter().map(|g| (g - mean).powi(2)).sum();
+                    let bar = mean + spread * (squares / (count - 1.0)).sqrt();
+                    gate.iter_mut().for_each(|g| *g = (*g - bar).max(0.0));
+                }
+                let mixed: Vec<f64> = gate
+                    .iter()
+                    .zip(apply(model, &dense.up, &h))
+                    .map(|(g, u)| activate(*g, u, Activation::Gelu))
+                    .collect();
+                let update = apply(model, &dense.down, &mixed);
+                add(
+                    &mut block,
+                    &rms_norm(&update, layer.ffn_post_norm.as_deref(), eps),
+                );
+
+                let coefs = apply(model, &extra.correct, &route(extra, &block));
+                let old = predictions[0][position].clone();
+                for stream in 0..n {
+                    let predicted = &predictions[stream][position];
+                    streams[stream][position] = predicted
+                        .iter()
+                        .zip(block.iter().zip(&old))
+                        .map(|(p, (new, old))| p + (new - old) * (coefs[stream] + 1.0))
+                        .collect();
+                }
+                let plw = layer.per_layer.as_ref().unwrap();
+                let scaled: Vec<f64> = streams[0][position]
+                    .iter()
+                    .zip(&extra.correct_scale)
+                    .map(|(v, s)| v * *s as f64)
+                    .collect();
+                let gated: Vec<f64> = apply(model, &plw.gate, &scaled)
+                    .iter()
+                    .zip(&per_layer[position][index * per..(index + 1) * per])
+                    .map(|(g, input)| activate(*g, *input, Activation::Gelu))
+                    .collect();
+                let update = apply(model, &plw.proj, &gated);
+                let update = rms_norm(&update, Some(&plw.post_norm), eps);
+                for stream in &mut streams[1..] {
+                    add(&mut stream[position], &update);
+                }
+            }
+        }
+        (0..x.len())
+            .map(|position| {
+                let mut merged = streams[0][position].clone();
+                for (linear, stream) in w.unembed.iter().zip(&streams[1..]) {
+                    let back = apply(model, linear, &stream[position]);
+                    add(&mut merged, &as_long_as(back, &streams[0][position]));
+                }
+                merged.iter().map(|v| v / n as f64).collect()
+            })
+            .collect()
+    }
 
     /// A gated delta net over every position, from scratch: the matrix of
     /// every head, with keys along its columns.
@@ -589,22 +730,29 @@ mod oracle {
                     (both, Vec::new())
                 };
                 let mut q = prepare(queries, &a.q_norm, position);
-                if let Some(temperature) = &c.temperature {
+                let still = !c.chunked || spec.rope_dims == 0;
+                if let Some(temperature) = c.temperature.filter(|_| still) {
                     let steps =
                         (position as f64 + temperature.offset as f64) / temperature.floor as f64;
                     let scale = 1.0 + temperature.scale as f64 * (1.0 + steps.floor()).ln();
                     q.iter_mut().for_each(|value| *value *= scale);
                 }
-                let first = match spec.window {
-                    0 => 0,
-                    window => (position + 1).saturating_sub(window),
+                let (first, end) = match (c.causal, spec.window) {
+                    (true, 0) => (0, position + 1),
+                    (true, window) if c.chunked => (position / window * window, position + 1),
+                    (true, window) => ((position + 1).saturating_sub(window), position + 1),
+                    (false, 0) => (0, inputs.len()),
+                    (false, window) => (
+                        position.saturating_sub(window / 2),
+                        (position + window / 2 + 1).min(inputs.len()),
+                    ),
                 };
                 let gates = a.gate.as_ref().map(|gate| apply(model, gate, h));
                 let mut attended = vec![0.0f64; spec.q_dim()];
                 for head in 0..spec.n_head {
                     let kv_head = head / group * hd;
                     let q = &q[head * hd..(head + 1) * hd];
-                    let scores: Vec<f64> = (first..=position)
+                    let scores: Vec<f64> = (first..end)
                         .map(|j| {
                             let k = &keys[j][kv_head..kv_head + hd];
                             let score = q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>()
@@ -626,6 +774,7 @@ mod oracle {
                     let total: f64 = scores.iter().chain(&sink).map(|s| (s - max).exp()).sum();
                     let gate = gates
                         .as_ref()
+                        .filter(|gates| gates.len() == spec.n_head)
                         .map_or(1.0, |g| 1.0 / (1.0 + (-g[head]).exp()));
                     for (offset, score) in scores.iter().enumerate() {
                         let weight = (score - max).exp() / total * gate;
@@ -635,8 +784,12 @@ mod oracle {
                         }
                     }
                 }
-                for (value, gate) in attended.iter_mut().zip(&own_gates) {
+                let each = gates.filter(|gates| gates.len() == spec.q_dim());
+                for (value, gate) in attended.iter_mut().zip(&each.unwrap_or(own_gates)) {
                     *value /= 1.0 + (-gate).exp();
+                }
+                if let Some(gain) = &a.sub_norm {
+                    attended = rms_norm(&attended, Some(gain), c.norm_eps);
                 }
                 apply(model, &a.out, &attended)
             })
@@ -1228,6 +1381,52 @@ mod oracle {
             return rwkv_logits(model, tokens);
         }
         let (c, w) = (model.config(), model.weights());
+        let states = states(model, tokens);
+        let last = states.last().expect("at least one token");
+        let mut logits = apply(model, &w.output, last);
+        logits
+            .iter_mut()
+            .for_each(|logit| *logit /= c.logit_scale as f64);
+        if c.logit_softcap > 0.0 {
+            let cap = c.logit_softcap as f64;
+            logits
+                .iter_mut()
+                .for_each(|logit| *logit = cap * (*logit / cap).tanh());
+        }
+        logits
+    }
+
+    /// What an embedding model makes of `tokens`.
+    pub fn embedding(model: &Model, tokens: &[u32], pooling: Pooling) -> Vec<f64> {
+        let states = states(model, tokens);
+        let n = states.len();
+        let mut pooled = match pooling {
+            Pooling::Mean => {
+                let mut sum = vec![0.0; model.config().n_embd];
+                states.iter().for_each(|state| add(&mut sum, state));
+                sum.iter().map(|value| value / n as f64).collect()
+            }
+            Pooling::Cls => states[0].clone(),
+            Pooling::Last | Pooling::Rank => states[n - 1].clone(),
+        };
+        let head = &model.weights().head;
+        if let (Pooling::Rank, Some(classifier)) = (pooling, &head.classifier) {
+            let scores = apply(model, classifier, &pooled);
+            let sum: f64 = scores.iter().map(|score| score.exp()).sum();
+            return match scores.len() {
+                1 => scores,
+                _ => scores.iter().map(|score| score.exp() / sum).collect(),
+            };
+        }
+        for linear in &head.dense {
+            pooled = apply(model, linear, &pooled);
+        }
+        pooled
+    }
+
+    /// The final hidden state of every token, normalized.
+    fn states(model: &Model, tokens: &[u32]) -> Vec<Vec<f64>> {
+        let (c, w) = (model.config(), model.weights());
         let eps = c.norm_eps;
         let mut x: Vec<Vec<f64>> = tokens
             .iter()
@@ -1275,6 +1474,10 @@ mod oracle {
         };
 
         let mut caches = vec![None; c.n_layer];
+        if let Some(altup) = &w.altup {
+            let x = streams(model, altup, &x, &per_layer, &mut caches);
+            return x.iter().map(|row| norm(row, &w.output_norm, c)).collect();
+        }
         for (index, layer) in w.layers.iter().enumerate() {
             let inputs: Vec<Vec<f64>> = x
                 .iter()
@@ -1358,18 +1561,7 @@ mod oracle {
             }
         }
 
-        let last = norm(x.last().expect("at least one token"), &w.output_norm, c);
-        let mut logits = apply(model, &w.output, &last);
-        logits
-            .iter_mut()
-            .for_each(|logit| *logit /= c.logit_scale as f64);
-        if c.logit_softcap > 0.0 {
-            let cap = c.logit_softcap as f64;
-            logits
-                .iter_mut()
-                .for_each(|logit| *logit = cap * (*logit / cap).tanh());
-        }
-        logits
+        x.iter().map(|row| norm(row, &w.output_norm, c)).collect()
     }
 }
 
@@ -2628,4 +2820,86 @@ fn saved_contexts_are_checked() {
     let mut plain = Session::new(Arc::clone(&model), exact).unwrap();
     let error = plain.restore(&mut &b"GGUF and more text"[..]).unwrap_err();
     assert!(error.to_string().contains("not a saved context"));
+}
+
+#[test]
+fn decoders_embed_like_the_oracle() {
+    let mut specs = Vec::new();
+    for arch in ["llama", "qwen3", "qwen35", "gemma-embedding"] {
+        let mut spec = TinyModel::new(arch, TensorType::F32);
+        spec.pooling = 3;
+        specs.push(spec);
+    }
+    for spec in specs {
+        let model = load(&spec);
+        for pooling in [Pooling::Mean, Pooling::Cls, Pooling::Last] {
+            let mut embedder = Embedder::with_pooling(Arc::clone(&model), 2, pooling).unwrap();
+            // The second input reuses what the first left behind.
+            for tokens in [&LONG_PROMPT[..], &PROMPT[..]] {
+                let got = embedder.embed(tokens).unwrap();
+                let expected = oracle::embedding(&model, tokens, pooling);
+                let error = relative_error(&got, &expected);
+                assert!(error < 5e-4, "{} {pooling:?}: error {error}", spec.arch);
+            }
+        }
+        assert!(
+            Embedder::new(Arc::clone(&model), 1)
+                .unwrap()
+                .embed(&[])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_reranker_scores_with_its_classifier() {
+    for classes in [1, 2] {
+        let mut spec = TinyModel::new("qwen3", TensorType::F32);
+        spec.classes = classes;
+        let model = load(&spec);
+        // A classifier makes a reranker, unless the file says otherwise.
+        assert_eq!(model.pooling(), Some(Pooling::Rank));
+        let mut embedder = Embedder::new(Arc::clone(&model), 1).unwrap();
+        let got = embedder.embed(&PROMPT).unwrap();
+        let expected = oracle::embedding(&model, &PROMPT, Pooling::Rank);
+        assert!(relative_error(&got, &expected) < 2e-4);
+    }
+    // Without one there is nothing to rank with.
+    let model = load(&TinyModel::new("qwen3", TensorType::F32));
+    assert_eq!(model.pooling(), None);
+    assert!(Embedder::new(Arc::clone(&model), 1).is_err());
+    assert!(Embedder::with_pooling(Arc::clone(&model), 1, Pooling::Rank).is_err());
+}
+
+#[test]
+fn a_model_that_reads_both_ways_grows_its_batch() {
+    let model = load(&TinyModel::new("gemma-embedding", TensorType::F32));
+    assert!(Session::new(Arc::clone(&model), SessionConfig::default()).is_err());
+    let mut embedder = Embedder::new(Arc::clone(&model), 2).unwrap();
+    // The model was trained for 512 tokens, and reads no more.
+    let tokens: Vec<u32> = (0..512u32).map(|i| 3 + (i * 7) % 37).collect();
+    let got = embedder.embed(&tokens).unwrap();
+    let expected = oracle::embedding(&model, &tokens, Pooling::Mean);
+    assert!(relative_error(&got, &expected) < 5e-4);
+    let longer: Vec<u32> = (0..513u32).map(|i| 3 + i % 37).collect();
+    assert!(embedder.embed(&longer).is_err());
+}
+
+#[test]
+fn a_chunked_window_is_a_part_of_the_context() {
+    // Llama 4's are 8192 positions long, too long to fill here.
+    let spec = TinyModel::new("llama4", TensorType::F32);
+    let mut model = Model::from_bytes(spec.build()).unwrap();
+    assert!(model.config.chunked && model.config.unit_qk);
+    for layer in &mut model.config.layers {
+        if layer.window > 0 {
+            layer.window = 5;
+        }
+    }
+    let model = Arc::new(model);
+    let expected = oracle::logits(&model, &LONG_PROMPT);
+    for (threads, batch) in [(1, 1), (2, 7), (3, 32)] {
+        let got = logits(&model, &LONG_PROMPT, threads, batch);
+        assert!(relative_error(&got, &expected) < 2e-4);
+    }
 }

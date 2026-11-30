@@ -18,8 +18,6 @@
 //! BERT adds learned position embeddings to its input. nomic-bert rotates
 //! queries and keys instead.
 
-use std::sync::Arc;
-
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use crate::kernels::{self, Kernels};
@@ -28,24 +26,12 @@ use crate::threads::{ThreadPool, default_batch_threads};
 
 use super::Model;
 use super::config::{Activation, Config, LayerSpec};
+use super::embed::Pooling;
 use super::matmul::{ActScratch, Engine, Target};
 use super::weights::{Linear, Matrix, matrix, vector, whole};
 
 /// Encoder architectures, as named in `general.architecture`.
 pub const ENCODERS: [&str; 2] = ["bert", "nomic-bert"];
-
-/// How the token outputs become one result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pooling {
-    /// The average of every token's output.
-    Mean,
-    /// The output of the first token, `[CLS]`.
-    Cls,
-    /// The output of the last token.
-    Last,
-    /// The first token's output through a classifier: a reranker's score.
-    Rank,
-}
 
 /// The activation of a reranker's classifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,17 +133,8 @@ impl Encoder {
         if file.get_bool(&key("attention.causal")) == Some(true) {
             return Err(Error::unsupported("encoder models with causal attention"));
         }
-        // A file that does not say how to pool, and carries a classifier,
-        // is a reranker. llama.cpp needs `--reranking` to know that.
-        let has_classifier = file.tensor("cls.output.weight").is_some();
-        let pooling = match file.get_usize(&key("pooling_type")) {
-            Some(2) => Pooling::Cls,
-            Some(3) => Pooling::Last,
-            Some(4) => Pooling::Rank,
-            None if has_classifier => Pooling::Rank,
-            // None and mean both average here: one vector per text.
-            _ => Pooling::Mean,
-        };
+        // None and mean both average here: one vector per text.
+        let pooling = Pooling::of(file, arch)?.unwrap_or(Pooling::Mean);
         let classifier_activation = match file.get_str(&key("classifier.activation")) {
             None | Some("tanh") => ClassifierActivation::Tanh,
             Some("gelu") => ClassifierActivation::Gelu,
@@ -302,27 +279,19 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (ROOT_2_OVER_PI * x * (1.0 + 0.044_715 * x * x)).tanh())
 }
 
-/// Runs an encoder model.
-///
-/// Holds a thread pool and nothing else between calls, so it costs a few
-/// threads when idle. One input is read at a time.
-pub struct Embedder {
-    model: Arc<Model>,
+/// Runs an encoder model. Holds a thread pool and nothing else between
+/// calls. One input is read at a time.
+pub(super) struct Runner {
     kernels: &'static Kernels,
     pool: ThreadPool,
     acts: ActScratch,
 }
 
-impl Embedder {
-    /// Prepares to run `model`, which must be an encoder, on `threads`
-    /// threads. Zero picks one per physical core: reading a whole input at
-    /// once is the arithmetic work every core helps with.
-    pub fn new(model: Arc<Model>, threads: usize) -> Result<Embedder> {
-        if model.encoder().is_none() {
-            return Err(Error::invalid(
-                "this is not an embedding or reranking model",
-            ));
-        }
+impl Runner {
+    /// Prepares to run on `threads` threads. Zero picks one per physical
+    /// core: reading a whole input at once is the arithmetic work every core
+    /// helps with.
+    pub fn new(threads: usize) -> Result<Runner> {
         let threads = if threads == 0 {
             default_batch_threads()
         } else {
@@ -331,37 +300,18 @@ impl Embedder {
         if threads > 4096 {
             return Err(Error::invalid("thread count out of range"));
         }
-        Ok(Embedder {
-            model,
+        Ok(Runner {
             kernels: kernels::best(),
             pool: ThreadPool::new(threads),
             acts: ActScratch::default(),
         })
     }
 
-    /// The model this runs.
-    pub fn model(&self) -> &Arc<Model> {
-        &self.model
-    }
-
-    /// How the model pools its output.
-    pub fn pooling(&self) -> Pooling {
-        self.encoder().pooling
-    }
-
-    fn encoder(&self) -> &Encoder {
-        self.model.encoder().expect("checked when made")
-    }
-
-    /// The pooled output for `tokens`: an embedding, or a reranker's
-    /// scores. Embeddings are not normalized. See [`normalize`].
-    pub fn embed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let model = Arc::clone(&self.model);
-        let (config, encoder) = (model.config(), model.encoder().expect("checked when made"));
+    /// The pooled output of `model`, an encoder, for `tokens`, which are not
+    /// empty.
+    pub fn embed(&mut self, model: &Model, tokens: &[u32]) -> Result<Vec<f32>> {
+        let (config, encoder) = (model.config(), model.encoder().expect("an encoder"));
         let (d, n) = (config.n_embd, tokens.len());
-        if n == 0 {
-            return Err(Error::invalid("the input is empty"));
-        }
         if let Some(limit) = encoder.max_tokens() {
             if n > limit {
                 return Err(Error::invalid(format!(
@@ -609,18 +559,5 @@ fn rotate_halves(head: &mut [f32], table: &[f32]) {
         let (x0, x1) = (*a, *b);
         *a = x0 * angle[0] - x1 * angle[1];
         *b = x0 * angle[1] + x1 * angle[0];
-    }
-}
-
-/// Scales `vector` to length one, as embeddings are compared.
-pub fn normalize(vector: &mut [f32]) {
-    let norm = vector
-        .iter()
-        .map(|v| (*v as f64).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    if norm > 0.0 {
-        let scale = (1.0 / norm) as f32;
-        vector.iter_mut().for_each(|v| *v *= scale);
     }
 }

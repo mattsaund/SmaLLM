@@ -219,6 +219,10 @@ pub(crate) struct TinyModel {
     pub conv_kernel: usize,
     /// Gates each attention head's output (LFM3).
     pub head_gate: bool,
+    /// Gates every element of the attention output (AFMoE).
+    pub output_gate: bool,
+    /// Norms of what the output and down projections read (BitNet).
+    pub sub_norms: bool,
     /// The last layers that read earlier layers' caches (Gemma 4).
     pub shared_kv: usize,
     /// Width of each layer's per-layer input (Gemma 4). Zero for none.
@@ -300,6 +304,11 @@ pub(crate) struct TinyModel {
     pub clamp: f32,
     /// Queries that grow with the position (Mistral 3). Zero for none.
     pub temperature: f32,
+    /// GGUF's code for how an embedding model pools its output. Zero for
+    /// none.
+    pub pooling: u32,
+    /// Widths of the scores of a reranker. Zero for none.
+    pub classes: usize,
     /// Heads of the gated delta nets that three of four layers are, with
     /// half as many key heads. Zero for models without them. The attention
     /// of the other layers has a gate for every output (Qwen3.5).
@@ -342,10 +351,22 @@ impl TinyModel {
                     | "exaone4"
                     | "hunyuan-dense"
                     | "apertus"
+                    | "gemma-embedding"
+                    | "afmoe"
+                    | "gemma3n"
             ),
             post_norm: matches!(
                 arch,
-                "gemma2" | "gemma3" | "gemma4" | "lfm3" | "olmo2" | "exaone4" | "glm4"
+                "gemma2"
+                    | "gemma3"
+                    | "gemma4"
+                    | "lfm3"
+                    | "olmo2"
+                    | "exaone4"
+                    | "glm4"
+                    | "gemma-embedding"
+                    | "afmoe"
+                    | "gemma3n"
             ),
             bias: matches!(
                 arch,
@@ -357,7 +378,9 @@ impl TinyModel {
             rope_dims: 0,
             key_length: 0,
             conv_kernel: 0,
-            head_gate: false,
+            head_gate: arch == "spark2_5",
+            output_gate: arch == "afmoe",
+            sub_norms: arch == "bitnet",
             shared_kv: 0,
             per_layer: 0,
             values_from_keys: false,
@@ -403,6 +426,8 @@ impl TinyModel {
             positions: arch == "gpt2",
             clamp: if arch == "olmo" { 0.4 } else { 0.0 },
             temperature: if arch == "mistral3" { 0.3 } else { 0.0 },
+            pooling: 0,
+            classes: 0,
             delta_heads: 0,
             ssm_state: 0,
             ssm_groups: 1,
@@ -419,6 +444,8 @@ impl TinyModel {
                 | "gpt-oss"
                 | "qwen35moe"
                 | "qwen3next"
+                | "llama4"
+                | "afmoe"
         ) {
             model.experts = 4;
             model.experts_used = 2;
@@ -480,9 +507,16 @@ impl TinyModel {
             }
             // Three of four layers are windowed. In Cohere 2 only those
             // rotate, in OLMo 3 only the others are stretched.
-            "cohere2" | "olmo2" => {
+            "cohere2" | "olmo2" | "afmoe" | "spark2_5" => {
                 model.n_layer = 4;
                 model.window = 3;
+                model.shared_expert = model.experts > 0;
+                model.shared_gate = false;
+            }
+            "llama4" => {
+                model.n_layer = 4;
+                model.shared_expert = true;
+                model.shared_gate = false;
             }
             // Every other layer of Gemma 2 and gpt-oss is windowed.
             "gemma2" | "gpt-oss" => {
@@ -491,6 +525,11 @@ impl TinyModel {
             }
             // Every fourth layer is left unrotated.
             "smollm3" => model.n_layer = 4,
+            "gemma-embedding" => {
+                model.n_layer = 7;
+                model.window = 4;
+                model.pooling = 1;
+            }
             "lfm3" => {
                 model.n_layer = 6;
                 model.conv_kernel = 4;
@@ -498,6 +537,12 @@ impl TinyModel {
                 model.key_length = 2 * model.head_dim();
                 model.window = 3;
                 model.rope_factors = true;
+            }
+            "gemma3n" => {
+                model.n_layer = 23;
+                model.window = 3;
+                model.shared_kv = 3;
+                model.per_layer = width;
             }
             "gemma4" => {
                 model.n_layer = 6;
@@ -558,7 +603,7 @@ impl TinyModel {
 
     /// True when the architecture stores one sliding-window flag per layer.
     fn has_window_flags(&self) -> bool {
-        matches!(self.arch, "lfm3" | "gemma4") && self.window > 0
+        matches!(self.arch, "lfm3" | "gemma4" | "spark2_5") && self.window > 0
     }
 
     /// Head width of layer `index`.
@@ -779,6 +824,9 @@ impl TinyModel {
                 .f32(&format!("{arch}.attn_logit_softcapping"), 5.0)
                 .f32(&format!("{arch}.final_logit_softcapping"), 10.0);
         }
+        if self.pooling > 0 {
+            builder.u32(&format!("{arch}.pooling_type"), self.pooling);
+        }
         if self.clamp > 0.0 {
             builder.f32(&format!("{arch}.attention.clamp_kqv"), self.clamp);
         }
@@ -858,6 +906,14 @@ impl TinyModel {
         let weight_scale = 1.5 / (d as f32).sqrt();
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d, 1.0);
         matrix(&mut builder, "output.weight", self.n_vocab, d, weight_scale);
+        if arch == "gemma-embedding" {
+            matrix(&mut builder, "dense_2.weight", 2 * d, d, weight_scale);
+            matrix(&mut builder, "dense_3.weight", d, 2 * d, weight_scale);
+        }
+        if self.classes > 0 {
+            let rows = self.classes;
+            matrix(&mut builder, "cls.output.weight", rows, d, weight_scale);
+        }
         if self.positions {
             let rows = n_ctx as usize;
             matrix(&mut builder, "position_embd.weight", rows, d, 0.5);
@@ -1028,11 +1084,15 @@ impl TinyModel {
                     out_cols,
                     weight_scale,
                 );
-                if self.head_gate {
+                if self.head_gate || self.output_gate {
+                    let rows = match self.output_gate {
+                        true => q_dim,
+                        false => self.n_head,
+                    };
                     matrix(
                         &mut builder,
                         &name("attn_gate.weight"),
-                        self.n_head,
+                        rows,
                         d,
                         weight_scale,
                     );
@@ -1134,6 +1194,34 @@ impl TinyModel {
             }
         }
 
+        if arch == "gemma3n" {
+            // Four streams, and a low-rank residual beside attention.
+            let mut stream_rng = Rng(self.seed ^ 0xa1);
+            let mut add = |builder: &mut Builder, name: &str, dims: &[usize], scale: f32| {
+                let values = stream_rng.floats(dims.iter().product(), -scale, scale);
+                let dims: Vec<u64> = dims.iter().map(|&dim| dim as u64).collect();
+                builder.tensor_f32(name, &dims, &values);
+            };
+            add(&mut builder, "altup_proj.weight", &[d, d, 3], weight_scale);
+            let name = "altup_unembd_proj.weight";
+            add(&mut builder, name, &[d, d, 3], weight_scale);
+            for layer in layers.clone() {
+                let name = |part: &str| format!("blk.{layer}.{part}.weight");
+                for (part, dims, scale) in [
+                    ("altup_router", &[d, 4][..], 2.0),
+                    ("altup_router_norm", &[d], 1.0),
+                    ("altup_predict_coef", &[4, 16], 0.05),
+                    ("altup_correct_coef", &[4, 4], 0.1),
+                    ("altup_correct_scale", &[d], 1.0),
+                    ("laurel_l", &[d, 8], weight_scale),
+                    ("laurel_r", &[8, d], 0.5),
+                    ("laurel_post_norm", &[d], 1.0),
+                ] {
+                    add(&mut builder, &name(part), dims, scale);
+                }
+            }
+        }
+
         // Vectors are always stored as f32.
         let mut rng = Rng(self.seed ^ 0x5eed);
         let mut vector = |builder: &mut Builder, name: &str, len: usize, low: f32, high: f32| {
@@ -1203,6 +1291,11 @@ impl TinyModel {
                 if self.norm_bias {
                     vector(&mut builder, &name(&bias), d, -0.2, 0.2);
                 }
+            }
+            if self.sub_norms {
+                let n_ff = self.layer_n_ff(layer);
+                vector(&mut builder, &name("attn_sub_norm.weight"), q_dim, 0.5, 1.5);
+                vector(&mut builder, &name("ffn_sub_norm.weight"), n_ff, 0.5, 1.5);
             }
             if self.out_bias {
                 let n_ff = self.layer_n_ff(layer);

@@ -70,4 +70,5 @@ Falcon-H1-0.5B-Instruct-Q4_K_M.gguf        chatml.txt  32
 tencent_Hunyuan-0.5B-Instruct-Q4_K_M.gguf  plain.txt   32
 OLMo-2-0425-1B-Instruct-Q4_K_M.gguf        zephyr.txt  32
 pythia-160m.Q4_K_M.gguf                    plain.txt   48
+gemma-3n-E2B-it-Q4_K_M.gguf                gemma.txt   32
 TABLE

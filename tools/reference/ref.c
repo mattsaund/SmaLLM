@@ -167,7 +167,8 @@ int main(int argc, char ** argv) {
         if (argc > 5 && strcmp(argv[5], "rank") == 0) cp.pooling_type = LLAMA_POOLING_TYPE_RANK;
         struct llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
-        if (llama_encode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "encode failed\n"); return 1; }
+        /* A context without memory, as an encoder's, encodes when asked to decode. */
+        if (llama_decode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "decode failed\n"); return 1; }
         const float * embedding = llama_get_embeddings_seq(ctx, 0);
         if (!embedding) { fprintf(stderr, "no pooled output\n"); return 1; }
         int width = llama_pooling_type(ctx) == LLAMA_POOLING_TYPE_RANK

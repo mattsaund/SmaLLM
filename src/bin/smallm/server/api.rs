@@ -33,7 +33,7 @@ use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Request};
 use super::request::{Input, Job, Kind, ToolChoice};
-use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings};
+use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 
 /// Connections served at once. More than this are turned away, which keeps
 /// a flood of requests from exhausting threads.
@@ -201,7 +201,7 @@ impl Server {
     }
 
     /// A server for an embedding or reranking model.
-    pub fn for_encoder(embedder: Embedder, model_id: String, api_key: Option<String>) -> Server {
+    pub fn for_embedder(embedder: Embedder, model_id: String, api_key: Option<String>) -> Server {
         Server {
             model: Arc::clone(embedder.model()),
             session: None,
@@ -241,7 +241,9 @@ impl Server {
     }
 
     /// Handles `/v1/embeddings` in OpenAI's shape: `{"input": text}` or a
-    /// list of texts, to one embedding of length one per text.
+    /// list of texts, to one embedding of length one per text. `dimensions`
+    /// keeps that many of its first floats, which models made for it allow,
+    /// and `encoding_format` can ask for them as base64.
     fn embeddings(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
         let body = match std::str::from_utf8(&request.body)
             .map_err(|_| "the body is not UTF-8".to_string())
@@ -265,21 +267,37 @@ impl Server {
         if embedder.pooling() == Pooling::Rank {
             return send_error(out, 400, "this is a reranking model: use /v1/rerank");
         }
+        let dimensions = body.get("dimensions").and_then(Json::as_usize);
+        let base64 = body.get("encoding_format").and_then(Json::as_str) == Some("base64");
         let mut data = Vec::with_capacity(texts.len());
         let mut used = 0;
         for (index, text) in texts.iter().enumerate() {
-            let tokens = self.model.tokenizer().encode(text, true, true);
+            let tokens = embedder.tokens(text);
             used += tokens.len();
             let mut vector = match embedder.embed(&tokens) {
                 Ok(vector) => vector,
                 Err(error) => return send_error(out, 400, &error.to_string()),
             };
+            match dimensions {
+                Some(kept) if kept == 0 || kept > vector.len() => {
+                    let message = format!("'dimensions' must be 1 to {}", vector.len());
+                    return send_error(out, 400, &message);
+                }
+                Some(kept) => vector.truncate(kept),
+                None => {}
+            }
             normalize(&mut vector);
-            let numbers = vector.iter().map(|&v| Json::Number(v as f64)).collect();
+            let embedding = match base64 {
+                true => {
+                    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    Json::string(to_base64(&bytes))
+                }
+                false => Json::Array(vector.iter().map(|&v| Json::Number(v as f64)).collect()),
+            };
             data.push(Json::object([
                 ("object", Json::string("embedding")),
                 ("index", Json::Number(index as f64)),
-                ("embedding", Json::Array(numbers)),
+                ("embedding", embedding),
             ]));
         }
         let usage = Json::object([
@@ -327,7 +345,7 @@ impl Server {
         let mut scored = Vec::with_capacity(documents.len());
         let mut used = 0;
         for (index, document) in documents.iter().enumerate() {
-            let tokens = self.model.tokenizer().encode_pair(query, document);
+            let tokens = embedder.pair(query, document);
             used += tokens.len();
             match embedder.embed(&tokens) {
                 Ok(scores) => scored.push((index, scores.first().copied().unwrap_or(0.0))),

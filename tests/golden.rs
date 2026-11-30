@@ -345,8 +345,14 @@ fn pythia_160m_q4_k_m() {
 }
 
 #[test]
+fn gemma_3n_e2b_q4_k_m() {
+    check("gemma-3n-E2B-it-Q4_K_M");
+}
+
+#[test]
 fn every_golden_file_has_a_test() {
     let tested = [
+        "gemma-3n-E2B-it-Q4_K_M",
         "Qwen3.5-0.8B-Q4_K_M",
         "ERNIE-4.5-0.3B-PT-Q4_K_M",
         "Falcon-H1-0.5B-Instruct-Q4_K_M",

@@ -472,7 +472,9 @@ impl Pass<'_> {
         let query = Query {
             q: &a.q[..count * q_dim],
             first_position: self.first_position,
+            total: None,
             window: spec.window,
+            chunked: false,
             softcap: 0.0,
             sinks: Some(&s.zero_sinks[..n_head]),
             bias: Some(RelBias {

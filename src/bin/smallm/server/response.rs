@@ -339,9 +339,46 @@ pub fn error_json(message: &str) -> Json {
     )])
 }
 
+/// `bytes` in base64, the alphabet and padding of RFC 4648.
+pub fn to_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let mut word = 0u32;
+        for index in 0..3 {
+            word = word << 8 | group.get(index).copied().unwrap_or(0) as u32;
+        }
+        for index in 0..4 {
+            let digit = (word >> (18 - 6 * index)) as usize & 63;
+            out.push(match index <= group.len() {
+                true => ALPHABET[digit] as char,
+                false => '=',
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_matches_the_standard() {
+        // The examples of RFC 4648.
+        for (text, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(to_base64(text.as_bytes()), expected);
+        }
+        assert_eq!(to_base64(&[0xfb, 0xff]), "+/8=");
+    }
     use std::time::Duration;
 
     /// A tokenizer of four tokens: the three that are special, and "ab".

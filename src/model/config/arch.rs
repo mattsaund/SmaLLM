@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 83] = [
+pub const ARCHITECTURES: [&str; 89] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -25,6 +25,8 @@ pub const ARCHITECTURES: [&str; 83] = [
     "minimax-m2", "mellum", "orion", "xverse", "baichuan", "codeshell",
     "openelm", "plamo", "plamo3", "jais2", "maincoder", "granite_swa", "qwen3next", "qwen35",
     "qwen35moe", "falcon-h1", "jamba", "nemotron_h", "nemotron_h_moe",
+    "gemma-embedding", "llama4", "afmoe", "spark2_5", "bitnet",
+    "gemma3n",
 ];
 
 /// What the rules choose from: the file's metadata, and the settings every
@@ -305,6 +307,55 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
         }
+        // Llama 4, and MobileLLM, which is built like it without experts.
+        // Three of four layers see the part of the context, 8192 positions
+        // long, that a position falls in. The fourth sees all of it, without
+        // rotation, and with queries that grow with the position. A file
+        // with a window of zero has neither.
+        "llama4" => {
+            config.rope = Rope::Pairs;
+            weigh_experts(config, Gating::Sigmoid, false);
+            config.unit_qk = config.routing.is_none_or(|routing| routing.count != 128);
+            config.norm_after_rotation = true;
+            if meta.usize("attention.sliding_window") != Some(0) {
+                config.chunked = true;
+                config.temperature = Some(Temperature {
+                    scale: 0.1,
+                    offset: 1.0,
+                    floor: 8192.0,
+                });
+                for (index, (layer, local)) in settings.windows(config, 4).enumerate() {
+                    if local {
+                        layer.window = 8192;
+                        layer.rope_base = settings.local_rope_base;
+                    }
+                    if index % 4 == 3 {
+                        unrotated(layer);
+                    }
+                }
+            }
+        }
+        // Arcee's mixture of experts: gates on the attention output, norms
+        // around both halves, and windowed layers. Every fourth layer is
+        // left unrotated.
+        "afmoe" => {
+            config.embedding_scale = (n_embd as f32).sqrt();
+            sigmoid_by_default(config, meta);
+            settings.make_windows(config, 4, true);
+            for (index, layer) in config.layers.iter_mut().enumerate() {
+                layer.rope_factors = true;
+                if index % 4 == 3 {
+                    unrotated(layer);
+                }
+            }
+        }
+        // Spark 2.5: a gate per head, and windowed layers.
+        "spark2_5" => {
+            config.activation = Activation::Gelu;
+            settings.make_windows(config, 0, true);
+        }
+        // BitNet normalizes what its output projections read as well.
+        "bitnet" => {}
         // Falcon-H1: a Mamba 2 block beside attention in every layer.
         "falcon-h1" => {
             let ssm = meta.ssm(true)?;
@@ -381,13 +432,45 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 scale_by_nominal_width(config);
             }
         }
-        "gemma3" => {
+        // Gemma 3, and the embedding model made of it, which attends both
+        // ways.
+        "gemma3" | "gemma-embedding" => {
+            config.causal = arch == "gemma3";
             config.activation = Activation::Gelu;
             config.embedding_scale = (n_embd as f32).sqrt();
             config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
             settings.make_windows(config, 6, false);
             if n_layer == 62 {
                 scale_by_nominal_width(config);
+            }
+        }
+        // Gemma 3n: four residual streams, and gates that are sparse in the
+        // first ten layers. The layers after the twentieth read the keys and
+        // values of the last layer of their kind before it.
+        "gemma3n" => {
+            config.activation = Activation::Gelu;
+            config.embedding_scale = (n_embd as f32).sqrt();
+            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(30.0);
+            config.value_norm = true;
+            config.altup = true;
+            config.per_layer_embd = meta
+                .usize("embedding_length_per_layer_input")
+                .unwrap_or(256);
+            for (index, (layer, local)) in settings.windows(config, 5).enumerate() {
+                if local {
+                    settings.make_local(layer);
+                }
+                layer.attention_scale = 1.0;
+                if index < 10 {
+                    // The 95th percentile of a normal distribution.
+                    layer.sparsity = 1.644_853_6;
+                }
+            }
+            if n_layer <= 20 {
+                return Err(Error::format("Gemma 3n: too few layers"));
+            }
+            for layer in &mut config.layers[20..] {
+                layer.kv_source = Some(if layer.window > 0 { 18 } else { 19 });
             }
         }
         "gemma4" => {

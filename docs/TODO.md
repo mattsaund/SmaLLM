@@ -12,7 +12,7 @@ default binary stays small.
 ## Done
 
 - [x] GGUF loading by memory map, with every read bounds-checked
-- [x] Twenty-seven architectures, including mixtures of experts, hybrids, the state-space and RWKV families, and
+- [x] Eighty-nine architectures, including mixtures of experts, hybrids, the state-space and RWKV families, and
       Inkling 2 with its loop
 - [x] Twenty-eight weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
       exactly as in ggml
@@ -102,17 +102,22 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] Inkling's tool messages and tool calls, through its own template, and any effort with
       `--chat-template-kwargs '{"reasoning_effort": 0.1}'`. Not tried on the real model.
 - [x] The remaining weight formats: IQ1, IQ2, IQ3, IQ4_XS, the ternary ones, and MXFP4.
-- [ ] Current architectures in wide use: Llama 4, Qwen3.5 and Qwen3.5-MoE, Qwen3-Next, GLM-4 and its MoE
-      (GLM-4.5, 4.6), Gemma 3n, Mistral 3, OLMo 2, Command-R and Cohere 2, ERNIE 4.5, MiniMax M2, EXAONE 4,
-      Hunyuan, InternLM2, MiniCPM, Phi-MoE, Kimi Linear and DeepSeek V3.2.
-- [ ] The other hybrids and distillations: Falcon-H1, Jamba, Nemotron-H, and RWKV's distillations of Qwen
-      (rwkv6qwen2, arwkv7).
-- [ ] Older families still in circulation: GPT-2, GPT-J, GPT-NeoX (Pythia), Falcon, StableLM, StarCoder2, Bloom
-      and MPT. Phi-2's LayerNorm and parallel blocks cover part of what they need.
-- [ ] BitNet. The ternary formats are in, the architecture is not.
+- [x] Current architectures in wide use: Llama 4, Qwen3.5 and Qwen3.5-MoE, Qwen3-Next, GLM-4 and its MoE
+      (GLM-4.5, 4.6), Gemma 3n, Mistral 3, OLMo 2 and 3, Command-R and Cohere 2, ERNIE 4.5, MiniMax M2, EXAONE 4,
+      Hunyuan, InternLM2, MiniCPM, Phi-MoE and about thirty more. Each one's logits match llama.cpp b12711's on a
+      small random model (`tools/reference/tiny.py`). Qwen3.5 0.8B, ERNIE 4.5 0.3B, Hunyuan 0.5B, OLMo 2 1B,
+      Falcon-H1 0.5B, Pythia 160M and Gemma 3n E2B are golden tests.
+- [ ] Newer ones: DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Nemotron 3 Super
+      (experts in a latent space).
+- [x] The other hybrids: Falcon-H1, Jamba and Nemotron-H.
+- [ ] RWKV's distillations of Qwen (rwkv6qwen2, arwkv7).
+- [x] Older families still in circulation: GPT-2, GPT-NeoX (Pythia), Falcon, StableLM, StarCoder and StarCoder2.
+- [ ] GPT-J, and the ones that bias attention by distance (ALiBi): Bloom, MPT, Refact and the 13B Baichuan.
+- [x] BitNet, as llama.cpp runs it. Microsoft's own files (`i2_s`) are not read.
 - [ ] T5 and other encoder-decoder models.
-- [ ] Decoder-based embedding models (Qwen3-Embedding, Gemma embedding), and more encoders (ModernBERT, Jina BERT
-      v2 and v3, NeoBERT, EuroBERT).
+- [x] Decoder-based embedding and reranking models: Qwen3-Embedding, Qwen3-Reranker, EmbeddingGemma, and any other
+      decoder with `--pooling mean`, `cls` or `last`.
+- [ ] More encoders (ModernBERT, Jina BERT v2 and v3, NeoBERT, EuroBERT).
 - [ ] Images and audio as input.
 - [ ] Text to speech models (OuteTTS, Qwen3-TTS).
 - [ ] LoRA adapters and control vectors.

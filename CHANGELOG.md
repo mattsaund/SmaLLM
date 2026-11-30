@@ -5,6 +5,27 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Sixty-two more architectures, 89 in all.** Qwen3.5 and Qwen3-Next with
+  their gated delta nets, Llama 4, Mistral 3, Gemma, Gemma 3n, OLMo 1 to 3,
+  GLM-4 and GLM-4.5, ERNIE 4.5, Hunyuan, EXAONE 3 and 4, InternLM2, MiniCPM,
+  Command-R and Cohere 2, Seed-OSS, Apertus, AFM (dense and MoE), Nemotron,
+  Nemotron-H and Nemotron 3 Nano, Falcon, Falcon-H1, Jamba, MiniMax M2, Phi-MoE,
+  Ling, dots.llm1, StableLM, StarCoder 1 and 2, GPT-NeoX (Pythia), GPT-2,
+  BitNet, the language models of Qwen2-VL to Qwen3-VL, and more. The logits of
+  each match llama.cpp b12711's on a small random model, and seven are tested
+  on real ones. On the i7-14700K with 8 threads, Qwen3.5 0.8B reads prompts
+  at 988 tokens per second against llama.cpp's 622 and generates 49 against
+  35, Falcon-H1 0.5B 1025 against 673 and 79 against 50, and Gemma 3n E2B 386
+  against 181 and 23 against 18.
+- **Embeddings and reranking with decoders.** Qwen3-Embedding,
+  Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
+  `serve`, and any other model makes embeddings with `--pooling mean`, `cls`
+  or `last`. `/v1/embeddings` takes `dimensions` and `encoding_format`. The
+  library's `Embedder` runs both kinds of model, and lays out a query and a
+  document with the model's own template (`Embedder::pair`).
+- **Faster Mamba 2 blocks**, which share a new kernel with the delta nets.
+  Granite 4.0 H 350M reads prompts 28 percent faster than 0.4.0 and Mamba 2
+  130M 19 percent (i7-14700K, 8 threads).
 - **Answers that follow a grammar or a JSON schema.** `--grammar` and
   `--grammar-file` take llama.cpp's GBNF, and `--json-schema` (`-j`) and
   `--json-schema-file` a JSON schema. The server takes OpenAI's

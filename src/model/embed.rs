@@ -1,0 +1,265 @@
+//! Embedding and reranking: one vector, or a score, for a whole text.
+//!
+//! Two kinds of model do this. Encoders (`encoder.rs`) read their input at
+//! once, every token seeing every other. Decoders made for it, such as
+//! Qwen3-Embedding, read it like a prompt, and what they compute for its
+//! tokens is pooled instead of turned into logits.
+
+use std::sync::Arc;
+
+use super::encoder::Runner;
+use super::{CacheType, Model, Session, SessionConfig};
+use crate::error::{Error, Result};
+use crate::gguf::Gguf;
+
+/// How the token outputs become one result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pooling {
+    /// The average of every token's output.
+    Mean,
+    /// The output of the first token, `[CLS]`.
+    Cls,
+    /// The output of the last token.
+    Last,
+    /// One token's output through a classifier: a reranker's score. The
+    /// first token's in an encoder, the last one's in a decoder.
+    Rank,
+}
+
+impl Pooling {
+    /// How a model file says its output is pooled, if it does.
+    pub(super) fn of(file: &Gguf, arch: &str) -> Result<Option<Pooling>> {
+        Ok(match file.get_usize(&format!("{arch}.pooling_type")) {
+            Some(1) => Some(Pooling::Mean),
+            Some(2) => Some(Pooling::Cls),
+            Some(3) => Some(Pooling::Last),
+            Some(4) => Some(Pooling::Rank),
+            // A file that does not say how to pool, and carries a
+            // classifier, is a reranker. llama.cpp needs `--reranking` to
+            // know that.
+            None if file.tensor("cls.output.weight").is_some() => Some(Pooling::Rank),
+            None | Some(0) => None,
+            Some(other) => {
+                return Err(Error::unsupported(format!("pooling type {other}")));
+            }
+        })
+    }
+}
+
+/// Runs an embedding or reranking model, one input at a time.
+pub struct Embedder {
+    model: Arc<Model>,
+    pooling: Pooling,
+    runs: Runs,
+}
+
+/// What an embedder runs the model with.
+enum Runs {
+    Encoder(Box<Runner>),
+    Decoder(Box<Session>),
+}
+
+impl Embedder {
+    /// Prepares to run `model` on `threads` threads, with the pooling its
+    /// file asks for. Zero threads picks one per physical core.
+    pub fn new(model: Arc<Model>, threads: usize) -> Result<Embedder> {
+        let pooling = model.pooling().ok_or_else(|| {
+            Error::invalid("this is not an embedding or reranking model, and no pooling was chosen")
+        })?;
+        Embedder::with_pooling(model, threads, pooling)
+    }
+
+    /// Like [`new`](Self::new), for a model whose file does not say how to
+    /// pool its output, or to pool it another way. Any decoder can be used
+    /// like this.
+    pub fn with_pooling(model: Arc<Model>, threads: usize, pooling: Pooling) -> Result<Embedder> {
+        let runs = if model.is_encoder() {
+            Runs::Encoder(Box::new(Runner::new(threads)?))
+        } else {
+            if pooling == Pooling::Rank && model.weights().head.classifier.is_none() {
+                return Err(Error::invalid("this model has no classifier to rank with"));
+            }
+            Runs::Decoder(Box::new(session(&model, threads, 1)?))
+        };
+        Ok(Embedder {
+            model,
+            pooling,
+            runs,
+        })
+    }
+
+    /// The model this runs.
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
+    }
+
+    /// How the output is pooled.
+    pub fn pooling(&self) -> Pooling {
+        self.pooling
+    }
+
+    /// The tokens of a text to embed.
+    pub fn tokens(&self, text: &str) -> Vec<u32> {
+        self.model.tokenizer().encode(text, true, true)
+    }
+
+    /// The tokens of a query and a document to score, laid out by the
+    /// model's own template for that when it has one.
+    pub fn pair(&self, query: &str, document: &str) -> Vec<u32> {
+        let file = self.model.gguf();
+        match file.get_str("tokenizer.chat_template.rerank") {
+            Some(template) => {
+                let text = fill(template, query, document);
+                self.model.tokenizer().encode(&text, false, true)
+            }
+            None => self.model.tokenizer().encode_pair(query, document),
+        }
+    }
+
+    /// The pooled output for `tokens`: an embedding, or a reranker's
+    /// scores. Embeddings are not normalized. See [`normalize`].
+    pub fn embed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(Error::invalid("the input is empty"));
+        }
+        let session = match &mut self.runs {
+            Runs::Encoder(runner) => return runner.embed(&self.model, tokens),
+            Runs::Decoder(session) => session,
+        };
+        let config = self.model.config();
+        if !config.causal && tokens.len() > session.batch() {
+            // Such a model reads its whole input in one batch, so there must
+            // be room for that.
+            let (threads, batch) = (session.batch_threads(), tokens.len());
+            **session = session_for_batch(&self.model, threads, batch)?;
+        }
+        session.clear();
+        let (pooling, last) = (self.pooling, tokens.len() - 1);
+        let mut pooled = vec![0.0f32; config.n_embd];
+        session.eval_hidden(tokens, |index, hidden| {
+            let chosen = match pooling {
+                Pooling::Mean => true,
+                Pooling::Cls => index == 0,
+                Pooling::Last | Pooling::Rank => index == last,
+            };
+            if chosen {
+                for (sum, value) in pooled.iter_mut().zip(hidden) {
+                    *sum += value;
+                }
+            }
+        })?;
+        if pooling == Pooling::Mean {
+            let share = 1.0 / tokens.len() as f32;
+            pooled.iter_mut().for_each(|value| *value *= share);
+        }
+        let head = &self.model.weights().head;
+        if pooling == Pooling::Rank {
+            if let Some(classifier) = &head.classifier {
+                let mut scores = session.apply(classifier, &pooled);
+                // Qwen3's reranker answers yes or no, and its score is how
+                // sure it is of yes.
+                if scores.len() > 1 {
+                    softmax(&mut scores);
+                }
+                return Ok(scores);
+            }
+        }
+        for linear in &head.dense {
+            pooled = session.apply(linear, &pooled);
+        }
+        Ok(pooled)
+    }
+}
+
+/// A session for embedding inputs up to the length the model was trained
+/// for. One that reads its input at once starts with room for `batch`
+/// tokens.
+fn session(model: &Arc<Model>, threads: usize, batch: usize) -> Result<Session> {
+    match model.config().causal {
+        true => {
+            let config = SessionConfig {
+                n_ctx: model.config().n_ctx_train,
+                threads,
+                batch_threads: threads,
+                ..Default::default()
+            };
+            Session::unchecked(Arc::clone(model), config)
+        }
+        false => session_for_batch(model, threads, batch),
+    }
+}
+
+/// A session for a model that reads its input at once, with room for at
+/// least `batch` tokens. Its cache keeps what it computes exactly: nothing
+/// of it outlives the input.
+fn session_for_batch(model: &Arc<Model>, threads: usize, batch: usize) -> Result<Session> {
+    /// Tokens there is room for at first.
+    const FIRST: usize = 512;
+    let n_ctx = model.config().n_ctx_train;
+    let config = SessionConfig {
+        n_ctx,
+        threads,
+        batch_threads: threads,
+        batch: batch.next_power_of_two().clamp(FIRST.min(n_ctx), n_ctx),
+        cache: CacheType::F32,
+        ..Default::default()
+    };
+    Session::unchecked(Arc::clone(model), config)
+}
+
+/// Puts a query and a document into a reranking template, in one pass, so
+/// that what they say is never taken for a place to fill.
+fn fill(template: &str, query: &str, document: &str) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let (text, len) = match from {
+            from if from.starts_with("{query}") => (query, "{query}".len()),
+            from if from.starts_with("{document}") => (document, "{document}".len()),
+            _ => ("{", 1),
+        };
+        out.push_str(text);
+        rest = &from[len..];
+    }
+    out + rest
+}
+
+/// Turns scores into shares of one.
+fn softmax(scores: &mut [f32]) {
+    let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    scores
+        .iter_mut()
+        .for_each(|score| *score = (*score - top).exp());
+    let sum: f32 = scores.iter().sum();
+    scores.iter_mut().for_each(|score| *score /= sum);
+}
+
+/// Scales `vector` to length one, as embeddings are compared.
+pub fn normalize(vector: &mut [f32]) {
+    let norm = vector
+        .iter()
+        .map(|v| (*v as f64).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if norm > 0.0 {
+        let scale = (1.0 / norm) as f32;
+        vector.iter_mut().for_each(|v| *v *= scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_are_filled_once() {
+        let template = "<q>{query}</q><d>{document}</d>{other}";
+        assert_eq!(
+            fill(template, "{document}", "a {query} b"),
+            "<q>{document}</q><d>a {query} b</d>{other}"
+        );
+        assert_eq!(fill("no places", "q", "d"), "no places");
+    }
+}

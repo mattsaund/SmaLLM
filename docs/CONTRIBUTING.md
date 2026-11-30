@@ -113,9 +113,11 @@ SmaLLM/
 │   │   ├── state.rs         saves a context to a file and loads it
 │   │   ├── rwkv.rs          RWKV blocks: time and channel mixing with a state
 │   │   ├── inkling.rs       Inkling 2's weights
-│   │   ├── encoder.rs       embedding and reranking models (BERT)
+│   │   ├── embed.rs         embedding and reranking, with either kind of model
+│   │   ├── encoder.rs       encoder models (BERT)
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── forward.rs       the forward pass and the Session type
+│   │   ├── forward/altup.rs Gemma 3n's residual streams
 │   │   ├── forward/delta.rs gated delta nets (Qwen3.5, Qwen3-Next)
 │   │   ├── forward/mamba.rs Mamba blocks: the convolution and the scan
 │   │   ├── forward/mla.rs   latent attention (DeepSeek V2 and V3)
