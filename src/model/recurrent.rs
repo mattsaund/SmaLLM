@@ -17,6 +17,8 @@
 
 use super::config::{Config, Mixer};
 use super::rwkv;
+use super::state::{Reader, Writer, damaged};
+use crate::error::Result;
 
 /// Saved states kept. Older ones are dropped first. Each costs as much
 /// memory as the state itself.
@@ -151,6 +153,36 @@ impl RecurrentState {
         let discard = discard.min(self.len.saturating_sub(keep));
         self.checkpoints.clear();
         self.len -= discard;
+    }
+
+    /// Writes the states and the saved copies.
+    pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
+        out.u64(self.len as u64)?;
+        out.f32s(&self.state)?;
+        out.u64(self.checkpoints.len() as u64)?;
+        for (position, copy) in &self.checkpoints {
+            out.u64(*position as u64)?;
+            out.f32s(copy)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what [`save_to`](Self::save_to) wrote. It must come out at
+    /// `len` positions.
+    pub fn restore_from(&mut self, len: usize, input: &mut Reader<'_>) -> Result<()> {
+        if input.count(len)? != len {
+            return Err(damaged());
+        }
+        self.len = len;
+        input.f32s(&mut self.state)?;
+        self.checkpoints.clear();
+        for _ in 0..input.count(CHECKPOINTS)? {
+            let position = input.count(len)?;
+            let mut copy = vec![0.0; self.state.len()];
+            input.f32s(&mut copy)?;
+            self.checkpoints.push((position, copy));
+        }
+        Ok(())
     }
 
     /// Bytes of memory the states and saved copies take.

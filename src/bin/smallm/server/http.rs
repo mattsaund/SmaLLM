@@ -18,6 +18,8 @@ pub struct Request {
     pub method: String,
     /// The path without its query string.
     pub path: String,
+    /// What follows the question mark, if there is one.
+    query: String,
     headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -76,13 +78,12 @@ impl Request {
             .filter_map(|line| line.split_once(':'))
             .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
             .collect();
+        let target = target.split('#').next().unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let mut request = Request {
             method: method.to_string(),
-            path: target
-                .split(['?', '#'])
-                .next()
-                .unwrap_or_default()
-                .to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
             headers,
             body: Vec::new(),
         };
@@ -103,6 +104,15 @@ impl Request {
                 .map_err(|_| reject(400, "incomplete request body"))?;
         }
         Ok(Some(request))
+    }
+
+    /// The value of a parameter in the query string.
+    pub fn query_value(&self, name: &str) -> Option<&str> {
+        self.query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
     }
 
     /// The value of a header, by lowercase name.

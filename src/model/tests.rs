@@ -2272,3 +2272,158 @@ fn half_caches_stay_close_to_the_oracle() {
         }
     }
 }
+
+/// Saves a context, with a note.
+fn saved(session: &Session) -> Vec<u8> {
+    let mut file = Vec::new();
+    session.save(&mut file, b"a note").unwrap();
+    file
+}
+
+#[test]
+fn a_saved_context_goes_on_where_it_was() {
+    let mut specs = mamba_models(TensorType::Q8_0);
+    specs.extend(ARCHS.map(|arch| TinyModel::new(arch, TensorType::Q8_0)));
+    for spec in specs {
+        let model = load(&spec);
+        for cache in [CacheType::F16, CacheType::F32] {
+            let config = SessionConfig {
+                n_ctx: 2048,
+                threads: 2,
+                batch: 4,
+                cache,
+                ..Default::default()
+            };
+            let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
+            let mut session = new();
+            session.eval(&LONG_PROMPT).unwrap();
+            let file = saved(&session);
+            let mut loaded = new();
+            // Whatever was there before is gone.
+            loaded.eval(&[4, 4, 4]).unwrap();
+            assert_eq!(loaded.restore(&mut &file[..]).unwrap(), b"a note");
+            assert_eq!(loaded.tokens(), &LONG_PROMPT);
+            // Both go on alike: forward, back, and forward again.
+            for session in [&mut session, &mut loaded] {
+                session.eval(&[7, 3]).unwrap();
+            }
+            assert_eq!(session.logits(), loaded.logits(), "{}", spec.arch);
+            for session in [&mut session, &mut loaded] {
+                session.truncate(LONG_PROMPT.len() - 1);
+                session.eval(&[9]).unwrap();
+            }
+            assert_eq!(session.logits(), loaded.logits(), "{}", spec.arch);
+            // An empty context is one too.
+            session.clear();
+            loaded.restore(&mut &saved(&session)[..]).unwrap();
+            assert!(loaded.tokens().is_empty());
+            loaded.eval(&PROMPT).unwrap();
+            session.eval(&PROMPT).unwrap();
+            assert_eq!(session.logits(), loaded.logits(), "{}", spec.arch);
+        }
+    }
+}
+
+#[test]
+fn a_saved_window_keeps_what_it_kept() {
+    // A prompt long enough for layers with a window to free parts of it.
+    let spec = TinyModel {
+        window: 40,
+        ..TinyModel::new("gemma2", TensorType::Q8_0)
+    };
+    let model = load(&spec);
+    let tokens = random_tokens(&mut Rng(5), 1300);
+    let config = SessionConfig {
+        n_ctx: 2048,
+        threads: 2,
+        batch: 64,
+        ..Default::default()
+    };
+    let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
+    let mut session = new();
+    session.start_prompt();
+    session.eval(&tokens).unwrap();
+    session.start_answer();
+    let mut whole = new();
+    whole.eval(&tokens).unwrap();
+    let (file, longer) = (saved(&session), saved(&whole));
+    assert!(file.len() < longer.len(), "{} {}", file.len(), longer.len());
+    let mut loaded = new();
+    loaded.restore(&mut &file[..]).unwrap();
+    assert_eq!(loaded.cache_bytes(), session.cache_bytes());
+    for session in [&mut session, &mut loaded] {
+        for token in [5, 8, 13] {
+            session.eval(&[token]).unwrap();
+        }
+        // Back into the answer, and then into the prompt.
+        session.truncate(1301);
+        session.eval(&[2]).unwrap();
+    }
+    assert_eq!(session.logits(), loaded.logits());
+    for session in [&mut session, &mut loaded] {
+        session.truncate(900);
+        session.eval(&[2]).unwrap();
+    }
+    assert_eq!(session.logits(), loaded.logits());
+}
+
+#[test]
+fn saved_contexts_are_checked() {
+    let model = load(&TinyModel::new("llama", TensorType::Q8_0));
+    let mut session = session(&model, 1, 4, None);
+    session.eval(&PROMPT).unwrap();
+    let file = saved(&session);
+    let expected = {
+        session.eval(&[3]).unwrap();
+        session.logits().to_vec()
+    };
+    // Every way to cut the file short is an error, and leaves a session
+    // that works.
+    for length in (0..file.len()).step_by(37).chain([file.len() - 1]) {
+        session.clear();
+        session.eval(&PROMPT).unwrap();
+        assert!(session.restore(&mut &file[..length]).is_err(), "{length}");
+        let kept = session.tokens().len();
+        assert!(kept == 0 || kept == PROMPT.len());
+        session.clear();
+        session.eval(&PROMPT).unwrap();
+        session.eval(&[3]).unwrap();
+        assert_eq!(session.logits(), expected);
+    }
+    // So are broken numbers.
+    for byte in (0..80).chain(file.len() - 4..file.len()) {
+        let mut broken = file.clone();
+        broken[byte] ^= 0xff;
+        let _ = session.restore(&mut &broken[..]);
+        session.clear();
+        session.eval(&PROMPT).unwrap();
+        session.eval(&[3]).unwrap();
+        assert_eq!(session.logits(), expected, "{byte}");
+    }
+    let message = |model: &Arc<Model>, config: SessionConfig| {
+        let mut other = Session::new(Arc::clone(model), config).unwrap();
+        other.restore(&mut &file[..]).unwrap_err().to_string()
+    };
+    // Another model, another cache, too small a window, and no file at all.
+    let other = load(&TinyModel::new("qwen3", TensorType::Q8_0));
+    let exact = SessionConfig {
+        n_ctx: 2048,
+        threads: 1,
+        cache: CacheType::F32,
+        ..Default::default()
+    };
+    assert!(message(&other, exact.clone()).contains("another model"));
+    let half = SessionConfig {
+        cache: CacheType::F16,
+        ..exact.clone()
+    };
+    assert!(message(&model, half).contains("another kind of cache"));
+    let small = SessionConfig {
+        n_ctx: 4,
+        ..exact.clone()
+    };
+    assert!(message(&model, small).contains("context full"));
+    let mut plain = Session::new(Arc::clone(&model), exact).unwrap();
+    let error = plain.restore(&mut &b"GGUF and more text"[..]).unwrap_err();
+    assert!(error.to_string().contains("not a saved context"));
+}

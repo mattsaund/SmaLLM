@@ -70,8 +70,10 @@ name is enough when it singles one out.
 CPUs to run on, context size, what to do when the context is full,
 temperature and the other sampling settings, stop strings, system message.
 Sampling settings that the model file recommends are the defaults. In a
-chat, `/clear` starts over, `/system` sets a system message and `/exit`
-leaves.
+chat, `/clear` starts over, `/system` sets a system message, `/save` and
+`/load` keep the conversation in a file and `/exit` leaves. `--session`
+names such a file on the command line. It holds the model's cache, so a
+conversation goes on without being read again.
 
 **Reasoning output.** For models that emit reasoning before the answer
 (Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss), the chat prints it

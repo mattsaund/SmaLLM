@@ -114,6 +114,7 @@ SmaLLM/
 │   │   ├── kv.rs            the key/value cache
 │   │   ├── conv.rs          short convolution state, with rollback
 │   │   ├── recurrent.rs     recurrent block states, with saved copies
+│   │   ├── state.rs         saves a context to a file and loads it
 │   │   ├── rwkv.rs          RWKV blocks: time and channel mixing with a state
 │   │   ├── inkling.rs       Inkling 2's weights
 │   │   ├── encoder.rs       embedding and reranking models (BERT)
@@ -142,7 +143,8 @@ SmaLLM/
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── api.rs       the endpoints
 │       │   ├── request.rs   what a completion request asks for
-│       │   └── response.rs  the responses to one
+│       │   ├── response.rs  the responses to one
+│       │   └── slots.rs     shows, saves and loads the context
 │       ├── models.rs        where downloaded models live
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads

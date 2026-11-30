@@ -1,6 +1,7 @@
 //! `smallm serve`: an OpenAI-compatible API for one model.
 
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use smallm::Session;
@@ -13,7 +14,7 @@ use super::{
 use crate::args::{self, Args, Spec, value};
 use crate::server::api::Server;
 
-const SPECS: [Spec; 3] = [
+const SPECS: [Spec; 4] = [
     value(
         "host",
         None,
@@ -21,6 +22,11 @@ const SPECS: [Spec; 3] = [
     ),
     value("port", Some('p'), "Port to listen on (default: 8080)"),
     value("api-key", None, "Require this key as a bearer token"),
+    value(
+        "slot-save-path",
+        None,
+        "Folder that clients may save the context to and load it from (default: none)",
+    ),
 ];
 
 fn specs() -> Vec<Spec> {
@@ -106,6 +112,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         server.sampler = sampler_config(&args, model)?;
         server.seed = args.number("seed")?;
         server.guess = super::guess_option(&args)?;
+        server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
         server
     };
     let reachable_by_others = !matches!(host, "127.0.0.1" | "localhost" | "::1");

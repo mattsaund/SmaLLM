@@ -8,6 +8,10 @@
 //! | POST   | `/v1/completions`      | Completes a plain text prompt.    |
 //! | POST   | `/tokenize`            | Text to token ids.                |
 //! | POST   | `/detokenize`          | Token ids to text.                |
+//! | POST   | `/v1/embeddings`       | Embeds texts.                     |
+//! | POST   | `/v1/rerank`           | Scores documents.                 |
+//! | GET    | `/slots`               | What the context holds.           |
+//! | POST   | `/slots/0?action=`     | Saves, restores or erases it.     |
 //!
 //! One model is loaded and requests take turns with it. The session keeps
 //! its context between requests, so a chat that grows by one message only
@@ -15,6 +19,7 @@
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,6 +72,8 @@ pub struct Server {
     pub seed: Option<u64>,
     /// Tokens to guess ahead, from `--draft-max`.
     pub guess: Option<usize>,
+    /// Where clients may save the context, from `--slot-save-path`.
+    pub slot_folder: Option<PathBuf>,
     connections: AtomicUsize,
     next_id: AtomicU64,
 }
@@ -83,6 +90,7 @@ impl Server {
             sampler: SamplerConfig::from_model_file(session.model().gguf()),
             seed: None,
             guess: None,
+            slot_folder: None,
             session: Some(Mutex::new(session)),
             embedder: None,
             template,
@@ -165,6 +173,8 @@ impl Server {
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
             ("POST", "/tokenize") => self.tokens(request, out, true),
             ("POST", "/detokenize") => self.tokens(request, out, false),
+            ("GET", "/slots") => self.slots(out),
+            ("POST", path) if path.starts_with("/slots/") => self.slot(request, out),
             ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
             (
@@ -200,6 +210,7 @@ impl Server {
             sampler: SamplerConfig::default(),
             seed: None,
             guess: None,
+            slot_folder: None,
             connections: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
         }
@@ -598,10 +609,10 @@ fn log_request(id: &str, stats: &Stats) {
     eprintln!("{id}: {}", crate::commands::stats_line(stats));
 }
 
-fn send_json(out: &mut impl Write, status: u16, body: &Json) -> std::io::Result<()> {
+pub(super) fn send_json(out: &mut impl Write, status: u16, body: &Json) -> std::io::Result<()> {
     http::respond(out, status, "application/json", body.to_text().as_bytes())
 }
 
-fn send_error(out: &mut impl Write, status: u16, message: &str) -> std::io::Result<()> {
+pub(super) fn send_error(out: &mut impl Write, status: u16, message: &str) -> std::io::Result<()> {
     send_json(out, status, &error_json(message))
 }

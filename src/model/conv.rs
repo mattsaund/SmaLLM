@@ -22,6 +22,9 @@
 //! Keeping every position instead would cost a vector per block and
 //! position, more than the attention cache of these models.
 
+use super::state::{Reader, Writer, damaged};
+use crate::error::Result;
+
 /// Positions between two saved states.
 pub const CHECKPOINT_EVERY: usize = 256;
 
@@ -232,6 +235,48 @@ impl ConvState {
         }
         self.len -= discard;
         self.valid_from = first - discard;
+    }
+
+    /// Writes the rings and checkpoints.
+    pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
+        out.u64(self.len as u64)?;
+        // Without any convolution block, nothing keeps this up to date.
+        out.u64(self.valid_from.min(self.len) as u64)?;
+        for ring in &self.rings {
+            out.f32s(ring)?;
+        }
+        out.u64(self.checkpoints.len() as u64)?;
+        for (position, saved) in &self.checkpoints {
+            out.u64(*position as u64)?;
+            out.f32s(saved)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what [`save_to`](Self::save_to) wrote. It must come out at `len`
+    /// positions.
+    pub fn restore_from(&mut self, len: usize, input: &mut Reader<'_>) -> Result<()> {
+        if input.count(len)? != len {
+            return Err(damaged());
+        }
+        self.len = len;
+        self.valid_from = input.count(len)?;
+        for ring in &mut self.rings {
+            input.f32s(ring)?;
+        }
+        let size = self.rings.len() * self.rows * self.n_embd;
+        self.checkpoints.clear();
+        for _ in 0..input.count(self.max_checkpoints)? {
+            let position = input.count(len)?;
+            let before = self.checkpoints.last().map_or(self.rows, |last| last.0);
+            if position < before {
+                return Err(damaged());
+            }
+            let mut saved = vec![0.0; size];
+            input.f32s(&mut saved)?;
+            self.checkpoints.push((position, saved));
+        }
+        Ok(())
     }
 
     /// Bytes of memory the rings and checkpoints take.

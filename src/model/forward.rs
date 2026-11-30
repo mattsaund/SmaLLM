@@ -62,6 +62,7 @@ use super::kv::{CacheType, KvCache};
 use super::matmul::{ActScratch, Engine, TILE_BATCH, Target};
 use super::recurrent::{self, RecurrentState};
 use super::rwkv::{self, RwkvScratch};
+use super::state::{Fingerprint, Reader, Writer};
 use super::weights::{
     AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights,
     PerLayerInputs, PerLayerWeights, Plain, Weights,
@@ -1039,6 +1040,63 @@ impl Session {
         self.conv.shift(keep, discard);
         self.recurrent.shift(keep, discard);
         self.tokens.drain(keep..keep + discard);
+    }
+
+    /// Empties the context without reading anything again, whatever state it
+    /// is in.
+    pub(super) fn reset(&mut self) {
+        self.kv.clear();
+        self.conv.rewind(0);
+        self.recurrent.rewind(0);
+        self.tokens.clear();
+        self.anchor = None;
+        self.prompting = false;
+    }
+
+    /// A hash of what a saved context depends on: the model, how it rotates
+    /// positions in this session, and what the cache stores.
+    pub(super) fn fingerprint(&self) -> Fingerprint {
+        let mut hash = Fingerprint::new();
+        let model = &self.model;
+        hash.add(&(model.config().n_layer as u64).to_le_bytes());
+        hash.add(&(model.config().n_vocab as u64).to_le_bytes());
+        hash.add(self.kv.ty().name().as_bytes());
+        for kind in &self.scratch.rope.kinds {
+            hash.add(&kind.scale.to_le_bytes());
+            for frequency in &kind.freqs {
+                hash.add(&frequency.to_le_bytes());
+            }
+        }
+        // The file's length and a little of it here and there, so that
+        // models of the same shape are told apart without reading them.
+        let file = model.gguf().mapping().as_slice();
+        hash.add(&(file.len() as u64).to_le_bytes());
+        for part in 0..64 {
+            let start = file.len() / 64 * part;
+            hash.add(&file[start..(start + 64).min(file.len())]);
+        }
+        hash
+    }
+
+    /// Writes what the model keeps of the context.
+    pub(super) fn save_states(&self, out: &mut Writer<'_>) -> Result<()> {
+        self.kv.save_to(out)?;
+        self.conv.save_to(out)?;
+        self.recurrent.save_to(out)
+    }
+
+    /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into
+    /// an empty context.
+    pub(super) fn restore_states(
+        &mut self,
+        tokens: Vec<u32>,
+        input: &mut Reader<'_>,
+    ) -> Result<()> {
+        self.kv.restore_from(tokens.len(), input)?;
+        self.conv.restore_from(tokens.len(), input)?;
+        self.recurrent.restore_from(tokens.len(), input)?;
+        self.tokens = tokens;
+        Ok(())
     }
 
     /// Empties the context.

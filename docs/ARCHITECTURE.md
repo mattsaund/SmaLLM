@@ -408,6 +408,13 @@ gap, which is all a rotary position embedding needs to place a key at a new
 position. Nothing is read again, and the kept tokens still carry what they
 took from the dropped ones, as in llama.cpp's context shift.
 
+**Saved contexts.** `model/state.rs` writes what the model keeps of the
+tokens to a file, as it is in memory: cache chunks, convolution states and
+recurrent states. A fingerprint of the model file, the rotary tables and the
+cache type keeps a file from being loaded where it would not fit. What the
+file says is checked before it is used, and a file that ends early leaves an
+empty context.
+
 ## Threads
 
 A forward pass runs a few hundred short parallel loops per token, so the

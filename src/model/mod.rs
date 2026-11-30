@@ -23,6 +23,7 @@ mod kv;
 mod matmul;
 mod recurrent;
 mod rwkv;
+mod state;
 mod weights;
 
 #[cfg(test)]

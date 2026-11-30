@@ -127,7 +127,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | No |
 | LoRA, control vectors | No | Yes | LoRA |
 | Key/value cache | 16- or 32-bit floats, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
-| Save and restore a session | No | Yes | No |
+| Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
 | Token probabilities | Yes, and scoring a prompt (`echo`) | Yes | Yes |
 | Sampling defaults from the model file | Yes | Yes | Own model parameters |
@@ -167,7 +167,7 @@ reranking, reasoning output, and full-context handling.
 4. No Jinja templates. A model whose chat format is not one of the 15 has
    no chat.
 5. The server handles one request at a time, and one model.
-6. LoRA, session files, and converting or quantizing models.
+6. LoRA, and converting or quantizing models.
 
 **On ARM** (one board so far, the A733): memory is as far ahead as on x86.
 On Q4_K_M SmaLLM reads prompts 1.8 times as fast as llama.cpp and generates

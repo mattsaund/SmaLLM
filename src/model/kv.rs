@@ -20,6 +20,8 @@
 
 use std::ops::Range;
 
+use super::state::{Reader, Writer, damaged};
+use crate::error::Result;
 use crate::kernels::{Kernels, Rows};
 use crate::tensor::f16::f16_to_f32;
 
@@ -126,6 +128,22 @@ impl Chunk {
         match self {
             Chunk::F32(stored) => stored[at..at + values.len()].copy_from_slice(values),
             Chunk::F16(stored) => kernels.to_half(values, &mut stored[at..at + values.len()]),
+        }
+    }
+
+    /// Writes the elements in `range` as they are stored.
+    fn save(&self, range: Range<usize>, out: &mut Writer<'_>) -> Result<()> {
+        match self {
+            Chunk::F32(stored) => out.f32s(&stored[range]),
+            Chunk::F16(stored) => out.u16s(&stored[range]),
+        }
+    }
+
+    /// Reads the elements in `range` back.
+    fn restore(&mut self, range: Range<usize>, input: &mut Reader<'_>) -> Result<()> {
+        match self {
+            Chunk::F32(stored) => input.f32s(&mut stored[range]),
+            Chunk::F16(stored) => input.u16s(&mut stored[range]),
         }
     }
 
@@ -301,6 +319,13 @@ impl KvCache {
         }
     }
 
+    /// Forgets everything, and frees every chunk.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.heads.fill_with(HeadCache::default);
+        self.valid.fill_with(Vec::new);
+    }
+
     /// Frees what layers with a window will not read again, for a context
     /// that may still be cut back to any position from `anchor` on. Chunks
     /// go as a whole, and the first [`HEAD_POSITIONS`] stay. The data a cut
@@ -343,6 +368,105 @@ impl KvCache {
             }
         }
         len
+    }
+
+    /// What the cache stores keys and values as.
+    pub fn ty(&self) -> CacheType {
+        self.ty
+    }
+
+    /// The positions a layer holds, in order.
+    fn held(&self, layer: usize) -> Vec<Range<usize>> {
+        match self.windows[layer] {
+            0 => std::iter::once(0..self.len).collect(),
+            _ => self.valid[layer].clone(),
+        }
+    }
+
+    /// Writes what every layer holds.
+    pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
+        out.u64(self.len as u64)?;
+        for (layer, shape) in self.layers.iter().enumerate() {
+            if shape.n_heads == 0 {
+                continue;
+            }
+            let held = self.held(layer);
+            out.u64(held.len() as u64)?;
+            for range in &held {
+                out.u64(range.start as u64)?;
+                out.u64(range.end as u64)?;
+            }
+            for head in &self.heads[shape.first..shape.first + shape.n_heads] {
+                for range in &held {
+                    for (chunk, rows) in chunk_rows(range.clone()) {
+                        let scaled = |dim: usize| rows.start * dim..rows.end * dim;
+                        head.keys[chunk].save(scaled(shape.head_dim), out)?;
+                        head.values[chunk].save(scaled(shape.value_dim), out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads what [`save_to`](Self::save_to) wrote into an empty cache, which must
+    /// come out at `len` positions.
+    pub fn restore_from(&mut self, len: usize, input: &mut Reader<'_>) -> Result<()> {
+        if input.count(len)? != len {
+            return Err(damaged());
+        }
+        for layer in 0..self.layers.len() {
+            let shape = self.layers[layer];
+            if shape.n_heads == 0 {
+                continue;
+            }
+            // The ranges a layer holds are in order and do not touch.
+            let mut held: Vec<Range<usize>> = Vec::new();
+            for _ in 0..input.count(len + 1)? {
+                let range = input.count(len)?..input.count(len)?;
+                let after = held.last().map_or(0, |last| last.end + 1);
+                if range.start < after.min(len) || range.end < range.start {
+                    return Err(damaged());
+                }
+                held.push(range);
+            }
+            let whole = 0..len;
+            if self.windows[layer] == 0 && held != std::slice::from_ref(&whole) {
+                return Err(damaged());
+            }
+            for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
+                let chunks = len.div_ceil(CHUNK_POSITIONS);
+                head.keys.resize_with(chunks, || Chunk::new(self.ty, 0));
+                head.values.resize_with(chunks, || Chunk::new(self.ty, 0));
+                for range in &held {
+                    for (chunk, rows) in chunk_rows(range.clone()) {
+                        let scaled = |dim: usize| rows.start * dim..rows.end * dim;
+                        let keys = &mut head.keys[chunk];
+                        keys.ensure(CHUNK_POSITIONS * shape.head_dim);
+                        keys.restore(scaled(shape.head_dim), input)?;
+                        let values = &mut head.values[chunk];
+                        values.ensure(CHUNK_POSITIONS * shape.value_dim);
+                        values.restore(scaled(shape.value_dim), input)?;
+                    }
+                }
+            }
+            if self.windows[layer] > 0 {
+                self.valid[layer] = held;
+            }
+        }
+        self.len = len;
+        // The last chunk of every head has room for what comes next.
+        for (head, (&dim, &value_dim)) in self
+            .heads
+            .iter_mut()
+            .zip(self.head_dims.iter().zip(&self.value_dims))
+        {
+            if let (Some(keys), Some(values)) = (head.keys.last_mut(), head.values.last_mut()) {
+                keys.ensure(CHUNK_POSITIONS * dim);
+                values.ensure(CHUNK_POSITIONS * value_dim);
+            }
+        }
+        Ok(())
     }
 
     /// Removes positions `keep..keep + discard` and moves the later ones
@@ -472,6 +596,18 @@ impl KvCache {
             position = run_end;
         }
     }
+}
+
+/// The chunks that hold the positions in `range`, each with the rows of it
+/// that do.
+fn chunk_rows(range: Range<usize>) -> impl Iterator<Item = (usize, Range<usize>)> {
+    let chunks = range.start / CHUNK_POSITIONS..range.end.div_ceil(CHUNK_POSITIONS);
+    chunks.map(move |chunk| {
+        let first = chunk * CHUNK_POSITIONS;
+        let start = range.start.max(first) - first;
+        let end = range.end.min(first + CHUNK_POSITIONS) - first;
+        (chunk, start..end.max(start))
+    })
 }
 
 /// Keeps only the part of `ranges` inside `within`.

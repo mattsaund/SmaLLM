@@ -4,10 +4,13 @@
 //! answers once and the program exits. Without one, it opens a chat that
 //! keeps the conversation in context from turn to turn.
 
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::path::Path;
 
 use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Options, Stats};
+use smallm::json::Json;
 use smallm::{Model, Session};
 
 use super::{
@@ -17,7 +20,7 @@ use super::{
 use crate::args::{self, Args, Spec, switch, value};
 use crate::term;
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 8] = [
     value(
         "max-tokens",
         Some('n'),
@@ -30,6 +33,11 @@ const SPECS: [Spec; 7] = [
     ),
     value("file", Some('f'), "Read the prompt from a file"),
     value("stop", None, "Stop when this text appears. May be repeated"),
+    value(
+        "session",
+        None,
+        "Keep the conversation in this file: go on with the one in it, and save it at the end",
+    ),
     switch("show-special", None, "Show control tokens in the output"),
     switch(
         "verbose",
@@ -111,25 +119,119 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     }
     term::install_interrupt_handler();
 
-    let system = args.get("system").map(str::to_string);
+    let file = args.get("session").map(Path::new);
+    let mut talk = Conversation::default();
+    if let Some(path) = file.filter(|path| path.exists()) {
+        talk = Conversation::load(path, &mut session)?;
+    }
+    if let Some(system) = args.get("system") {
+        talk.system = Some(system.to_string());
+    }
     match one_shot_prompt(&args)? {
         Some(prompt) => {
             let stats = match template {
-                Some(template) => {
-                    let mut messages: Vec<Message> = system
-                        .iter()
-                        .map(|text| Message::new(Role::System, text))
-                        .collect();
-                    messages.push(Message::new(Role::User, prompt));
-                    answer(&mut session, template, &messages, &options)?.1
-                }
+                Some(template) => talk.answer(&mut session, template, &prompt, &options)?,
                 None => complete(&mut session, &prompt, &options)?,
             };
             println!();
             report.answer(&stats);
-            Ok(())
         }
-        None => chat(&mut session, model, template, system, &options, report),
+        None => chat(&mut session, model, template, &mut talk, &options, report)?,
+    }
+    match file {
+        Some(path) => talk.save(path, &session),
+        None => Ok(()),
+    }
+}
+
+/// A conversation, as it is kept in a file.
+#[derive(Default)]
+struct Conversation {
+    system: Option<String>,
+    messages: Vec<Message>,
+}
+
+impl Conversation {
+    /// Answers `prompt` as the next message, and keeps both.
+    fn answer(
+        &mut self,
+        session: &mut Session,
+        template: Format,
+        prompt: &str,
+        options: &Options,
+    ) -> Result<Stats, String> {
+        self.messages.push(Message::new(Role::User, prompt));
+        let mut messages: Vec<Message> = self
+            .system
+            .iter()
+            .map(|text| Message::new(Role::System, text))
+            .collect();
+        messages.extend(self.messages.iter().cloned());
+        let (reply, stats) = answer(session, template, &messages, options)?;
+        self.messages.push(Message::new(Role::Assistant, reply));
+        Ok(stats)
+    }
+
+    fn clear(&mut self, session: &mut Session) {
+        self.messages.clear();
+        session.clear();
+    }
+
+    /// Saves the conversation, and the context the model has of it.
+    fn save(&self, path: &Path, session: &Session) -> Result<(), String> {
+        let messages = self.messages.iter().map(|message| {
+            Json::object([
+                ("role", Json::string(message.role.name())),
+                ("content", Json::string(&message.content)),
+            ])
+        });
+        let system = self.system.as_ref().map_or(Json::Null, Json::string);
+        let note = Json::object([
+            ("system", system),
+            ("messages", Json::Array(messages.collect())),
+        ]);
+        // The new file takes the old one's place once it is whole.
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(".part");
+        let partial = Path::new(&partial);
+        let error = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+        let write = || -> smallm::Result<()> {
+            let mut out = BufWriter::new(File::create(partial)?);
+            session.save(&mut out, note.to_text().as_bytes())?;
+            out.into_inner().map_err(|error| error.into_error())?;
+            std::fs::rename(partial, path)?;
+            Ok(())
+        };
+        write().map_err(|problem| {
+            let _ = std::fs::remove_file(partial);
+            error(&problem)
+        })
+    }
+
+    /// Loads a conversation, and the context the model had of it.
+    fn load(path: &Path, session: &mut Session) -> Result<Conversation, String> {
+        let error = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+        let file = File::open(path).map_err(|problem| error(&problem))?;
+        let note = session
+            .restore(&mut BufReader::new(file))
+            .map_err(|problem| error(&problem))?;
+        let note = String::from_utf8_lossy(&note);
+        let note = Json::parse(&note).map_err(|problem| error(&problem))?;
+        let mut talk = Conversation {
+            system: note
+                .get("system")
+                .and_then(Json::as_str)
+                .map(str::to_string),
+            messages: Vec::new(),
+        };
+        for message in note.get("messages").and_then(Json::as_array).unwrap_or(&[]) {
+            let text = |name: &str| message.get(name).and_then(Json::as_str);
+            if let Some((role, content)) = text("role").zip(text("content")) {
+                let role = Role::from_name(role).ok_or_else(|| error(&"unknown role"))?;
+                talk.messages.push(Message::new(role, content));
+            }
+        }
+        Ok(talk)
     }
 }
 
@@ -251,6 +353,8 @@ const CHAT_HELP: &str = "\
 Commands:
   /clear            forget the conversation
   /system <text>    set the system message and start over
+  /save <file>      save the conversation
+  /load <file>      go on with a saved one
   /help             show this list
   /exit             leave (Ctrl+D works too)
 Start a message with \"\"\" to write several lines, and end it the same way.
@@ -261,7 +365,7 @@ fn chat(
     session: &mut Session,
     model: &Model,
     template: Option<Format>,
-    mut system: Option<String>,
+    talk: &mut Conversation,
     options: &Options,
     report: Report,
 ) -> Result<(), String> {
@@ -272,7 +376,9 @@ fn chat(
             "This model has no chat format, so each line you type is completed as plain text."
         ),
     }
-    let mut messages: Vec<Message> = Vec::new();
+    if !talk.messages.is_empty() {
+        eprintln!("Going on after {} messages.", talk.messages.len());
+    }
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
@@ -290,21 +396,39 @@ fn chat(
                 continue;
             }
             "/clear" => {
-                messages.clear();
-                session.clear();
+                talk.clear(session);
                 eprintln!("Conversation cleared.");
                 continue;
             }
             _ => {}
         }
         if let Some(text) = input.strip_prefix("/system") {
-            system = Some(text.trim().to_string()).filter(|text| !text.is_empty());
-            messages.clear();
-            session.clear();
-            eprintln!(
-                "System message {}.",
-                if system.is_some() { "set" } else { "removed" }
-            );
+            talk.system = Some(text.trim().to_string()).filter(|text| !text.is_empty());
+            talk.clear(session);
+            let done = if talk.system.is_some() {
+                "set"
+            } else {
+                "removed"
+            };
+            eprintln!("System message {done}.");
+            continue;
+        }
+        // A file that cannot be used is no reason to end the chat.
+        if let Some(name) = input.strip_prefix("/save ") {
+            match talk.save(Path::new(name.trim()), session) {
+                Ok(()) => eprintln!("Saved {} messages.", talk.messages.len()),
+                Err(error) => eprintln!("smallm: {error}"),
+            }
+            continue;
+        }
+        if let Some(name) = input.strip_prefix("/load ") {
+            match Conversation::load(Path::new(name.trim()), session) {
+                Ok(loaded) => {
+                    *talk = loaded;
+                    eprintln!("Going on after {} messages.", talk.messages.len());
+                }
+                Err(error) => eprintln!("smallm: {error}"),
+            }
             continue;
         }
         if input.starts_with('/') {
@@ -313,17 +437,7 @@ fn chat(
         }
 
         let stats = match template {
-            Some(template) => {
-                messages.push(Message::new(Role::User, input));
-                let mut prompt: Vec<Message> = system
-                    .iter()
-                    .map(|text| Message::new(Role::System, text))
-                    .collect();
-                prompt.extend(messages.iter().cloned());
-                let (reply, stats) = answer(session, template, &prompt, options)?;
-                messages.push(Message::new(Role::Assistant, reply));
-                stats
-            }
+            Some(template) => talk.answer(session, template, input, options)?,
             None => complete(session, input, options)?,
         };
         println!();

@@ -147,7 +147,9 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
       measured while generating, so it should stop where it does not pay.
 - [ ] EAGLE3 and multi-token prediction heads as drafters.
-- [ ] Saving a session's context to a file and loading it again.
+- [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots/0` in the
+      server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
+      instead of 3.8.
 - [ ] An 8-bit and a 4-bit key/value cache, for long contexts. High value on boards.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the

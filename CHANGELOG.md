@@ -28,6 +28,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   What a guess costs and how often it is right are measured along the way,
   and it stops where it does not pay. `--draft-max` sets how far to guess, 0
   for not at all. Mamba and RWKV models do not guess.
+- **Conversations kept in a file.** `--session` goes on with the one in a
+  file and saves it at the end, and `/save` and `/load` do so in a chat. The
+  file holds the model's cache, so nothing is read again: 2,311 tokens of
+  Llama 3.2 1B are back in 0.3 seconds instead of 3.8 (i7-14700K). In the
+  server, `--slot-save-path` turns on llama.cpp's `/slots/0?action=save`,
+  `restore` and `erase`, and `GET /slots` shows what the context holds. The
+  library has `Session::save` and `Session::restore`.
 - **Token probabilities.** The server takes `logprobs` and `top_logprobs` in
   chats, `logprobs` in plain completions, and llama.cpp's `n_probs`. With
   `echo` a plain completion scores its prompt, which evaluation tools use.
