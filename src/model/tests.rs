@@ -2271,7 +2271,10 @@ fn logits_of_every_token_are_those_of_every_prefix() {
                 spec.arch
             );
         }
-        // More tokens than are computed together, in one batch.
+        // More tokens than are computed together, in one batch. A sum's last
+        // bit may then differ, and where an activation lies between two
+        // 8-bit values that decides which one it becomes. So this only
+        // tells the tokens apart.
         let mut whole = session(&model, 3, 32, None);
         let mut rows = Vec::new();
         whole
@@ -2283,7 +2286,7 @@ fn logits_of_every_token_are_those_of_every_prefix() {
                 .map(|&v| v as f64)
                 .collect();
             let error = relative_error(row, &expected);
-            assert!(error < 2e-3, "{} token {index}: {error}", spec.arch);
+            assert!(error < 0.05, "{} token {index}: {error}", spec.arch);
         }
         assert_eq!(whole.logits(), &rows[20][..]);
     }
