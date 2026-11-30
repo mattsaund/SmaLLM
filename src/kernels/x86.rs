@@ -31,7 +31,10 @@ pub static KERNELS: Kernels = kernels("avx2", tile_dot);
 /// Kernels for CPUs that also have AVX-VNNI.
 pub static KERNELS_VNNI: Kernels = kernels("avx2+vnni", tile_dot_vnni);
 
-/// Builds a kernel table. Only the tile kernel differs between the two.
+/// Kernels for CPUs that have the same instruction as a part of AVX-512.
+pub static KERNELS_AVX512: Kernels = kernels("avx2+avx512vnni", tile_dot_avx512);
+
+/// Builds a kernel table. Only the tile kernel differs between them.
 const fn kernels(name: &'static str, tile_dot: TileDot) -> Kernels {
     Kernels {
         name,
@@ -78,6 +81,13 @@ unsafe fn cpuid(leaf: u32, sub_leaf: u32) -> CpuidResult {
 pub fn has_vnni() -> bool {
     // SAFETY: every x86-64 CPU has the CPUID instruction.
     unsafe { cpuid(0, 0).eax >= 7 && cpuid(7, 0).eax >= 1 && cpuid(7, 1).eax & (1 << 4) != 0 }
+}
+
+/// True when the running CPU has AVX-512's form of that instruction, for
+/// registers of 256 bits. AMD has it since Zen 4, and Intel has it in the 10th
+/// and 11th generation Core and in servers.
+pub fn has_avx512_vnni() -> bool {
+    is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512vnni")
 }
 
 /// True when the running CPU has every feature these kernels use.
@@ -158,7 +168,7 @@ unsafe fn hsum(v: __m256) -> f32 {
 /// from quantizing them.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn tile_dot_impl<const VNNI: bool>(
+unsafe fn tile_dot_impl<const VNNI: u8>(
     tile: &Tile,
     act: ActRef,
     scaled_sums: *const f32,
@@ -197,10 +207,10 @@ unsafe fn tile_dot_impl<const VNNI: bool>(
             let (w2, a2) = operands!($step + 2);
             let (w3, a3) = operands!($step + 3);
             let none = _mm256_setzero_si256();
-            let even = dpbusd(none, _mm256_xor_si256(w0, $flip), a0);
-            let even = dpbusd(even, _mm256_xor_si256(w2, $flip), a2);
-            let odd = dpbusd(none, _mm256_xor_si256(w1, $flip), a1);
-            let odd = dpbusd(odd, _mm256_xor_si256(w3, $flip), a3);
+            let even = dpbusd::<VNNI>(none, _mm256_xor_si256(w0, $flip), a0);
+            let even = dpbusd::<VNNI>(even, _mm256_xor_si256(w2, $flip), a2);
+            let odd = dpbusd::<VNNI>(none, _mm256_xor_si256(w1, $flip), a1);
+            let odd = dpbusd::<VNNI>(odd, _mm256_xor_si256(w3, $flip), a3);
             _mm256_add_epi32(even, odd)
         }};
     }
@@ -272,13 +282,13 @@ unsafe fn tile_dot_impl<const VNNI: bool>(
     // groups of `group`, their scaled sums when the tile has offsets, and
     // room for 8 outputs. Every index below stays inside those sizes.
     unsafe {
-        let total = if VNNI && tile.signed {
+        let total = if VNNI != NONE && tile.signed {
             let flip = _mm256_set1_epi8(-128);
             reduce!(tile.has_offset, |s| {
                 let surplus = 128 * *act.sums.add(s / 4) as i32;
                 _mm256_sub_epi32(vnni_rows!(s, flip), _mm256_set1_epi32(surplus))
             })
-        } else if VNNI {
+        } else if VNNI != NONE {
             let flip = _mm256_setzero_si256();
             reduce!(tile.has_offset, |s| vnni_rows!(s, flip))
         } else if tile.signed {
@@ -309,7 +319,7 @@ unsafe fn tile_dot_impl<const VNNI: bool>(
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn tile_dot(tile: &Tile, act: ActRef, scaled_sums: *const f32, group: usize, out: *mut f32) {
     // SAFETY: forwarded contract.
-    unsafe { tile_dot_impl::<false>(tile, act, scaled_sums, group, out) }
+    unsafe { tile_dot_impl::<NONE>(tile, act, scaled_sums, group, out) }
 }
 
 /// The tile kernel for CPUs with AVX-VNNI.
@@ -323,29 +333,58 @@ unsafe fn tile_dot_vnni(
 ) {
     // SAFETY: forwarded contract. This table is only chosen when the CPU
     // reports the extension.
-    unsafe { tile_dot_impl::<true>(tile, act, scaled_sums, group, out) }
+    unsafe { tile_dot_impl::<VEX>(tile, act, scaled_sums, group, out) }
 }
 
-/// The AVX-VNNI instruction `vpdpbusd`: multiplies 32 unsigned bytes of
-/// `weights` with 32 signed bytes of `acts` and adds each four neighboring
-/// products to one 32-bit lane of `sums`.
+/// The tile kernel for CPUs with AVX-512's form of the instruction.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_dot_avx512(
+    tile: &Tile,
+    act: ActRef,
+    scaled_sums: *const f32,
+    group: usize,
+    out: *mut f32,
+) {
+    // SAFETY: as above.
+    unsafe { tile_dot_impl::<EVEX>(tile, act, scaled_sums, group, out) }
+}
+
+/// Which form of [`dpbusd`] a tile kernel uses: none, the one of AVX-VNNI or
+/// the one of AVX-512.
+const NONE: u8 = 0;
+const VEX: u8 = 1;
+const EVEX: u8 = 2;
+
+/// The instruction `vpdpbusd`: multiplies 32 unsigned bytes of `weights` with
+/// 32 signed bytes of `acts` and adds each four neighboring products to one
+/// 32-bit lane of `sums`.
 ///
-/// Written in assembly because the intrinsic for it is newer than the
-/// oldest compiler this crate supports. The `{vex}` prefix selects the
-/// AVX-VNNI encoding, not the AVX-512 one.
+/// Written in assembly because the intrinsics for it are newer than the
+/// oldest compiler this crate supports. The prefix selects the encoding of
+/// `FORM`.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn dpbusd(mut sums: __m256i, weights: __m256i, acts: __m256i) -> __m256i {
+unsafe fn dpbusd<const FORM: u8>(mut sums: __m256i, weights: __m256i, acts: __m256i) -> __m256i {
     // SAFETY: the instruction only touches the three registers it is
     // given. The caller guarantees the CPU has it.
     unsafe {
-        asm!(
-            "{{vex}} vpdpbusd {sums}, {weights}, {acts}",
-            sums = inout(ymm_reg) sums,
-            weights = in(ymm_reg) weights,
-            acts = in(ymm_reg) acts,
-            options(pure, nomem, nostack, preserves_flags),
-        );
+        if FORM == EVEX {
+            asm!(
+                "{{evex}} vpdpbusd {sums}, {weights}, {acts}",
+                sums = inout(ymm_reg) sums,
+                weights = in(ymm_reg) weights,
+                acts = in(ymm_reg) acts,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        } else {
+            asm!(
+                "{{vex}} vpdpbusd {sums}, {weights}, {acts}",
+                sums = inout(ymm_reg) sums,
+                weights = in(ymm_reg) weights,
+                acts = in(ymm_reg) acts,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
     }
     sums
 }

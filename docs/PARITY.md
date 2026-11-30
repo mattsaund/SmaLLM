@@ -105,7 +105,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| x86 CPU | AVX2, AVX-VNNI | AVX2, AVX-512, AMX and more | Yes (llama.cpp) |
+| x86 CPU | AVX2, AVX-VNNI, AVX-512 VNNI at 256 bits | AVX2, AVX-512, AMX and more | Yes (llama.cpp) |
 | ARM64 CPU | NEON, dot product | NEON, dot product, i8mm, SVE, KleidiAI | Yes (llama.cpp) |
 | ARMv7, RISC-V | Portable code | Vector kernels for RISC-V | No builds |
 | GPU | None | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |

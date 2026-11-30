@@ -5,6 +5,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **AVX-512's byte multiply** where a CPU has no AVX-VNNI: AMD's Zen 4 and
+  Intel's 10th and 11th generation Core. The multiplies of Q8_0, MXFP4 and
+  the IQ formats take 28 percent less time with it in prompts (measured on an
+  EPYC 9V45), and those of Q4_K as much.
 - **More encoders.** ModernBERT, its rerankers included, EuroBERT and NeoBERT
   make embeddings. Ninety-two architectures in all.
 
