@@ -7,8 +7,8 @@ move.
 
 State as of SmaLLM 0.6.1 (2026-11-30), against llama.cpp b12858 and Ollama
 0.40.18. Features of llama.cpp are counted from its source (see "Keeping this
-page current" below). Ollama's are from what is known of it, except where
-they are measured.
+page current" below). Ollama's were tried on 0.40.18 or read in its release
+notes where that was possible. The rest is what is known of it.
 
 ## Measured
 
@@ -145,9 +145,9 @@ near its ceiling on every engine.
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 90 decoders and 5 encoders | 184 names, including vision, audio and TTS | Most popular families |
+| Architectures | 90 decoders and 5 encoders | 183 names, including vision, audio and TTS | Most popular families |
 | Missing from SmaLLM | DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Hunyuan V4, Raon 1, Bloom, MPT, T5, RWKV's distillations of Qwen and more | Has them | Has some |
-| Image and audio input | No | Yes | Images |
+| Image and audio input | No | Yes | Yes, for some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
 | Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV | Same, plus PLaMo 2 | Same |
@@ -163,7 +163,7 @@ near its ceiling on every engine.
 | Grammar and JSON schema | GBNF (no token literals) and JSON schema | GBNF and JSON schema | JSON schema |
 | Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
-| Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | No |
+| Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | Draft models |
 | LoRA, control vectors | Yes | Yes | LoRA |
 | Key/value cache | 32- or 16-bit floats or 8-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
@@ -177,7 +177,7 @@ near its ceiling on every engine.
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
-| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, infill, transcription, TTS, without Ollama's | Its own, Anthropic Messages |
+| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, infill, transcription, TTS, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
@@ -194,10 +194,12 @@ near its ceiling on every engine.
 **Ahead:** memory (6 to 150 times less of a process's own), size (a fifth of
 llama.cpp's libraries, a sixteenth with its server), and prompts on x86 and
 ARM, 1.4 to 1.5 times as fast on average on x86 and 1.2 to 7 times on ARM's
-Q4_K_M and low-bit files. Generation is ahead of llama.cpp and Ollama as they
-are released, with one client and with several.
+Q4_K_M and low-bit files. Generation is ahead of llama.cpp's release on 28 of
+29 models and formats on x86 and on 13 of 14 on ARM, and with four clients.
 
-**At parity:** CPU inference for the most-used model families, every
+**At parity:** generation against Ollama and a tuned llama.cpp (1.03 to 1.04
+times as fast on average on x86, ahead of Ollama on 21 of 29 there and on 9 of
+9 on ARM), CPU inference for the most-used model families, every
 common weight format, tokenizers, chat templates, tools, grammars and JSON
 schemas, samplers, speculative decoding, LoRA and control vectors, the OpenAI,
 Anthropic and Ollama APIs, requests at the same time, several models in one
@@ -210,9 +212,13 @@ handling.
 2. No image or audio input. About half of llama.cpp's architectures, with
    the widely used ones among them.
 3. Converting and quantizing models.
-4. Generation against a tuned llama.cpp on one x86 thread (4 percent), and
-   with gpt-oss, IQ2_XXS and IQ1 files (4 to 16 percent).
+4. Generation against the faster of Ollama and a tuned llama.cpp on x86, on
+   one thread (4 percent) and on 8 with IQ1 (17 percent), IQ2_XXS and Q2_K
+   (7), Gemma 3 270M (5), gpt-oss (4), and Q3_K_M, IQ2_M and Gemma 4 (1 to 3).
 5. Q4_0 prompts on ARM (7 percent on two cores).
+
+The first item and the missing architectures are planned for 0.7.0
+([TODO.md](TODO.md)).
 
 ## Keeping this page current
 
@@ -226,11 +232,11 @@ handling.
 - **llama.cpp:** count from its source when updating the reference version:
 
   ```sh
-  sed -n '/LLM_ARCH_NAMES = {/,/^};/p' src/llama-arch.cpp | grep -c '{ LLM_ARCH_'
+  sed -n '/LLM_ARCH_NAMES = {/,/^};/p' src/llama-arch.cpp | grep -c '{ LLM_ARCH_'  # and (unknown)
   sed -n '/LLM_CHAT_TEMPLATES = {/,/^};/p' src/llama-chat.cpp | grep -c '{ "'
   ls -d ggml/src/ggml-*/                     # backends
   grep -o 'llama_sampler_init_[a-z0-9_]*' include/llama.h | sort -u
   ```
 
-- **Ollama:** check its release notes. Mark anything unconfirmed as
-  approximate.
+- **Ollama:** check its release notes, and ask a test server for each API.
+  Mark anything unconfirmed as approximate.

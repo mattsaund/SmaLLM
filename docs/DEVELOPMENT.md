@@ -403,9 +403,9 @@ Measured 2026-11-30 on the A733, against llama.cpp b12858 and Ollama 0.40.18.
   handles one dot product at a time.
 - **Mamba 1** keeps a 32-bit copy of its decay rates, 21 MB for the 2.8B
   model.
-- **GPU, NPU**: nothing yet. The RK3588 has a Mali GPU and an NPU. The seam
-  is the `Kernels` table and the `device` field of the C API. Do not start
-  on this before the CPU numbers are in.
+- **GPU, NPU**: nothing yet, planned for 0.7.0 ([TODO.md](TODO.md)). The
+  RK3588 has a Mali GPU and an NPU. The seam is the `Kernels` table and the
+  `device` field of the C API.
 
 ## How the desktop numbers were measured
 
