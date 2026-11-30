@@ -16,6 +16,18 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and integer limits. Reasoning is free, only the answer is held to the
   grammar. Generation is as fast as without one. The library has
   `smallm::Grammar`, `generate::Options::grammar` and `smallm::json`.
+- **Guessing ahead (speculative decoding), on by default.** Where the next
+  tokens can be guessed, they are evaluated together with the last one,
+  which takes hardly longer than one token where memory is the limit. A
+  guess is what followed the same tokens earlier in the context, or the only
+  way a grammar leaves. `--model-draft` names a small model that guesses.
+  Every guess is checked against the sampler's own choice, and batches this
+  small compute exactly as single tokens do, so answers do not change. On
+  Llama 3.2 1B (i7-14700K, 8 threads) a code edit went from 36 to 90 tokens
+  per second and a JSON list from 48 to 86. Prose stayed as fast as it was.
+  What a guess costs and how often it is right are measured along the way,
+  and it stops where it does not pay. `--draft-max` sets how far to guess, 0
+  for not at all. Mamba and RWKV models do not guess.
 - **Token probabilities.** The server takes `logprobs` and `top_logprobs` in
   chats, `logprobs` in plain completions, and llama.cpp's `n_probs`. With
   `echo` a plain completion scores its prompt, which evaluation tools use.

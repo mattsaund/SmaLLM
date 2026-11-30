@@ -237,7 +237,7 @@ pub fn timings(stats: &Stats) -> Json {
     let prompt_ms = stats.prompt_time.as_secs_f64() * 1e3;
     let predicted_ms = stats.generate_time.as_secs_f64() * 1e3;
     let per_token = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
-    Json::object([
+    let mut members = vec![
         ("cache_n", Json::Number(stats.reused_tokens as f64)),
         ("prompt_n", Json::Number(prompt_n as f64)),
         ("prompt_ms", Json::Number(prompt_ms)),
@@ -256,7 +256,19 @@ pub fn timings(stats: &Stats) -> Json {
         ("context_n", Json::Number(stats.context_tokens as f64)),
         ("context_size", Json::Number(stats.context_size as f64)),
         ("context_bytes", Json::Number(stats.context_bytes as f64)),
-    ])
+    ];
+    // Guessed tokens, only when there were some, as in llama.cpp.
+    if stats.guessed_tokens > 0 {
+        let count = |n: usize| Json::Number(n as f64);
+        members.push(("draft_n", count(stats.guessed_tokens)));
+        members.push(("draft_n_accepted", count(stats.accepted_tokens)));
+    }
+    let members = members.into_iter();
+    Json::Object(
+        members
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+    )
 }
 
 /// The API's name for why a generation ended.
@@ -319,6 +331,8 @@ mod tests {
             prompt_time: Duration::ZERO,
             generated_tokens: 3,
             generate_time: Duration::ZERO,
+            guessed_tokens: 0,
+            accepted_tokens: 0,
             finish: Finish::Length,
             context_tokens: 8,
             context_size: 64,

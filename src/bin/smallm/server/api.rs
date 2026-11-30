@@ -65,6 +65,8 @@ pub struct Server {
     /// A seed for every request that gives none. Without it, each request
     /// draws its own.
     pub seed: Option<u64>,
+    /// Tokens to guess ahead, from `--draft-max`.
+    pub guess: Option<usize>,
     connections: AtomicUsize,
     next_id: AtomicU64,
 }
@@ -80,6 +82,7 @@ impl Server {
             model: Arc::clone(session.model()),
             sampler: SamplerConfig::from_model_file(session.model().gguf()),
             seed: None,
+            guess: None,
             session: Some(Mutex::new(session)),
             embedder: None,
             template,
@@ -196,6 +199,7 @@ impl Server {
             keep: None,
             sampler: SamplerConfig::default(),
             seed: None,
+            guess: None,
             connections: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
         }
@@ -437,6 +441,7 @@ impl Server {
         };
         job.options.overflow = self.overflow;
         job.options.keep = self.keep.or(system);
+        job.options.guess = self.guess;
         if tokens.is_empty() {
             return send_error(out, 400, "the prompt is empty");
         }
@@ -557,6 +562,8 @@ fn run(
         prompt_time: Duration::ZERO,
         generated_tokens: 0,
         generate_time: Duration::ZERO,
+        guessed_tokens: 0,
+        accepted_tokens: 0,
         finish: Finish::Length,
         context_tokens: session.tokens().len(),
         context_size: session.n_ctx(),

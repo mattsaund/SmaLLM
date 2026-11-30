@@ -492,6 +492,29 @@ Reasoning is not constrained, when it is told from the answer. An answer
 that nothing can follow ends at once, without evaluating the model again for
 an end token.
 
+### Guessing ahead
+
+Generating one token reads every weight from memory, and on most machines
+that is what takes the time. A batch of a few tokens reads the weights once
+for all of them. So when the next tokens can be guessed, the loop evaluates
+the last token and its guesses together (`Session::eval_rows`) and takes the
+logits after each. The sampler then picks the tokens one by one, as always.
+The first pick that differs from the guess ends the batch, and the context
+is cut back to there.
+
+Batches of up to seven tokens are multiplied row by row, as single tokens
+are, so their logits are the same to the last bit. The random draws come in
+the same order too. An answer is the same byte for byte with and without
+guesses, which a test checks for fifteen architectures.
+
+A guess is the only way a grammar leaves, the tokens of a draft model, or
+what followed the longest earlier match of the end of the context, at least
+three tokens long. How far it goes depends on what it is worth. The loop
+measures what a guessed token adds to the time of a batch, and how often
+each kind of guess was right of late. A token is guessed while the chance
+that it is reached and right is above its cost. Models with a recurrent
+state cannot take tokens back for free, and do not guess.
+
 ### Chat formats
 
 Chat formats are recognized from the template text in the model file and

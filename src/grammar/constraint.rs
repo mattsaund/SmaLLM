@@ -96,6 +96,22 @@ impl Machine {
         moves
     }
 
+    /// The one byte that leads anywhere from a state, if there is one.
+    fn only(&mut self, id: u32) -> Option<(u8, u32)> {
+        // A state with a byte on top of many stacks is seldom forced, and
+        // seen without working out where each byte leads.
+        let stacks = &self.states[id as usize].stacks;
+        let single = |stack: &Vec<u32>| match self.grammar.elements[*stack.last()? as usize] {
+            Element::Byte(low, high) if low == high => Some(low),
+            _ => None,
+        };
+        let byte = single(stacks.first()?)?;
+        if !stacks.iter().all(|stack| single(stack) == Some(byte)) {
+            return None;
+        }
+        Some((byte, self.step(id, byte)))
+    }
+
     fn complete(&self, id: u32) -> bool {
         self.states[id as usize].complete()
     }
@@ -198,6 +214,30 @@ impl TokenBytes {
         all
     }
 
+    /// The longest token that `text` starts with.
+    fn longest(&self, text: &[u8]) -> Option<u32> {
+        // In sorted order, the tokens that begin `text` come before it, the
+        // longest last.
+        let mut end = self
+            .order
+            .partition_point(|&token| self.token(token) <= text);
+        while end > 0 {
+            let token = self.order[end - 1];
+            let bytes = self.token(token);
+            if text.starts_with(bytes) {
+                return Some(token);
+            }
+            // Only tokens that share the beginning can still fit.
+            let shared = bytes.iter().zip(text).take_while(|(a, b)| a == b).count();
+            if shared == 0 {
+                return None;
+            }
+            let text = &text[..shared];
+            end = self.order[..end].partition_point(|&token| self.token(token) <= text);
+        }
+        None
+    }
+
     /// What a token writes.
     fn token(&self, token: u32) -> &[u8] {
         let (start, end) = (
@@ -272,6 +312,29 @@ impl Constraint {
         }
         let after = self.after(token);
         after != DEAD && !self.tokens.token(token).is_empty()
+    }
+
+    /// Adds to `out` up to `limit` tokens that write what must come next, as
+    /// far as there is only one way to go on.
+    pub fn forced(&mut self, limit: usize, out: &mut Vec<u32>) {
+        self.make_room();
+        let mut text = Vec::new();
+        let mut state = self.state;
+        while text.len() < 8 * limit {
+            let Some((byte, next)) = self.machine.only(state) else {
+                break;
+            };
+            text.push(byte);
+            state = next;
+        }
+        let mut rest = &text[..];
+        for _ in 0..limit {
+            let Some(token) = self.tokens.longest(rest) else {
+                break;
+            };
+            out.push(token);
+            rest = &rest[self.tokens.token(token).len()..];
+        }
     }
 
     /// Follows `token`, which [`allows`](Self::allows) has passed. A token

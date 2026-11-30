@@ -131,8 +131,8 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       microsecond per token, and masking 128,256 tokens 0.5 ms.
 - [ ] Grammars in the C API and the Python binding.
 - [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
-- [ ] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the text
-      could be read as a prompt, several times faster than one token at a time.
+- [x] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the tokens
+      are guessed and evaluated together.
 - [ ] Jinja chat templates, for models whose format is not one of the sixteen built in.
 - [x] More samplers: Mirostat 1 and 2, typical, XTC, top-n-sigma, dynamic temperature, presence and frequency
       penalties, and a bias on chosen tokens, in llama.cpp's order and with its option names.
@@ -140,7 +140,13 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       on 60 random histories.
 - [x] Token probabilities in the server (`logprobs`, `top_logprobs`, `n_probs`), and `echo` to score a prompt.
 - [ ] The order of the samplers as an option (`--samplers`), which is fixed today.
-- [ ] Speculative decoding: a small draft model, EAGLE3, and prompt lookup.
+- [x] Speculative decoding by prompt lookup, on by default (`--draft-max`), and with a small draft model
+      (`--model-draft`). Guessed tokens are evaluated in batches that compute exactly as single tokens do, so the
+      answer is the same byte for byte. On Llama 3.2 1B a code edit came out 2.5 times as fast and a JSON list 1.8
+      times, and prose no slower (i7-14700K, 8 threads).
+- [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
+      measured while generating, so it should stop where it does not pay.
+- [ ] EAGLE3 and multi-token prediction heads as drafters.
 - [ ] Saving a session's context to a file and loading it again.
 - [ ] An 8-bit and a 4-bit key/value cache, for long contexts. High value on boards.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,

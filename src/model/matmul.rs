@@ -49,7 +49,7 @@ const INLINE_QUANTIZE: usize = 16 * 1024;
 /// A batch of at least this many vectors takes the tile route. Below it,
 /// unpacking a row inside each dot product costs less than decoding it up
 /// front.
-const TILE_BATCH: usize = 8;
+pub const TILE_BATCH: usize = 8;
 
 /// The most rows any backend puts in a tile.
 const MAX_TILE_ROWS: usize = 8;

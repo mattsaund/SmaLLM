@@ -59,7 +59,7 @@ use super::Model;
 use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Rope, Routing, Yarn};
 use super::conv::ConvState;
 use super::kv::{CacheType, KvCache};
-use super::matmul::{ActScratch, Engine, Target};
+use super::matmul::{ActScratch, Engine, TILE_BATCH, Target};
 use super::recurrent::{self, RecurrentState};
 use super::rwkv::{self, RwkvScratch};
 use super::weights::{
@@ -612,6 +612,8 @@ pub struct Session {
     prompting: bool,
     /// Stage timings, when profiling is on.
     profile: Option<Profile>,
+    /// A small model that guesses this one's next tokens.
+    drafter: Option<Box<Session>>,
 }
 
 /// How far back each layer of the key/value cache reaches, one entry per
@@ -835,7 +837,38 @@ impl Session {
             anchor: None,
             prompting: false,
             profile: None,
+            drafter: None,
         })
+    }
+
+    /// Gives this session a smaller model that guesses its next tokens
+    /// while it generates (see [`Options::guess`](crate::generate::Options)).
+    /// The vocabularies must be the same, and the smaller model one that
+    /// can be cut back (see [`max_rows`](Self::max_rows)).
+    pub fn set_drafter(&mut self, drafter: Session) -> Result<()> {
+        let (draft, own) = (drafter.model.tokenizer(), self.model.tokenizer());
+        if !draft.same_vocabulary(own) {
+            return Err(Error::invalid(
+                "the draft model has another vocabulary, so it cannot guess for this one",
+            ));
+        }
+        if drafter.max_rows() == 1 {
+            return Err(Error::invalid(
+                "a draft model takes its wrong guesses back, which this one cannot",
+            ));
+        }
+        self.drafter = Some(Box::new(drafter));
+        Ok(())
+    }
+
+    /// Takes the draft model's session, for as long as one generation.
+    pub(crate) fn take_drafter(&mut self) -> Option<Box<Session>> {
+        self.drafter.take()
+    }
+
+    /// Puts back what [`take_drafter`](Self::take_drafter) gave.
+    pub(crate) fn put_drafter(&mut self, drafter: Option<Box<Session>>) {
+        self.drafter = drafter;
     }
 
     /// The model this session runs.
@@ -1032,6 +1065,41 @@ impl Session {
             self.run(tokens, true, Some(&mut each));
         }
         Ok(())
+    }
+
+    /// How many tokens [`eval_rows`](Self::eval_rows) takes at once.
+    ///
+    /// One for a model whose state cannot be cut back without reading tokens
+    /// again (Mamba, RWKV). For the others it is the largest batch whose
+    /// scores are, to the last bit, those of evaluating the tokens one by
+    /// one, and cutting the context back by that much costs nothing.
+    pub fn max_rows(&self) -> usize {
+        if self.recurrent.is_empty() {
+            self.batch.min(TILE_BATCH - 1).min(LOGIT_ROWS)
+        } else {
+            1
+        }
+    }
+
+    /// Like [`eval`](Self::eval), for up to [`max_rows`](Self::max_rows)
+    /// tokens, and keeps the logits after each of them for
+    /// [`row_logits`](Self::row_logits).
+    pub fn eval_rows(&mut self, tokens: &[u32]) -> Result<()> {
+        self.check(tokens)?;
+        if tokens.len() > self.max_rows() {
+            return Err(Error::invalid("too many tokens for one batch of rows"));
+        }
+        if !tokens.is_empty() {
+            self.run(tokens, true, Some(&mut |_, _| {}));
+        }
+        Ok(())
+    }
+
+    /// The logits after token `row` of the last [`eval_rows`]
+    /// (Self::eval_rows).
+    pub fn row_logits(&self, row: usize) -> &[f32] {
+        let n = self.logits.len();
+        &self.logit_rows[row * n..(row + 1) * n]
     }
 
     /// Whether `tokens` can be appended to the context.

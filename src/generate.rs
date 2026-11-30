@@ -9,15 +9,27 @@
 //! tokens already in the session, as every turn of a chat does, only the new
 //! part is evaluated.
 
+mod channels;
+mod guess;
+mod rail;
+mod stream;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::chat::{Format, Message};
 use crate::error::{Error, Result};
-use crate::grammar::{Constraint, Grammar, TokenBytes};
+use crate::grammar::Grammar;
 use crate::model::Session;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
+use channels::Channels;
+use guess::{Guesser, Source};
+use rail::Rail;
+use stream::{Flow, TextStream};
+
+/// Tokens guessed ahead, unless [`Options::guess`] says otherwise.
+const DEFAULT_GUESS: usize = 6;
 
 /// What generation does when the context window is full.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +87,12 @@ pub struct Options {
     /// Tokens at the start of the context that [`Overflow::Middle`] keeps.
     /// `None` keeps the prompt. At most half the window is kept either way.
     pub keep: Option<usize>,
+    /// Evaluate up to this many guessed tokens along with the last one, to
+    /// generate faster. Guesses come from the grammar and the context, and
+    /// are checked, so they never change the answer. `None` guesses up to
+    /// six, and zero none. Models with a recurrent state (Mamba, RWKV) never
+    /// guess.
+    pub guess: Option<usize>,
     /// Report how likely the model found each token of the answer, and this
     /// many of the most likely tokens it chose among. See [`Piece::tokens`].
     pub probabilities: Option<usize>,
@@ -170,6 +188,10 @@ pub struct Stats {
     pub generated_tokens: usize,
     /// Time spent generating.
     pub generate_time: Duration,
+    /// Tokens that were guessed ahead, and how many of them were right. See
+    /// [`Options::guess`].
+    pub guessed_tokens: usize,
+    pub accepted_tokens: usize,
     /// Why the generation ended.
     pub finish: Finish,
     /// Tokens in the context when the generation ended: the prompt and the
@@ -366,6 +388,22 @@ pub fn run_tokens_with(
     session: &mut Session,
     prompt: &[u32],
     options: &Options,
+    on_piece: impl FnMut(Piece<'_>) -> bool,
+) -> Result<Stats> {
+    // The draft model's session is out of the way while it guesses for this
+    // one.
+    let mut drafter = session.take_drafter();
+    let result = run_drafted(session, drafter.as_deref_mut(), prompt, options, on_piece);
+    session.put_drafter(drafter);
+    result
+}
+
+/// [`run_tokens_with`], with guesses from a draft model when there is one.
+fn run_drafted(
+    session: &mut Session,
+    mut drafter: Option<&mut Session>,
+    prompt: &[u32],
+    options: &Options,
     mut on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> Result<Stats> {
     if prompt.is_empty() {
@@ -430,9 +468,20 @@ pub fn run_tokens_with(
     let mut waiting: Vec<Choice> = Vec::new();
     let mut generated = 0;
     // A sampled token is evaluated only when another one is wanted, so the
-    // last token of an answer costs nothing.
+    // last token of an answer costs nothing. Guesses of what follows it are
+    // evaluated with it.
     let mut pending: Option<u32> = None;
-    let finish = loop {
+    let rows = session.max_rows();
+    let mut guesser = Guesser::new(options.guess.unwrap_or(DEFAULT_GUESS).min(rows - 1));
+    let mut guesses: Vec<u32> = Vec::new();
+    let mut source = Source::Match3;
+    let (mut guessed, mut accepted) = (0, 0);
+    let finish = 'answer: loop {
+        if options.max_tokens > 0 && generated >= options.max_tokens {
+            break Finish::Length;
+        }
+        guesses.clear();
+        let begun = Instant::now();
         if let Some(token) = pending.take() {
             if session.tokens().len() >= session.n_ctx() {
                 // Make room by dropping the older half of what may go.
@@ -447,64 +496,125 @@ pub fn run_tokens_with(
                     break Finish::Context;
                 }
             }
-            session.eval(&[token])?;
-        }
-        if options.max_tokens > 0 && generated >= options.max_tokens {
-            break Finish::Length;
-        }
-        let token = match &mut rail {
-            Some(rail) if channels.answering() => {
-                match rail.sample(&mut sampler, session, &channels) {
-                    Some(token) => token,
-                    None => break Finish::End,
+            // No more than the context and the answer have room for. The
+            // token after the last guess is one of the answer's as well.
+            let room = session.n_ctx() - session.tokens().len() - 1;
+            let left = match options.max_tokens {
+                0 => usize::MAX,
+                max => max - generated - 1,
+            };
+            let room = guesser.room(room.min(left));
+            if let (Some(rail), true) = (&mut rail, room > 0 && channels.answering()) {
+                rail.forced(room, &mut guesses);
+                source = Source::Forced;
+            }
+            if guesses.is_empty() && room > 0 {
+                let context = session.tokens();
+                match &mut drafter {
+                    Some(drafter) => {
+                        let limit = guesser.worth(Source::Draft, room);
+                        guess::draft(drafter, context, token, limit, &mut guesses);
+                        source = Source::Draft;
+                    }
+                    None => {
+                        let found = guess::look_up(context, token, room, &mut guesses);
+                        source = found.unwrap_or(source);
+                    }
                 }
             }
-            _ => sampler.sample(session.logits(), session.tokens()),
-        };
-        sampler.accept();
-        if tokenizer.is_end(token) {
-            break Finish::End;
+            if source != Source::Draft {
+                guesses.truncate(guesser.worth(source, guesses.len()));
+            }
+            if guesses.is_empty() {
+                session.eval(&[token])?;
+                guesser.evaluated_one(begun.elapsed());
+            } else {
+                guesses.insert(0, token);
+                session.eval_rows(&guesses)?;
+                guesses.remove(0);
+            }
         }
-        generated += 1;
-        pending = Some(token);
 
-        let mut piece = Vec::new();
-        tokenizer.append_piece(token, options.show_special, &mut piece);
-        let flow = match channels.route(token, &piece) {
-            None => Flow::Continue,
-            Some((text, true)) => thoughts.push(text, &mut |text: &str| {
-                on_piece(Piece {
-                    text,
-                    reasoning: true,
-                    tokens: &[],
-                })
-            }),
-            Some((text, false)) => {
-                if let Some(top) = options.probabilities {
-                    waiting.push(Choice::new(session.logits(), token, top));
+        // Pick the tokens after the evaluated one, as long as the guesses go
+        // on being right. `base` is the context up to the evaluated token.
+        let base = session.tokens().len() - guesses.len();
+        let mut right = 0;
+        let ended = loop {
+            let logits = match guesses.len() {
+                0 => session.logits(),
+                _ => session.row_logits(right),
+            };
+            let history = &session.tokens()[..base + right];
+            let token = match &mut rail {
+                Some(rail) if channels.answering() => {
+                    match rail.sample(&mut sampler, logits, history, &channels) {
+                        Some(token) => token,
+                        None => break Some(Finish::End),
+                    }
                 }
-                let mut delivered = false;
-                let flow = answer.push(text, &mut |text: &str| {
-                    delivered = true;
+                _ => sampler.sample(logits, history),
+            };
+            sampler.accept();
+            if tokenizer.is_end(token) {
+                break Some(Finish::End);
+            }
+            generated += 1;
+            pending = Some(token);
+
+            let mut piece = Vec::new();
+            tokenizer.append_piece(token, options.show_special, &mut piece);
+            let flow = match channels.route(token, &piece) {
+                None => Flow::Continue,
+                Some((text, true)) => thoughts.push(text, &mut |text: &str| {
                     on_piece(Piece {
                         text,
-                        reasoning: false,
-                        tokens: &waiting,
+                        reasoning: true,
+                        tokens: &[],
                     })
-                });
-                if delivered {
-                    waiting.clear();
+                }),
+                Some((text, false)) => {
+                    if let Some(top) = options.probabilities {
+                        waiting.push(Choice::new(logits, token, top));
+                    }
+                    let mut delivered = false;
+                    let flow = answer.push(text, &mut |text: &str| {
+                        delivered = true;
+                        on_piece(Piece {
+                            text,
+                            reasoning: false,
+                            tokens: &waiting,
+                        })
+                    });
+                    if delivered {
+                        waiting.clear();
+                    }
+                    flow
                 }
-                flow
+            };
+            match flow {
+                Flow::Continue => {}
+                Flow::Stop => break Some(Finish::Stop),
+                Flow::Cancel => break Some(Finish::Canceled),
             }
+            if rail.as_ref().is_some_and(Rail::finished) {
+                break Some(Finish::End);
+            }
+            // A right guess has its logits already.
+            if guesses.get(right) != Some(&token) {
+                break None;
+            }
+            pending = None;
+            right += 1;
         };
-        match flow {
-            Flow::Continue => {}
-            Flow::Stop => break Finish::Stop,
-            Flow::Cancel => break Finish::Canceled,
+        if !guesses.is_empty() {
+            // Take the wrong guesses out of the context.
+            session.truncate(base + right);
+            guessed += guesses.len();
+            accepted += right;
+            guesser.evaluated_guess(source, guesses.len(), right, begun.elapsed());
         }
-        if rail.as_ref().is_some_and(Rail::finished) {
-            break Finish::End;
+        if let Some(finish) = ended {
+            break 'answer finish;
         }
     };
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
@@ -526,6 +636,8 @@ pub fn run_tokens_with(
         prompt_time,
         generated_tokens: generated,
         generate_time: start.elapsed(),
+        guessed_tokens: guessed,
+        accepted_tokens: accepted,
         finish,
         // A sampled token that was not evaluated yet still belongs to the
         // conversation, and the next turn evaluates it.
@@ -534,368 +646,6 @@ pub fn run_tokens_with(
         dropped_tokens: dropped,
         context_bytes: session.cache_bytes(),
     })
-}
-
-/// Keeps an answer to a grammar.
-struct Rail {
-    constraint: Constraint,
-    tokens: Arc<TokenBytes>,
-    /// Whether any of the answer was written.
-    started: bool,
-    /// Whether the answer may still come after white space. One token of it
-    /// is let through, so that a model cannot write it without end.
-    blank: bool,
-    /// The logits with the tokens that do not fit taken out.
-    logits: Vec<f32>,
-}
-
-impl Rail {
-    fn new(grammar: Arc<Grammar>, tokens: Arc<TokenBytes>) -> Rail {
-        Rail {
-            constraint: Constraint::new(grammar, Arc::clone(&tokens)),
-            tokens,
-            started: false,
-            blank: true,
-            logits: Vec::new(),
-        }
-    }
-
-    /// Whether the answer is whole, with nothing that could follow.
-    fn finished(&self) -> bool {
-        self.constraint.finished()
-    }
-
-    /// Picks a token of the answer, or nothing when none fits.
-    ///
-    /// The choice is free at first and only checked, which is quick. If it
-    /// does not fit, a second one is made among the tokens that do. Drawing
-    /// by probability, the two steps together choose each token as often as
-    /// drawing from the fitting ones alone would.
-    fn sample(
-        &mut self,
-        sampler: &mut Sampler,
-        session: &Session,
-        channels: &Channels,
-    ) -> Option<u32> {
-        // Before the answer has begun, the model may still open its
-        // reasoning. White space between the two is not part of the answer.
-        let mut also = Vec::new();
-        if !self.started {
-            also.extend(channels.markers());
-            if channels.fresh && self.blank {
-                also.extend_from_slice(self.tokens.blanks());
-            }
-        }
-        let mut token = sampler.sample(session.logits(), session.tokens());
-        if !self.constraint.allows(token) && !also.contains(&token) {
-            self.logits.clear();
-            self.logits.extend_from_slice(session.logits());
-            if !self.constraint.apply(&mut self.logits, &also) {
-                return None;
-            }
-            token = sampler.sample(&self.logits, session.tokens());
-        }
-        if self.constraint.allows(token) {
-            self.constraint.accept(token);
-            self.started = true;
-        } else if self.tokens.blanks().contains(&token) {
-            self.blank = false;
-        }
-        Some(token)
-    }
-}
-
-/// Follows which part of its output a model is writing: its reasoning or
-/// its answer. Four conventions are known.
-///
-/// - `<think>` and `</think>` around the reasoning (Qwen3, DeepSeek R1).
-///   A prompt may open the reasoning itself, and then the model starts
-///   inside it.
-/// - OpenAI's Harmony format (gpt-oss). Each message starts with a header,
-///   `<|start|>assistant<|channel|>final<|message|>`, and ends with
-///   `<|end|>`. The final channel is the answer and the others (analysis,
-///   commentary) are reasoning. Headers are not output.
-/// - Gemma 4's channels: `<|channel>thought`, a newline, the reasoning, and
-///   `<channel|>`. The answer follows. The name line is not output.
-/// - Inkling 2's messages. Each starts with `<|message_model|>` and a
-///   content token, and ends with `<|end_message|>`. Text after
-///   `<|content_thinking|>` is reasoning, and text after `<|content_text|>`
-///   is the answer. None of these tokens is output.
-struct Channels {
-    /// `<think>` and `</think>`.
-    think: Option<(u32, u32)>,
-    /// Gemma 4's `<|channel>` and `<channel|>`.
-    gemma: Option<(u32, u32)>,
-    /// True while the name line of a Gemma 4 channel is read.
-    naming: bool,
-    /// Harmony's `<|start|>`, `<|channel|>`, `<|message|>` and `<|end|>`.
-    harmony: Option<[u32; 4]>,
-    /// Inkling 2's `<|message_model|>`, `<|content_thinking|>`,
-    /// `<|content_text|>` and `<|end_message|>`.
-    inkling: Option<[u32; 4]>,
-    /// Harmony's `<|constrain|>`, which can sit in a header.
-    constrain: Option<u32>,
-    /// Whether the text now is reasoning.
-    reasoning: bool,
-    /// The header being read, in Harmony.
-    header: Option<Vec<u8>>,
-    /// Whitespace that starts the next part is dropped, such as the blank
-    /// line after `</think>`.
-    fresh: bool,
-}
-
-impl Channels {
-    /// Finds the markers in `tokenizer`. `prompt` tells whether the model
-    /// starts inside its reasoning. A disabled router passes all text on
-    /// as answer.
-    fn new(tokenizer: &Tokenizer, prompt: &[u32], enabled: bool) -> Channels {
-        let find = |text: &str| tokenizer.find(text.as_bytes()).filter(|_| enabled);
-        let think = find("<think>").zip(find("</think>"));
-        let gemma = find("<|channel>").zip(find("<channel|>"));
-        let harmony = match (
-            find("<|start|>"),
-            find("<|channel|>"),
-            find("<|message|>"),
-            find("<|end|>"),
-        ) {
-            (Some(start), Some(channel), Some(message), Some(end)) => {
-                Some([start, channel, message, end])
-            }
-            _ => None,
-        };
-        let inkling = match (
-            find("<|message_model|>"),
-            find("<|content_thinking|>"),
-            find("<|content_text|>"),
-            find("<|end_message|>"),
-        ) {
-            (Some(message), Some(thinking), Some(text), Some(end)) => {
-                Some([message, thinking, text, end])
-            }
-            _ => None,
-        };
-        Channels {
-            think,
-            gemma,
-            naming: false,
-            harmony,
-            inkling,
-            constrain: find("<|constrain|>"),
-            reasoning: opens_thought(think, prompt),
-            header: None,
-            fresh: false,
-        }
-    }
-
-    /// Whether the next token is part of the answer, rather than reasoning
-    /// or a header.
-    fn answering(&self) -> bool {
-        !self.reasoning && self.header.is_none() && !self.naming
-    }
-
-    /// The tokens that may come before an answer, such as the one that opens
-    /// the reasoning.
-    fn markers(&self) -> Vec<u32> {
-        let mut markers = Vec::new();
-        markers.extend(self.think.map(|(open, _)| open));
-        markers.extend(self.gemma.map(|(open, _)| open));
-        markers.extend(self.harmony.into_iter().flatten());
-        markers.extend(self.inkling.into_iter().flatten());
-        markers.extend(self.constrain);
-        markers
-    }
-
-    /// Where the text of `token`, `piece`, goes: `None` to drop it, or the
-    /// text to show and whether it is reasoning.
-    fn route<'p>(&mut self, token: u32, piece: &'p [u8]) -> Option<(&'p [u8], bool)> {
-        let mut piece = piece;
-        if let Some((open, close)) = self.gemma {
-            if token == open || token == close {
-                self.naming = token == open;
-                self.switch(token == open);
-                return None;
-            }
-            if self.naming {
-                // The channel's name runs to the end of its line, and its
-                // reasoning starts after that.
-                let end = piece.iter().position(|&byte| byte == b'\n')?;
-                self.naming = false;
-                piece = &piece[end + 1..];
-            }
-        }
-        if let Some([start, channel, message, end]) = self.harmony {
-            if token == start || token == channel {
-                // A header, or the channel part of one: read it afresh.
-                self.header = Some(Vec::new());
-                return None;
-            }
-            if token == message {
-                if let Some(header) = self.header.take() {
-                    let name = String::from_utf8_lossy(&header);
-                    self.switch(!name.trim_start().starts_with("final"));
-                }
-                return None;
-            }
-            if token == end || Some(token) == self.constrain {
-                return None;
-            }
-            if let Some(header) = &mut self.header {
-                header.extend_from_slice(piece);
-                return None;
-            }
-        }
-        if let Some((open, close)) = self.think {
-            if token == open || token == close {
-                self.switch(token == open);
-                return None;
-            }
-        }
-        if let Some([message, thinking, text, end]) = self.inkling {
-            // The content token says what the message holds. The tokens
-            // that open and close a message only frame it.
-            if token == thinking || token == text {
-                self.switch(token == thinking);
-                return None;
-            }
-            if token == message || token == end {
-                return None;
-            }
-        }
-        let text = if self.fresh {
-            piece.trim_ascii_start()
-        } else {
-            piece
-        };
-        if text.is_empty() {
-            return None;
-        }
-        self.fresh = false;
-        Some((text, self.reasoning))
-    }
-
-    /// Starts a part of the output.
-    fn switch(&mut self, reasoning: bool) {
-        self.reasoning = reasoning;
-        self.fresh = true;
-    }
-}
-
-/// True when `prompt` ends inside a `<think>` block, as DeepSeek R1's
-/// prompts do: its last `<think>` is not closed.
-fn opens_thought(think: Option<(u32, u32)>, prompt: &[u32]) -> bool {
-    think.is_some_and(|(open, close)| {
-        let last = |id: u32| prompt.iter().rposition(|&token| token == id);
-        last(open).is_some_and(|opened| last(close).is_none_or(|closed| closed < opened))
-    })
-}
-
-/// What the text stream wants the generation loop to do next.
-enum Flow {
-    Continue,
-    Stop,
-    Cancel,
-}
-
-/// Turns token bytes into text for the callback.
-///
-/// Two things are held back until more bytes arrive: the start of a UTF-8
-/// character whose other bytes are in a later token, and text that could be
-/// the beginning of a stop string.
-struct TextStream<'a> {
-    stop: &'a [String],
-    /// Bytes not yet known to be whole characters.
-    bytes: Vec<u8>,
-    /// Text not yet known to be clear of a stop string.
-    held: String,
-}
-
-impl<'a> TextStream<'a> {
-    fn new(stop: &'a [String]) -> TextStream<'a> {
-        TextStream {
-            stop,
-            bytes: Vec::new(),
-            held: String::new(),
-        }
-    }
-
-    /// Adds the bytes of one token and delivers what can be delivered.
-    fn push(&mut self, piece: &[u8], on_text: &mut impl FnMut(&str) -> bool) -> Flow {
-        self.bytes.extend_from_slice(piece);
-        // Move every complete character to `held`.
-        loop {
-            match std::str::from_utf8(&self.bytes) {
-                Ok(valid) => {
-                    self.held.push_str(valid);
-                    self.bytes.clear();
-                    break;
-                }
-                Err(error) => {
-                    let (valid, rest) = self.bytes.split_at(error.valid_up_to());
-                    self.held
-                        .push_str(std::str::from_utf8(valid).unwrap_or_default());
-                    match error.error_len() {
-                        // Bytes that can never be valid become U+FFFD.
-                        Some(bad) => {
-                            self.held.push('\u{fffd}');
-                            self.bytes = rest[bad..].to_vec();
-                        }
-                        // The start of a character: wait for the rest.
-                        None => {
-                            self.bytes = rest.to_vec();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // A stop string ends the output just before it.
-        if let Some(at) = self
-            .stop
-            .iter()
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| self.held.find(s.as_str()))
-            .min()
-        {
-            let before = self.held[..at].to_string();
-            self.held.clear();
-            if !before.is_empty() {
-                on_text(&before);
-            }
-            return Flow::Stop;
-        }
-
-        // Hold back the longest tail that could still become a stop string.
-        let mut keep = 0;
-        for stop in self.stop {
-            for len in (1..stop.len().min(self.held.len() + 1)).rev() {
-                if stop.is_char_boundary(len) && self.held.ends_with(&stop[..len]) {
-                    keep = keep.max(len);
-                    break;
-                }
-            }
-        }
-        let deliver = self.held.len() - keep;
-        if deliver > 0 {
-            let ready: String = self.held.drain(..deliver).collect();
-            if !on_text(&ready) {
-                return Flow::Cancel;
-            }
-        }
-        Flow::Continue
-    }
-
-    /// Delivers everything still held, at the end of a generation.
-    fn finish(&mut self, on_text: &mut impl FnMut(&str) -> bool) {
-        if !self.bytes.is_empty() {
-            self.held.push_str(&String::from_utf8_lossy(&self.bytes));
-            self.bytes.clear();
-        }
-        if !self.held.is_empty() {
-            on_text(&self.held);
-            self.held.clear();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -953,98 +703,146 @@ mod tests {
         }
     }
 
-    /// Feeds byte pieces through a stream and collects what it delivers.
-    fn stream(stop: &[&str], pieces: &[&[u8]]) -> (Vec<String>, bool) {
-        let stop: Vec<String> = stop.iter().map(|s| s.to_string()).collect();
-        let mut text = TextStream::new(&stop);
-        let mut out = Vec::new();
-        let mut sink = |piece: &str| {
-            out.push(piece.to_string());
-            true
+    /// Generates with the given number of guesses. Returns the tokens of the
+    /// answer, the context it leaves and the stats.
+    fn guessing(
+        session: &mut Session,
+        guess: usize,
+        options: &Options,
+    ) -> (Vec<u32>, Vec<u32>, Stats) {
+        session.clear();
+        let options = Options {
+            guess: Some(guess),
+            ..options.clone()
         };
-        let mut stopped = false;
-        for piece in pieces {
-            if matches!(text.push(piece, &mut sink), Flow::Stop) {
-                stopped = true;
-                break;
+        let mut answer = Vec::new();
+        let stats = run_tokens_with(session, &[1, 5, 9, 12, 5, 9, 12, 5], &options, |piece| {
+            answer.extend(piece.tokens.iter().map(|choice| choice.token));
+            true
+        })
+        .unwrap();
+        (answer, session.tokens().to_vec(), stats)
+    }
+
+    #[test]
+    fn guesses_never_change_an_answer() {
+        let config = SessionConfig {
+            n_ctx: 160,
+            threads: 2,
+            ..Default::default()
+        };
+        let load = |arch: &'static str, ty: TensorType| {
+            Arc::new(Model::from_bytes(TinyModel::new(arch, ty).build()).unwrap())
+        };
+        let grammar =
+            Grammar::parse("root ::= (\"w4w5w6w7\" [0-9] \"w8\" | \"w9w10w11\"){3,20} \"w12\"");
+        let grammar = Arc::new(grammar.unwrap());
+        let sampled = |temperature: f32, seed: u64| SamplerConfig {
+            temperature,
+            seed,
+            ..Default::default()
+        };
+        let mut guessed = 0;
+        for arch in [
+            "llama",
+            "qwen3",
+            "gemma2",
+            "gemma3",
+            "gemma4",
+            "lfm2",
+            "lfm3",
+            "phi2",
+            "phi3",
+            "gpt-oss",
+            "olmoe",
+            "deepseek2",
+            "lfm2moe",
+            "rwkv7",
+            "mamba2",
+        ] {
+            let mut session = Session::new(load(arch, TensorType::Q8_0), config.clone()).unwrap();
+            for (sampler, grammar, max_tokens) in [
+                (sampled(0.0, 0), None, 60),
+                (sampled(0.8, 7), None, 60),
+                // Past the end of the context, which then slides.
+                (sampled(0.3, 9), None, 300),
+                (
+                    SamplerConfig {
+                        dry_multiplier: 0.5,
+                        repeat_penalty: 1.2,
+                        mirostat: 2,
+                        ..sampled(0.8, 3)
+                    },
+                    None,
+                    60,
+                ),
+                (sampled(0.9, 11), Some(Arc::clone(&grammar)), 80),
+                (sampled(0.0, 0), None, 1),
+                (sampled(0.0, 0), None, 2),
+            ] {
+                let options = Options {
+                    max_tokens,
+                    sampler,
+                    probabilities: Some(1),
+                    grammar,
+                    ..Default::default()
+                };
+                let (answer, context, stats) = guessing(&mut session, 0, &options);
+                assert_eq!(stats.guessed_tokens, 0);
+                for limit in [1, 3, 6, 100] {
+                    let (again, left, with) = guessing(&mut session, limit, &options);
+                    assert_eq!(again, answer, "{arch} {limit} {:?}", options.sampler);
+                    assert_eq!(left, context, "{arch} {limit} {:?}", options.sampler);
+                    assert_eq!(with.finish, stats.finish);
+                    assert_eq!(with.generated_tokens, stats.generated_tokens);
+                    assert_eq!(with.context_tokens, stats.context_tokens);
+                    assert!(with.accepted_tokens <= with.guessed_tokens);
+                    guessed += with.accepted_tokens;
+                }
             }
         }
-        if !stopped {
-            text.finish(&mut sink);
-        }
-        (out, stopped)
+        assert!(guessed > 300, "{guessed}");
     }
 
     #[test]
-    fn whole_characters_pass_straight_through() {
-        let (out, stopped) = stream(&[], &[b"Hello", b", ", b"world"]);
-        assert_eq!(out, ["Hello", ", ", "world"]);
-        assert!(!stopped);
-    }
-
-    #[test]
-    fn characters_split_across_tokens_are_joined() {
-        // U+1F600 is four bytes, delivered here one or two at a time.
-        let (out, _) = stream(&[], &[b"a\xf0", b"\x9f\x98", b"\x80b"]);
-        assert_eq!(out, ["a", "\u{1f600}b"]);
-        // An unfinished character at the very end becomes U+FFFD.
-        let (out, _) = stream(&[], &[b"x\xe4\xb8"]);
-        assert_eq!(out, ["x", "\u{fffd}"]);
-        // Bytes that cannot start a character become U+FFFD at once.
-        let (out, _) = stream(&[], &[b"a\xffb"]);
-        assert_eq!(out, ["a\u{fffd}b"]);
-    }
-
-    #[test]
-    fn stop_strings_end_the_output_before_them() {
-        let (out, stopped) = stream(&["END"], &[b"one ", b"two E", b"N", b"D three"]);
-        assert_eq!(out.concat(), "one two ");
-        assert!(stopped);
-        // The earliest of several stop strings wins.
-        let (out, stopped) = stream(&["zz", "\n\n"], &[b"a\n\nbzz"]);
-        assert_eq!(out.concat(), "a");
-        assert!(stopped);
-    }
-
-    #[test]
-    fn text_that_only_resembles_a_stop_string_is_released() {
-        let (out, stopped) = stream(&["END"], &[b"an E", b"N", b"Tity"]);
-        assert_eq!(out.concat(), "an ENTity");
-        assert!(!stopped);
-        // Held text is delivered when the generation ends.
-        let (out, _) = stream(&["END"], &[b"the EN"]);
-        assert_eq!(out.concat(), "the EN");
-        // Empty stop strings are ignored.
-        let (out, stopped) = stream(&[""], &[b"abc"]);
-        assert_eq!((out.concat().as_str(), stopped), ("abc", false));
-    }
-
-    /// Routes `(token, text)` pairs and joins what comes out, as
-    /// `(answer, reasoning)`.
-    fn route(channels: &mut Channels, tokens: &[(u32, &str)]) -> (String, String) {
-        let (mut answer, mut reasoning) = (String::new(), String::new());
-        for &(token, text) in tokens {
-            match channels.route(token, text.as_bytes()) {
-                Some((text, true)) => reasoning.push_str(std::str::from_utf8(text).unwrap()),
-                Some((text, false)) => answer.push_str(std::str::from_utf8(text).unwrap()),
-                None => {}
+    fn a_draft_model_guesses_for_another() {
+        let config = SessionConfig {
+            threads: 1,
+            ..Default::default()
+        };
+        let load = |arch: &'static str, ty: TensorType| {
+            Arc::new(Model::from_bytes(TinyModel::new(arch, ty).build()).unwrap())
+        };
+        let session = |arch| Session::new(load(arch, TensorType::F32), config.clone()).unwrap();
+        let options = Options {
+            max_tokens: 60,
+            probabilities: Some(0),
+            sampler: SamplerConfig {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut plain = session("llama");
+        let (answer, context, _) = guessing(&mut plain, 0, &options);
+        // The same model is the best drafter there is, and another one no
+        // reason for a different answer.
+        for (arch, right) in [("llama", true), ("qwen3", false), ("lfm2", false)] {
+            let mut drafted = session("llama");
+            drafted.set_drafter(session(arch)).unwrap();
+            for limit in [1, 4, 6] {
+                let (again, left, stats) = guessing(&mut drafted, limit, &options);
+                assert_eq!((again, left), (answer.clone(), context.clone()), "{arch}");
+                assert!(!right || stats.accepted_tokens == stats.guessed_tokens);
             }
         }
-        (answer, reasoning)
-    }
-
-    fn channels(think: Option<(u32, u32)>, harmony: Option<[u32; 4]>) -> Channels {
-        Channels {
-            think,
-            gemma: None,
-            naming: false,
-            harmony,
-            inkling: None,
-            constrain: Some(5),
-            reasoning: false,
-            header: None,
-            fresh: false,
-        }
+        // It has to be one that can take its guesses back.
+        assert!(plain.set_drafter(session("rwkv7")).is_err());
+        let mut other = TinyModel::new("llama", TensorType::F32);
+        other.n_vocab += 400;
+        let other = Arc::new(Model::from_bytes(other.build()).unwrap());
+        let other = Session::new(other, config.clone()).unwrap();
+        assert!(plain.set_drafter(other).is_err());
     }
 
     #[test]
@@ -1161,209 +959,6 @@ mod tests {
         };
         let stats = run_tokens(&mut session, &[1, 5, 9], &options, |_| true).unwrap();
         assert_eq!((stats.finish, stats.generated_tokens), (Finish::End, 0));
-    }
-
-    #[test]
-    fn a_grammar_leaves_reasoning_alone() {
-        // The answer starts after the closing tag.
-        let mut router = channels(Some((10, 11)), None);
-        assert!(router.answering());
-        assert_eq!(router.markers(), [10, 5]);
-        router.route(10, b"<think>");
-        assert!(!router.answering());
-        router.route(20, b"plan");
-        assert!(!router.answering());
-        router.route(11, b"</think>");
-        assert!(router.answering() && router.fresh);
-        // Harmony's headers are free too, and so are its other channels.
-        let mut router = channels(None, Some([1, 2, 3, 4]));
-        assert!(router.answering());
-        for (token, text) in [(2, "<|channel|>"), (20, "analysis"), (3, "<|message|>")] {
-            router.route(token, text.as_bytes());
-            assert!(!router.answering(), "{text}");
-        }
-        for (token, text) in [(21, "so"), (4, "<|end|>"), (1, "<|start|>"), (22, "final")] {
-            router.route(token, text.as_bytes());
-            assert!(!router.answering(), "{text}");
-        }
-        router.route(3, b"<|message|>");
-        assert!(router.answering());
-    }
-
-    #[test]
-    fn thoughts_between_think_tags_are_reasoning() {
-        let mut router = channels(Some((10, 11)), None);
-        let (answer, reasoning) = route(
-            &mut router,
-            &[
-                (10, "<think>"),
-                (20, "\nplan"),
-                (21, " it"),
-                (11, "</think>"),
-                (22, "\n\n"),
-                (23, "Done."),
-            ],
-        );
-        assert_eq!((answer.as_str(), reasoning.as_str()), ("Done.", "plan it"));
-        // Without tags, everything is answer, leading space included.
-        let mut router = channels(Some((10, 11)), None);
-        assert_eq!(route(&mut router, &[(20, " Hi")]).0, " Hi");
-    }
-
-    #[test]
-    fn gemma_4_channels_are_reasoning() {
-        let mut router = channels(None, None);
-        router.gemma = Some((30, 31));
-        let (answer, reasoning) = route(
-            &mut router,
-            &[
-                (30, "<|channel>"),
-                (20, "thought"),
-                (21, "\nPlan"),
-                (22, " it."),
-                (31, "<channel|>"),
-                (23, "Done."),
-            ],
-        );
-        assert_eq!((answer.as_str(), reasoning.as_str()), ("Done.", "Plan it."));
-        // A name line split over tokens, and an empty channel.
-        let mut router = channels(None, None);
-        router.gemma = Some((30, 31));
-        let (answer, reasoning) = route(
-            &mut router,
-            &[
-                (30, ""),
-                (20, "thou"),
-                (21, "ght"),
-                (22, "\n"),
-                (31, ""),
-                (23, "Hi"),
-            ],
-        );
-        assert_eq!((answer.as_str(), reasoning.as_str()), ("Hi", ""));
-    }
-
-    #[test]
-    fn inkling_messages_split_reasoning_from_the_answer() {
-        // Ids 40 to 43 stand for `<|message_model|>`, `<|content_thinking|>`,
-        // `<|content_text|>` and `<|end_message|>`.
-        let inkling = Some([40, 41, 42, 43]);
-        let mut router = channels(None, None);
-        router.inkling = inkling;
-        let (answer, reasoning) = route(
-            &mut router,
-            &[
-                (40, "<|message_model|>"),
-                (41, "<|content_thinking|>"),
-                (20, "Seven"),
-                (21, " times six."),
-                (43, "<|end_message|>"),
-                (40, "<|message_model|>"),
-                (42, "<|content_text|>"),
-                (22, "\n42"),
-                (23, "."),
-                (43, "<|end_message|>"),
-            ],
-        );
-        assert_eq!(
-            (answer.as_str(), reasoning.as_str()),
-            ("42.", "Seven times six.")
-        );
-        // With thinking off, the answer is the only message. Control tokens
-        // reach the router without text.
-        let mut router = channels(None, None);
-        router.inkling = inkling;
-        let (answer, reasoning) = route(
-            &mut router,
-            &[(40, ""), (42, ""), (20, "Hi"), (21, " there."), (43, "")],
-        );
-        assert_eq!((answer.as_str(), reasoning.as_str()), ("Hi there.", ""));
-        // An empty thinking message leaves nothing behind.
-        let mut router = channels(None, None);
-        router.inkling = inkling;
-        let (answer, reasoning) = route(
-            &mut router,
-            &[
-                (40, ""),
-                (41, ""),
-                (43, ""),
-                (40, ""),
-                (42, ""),
-                (20, "Hi"),
-                (43, ""),
-            ],
-        );
-        assert_eq!((answer.as_str(), reasoning.as_str()), ("Hi", ""));
-    }
-
-    #[test]
-    fn inkling_markers_are_found_by_their_text() {
-        use crate::gguf::Gguf;
-        use crate::gguf::testing::Builder;
-        let texts = [
-            "a",
-            "<|message_model|>",
-            "<|content_thinking|>",
-            "<|content_text|>",
-            "<|end_message|>",
-        ];
-        let tokens: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
-        let mut builder = Builder::new();
-        builder
-            .string("tokenizer.ggml.model", "gpt2")
-            .string("tokenizer.ggml.pre", "inkling2")
-            .strings("tokenizer.ggml.tokens", &tokens)
-            .strings("tokenizer.ggml.merges", &[])
-            .i32s("tokenizer.ggml.token_type", &[1, 3, 3, 3, 3]);
-        let tokenizer = Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap();
-        let router = Channels::new(&tokenizer, &[], true);
-        assert_eq!(router.inkling, Some([1, 2, 3, 4]));
-        assert!(router.think.is_none() && router.gemma.is_none() && router.harmony.is_none());
-        // A router that is off finds no markers.
-        assert_eq!(Channels::new(&tokenizer, &[], false).inkling, None);
-    }
-
-    #[test]
-    fn a_prompt_can_open_the_reasoning() {
-        let think = Some((10, 11));
-        assert!(opens_thought(think, &[1, 10, 12]));
-        assert!(!opens_thought(think, &[1, 10, 12, 11]));
-        assert!(opens_thought(think, &[10, 11, 10]));
-        assert!(!opens_thought(think, &[1, 2]));
-        assert!(!opens_thought(None, &[10]));
-    }
-
-    #[test]
-    fn harmony_channels_split_reasoning_from_the_answer() {
-        let mut router = channels(None, Some([1, 2, 3, 4]));
-        let (answer, reasoning) = route(
-            &mut router,
-            &[
-                (2, ""),
-                (20, "analysis"),
-                (3, ""),
-                (21, "Think"),
-                (22, " more."),
-                (4, ""),
-                (1, ""),
-                (23, "assistant"),
-                (2, ""),
-                (24, "commentary to=functions.f "),
-                (5, ""),
-                (25, "json"),
-                (3, ""),
-                (26, "{}"),
-                (4, ""),
-                (1, ""),
-                (23, "assistant"),
-                (2, ""),
-                (27, "final"),
-                (3, ""),
-                (28, "Hello"),
-            ],
-        );
-        assert_eq!(answer, "Hello");
-        assert_eq!(reasoning, "Think more.{}");
     }
 
     #[test]

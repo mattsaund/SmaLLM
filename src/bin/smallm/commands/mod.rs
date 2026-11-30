@@ -20,7 +20,7 @@ use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
 use smallm::tensor::type_name;
-use smallm::{Model, SamplerConfig, SessionConfig};
+use smallm::{Model, SamplerConfig, Session, SessionConfig};
 
 use crate::args::{Args, Spec, switch, value};
 use crate::models;
@@ -80,6 +80,43 @@ pub const CONTEXT_SPECS: [Spec; 2] = [
         "Tokens at the start that 'middle' keeps (default: the system prompt and first question)",
     ),
 ];
+
+/// Options for guessing tokens ahead.
+pub const DRAFT_SPECS: [Spec; 2] = [
+    value(
+        "draft-max",
+        None,
+        "Tokens to guess ahead from what the context and the grammar say, 0 for none. \
+         Guesses are checked, so they change the speed and not the answer (default: 6)",
+    ),
+    value(
+        "model-draft",
+        None,
+        "A small model with the same vocabulary that guesses tokens ahead",
+    ),
+];
+
+/// Reads `--draft-max`.
+pub fn guess_option(args: &Args) -> Result<Option<usize>, String> {
+    args.number("draft-max")
+}
+
+/// Gives a session the draft model of `--model-draft`, if there is one.
+pub fn add_drafter(session: &mut Session, args: &Args) -> Result<(), String> {
+    let Some(name) = args.get("model-draft") else {
+        return Ok(());
+    };
+    let path = models::resolve(name)?;
+    let model = Model::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let config = SessionConfig {
+        n_ctx: session.n_ctx(),
+        ..session_config(args)?
+    };
+    let drafter = Session::new(Arc::new(model), config).map_err(|error| error.to_string())?;
+    session
+        .set_drafter(drafter)
+        .map_err(|error| format!("--model-draft: {error}"))
+}
 
 /// Reads `--overflow` and `--keep`.
 pub fn overflow_options(args: &Args) -> Result<(Overflow, Option<usize>), String> {
@@ -580,6 +617,12 @@ pub fn stats_line(stats: &Stats) -> String {
         stats.context_used() * 100.0,
         models::human_bytes(stats.context_bytes as u64)
     );
+    if stats.guessed_tokens > 0 {
+        line.push_str(&format!(
+            " | {} of {} guesses right",
+            stats.accepted_tokens, stats.guessed_tokens
+        ));
+    }
     if stats.dropped_tokens > 0 {
         line.push_str(&format!(", {} oldest tokens dropped", stats.dropped_tokens));
     }
@@ -635,6 +678,8 @@ mod tests {
             prompt_time: Duration::from_millis(50),
             generated_tokens: 42,
             generate_time: Duration::from_secs(2),
+            guessed_tokens: 0,
+            accepted_tokens: 0,
             finish: Finish::Context,
             context_tokens: 554,
             context_size: 4096,

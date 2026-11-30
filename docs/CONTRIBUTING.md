@@ -127,6 +127,11 @@ SmaLLM/
 │   ├── sampler/dry.rs       the penalty on repeated sequences
 │   ├── chat.rs              chat formats
 │   ├── generate.rs          the generation loop
+│   ├── generate/            what the loop is made of
+│   │   ├── channels.rs      tells reasoning from the answer
+│   │   ├── stream.rs        token bytes to text, stop strings
+│   │   ├── rail.rs          keeps an answer to a grammar
+│   │   └── guess.rs         guesses tokens ahead (speculative decoding)
 │   ├── testing.rs           synthetic models for unit tests
 │   └── bin/smallm/          the command line program
 │       ├── main.rs          command dispatch and help

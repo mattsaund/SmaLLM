@@ -162,6 +162,21 @@ Measured on an Intel Core i7-14700K under Linux, against llama.cpp b11846
 with its `alderlake` CPU backend: a 256-token prompt and 96 generated
 tokens, the best of three runs, with the engines taking turns.
 
+**Guessing ahead.** Where an answer repeats its context, as in edits of code,
+summaries and lists, or where a grammar leaves one way to go on, the next
+tokens are guessed and evaluated together. Guesses are checked, so the
+answer is the same byte for byte. Llama 3.2 1B, 8 threads, in tokens per
+second:
+
+| Task | One at a time | Guessing ahead |
+|---|---|---|
+| Rename a variable in 30 lines of code | 36 | **90** |
+| A JSON list of five records, with a schema | 48 | **86** |
+| A 250-word explanation | 46 | **49** |
+
+`--draft-max 0` turns it off, and `--model-draft` adds a small model that
+guesses.
+
 ## Memory
 
 Weights are never copied out of the model file, and nothing is allocated

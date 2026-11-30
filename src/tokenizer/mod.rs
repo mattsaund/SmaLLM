@@ -446,6 +446,14 @@ impl Tokenizer {
         self.add_bos
     }
 
+    /// Whether this vocabulary means the same as `other`. One may be padded
+    /// with a few more tokens.
+    pub fn same_vocabulary(&self, other: &Tokenizer) -> bool {
+        let shared = self.n_tokens().min(other.n_tokens()) as u32;
+        self.n_tokens().abs_diff(other.n_tokens()) <= 128
+            && (0..shared).all(|token| self.token_text(token) == other.token_text(token))
+    }
+
     /// True when `token` ends generation.
     pub fn is_end(&self, token: u32) -> bool {
         self.end_tokens.contains(&token)

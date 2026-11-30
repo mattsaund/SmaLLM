@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 /// Every setting the file can hold: its name, its default and what it
 /// does. The names are those of the command-line options they stand for.
-pub const SETTINGS: [(&str, &str, &str); 40] = [
+pub const SETTINGS: [(&str, &str, &str); 41] = [
     (
         "ctx",
         "auto",
@@ -172,6 +172,12 @@ pub const SETTINGS: [(&str, &str, &str); 40] = [
         "seed",
         "auto",
         "Seed of the random choices. auto: a new one every time.",
+    ),
+    (
+        "draft-max",
+        "auto",
+        "Tokens to guess ahead, which can speed up an answer and never changes it.\n\
+         # 0 for none. auto: 6.",
     ),
     (
         "max-tokens",

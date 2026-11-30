@@ -7,8 +7,8 @@ use smallm::Session;
 use smallm::model::{Embedder, Pooling};
 
 use super::{
-    CONTEXT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template, describe,
-    load_model, overflow_options, sampler_config, session_config,
+    CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
+    describe, load_model, overflow_options, sampler_config, session_config,
 };
 use crate::args::{self, Args, Spec, value};
 use crate::server::api::Server;
@@ -30,6 +30,7 @@ fn specs() -> Vec<Spec> {
         .chain(CONTEXT_SPECS)
         .chain(TEMPLATE_SPECS)
         .chain(SAMPLER_SPECS)
+        .chain(DRAFT_SPECS)
         .collect()
 }
 
@@ -90,8 +91,9 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         Server::for_encoder(embedder, model_id, api_key.clone())
     } else {
         let template = chat_template(&args, model)?;
-        let session = Session::new(model.clone(), session_config(&args)?)
+        let mut session = Session::new(model.clone(), session_config(&args)?)
             .map_err(|error| error.to_string())?;
+        super::add_drafter(&mut session, &args)?;
         eprintln!(
             "{}, {} kernels, context {}, chat format {}",
             super::thread_counts(&session),
@@ -103,6 +105,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         (server.overflow, server.keep) = overflow_options(&args)?;
         server.sampler = sampler_config(&args, model)?;
         server.seed = args.number("seed")?;
+        server.guess = super::guess_option(&args)?;
         server
     };
     let reachable_by_others = !matches!(host, "127.0.0.1" | "localhost" | "::1");

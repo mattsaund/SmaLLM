@@ -11,8 +11,8 @@ use smallm::generate::{self, Options, Stats};
 use smallm::{Model, Session};
 
 use super::{
-    CONTEXT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
-    describe, load_model, sampler_config, stats_line,
+    CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS,
+    chat_template, describe, load_model, sampler_config, stats_line,
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::term;
@@ -53,6 +53,7 @@ fn specs() -> Vec<Spec> {
         .chain(CONTEXT_SPECS)
         .chain(SAMPLER_SPECS)
         .chain(GRAMMAR_SPECS)
+        .chain(DRAFT_SPECS)
         .chain(TEMPLATE_SPECS)
         .collect()
 }
@@ -85,6 +86,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let template = chat_template(&args, model)?;
     let mut session =
         Session::new(model.clone(), super::session_config(&args)?).map_err(|e| e.to_string())?;
+    super::add_drafter(&mut session, &args)?;
     let (overflow, keep) = super::overflow_options(&args)?;
     let options = Options {
         max_tokens: args.number("max-tokens")?.unwrap_or(0),
@@ -94,6 +96,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         overflow,
         keep,
         grammar,
+        guess: super::guess_option(&args)?,
         ..Options::default()
     };
     if verbose {
