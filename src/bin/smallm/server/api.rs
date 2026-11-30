@@ -4,6 +4,7 @@
 //! |--------|------------------------|-----------------------------------|
 //! | POST   | `/v1/chat/completions` | Answers a conversation.           |
 //! | POST   | `/v1/completions`      | Completes a plain text prompt.    |
+//! | POST   | `/v1/messages`         | Anthropic's API, see `anthropic.rs`. |
 //! | POST   | `/tokenize`            | Text to token ids.                |
 //! | POST   | `/detokenize`          | Token ids to text.                |
 //! | POST   | `/apply-template`      | A conversation as the model's prompt. |
@@ -92,6 +93,8 @@ impl Server {
         match (request.method.as_str(), request.path.as_str()) {
             ("POST", "/v1/chat/completions") => self.generate(request, out, Kind::Chat),
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
+            ("POST", "/v1/messages") => self.messages(request, out),
+            ("POST", "/v1/messages/count_tokens") => self.count_tokens(request, out),
             ("POST", "/tokenize") => self.tokens(request, out, true),
             ("POST", "/detokenize") => self.tokens(request, out, false),
             ("POST", "/apply-template") => self.apply_template(request, out),
@@ -103,6 +106,8 @@ impl Server {
                 _,
                 "/v1/chat/completions"
                 | "/v1/completions"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
                 | "/tokenize"
                 | "/detokenize"
                 | "/apply-template"
@@ -161,10 +166,7 @@ impl Server {
     /// keeps that many of its first floats, which models made for it allow,
     /// and `encoding_format` can ask for them as base64.
     fn embeddings(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
-        let body = match std::str::from_utf8(&request.body)
-            .map_err(|_| "the body is not UTF-8".to_string())
-            .and_then(Json::parse)
-        {
+        let body = match parse_body(request) {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
         };
@@ -236,10 +238,7 @@ impl Server {
     /// `{"query": text, "documents": [texts], "top_n": n}` to the
     /// documents' indexes and scores, best first.
     fn rerank(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
-        let body = match std::str::from_utf8(&request.body)
-            .map_err(|_| "the body is not UTF-8".to_string())
-            .and_then(Json::parse)
-        {
+        let body = match parse_body(request) {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
         };
@@ -307,10 +306,7 @@ impl Server {
     ///   control tokens in the text. Both are off unless asked for.
     /// - Detokenize: `{"tokens": [ids]}` to `{"content": text}`.
     fn tokens(&self, request: &Request, out: &mut impl Write, encode: bool) -> std::io::Result<()> {
-        let body = match std::str::from_utf8(&request.body)
-            .map_err(|_| "the body is not UTF-8".to_string())
-            .and_then(Json::parse)
-        {
+        let body = match parse_body(request) {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
         };
@@ -344,9 +340,7 @@ impl Server {
     /// Handles `/apply-template`, as llama.cpp's server does: `{"messages":
     /// [...]}` to `{"prompt": text}`.
     fn apply_template(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
-        let parsed = std::str::from_utf8(&request.body)
-            .map_err(|_| "the body is not UTF-8".to_string())
-            .and_then(Json::parse)
+        let parsed = parse_body(request)
             .and_then(|body| Job::from_json(&body, Kind::Chat, &self.sampler, self.seed));
         let mut job = match parsed {
             Ok(job) => job,
@@ -361,55 +355,63 @@ impl Server {
         }
     }
 
+    /// The prompt of a request as tokens, and the contexts to read it with.
+    /// The request takes the server's choices where it has none of its own.
+    pub(super) fn prepare(&self, job: &mut Job) -> Result<(&Pool, Vec<u32>), String> {
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or("this model makes embeddings or scores: use /v1/embeddings or /v1/rerank")?;
+        let format = self.template.as_ref();
+        if job.is_chat() && format.is_none() {
+            return Err("this model has no chat format. Use /v1/completions.".to_string());
+        }
+        let tokens = job
+            .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
+            .map_err(|error| error.to_string())?;
+        job.options.guess = self.guess;
+        if job.options.reasoning_budget.is_none() {
+            job.options.reasoning_budget = self.reasoning_budget;
+        }
+        if tokens.is_empty() {
+            return Err("the prompt is empty".to_string());
+        }
+        if tokens.len() >= pool.n_ctx() && self.overflow == Overflow::Stop {
+            return Err("the prompt does not fit in the context window".to_string());
+        }
+        Ok((pool, tokens))
+    }
+
+    /// A name for an answer that no other has had.
+    pub(super) fn unique_id(&self) -> String {
+        format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Notes on the terminal what an answer took.
+    pub(super) fn log(&self, id: &str, stats: &Stats) {
+        log_request(id, stats);
+    }
+
     /// Handles both completion endpoints.
     fn generate(&self, request: &Request, out: &mut impl Write, kind: Kind) -> std::io::Result<()> {
-        let parsed = std::str::from_utf8(&request.body)
-            .map_err(|_| "the body is not UTF-8".to_string())
-            .and_then(Json::parse)
+        let parsed = parse_body(request)
             .and_then(|body| Job::from_json(&body, kind, &self.sampler, self.seed));
         let mut job = match parsed {
             Ok(job) => job,
             Err(message) => return send_error(out, 400, &message),
         };
 
-        let Some(pool) = &self.pool else {
-            return send_error(
-                out,
-                400,
-                "this model makes embeddings or scores: use /v1/embeddings or /v1/rerank",
-            );
+        let (pool, tokens) = match self.prepare(&mut job) {
+            Ok(prepared) => prepared,
+            Err(message) => return send_error(out, 400, &message),
         };
-        if kind == Kind::Chat && self.template.is_none() {
-            let message = "this model has no chat format. Use /v1/completions.";
-            return send_error(out, 400, message);
-        }
-        let format = self.template.as_ref();
-        let prompt = job.prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep);
-        let tokens = match prompt {
-            Ok(tokens) => tokens,
-            Err(error) => return send_error(out, 400, &error.to_string()),
-        };
-        job.options.guess = self.guess;
-        if job.options.reasoning_budget.is_none() {
-            job.options.reasoning_budget = self.reasoning_budget;
-        }
-        if tokens.is_empty() {
-            return send_error(out, 400, "the prompt is empty");
-        }
-        if tokens.len() >= pool.n_ctx() && self.overflow == Overflow::Stop {
-            return send_error(out, 400, "the prompt does not fit in the context window");
-        }
         let mut session = pool.take(&tokens);
 
-        let id = format!(
-            "{}-{:x}",
-            if kind == Kind::Chat {
-                "chatcmpl"
-            } else {
-                "cmpl"
-            },
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        );
+        let prefix = match kind {
+            Kind::Chat => "chatcmpl",
+            Kind::Text => "cmpl",
+        };
+        let id = format!("{prefix}-{}", self.unique_id());
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
@@ -506,9 +508,16 @@ impl Server {
     }
 }
 
+/// The body of a request as JSON.
+pub(super) fn parse_body(request: &Request) -> Result<Json, String> {
+    std::str::from_utf8(&request.body)
+        .map_err(|_| "the body is not UTF-8".to_string())
+        .and_then(Json::parse)
+}
+
 /// Generates for a request. One that asks for no tokens only has its prompt
 /// read.
-fn run(
+pub(super) fn run(
     session: &mut Session,
     tokens: &[u32],
     job: &Job,

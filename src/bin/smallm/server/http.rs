@@ -167,6 +167,12 @@ pub fn start_events(stream: &mut impl Write) -> io::Result<()> {
     stream.flush()
 }
 
+/// Sends one event with a name of its own.
+pub fn send_named_event(stream: &mut impl Write, name: &str, data: &str) -> io::Result<()> {
+    write!(stream, "event: {name}\n")?;
+    send_event(stream, data)
+}
+
 /// Sends one event of a stream started with [`start_events`].
 pub fn send_event(stream: &mut impl Write, data: &str) -> io::Result<()> {
     write!(stream, "data: {data}\n\n")?;
