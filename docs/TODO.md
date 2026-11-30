@@ -12,7 +12,7 @@ default binary stays small.
 ## Done
 
 - [x] GGUF loading by memory map, with every read bounds-checked
-- [x] Eighty-nine architectures, including mixtures of experts, hybrids, the state-space and RWKV families, and
+- [x] Ninety-two architectures, including mixtures of experts, hybrids, the state-space and RWKV families, and
       Inkling 2 with its loop
 - [x] Twenty-eight weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
       exactly as in ggml
