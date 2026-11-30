@@ -263,7 +263,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for
       downloading or making models.
 - [x] Sampling options on `serve`, as defaults for requests.
-- [ ] A built-in web page, and metrics.
+- [x] Metrics for Prometheus (`/metrics`).
+- [ ] A built-in web page.
 
 ## Tools
 

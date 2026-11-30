@@ -56,6 +56,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   tools, thinking and streams, and `/v1/messages/count_tokens` counts.
   `/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`,
   `/api/ps` and `/api/version` work as Ollama's do.
+- **Metrics.** `/metrics` counts requests, tokens and seconds for
+  Prometheus.
 - **Several models in one server.** `smallm serve a.gguf b.gguf` serves
   both, and `smallm serve` every model that is downloaded. A request's
   `model` says which. They load when they are wanted, in about 20 ms, and two

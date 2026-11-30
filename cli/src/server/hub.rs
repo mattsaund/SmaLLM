@@ -4,6 +4,7 @@
 //! |--------|---------------|------------------------------------|
 //! | GET    | `/health`     | Liveness check.                    |
 //! | GET    | `/v1/models`  | Names the models.                  |
+//! | GET    | `/metrics`    | What the loaded ones did.          |
 //! | GET    | `/api/tags`   | Names them for Ollama's clients, as do `/api/ps`, `/api/version` and `/`. |
 //! | any    | anything else | For a model, see `api.rs`.         |
 //!
@@ -179,6 +180,12 @@ impl Hub {
                 send_json(out, 200, &Json::object([("status", Json::string("ok"))]))
             }
             ("GET", "/v1/models" | "/models") => send_json(out, 200, &self.list()),
+            ("GET", "/metrics") => http::respond(
+                out,
+                200,
+                "text/plain; version=0.0.4",
+                self.metrics().as_bytes(),
+            ),
             // Programs made for Ollama look for these first.
             ("GET" | "HEAD", "/") => http::respond(out, 200, "text/plain", b"SmaLLM is running"),
             ("GET", "/api/version") => {
@@ -189,8 +196,8 @@ impl Hub {
             ("GET", "/api/ps") => send_json(out, 200, &self.tags(true)),
             (
                 _,
-                "/health" | "/v1/health" | "/v1/models" | "/models" | "/" | "/api/version"
-                | "/api/tags" | "/api/ps",
+                "/health" | "/v1/health" | "/v1/models" | "/models" | "/metrics" | "/"
+                | "/api/version" | "/api/tags" | "/api/ps",
             ) => send_error(out, 405, "method not allowed"),
             _ => match self.model(self.wanted(request).as_deref()) {
                 Ok(server) => server.route(request, out),
@@ -207,6 +214,19 @@ impl Hub {
         let body = std::str::from_utf8(&request.body).ok()?;
         let body = Json::parse(body).ok()?;
         Some(body.get("model")?.as_str()?.to_string())
+    }
+
+    /// What the loaded models did, as Prometheus reads it.
+    fn metrics(&self) -> String {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = String::new();
+        for server in entries.iter().filter_map(|entry| entry.server.as_ref()) {
+            server.metrics(&mut out);
+        }
+        out
     }
 
     /// The models in Ollama's shape, or only those that are loaded.

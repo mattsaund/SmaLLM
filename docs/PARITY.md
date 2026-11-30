@@ -142,7 +142,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, infill, transcription, TTS, without Ollama's | Its own, Anthropic Messages |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default) | Yes (slots, continuous batching) | Yes |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
-| Web UI, metrics | No | Both | Desktop app |
+| Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Convert and quantize | No | Yes, with importance matrices | Quantize on create |
 | Perplexity and evaluation | Perplexity | Perplexity, HellaSwag and more | No |

@@ -36,6 +36,16 @@ use super::http::{self, Request};
 use super::pool::Pool;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 
+/// What the answers of a model took together.
+#[derive(Default)]
+struct Totals {
+    requests: f64,
+    prompt_tokens: f64,
+    prompt_seconds: f64,
+    tokens: f64,
+    seconds: f64,
+}
+
 /// Everything the request handlers share.
 pub struct Server {
     /// The contexts of a model that generates text. `None` for an embedding
@@ -68,6 +78,7 @@ pub struct Server {
     /// Where clients may save the context, from `--slot-save-path`.
     pub slot_folder: Option<PathBuf>,
     next_id: AtomicU64,
+    totals: Mutex<Totals>,
 }
 
 impl Server {
@@ -86,6 +97,7 @@ impl Server {
             overflow: Overflow::default(),
             keep: None,
             next_id: AtomicU64::new(1),
+            totals: Mutex::default(),
         }
     }
 
@@ -149,6 +161,7 @@ impl Server {
             reasoning_budget: None,
             slot_folder: None,
             next_id: AtomicU64::new(1),
+            totals: Mutex::default(),
         }
     }
 
@@ -398,9 +411,37 @@ impl Server {
         format!("{:x}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Notes on the terminal what an answer took.
+    /// Notes what an answer took, on the terminal and for `/metrics`.
     pub(super) fn log(&self, id: &str, stats: &Stats) {
-        log_request(id, stats);
+        eprintln!("{id}: {}", crate::commands::stats_line(stats));
+        let mut totals = self
+            .totals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        totals.requests += 1.0;
+        totals.prompt_tokens += (stats.prompt_tokens - stats.reused_tokens) as f64;
+        totals.prompt_seconds += stats.prompt_time.as_secs_f64();
+        totals.tokens += stats.generated_tokens as f64;
+        totals.seconds += stats.generate_time.as_secs_f64();
+    }
+
+    /// What `/metrics` says of this model, as Prometheus reads it.
+    pub fn metrics(&self, out: &mut String) {
+        let totals = self
+            .totals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let model = self.model_id.replace('"', "");
+        for (name, value) in [
+            ("requests", totals.requests),
+            ("prompt_tokens", totals.prompt_tokens),
+            ("prompt_seconds", totals.prompt_seconds),
+            ("generated_tokens", totals.tokens),
+            ("generated_seconds", totals.seconds),
+        ] {
+            let line = format!("smallm_{name}_total{{model=\"{model}\"}} {value}\n");
+            out.push_str(&line);
+        }
     }
 
     /// Handles both completion endpoints.
@@ -479,7 +520,7 @@ impl Server {
             });
             match result {
                 Ok(stats) => {
-                    log_request(&id, &stats);
+                    self.log(&id, &stats);
                     let finish = Some(finish_reason(stats.finish));
                     let mut last = envelope.chunk(None, None, None, finish);
                     if let Json::Object(members) = &mut last {
@@ -510,7 +551,7 @@ impl Server {
             });
             match result {
                 Ok(stats) => {
-                    log_request(&id, &stats);
+                    self.log(&id, &stats);
                     send_json(out, 200, &envelope.complete(&answer, &stats))
                 }
                 Err(error) => send_error(out, 500, &error.to_string()),
@@ -571,12 +612,6 @@ fn score_prompt(session: &mut Session, tokens: &[u32], top: usize) -> smallm::Re
         }
     })?;
     Ok(scored)
-}
-
-/// Prints one line per answered request on the server's console: its speed
-/// and how full the context is.
-fn log_request(id: &str, stats: &Stats) {
-    eprintln!("{id}: {}", crate::commands::stats_line(stats));
 }
 
 pub(super) fn send_json(out: &mut impl Write, status: u16, body: &Json) -> std::io::Result<()> {
