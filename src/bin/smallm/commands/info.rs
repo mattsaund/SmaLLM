@@ -1,6 +1,6 @@
 //! `smallm info` and `smallm tokenize`: look inside a model.
 
-use smallm::chat::Template;
+use smallm::chat::{Format, Template};
 use smallm::gguf::{Value, ValueType};
 use smallm::model::{LayerSpec, Mixer};
 use smallm::tokenizer::Kind;
@@ -190,9 +190,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     );
     let template = match model.chat_template() {
         None => "none (plain completion)".to_string(),
-        Some(jinja) => match Template::detect(jinja) {
-            Some(template) => template.name().to_string(),
-            None => "not recognized (use --template or --raw)".to_string(),
+        Some(jinja) => match (Format::for_model(model), Template::detect(jinja)) {
+            (Some(format), Some(template)) if format.name() != template.name() => {
+                format!("{} (like {})", format.name(), template.name())
+            }
+            (Some(format), _) => format.name().to_string(),
+            (None, _) => "not recognized (use --template or --raw)".to_string(),
         },
     };
     row("chat format", template);

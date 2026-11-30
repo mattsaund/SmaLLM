@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use smallm::SamplerConfig;
-use smallm::chat::{Message, Role, Thinking};
+use smallm::chat::{Message, Role, Thinking, ToolCall};
 use smallm::generate::Options;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
@@ -82,12 +82,27 @@ pub struct Job {
     pub prompt_only: bool,
     /// The request's choice about thinking, over the server's.
     pub thinking: Option<Thinking>,
+    /// Variables for the model's own chat template.
+    pub variables: Vec<(String, Json)>,
+    /// The tools the model may call, and whether it has to.
+    pub tools: Arc<Vec<Json>>,
+    pub tool_choice: ToolChoice,
+    /// Whether an answer may hold several calls.
+    pub parallel_calls: bool,
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
 }
 
 impl Job {
+    /// The calls of an answer that the request allows.
+    pub fn allowed_calls<'c>(&self, calls: &'c [ToolCall]) -> &'c [ToolCall] {
+        match self.parallel_calls {
+            true => calls,
+            false => &calls[..calls.len().min(1)],
+        }
+    }
+
     /// Reads a request body. Unknown fields are ignored, as API clients
     /// send many that only matter to other servers. Sampling settings the
     /// request does not give come from `defaults`, and the seed from
@@ -223,6 +238,13 @@ impl Job {
             echo: kind == Kind::Text && flag("echo"),
             prompt_only: kind == Kind::Text && whole("max_tokens") == Some(0),
             thinking,
+            variables: match arguments {
+                Some(Json::Object(variables)) => variables.clone(),
+                _ => Vec::new(),
+            },
+            tools: Arc::new(tools(body)?),
+            tool_choice: tool_choice(body)?,
+            parallel_calls: body.get("parallel_tool_calls") != Some(&Json::Bool(false)),
             stream: flag("stream"),
             include_usage,
         })
@@ -355,7 +377,81 @@ fn message(json: &Json) -> Result<Message, String> {
         Some(Json::Null) | None => String::new(),
         _ => return Err("message 'content' must be a string".to_string()),
     };
-    Ok(Message::new(role, content))
+    let text = |name: &str| json.get(name).and_then(Json::as_str).unwrap_or_default();
+    let mut message = Message::new(role, content);
+    message.reasoning = text("reasoning_content").to_string();
+    message.tool_call_id = text("tool_call_id").to_string();
+    message.name = text("name").to_string();
+    for call in json
+        .get("tool_calls")
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
+    {
+        let function = call
+            .get("function")
+            .ok_or("a tool call has no 'function'")?;
+        let name = function.get("name").and_then(Json::as_str);
+        let arguments = match function.get("arguments") {
+            Some(Json::String(text)) => text.clone(),
+            Some(other) => other.to_text(),
+            None => "{}".to_string(),
+        };
+        message.tool_calls.push(ToolCall {
+            id: call
+                .get("id")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: name.ok_or("a tool call has no name")?.to_string(),
+            arguments,
+        });
+    }
+    Ok(message)
+}
+
+/// Whether the model has to call a tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    /// This one.
+    Named(String),
+}
+
+/// Reads the tools of a request. Only functions can be called.
+fn tools(body: &Json) -> Result<Vec<Json>, String> {
+    let given = match body.get("tools") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Array(tools)) => tools,
+        Some(_) => return Err("'tools' must be an array".to_string()),
+    };
+    for tool in given {
+        let function = tool.get("function").ok_or("a tool has no 'function'")?;
+        if function.get("name").and_then(Json::as_str).is_none() {
+            return Err("a tool has no name".to_string());
+        }
+    }
+    Ok(given.clone())
+}
+
+fn tool_choice(body: &Json) -> Result<ToolChoice, String> {
+    match body.get("tool_choice") {
+        None | Some(Json::Null) => Ok(ToolChoice::Auto),
+        Some(Json::String(choice)) => match choice.as_str() {
+            "auto" => Ok(ToolChoice::Auto),
+            "none" => Ok(ToolChoice::None),
+            "required" | "any" => Ok(ToolChoice::Required),
+            other => Err(format!("unknown 'tool_choice' '{other}'")),
+        },
+        Some(choice) => {
+            let function = choice.get("function").unwrap_or(choice);
+            match function.get("name").and_then(Json::as_str) {
+                Some(name) => Ok(ToolChoice::Named(name.to_string())),
+                None => Err("'tool_choice' names no function".to_string()),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -487,6 +583,45 @@ mod tests {
     }
 
     #[test]
+    fn tools_and_calls_are_read() {
+        let body = r#"{"messages": [
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": null, "reasoning_content": "hm", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "g", "arguments": {"y": 1}}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "done"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "parallel_tool_calls": false, "tool_choice": CHOICE}"#;
+        let with = |choice: &str| job(&body.replace("CHOICE", choice), Kind::Chat);
+        let read = with("\"auto\"").unwrap();
+        let Input::Chat(messages) = &read.input else {
+            panic!("expected a chat")
+        };
+        assert_eq!(messages[1].reasoning, "hm");
+        assert_eq!(messages[1].tool_calls.len(), 2);
+        assert_eq!(messages[1].tool_calls[1].arguments, "{\"y\":1}");
+        assert_eq!(
+            (messages[2].role, &messages[2].tool_call_id[..]),
+            (Role::Tool, "a")
+        );
+        assert_eq!((read.tools.len(), read.parallel_calls), (1, false));
+        for (choice, expected) in [
+            ("null", ToolChoice::Auto),
+            ("\"none\"", ToolChoice::None),
+            ("\"required\"", ToolChoice::Required),
+            (
+                r#"{"type": "function", "function": {"name": "f"}}"#,
+                ToolChoice::Named("f".to_string()),
+            ),
+        ] {
+            assert_eq!(with(choice).unwrap().tool_choice, expected);
+        }
+        assert!(with("\"maybe\"").is_err());
+        let bad = r#"{"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "x"}]}"#;
+        assert!(job(bad, Kind::Chat).is_err());
+    }
+
+    #[test]
     fn defaults_apply_to_missing_fields() {
         let job = job(
             r#"{"prompt":"Once","stop":"\n","max_completion_tokens":5}"#,
@@ -514,11 +649,11 @@ mod tests {
         );
         assert!(
             job(
-                r#"{"messages":[{"role":"tool","content":"x"}]}"#,
+                r#"{"messages":[{"role":"critic","content":"x"}]}"#,
                 Kind::Chat
             )
             .unwrap_err()
-            .contains("tool")
+            .contains("critic")
         );
         assert!(
             job(

@@ -31,6 +31,7 @@ Each module depends only on the ones below it in this list:
 | `grammar` | Output that follows a grammar or a JSON schema. |
 | `model` | Weights, the forward pass and the key/value cache. |
 | `sampler` | Picks the next token from the logits. |
+| `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
 
@@ -524,18 +525,47 @@ state cannot take tokens back for free, and do not guess.
 
 ### Chat formats
 
-Chat formats are recognized from the template text in the model file and
-written out by hand. Running the template itself would take an interpreter
-several times the size of everything else in the module.
+A model file describes its chat format as a Jinja program, and `jinja/` runs
+it: a lexer with Jinja's white space rules, a parser, and an interpreter for
+the part of the language that templates use. On the 78 templates in
+llama.cpp's repository it writes what Python's jinja2 writes, byte for byte
+(`tools/reference/jinja.py`). A template can only compute a text, and how
+long it runs, how deep it nests and how much it makes is limited.
 
-The template text also says how a model's thinking is switched. A template
-with an `enable_thinking` argument writes a block of empty reasoning after
-the assistant's opening to turn it off, and that block is found in the text:
-`<think>\n\n</think>\n\n` for Qwen3, `<think></think>` for LFM3. Gemma 4
-turns thinking on with `<|think|>` at the top of the system turn, and gpt-oss
-sets a level on the `Reasoning:` line of its system message. Inkling 2 is
-given an effort from 0 to 0.99 in a system message of its own. `Format` in
-`chat.rs` pairs a template with that choice.
+Control tokens must be read from the template's markup and never from what
+people, tools or documents said. So every string in the interpreter knows
+which of its bytes came in with the variables. Joining, cutting and replacing
+keep that, and the tokenizer reads control tokens from the rest only.
+
+What a template can do differs, and is found out when it loads, by having it
+write a few short conversations and looking for the texts in them
+(`chat/own.rs`). A template without system messages gets theirs in front of
+the first message of the user. One that cannot list tools has them described
+in plain words. Arguments of tool calls are passed as objects or as text,
+whichever comes out right.
+
+Where a file has no template that runs, one of sixteen formats built in is
+used, recognized from the template text and written out by hand
+(`chat/builtin.rs`). Those write each model's switch for thinking themselves.
+For a model's own template the switch is a variable: `enable_thinking`,
+`thinking` or `reasoning_effort`.
+
+### Tool calls
+
+Every family of models writes tool calls in its own way, and `chat/tools.rs`
+knows none of them by name. It has the template write a call with a name and
+arguments it made up, next to a plain answer, and reads the syntax off the
+difference: JSON objects after a marker, a name and JSON with a marker
+between them, markers around each argument, or calls as Python writes them.
+Writing two calls shows what comes between them. gpt-oss, Inkling and Gemma 4
+have notations of their own.
+
+While an answer is written, `generate/calls.rs` holds back text that could be
+the beginning of a call. From a call on, nothing is answer any more. A call,
+or its arguments where the name is outside of the JSON, is held to a grammar
+made of the tools' schemas, so it always names a tool there is, with
+arguments that tool takes. A model that has to call a tool finds its call
+begun at the end of the prompt.
 
 ## Accuracy
 
@@ -577,7 +607,6 @@ are nearly tied.
 - It computes on the CPU. GPUs and NPUs are planned as further backends.
 - It runs text models of twenty-seven architectures, and BERT and nomic-bert
   models for embeddings and reranking. No image or audio input.
-- It knows sixteen chat formats and does not interpret Jinja templates.
 - It reads one GGUF file per model. Models split across several files are
   not loaded.
 - It is little-endian only, like the GGUF files themselves.

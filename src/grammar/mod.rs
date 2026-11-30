@@ -79,7 +79,13 @@ impl Grammar {
     /// Compiles the grammar of the JSON documents a schema describes. An
     /// empty schema, `{}`, stands for any object.
     pub fn from_schema(schema: &Json) -> Result<Grammar> {
-        compile(schema::rules(schema)?)
+        compile(schema::rules(schema, false)?)
+    }
+
+    /// Like [`from_schema`](Self::from_schema), with a space allowed before
+    /// the document.
+    pub fn from_schema_after_space(schema: &Json) -> Result<Grammar> {
+        compile(schema::rules(schema, true)?)
     }
 
     /// The grammar of any JSON object.

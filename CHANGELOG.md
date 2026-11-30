@@ -16,6 +16,23 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and integer limits. Reasoning is free, only the answer is held to the
   grammar. Generation is as fast as without one. The library has
   `smallm::Grammar`, `generate::Options::grammar` and `smallm::json`.
+- **Chats use the model's own template.** SmaLLM runs the Jinja template in
+  the model file now, as llama.cpp and Hugging Face do, and prompts come out
+  the same as theirs. That gives models their default system messages, dates
+  and reasoning modes. Control tokens are still read from the template's
+  markup only, never from what people or tools say. `--no-jinja` goes back to
+  the format built in, `--template` names one, `--chat-template-file` uses
+  another template, and `--chat-template-kwargs` (and the server's
+  `chat_template_kwargs`) sets its variables. A template that does not run
+  falls back to the built-in format. The server has llama.cpp's
+  `/apply-template`.
+- **Tool calls.** The server takes `tools`, `tool_choice` and
+  `parallel_tool_calls`, tool messages, and answers with `tool_calls`. How a
+  model writes calls is learned from its template, so it needs no list of
+  models. Calls are held to the tools' schemas, so they always name a tool
+  there is with arguments it takes. A model whose template has no tools is
+  told about them in plain words. Tried on Qwen3, Llama 3.2, LFM2.5, Granite
+  4.0, Gemma 3 and SmolLM2.
 - **Guessing ahead (speculative decoding), on by default.** Where the next
   tokens can be guessed, they are evaluated together with the last one,
   which takes hardly longer than one token where memory is the limit. A

@@ -146,9 +146,16 @@ Loading takes milliseconds and allocates no memory for weights.
 NEON get hand-written kernels, selected at startup. Everything else,
 including 32-bit ARM and RISC-V, runs portable code.
 
-**Chat formats.** ChatML, Llama 3, Llama 2, Mistral, Gemma, Gemma 4, Granite,
-Phi-3, Phi-4-mini, Zephyr, DeepSeek, DeepSeek V2, Kimi, OpenAI's Harmony
-(gpt-oss), RWKV World and Inkling, recognized from the model file.
+**Chat formats.** The Jinja template in the model file, run by an interpreter
+built in. Sixteen formats are written out by hand for files without one that
+runs: ChatML, Llama 3, Llama 2, Mistral, Gemma, Gemma 4, Granite, Phi-3,
+Phi-4-mini, Zephyr, DeepSeek, DeepSeek V2, Kimi, OpenAI's Harmony (gpt-oss),
+RWKV World and Inkling.
+
+**Tool calls.** The server takes OpenAI's `tools` and answers with
+`tool_calls`. How a model writes calls is learned from its template, and they
+are held to the tools' schemas. Models whose template has no tools are told
+about them in words.
 
 ## Speed
 

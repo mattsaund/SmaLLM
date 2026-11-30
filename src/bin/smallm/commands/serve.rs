@@ -105,7 +105,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             super::thread_counts(&session),
             session.kernels(),
             session.n_ctx(),
-            template.map_or("none", |format| format.template.name())
+            template.as_ref().map_or("none", |format| format.name())
         );
         let mut server = Server::new(session, template, model_id, api_key.clone());
         (server.overflow, server.keep) = overflow_options(&args)?;

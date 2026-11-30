@@ -345,6 +345,19 @@ impl Constraint {
         }
     }
 
+    /// Follows text that did not come as tokens. Returns false when it does
+    /// not fit.
+    pub fn accept_text(&mut self, text: &str) -> bool {
+        self.make_room();
+        for byte in text.bytes() {
+            if self.state == DEAD {
+                break;
+            }
+            self.state = self.machine.step(self.state, byte);
+        }
+        self.state != DEAD
+    }
+
     /// The state that `token` leads to. One with no bytes leads nowhere.
     fn after(&mut self, token: u32) -> u32 {
         self.make_room();

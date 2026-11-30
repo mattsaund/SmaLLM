@@ -19,6 +19,7 @@
 //! | [`grammar`]   | Output that follows a grammar or a JSON schema.          |
 //! | [`model`]     | Weights, the forward pass, and the key/value cache.      |
 //! | [`sampler`]   | Picks the next token from the logits.                    |
+//! | [`jinja`]     | Runs the chat templates that model files carry.          |
 //! | [`chat`]      | Formats a conversation the way a model was trained on.   |
 //! | [`generate`]  | The generation loop: prompt in, text out.                |
 //!
@@ -43,6 +44,7 @@ pub mod error;
 pub mod generate;
 pub mod gguf;
 pub mod grammar;
+pub mod jinja;
 pub mod json;
 pub mod kernels;
 pub mod model;

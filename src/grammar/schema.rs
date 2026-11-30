@@ -39,8 +39,9 @@ null ::= "null"
 /// The most digits of an integer without an upper limit.
 const MAX_DIGITS: usize = 16;
 
-/// The rules of a schema, the rule `root` among them.
-pub(super) fn rules(schema: &Json) -> Result<Rules> {
+/// The rules of a schema, the rule `root` among them. `spaced` lets a space
+/// come before the document.
+pub(super) fn rules(schema: &Json, spaced: bool) -> Result<Rules> {
     let mut converter = Converter {
         document: schema,
         rules: gbnf::rules(PRIMITIVES)?,
@@ -51,6 +52,10 @@ pub(super) fn rules(schema: &Json) -> Result<Rules> {
     let root = match schema {
         Json::Object(members) if members.is_empty() => rule("object"),
         _ => converter.node(schema, 0)?,
+    };
+    let root = match spaced {
+        true => Node::Sequence(vec![optional(literal(" ")), root]),
+        false => root,
     };
     converter.rules.push(("root".to_string(), root));
     Ok(converter.rules)

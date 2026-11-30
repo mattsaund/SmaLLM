@@ -9,6 +9,7 @@
 //! tokens already in the session, as every turn of a chat does, only the new
 //! part is evaluated.
 
+mod calls;
 mod channels;
 mod guess;
 mod rail;
@@ -17,13 +18,15 @@ mod stream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::chat::{Format, Message};
+use crate::chat::{Format, Message, ToolCall};
 use crate::error::{Error, Result};
 use crate::grammar::Grammar;
 use crate::model::Session;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
-use channels::Channels;
+pub use calls::ToolUse;
+use calls::Watcher;
+use channels::{Channels, To};
 use guess::{Guesser, Source};
 use rail::Rail;
 use stream::{Flow, TextStream};
@@ -96,6 +99,9 @@ pub struct Options {
     /// Report how likely the model found each token of the answer, and this
     /// many of the most likely tokens it chose among. See [`Piece::tokens`].
     pub probabilities: Option<usize>,
+    /// The tools the model may call. Calls are not part of the text. They
+    /// come with the last piece, as [`Piece::calls`].
+    pub tools: Option<Arc<ToolUse>>,
     /// What the answer must look like. Reasoning is free, when it is told
     /// from the answer (see [`reasoning`](Options::reasoning)). An answer
     /// that the grammar has nothing to add to ends there.
@@ -113,6 +119,20 @@ pub struct Piece<'a> {
     /// characters are whole and it is clear of a stop string, so they may
     /// end a little behind or ahead of the text. Reasoning has none.
     pub tokens: &'a [Choice],
+    /// The tools the model calls, in the last piece of an answer that does.
+    pub calls: &'a [ToolCall],
+}
+
+impl<'a> Piece<'a> {
+    /// A piece of text alone.
+    fn text(text: &'a str, reasoning: bool) -> Piece<'a> {
+        Piece {
+            text,
+            reasoning,
+            tokens: &[],
+            calls: &[],
+        }
+    }
 }
 
 /// A token, and how likely the model found it, before any sampling setting
@@ -173,6 +193,8 @@ pub enum Finish {
     Context,
     /// The callback asked to stop.
     Canceled,
+    /// The model called tools.
+    Calls,
 }
 
 /// What a generation did.
@@ -250,37 +272,34 @@ pub fn run(
     run_tokens(session, &tokens, options, on_text)
 }
 
-/// Answers a conversation, written in `format`: a [`Format`], or a
-/// [`Template`](crate::chat::Template) that leaves reasoning to the model.
+/// Answers a conversation, written in `format`.
 pub fn chat(
     session: &mut Session,
-    format: impl Into<Format>,
+    format: &Format,
     messages: &[Message],
     options: &Options,
     on_text: impl FnMut(&str) -> bool,
 ) -> Result<Stats> {
-    let tokens = chat_tokens(session.model().tokenizer(), format, messages);
+    let tokens = chat_tokens(session.model().tokenizer(), format, messages)?;
     run_tokens(session, &tokens, options, on_text)
 }
 
 /// The tokens of a conversation that ends with an open assistant turn.
 pub fn chat_tokens(
     tokenizer: &Tokenizer,
-    format: impl Into<Format>,
+    format: &Format,
     messages: &[Message],
-) -> Vec<u32> {
+) -> Result<Vec<u32>> {
     let eos = tokenizer
         .eos()
         .map(|token| tokenizer.token_text(token))
         .unwrap_or_default();
-    let parts = format
-        .into()
-        .render(messages, true, &String::from_utf8_lossy(eos));
+    let parts = format.render(messages, true, &String::from_utf8_lossy(eos))?;
     let parts: Vec<(&str, bool)> = parts
         .iter()
         .map(|part| (part.text.as_str(), part.markup))
         .collect();
-    tokenizer.encode_parts(&parts, true)
+    Ok(tokenizer.encode_parts(&parts, true))
 }
 
 /// Like [`chat_tokens`], for a conversation that may have outgrown the
@@ -291,19 +310,18 @@ pub fn chat_tokens(
 /// kept. Returns the tokens and the number of messages dropped.
 pub fn chat_tokens_fitting(
     tokenizer: &Tokenizer,
-    format: impl Into<Format>,
+    format: &Format,
     messages: &[Message],
     n_ctx: usize,
     reserve: usize,
     overflow: Overflow,
-) -> (Vec<u32>, usize) {
+) -> Result<(Vec<u32>, usize)> {
     use crate::chat::Role;
-    let format = format.into();
     let mut kept: Vec<Message> = messages.to_vec();
     loop {
-        let tokens = chat_tokens(tokenizer, format, &kept);
+        let tokens = chat_tokens(tokenizer, format, &kept)?;
         if tokens.len() + reserve <= n_ctx {
-            return (tokens, messages.len() - kept.len());
+            return Ok((tokens, messages.len() - kept.len()));
         }
         // The oldest turn, unless it is the only one left. Sliding drops
         // system messages too. The other choices keep them.
@@ -314,13 +332,14 @@ pub fn chat_tokens_fitting(
             Some(index) if index + 1 < kept.len() => {
                 kept.remove(index);
                 // A conversation should not open with half a turn.
-                while kept.get(index).is_some_and(|m| m.role == Role::Assistant)
+                let answers = [Role::Assistant, Role::Tool];
+                while kept.get(index).is_some_and(|m| answers.contains(&m.role))
                     && index + 1 < kept.len()
                 {
                     kept.remove(index);
                 }
             }
-            _ => return (tokens, messages.len() - kept.len()),
+            _ => return Ok((tokens, messages.len() - kept.len())),
         }
     }
 }
@@ -331,7 +350,7 @@ pub fn chat_tokens_fitting(
 /// instructions or the question that began the conversation.
 pub fn opening_tokens(
     tokenizer: &Tokenizer,
-    format: impl Into<Format>,
+    format: &Format,
     messages: &[Message],
     prompt: &[u32],
 ) -> usize {
@@ -346,8 +365,10 @@ pub fn opening_tokens(
     }
     // The opening renders the same in front of any conversation, up to the
     // turn after it.
-    let alone = chat_tokens(tokenizer, format, &messages[..system + first_user]);
-    alone.iter().zip(prompt).take_while(|(a, b)| a == b).count()
+    match chat_tokens(tokenizer, format, &messages[..system + first_user]) {
+        Ok(alone) => alone.iter().zip(prompt).take_while(|(a, b)| a == b).count(),
+        Err(_) => 0,
+    }
 }
 
 /// Where the protected start of the context ends, for `overflow`. The rest
@@ -466,6 +487,14 @@ fn run_drafted(
     let mut thoughts = TextStream::new(&[]);
     // Tokens of the answer whose text was not delivered yet.
     let mut waiting: Vec<Choice> = Vec::new();
+    let mut watcher = options
+        .tools
+        .as_ref()
+        .map(|tools| Watcher::new(Arc::clone(tools)));
+    // A call the prompt began is held to its grammar from the start.
+    if let Some((grammar, begun)) = watcher.as_mut().and_then(Watcher::guide) {
+        rail = Rail::within(grammar, model.token_bytes(), &begun).or(rail);
+    }
     let mut generated = 0;
     // A sampled token is evaluated only when another one is wanted, so the
     // last token of an answer costs nothing. Guesses of what follows it are
@@ -545,15 +574,16 @@ fn run_drafted(
                 _ => session.row_logits(right),
             };
             let history = &session.tokens()[..base + right];
-            let token = match &mut rail {
+            let held = match &mut rail {
                 Some(rail) if channels.answering() => {
                     match rail.sample(&mut sampler, logits, history, &channels) {
-                        Some(token) => token,
-                        None => break Some(Finish::End),
+                        None if !rail.is_part() => break Some(Finish::End),
+                        picked => picked,
                     }
                 }
-                _ => sampler.sample(logits, history),
+                _ => None,
             };
+            let token = held.unwrap_or_else(|| sampler.sample(logits, history));
             sampler.accept();
             if tokenizer.is_end(token) {
                 break Some(Finish::End);
@@ -562,17 +592,40 @@ fn run_drafted(
             pending = Some(token);
 
             let mut piece = Vec::new();
-            tokenizer.append_piece(token, options.show_special, &mut piece);
-            let flow = match channels.route(token, &piece) {
+            // Control tokens that calls are written with have to be seen.
+            let marker = match &watcher {
+                Some(watcher) if tokenizer.is_control(token) => {
+                    watcher.needs(tokenizer.token_text(token))
+                }
+                _ => false,
+            };
+            let special = options.show_special || marker;
+            tokenizer.append_piece(token, special, &mut piece);
+            let routed = channels.route(token, &piece);
+            // What may be a call is not answer yet.
+            let cleared;
+            let routed = match (routed, &mut watcher) {
+                (Some((text, To::Answer)), Some(watcher)) => {
+                    cleared = watcher.push(text);
+                    if let Some((grammar, begun)) = watcher.guide() {
+                        rail = Rail::within(grammar, model.token_bytes(), &begun).or(rail);
+                    }
+                    Some((&cleared[..], To::Answer))
+                }
+                (Some((text, To::Call)), Some(watcher)) => {
+                    watcher.push_announced(channels.calls, &channels.called, text);
+                    None
+                }
+                // A call that nobody asked for is not shown.
+                (Some((text, To::Call)), None) => Some((text, To::Reasoning)),
+                (routed, _) => routed,
+            };
+            let flow = match routed {
                 None => Flow::Continue,
-                Some((text, true)) => thoughts.push(text, &mut |text: &str| {
-                    on_piece(Piece {
-                        text,
-                        reasoning: true,
-                        tokens: &[],
-                    })
-                }),
-                Some((text, false)) => {
+                Some((text, To::Reasoning)) => {
+                    thoughts.push(text, &mut |text: &str| on_piece(Piece::text(text, true)))
+                }
+                Some((text, _)) => {
                     if let Some(top) = options.probabilities {
                         waiting.push(Choice::new(logits, token, top));
                     }
@@ -580,9 +633,8 @@ fn run_drafted(
                     let flow = answer.push(text, &mut |text: &str| {
                         delivered = true;
                         on_piece(Piece {
-                            text,
-                            reasoning: false,
                             tokens: &waiting,
+                            ..Piece::text(text, false)
                         })
                     });
                     if delivered {
@@ -596,7 +648,14 @@ fn run_drafted(
                 Flow::Stop => break Some(Finish::Stop),
                 Flow::Cancel => break Some(Finish::Canceled),
             }
-            if rail.as_ref().is_some_and(Rail::finished) {
+            // An answer nothing can follow ends. The arguments of a call do
+            // not end the answer.
+            match &rail {
+                Some(done) if done.finished() && done.is_part() => rail = None,
+                Some(done) if done.finished() => break Some(Finish::End),
+                _ => {}
+            }
+            if watcher.as_ref().is_some_and(Watcher::complete) {
                 break Some(Finish::End);
             }
             // A right guess has its logits already.
@@ -617,15 +676,25 @@ fn run_drafted(
             break 'answer finish;
         }
     };
+    // What was held back for a call is answer, if it turned out to be none.
+    let (rest, calls) = watcher.map(Watcher::finish).unwrap_or_default();
+    let mut finish = finish;
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
+        answer.push(&rest, &mut |text: &str| on_piece(Piece::text(text, false)));
         for (stream, reasoning) in [(&mut thoughts, true), (&mut answer, false)] {
             let tokens: &[Choice] = if reasoning { &[] } else { &waiting };
             stream.finish(&mut |text: &str| {
                 on_piece(Piece {
-                    text,
-                    reasoning,
                     tokens,
+                    ..Piece::text(text, reasoning)
                 })
+            });
+        }
+        if !calls.is_empty() {
+            finish = Finish::Calls;
+            on_piece(Piece {
+                calls: &calls,
+                ..Piece::text("", false)
             });
         }
     }

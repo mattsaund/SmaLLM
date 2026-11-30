@@ -8,6 +8,7 @@ side of that comparison.
 | `ref.c` | A small program on the llama.cpp library: tokens, greedy generation, raw logits and speed. |
 | `golden.sh` | Runs `ref` over a table of models and writes `tests/golden/*.golden`. |
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
+| `jinja.py` | Renders chat templates with Python's jinja2. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -77,6 +78,22 @@ as well. `tools/gen_iq_tables.py` writes them to `src/tensor/iq_tables.rs`:
 ```sh
 python3 tools/gen_iq_tables.py llama.cpp > src/tensor/iq_tables.rs
 ```
+
+## Compare chat templates
+
+`jinja.py` runs every template in a folder on a few conversations with
+Python's jinja2, and a test runs the same with SmaLLM's interpreter. It needs
+the `jinja2` package and the folder of templates, such as llama.cpp's:
+
+```sh
+python3 tools/reference/jinja.py llama.cpp/models/templates cases.json
+SMALLM_JINJA_CASES=cases.json \
+    cargo test --release --lib compare_with_jinja2 -- --ignored --nocapture
+```
+
+Of b12711's 1,066 cases, 878 come out the same and 166 are refused by both.
+The others are templates that jinja2 refuses and SmaLLM runs, for a loop over
+`None` or `list.append`, and one that relies on HTML escaping.
 
 ## Compare speed
 

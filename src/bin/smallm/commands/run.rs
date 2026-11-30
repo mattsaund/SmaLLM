@@ -129,14 +129,17 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     }
     match one_shot_prompt(&args)? {
         Some(prompt) => {
-            let stats = match template {
+            let stats = match &template {
                 Some(template) => talk.answer(&mut session, template, &prompt, &options)?,
                 None => complete(&mut session, &prompt, &options)?,
             };
             println!();
             report.answer(&stats);
         }
-        None => chat(&mut session, model, template, &mut talk, &options, report)?,
+        None => {
+            let template = template.as_ref();
+            chat(&mut session, model, template, &mut talk, &options, report)?
+        }
     }
     match file {
         Some(path) => talk.save(path, &session),
@@ -156,7 +159,7 @@ impl Conversation {
     fn answer(
         &mut self,
         session: &mut Session,
-        template: Format,
+        template: &Format,
         prompt: &str,
         options: &Options,
     ) -> Result<Stats, String> {
@@ -293,7 +296,7 @@ fn complete(session: &mut Session, prompt: &str, options: &Options) -> Result<St
 /// Answers a conversation. Returns the answer and how it went.
 fn answer(
     session: &mut Session,
-    template: Format,
+    template: &Format,
     messages: &[Message],
     options: &Options,
 ) -> Result<(String, Stats), String> {
@@ -305,7 +308,8 @@ fn answer(
         session.n_ctx(),
         ANSWER_RESERVE,
         options.overflow,
-    );
+    )
+    .map_err(|error| error.to_string())?;
     // In a chat, the start that `middle` keeps is the opening: the system
     // prompt and the first question.
     let mut options = options.clone();
@@ -364,7 +368,7 @@ Ctrl+C stops an answer.";
 fn chat(
     session: &mut Session,
     model: &Model,
-    template: Option<Format>,
+    template: Option<&Format>,
     talk: &mut Conversation,
     options: &Options,
     report: Report,

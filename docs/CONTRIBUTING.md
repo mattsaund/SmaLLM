@@ -126,10 +126,25 @@ SmaLLM/
 │   │   └── tests.rs         the forward pass against a slow oracle
 │   ├── sampler.rs           picks the next token
 │   ├── sampler/dry.rs       the penalty on repeated sequences
-│   ├── chat.rs              chat formats
+│   ├── jinja/               runs chat templates
+│   │   ├── mod.rs           the Template type
+│   │   ├── lexer.rs         tokens, and the rules about white space
+│   │   ├── parser.rs        the tree of a template
+│   │   ├── text.rs          strings that know what came from outside
+│   │   ├── value.rs         values, printed and compared as Python does
+│   │   ├── eval.rs          runs the tree
+│   │   ├── filters.rs       filters, tests, methods and functions
+│   │   ├── clock.rs         the date and time
+│   │   └── tests.rs         against what Python's jinja2 gives
+│   ├── chat.rs              messages, and the format of a conversation
+│   ├── chat/                how conversations are written
+│   │   ├── own.rs           the template of the model file
+│   │   ├── builtin.rs       the formats built in
+│   │   └── tools.rs         how tool calls are written, and reading them
 │   ├── generate.rs          the generation loop
 │   ├── generate/            what the loop is made of
 │   │   ├── channels.rs      tells reasoning from the answer
+│   │   ├── calls.rs         tells tool calls from the answer
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
 │   │   └── guess.rs         guesses tokens ahead (speculative decoding)
@@ -176,6 +191,7 @@ SmaLLM/
 │   └── reference/           makes the golden files from llama.cpp
 │       ├── ref.c            the llama.cpp side of the golden tests
 │       ├── golden.sh        runs ref over the models
+│       ├── jinja.py         renders chat templates with Python's jinja2
 │       └── quant.c          the vectors in tests/golden/quant
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why
@@ -198,7 +214,9 @@ engine and explains the design choices.
 | support a new architecture | `ARCHITECTURES` and the `match` in `model/config.rs`, which sets the model-wide switches and each layer's `LayerSpec`. New tensors go in `model/weights.rs`, new math in `model/forward.rs` and the oracle in `model/tests.rs`. Check it with `tests/compare.rs` and add a golden file from a real model |
 | support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml |
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
-| add a chat format | `Template` in `chat.rs`: detection, rendering and a test. If the format can switch thinking, `Format` and `Thinking` there too |
+| add a built-in chat format | `Template` in `chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
+| run more of Jinja | a filter, test, method or function in `jinja/filters.rs`, with a case in `jinja/tests.rs` that jinja2 confirms |
+| read another kind of tool call | `Syntax` in `chat/tools.rs`: learning it, reading it, and a case in the tests of `chat/own.rs` |
 | add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`server/request.rs`) |
 | follow another JSON schema keyword | `Converter` in `grammar/schema.rs`, with a case in `grammar/tests.rs` |
 | add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |

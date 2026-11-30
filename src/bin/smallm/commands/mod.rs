@@ -263,12 +263,28 @@ pub const SAMPLER_SPECS: [Spec; 26] = [
 ];
 
 /// Options that choose how a prompt is formatted.
-pub const TEMPLATE_SPECS: [Spec; 3] = [
+pub const TEMPLATE_SPECS: [Spec; 6] = [
     value(
         "template",
         None,
-        "Chat format: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4-mini, \
-         zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv-world",
+        "A built-in chat format instead of the model's own template: chatml, llama3, llama2, \
+         mistral, gemma, gemma4, granite, phi3, phi4-mini, zephyr, deepseek, deepseek2, kimi, \
+         harmony, inkling, rwkv-world",
+    ),
+    value(
+        "chat-template-file",
+        None,
+        "A file with the Jinja chat template to use instead of the model's",
+    ),
+    value(
+        "chat-template-kwargs",
+        None,
+        "Variables for the chat template, as a JSON object",
+    ),
+    switch(
+        "no-jinja",
+        None,
+        "Use the built-in chat format the model's template is recognized as, if there is one",
     ),
     switch(
         "raw",
@@ -529,11 +545,8 @@ pub fn parse_logit_bias(entry: &str) -> Result<(u32, f32), String> {
     Ok((token, bias))
 }
 
-/// Picks the chat format: the one asked for, else the model's own. `None`
-/// means plain completion.
-/// The chat format of a run: `--template`, or the one the model's own
-/// template is recognized as, with the choice of `--think`. `None` for plain
-/// text.
+/// The chat format of a run: the one asked for, or else the model's own,
+/// with the choice of `--think`. `None` for plain text.
 pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, String> {
     if args.has("raw") {
         return Ok(None);
@@ -544,20 +557,38 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
             format!("--think is on, off, low, medium, high or auto, not '{name}'")
         })?,
     };
-    let template = match args.get("template") {
-        Some(name) => Template::from_name(name).ok_or_else(|| {
+    let built_in = |template| Format::built_in(template, model.chat_template());
+    let format = if let Some(path) = args.get("chat-template-file") {
+        let source = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+        let format = Format::own(&source, model.tokenizer());
+        Some(format.map_err(|error| format!("{path}: {error}"))?)
+    } else if let Some(name) = args.get("template") {
+        let template = Template::from_name(name).ok_or_else(|| {
             let known: Vec<&str> = Template::ALL.iter().map(|t| t.name()).collect();
             format!(
                 "unknown chat template '{name}'. Known: {}",
                 known.join(", ")
             )
-        })?,
-        None => match model.chat_template().and_then(Template::detect) {
-            Some(template) => template,
-            None => return Ok(None),
-        },
+        })?;
+        Some(built_in(template))
+    } else if args.has("no-jinja") {
+        model
+            .chat_template()
+            .and_then(Template::detect)
+            .map(built_in)
+    } else {
+        Format::for_model(model)
     };
-    let format = Format::new(template, model.chat_template(), thinking);
+    let Some(mut format) = format else {
+        return Ok(None);
+    };
+    format.thinking = thinking;
+    if let Some(text) = args.get("chat-template-kwargs") {
+        match Json::parse(text) {
+            Ok(Json::Object(variables)) => format.variables = variables,
+            _ => return Err("--chat-template-kwargs wants a JSON object".to_string()),
+        }
+    }
     if args.given("think") && thinking != Thinking::Default && !format.can_switch_thinking() {
         eprintln!(
             "smallm: this model's chat format has no switch for thinking, so --think does nothing"
@@ -627,7 +658,7 @@ pub fn stats_line(stats: &Stats) -> String {
         line.push_str(&format!(", {} oldest tokens dropped", stats.dropped_tokens));
     }
     let stopped = match stats.finish {
-        Finish::End | Finish::Stop => None,
+        Finish::End | Finish::Stop | Finish::Calls => None,
         Finish::Length => Some("token limit"),
         Finish::Context => Some("context full"),
         Finish::Canceled => Some("interrupted"),

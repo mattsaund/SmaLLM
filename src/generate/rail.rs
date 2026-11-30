@@ -10,6 +10,9 @@ use crate::sampler::Sampler;
 pub(super) struct Rail {
     constraint: Constraint,
     tokens: Arc<TokenBytes>,
+    /// Whether the grammar is that of a part of the answer, the arguments of
+    /// a tool call, rather than all of it.
+    part: bool,
     /// Whether any of the answer was written.
     started: bool,
     /// Whether the answer may still come after white space. One token of it
@@ -24,10 +27,25 @@ impl Rail {
         Rail {
             constraint: Constraint::new(grammar, Arc::clone(&tokens)),
             tokens,
+            part: false,
             started: false,
             blank: true,
             logits: Vec::new(),
         }
+    }
+
+    /// Keeps a part of the answer to a grammar, of which `begun` is written.
+    /// Nothing, if that does not fit.
+    pub fn within(grammar: Grammar, tokens: Arc<TokenBytes>, begun: &str) -> Option<Rail> {
+        let mut rail = Rail::new(Arc::new(grammar), tokens);
+        rail.part = true;
+        rail.started = true;
+        rail.constraint.accept_text(begun).then_some(rail)
+    }
+
+    /// Whether the grammar is that of a part of the answer.
+    pub fn is_part(&self) -> bool {
+        self.part
     }
 
     /// Guesses up to `limit` tokens from text that must come next.

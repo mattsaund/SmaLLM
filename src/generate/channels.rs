@@ -2,6 +2,15 @@
 
 use crate::tokenizer::Tokenizer;
 
+/// What a piece of output belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum To {
+    Answer,
+    Reasoning,
+    /// A tool call that a header announced.
+    Call,
+}
+
 /// Follows which part of its output a model is writing: its reasoning or
 /// its answer. Four conventions are known.
 ///
@@ -11,13 +20,15 @@ use crate::tokenizer::Tokenizer;
 /// - OpenAI's Harmony format (gpt-oss). Each message starts with a header,
 ///   `<|start|>assistant<|channel|>final<|message|>`, and ends with
 ///   `<|end|>`. The final channel is the answer and the others (analysis,
-///   commentary) are reasoning. Headers are not output.
+///   commentary) are reasoning. A message to a function, as in
+///   `to=functions.name`, is a tool call. Headers are not output.
 /// - Gemma 4's channels: `<|channel>thought`, a newline, the reasoning, and
 ///   `<channel|>`. The answer follows. The name line is not output.
 /// - Inkling 2's messages. Each starts with `<|message_model|>` and a
 ///   content token, and ends with `<|end_message|>`. Text after
 ///   `<|content_thinking|>` is reasoning, and text after `<|content_text|>`
-///   is the answer. None of these tokens is output.
+///   is the answer. Text after `<|content_invoke_tool_json|>` is a call of
+///   the tool named before it. None of these tokens is output.
 pub(super) struct Channels {
     /// `<think>` and `</think>`.
     think: Option<(u32, u32)>,
@@ -30,12 +41,18 @@ pub(super) struct Channels {
     /// Inkling 2's `<|message_model|>`, `<|content_thinking|>`,
     /// `<|content_text|>` and `<|end_message|>`.
     inkling: Option<[u32; 4]>,
+    /// Inkling 2's `<|content_invoke_tool_json|>`.
+    invoke: Option<u32>,
     /// Harmony's `<|constrain|>`, which can sit in a header.
     constrain: Option<u32>,
-    /// Whether the text now is reasoning.
-    reasoning: bool,
-    /// The header being read, in Harmony.
+    /// What the text now belongs to.
+    to: To,
+    /// The header being read, in Harmony and Inkling. Each channel in it
+    /// starts a line.
     header: Option<Vec<u8>>,
+    /// How many calls headers announced, and the name in the last.
+    pub calls: usize,
+    pub called: String,
     /// Whitespace that starts the next part is dropped, such as the blank
     /// line after `</think>`.
     pub fresh: bool,
@@ -71,15 +88,28 @@ impl Channels {
             }
             _ => None,
         };
+        // A prompt that ends inside a header leaves the model to finish it.
+        let in_header = |start: u32, end: u32| {
+            let last = |id: u32| prompt.iter().rposition(|&token| token == id);
+            last(start).is_some_and(|start| last(end).is_none_or(|end| end < start))
+        };
+        let in_header = harmony.is_some_and(|[start, _, message, _]| in_header(start, message));
+        let to = match opens_thought(think, prompt) {
+            true => To::Reasoning,
+            false => To::Answer,
+        };
         Channels {
             think,
             gemma,
             naming: false,
             harmony,
             inkling,
+            invoke: find("<|content_invoke_tool_json|>"),
             constrain: find("<|constrain|>"),
-            reasoning: opens_thought(think, prompt),
-            header: None,
+            to,
+            header: in_header.then(Vec::new),
+            calls: 0,
+            called: String::new(),
             fresh: false,
         }
     }
@@ -87,7 +117,7 @@ impl Channels {
     /// Whether the next token is part of the answer, rather than reasoning
     /// or a header.
     pub fn answering(&self) -> bool {
-        !self.reasoning && self.header.is_none() && !self.naming
+        self.to != To::Reasoning && self.header.is_none() && !self.naming
     }
 
     /// The tokens that may come before an answer, such as the one that opens
@@ -103,13 +133,13 @@ impl Channels {
     }
 
     /// Where the text of `token`, `piece`, goes: `None` to drop it, or the
-    /// text to show and whether it is reasoning.
-    pub fn route<'p>(&mut self, token: u32, piece: &'p [u8]) -> Option<(&'p [u8], bool)> {
+    /// text to show and what it belongs to.
+    pub fn route<'p>(&mut self, token: u32, piece: &'p [u8]) -> Option<(&'p [u8], To)> {
         let mut piece = piece;
         if let Some((open, close)) = self.gemma {
             if token == open || token == close {
                 self.naming = token == open;
-                self.switch(token == open);
+                self.think(token == open);
                 return None;
             }
             if self.naming {
@@ -121,15 +151,26 @@ impl Channels {
             }
         }
         if let Some([start, channel, message, end]) = self.harmony {
-            if token == start || token == channel {
-                // A header, or the channel part of one: read it afresh.
+            if token == start {
                 self.header = Some(Vec::new());
+                return None;
+            }
+            if token == channel {
+                // The channel part of a header starts a line of it.
+                self.header.get_or_insert_default().push(b'\n');
                 return None;
             }
             if token == message {
                 if let Some(header) = self.header.take() {
-                    let name = String::from_utf8_lossy(&header);
-                    self.switch(!name.trim_start().starts_with("final"));
+                    let header = String::from_utf8_lossy(&header);
+                    let channel = header.lines().last().unwrap_or_default();
+                    let is_final = channel.trim_start().starts_with("final");
+                    let to = header.split("to=").nth(1);
+                    let to = to.and_then(|to| to.split_whitespace().next());
+                    match to.and_then(|to| to.strip_prefix("functions.")) {
+                        Some(name) => self.announce(name.to_string()),
+                        None => self.think(!is_final),
+                    }
                 }
                 return None;
             }
@@ -143,18 +184,31 @@ impl Channels {
         }
         if let Some((open, close)) = self.think {
             if token == open || token == close {
-                self.switch(token == open);
+                self.think(token == open);
                 return None;
             }
         }
         if let Some([message, thinking, text, end]) = self.inkling {
             // The content token says what the message holds. The tokens
-            // that open and close a message only frame it.
+            // that open and close a message only frame it. A tool's name
+            // stands between the first two.
             if token == thinking || token == text {
-                self.switch(token == thinking);
+                self.header = None;
+                self.think(token == thinking);
+                return None;
+            }
+            if Some(token) == self.invoke {
+                let name = self.header.take().unwrap_or_default();
+                let name = String::from_utf8_lossy(&name);
+                self.announce(name.trim().to_string());
                 return None;
             }
             if token == message || token == end {
+                self.header = (token == message).then(Vec::new);
+                return None;
+            }
+            if let Some(header) = &mut self.header {
+                header.extend_from_slice(piece);
                 return None;
             }
         }
@@ -167,12 +221,23 @@ impl Channels {
             return None;
         }
         self.fresh = false;
-        Some((text, self.reasoning))
+        Some((text, self.to))
     }
 
-    /// Starts a part of the output.
-    fn switch(&mut self, reasoning: bool) {
-        self.reasoning = reasoning;
+    /// Starts a part of the output, reasoning or not.
+    fn think(&mut self, reasoning: bool) {
+        self.to = match reasoning {
+            true => To::Reasoning,
+            false => To::Answer,
+        };
+        self.fresh = true;
+    }
+
+    /// Starts a call of the tool `name`.
+    fn announce(&mut self, name: String) {
+        self.to = To::Call;
+        self.calls += 1;
+        self.called = name;
         self.fresh = true;
     }
 }
@@ -196,9 +261,12 @@ mod tests {
         let (mut answer, mut reasoning) = (String::new(), String::new());
         for &(token, text) in tokens {
             match channels.route(token, text.as_bytes()) {
-                Some((text, true)) => reasoning.push_str(std::str::from_utf8(text).unwrap()),
-                Some((text, false)) => answer.push_str(std::str::from_utf8(text).unwrap()),
-                None => {}
+                Some((text, To::Reasoning)) => {
+                    reasoning.push_str(std::str::from_utf8(text).unwrap())
+                }
+                Some((text, To::Answer)) => answer.push_str(std::str::from_utf8(text).unwrap()),
+                // A call is in neither.
+                Some((_, To::Call)) | None => {}
             }
         }
         (answer, reasoning)
@@ -211,9 +279,12 @@ mod tests {
             naming: false,
             harmony,
             inkling: None,
+            invoke: None,
             constrain: Some(5),
-            reasoning: false,
+            to: To::Answer,
             header: None,
+            calls: 0,
+            called: String::new(),
             fresh: false,
         }
     }
@@ -418,6 +489,7 @@ mod tests {
             ],
         );
         assert_eq!(answer, "Hello");
-        assert_eq!(reasoning, "Think more.{}");
+        assert_eq!(reasoning, "Think more.");
+        assert_eq!((router.calls, &router.called[..]), (1, "f"));
     }
 }

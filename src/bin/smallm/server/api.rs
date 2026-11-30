@@ -8,6 +8,7 @@
 //! | POST   | `/v1/completions`      | Completes a plain text prompt.    |
 //! | POST   | `/tokenize`            | Text to token ids.                |
 //! | POST   | `/detokenize`          | Token ids to text.                |
+//! | POST   | `/apply-template`      | A conversation as the model's prompt. |
 //! | POST   | `/v1/embeddings`       | Embeds texts.                     |
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
 //! | GET    | `/slots`               | What the context holds.           |
@@ -25,13 +26,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::Format;
-use smallm::generate::{self, Choice, Finish, Overflow, Piece, Stats};
+use smallm::generate::{self, Choice, Finish, Overflow, Piece, Stats, ToolUse};
 use smallm::json::Json;
 use smallm::model::{Embedder, Pooling, normalize};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Request};
-use super::request::{Input, Job, Kind};
+use super::request::{Input, Job, Kind, ToolChoice};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings};
 
 /// Connections served at once. More than this are turned away, which keeps
@@ -173,6 +174,7 @@ impl Server {
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
             ("POST", "/tokenize") => self.tokens(request, out, true),
             ("POST", "/detokenize") => self.tokens(request, out, false),
+            ("POST", "/apply-template") => self.apply_template(request, out),
             ("GET", "/slots") => self.slots(out),
             ("POST", path) if path.starts_with("/slots/") => self.slot(request, out),
             ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
@@ -186,6 +188,8 @@ impl Server {
                 | "/v1/completions"
                 | "/tokenize"
                 | "/detokenize"
+                | "/apply-template"
+                | "/slots"
                 | "/v1/embeddings"
                 | "/embeddings"
                 | "/v1/rerank"
@@ -403,6 +407,62 @@ impl Server {
         }
     }
 
+    /// The chat format for a request, with the request's choices. Its tools
+    /// become part of the job.
+    fn format(&self, job: &mut Job) -> Option<Format> {
+        let mut template = self.template.clone()?;
+        if let Some(thinking) = job.thinking {
+            template.thinking = thinking;
+        }
+        template.variables.extend(job.variables.iter().cloned());
+        if !job.tools.is_empty() && job.tool_choice != ToolChoice::None {
+            template.tools = Arc::clone(&job.tools);
+            let syntax = template.tool_syntax();
+            // A model that has to call a tool finds its call begun.
+            let begun = match &job.tool_choice {
+                ToolChoice::Required => syntax.prefill(None),
+                ToolChoice::Named(name) => syntax.prefill(Some(name)),
+                ToolChoice::Auto | ToolChoice::None => None,
+            };
+            job.options.tools = Some(Arc::new(ToolUse {
+                syntax,
+                tools: Arc::clone(&job.tools),
+                begun: begun.unwrap_or_default(),
+            }));
+        }
+        Some(template)
+    }
+
+    /// Handles `/apply-template`, as llama.cpp's server does: `{"messages":
+    /// [...]}` to `{"prompt": text}`.
+    fn apply_template(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
+        let parsed = std::str::from_utf8(&request.body)
+            .map_err(|_| "the body is not UTF-8".to_string())
+            .and_then(Json::parse)
+            .and_then(|body| Job::from_json(&body, Kind::Chat, &self.sampler, self.seed));
+        let mut job = match parsed {
+            Ok(job) => job,
+            Err(message) => return send_error(out, 400, &message),
+        };
+        let format = self.format(&mut job);
+        let (Some(format), Input::Chat(messages)) = (format, &job.input) else {
+            return send_error(out, 400, "this model has no chat format");
+        };
+        let tokenizer = self.model.tokenizer();
+        let eos = tokenizer.eos().map(|token| tokenizer.token_text(token));
+        let eos = String::from_utf8_lossy(eos.unwrap_or_default());
+        match format.render(messages, true, &eos) {
+            Ok(parts) => {
+                let mut prompt: String = parts.into_iter().map(|part| part.text).collect();
+                if let Some(tools) = &job.options.tools {
+                    prompt.push_str(&tools.begun);
+                }
+                send_json(out, 200, &Json::object([("prompt", Json::string(prompt))]))
+            }
+            Err(error) => send_error(out, 400, &error.to_string()),
+        }
+    }
+
     /// Handles both completion endpoints.
     fn generate(&self, request: &Request, out: &mut impl Write, kind: Kind) -> std::io::Result<()> {
         let parsed = std::str::from_utf8(&request.body)
@@ -423,30 +483,37 @@ impl Server {
         };
         // Requests take turns with the one session.
         let mut session = session.lock().unwrap_or_else(|poison| poison.into_inner());
+        let format = match &job.input {
+            Input::Chat(_) => self.format(&mut job),
+            Input::Text(_) => None,
+        };
         let (tokens, system) = match &job.input {
             Input::Text(prompt) => (session.model().tokenizer().encode(prompt, true, true), None),
             Input::Chat(messages) => {
-                let Some(mut template) = self.template else {
+                let Some(template) = format else {
                     return send_error(
                         out,
                         400,
                         "this model has no chat format. Use /v1/completions.",
                     );
                 };
-                if let Some(thinking) = job.thinking {
-                    template.thinking = thinking;
-                }
                 let tokenizer = session.model().tokenizer();
-                let tokens = generate::chat_tokens_fitting(
+                let fitting = generate::chat_tokens_fitting(
                     tokenizer,
-                    template,
+                    &template,
                     messages,
                     session.n_ctx(),
                     ANSWER_RESERVE,
                     self.overflow,
-                )
-                .0;
-                let system = generate::opening_tokens(tokenizer, template, messages, &tokens);
+                );
+                let mut tokens = match fitting {
+                    Ok((tokens, _)) => tokens,
+                    Err(error) => return send_error(out, 400, &error.to_string()),
+                };
+                let system = generate::opening_tokens(tokenizer, &template, messages, &tokens);
+                if let Some(tools) = job.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
+                    tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
+                }
                 (tokens, Some(system))
             }
         };
@@ -508,6 +575,8 @@ impl Server {
             let result = run(&mut session, &tokens, &job, |piece| {
                 let chunk = if piece.reasoning {
                     envelope.reasoning_chunk(piece.text)
+                } else if !piece.calls.is_empty() {
+                    envelope.calls_chunk(job.allowed_calls(piece.calls))
                 } else {
                     let scored: Vec<Scored> = piece.tokens.iter().map(Scored::from).collect();
                     let logprobs = job.options.probabilities;
@@ -540,6 +609,9 @@ impl Server {
                 } else {
                     answer.text.push_str(piece.text);
                 }
+                answer
+                    .calls
+                    .extend_from_slice(job.allowed_calls(piece.calls));
                 if let Some(tokens) = &mut answer.tokens {
                     tokens.extend(piece.tokens.iter().map(Scored::from));
                 }

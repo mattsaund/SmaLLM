@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 
-use smallm::chat::{Message, Role, Template};
+use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Finish, Options, Overflow};
 use smallm::model::CacheType;
 use smallm::{Error, Model, Sampler, SamplerConfig, Session, SessionConfig};
@@ -322,8 +322,7 @@ pub unsafe extern "C" fn smallm_model_meta(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn smallm_model_has_chat_format(model: *const SmallmModel) -> bool {
     // SAFETY: guaranteed by the caller.
-    unsafe { model.as_ref() }
-        .is_some_and(|model| model.0.chat_template().and_then(Template::detect).is_some())
+    unsafe { model.as_ref() }.is_some_and(|model| Format::for_model(&model.0).is_some())
 }
 
 /// Converts text to tokens.
@@ -718,7 +717,7 @@ unsafe fn run(
                     prompt_seconds: done.prompt_time.as_secs_f64(),
                     generate_seconds: done.generate_time.as_secs_f64(),
                     finish: match done.finish {
-                        Finish::End => 0,
+                        Finish::End | Finish::Calls => 0,
                         Finish::Length => 1,
                         Finish::Stop => 2,
                         Finish::Context => 3,
@@ -804,7 +803,7 @@ pub unsafe extern "C" fn smallm_chat(
         return fail(Status::Invalid, "the conversation is empty") as i32;
     }
     let model = Arc::clone(session.0.model());
-    let Some(template) = model.chat_template().and_then(Template::detect) else {
+    let Some(format) = Format::for_model(&model) else {
         return fail(
             Status::NoChatFormat,
             "the model has no chat format. Use smallm_generate.",
@@ -826,14 +825,18 @@ pub unsafe extern "C" fn smallm_chat(
         };
         messages.push(Message::new(role, content));
     }
-    let (tokens, _) = generate::chat_tokens_fitting(
+    let fitting = generate::chat_tokens_fitting(
         model.tokenizer(),
-        template,
+        &format,
         &messages,
         session.0.n_ctx(),
         ANSWER_RESERVE,
         Overflow::default(),
     );
+    let tokens = match fitting {
+        Ok((tokens, _)) => tokens,
+        Err(error) => return fail_with(&error) as i32,
+    };
     // SAFETY: guaranteed by the caller.
     unsafe {
         run(

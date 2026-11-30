@@ -37,6 +37,17 @@ impl Json {
         Ok(value)
     }
 
+    /// Parses the document at the start of `text`, and returns it with its
+    /// length. What follows it is not looked at.
+    pub fn parse_prefix(text: &str) -> Result<(Json, usize), String> {
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+        let value = parser.value(0)?;
+        Ok((value, parser.pos))
+    }
+
     /// The member `key` of an object.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {

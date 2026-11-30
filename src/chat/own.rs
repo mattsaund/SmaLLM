@@ -1,0 +1,715 @@
+//! The chat template of a model file.
+//!
+//! Templates differ in what they can write. Some know no system messages,
+//! some no tools, and some want the arguments of a tool call as an object
+//! and others as text. What a template can do is found out when it is
+//! loaded, by having it write a few short conversations and looking for the
+//! texts in them. What it cannot do is put another way.
+
+use super::tools::{self, Syntax};
+use super::{Message, Part, Role, Thinking, ToolCall};
+use crate::error::{Error, Result};
+use crate::jinja::{self, Value};
+use crate::json::Json;
+use crate::tokenizer::Tokenizer;
+
+/// A model's template, and what it can do.
+#[derive(Debug)]
+pub struct OwnTemplate {
+    template: jinja::Template,
+    bos: String,
+    eos: String,
+    /// The tokenizer starts prompts with the beginning-of-text token.
+    adds_bos: bool,
+    abilities: Abilities,
+    syntax: Syntax,
+    /// How the template's source says it switches thinking.
+    switches: Switches,
+}
+
+/// What a template can write.
+#[derive(Clone, Copy, Debug)]
+struct Abilities {
+    /// System messages.
+    system: bool,
+    /// The tools there are.
+    tools: bool,
+    /// Tool calls.
+    calls: bool,
+    /// The results of tool calls.
+    results: bool,
+    /// The arguments of a call as an object, rather than as text.
+    object_arguments: bool,
+    /// Content as a list of parts, rather than as text.
+    parts: bool,
+}
+
+/// The variables a template reads to decide how much to think.
+#[derive(Clone, Copy, Debug)]
+struct Switches {
+    on_off: bool,
+    effort: bool,
+    /// Reasoning before a tool call is in a field of its own (gpt-oss).
+    thinking_field: bool,
+    /// The markers of gpt-oss and of Inkling.
+    harmony: bool,
+    inkling: bool,
+}
+
+/// What to render besides the messages.
+struct Choices<'a> {
+    add_assistant: bool,
+    thinking: Thinking,
+    tools: &'a [Json],
+    variables: &'a [(String, Json)],
+}
+
+impl OwnTemplate {
+    /// Parses a template, and finds out what it can do.
+    pub fn new(source: &str, tokenizer: &Tokenizer) -> Result<OwnTemplate> {
+        let text = |token: Option<u32>| {
+            let text = token.map(|token| tokenizer.token_text(token));
+            String::from_utf8_lossy(text.unwrap_or_default()).into_owned()
+        };
+        let has = |text: &str| source.contains(text);
+        let mut own = OwnTemplate {
+            template: jinja::Template::parse(source)?,
+            bos: text(tokenizer.bos()),
+            eos: text(tokenizer.eos()),
+            adds_bos: tokenizer.adds_bos(),
+            abilities: Abilities {
+                system: true,
+                tools: true,
+                calls: true,
+                results: true,
+                object_arguments: true,
+                parts: false,
+            },
+            syntax: Syntax::generic(),
+            switches: Switches {
+                on_off: has("enable_thinking") || has("thinking"),
+                effort: has("reasoning_effort"),
+                thinking_field: has("message.thinking") || has("message['thinking']"),
+                harmony: has("<|channel|>"),
+                inkling: has("<|content_thinking|>"),
+            },
+        };
+        own.explore(tokenizer)?;
+        Ok(own)
+    }
+
+    /// Finds out what the template can write.
+    fn explore(&mut self, tokenizer: &Tokenizer) -> Result<()> {
+        // A plain question has to come out, one way or the other.
+        let question = [Message::new(Role::User, "probe question")];
+        let shows = |text: Result<String>, needle: &str| {
+            text.as_ref().is_ok_and(|text| text.contains(needle))
+        };
+        let mut plain = self.probe(&question, &[]);
+        if !shows_ref(&plain, "probe question") {
+            self.abilities.parts = true;
+            plain = self.probe(&question, &[]);
+            if !shows_ref(&plain, "probe question") {
+                return Err(plain.err().unwrap_or_else(|| {
+                    Error::format("chat template: it does not write what the user says")
+                }));
+            }
+        }
+        let system = [
+            Message::new(Role::System, "probe system"),
+            question[0].clone(),
+        ];
+        self.abilities.system = shows(self.probe(&system, &[]), "probe system");
+
+        let tool = tools::probe_tool();
+        let tools = std::slice::from_ref(&tool);
+        self.abilities.tools = shows(self.probe(&question, tools), tools::PROBE_NAME);
+        // A call with its result, with arguments as an object or as text.
+        let talk = |calls: usize| {
+            let mut answer = Message::new(Role::Assistant, "");
+            answer.tool_calls = (0..calls).map(tools::probe_call).collect();
+            let mut talk = vec![question[0].clone(), answer];
+            for call in &talk[1].tool_calls.clone() {
+                let mut result = Message::new(Role::Tool, "probe result");
+                result.tool_call_id = call.id.clone();
+                result.name = call.name.clone();
+                talk.push(result);
+            }
+            talk
+        };
+        let good = |text: &Result<String>| {
+            text.as_ref().is_ok_and(|text| {
+                // Escaped text means an object that was written as a text.
+                text.contains(tools::PROBE_NAME)
+                    && text.contains(tools::PROBE_TEXT)
+                    && text.contains("probe result")
+                    && !text.contains("\\\"")
+                    && !text.contains(&format!("'{}': '", tools::PROBE_KEYS[0]))
+            })
+        };
+        let mut written = self.probe(&talk(1), tools);
+        if !good(&written) {
+            self.abilities.object_arguments = false;
+            written = self.probe(&talk(1), tools);
+        }
+        self.abilities.calls = good(&written);
+        if !self.abilities.calls {
+            // Calls can still be written as what the model said.
+            let has = |text: &str| tokenizer.find(text.as_bytes()).is_some();
+            self.syntax = Syntax::of_vocabulary(has);
+            let written = self.probe(&talk(1), tools);
+            self.abilities.results = shows(written, "probe result");
+        }
+        if self.abilities.tools && self.abilities.calls {
+            // How calls are written shows next to a plain answer.
+            let plain = [
+                question[0].clone(),
+                Message::new(Role::Assistant, "probe answer"),
+            ];
+            let one = self.probe(&talk(1)[..2], tools);
+            let two = self.probe(&talk(2)[..3], tools);
+            let plain = self.probe(&plain, tools);
+            if let (Ok(one), Ok(plain)) = (one, plain) {
+                let two = two.unwrap_or_default();
+                match Syntax::learn(&one, &two, &plain) {
+                    Some(syntax) => self.syntax = syntax,
+                    // Calls that cannot be read back are no use.
+                    None => self.abilities.tools = false,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What the template writes for a conversation, as one text.
+    fn probe(&self, messages: &[Message], tools: &[Json]) -> Result<String> {
+        let choices = Choices {
+            add_assistant: false,
+            thinking: Thinking::Default,
+            tools,
+            variables: &[],
+        };
+        let text = self.run(messages, &choices)?;
+        Ok(text.as_str().to_string())
+    }
+
+    pub fn can_switch_thinking(&self) -> bool {
+        self.switches.on_off || self.switches.effort
+    }
+
+    pub fn tool_syntax(&self) -> Syntax {
+        self.syntax.clone()
+    }
+
+    /// Writes a conversation.
+    pub fn render(
+        &self,
+        messages: &[Message],
+        add_assistant: bool,
+        thinking: Thinking,
+        tools: &[Json],
+        variables: &[(String, Json)],
+    ) -> Result<Vec<Part>> {
+        let has_calls = messages
+            .iter()
+            .any(|message| message.role == Role::Tool || !message.tool_calls.is_empty());
+        let mut messages = messages.to_vec();
+        let mut tools = tools;
+        if !tools.is_empty() && !self.abilities.tools {
+            messages = tools::in_plain_words(&messages, tools);
+            tools = &[];
+        } else if has_calls && !self.abilities.results {
+            messages = tools::in_plain_words(&messages, &[]);
+        }
+        if !self.abilities.system {
+            merge_system(&mut messages);
+        }
+        let choices = Choices {
+            add_assistant,
+            thinking,
+            tools,
+            variables,
+        };
+        let text = self.run(&messages, &choices)?;
+        let mut parts: Vec<Part> = text
+            .pieces()
+            .into_iter()
+            .map(|(text, outside)| Part {
+                text: text.to_string(),
+                markup: !outside,
+            })
+            .collect();
+        // The tokenizer starts the prompt with this token by itself.
+        if let (true, Some(first)) = (self.adds_bos, parts.first_mut()) {
+            if first.markup && !self.bos.is_empty() && first.text.starts_with(&self.bos) {
+                first.text.drain(..self.bos.len());
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Runs the template.
+    fn run(&self, messages: &[Message], choices: &Choices<'_>) -> Result<jinja::Text> {
+        let messages = messages.iter().map(|message| self.message(message));
+        let tools = match choices.tools {
+            [] => Value::None,
+            tools => Value::list(tools.iter().map(Value::from_json).collect()),
+        };
+        let mut variables = vec![
+            ("messages", Value::list(messages.collect())),
+            ("tools", tools),
+            ("documents", Value::None),
+            ("add_generation_prompt", Value::Bool(choices.add_assistant)),
+            ("bos_token", Value::own(self.bos.as_str())),
+            ("eos_token", Value::own(self.eos.as_str())),
+        ];
+        match choices.thinking {
+            Thinking::Default => {}
+            chosen => {
+                let on = Value::Bool(chosen != Thinking::Off);
+                variables.push(("enable_thinking", on.clone()));
+                // Some templates write the reasoning of a message with a
+                // variable of this name.
+                variables.push(("thinking", on));
+            }
+        }
+        let effort = match choices.thinking {
+            Thinking::Low => Some(Value::own("low")),
+            Thinking::Medium => Some(Value::own("medium")),
+            Thinking::High => Some(Value::own("high")),
+            Thinking::Off if self.switches.harmony => Some(Value::own("low")),
+            Thinking::Off if self.switches.inkling => Some(Value::Float(0.0)),
+            _ => None,
+        };
+        variables.extend(effort.map(|effort| ("reasoning_effort", effort)));
+        for (name, value) in choices.variables {
+            let value = Value::from_json(value);
+            match variables.iter_mut().find(|(known, _)| known == name) {
+                Some((_, known)) => *known = value,
+                None => variables.push((name, value)),
+            }
+        }
+        self.template.render(variables)
+    }
+
+    /// A message, as templates read it.
+    fn message(&self, message: &Message) -> Value {
+        let content = match self.abilities.parts {
+            true => Value::list(vec![Value::dict(vec![
+                ("type", Value::own("text")),
+                ("text", Value::outside(message.content.as_str())),
+            ])]),
+            // A template that cannot write calls gets them as content.
+            false if !message.tool_calls.is_empty() && !self.abilities.calls => {
+                let mut text = jinja::Text::outside(message.content.as_str());
+                if !message.content.is_empty() && self.syntax == Syntax::generic() {
+                    text = text.and(&jinja::Text::own("\n"));
+                }
+                for (piece, markup) in self.syntax.write(&message.tool_calls) {
+                    text = text.and(&jinja::Text::like(piece, !markup));
+                }
+                Value::Str(text)
+            }
+            false => Value::outside(message.content.as_str()),
+        };
+        let mut fields = vec![
+            ("role", Value::own(message.role.name())),
+            ("content", content),
+        ];
+        if !message.reasoning.is_empty() {
+            let reasoning = || Value::outside(message.reasoning.as_str());
+            fields.push(("reasoning_content", reasoning()));
+            if self.switches.thinking_field {
+                fields.push(("thinking", reasoning()));
+            }
+        }
+        if !message.tool_calls.is_empty() && self.abilities.calls {
+            let calls = message.tool_calls.iter().map(|call| self.call(call));
+            fields.push(("tool_calls", Value::list(calls.collect())));
+        }
+        if !message.tool_call_id.is_empty() {
+            fields.push((
+                "tool_call_id",
+                Value::outside(message.tool_call_id.as_str()),
+            ));
+        }
+        if !message.name.is_empty() {
+            fields.push(("name", Value::outside(message.name.as_str())));
+        }
+        Value::dict(fields)
+    }
+
+    /// A tool call, as templates read it.
+    fn call(&self, call: &ToolCall) -> Value {
+        let arguments = match Json::parse(&call.arguments) {
+            Ok(object) if self.abilities.object_arguments => Value::from_json(&object),
+            _ => Value::outside(call.arguments.as_str()),
+        };
+        Value::dict(vec![
+            ("id", Value::outside(call.id.as_str())),
+            ("type", Value::own("function")),
+            (
+                "function",
+                Value::dict(vec![
+                    ("name", Value::outside(call.name.as_str())),
+                    ("arguments", arguments),
+                ]),
+            ),
+        ])
+    }
+}
+
+fn shows_ref(text: &Result<String>, needle: &str) -> bool {
+    text.as_ref().is_ok_and(|text| text.contains(needle))
+}
+
+/// Puts what system messages say in front of the first message of the user.
+fn merge_system(messages: &mut Vec<Message>) {
+    let mut system = String::new();
+    messages.retain(|message| {
+        if message.role == Role::System {
+            system.push_str(message.content.trim());
+            system.push_str("\n\n");
+        }
+        message.role != Role::System
+    });
+    if system.is_empty() {
+        return;
+    }
+    match messages
+        .iter_mut()
+        .find(|message| message.role == Role::User)
+    {
+        Some(first) => first.content.insert_str(0, &system),
+        None => messages.insert(0, Message::new(Role::User, system.trim_end())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::TensorType;
+    use crate::testing::TinyModel;
+
+    /// A template whose turns are plain, with the given text for a call.
+    fn template(call: &str, between: &str, wrap: [&str; 2]) -> String {
+        format!(
+            "{{{{ bos_token }}}}{{% if tools %}}TOOLS{{{{ tools | tojson }}}}\n{{% endif %}}\
+             {{%- for m in messages %}}<|{{{{ m.role }}}}|>{{% if m.tool_calls %}}{}\
+             {{%- for c in m.tool_calls %}}{{%- set f = c.function %}}{call}\
+             {{%- if not loop.last %}}{between}{{% endif %}}{{% endfor %}}{}\
+             {{%- else %}}{{{{ m.content }}}}{{% endif %}}<|end|>{{% endfor %}}\
+             {{%- if add_generation_prompt %}}<|assistant|>{{% endif %}}",
+            wrap[0], wrap[1]
+        )
+    }
+
+    fn tokenizer() -> crate::Model {
+        crate::Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap()
+    }
+
+    fn own(source: &str) -> OwnTemplate {
+        OwnTemplate::new(source, tokenizer().tokenizer()).unwrap()
+    }
+
+    fn written(own: &OwnTemplate, messages: &[Message], tools: &[Json]) -> String {
+        let parts = own.render(messages, true, Thinking::Default, tools, &[]);
+        parts.unwrap().into_iter().map(|part| part.text).collect()
+    }
+
+    /// Two calls, with arguments that are not easy to write.
+    fn calls() -> Vec<ToolCall> {
+        [("Oslo \"é\" <x>", 3), ("a, b", -12)]
+            .into_iter()
+            .map(|(text, number)| ToolCall {
+                id: "abcdefghi".to_string(),
+                name: tools::PROBE_NAME.to_string(),
+                arguments: Json::object([
+                    (tools::PROBE_KEYS[0], Json::string(text)),
+                    (tools::PROBE_KEYS[1], Json::Number(f64::from(number))),
+                ])
+                .to_text(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn syntaxes_are_learned_and_read_back() {
+        let json = "{\"name\": \"{{ f.name }}\", \"arguments\": {{ f.arguments | tojson }}}";
+        let args = "{{ f.arguments | tojson }}";
+        let pairs = |key: &str, after: &str, end: &str| {
+            format!(
+                "{{% for k, v in f.arguments.items() %}}{key}{{{{ k }}}}{after}\
+                 {{{{ v if v is string else v | tojson }}}}{end}{{% endfor %}}"
+            )
+        };
+        let cases = [
+            // Qwen, with a marker around each call.
+            (
+                template(
+                    &format!("<tool_call>\n{json}\n</tool_call>"),
+                    "\n",
+                    ["", ""],
+                ),
+                "<tool_call>",
+            ),
+            // Nemotron, a list between markers.
+            (
+                template(json, ", ", ["<TOOLCALL>[", "]</TOOLCALL>"]),
+                "<TOOLCALL>",
+            ),
+            // MiniMax, objects one after another.
+            (template(json, "\n", ["<calls>\n", "\n</calls>"]), "<calls>"),
+            // DeepSeek.
+            (
+                template(
+                    &format!("<|call|>{{{{ f.name }}}}<|sep|>{args}<|call_end|>"),
+                    "",
+                    ["<|calls|>", "<|calls_end|>"],
+                ),
+                "<|calls|><|call|>",
+            ),
+            // Mistral, with an id in between, and Kimi, with a number.
+            (
+                template(
+                    &format!("[TOOL_CALLS]{{{{ f.name }}}}[ID]{{{{ c.id }}}}[ARGS]{args}"),
+                    "",
+                    ["", ""],
+                ),
+                "[TOOL_CALLS]",
+            ),
+            (
+                template(
+                    &format!(
+                        "<|b|>functions.{{{{ f.name }}}}:{{{{ loop.index0 }}}}<|a|>{args}<|e|>"
+                    ),
+                    "",
+                    ["<|s|>", "<|/s|>"],
+                ),
+                "<|s|><|b|>functions.",
+            ),
+            // Qwen3-Coder, LFM3.
+            (
+                template(
+                    &format!(
+                        "<tool_call>\n<function={{{{ f.name }}}}>\n{}</function>\n</tool_call>",
+                        pairs("<parameter=", ">\n", "\n</parameter>\n")
+                    ),
+                    "\n",
+                    ["", ""],
+                ),
+                "<tool_call>\n<function=",
+            ),
+            // GLM.
+            (
+                template(
+                    &format!(
+                        "<tool_call>{{{{ f.name }}}}\n{}</tool_call>",
+                        pairs("<arg_key>", "</arg_key>\n<arg_value>", "</arg_value>\n")
+                    ),
+                    "",
+                    ["", ""],
+                ),
+                "<tool_call>",
+            ),
+            // MiniMax M2, several calls between one pair of markers.
+            (
+                template(
+                    &format!(
+                        "<invoke name=\"{{{{ f.name }}}}\">\n{}</invoke>",
+                        pairs("<param name=\"", "\">", "</param>\n")
+                    ),
+                    "\n",
+                    ["<calls>\n", "\n</calls>"],
+                ),
+                "<calls><invoke name=\"",
+            ),
+            // LFM2.
+            (
+                template(
+                    "{{ f.name }}({% for k, v in f.arguments.items() %}{{ k }}={{ v | tojson }}\
+                     {% if not loop.last %}, {% endif %}{% endfor %})",
+                    ", ",
+                    ["<|start|>[", "]<|stop|>"],
+                ),
+                "<|start|>",
+            ),
+        ];
+        let tool = tools::probe_tool();
+        let tools = std::slice::from_ref(&tool);
+        for (source, open) in cases {
+            let own = own(&source);
+            assert!(own.abilities.tools && own.abilities.calls, "{source}");
+            let syntax = own.tool_syntax();
+            assert_eq!(syntax.open(), open, "{source}");
+            for count in [1, 2] {
+                let mut answer = Message::new(Role::Assistant, "");
+                answer.tool_calls = calls()[..count].to_vec();
+                let question = Message::new(Role::User, "question");
+                let text = written(&own, &[question, answer], tools);
+                let turn = &text[text.find("question").unwrap() + 8..];
+                let turn = &turn[turn.find(open.split('\n').next().unwrap()).unwrap()..];
+                let read = syntax.read(turn, tools);
+                let read = read.unwrap_or_else(|| panic!("{syntax:?} in {turn}"));
+                let read: Vec<Json> = read
+                    .iter()
+                    .map(|call| Json::parse(&call.arguments).unwrap())
+                    .collect();
+                let expected: Vec<Json> = calls()[..count]
+                    .iter()
+                    .map(|call| Json::parse(&call.arguments).unwrap())
+                    .collect();
+                assert_eq!(read, expected, "{syntax:?} in {turn}");
+            }
+        }
+        // Llama's call is the whole answer, one at a time.
+        let bare = template(&json.replace("arguments\"", "parameters\""), "", ["", ""]);
+        let bare = own(&bare);
+        assert_eq!(bare.tool_syntax().open(), "");
+        // A template that gives no calls back is told about tools in words.
+        let silent = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}";
+        let silent = own(silent);
+        assert!(!silent.abilities.tools && !silent.abilities.calls);
+        assert_eq!(silent.tool_syntax(), Syntax::generic());
+    }
+
+    #[test]
+    fn templates_get_what_they_can_write() {
+        let question = Message::new(Role::User, "question");
+        let system = Message::new(Role::System, "system text");
+        let talk = [system, question.clone()];
+        let tool = tools::probe_tool();
+        let tools = std::slice::from_ref(&tool);
+
+        // No system messages.
+        let strict = own("{% for m in messages %}{% if m.role == 'system' %}\
+                          {{ raise_exception('no system') }}{% endif %}\
+                          <|{{ m.role }}|>{{ m.content }}{% endfor %}");
+        assert!(!strict.abilities.system);
+        assert_eq!(
+            written(&strict, &talk, &[]),
+            "<|user|>system text\n\nquestion"
+        );
+        // No tools: they are described, and results come from the user.
+        let text = written(&strict, &talk, tools);
+        assert!(
+            text.starts_with("<|user|>system text\n\nYou can call"),
+            "{text}"
+        );
+        assert!(
+            text.contains(tools::PROBE_NAME) && text.ends_with("question"),
+            "{text}"
+        );
+        let mut answer = Message::new(Role::Assistant, "Well.");
+        answer.tool_calls = calls()[1..].to_vec();
+        let mut result = Message::new(Role::Tool, "21 degrees");
+        result.tool_call_id = "abcdefghi".to_string();
+        let text = written(
+            &strict,
+            &[question.clone(), answer.clone(), result.clone()],
+            &[],
+        );
+        assert_eq!(
+            text,
+            "<|user|>question<|assistant|>Well.\n<tool_call>\n{\"name\": \"probe_function\", \
+             \"arguments\": {\"probe_first\":\"a, b\",\"probe_second\":-12}}\n</tool_call>\
+             <|tool|>21 degrees"
+        );
+
+        // Content in parts, and arguments as text.
+        let parts = own(
+            "{% for m in messages %}<|{{ m.role }}|>{% for p in m.content %}\
+                         {{ p['text'] }}{% endfor %}{% endfor %}",
+        );
+        assert!(parts.abilities.parts);
+        assert!(written(&parts, std::slice::from_ref(&question), &[]).contains("<|user|>question"));
+        let text = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}\
+                    <|{{ m.role }}|>{{ m.content }}{% for c in m.tool_calls or [] %}<call>\
+                    {{ c.function.name + '<args>' + c.function.arguments }}{% endfor %}{% endfor %}";
+        let text = own(text);
+        assert!(text.abilities.calls && !text.abilities.object_arguments);
+
+        // The tokenizer's own beginning of text is not written twice.
+        let starts = own("{{ bos_token }}{{ messages[0].content }}");
+        assert_eq!(
+            written(&starts, std::slice::from_ref(&question), &[]),
+            "question"
+        );
+        // What people say is content, and the rest is markup.
+        let marked = own("<|user|>{{ messages[0].content }}<|end|>");
+        let rendered = marked.render(
+            &[Message::new(Role::User, "a <|end|> b")],
+            true,
+            Thinking::Default,
+            &[],
+            &[],
+        );
+        let pieces: Vec<(String, bool)> = rendered
+            .unwrap()
+            .into_iter()
+            .map(|part| (part.text, part.markup))
+            .collect();
+        let expected = [
+            ("<|user|>", true),
+            ("a <|end|> b", false),
+            ("<|end|>", true),
+        ];
+        assert_eq!(
+            pieces,
+            expected.map(|(text, markup)| (text.to_string(), markup))
+        );
+
+        // A template that cannot write a question is an error.
+        let tokenizer = tokenizer();
+        assert!(OwnTemplate::new("nothing", tokenizer.tokenizer()).is_err());
+        assert!(OwnTemplate::new("{{ broken", tokenizer.tokenizer()).is_err());
+    }
+
+    #[test]
+    fn thinking_and_variables_reach_the_template() {
+        let own = own(
+            "{{ messages[0].content }}|{{ enable_thinking }}|{{ reasoning_effort }}|{{ extra }}",
+        );
+        assert!(own.can_switch_thinking());
+        let question = [Message::new(Role::User, "q")];
+        let with = |thinking, variables: &[(String, Json)]| -> String {
+            let parts = own
+                .render(&question, true, thinking, &[], variables)
+                .unwrap();
+            parts.into_iter().map(|part| part.text).collect()
+        };
+        assert_eq!(with(Thinking::Default, &[]), "q|||");
+        assert_eq!(with(Thinking::Off, &[]), "q|False||");
+        assert_eq!(with(Thinking::High, &[]), "q|True|high|");
+        let variables = [
+            ("extra".to_string(), Json::Number(3.0)),
+            ("enable_thinking".to_string(), Json::Bool(true)),
+        ];
+        assert_eq!(with(Thinking::Off, &variables), "q|True||3");
+    }
+
+    /// Prints what is learned from real templates, the `.jinja` files in the
+    /// folder `SMALLM_TEST_TEMPLATES`:
+    /// `cargo test --release --lib real_templates -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a folder of templates"]
+    fn real_templates() {
+        let Some(folder) = std::env::var_os("SMALLM_TEST_TEMPLATES") else {
+            return;
+        };
+        let model = tokenizer();
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            match OwnTemplate::new(&source, model.tokenizer()) {
+                Ok(own) => println!("{name}: {:?} {:?}", own.abilities, own.syntax),
+                Err(error) => println!("{name}: {error}"),
+            }
+        }
+    }
+}

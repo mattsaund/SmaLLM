@@ -99,8 +99,8 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       layers 6 to 17, run three times with 48 cache slots. Its tokenizer, chat format and reasoning markers too.
 - [ ] Inkling's image input (its vision tower) and its multi-token prediction head (DSpark, for speculative
       decoding).
-- [ ] Inkling's tool messages and tool calls, and the effort levels it has past `Thinking` (minimal at 0.1, max at
-      0.99).
+- [x] Inkling's tool messages and tool calls, through its own template, and any effort with
+      `--chat-template-kwargs '{"reasoning_effort": 0.1}'`. Not tried on the real model.
 - [x] The remaining weight formats: IQ1, IQ2, IQ3, IQ4_XS, the ternary ones, and MXFP4.
 - [ ] Current architectures in wide use: Llama 4, Qwen3.5 and Qwen3.5-MoE, Qwen3-Next, GLM-4 and its MoE
       (GLM-4.5, 4.6), Gemma 3n, Mistral 3, OLMo 2, Command-R and Cohere 2, ERNIE 4.5, MiniMax M2, EXAONE 4,
@@ -133,7 +133,9 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
 - [x] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the tokens
       are guessed and evaluated together.
-- [ ] Jinja chat templates, for models whose format is not one of the sixteen built in.
+- [x] Jinja chat templates, the default for every model whose template runs. On llama.cpp's 78 templates the output
+      is jinja2's, and prompts are llama-server's on eight models. `--no-jinja` goes back to the built-in formats.
+- [ ] Reasoning shown to the model again in a chat, where its template asks for it. The chat keeps answers only.
 - [x] More samplers: Mirostat 1 and 2, typical, XTC, top-n-sigma, dynamic temperature, presence and frequency
       penalties, and a bias on chosen tokens, in llama.cpp's order and with its option names.
 - [x] DRY, llama.cpp's sampler against repeated sequences, and adaptive-p. DRY's penalties match llama.cpp b12711's
@@ -167,7 +169,7 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       `<think>\n\n</think>\n\n`, LFM3's `<think></think>`, SmolLM3's and RWKV-7 G1's. Gemma 4 is turned on with
       `<|think|>`, and gpt-oss takes low, medium or high on its Harmony `Reasoning:` line. On a board, a thinking
       model can spend tens of seconds before its answer.
-- [ ] SmolLM3's system block (`## Metadata`, with its reasoning mode), which the ChatML format does not write.
+- [x] SmolLM3's system block (`## Metadata`, with its reasoning mode), which its own template writes.
 - [ ] `--max-tokens` counting reasoning and answer tokens apart, so that a small limit does not end before the
       answer begins. The help says today that the limit includes reasoning.
 - [ ] The new samplers, the thinking switch and the model file's sampling defaults in the C API and the Python
@@ -226,7 +228,13 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 
 - [x] Endpoints for embeddings and reranking.
 - [ ] Several requests at once.
-- [ ] Tool calls.
+- [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
+      held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5 and Granite 4.0, and on Gemma 3 and SmolLM2, whose
+      templates have no tools.
+- [ ] Tool calls tried on real gpt-oss, Gemma 4, Mistral, DeepSeek, LFM3 and Inkling models. Their syntax is learned
+      from their templates, and the tests cover reading it.
+- [ ] Arguments of a tool call streamed as they are written. A call comes in one piece today.
+- [ ] Tools in the chat and the one-shot command, with MCP servers.
 - [ ] An endpoint for code infill.
 - [ ] The Anthropic Messages API and the OpenAI Responses API.
 - [ ] Speech endpoints (transcription and text to speech), with the models above.

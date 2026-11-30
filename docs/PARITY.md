@@ -119,10 +119,10 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Chat formats | 16 built in, no Jinja | 54 built in, plus a Jinja engine that runs any template | Go templates per model |
+| Chat formats | Jinja engine that runs the model's template, and 16 built in | Jinja engine, and 54 built in | Go templates per model |
 | Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, DRY, adaptive-p, penalties, logit bias, in a fixed order | The same, in any order | Most of llama.cpp's |
 | Grammar and JSON schema | GBNF (no token literals) and JSON schema | GBNF and JSON schema | JSON schema |
-| Tool calls | No | Yes | Yes |
+| Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
 | Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | No |
 | LoRA, control vectors | No | Yes | LoRA |
@@ -161,13 +161,10 @@ reranking, reasoning output, and full-context handling.
 **Behind, ordered by how much each blocks users:**
 
 1. No GPU or NPU backend. It decides speed on any machine with a GPU.
-2. No tool calls. Most agent and app integrations need them.
-3. About a sixth of llama.cpp's architecture coverage, and no image input.
+2. About a sixth of llama.cpp's architecture coverage, and no image input.
    Llama 4, Qwen3.5, GLM-4.x, Gemma 3n and Mistral 3 matter most.
-4. No Jinja templates. A model whose chat format is not one of the 15 has
-   no chat.
-5. The server handles one request at a time, and one model.
-6. LoRA, and converting or quantizing models.
+3. The server handles one request at a time, and one model.
+4. LoRA, and converting or quantizing models.
 
 **On ARM** (one board so far, the A733): memory is as far ahead as on x86.
 On Q4_K_M SmaLLM reads prompts 1.8 times as fast as llama.cpp and generates
