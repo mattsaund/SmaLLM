@@ -110,7 +110,7 @@ line wins over the file.
 
 ## What it runs
 
-**Models.** Ninety-two architectures:
+**Models.** Ninety-three architectures:
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
@@ -119,7 +119,7 @@ line wins over the file.
   Falcon, GPT-NeoX (Pythia), GPT-2, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
   GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
-  MiniMax M2, DeepSeek-MoE, DeepSeek V2 and V3 with their latent attention,
+  MiniMax M2, MiniCPM 5, DeepSeek-MoE, DeepSeek V2 and V3 with their latent attention,
   and Inkling 2 and Inkling 2 Mini, whose blocks attend over the outputs of
   earlier blocks and whose middle layers run three times.
 - Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
@@ -132,7 +132,7 @@ line wins over the file.
 
 The engine is tested against llama.cpp on 35 models. Tokens match exactly,
 and greedy output matches up to near ties between two candidates. Every
-architecture added since 0.4.0 is also compared with llama.cpp b12711 on a
+architecture added since 0.4.0 is also compared with llama.cpp b12858 on a
 small random model ([tools/reference](tools/reference/README.md)). LFM3 is
 checked against llama.cpp's source.
 

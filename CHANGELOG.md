@@ -20,8 +20,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   EPYC 9V45), and those of Q4_K as much.
 - **Several answers to one request** (`n` in OpenAI's API), at the same time
   and from one reading of the prompt.
-- **More encoders.** ModernBERT, its rerankers included, EuroBERT and NeoBERT
-  make embeddings. Ninety-two architectures in all.
+- **More models.** ModernBERT, its rerankers included, EuroBERT and NeoBERT
+  make embeddings, and MiniCPM 5's mixture of experts runs. Ninety-three
+  architectures in all.
 
 ## 0.5.0 - 2026-11-30
 

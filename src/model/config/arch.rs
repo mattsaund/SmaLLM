@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 92] = [
+pub const ARCHITECTURES: [&str; 93] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -26,7 +26,7 @@ pub const ARCHITECTURES: [&str; 92] = [
     "openelm", "plamo", "plamo3", "jais2", "maincoder", "granite_swa", "qwen3next", "qwen35",
     "qwen35moe", "falcon-h1", "jamba", "nemotron_h", "nemotron_h_moe",
     "gemma-embedding", "llama4", "afmoe", "spark2_5", "bitnet",
-    "gemma3n", "eurobert", "neo-bert", "modern-bert",
+    "gemma3n", "eurobert", "neo-bert", "modern-bert", "minicpm5_moe",
 ];
 
 /// What the rules choose from: the file's metadata, and the settings every
@@ -335,6 +335,9 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
         }
+        // MiniCPM 5: gates on the attention output and, after the first
+        // layers, experts weighed by a sigmoid.
+        "minicpm5_moe" => sigmoid_by_default(config, meta),
         // Arcee's mixture of experts: gates on the attention output, norms
         // around both halves, and windowed layers. Every fourth layer is
         // left unrotated.

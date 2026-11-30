@@ -384,6 +384,11 @@ ENTRIES = {
                                  "attention__sliding_window": 16, "expert_shared_count": 1,
                                  "leading_dense_block_count": 1, "expert_weights_norm": True,
                                  "expert_weights_scale": 2.8}),
+    "minicpm5_moe": lambda: decoder("minicpm5_moe", dense_lead=1, extra=element_gate,
+                                    moe={"count": 6, "shared": 48, "choice_bias": True}, meta={
+                                        "expert_shared_count": 1, "expert_weights_norm": True,
+                                        "leading_dense_block_count": 1,
+                                        "expert_weights_scale": 2.5}),
     "spark2_5": lambda: decoder("spark2_5", extra=head_gate, meta={
         "attention__sliding_window": 16, "attention__sliding_window_pattern": QUARTERS}),
     "bitnet": lambda: decoder("bitnet", tied=True, extra=sub_norms),
