@@ -27,6 +27,7 @@ use crate::threads::{ThreadPool, default_batch_threads};
 use super::Model;
 use super::config::{Activation, Config, LayerSpec};
 use super::embed::Pooling;
+use super::forward::gelu_exact;
 use super::matmul::{ActScratch, Engine, Target};
 use super::weights::{Linear, Matrix, matrix, vector, whole};
 
@@ -502,7 +503,7 @@ impl Runner {
             for value in &mut dense {
                 *value = match encoder.classifier_activation {
                     ClassifierActivation::Tanh => value.tanh(),
-                    ClassifierActivation::Gelu => gelu_erf(*value),
+                    ClassifierActivation::Gelu => gelu_exact(*value),
                     ClassifierActivation::Silu => *value / (1.0 + (-*value).exp()),
                 };
             }
@@ -522,20 +523,6 @@ impl Runner {
             None => Ok(hidden),
         }
     }
-}
-
-/// GELU in its exact form, with the error function, as a classifier uses
-/// it. The error function is evaluated by the Abramowitz and Stegun
-/// approximation, good to 1.5e-7.
-fn gelu_erf(x: f32) -> f32 {
-    let z = (x as f64) / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let erf = (1.0 - poly * (-z * z).exp()).copysign(z);
-    (0.5 * x as f64 * (1.0 + erf)) as f32
 }
 
 /// `(cos, sin)` of each rotated pair, for positions `0..n`, rotating whole

@@ -393,6 +393,10 @@ ENTRIES = {
         "embedding_scale": 3.0, "attention__scale": 0.2,
         "attention__sliding_window_pattern": [True, True, False, False],
         "attention__rope_pattern": [True, False, True, False]}),
+    "eurobert": lambda: encoder("eurobert"),
+    "neo-bert": lambda: encoder("neo-bert"),
+    "modern-bert": lambda: encoder("modern-bert"),
+    "modern-bert-rank": lambda: encoder("modern-bert", rank=True),
 }
 
 
@@ -618,6 +622,34 @@ def openelm():
     return model
 
 
+def encoder(arch, rank=False):
+    """A model that attends both ways, whose outputs are averaged or scored."""
+    modern, neo = arch == "modern-bert", arch == "neo-bert"
+    model = base(arch, kv=2 if arch == "eurobert" else HEADS, layer_norm=modern)
+    model.set(attention__causal=False, pooling_type=4 if rank else 1)
+    model.add("token_embd.weight", VOCAB, D, scale=1.0)
+    if modern:
+        model.set(attention__sliding_window=8, rope__freq_base=160000.0,
+                  rope__freq_base_swa=10000.0)
+        model.norm("token_embd_norm", D)
+    model.norm("enc.output_norm" if neo else "output_norm", D)
+    if rank:
+        model.meta["%s.classifier.output_labels" % arch] = ["score"]
+        model.linear("cls", D, D)
+        model.norm("cls.norm", D)
+        model.linear("cls.output", 1, D, True)
+    for i in range(LAYERS):
+        if not modern or i > 0:
+            model.norm("blk.%d.attn_norm" % i, D)
+        model.norm("blk.%d.ffn_norm" % i, D)
+        attention(model, i, kv=2 if arch == "eurobert" else HEADS, fused=modern or neo)
+        network(model, i, kind="fused" if modern or neo else "gated")
+    return model
+
+
+# Models whose pooled output is compared, not their logits.
+EMBED = ("eurobert", "neo-bert", "modern-bert", "modern-bert-rank")
+
 # Models that also run with an adapter, and the matrices it changes.
 LORA = {
     "llama": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down. output.",
@@ -638,6 +670,30 @@ def adapter(model, parts, rank=4):
             lora.add(name + ".lora_a", rank, cols, scale=0.2)
             lora.add(name + ".lora_b", rows[0], rank, scale=0.2)
     return lora
+
+
+def embeds(ref, root, name, path, text):
+    """Whether the engines pool the same output."""
+    reference = path + ".bin"
+    rank = ["rank"] if name.endswith("-rank") else []
+    theirs = subprocess.run([ref, "embed", path, text, reference, *rank], capture_output=True,
+                            text=True)
+    if theirs.returncode:
+        lines = [line for line in theirs.stderr.splitlines() if "rror" in line or "failed" in line]
+        print("%-16s llama.cpp refuses it: %s" % (name, " | ".join(lines[:3])))
+        return False
+    ours = subprocess.run(
+        ["cargo", "test", "--release", "--test", "compare", "--", "--ignored", "--nocapture",
+         "embeddings_match"], cwd=root, capture_output=True, text=True,
+        env={**os.environ, "SMALLM_COMPARE_EMBED": " ".join([path, text, reference])})
+    found = re.search(r"max error ([\d.]+), cosine ([\d.]+)", ours.stdout)
+    if not found:
+        lines = [line for line in (ours.stdout + ours.stderr).splitlines() if "rror" in line]
+        print("%-16s SmaLLM refuses it: %s" % (name, " | ".join(lines[:3])))
+        return False
+    good = float(found[1]) < 0.01
+    print("%-16s max error %s%s" % (name, found[1], "" if good else "   <-- DIFFERENT"))
+    return good
 
 
 def main():
@@ -667,8 +723,15 @@ def main():
             lora = os.path.join(out, name + ".lora.gguf")
             adapter(model, LORA[name]).write(lora)
             runs.append((name + " + LoRA", path, [lora, "0.8"]))
+    text = os.path.join(out, "text.txt")
+    with open(text, "w") as file:
+        file.write("A text that is long enough for the windows, " * 3)
     for name, path, lora in runs:
         if not ref:
+            continue
+        if name in EMBED:
+            if not embeds(ref, root, name, path, text):
+                failed.append(name)
             continue
         reference = os.path.join(out, name.split()[0] + ".bin")
         theirs = subprocess.run([ref, "ids", path, ids, reference, *lora], capture_output=True,

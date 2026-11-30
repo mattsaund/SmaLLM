@@ -539,6 +539,18 @@ impl TinyModel {
                 model.window = 4;
                 model.pooling = 1;
             }
+            "eurobert" => model.pooling = 1,
+            "neo-bert" => {
+                model.fused = true;
+                model.pooling = 1;
+            }
+            // Every third layer is not windowed, from the first on.
+            "modern-bert" => {
+                model.n_layer = 4;
+                model.fused = true;
+                model.window = 4;
+                model.pooling = 1;
+            }
             "lfm3" => {
                 model.n_layer = 6;
                 model.conv_kernel = 4;
@@ -1243,11 +1255,14 @@ impl TinyModel {
             builder.tensor_f32(name, &[len as u64], &rng.floats(len, low, high));
         };
         // LFM2 files name the final norm after the embeddings.
-        let output_norm = if arch == "lfm2" {
-            "token_embd_norm.weight"
-        } else {
-            "output_norm.weight"
+        let output_norm = match arch {
+            "lfm2" => "token_embd_norm.weight",
+            "neo-bert" => "enc.output_norm.weight",
+            _ => "output_norm.weight",
         };
+        if arch == "modern-bert" {
+            vector(&mut builder, "token_embd_norm.weight", d, 0.5, 1.5);
+        }
         if self.gains {
             vector(&mut builder, output_norm, d, 0.5, 1.5);
         }
@@ -1297,7 +1312,10 @@ impl TinyModel {
             } else {
                 "ffn_norm"
             };
-            for (part, present) in [("attn_norm", true), (ffn_norm, self.ffn_norm)] {
+            // The norm of the embeddings is all that ModernBERT's first
+            // block has.
+            let attn_norm = arch != "modern-bert" || layer > 0;
+            for (part, present) in [("attn_norm", attn_norm), (ffn_norm, self.ffn_norm)] {
                 if !present || !self.pre_norms || !self.gains {
                     continue;
                 }

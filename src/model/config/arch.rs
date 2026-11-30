@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 89] = [
+pub const ARCHITECTURES: [&str; 92] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -26,7 +26,7 @@ pub const ARCHITECTURES: [&str; 89] = [
     "openelm", "plamo", "plamo3", "jais2", "maincoder", "granite_swa", "qwen3next", "qwen35",
     "qwen35moe", "falcon-h1", "jamba", "nemotron_h", "nemotron_h_moe",
     "gemma-embedding", "llama4", "afmoe", "spark2_5", "bitnet",
-    "gemma3n",
+    "gemma3n", "eurobert", "neo-bert", "modern-bert",
 ];
 
 /// What the rules choose from: the file's metadata, and the settings every
@@ -442,6 +442,37 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             settings.make_windows(config, 6, false);
             if n_layer == 62 {
                 scale_by_nominal_width(config);
+            }
+        }
+        // Encoders, which are decoders that attend both ways.
+        "eurobert" => config.causal = false,
+        "neo-bert" => {
+            config.causal = false;
+            config.rope = Rope::Pairs;
+        }
+        // ModernBERT: every third block attends to everything, from the first
+        // on, and the others over a window with angles of their own.
+        "modern-bert" => {
+            config.causal = false;
+            config.embedding_norm = true;
+            use_layer_norm(config, meta);
+            config.activation = match meta.text("hidden_activation") {
+                None | Some("gelu") => Activation::GeluExact,
+                Some("silu") => Activation::Silu,
+                Some(other) => {
+                    return Err(Error::unsupported(format!("the activation {other}")));
+                }
+            };
+            let every = meta
+                .usize("attention.sliding_window_pattern")
+                .unwrap_or(3)
+                .max(1);
+            if settings.window > 0 {
+                for (index, layer) in config.layers.iter_mut().enumerate() {
+                    if index % every != 0 {
+                        settings.make_local(layer);
+                    }
+                }
             }
         }
         // Gemma 3n: four residual streams, and gates that are sparse in the

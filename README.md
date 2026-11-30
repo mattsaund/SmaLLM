@@ -110,7 +110,7 @@ line wins over the file.
 
 ## What it runs
 
-**Models.** Eighty-nine architectures:
+**Models.** Ninety-two architectures:
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
@@ -126,8 +126,8 @@ line wins over the file.
   (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
   attention), Mamba, Mamba 2, RWKV-6 and RWKV-7.
-- Embeddings and reranking: BERT, nomic-bert, EmbeddingGemma,
-  Qwen3-Embedding and Qwen3-Reranker. Any other decoder makes embeddings
+- Embeddings and reranking: BERT, nomic-bert, ModernBERT, EuroBERT, NeoBERT,
+  EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other decoder makes embeddings
   with `--pooling`.
 
 The engine is tested against llama.cpp on 35 models. Tokens match exactly,

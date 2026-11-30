@@ -34,6 +34,9 @@ pub enum Rope {
 pub enum Activation {
     Silu,
     Gelu,
+    /// GELU with the error function, which [`Gelu`](Activation::Gelu)
+    /// approximates (ModernBERT).
+    GeluExact,
     /// OpenAI's SwiGLU (gpt-oss): the gate is capped at 7 and goes through
     /// `x * sigmoid(1.702 * x)`, and the up projection is clamped to
     /// `[-7, 7]` and has one added.
@@ -469,6 +472,9 @@ pub struct Config {
     pub activation: Activation,
     /// Multiplier on token embeddings.
     pub embedding_scale: f32,
+    /// Token embeddings are normalized before the first block, which then
+    /// may have no norm before its attention (ModernBERT).
+    pub embedding_norm: bool,
     /// Soft cap applied to the output logits. Zero for none.
     pub logit_softcap: f32,
     /// Value vectors are RMS-normalized, without a learned gain, before
@@ -598,6 +604,7 @@ impl Config {
             unit_qk: false,
             altup: false,
             learned_positions: false,
+            embedding_norm: false,
             causal: true,
             pooling: None,
             parallel: false,

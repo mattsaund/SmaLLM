@@ -283,6 +283,18 @@ mod oracle {
                 let z = (2.0 / std::f64::consts::PI).sqrt() * (gate + 0.044715 * gate.powi(3));
                 0.5 * gate * (1.0 + z.tanh()) * up
             }
+            // By the series of the error function, which a test's small
+            // numbers are fine for.
+            Activation::GeluExact => {
+                let z = gate / std::f64::consts::SQRT_2;
+                let (mut term, mut sum) = (z, z);
+                for n in 1..200 {
+                    term *= -z * z / n as f64;
+                    sum += term / (2 * n + 1) as f64;
+                }
+                let erf = sum * 2.0 / std::f64::consts::PI.sqrt();
+                0.5 * gate * (1.0 + erf) * up
+            }
             Activation::SwigluOai => {
                 let (gate, up) = (gate.min(7.0), up.clamp(-7.0, 7.0));
                 gate / (1.0 + (-1.702 * gate).exp()) * (up + 1.0)
@@ -1440,6 +1452,13 @@ mod oracle {
         if let Some(positions) = &w.positions {
             for (position, row) in x.iter_mut().enumerate() {
                 add(row, &row_of(model, positions, position));
+            }
+        }
+        if c.embedding_norm {
+            let gain = tensor(model, "token_embd_norm.weight");
+            for row in x.iter_mut() {
+                *row = standardize(row, eps as f64);
+                row.iter_mut().zip(&gain).for_each(|(v, gain)| *v *= gain);
             }
         }
 
@@ -3148,7 +3167,15 @@ fn saved_contexts_are_checked() {
 #[test]
 fn decoders_embed_like_the_oracle() {
     let mut specs = Vec::new();
-    for arch in ["llama", "qwen3", "qwen35", "gemma-embedding"] {
+    for arch in [
+        "llama",
+        "qwen3",
+        "qwen35",
+        "gemma-embedding",
+        "eurobert",
+        "neo-bert",
+        "modern-bert",
+    ] {
         let mut spec = TinyModel::new(arch, TensorType::F32);
         spec.pooling = 3;
         specs.push(spec);

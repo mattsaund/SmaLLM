@@ -3,6 +3,11 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## Unreleased
+
+- **More encoders.** ModernBERT, its rerankers included, EuroBERT and NeoBERT
+  make embeddings. Ninety-two architectures in all.
+
 ## 0.5.0 - 2026-11-30
 
 - **Sixty-two more architectures, 89 in all.** Qwen3.5 and Qwen3-Next with

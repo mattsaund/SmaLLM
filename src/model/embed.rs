@@ -8,6 +8,8 @@
 use std::sync::Arc;
 
 use super::encoder::Runner;
+use super::forward::gelu_exact;
+use super::rwkv::layer_norm;
 use super::{CacheType, Model, Session, SessionConfig};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
@@ -146,10 +148,12 @@ impl Embedder {
         }
         session.clear();
         let (pooling, last) = (self.pooling, tokens.len() - 1);
+        let averaged = self.model.weights().head.prediction.is_some();
         let mut pooled = vec![0.0f32; config.n_embd];
         session.eval_hidden(tokens, |index, hidden| {
             let chosen = match pooling {
                 Pooling::Mean => true,
+                Pooling::Rank if averaged => true,
                 Pooling::Cls => index == 0,
                 Pooling::Last | Pooling::Rank => index == last,
             };
@@ -159,12 +163,19 @@ impl Embedder {
                 }
             }
         })?;
-        if pooling == Pooling::Mean {
+        if pooling == Pooling::Mean || pooling == Pooling::Rank && averaged {
             let share = 1.0 / tokens.len() as f32;
             pooled.iter_mut().for_each(|value| *value *= share);
         }
         let head = &self.model.weights().head;
         if pooling == Pooling::Rank {
+            if let Some((linear, norm)) = &head.prediction {
+                pooled = session.apply(linear, &pooled);
+                pooled
+                    .iter_mut()
+                    .for_each(|value| *value = gelu_exact(*value));
+                layer_norm(&mut pooled, &norm.gain, &norm.bias, config.norm_eps);
+            }
             if let Some(classifier) = &head.classifier {
                 let mut scores = session.apply(classifier, &pooled);
                 // Qwen3's reranker answers yes or no, and its score is how

@@ -511,6 +511,9 @@ pub struct AltupLayer {
 pub struct Head {
     /// Projections, one after the other (EmbeddingGemma).
     pub dense: Vec<Linear>,
+    /// What a reranker's output goes through before the scores: a projection,
+    /// GELU and a norm (ModernBERT). It is then the average of all tokens'.
+    pub prediction: Option<(Linear, Norm)>,
     /// A reranker's scores.
     pub classifier: Option<Linear>,
 }
@@ -528,8 +531,17 @@ impl Head {
             Ok(Some(linear))
         };
         let dense = [next("dense_2")?, next("dense_3")?];
+        let prediction = match next("cls")? {
+            Some(linear) => {
+                let mut norm = norm(file, "cls.norm", d)?;
+                norm.bias.resize(d, 0.0);
+                Some((linear, norm))
+            }
+            None => None,
+        };
         Ok(Head {
             dense: dense.into_iter().flatten().collect(),
+            prediction,
             classifier: next("cls.output")?,
         })
     }
@@ -595,8 +607,12 @@ impl Weights {
             rows: config.n_vocab,
             bias: optional_vector(file, "output.bias", config.n_vocab)?,
         };
-        // LFM2 files name the final norm after the embeddings.
+        // LFM2 files name the final norm after the embeddings, and NeoBERT's
+        // after the encoder.
         let output_norm = match file.tensor("output_norm.weight") {
+            None if file.tensor("enc.output_norm.weight").is_some() => {
+                norm(file, "enc.output_norm", d)?
+            }
             None if config.learned_gains => norm(file, "token_embd_norm", d)?,
             None => Norm::default(),
             Some(_) => norm(file, "output_norm", d)?,
@@ -662,11 +678,12 @@ impl Weights {
         } else {
             None
         };
-        // RWKV normalizes the embeddings.
-        let embd_norm = if config.rwkv.is_some() {
+        // RWKV normalizes the embeddings, and so does ModernBERT.
+        let embd_norm = if config.rwkv.is_some() || config.embedding_norm {
+            let bias = optional_vector(file, "token_embd_norm.bias", d)?;
             Some((
                 vector(file, "token_embd_norm.weight", d)?,
-                vector(file, "token_embd_norm.bias", d)?,
+                bias.unwrap_or_else(|| vec![0.0; d]),
             ))
         } else {
             None
@@ -887,6 +904,13 @@ impl Weights {
             };
             layers.push(Layer {
                 attn_norm: match config.pre_norms && spec.mixer != Mixer::None {
+                    // The norm of the embeddings may be all the first block
+                    // has.
+                    true if config.embedding_norm
+                        && file.tensor(&gains(file, &name(config.attn_norm))).is_none() =>
+                    {
+                        None
+                    }
                     true => Some(part_norm(config.attn_norm)?),
                     false => None,
                 },
@@ -936,6 +960,7 @@ impl Weights {
             output_norm: Norm::default(),
             positions: None,
             head: Head {
+                prediction: None,
                 dense: Vec::new(),
                 classifier: None,
             },

@@ -1629,6 +1629,19 @@ fn swiglu_oai(kernels: &Kernels, gate: &mut [f32], up: &mut [f32]) {
     kernels.silu_mul(gate, up);
 }
 
+/// GELU in its exact form, with the error function, by the approximation of
+/// Abramowitz and Stegun, which is good to 1.5e-7.
+pub(super) fn gelu_exact(x: f32) -> f32 {
+    let z = (x as f64) / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let erf = (1.0 - poly * (-z * z).exp()).copysign(z);
+    (0.5 * x as f64 * (1.0 + erf)) as f32
+}
+
 /// Applies the gate of the feed-forward network: `gate = act(gate) * up`.
 /// Large batches are split between the threads.
 fn apply_gate(
@@ -1643,6 +1656,11 @@ fn apply_gate(
     let apply = |gate: &mut [f32], up: &mut [f32]| match activation {
         Activation::Silu => kernels.silu_mul(gate, up),
         Activation::Gelu => kernels.gelu_mul(gate, up),
+        Activation::GeluExact => {
+            for (g, &mut u) in gate.iter_mut().zip(up) {
+                *g = gelu_exact(*g) * u;
+            }
+        }
         Activation::SwigluOai => swiglu_oai(kernels, gate, up),
         Activation::Situ { beta, linear } => situ(gate, up, beta, linear),
         Activation::ReluSquared => {

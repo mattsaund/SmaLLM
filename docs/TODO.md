@@ -117,7 +117,9 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [ ] T5 and other encoder-decoder models.
 - [x] Decoder-based embedding and reranking models: Qwen3-Embedding, Qwen3-Reranker, EmbeddingGemma, and any other
       decoder with `--pooling mean`, `cls` or `last`.
-- [ ] More encoders (ModernBERT, Jina BERT v2 and v3, NeoBERT, EuroBERT).
+- [x] More encoders: ModernBERT with its rerankers, EuroBERT and NeoBERT. ModernBERT's tokens and embeddings match
+      llama.cpp b12711's on modernbert-embed-base and gte-reranker-modernbert-base.
+- [ ] Jina BERT v2 (attention biased by distance) and v3 (an adapter per task).
 - [ ] Images and audio as input.
 - [ ] Text to speech models (OuteTTS, Qwen3-TTS).
 - [x] LoRA adapters (`--lora file.gguf:scale`), read in place. The logits of five architectures with a random adapter

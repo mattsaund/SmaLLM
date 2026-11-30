@@ -153,7 +153,7 @@ int main(int argc, char ** argv) {
         if (argc < 5) { fprintf(stderr, "embed MODEL TEXTFILE OUTFILE\n"); return 2; }
         size_t len;
         char * text = read_file(argv[3], &len);
-        int cap = (int) len + 16;
+        int cap = (int) len * 4 + 16;
         llama_token * toks = malloc(sizeof(llama_token) * cap);
         int n = llama_tokenize(vocab, text, (int) len, toks, cap, true, true);
         if (n < 0) { fprintf(stderr, "tokenize failed\n"); return 1; }

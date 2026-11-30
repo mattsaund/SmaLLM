@@ -23,6 +23,10 @@ impl Meta<'_> {
         self.file.get_f32(&self.key(suffix))
     }
 
+    pub(super) fn text(&self, suffix: &str) -> Option<&str> {
+        self.file.get_str(&self.key(suffix))
+    }
+
     pub(super) fn bool(&self, suffix: &str) -> Option<bool> {
         self.file.get_bool(&self.key(suffix))
     }
