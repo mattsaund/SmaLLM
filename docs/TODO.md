@@ -136,8 +136,10 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [ ] Jinja chat templates, for models whose format is not one of the sixteen built in.
 - [x] More samplers: Mirostat 1 and 2, typical, XTC, top-n-sigma, dynamic temperature, presence and frequency
       penalties, and a bias on chosen tokens, in llama.cpp's order and with its option names.
-- [ ] DRY, llama.cpp's sampler against repeated sequences.
-- [ ] Token probabilities in the output.
+- [x] DRY, llama.cpp's sampler against repeated sequences, and adaptive-p. DRY's penalties match llama.cpp b12711's
+      on 60 random histories.
+- [x] Token probabilities in the server (`logprobs`, `top_logprobs`, `n_probs`), and `echo` to score a prompt.
+- [ ] The order of the samplers as an option (`--samplers`), which is fixed today.
 - [ ] Speculative decoding: a small draft model, EAGLE3, and prompt lookup.
 - [ ] Saving a session's context to a file and loading it again.
 - [ ] An 8-bit and a 4-bit key/value cache, for long contexts. High value on boards.
@@ -227,6 +229,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 ## Tools
 
 - [ ] Converting and quantizing models, with importance matrices. Today the GGUF file comes from elsewhere.
-- [ ] Perplexity and the other evaluation tools.
+- [x] `smallm perplexity`, which scores a text as `llama-perplexity` does. On eight models the two agree within
+      0.2 percent, and within 2 percent on LFM2.5 350M, whose rounding noise is that large in both engines.
+- [ ] The other evaluation tools (HellaSwag, WinoGrande, multiple choice, KL divergence).
 - [ ] Bindings beyond Python, starting with Node.js and Go.
 - [ ] A `no_std` core, for boards without an operating system.

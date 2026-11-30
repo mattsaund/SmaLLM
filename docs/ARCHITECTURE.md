@@ -437,8 +437,8 @@ help neither.
 ## Sampling and the generation loop
 
 The sampler narrows the candidates in llama.cpp's default order: logit
-bias, the repetition, frequency and presence penalties, top-n-sigma, top-k,
-typical, top-p, min-p and XTC. Then the temperature, fixed or moved with the
+bias, the repetition, frequency and presence penalties, DRY, top-n-sigma,
+top-k, typical, top-p, min-p and XTC. Then the temperature, fixed or moved with the
 entropy of what is left, and a random draw. A step whose setting is off is
 skipped, and a temperature of zero takes the best token. Mirostat replaces
 the truncating steps: it keeps the tokens whose surprise is under a running

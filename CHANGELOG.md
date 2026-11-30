@@ -16,6 +16,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and integer limits. Reasoning is free, only the answer is held to the
   grammar. Generation is as fast as without one. The library has
   `smallm::Grammar`, `generate::Options::grammar` and `smallm::json`.
+- **Token probabilities.** The server takes `logprobs` and `top_logprobs` in
+  chats, `logprobs` in plain completions, and llama.cpp's `n_probs`. With
+  `echo` a plain completion scores its prompt, which evaluation tools use.
+  The library has `generate::Options::probabilities`, `generate::Choice` and
+  `Session::eval_each`, the logits after every token.
+- **`smallm perplexity`** measures how well a model predicts a text, the way
+  `llama-perplexity` does.
+- **DRY and adaptive-p sampling**, with llama.cpp's option names:
+  `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`,
+  `--dry-penalty-last-n`, `--dry-sequence-breaker`, `--adaptive-target` and
+  `--adaptive-decay`, and the same fields in the server.
 - **Layers with a sliding window free their cache.** Models that attend
   over a window (Gemma 2, 3 and 4, Nemotron, gpt-oss, LFM2 and LFM3,
   Inkling) keep what the window and the answer being written need, and give

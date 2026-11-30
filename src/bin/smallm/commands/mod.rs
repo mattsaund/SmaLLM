@@ -4,6 +4,7 @@ pub mod bench;
 pub mod config;
 pub mod embed;
 pub mod info;
+pub mod perplexity;
 pub mod pull;
 pub mod run;
 pub mod serve;
@@ -94,7 +95,7 @@ pub fn overflow_options(args: &Args) -> Result<(Overflow, Option<usize>), String
 
 /// Sampling options. Where the model file recommends a setting, that is the
 /// default, else the built-in one in parentheses.
-pub const SAMPLER_SPECS: [Spec; 19] = [
+pub const SAMPLER_SPECS: [Spec; 26] = [
     value(
         "temp",
         None,
@@ -169,6 +170,42 @@ pub const SAMPLER_SPECS: [Spec; 19] = [
         "mirostat-lr",
         None,
         "Mirostat's learning rate, eta (default: the model's, else 0.1)",
+    ),
+    value(
+        "dry-multiplier",
+        None,
+        "DRY's penalty on tokens that lengthen a repetition, 0 for none (default: 0)",
+    ),
+    value(
+        "dry-base",
+        None,
+        "What DRY's penalty grows by per token of a repetition (default: 1.75)",
+    ),
+    value(
+        "dry-allowed-length",
+        None,
+        "How long a repetition may be before DRY penalizes it (default: 2)",
+    ),
+    value(
+        "dry-penalty-last-n",
+        None,
+        "Recent tokens that DRY looks at, 0 for none, -1 for all (default: 64)",
+    ),
+    value(
+        "dry-sequence-breaker",
+        None,
+        "Text that ends a repetition for DRY, in place of line ends, ':', '\"' and '*'. \
+         'none' for no breakers. Repeatable",
+    ),
+    value(
+        "adaptive-target",
+        None,
+        "Adaptive-p: draw tokens with a probability near this, below 0 for off (default: -1)",
+    ),
+    value(
+        "adaptive-decay",
+        None,
+        "How slowly adaptive-p forgets earlier choices, from 0 to 0.99 (default: 0.9)",
     ),
     value(
         "logit-bias",
@@ -386,9 +423,56 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
             .number("mirostat-ent")?
             .unwrap_or(defaults.mirostat_tau),
         mirostat_eta: args.number("mirostat-lr")?.unwrap_or(defaults.mirostat_eta),
+        dry_multiplier: args
+            .number("dry-multiplier")?
+            .unwrap_or(defaults.dry_multiplier),
+        dry_base: args.number("dry-base")?.unwrap_or(defaults.dry_base),
+        dry_allowed_length: args
+            .number("dry-allowed-length")?
+            .unwrap_or(defaults.dry_allowed_length),
+        dry_penalty_last_n: match args.number::<i64>("dry-penalty-last-n")? {
+            None => defaults.dry_penalty_last_n,
+            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        },
+        dry_breakers: match args.all("dry-sequence-breaker") {
+            none if none.is_empty() => defaults.dry_breakers,
+            texts => texts
+                .into_iter()
+                .filter(|text| text != "none")
+                .map(|text| unescape(&text))
+                .collect(),
+        },
+        adaptive_target: args
+            .number("adaptive-target")?
+            .unwrap_or(defaults.adaptive_target),
+        adaptive_decay: args
+            .number("adaptive-decay")?
+            .unwrap_or(defaults.adaptive_decay),
         logit_bias,
         seed: args.number("seed")?.unwrap_or(clock_seed),
     })
+}
+
+/// Replaces `\n`, `\r`, `\t`, `\"` and `\\` with what they stand for, as a
+/// shell makes them awkward to type.
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(c @ ('"' | '\\')) => out.push(c),
+            Some(c) => out.extend(['\\', c]),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Reads a `--logit-bias` entry, `TOKEN+BIAS` or `TOKEN-BIAS`, as llama.cpp

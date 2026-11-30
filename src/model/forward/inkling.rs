@@ -179,15 +179,15 @@ pub(super) struct Buffers<'b> {
 
 impl Pass<'_> {
     /// Runs every block of an Inkling model over the batch. `x` holds the
-    /// token embeddings and ends with the last block's output. When
-    /// `want_logits` is set, the last token's row ends as the final mix of
-    /// the streams, ready for the output norm.
+    /// token embeddings and ends with the last block's output. The rows in
+    /// `wanted` end as the final mix of the streams, ready for the output
+    /// norm.
     pub(super) fn inkling(
         &mut self,
         w: &InklingWeights,
         x: &mut [f32],
         b: &mut Buffers<'_>,
-        want_logits: bool,
+        wanted: Range<usize>,
     ) {
         let config = self.config;
         let inkling = config.inkling.expect("an Inkling model has its settings");
@@ -266,19 +266,19 @@ impl Pass<'_> {
             self.inkling_block(w, index, index, x, None, b);
         }
 
-        if want_logits {
+        if !wanted.is_empty() {
             let s = &mut *b.inkling;
-            let last = count - 1;
+            let out = &mut s.out[..wanted.len() * d];
             mix(
                 kernels,
                 (&s.streams.kept, &*x),
                 &w.output_res_query,
                 d,
-                last..count,
+                wanted.clone(),
                 &mut s.mix,
-                &mut s.out[..d],
+                out,
             );
-            x[last * d..].copy_from_slice(&s.out[..d]);
+            x[wanted.start * d..wanted.end * d].copy_from_slice(out);
         }
     }
 

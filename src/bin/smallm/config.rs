@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 /// Every setting the file can hold: its name, its default and what it
 /// does. The names are those of the command-line options they stand for.
-pub const SETTINGS: [(&str, &str, &str); 34] = [
+pub const SETTINGS: [(&str, &str, &str); 40] = [
     (
         "ctx",
         "auto",
@@ -137,6 +137,36 @@ pub const SETTINGS: [(&str, &str, &str); 34] = [
         "mirostat-lr",
         "auto",
         "Mirostat's learning rate. auto: the model file's, else 0.1.",
+    ),
+    (
+        "dry-multiplier",
+        "0",
+        "DRY's penalty on tokens that lengthen a repetition, 0 for none.",
+    ),
+    (
+        "dry-base",
+        "1.75",
+        "What DRY's penalty grows by for each token of a repetition.",
+    ),
+    (
+        "dry-allowed-length",
+        "2",
+        "How long a repetition may be before DRY penalizes it.",
+    ),
+    (
+        "dry-penalty-last-n",
+        "64",
+        "How many recent tokens DRY looks at, -1 for all of them.",
+    ),
+    (
+        "adaptive-target",
+        "-1",
+        "Adaptive-p: draw tokens with a probability near this, below 0 for off.",
+    ),
+    (
+        "adaptive-decay",
+        "0.9",
+        "How slowly adaptive-p forgets earlier choices, from 0 to 0.99.",
     ),
     (
         "seed",

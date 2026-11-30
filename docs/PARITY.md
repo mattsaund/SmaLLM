@@ -120,7 +120,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | Chat formats | 16 built in, no Jinja | 54 built in, plus a Jinja engine that runs any template | Go templates per model |
-| Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, penalties, logit bias | The same, plus DRY | Most of llama.cpp's |
+| Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, DRY, adaptive-p, penalties, logit bias, in a fixed order | The same, in any order | Most of llama.cpp's |
 | Grammar and JSON schema | GBNF (no token literals) and JSON schema | GBNF and JSON schema | JSON schema |
 | Tool calls | No | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
@@ -129,7 +129,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Key/value cache | 16- or 32-bit floats, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | No | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
-| Token probabilities | No | Yes | Unknown |
+| Token probabilities | Yes, and scoring a prompt (`echo`) | Yes | Yes |
 | Sampling defaults from the model file | Yes | Yes | Own model parameters |
 | Thinking switch | Qwen3, LFM3, SmolLM3, RWKV-7 G1, Gemma 4, gpt-oss, Inkling 2 | Yes | Yes |
 
@@ -144,7 +144,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Web UI, metrics | No | Both | Desktop app |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Convert and quantize | No | Yes, with importance matrices | Quantize on create |
-| Perplexity and evaluation | No | Yes | No |
+| Perplexity and evaluation | Perplexity | Perplexity, HellaSwag and more | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
 | C API | Yes | Yes | No, HTTP only |
 | Bindings | Python | Many, mostly community | HTTP clients |
@@ -167,8 +167,8 @@ reranking, reasoning output, and full-context handling.
 4. No Jinja templates. A model whose chat format is not one of the 15 has
    no chat.
 5. The server handles one request at a time, and one model.
-6. DRY sampling, token probabilities, speculative decoding, LoRA, session
-   files, and converting or quantizing models.
+6. Speculative decoding, LoRA, session files, and converting or quantizing
+   models.
 
 **On ARM** (one board so far, the A733): memory is as far ahead as on x86.
 On Q4_K_M SmaLLM reads prompts 1.8 times as fast as llama.cpp and generates

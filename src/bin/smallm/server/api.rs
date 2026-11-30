@@ -19,14 +19,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use smallm::chat::{Format, Message, Role, Thinking};
-use smallm::generate::{self, Finish, Options, Overflow, Stats};
-use smallm::grammar::Grammar;
+use smallm::chat::Format;
+use smallm::generate::{self, Choice, Finish, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::model::{Embedder, Pooling, normalize};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Request};
+use super::request::{Input, Job, Kind};
+use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings};
 
 /// Connections served at once. More than this are turned away, which keeps
 /// a flood of requests from exhausting threads.
@@ -456,28 +457,55 @@ impl Server {
             created,
             model: &self.model_id,
             kind,
+            tokenizer: self.model.tokenizer(),
         };
+
+        // The prompt comes back first when the request asks for it, and its
+        // tokens with how likely each one was.
+        let mut answer = Answer::default();
+        if let (true, Input::Text(prompt)) = (job.echo, &job.input) {
+            answer.text.push_str(prompt);
+        }
+        if job.options.probabilities.is_some() {
+            answer.tokens = Some(Vec::new());
+        }
+        if let (true, Some(top)) = (job.echo, job.options.probabilities) {
+            match score_prompt(&mut session, &tokens, top) {
+                Ok(scored) => answer.tokens = Some(scored),
+                Err(error) => return send_error(out, 400, &error.to_string()),
+            }
+        }
 
         if job.stream {
             http::start_events(out)?;
             if kind == Kind::Chat {
-                http::send_event(
-                    out,
-                    &envelope.chunk(Some("assistant"), Some(""), None).to_text(),
-                )?;
+                let first = envelope.chunk(Some("assistant"), Some(""), None, None);
+                http::send_event(out, &first.to_text())?;
             }
-            let result = generate::run_tokens_with(&mut session, &tokens, &job.options, |piece| {
+            if job.echo {
+                let logprobs = answer.tokens.as_ref();
+                let logprobs = logprobs.map(|tokens| envelope.logprobs(tokens, 0));
+                let first = envelope.chunk(None, Some(&answer.text), logprobs, None);
+                http::send_event(out, &first.to_text())?;
+            }
+            let mut sent = answer.text.chars().count();
+            let result = run(&mut session, &tokens, &job, |piece| {
                 let chunk = if piece.reasoning {
                     envelope.reasoning_chunk(piece.text)
                 } else {
-                    envelope.chunk(None, Some(piece.text), None)
+                    let scored: Vec<Scored> = piece.tokens.iter().map(Scored::from).collect();
+                    let logprobs = job.options.probabilities;
+                    let logprobs = logprobs.map(|_| envelope.logprobs(&scored, sent));
+                    sent += piece.text.chars().count();
+                    envelope.chunk(None, Some(piece.text), logprobs, None)
                 };
                 http::send_event(out, &chunk.to_text()).is_ok()
             });
             match result {
                 Ok(stats) => {
                     log_request(&id, &stats);
-                    let mut last = envelope.chunk(None, None, Some(finish_reason(stats.finish)));
+                    let finish = Some(finish_reason(stats.finish));
+                    let mut last = envelope.chunk(None, None, None, finish);
                     if let Json::Object(members) = &mut last {
                         members.push(("timings".to_string(), timings(&stats)));
                     }
@@ -490,20 +518,21 @@ impl Server {
                 Err(error) => http::send_event(out, &error_json(&error.to_string()).to_text()),
             }
         } else {
-            let (mut text, mut reasoning) = (String::new(), String::new());
-            let result = generate::run_tokens_with(&mut session, &tokens, &job.options, |piece| {
-                let into = if piece.reasoning {
-                    &mut reasoning
+            let result = run(&mut session, &tokens, &job, |piece| {
+                if piece.reasoning {
+                    answer.reasoning.push_str(piece.text);
                 } else {
-                    &mut text
-                };
-                into.push_str(piece.text);
+                    answer.text.push_str(piece.text);
+                }
+                if let Some(tokens) = &mut answer.tokens {
+                    tokens.extend(piece.tokens.iter().map(Scored::from));
+                }
                 true
             });
             match result {
                 Ok(stats) => {
                     log_request(&id, &stats);
-                    send_json(out, 200, &envelope.complete(&text, &reasoning, &stats))
+                    send_json(out, 200, &envelope.complete(&answer, &stats))
                 }
                 Err(error) => send_error(out, 500, &error.to_string()),
             }
@@ -511,450 +540,49 @@ impl Server {
     }
 }
 
-/// Reads a request's `logit_bias`: OpenAI's object of token ids and
-/// biases, or llama.cpp's list of `[token, bias]` pairs, where `false`
-/// bans the token.
-fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
-    let bias = |value: &Json| match value {
-        Json::Bool(false) => Some(f32::NEG_INFINITY),
-        other => other.as_f64().map(|value| value as f32),
-    };
-    let bad = || "'logit_bias' must map token ids to numbers".to_string();
-    match value {
-        Json::Object(members) => members
-            .iter()
-            .map(|(token, value)| {
-                Ok((
-                    token.parse().map_err(|_| bad())?,
-                    bias(value).ok_or_else(bad)?,
-                ))
-            })
-            .collect(),
-        Json::Array(pairs) => pairs
-            .iter()
-            .map(|pair| match pair.as_array() {
-                Some([token, value]) => Ok((
-                    token
-                        .as_usize()
-                        .and_then(|t| u32::try_from(t).ok())
-                        .ok_or_else(bad)?,
-                    bias(value).ok_or_else(bad)?,
-                )),
-                _ => Err(bad()),
-            })
-            .collect(),
-        _ => Err(bad()),
+/// Generates for a request. One that asks for no tokens only has its prompt
+/// read.
+fn run(
+    session: &mut Session,
+    tokens: &[u32],
+    job: &Job,
+    on_piece: impl FnMut(Piece<'_>) -> bool,
+) -> smallm::Result<Stats> {
+    if !job.prompt_only {
+        return generate::run_tokens_with(session, tokens, &job.options, on_piece);
     }
+    Ok(Stats {
+        prompt_tokens: tokens.len(),
+        reused_tokens: 0,
+        prompt_time: Duration::ZERO,
+        generated_tokens: 0,
+        generate_time: Duration::ZERO,
+        finish: Finish::Length,
+        context_tokens: session.tokens().len(),
+        context_size: session.n_ctx(),
+        dropped_tokens: 0,
+        context_bytes: session.cache_bytes(),
+    })
 }
 
-/// Which completion endpoint a request came in on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Chat,
-    Text,
-}
-
-impl Kind {
-    fn id_prefix(self) -> &'static str {
-        match self {
-            Kind::Chat => "chatcmpl",
-            Kind::Text => "cmpl",
+/// Reads a prompt, and finds how likely each of its tokens was after the
+/// ones before it, with the `top` most likely ones in its place.
+fn score_prompt(session: &mut Session, tokens: &[u32], top: usize) -> smallm::Result<Vec<Scored>> {
+    let mut scored = vec![Scored {
+        token: tokens[0],
+        choice: None,
+    }];
+    session.clear();
+    session.start_prompt();
+    session.eval_each(tokens, |index, logits| {
+        if let Some(&token) = tokens.get(index + 1) {
+            scored.push(Scored {
+                token,
+                choice: Some(Choice::new(logits, token, top)),
+            });
         }
-    }
-}
-
-/// What to generate from.
-#[derive(Debug)]
-enum Input {
-    Chat(Vec<Message>),
-    Text(String),
-}
-
-/// A parsed completion request.
-#[derive(Debug)]
-struct Job {
-    input: Input,
-    options: Options,
-    /// The request's choice about thinking, over the server's.
-    thinking: Option<Thinking>,
-    stream: bool,
-    /// Send token counts as a last event of a stream.
-    include_usage: bool,
-}
-
-impl Job {
-    /// Reads a request body. Unknown fields are ignored, as API clients
-    /// send many that only matter to other servers. Sampling settings the
-    /// request does not give come from `defaults`, and the seed from
-    /// `seed` or the clock.
-    fn from_json(
-        body: &Json,
-        kind: Kind,
-        defaults: &SamplerConfig,
-        seed: Option<u64>,
-    ) -> Result<Job, String> {
-        let input = match kind {
-            Kind::Chat => {
-                let list = body
-                    .get("messages")
-                    .and_then(Json::as_array)
-                    .ok_or("'messages' must be an array")?;
-                let messages = list.iter().map(message).collect::<Result<Vec<_>, _>>()?;
-                if messages.is_empty() {
-                    return Err("'messages' is empty".to_string());
-                }
-                Input::Chat(messages)
-            }
-            Kind::Text => match body.get("prompt") {
-                Some(Json::String(prompt)) => Input::Text(prompt.clone()),
-                Some(Json::Array(prompts))
-                    if prompts.len() == 1 && prompts[0].as_str().is_some() =>
-                {
-                    Input::Text(prompts[0].as_str().unwrap_or_default().to_string())
-                }
-                _ => return Err("'prompt' must be a string".to_string()),
-            },
-        };
-
-        let number = |name: &str| body.get(name).and_then(Json::as_f64);
-        let whole = |name: &str| body.get(name).and_then(Json::as_usize);
-        let float = |name: &str, default: f32| number(name).map_or(default, |value| value as f32);
-        let clock_seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_nanos() as u64);
-        let mirostat = match whole("mirostat") {
-            Some(version) if version > 2 => return Err("'mirostat' is 0, 1 or 2".to_string()),
-            Some(version) => version as u8,
-            None => defaults.mirostat,
-        };
-        let logit_bias = match body.get("logit_bias") {
-            None | Some(Json::Null) => defaults.logit_bias.clone(),
-            Some(bias) => logit_bias(bias)?,
-        };
-        let sampler = SamplerConfig {
-            temperature: float("temperature", defaults.temperature),
-            top_k: whole("top_k").unwrap_or(defaults.top_k),
-            top_p: float("top_p", defaults.top_p),
-            min_p: float("min_p", defaults.min_p),
-            repeat_penalty: float("repeat_penalty", defaults.repeat_penalty),
-            repeat_last_n: whole("repeat_last_n").unwrap_or(defaults.repeat_last_n),
-            frequency_penalty: float("frequency_penalty", defaults.frequency_penalty),
-            presence_penalty: float("presence_penalty", defaults.presence_penalty),
-            typical_p: float("typical_p", defaults.typical_p),
-            top_n_sigma: float("top_n_sigma", defaults.top_n_sigma),
-            xtc_probability: float("xtc_probability", defaults.xtc_probability),
-            xtc_threshold: float("xtc_threshold", defaults.xtc_threshold),
-            dynatemp_range: float("dynatemp_range", defaults.dynatemp_range),
-            dynatemp_exponent: float("dynatemp_exponent", defaults.dynatemp_exponent),
-            mirostat,
-            mirostat_tau: float("mirostat_tau", defaults.mirostat_tau),
-            mirostat_eta: float("mirostat_eta", defaults.mirostat_eta),
-            logit_bias,
-            seed: whole("seed").map_or(seed.unwrap_or(clock_seed), |seed| seed as u64),
-        };
-        let stop = match body.get("stop") {
-            Some(Json::String(text)) => vec![text.clone()],
-            Some(Json::Array(items)) => items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_string)
-                .collect(),
-            _ => Vec::new(),
-        };
-        let options = Options {
-            max_tokens: whole("max_completion_tokens")
-                .or_else(|| whole("max_tokens"))
-                .unwrap_or(0),
-            sampler,
-            stop,
-            show_special: false,
-            // A chat answer keeps the model's reasoning apart, as
-            // `reasoning_content`. A plain completion is raw text.
-            reasoning: kind == Kind::Chat,
-            overflow: Overflow::default(),
-            keep: None,
-            grammar: grammar(body)?.map(Arc::new),
-        };
-        let include_usage = body
-            .get("stream_options")
-            .and_then(|o| o.get("include_usage"))
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-        // Thinking is switched as llama.cpp's server takes it, through the
-        // template's `enable_thinking`, or set with OpenAI's
-        // `reasoning_effort`, at the top level or among the template's
-        // arguments.
-        let arguments = body.get("chat_template_kwargs");
-        let argument = |name: &str| arguments.and_then(|arguments| arguments.get(name));
-        let effort = body
-            .get("reasoning_effort")
-            .or_else(|| argument("reasoning_effort"))
-            .and_then(Json::as_str);
-        let thinking =
-            thinking_choice(argument("enable_thinking").and_then(Json::as_bool), effort)?;
-        Ok(Job {
-            input,
-            options,
-            thinking,
-            stream: body.get("stream").and_then(Json::as_bool).unwrap_or(false),
-            include_usage,
-        })
-    }
-}
-
-/// What a request wants the answer to look like: OpenAI's
-/// `response_format`, or llama.cpp's `grammar` and `json_schema`.
-fn grammar(body: &Json) -> Result<Option<Grammar>, String> {
-    let given = |name: &str| body.get(name).filter(|value| **value != Json::Null);
-    let mut schema = given("json_schema");
-    let mut any_object = false;
-    if let Some(format) = given("response_format") {
-        match format.get("type").and_then(Json::as_str) {
-            Some("text") => {}
-            // llama.cpp takes a schema here too.
-            Some("json_object") => match format.get("schema") {
-                Some(given) => schema = Some(given),
-                None => any_object = true,
-            },
-            Some("json_schema") => {
-                let wrapper = format.get("json_schema");
-                schema = wrapper.and_then(|wrapper| wrapper.get("schema"));
-                if schema.is_none() {
-                    return Err("'response_format' has no schema".to_string());
-                }
-            }
-            _ => {
-                return Err(
-                    "'response_format' is of the type text, json_object or json_schema".to_string(),
-                );
-            }
-        }
-    }
-    let text = match given("grammar") {
-        None => None,
-        Some(Json::String(text)) if text.is_empty() => None,
-        Some(Json::String(text)) => Some(text),
-        Some(_) => return Err("'grammar' must be a string".to_string()),
-    };
-    match (text, schema) {
-        (Some(_), _) if schema.is_some() || any_object => {
-            Err("give a grammar or a JSON schema, not both".to_string())
-        }
-        (Some(text), _) => Grammar::parse(text).map(Some).map_err(|e| e.to_string()),
-        (None, Some(schema)) => Grammar::from_schema(schema)
-            .map(Some)
-            .map_err(|e| e.to_string()),
-        (None, None) => Ok(any_object.then(Grammar::json_object)),
-    }
-}
-
-/// A request's choice about thinking. `enable_thinking: false` turns it off
-/// and `true` on. `reasoning_effort` sets a level: `none` is off, and
-/// `minimal` is gpt-oss's lowest, `low`.
-fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<Thinking>, String> {
-    if enable == Some(false) {
-        return Ok(Some(Thinking::Off));
-    }
-    let level = match effort {
-        None => None,
-        Some("none") => Some(Thinking::Off),
-        Some("minimal" | "low") => Some(Thinking::Low),
-        Some("medium") => Some(Thinking::Medium),
-        Some("high") => Some(Thinking::High),
-        Some(other) => {
-            return Err(format!(
-                "'reasoning_effort' is none, minimal, low, medium or high, not '{other}'"
-            ));
-        }
-    };
-    Ok(level.or(enable.map(|_| Thinking::On)))
-}
-
-/// Reads one chat message. Content is a string, or a list of text parts.
-fn message(json: &Json) -> Result<Message, String> {
-    let role = json
-        .get("role")
-        .and_then(Json::as_str)
-        .ok_or("a message has no 'role'")?;
-    let role = Role::from_name(role).ok_or_else(|| format!("unsupported message role '{role}'"))?;
-    let content = match json.get("content") {
-        Some(Json::String(text)) => text.clone(),
-        Some(Json::Array(parts)) => {
-            let mut text = String::new();
-            for part in parts {
-                match part.get("type").and_then(Json::as_str) {
-                    Some("text") => {
-                        text.push_str(part.get("text").and_then(Json::as_str).unwrap_or_default())
-                    }
-                    other => {
-                        return Err(format!(
-                            "unsupported content part '{}'",
-                            other.unwrap_or("?")
-                        ));
-                    }
-                }
-            }
-            text
-        }
-        Some(Json::Null) | None => String::new(),
-        _ => return Err("message 'content' must be a string".to_string()),
-    };
-    Ok(Message::new(role, content))
-}
-
-/// The fields every response of one request shares.
-struct Envelope<'a> {
-    id: &'a str,
-    created: u64,
-    model: &'a str,
-    kind: Kind,
-}
-
-impl Envelope<'_> {
-    fn base(&self, object: &str) -> Vec<(String, Json)> {
-        vec![
-            ("id".to_string(), Json::string(self.id)),
-            ("object".to_string(), Json::string(object)),
-            ("created".to_string(), Json::Number(self.created as f64)),
-            ("model".to_string(), Json::string(self.model)),
-        ]
-    }
-
-    /// A whole, unstreamed response.
-    fn complete(&self, text: &str, reasoning: &str, stats: &Stats) -> Json {
-        let finish = ("finish_reason", Json::string(finish_reason(stats.finish)));
-        let (object, choice) = match self.kind {
-            Kind::Chat => {
-                let mut message = vec![
-                    ("role".to_string(), Json::string("assistant")),
-                    ("content".to_string(), Json::string(text)),
-                ];
-                // The field llama.cpp and DeepSeek's API use.
-                if !reasoning.is_empty() {
-                    message.push(("reasoning_content".to_string(), Json::string(reasoning)));
-                }
-                let message = Json::Object(message);
-                (
-                    "chat.completion",
-                    Json::object([("index", Json::Number(0.0)), ("message", message), finish]),
-                )
-            }
-            Kind::Text => (
-                "text_completion",
-                Json::object([
-                    ("index", Json::Number(0.0)),
-                    ("text", Json::string(text)),
-                    finish,
-                ]),
-            ),
-        };
-        let mut members = self.base(object);
-        members.push(("choices".to_string(), Json::Array(vec![choice])));
-        members.push(("usage".to_string(), usage(stats)));
-        members.push(("timings".to_string(), timings(stats)));
-        Json::Object(members)
-    }
-
-    /// One event of a streamed response.
-    fn chunk(&self, role: Option<&str>, text: Option<&str>, finish: Option<&str>) -> Json {
-        let finish = ("finish_reason", finish.map_or(Json::Null, Json::string));
-        let (object, choice) = match self.kind {
-            Kind::Chat => {
-                let mut delta = Vec::new();
-                if let Some(role) = role {
-                    delta.push(("role".to_string(), Json::string(role)));
-                }
-                if let Some(text) = text {
-                    delta.push(("content".to_string(), Json::string(text)));
-                }
-                let delta = Json::Object(delta);
-                (
-                    "chat.completion.chunk",
-                    Json::object([("index", Json::Number(0.0)), ("delta", delta), finish]),
-                )
-            }
-            Kind::Text => {
-                let text = Json::string(text.unwrap_or_default());
-                (
-                    "text_completion",
-                    Json::object([("index", Json::Number(0.0)), ("text", text), finish]),
-                )
-            }
-        };
-        let mut members = self.base(object);
-        members.push(("choices".to_string(), Json::Array(vec![choice])));
-        Json::Object(members)
-    }
-
-    /// One event of a streamed chat answer that carries reasoning.
-    fn reasoning_chunk(&self, text: &str) -> Json {
-        let delta = Json::object([("reasoning_content", Json::string(text))]);
-        let choice = Json::object([
-            ("index", Json::Number(0.0)),
-            ("delta", delta),
-            ("finish_reason", Json::Null),
-        ]);
-        let mut members = self.base("chat.completion.chunk");
-        members.push(("choices".to_string(), Json::Array(vec![choice])));
-        Json::Object(members)
-    }
-
-    /// The closing event that carries token counts, when a client asks.
-    fn usage_chunk(&self, stats: &Stats) -> Json {
-        let object = if self.kind == Kind::Chat {
-            "chat.completion.chunk"
-        } else {
-            "text_completion"
-        };
-        let mut members = self.base(object);
-        members.push(("choices".to_string(), Json::Array(Vec::new())));
-        members.push(("usage".to_string(), usage(stats)));
-        Json::Object(members)
-    }
-}
-
-fn usage(stats: &Stats) -> Json {
-    Json::object([
-        ("prompt_tokens", Json::Number(stats.prompt_tokens as f64)),
-        (
-            "completion_tokens",
-            Json::Number(stats.generated_tokens as f64),
-        ),
-        (
-            "total_tokens",
-            Json::Number((stats.prompt_tokens + stats.generated_tokens) as f64),
-        ),
-    ])
-}
-
-/// How long the prompt and the answer took, in the shape llama.cpp's server
-/// reports it, so that clients written for it read the same numbers. The
-/// context fields are SmaLLM's own.
-fn timings(stats: &Stats) -> Json {
-    let prompt_n = stats.prompt_tokens - stats.reused_tokens;
-    let prompt_ms = stats.prompt_time.as_secs_f64() * 1e3;
-    let predicted_ms = stats.generate_time.as_secs_f64() * 1e3;
-    let per_token = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
-    Json::object([
-        ("cache_n", Json::Number(stats.reused_tokens as f64)),
-        ("prompt_n", Json::Number(prompt_n as f64)),
-        ("prompt_ms", Json::Number(prompt_ms)),
-        (
-            "prompt_per_token_ms",
-            Json::Number(per_token(prompt_ms, prompt_n)),
-        ),
-        ("prompt_per_second", Json::Number(stats.prompt_speed())),
-        ("predicted_n", Json::Number(stats.generated_tokens as f64)),
-        ("predicted_ms", Json::Number(predicted_ms)),
-        (
-            "predicted_per_token_ms",
-            Json::Number(per_token(predicted_ms, stats.generated_tokens)),
-        ),
-        ("predicted_per_second", Json::Number(stats.generate_speed())),
-        ("context_n", Json::Number(stats.context_tokens as f64)),
-        ("context_size", Json::Number(stats.context_size as f64)),
-        ("context_bytes", Json::Number(stats.context_bytes as f64)),
-    ])
+    })?;
+    Ok(scored)
 }
 
 /// Prints one line per answered request on the server's console: its speed
@@ -963,293 +591,10 @@ fn log_request(id: &str, stats: &Stats) {
     eprintln!("{id}: {}", crate::commands::stats_line(stats));
 }
 
-/// The API's name for why a generation ended.
-fn finish_reason(finish: Finish) -> &'static str {
-    match finish {
-        Finish::End | Finish::Stop | Finish::Canceled => "stop",
-        Finish::Length | Finish::Context => "length",
-    }
-}
-
-fn error_json(message: &str) -> Json {
-    let kind = Json::string("invalid_request_error");
-    Json::object([(
-        "error",
-        Json::object([("message", Json::string(message)), ("type", kind)]),
-    )])
-}
-
 fn send_json(out: &mut impl Write, status: u16, body: &Json) -> std::io::Result<()> {
     http::respond(out, status, "application/json", body.to_text().as_bytes())
 }
 
 fn send_error(out: &mut impl Write, status: u16, message: &str) -> std::io::Result<()> {
     send_json(out, status, &error_json(message))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn job(body: &str, kind: Kind) -> Result<Job, String> {
-        Job::from_json(
-            &Json::parse(body).unwrap(),
-            kind,
-            &SamplerConfig::default(),
-            None,
-        )
-    }
-
-    #[test]
-    fn thinking_is_switched_per_request() {
-        let thinking = |body: &str| job(body, Kind::Chat).map(|job| job.thinking);
-        let chat = r#""messages": [{"role": "user", "content": "Hi"}]"#;
-        assert_eq!(thinking(&format!("{{{chat}}}")), Ok(None));
-        let off = format!(r#"{{{chat}, "chat_template_kwargs": {{"enable_thinking": false}}}}"#);
-        assert_eq!(thinking(&off), Ok(Some(Thinking::Off)));
-        let on = format!(r#"{{{chat}, "chat_template_kwargs": {{"enable_thinking": true}}}}"#);
-        assert_eq!(thinking(&on), Ok(Some(Thinking::On)));
-        let high = format!(r#"{{{chat}, "reasoning_effort": "high"}}"#);
-        assert_eq!(thinking(&high), Ok(Some(Thinking::High)));
-        let inside =
-            format!(r#"{{{chat}, "chat_template_kwargs": {{"reasoning_effort": "low"}}}}"#);
-        assert_eq!(thinking(&inside), Ok(Some(Thinking::Low)));
-        assert_eq!(
-            thinking_choice(Some(true), Some("none")),
-            Ok(Some(Thinking::Off))
-        );
-        assert_eq!(
-            thinking_choice(Some(false), Some("high")),
-            Ok(Some(Thinking::Off))
-        );
-        assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "max"}}"#)).is_err());
-    }
-
-    #[test]
-    fn new_sampling_fields_and_server_defaults_are_read() {
-        let body = Json::parse(
-            r#"{"prompt": "x", "typical_p": 0.9, "top_n_sigma": 1.5, "mirostat": 2,
-                "logit_bias": {"5": -100, "7": 2.5}}"#,
-        )
-        .unwrap();
-        let defaults = SamplerConfig {
-            temperature: 1.0,
-            top_k: 64,
-            ..SamplerConfig::default()
-        };
-        let job = Job::from_json(&body, Kind::Text, &defaults, Some(42)).unwrap();
-        let sampler = &job.options.sampler;
-        assert_eq!((sampler.temperature, sampler.top_k), (1.0, 64));
-        assert_eq!(
-            (sampler.typical_p, sampler.top_n_sigma, sampler.mirostat),
-            (0.9, 1.5, 2)
-        );
-        assert_eq!(sampler.logit_bias, [(5, -100.0), (7, 2.5)]);
-        assert_eq!(sampler.seed, 42);
-        // llama.cpp's form, where false bans a token.
-        let pairs = Json::parse(r#"[[3, false], [4, 1]]"#).unwrap();
-        assert_eq!(
-            logit_bias(&pairs).unwrap(),
-            [(3, f32::NEG_INFINITY), (4, 1.0)]
-        );
-        assert!(logit_bias(&Json::parse(r#"{"x": 1}"#).unwrap()).is_err());
-        let bad = Json::parse(r#"{"prompt": "x", "mirostat": 3}"#).unwrap();
-        assert!(Job::from_json(&bad, Kind::Text, &defaults, None).is_err());
-    }
-
-    #[test]
-    fn a_chat_request_is_read() {
-        let job = job(
-            r#"{"model":"x","messages":[{"role":"system","content":"s"},{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}],
-                "max_tokens":32,"temperature":0,"top_p":0.5,"seed":7,"stop":["END","X"],"stream":true,
-                "frequency_penalty":0.5,"presence_penalty":0.25,
-                "stream_options":{"include_usage":true},"unknown":1}"#,
-            Kind::Chat,
-        )
-        .unwrap();
-        let Input::Chat(messages) = &job.input else {
-            panic!("expected a chat")
-        };
-        assert_eq!(messages[0], Message::new(Role::System, "s"));
-        assert_eq!(messages[1], Message::new(Role::User, "ab"));
-        assert_eq!(job.options.max_tokens, 32);
-        assert_eq!(job.options.sampler.temperature, 0.0);
-        assert_eq!(job.options.sampler.top_p, 0.5);
-        assert_eq!(job.options.sampler.seed, 7);
-        assert_eq!(job.options.sampler.frequency_penalty, 0.5);
-        assert_eq!(job.options.sampler.presence_penalty, 0.25);
-        assert_eq!(job.options.stop, ["END", "X"]);
-        assert!(job.stream && job.include_usage);
-    }
-
-    #[test]
-    fn defaults_apply_to_missing_fields() {
-        let job = job(
-            r#"{"prompt":"Once","stop":"\n","max_completion_tokens":5}"#,
-            Kind::Text,
-        )
-        .unwrap();
-        let Input::Text(prompt) = &job.input else {
-            panic!("expected text")
-        };
-        assert_eq!(prompt, "Once");
-        assert_eq!(job.options.stop, ["\n"]);
-        assert_eq!(job.options.max_tokens, 5);
-        assert_eq!(job.options.sampler.top_k, SamplerConfig::default().top_k);
-        assert!(!job.stream && !job.include_usage);
-    }
-
-    #[test]
-    fn bad_requests_explain_themselves() {
-        assert!(job(r#"{}"#, Kind::Chat).unwrap_err().contains("messages"));
-        assert!(job(r#"{"messages":[]}"#, Kind::Chat).is_err());
-        assert!(
-            job(r#"{"messages":[{"content":"x"}]}"#, Kind::Chat)
-                .unwrap_err()
-                .contains("role")
-        );
-        assert!(
-            job(
-                r#"{"messages":[{"role":"tool","content":"x"}]}"#,
-                Kind::Chat
-            )
-            .unwrap_err()
-            .contains("tool")
-        );
-        assert!(
-            job(
-                r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#,
-                Kind::Chat
-            )
-            .is_err()
-        );
-        assert!(job(r#"{"prompt":7}"#, Kind::Text).is_err());
-        assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
-    }
-
-    fn stats() -> Stats {
-        Stats {
-            prompt_tokens: 5,
-            reused_tokens: 0,
-            prompt_time: Duration::ZERO,
-            generated_tokens: 3,
-            generate_time: Duration::ZERO,
-            finish: Finish::Length,
-            context_tokens: 8,
-            context_size: 64,
-            dropped_tokens: 0,
-            context_bytes: 1024,
-        }
-    }
-
-    #[test]
-    fn responses_follow_the_api_shape() {
-        let chat = Envelope {
-            id: "chatcmpl-1",
-            created: 10,
-            model: "m",
-            kind: Kind::Chat,
-        };
-        let full = chat.complete("hi", "", &stats());
-        assert_eq!(
-            full.get("object").unwrap().as_str(),
-            Some("chat.completion")
-        );
-        let choice = &full.get("choices").unwrap().as_array().unwrap()[0];
-        // Reasoning appears only when there was some.
-        assert!(
-            choice
-                .get("message")
-                .unwrap()
-                .get("reasoning_content")
-                .is_none()
-        );
-        let thought = chat.complete("hi", "plan", &stats());
-        let message = thought.get("choices").unwrap().as_array().unwrap()[0]
-            .get("message")
-            .unwrap();
-        assert_eq!(
-            message.get("reasoning_content").unwrap().as_str(),
-            Some("plan")
-        );
-        let delta = chat.reasoning_chunk("step");
-        let delta = delta.get("choices").unwrap().as_array().unwrap()[0]
-            .get("delta")
-            .unwrap();
-        assert_eq!(
-            delta.get("reasoning_content").unwrap().as_str(),
-            Some("step")
-        );
-        assert_eq!(
-            choice
-                .get("message")
-                .unwrap()
-                .get("content")
-                .unwrap()
-                .as_str(),
-            Some("hi")
-        );
-        assert_eq!(
-            choice.get("finish_reason").unwrap().as_str(),
-            Some("length")
-        );
-        assert_eq!(
-            full.get("usage")
-                .unwrap()
-                .get("total_tokens")
-                .unwrap()
-                .as_usize(),
-            Some(8)
-        );
-        let timings = full.get("timings").unwrap();
-        assert_eq!(timings.get("prompt_n").unwrap().as_usize(), Some(5));
-        assert_eq!(timings.get("predicted_n").unwrap().as_usize(), Some(3));
-        assert_eq!(timings.get("context_size").unwrap().as_usize(), Some(64));
-
-        let chunk = chat.chunk(None, Some("x"), None);
-        let choice = &chunk.get("choices").unwrap().as_array().unwrap()[0];
-        assert_eq!(
-            choice
-                .get("delta")
-                .unwrap()
-                .get("content")
-                .unwrap()
-                .as_str(),
-            Some("x")
-        );
-        assert_eq!(choice.get("finish_reason"), Some(&Json::Null));
-        let last = chat.chunk(None, None, Some("stop"));
-        assert_eq!(last.to_text().matches("\"delta\":{}").count(), 1);
-
-        let text = Envelope {
-            id: "cmpl-1",
-            created: 10,
-            model: "m",
-            kind: Kind::Text,
-        };
-        let full = text.complete("out", "", &stats());
-        assert_eq!(
-            full.get("choices").unwrap().as_array().unwrap()[0]
-                .get("text")
-                .unwrap()
-                .as_str(),
-            Some("out")
-        );
-        assert!(
-            text.usage_chunk(&stats())
-                .get("choices")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn finish_reasons_use_the_api_names() {
-        assert_eq!(finish_reason(Finish::End), "stop");
-        assert_eq!(finish_reason(Finish::Stop), "stop");
-        assert_eq!(finish_reason(Finish::Length), "length");
-        assert_eq!(finish_reason(Finish::Context), "length");
-    }
 }

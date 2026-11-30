@@ -75,18 +75,71 @@ pub struct Options {
     /// Tokens at the start of the context that [`Overflow::Middle`] keeps.
     /// `None` keeps the prompt. At most half the window is kept either way.
     pub keep: Option<usize>,
+    /// Report how likely the model found each token of the answer, and this
+    /// many of the most likely tokens it chose among. See [`Piece::tokens`].
+    pub probabilities: Option<usize>,
     /// What the answer must look like. Reasoning is free, when it is told
     /// from the answer (see [`reasoning`](Options::reasoning)). An answer
     /// that the grammar has nothing to add to ends there.
     pub grammar: Option<Arc<Grammar>>,
 }
 
-/// A piece of generated text, and whether it belongs to the model's
-/// reasoning rather than its answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A piece of generated text.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Piece<'a> {
     pub text: &'a str,
+    /// Whether it belongs to the model's reasoning rather than its answer.
     pub reasoning: bool,
+    /// The tokens written since the piece before, when
+    /// [`Options::probabilities`] asks for them. Text is held back until its
+    /// characters are whole and it is clear of a stop string, so they may
+    /// end a little behind or ahead of the text. Reasoning has none.
+    pub tokens: &'a [Choice],
+}
+
+/// A token, and how likely the model found it, before any sampling setting
+/// had a say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub token: u32,
+    /// The natural logarithm of its probability.
+    pub log_probability: f32,
+    /// The most likely tokens and theirs, best first.
+    pub top: Vec<(u32, f32)>,
+}
+
+impl Choice {
+    /// Reads off `logits` how likely `token` is, and the `top` most likely
+    /// tokens.
+    pub fn new(logits: &[f32], token: u32, top: usize) -> Choice {
+        // The best token's probability says what the others divide by. It is
+        // the only one taken from the softmax, which rounds small ones to
+        // nothing.
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probabilities = logits.to_vec();
+        crate::kernels::best().softmax(&mut probabilities);
+        let best = probabilities.iter().copied().fold(0.0, f32::max).ln();
+        let log_probability = |logit: f32| logit - max + best;
+        // The best so far, in order.
+        let mut best: Vec<(u32, f32)> = Vec::with_capacity(top + 1);
+        for (token, &logit) in logits.iter().enumerate() {
+            if best.len() < top || best.last().is_some_and(|&(_, least)| logit > least) {
+                let at = best.partition_point(|&(_, other)| other >= logit);
+                best.insert(at, (token as u32, logit));
+                best.truncate(top);
+            }
+        }
+        Choice {
+            token,
+            log_probability: logits
+                .get(token as usize)
+                .map_or(f32::NEG_INFINITY, |&logit| log_probability(logit)),
+            top: best
+                .into_iter()
+                .map(|(token, logit)| (token, log_probability(logit)))
+                .collect(),
+        }
+    }
 }
 
 /// Why a generation ended.
@@ -363,7 +416,7 @@ pub fn run_tokens_with(
     let prompt_time = start.elapsed();
 
     let start = Instant::now();
-    let mut sampler = Sampler::new(options.sampler.clone());
+    let mut sampler = Sampler::for_tokenizer(options.sampler.clone(), tokenizer);
     let mut channels = Channels::new(
         tokenizer,
         prompt,
@@ -373,6 +426,8 @@ pub fn run_tokens_with(
     // split across tokens.
     let mut answer = TextStream::new(&options.stop);
     let mut thoughts = TextStream::new(&[]);
+    // Tokens of the answer whose text was not delivered yet.
+    let mut waiting: Vec<Choice> = Vec::new();
     let mut generated = 0;
     // A sampled token is evaluated only when another one is wanted, so the
     // last token of an answer costs nothing.
@@ -406,6 +461,7 @@ pub fn run_tokens_with(
             }
             _ => sampler.sample(session.logits(), session.tokens()),
         };
+        sampler.accept();
         if tokenizer.is_end(token) {
             break Finish::End;
         }
@@ -416,13 +472,30 @@ pub fn run_tokens_with(
         tokenizer.append_piece(token, options.show_special, &mut piece);
         let flow = match channels.route(token, &piece) {
             None => Flow::Continue,
-            Some((text, reasoning)) => {
-                let stream = if reasoning {
-                    &mut thoughts
-                } else {
-                    &mut answer
-                };
-                stream.push(text, &mut |text: &str| on_piece(Piece { text, reasoning }))
+            Some((text, true)) => thoughts.push(text, &mut |text: &str| {
+                on_piece(Piece {
+                    text,
+                    reasoning: true,
+                    tokens: &[],
+                })
+            }),
+            Some((text, false)) => {
+                if let Some(top) = options.probabilities {
+                    waiting.push(Choice::new(session.logits(), token, top));
+                }
+                let mut delivered = false;
+                let flow = answer.push(text, &mut |text: &str| {
+                    delivered = true;
+                    on_piece(Piece {
+                        text,
+                        reasoning: false,
+                        tokens: &waiting,
+                    })
+                });
+                if delivered {
+                    waiting.clear();
+                }
+                flow
             }
         };
         match flow {
@@ -436,7 +509,14 @@ pub fn run_tokens_with(
     };
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
         for (stream, reasoning) in [(&mut thoughts, true), (&mut answer, false)] {
-            stream.finish(&mut |text: &str| on_piece(Piece { text, reasoning }));
+            let tokens: &[Choice] = if reasoning { &[] } else { &waiting };
+            stream.finish(&mut |text: &str| {
+                on_piece(Piece {
+                    text,
+                    reasoning,
+                    tokens,
+                })
+            });
         }
     }
 
@@ -964,6 +1044,66 @@ mod tests {
             reasoning: false,
             header: None,
             fresh: false,
+        }
+    }
+
+    #[test]
+    fn choices_hold_their_probabilities() {
+        // Probabilities 0.1, 0.4, 0.2 and 0.3, whatever is added to all.
+        let logits: Vec<f32> = [0.1f32, 0.4, 0.2, 0.3]
+            .iter()
+            .map(|p| p.ln() + 3.0)
+            .collect();
+        let choice = Choice::new(&logits, 2, 3);
+        assert_eq!(choice.token, 2);
+        assert!((choice.log_probability.exp() - 0.2).abs() < 1e-5);
+        let tokens: Vec<u32> = choice.top.iter().map(|&(token, _)| token).collect();
+        assert_eq!(tokens, [1, 3, 2]);
+        for (&(_, log), p) in choice.top.iter().zip([0.4, 0.3, 0.2]) {
+            assert!((log.exp() - p).abs() < 1e-5);
+        }
+        assert!(Choice::new(&logits, 0, 0).top.is_empty());
+        assert_eq!(Choice::new(&logits, 0, 9).top.len(), 4);
+        // Equal scores come in order of their tokens.
+        let even = Choice::new(&[1.0, 1.0, 1.0], 0, 2);
+        assert_eq!((even.top[0].0, even.top[1].0), (0, 1));
+    }
+
+    #[test]
+    fn pieces_carry_the_tokens_behind_them() {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap());
+        let mut session = Session::new(
+            Arc::clone(&model),
+            SessionConfig {
+                threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let options = Options {
+            max_tokens: 12,
+            probabilities: Some(2),
+            sampler: SamplerConfig {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (mut text, mut choices) = (String::new(), Vec::new());
+        run_tokens_with(&mut session, &[1, 5, 9], &options, |piece| {
+            text.push_str(piece.text);
+            choices.extend_from_slice(piece.tokens);
+            true
+        })
+        .unwrap();
+        let tokens: Vec<u32> = choices.iter().map(|choice| choice.token).collect();
+        assert_eq!(model.tokenizer().decode(&tokens, false), text);
+        for choice in &choices {
+            // Greedy picks are the most likely tokens.
+            assert_eq!(choice.top[0], (choice.token, choice.log_probability));
+            assert_eq!(choice.top.len(), 2);
+            assert!(choice.log_probability < 0.0 && choice.top[1].1 <= choice.top[0].1);
         }
     }
 

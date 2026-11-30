@@ -6,21 +6,29 @@
 //! 1. Logit bias: adds a fixed amount to chosen tokens' logits.
 //! 2. Penalties: lower the logits of recently used tokens, by a factor,
 //!    by an amount per use, and by an amount per token.
-//! 3. Top-n-sigma: keeps tokens within `n` standard deviations of the
+//! 3. DRY: lowers the logits of tokens that would lengthen a repetition
+//!    (see `sampler/dry.rs`).
+//! 4. Top-n-sigma: keeps tokens within `n` standard deviations of the
 //!    best logit.
-//! 4. Top-k: keeps the `k` most likely tokens.
-//! 5. Typical: keeps the tokens whose surprise is closest to the
+//! 5. Top-k: keeps the `k` most likely tokens.
+//! 6. Typical: keeps the tokens whose surprise is closest to the
 //!    distribution's entropy, up to a probability mass.
-//! 6. Top-p: keeps the smallest set whose probabilities sum to `p`.
-//! 7. Min-p: drops tokens less likely than `min_p` times the best one.
-//! 8. XTC: now and then drops the most likely tokens, all but the least
+//! 7. Top-p: keeps the smallest set whose probabilities sum to `p`.
+//! 8. Min-p: drops tokens less likely than `min_p` times the best one.
+//! 9. XTC: now and then drops the most likely tokens, all but the least
 //!    likely of those above a threshold.
-//! 9. Temperature: sharpens or flattens what is left. A dynamic range
-//!    moves it with the entropy of the candidates.
-//! 10. A random draw, or the best token when the temperature is zero.
+//! 10. Temperature: sharpens or flattens what is left. A dynamic range
+//!     moves it with the entropy of the candidates.
+//! 11. A random draw, or the best token when the temperature is zero.
+//!     Adaptive-p draws from the tokens whose probability is near a target.
 //!
-//! Mirostat replaces steps 3 to 8: after the temperature it truncates the
+//! Mirostat replaces steps 4 to 9: after the temperature it truncates the
 //! candidates to keep the surprise of the chosen tokens near a target.
+
+mod dry;
+
+use crate::tokenizer::Tokenizer;
+use dry::Breakers;
 
 /// Options for a [`Sampler`]. The defaults match common practice for chat.
 #[derive(Clone, Debug)]
@@ -67,6 +75,23 @@ pub struct SamplerConfig {
     pub mirostat_tau: f32,
     /// How fast Mirostat corrects toward its target.
     pub mirostat_eta: f32,
+    /// How strongly DRY penalizes tokens that lengthen a repetition. Zero
+    /// turns it off.
+    pub dry_multiplier: f32,
+    /// What DRY's penalty grows by for each token a repetition is longer.
+    pub dry_base: f32,
+    /// How long a repetition may be before DRY penalizes it.
+    pub dry_allowed_length: usize,
+    /// How many recent tokens DRY looks at.
+    pub dry_penalty_last_n: usize,
+    /// Texts that end a repetition for DRY.
+    pub dry_breakers: Vec<String>,
+    /// Adaptive-p: choose tokens whose probability is near this. Below zero
+    /// turns it off.
+    pub adaptive_target: f32,
+    /// How slowly adaptive-p forgets the probabilities of earlier choices,
+    /// from 0 to 0.99.
+    pub adaptive_decay: f32,
     /// Added to the logits of chosen tokens. Negative infinity bans one.
     pub logit_bias: Vec<(u32, f32)>,
     /// Seed of the random draw. The same seed repeats the same choices.
@@ -93,6 +118,13 @@ impl Default for SamplerConfig {
             mirostat: 0,
             mirostat_tau: 5.0,
             mirostat_eta: 0.1,
+            dry_multiplier: 0.0,
+            dry_base: 1.75,
+            dry_allowed_length: 2,
+            dry_penalty_last_n: 64,
+            dry_breakers: ["\n", ":", "\"", "*"].map(String::from).to_vec(),
+            adaptive_target: -1.0,
+            adaptive_decay: 0.9,
             logit_bias: Vec::new(),
             seed: 0,
         }
@@ -141,6 +173,11 @@ impl SamplerConfig {
             config.mirostat_eta = value;
         }
         config
+    }
+
+    /// Whether the settings turn DRY on.
+    fn uses_dry(&self) -> bool {
+        self.dry_multiplier != 0.0 && self.dry_base >= 1.0 && self.dry_penalty_last_n > 0
     }
 }
 
@@ -207,21 +244,43 @@ pub struct Sampler {
     order: Vec<usize>,
     /// Mirostat's running estimate of the surprise it allows, in bits.
     mu: f32,
+    /// What ends a repetition for DRY, as tokens.
+    breakers: Breakers,
+    /// Adaptive-p's running sum of the probabilities of the chosen tokens,
+    /// and of their weights.
+    adaptive: (f32, f32),
+    /// The probability of the token drawn last, until it is accepted.
+    drawn: Option<f32>,
 }
 
 impl Sampler {
-    /// Creates a sampler.
+    /// Creates a sampler. DRY's breakers are texts, so they only work for
+    /// one made by [`for_tokenizer`](Self::for_tokenizer).
     pub fn new(config: SamplerConfig) -> Sampler {
         let rng = Rng::new(config.seed);
+        // As if every earlier token had been at the target.
+        let weight = 1.0 / (1.0 - config.adaptive_decay.clamp(0.0, 0.99));
         Sampler {
             mu: 2.0 * config.mirostat_tau,
+            adaptive: (config.adaptive_target * weight, weight),
+            drawn: None,
             config,
             rng,
             candidates: Vec::new(),
             probabilities: Vec::new(),
             recent: Vec::new(),
             order: Vec::new(),
+            breakers: Breakers::default(),
         }
+    }
+
+    /// Creates a sampler for a model with this tokenizer.
+    pub fn for_tokenizer(config: SamplerConfig, tokenizer: &Tokenizer) -> Sampler {
+        let mut sampler = Sampler::new(config);
+        if sampler.config.uses_dry() {
+            sampler.breakers = Breakers::new(tokenizer, &sampler.config.dry_breakers);
+        }
+        sampler
     }
 
     /// The options this sampler was created with.
@@ -240,16 +299,20 @@ impl Sampler {
             recent,
             order,
             mu,
+            breakers,
+            adaptive,
+            drawn,
         } = self;
         let any_penalty = config.repeat_penalty != 1.0
             || config.frequency_penalty != 0.0
             || config.presence_penalty != 0.0;
         let penalize = any_penalty && config.repeat_last_n > 0 && !history.is_empty();
+        let dry = config.uses_dry();
         let greedy =
             config.temperature <= 0.0 && config.dynatemp_range <= 0.0 && config.mirostat == 0;
 
         // The common greedy case needs no candidate list at all.
-        if greedy && !penalize && config.logit_bias.is_empty() {
+        if greedy && !penalize && !dry && config.logit_bias.is_empty() {
             return argmax(logits);
         }
 
@@ -289,6 +352,9 @@ impl Sampler {
                 candidate.logit -=
                     uses.len() as f32 * config.frequency_penalty + config.presence_penalty;
             }
+        }
+        if dry {
+            dry::apply(config, breakers, history, candidates);
         }
         if greedy {
             return best(candidates).token;
@@ -414,8 +480,52 @@ impl Sampler {
             return candidates[0].token;
         }
         softmax(candidates, temperature, probabilities);
+        if config.adaptive_target >= 0.0 {
+            let index = adaptive_draw(config, rng, *adaptive, candidates, probabilities);
+            *drawn = Some(probabilities[index]);
+            return candidates[index].token;
+        }
         candidates[draw(rng, probabilities)].token
     }
+
+    /// Says that the token picked last was used. A token may be picked again
+    /// instead, when a grammar rules the first one out.
+    pub fn accept(&mut self) {
+        if let Some(probability) = self.drawn.take() {
+            let decay = self.config.adaptive_decay.clamp(0.0, 0.99);
+            let (sum, weight) = self.adaptive;
+            self.adaptive = (probability + decay * sum, 1.0 + decay * weight);
+        }
+    }
+}
+
+/// Adaptive-p: an index drawn with a preference for probabilities near the
+/// target. The target moves against the average of the earlier choices, so
+/// that they come out at the wanted one over time. The logits are replaced
+/// by a curve that peaks at the target, quadratic near it and linear further
+/// away. `probabilities` is left as it was. Follows llama.cpp.
+fn adaptive_draw(
+    config: &SamplerConfig,
+    rng: &mut Rng,
+    (sum, weight): (f32, f32),
+    candidates: &mut [Candidate],
+    probabilities: &[f32],
+) -> usize {
+    let target = config.adaptive_target.clamp(0.0, 1.0);
+    let adapted = if weight == 0.0 {
+        target
+    } else {
+        (2.0 * target - sum / weight).clamp(0.0, 1.0)
+    };
+    for (candidate, &probability) in candidates.iter_mut().zip(probabilities) {
+        if candidate.logit > f32::NEG_INFINITY {
+            let distance = ((probability - adapted) / 0.3).abs();
+            candidate.logit = 5.0 - 10.0 * distance * distance / (1.0 + distance);
+        }
+    }
+    let mut preferred = Vec::new();
+    softmax(candidates, 1.0, &mut preferred);
+    draw(rng, &preferred)
 }
 
 /// The temperature for candidates with these probabilities: from
@@ -607,6 +717,49 @@ mod tests {
             counts[sampler.sample(logits, &[]) as usize] += 1;
         }
         counts
+    }
+
+    #[test]
+    fn adaptive_p_keeps_the_choices_near_its_target() {
+        // Probabilities 0.4, 0.3, 0.2 and 0.1.
+        let logits: Vec<f32> = [0.4f32, 0.3, 0.2, 0.1].iter().map(|p| p.ln()).collect();
+        for target in [0.12f32, 0.2, 0.3, 0.38] {
+            let mut sampler = Sampler::new(SamplerConfig {
+                temperature: 1.0,
+                adaptive_target: target,
+                ..config()
+            });
+            let mut total = 0.0;
+            for _ in 0..4000 {
+                let token = sampler.sample(&logits, &[]);
+                sampler.accept();
+                total += logits[token as usize].exp();
+            }
+            let mean = total / 4000.0;
+            assert!((mean - target).abs() < 0.04, "{target}: {mean}");
+        }
+        // A pick that is not accepted changes nothing.
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 1.0,
+            adaptive_target: 0.3,
+            ..config()
+        });
+        let before = sampler.adaptive;
+        sampler.sample(&logits, &[]);
+        assert_eq!(sampler.adaptive, before);
+        // Off, it draws as always.
+        let counts = histogram(
+            SamplerConfig {
+                temperature: 1.0,
+                ..config()
+            },
+            &logits,
+            20_000,
+        );
+        assert!(
+            (counts[0] as f64 / 20_000.0 - 0.4).abs() < 0.02,
+            "{counts:?}"
+        );
     }
 
     #[test]

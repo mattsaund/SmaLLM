@@ -1864,6 +1864,59 @@ fn quantized_mamba_models_stay_close_to_the_oracle() {
 }
 
 #[test]
+fn logits_of_every_token_are_those_of_every_prefix() {
+    let mut specs = mamba_models(TensorType::Q8_0);
+    specs.extend(ARCHS.map(|arch| TinyModel::new(arch, TensorType::Q8_0)));
+    for spec in specs {
+        let model = load(&spec);
+        // Batches of seven and one token stay below the tile route, so the
+        // scores are the same to the last bit.
+        for batch in [7, 1] {
+            let mut whole = session(&model, 2, batch, None);
+            let mut rows = Vec::new();
+            whole.eval(&PROMPT[..2]).unwrap();
+            whole
+                .eval_each(&PROMPT[2..], |index, logits| {
+                    assert_eq!(index, rows.len());
+                    rows.push(logits.to_vec());
+                })
+                .unwrap();
+            assert_eq!(rows.len(), PROMPT.len() - 2);
+            for (index, row) in rows.iter().enumerate() {
+                let expected = logits(&model, &PROMPT[..index + 3], 1, 1);
+                assert_eq!(*row, expected, "{} token {index}", spec.arch);
+            }
+            // The last token's are kept, and the context goes on as usual.
+            assert_eq!(whole.logits(), &rows[rows.len() - 1][..]);
+            whole.eval(&[3]).unwrap();
+            let mut longer = PROMPT.to_vec();
+            longer.push(3);
+            assert_eq!(
+                whole.logits(),
+                logits(&model, &longer, 1, 1),
+                "{}",
+                spec.arch
+            );
+        }
+        // More tokens than are computed together, in one batch.
+        let mut whole = session(&model, 3, 32, None);
+        let mut rows = Vec::new();
+        whole
+            .eval_each(&LONG_PROMPT[..21], |_, logits| rows.push(logits.to_vec()))
+            .unwrap();
+        for (index, row) in rows.iter().enumerate().step_by(5) {
+            let expected: Vec<f64> = logits(&model, &LONG_PROMPT[..index + 1], 1, 1)
+                .iter()
+                .map(|&v| v as f64)
+                .collect();
+            let error = relative_error(row, &expected);
+            assert!(error < 2e-3, "{} token {index}: {error}", spec.arch);
+        }
+        assert_eq!(whole.logits(), &rows[20][..]);
+    }
+}
+
+#[test]
 fn mamba_models_batch_and_thread_exactly() {
     // The scan runs every token in order whatever the batch, and threads
     // split it by heads, so neither changes a bit of the result below the

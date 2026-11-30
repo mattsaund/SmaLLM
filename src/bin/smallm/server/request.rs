@@ -1,0 +1,533 @@
+//! Reads completion requests.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use smallm::SamplerConfig;
+use smallm::chat::{Message, Role, Thinking};
+use smallm::generate::Options;
+use smallm::grammar::Grammar;
+use smallm::json::Json;
+
+/// Reads a request's `logit_bias`: OpenAI's object of token ids and
+/// biases, or llama.cpp's list of `[token, bias]` pairs, where `false`
+/// bans the token.
+fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
+    let bias = |value: &Json| match value {
+        Json::Bool(false) => Some(f32::NEG_INFINITY),
+        other => other.as_f64().map(|value| value as f32),
+    };
+    let bad = || "'logit_bias' must map token ids to numbers".to_string();
+    match value {
+        Json::Object(members) => members
+            .iter()
+            .map(|(token, value)| {
+                Ok((
+                    token.parse().map_err(|_| bad())?,
+                    bias(value).ok_or_else(bad)?,
+                ))
+            })
+            .collect(),
+        Json::Array(pairs) => pairs
+            .iter()
+            .map(|pair| match pair.as_array() {
+                Some([token, value]) => Ok((
+                    token
+                        .as_usize()
+                        .and_then(|t| u32::try_from(t).ok())
+                        .ok_or_else(bad)?,
+                    bias(value).ok_or_else(bad)?,
+                )),
+                _ => Err(bad()),
+            })
+            .collect(),
+        _ => Err(bad()),
+    }
+}
+
+/// The most tokens whose probabilities a request may ask for at each place.
+const MAX_PROBABILITIES: usize = 100;
+
+/// Which completion endpoint a request came in on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Chat,
+    Text,
+}
+
+impl Kind {
+    pub fn id_prefix(self) -> &'static str {
+        match self {
+            Kind::Chat => "chatcmpl",
+            Kind::Text => "cmpl",
+        }
+    }
+}
+
+/// What to generate from.
+#[derive(Debug)]
+pub enum Input {
+    Chat(Vec<Message>),
+    Text(String),
+}
+
+/// A parsed completion request.
+#[derive(Debug)]
+pub struct Job {
+    pub input: Input,
+    pub options: Options,
+    /// Send the prompt back before the answer, as plain completions can ask.
+    pub echo: bool,
+    /// Generate nothing. Scoring a text is an echo of it with no answer.
+    pub prompt_only: bool,
+    /// The request's choice about thinking, over the server's.
+    pub thinking: Option<Thinking>,
+    pub stream: bool,
+    /// Send token counts as a last event of a stream.
+    pub include_usage: bool,
+}
+
+impl Job {
+    /// Reads a request body. Unknown fields are ignored, as API clients
+    /// send many that only matter to other servers. Sampling settings the
+    /// request does not give come from `defaults`, and the seed from
+    /// `seed` or the clock.
+    pub fn from_json(
+        body: &Json,
+        kind: Kind,
+        defaults: &SamplerConfig,
+        seed: Option<u64>,
+    ) -> Result<Job, String> {
+        let input = match kind {
+            Kind::Chat => {
+                let list = body
+                    .get("messages")
+                    .and_then(Json::as_array)
+                    .ok_or("'messages' must be an array")?;
+                let messages = list.iter().map(message).collect::<Result<Vec<_>, _>>()?;
+                if messages.is_empty() {
+                    return Err("'messages' is empty".to_string());
+                }
+                Input::Chat(messages)
+            }
+            Kind::Text => match body.get("prompt") {
+                Some(Json::String(prompt)) => Input::Text(prompt.clone()),
+                Some(Json::Array(prompts))
+                    if prompts.len() == 1 && prompts[0].as_str().is_some() =>
+                {
+                    Input::Text(prompts[0].as_str().unwrap_or_default().to_string())
+                }
+                _ => return Err("'prompt' must be a string".to_string()),
+            },
+        };
+
+        let number = |name: &str| body.get(name).and_then(Json::as_f64);
+        let whole = |name: &str| body.get(name).and_then(Json::as_usize);
+        let float = |name: &str, default: f32| number(name).map_or(default, |value| value as f32);
+        let clock_seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as u64);
+        let mirostat = match whole("mirostat") {
+            Some(version) if version > 2 => return Err("'mirostat' is 0, 1 or 2".to_string()),
+            Some(version) => version as u8,
+            None => defaults.mirostat,
+        };
+        let logit_bias = match body.get("logit_bias") {
+            None | Some(Json::Null) => defaults.logit_bias.clone(),
+            Some(bias) => logit_bias(bias)?,
+        };
+        let sampler = SamplerConfig {
+            temperature: float("temperature", defaults.temperature),
+            top_k: whole("top_k").unwrap_or(defaults.top_k),
+            top_p: float("top_p", defaults.top_p),
+            min_p: float("min_p", defaults.min_p),
+            repeat_penalty: float("repeat_penalty", defaults.repeat_penalty),
+            repeat_last_n: whole("repeat_last_n").unwrap_or(defaults.repeat_last_n),
+            frequency_penalty: float("frequency_penalty", defaults.frequency_penalty),
+            presence_penalty: float("presence_penalty", defaults.presence_penalty),
+            typical_p: float("typical_p", defaults.typical_p),
+            top_n_sigma: float("top_n_sigma", defaults.top_n_sigma),
+            xtc_probability: float("xtc_probability", defaults.xtc_probability),
+            xtc_threshold: float("xtc_threshold", defaults.xtc_threshold),
+            dynatemp_range: float("dynatemp_range", defaults.dynatemp_range),
+            dynatemp_exponent: float("dynatemp_exponent", defaults.dynatemp_exponent),
+            mirostat,
+            mirostat_tau: float("mirostat_tau", defaults.mirostat_tau),
+            mirostat_eta: float("mirostat_eta", defaults.mirostat_eta),
+            dry_multiplier: float("dry_multiplier", defaults.dry_multiplier),
+            dry_base: float("dry_base", defaults.dry_base),
+            dry_allowed_length: whole("dry_allowed_length").unwrap_or(defaults.dry_allowed_length),
+            // Below zero stands for the whole context.
+            dry_penalty_last_n: match number("dry_penalty_last_n") {
+                None => defaults.dry_penalty_last_n,
+                Some(n) if n < 0.0 => usize::MAX,
+                Some(n) => n as usize,
+            },
+            dry_breakers: match body.get("dry_sequence_breakers").and_then(Json::as_array) {
+                None => defaults.dry_breakers.clone(),
+                Some(texts) => texts
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            },
+            adaptive_target: float("adaptive_target", defaults.adaptive_target),
+            adaptive_decay: float("adaptive_decay", defaults.adaptive_decay),
+            logit_bias,
+            seed: whole("seed").map_or(seed.unwrap_or(clock_seed), |seed| seed as u64),
+        };
+        let stop = match body.get("stop") {
+            Some(Json::String(text)) => vec![text.clone()],
+            Some(Json::Array(items)) => items
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let options = Options {
+            max_tokens: whole("max_completion_tokens")
+                .or_else(|| whole("max_tokens"))
+                .unwrap_or(0),
+            sampler,
+            stop,
+            show_special: false,
+            // A chat answer keeps the model's reasoning apart, as
+            // `reasoning_content`. A plain completion is raw text.
+            reasoning: kind == Kind::Chat,
+            probabilities: probabilities(body, kind)?,
+            grammar: grammar(body)?.map(Arc::new),
+            ..Options::default()
+        };
+        let flag = |name: &str| body.get(name).and_then(Json::as_bool).unwrap_or(false);
+        let include_usage = body
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        // Thinking is switched as llama.cpp's server takes it, through the
+        // template's `enable_thinking`, or set with OpenAI's
+        // `reasoning_effort`, at the top level or among the template's
+        // arguments.
+        let arguments = body.get("chat_template_kwargs");
+        let argument = |name: &str| arguments.and_then(|arguments| arguments.get(name));
+        let effort = body
+            .get("reasoning_effort")
+            .or_else(|| argument("reasoning_effort"))
+            .and_then(Json::as_str);
+        let thinking =
+            thinking_choice(argument("enable_thinking").and_then(Json::as_bool), effort)?;
+        Ok(Job {
+            input,
+            options,
+            echo: kind == Kind::Text && flag("echo"),
+            prompt_only: kind == Kind::Text && whole("max_tokens") == Some(0),
+            thinking,
+            stream: flag("stream"),
+            include_usage,
+        })
+    }
+}
+
+/// How many of the most likely tokens to report for each one of the answer.
+/// A chat turns this on with `logprobs` and sets the number with
+/// `top_logprobs`. A plain completion gives the number as `logprobs`.
+/// llama.cpp's `n_probs` works for both.
+fn probabilities(body: &Json, kind: Kind) -> Result<Option<usize>, String> {
+    let given = |name: &str| body.get(name).filter(|value| **value != Json::Null);
+    let count = |name: &str| match given(name) {
+        None => Ok(None),
+        Some(value) => match value.as_usize() {
+            Some(count) if count <= MAX_PROBABILITIES => Ok(Some(count)),
+            _ => Err(format!("'{name}' is a number up to {MAX_PROBABILITIES}")),
+        },
+    };
+    if let Some(count) = count("n_probs")?.filter(|&count| count > 0) {
+        return Ok(Some(count));
+    }
+    match kind {
+        Kind::Chat => match given("logprobs").and_then(Json::as_bool) {
+            Some(true) => Ok(Some(count("top_logprobs")?.unwrap_or(0))),
+            _ => Ok(None),
+        },
+        // Some clients send the chat's `true` here.
+        Kind::Text => match given("logprobs") {
+            Some(Json::Bool(on)) => Ok(on.then_some(0)),
+            _ => count("logprobs"),
+        },
+    }
+}
+
+/// What a request wants the answer to look like: OpenAI's
+/// `response_format`, or llama.cpp's `grammar` and `json_schema`.
+fn grammar(body: &Json) -> Result<Option<Grammar>, String> {
+    let given = |name: &str| body.get(name).filter(|value| **value != Json::Null);
+    let mut schema = given("json_schema");
+    let mut any_object = false;
+    if let Some(format) = given("response_format") {
+        match format.get("type").and_then(Json::as_str) {
+            Some("text") => {}
+            // llama.cpp takes a schema here too.
+            Some("json_object") => match format.get("schema") {
+                Some(given) => schema = Some(given),
+                None => any_object = true,
+            },
+            Some("json_schema") => {
+                let wrapper = format.get("json_schema");
+                schema = wrapper.and_then(|wrapper| wrapper.get("schema"));
+                if schema.is_none() {
+                    return Err("'response_format' has no schema".to_string());
+                }
+            }
+            _ => {
+                return Err(
+                    "'response_format' is of the type text, json_object or json_schema".to_string(),
+                );
+            }
+        }
+    }
+    let text = match given("grammar") {
+        None => None,
+        Some(Json::String(text)) if text.is_empty() => None,
+        Some(Json::String(text)) => Some(text),
+        Some(_) => return Err("'grammar' must be a string".to_string()),
+    };
+    match (text, schema) {
+        (Some(_), _) if schema.is_some() || any_object => {
+            Err("give a grammar or a JSON schema, not both".to_string())
+        }
+        (Some(text), _) => Grammar::parse(text).map(Some).map_err(|e| e.to_string()),
+        (None, Some(schema)) => Grammar::from_schema(schema)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        (None, None) => Ok(any_object.then(Grammar::json_object)),
+    }
+}
+
+/// A request's choice about thinking. `enable_thinking: false` turns it off
+/// and `true` on. `reasoning_effort` sets a level: `none` is off, and
+/// `minimal` is gpt-oss's lowest, `low`.
+fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<Thinking>, String> {
+    if enable == Some(false) {
+        return Ok(Some(Thinking::Off));
+    }
+    let level = match effort {
+        None => None,
+        Some("none") => Some(Thinking::Off),
+        Some("minimal" | "low") => Some(Thinking::Low),
+        Some("medium") => Some(Thinking::Medium),
+        Some("high") => Some(Thinking::High),
+        Some(other) => {
+            return Err(format!(
+                "'reasoning_effort' is none, minimal, low, medium or high, not '{other}'"
+            ));
+        }
+    };
+    Ok(level.or(enable.map(|_| Thinking::On)))
+}
+
+/// Reads one chat message. Content is a string, or a list of text parts.
+fn message(json: &Json) -> Result<Message, String> {
+    let role = json
+        .get("role")
+        .and_then(Json::as_str)
+        .ok_or("a message has no 'role'")?;
+    let role = Role::from_name(role).ok_or_else(|| format!("unsupported message role '{role}'"))?;
+    let content = match json.get("content") {
+        Some(Json::String(text)) => text.clone(),
+        Some(Json::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                match part.get("type").and_then(Json::as_str) {
+                    Some("text") => {
+                        text.push_str(part.get("text").and_then(Json::as_str).unwrap_or_default())
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported content part '{}'",
+                            other.unwrap_or("?")
+                        ));
+                    }
+                }
+            }
+            text
+        }
+        Some(Json::Null) | None => String::new(),
+        _ => return Err("message 'content' must be a string".to_string()),
+    };
+    Ok(Message::new(role, content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(body: &str, kind: Kind) -> Result<Job, String> {
+        Job::from_json(
+            &Json::parse(body).unwrap(),
+            kind,
+            &SamplerConfig::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn thinking_is_switched_per_request() {
+        let thinking = |body: &str| job(body, Kind::Chat).map(|job| job.thinking);
+        let chat = r#""messages": [{"role": "user", "content": "Hi"}]"#;
+        assert_eq!(thinking(&format!("{{{chat}}}")), Ok(None));
+        let off = format!(r#"{{{chat}, "chat_template_kwargs": {{"enable_thinking": false}}}}"#);
+        assert_eq!(thinking(&off), Ok(Some(Thinking::Off)));
+        let on = format!(r#"{{{chat}, "chat_template_kwargs": {{"enable_thinking": true}}}}"#);
+        assert_eq!(thinking(&on), Ok(Some(Thinking::On)));
+        let high = format!(r#"{{{chat}, "reasoning_effort": "high"}}"#);
+        assert_eq!(thinking(&high), Ok(Some(Thinking::High)));
+        let inside =
+            format!(r#"{{{chat}, "chat_template_kwargs": {{"reasoning_effort": "low"}}}}"#);
+        assert_eq!(thinking(&inside), Ok(Some(Thinking::Low)));
+        assert_eq!(
+            thinking_choice(Some(true), Some("none")),
+            Ok(Some(Thinking::Off))
+        );
+        assert_eq!(
+            thinking_choice(Some(false), Some("high")),
+            Ok(Some(Thinking::Off))
+        );
+        assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "max"}}"#)).is_err());
+    }
+
+    #[test]
+    fn new_sampling_fields_and_server_defaults_are_read() {
+        let body = Json::parse(
+            r#"{"prompt": "x", "typical_p": 0.9, "top_n_sigma": 1.5, "mirostat": 2,
+                "dry_multiplier": 0.5, "dry_penalty_last_n": -1,
+                "dry_sequence_breakers": ["\n"],
+                "logit_bias": {"5": -100, "7": 2.5}}"#,
+        )
+        .unwrap();
+        let defaults = SamplerConfig {
+            temperature: 1.0,
+            top_k: 64,
+            ..SamplerConfig::default()
+        };
+        let job = Job::from_json(&body, Kind::Text, &defaults, Some(42)).unwrap();
+        let sampler = &job.options.sampler;
+        assert_eq!((sampler.temperature, sampler.top_k), (1.0, 64));
+        assert_eq!(
+            (sampler.typical_p, sampler.top_n_sigma, sampler.mirostat),
+            (0.9, 1.5, 2)
+        );
+        assert_eq!(sampler.logit_bias, [(5, -100.0), (7, 2.5)]);
+        assert_eq!(
+            (sampler.dry_multiplier, sampler.dry_penalty_last_n),
+            (0.5, usize::MAX)
+        );
+        assert_eq!(sampler.dry_breakers, ["\n"]);
+        assert_eq!(sampler.seed, 42);
+        // llama.cpp's form, where false bans a token.
+        let pairs = Json::parse(r#"[[3, false], [4, 1]]"#).unwrap();
+        assert_eq!(
+            logit_bias(&pairs).unwrap(),
+            [(3, f32::NEG_INFINITY), (4, 1.0)]
+        );
+        assert!(logit_bias(&Json::parse(r#"{"x": 1}"#).unwrap()).is_err());
+        let bad = Json::parse(r#"{"prompt": "x", "mirostat": 3}"#).unwrap();
+        assert!(Job::from_json(&bad, Kind::Text, &defaults, None).is_err());
+    }
+
+    #[test]
+    fn a_chat_request_is_read() {
+        let job = job(
+            r#"{"model":"x","messages":[{"role":"system","content":"s"},{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}],
+                "max_tokens":32,"temperature":0,"top_p":0.5,"seed":7,"stop":["END","X"],"stream":true,
+                "frequency_penalty":0.5,"presence_penalty":0.25,
+                "stream_options":{"include_usage":true},"unknown":1}"#,
+            Kind::Chat,
+        )
+        .unwrap();
+        let Input::Chat(messages) = &job.input else {
+            panic!("expected a chat")
+        };
+        assert_eq!(messages[0], Message::new(Role::System, "s"));
+        assert_eq!(messages[1], Message::new(Role::User, "ab"));
+        assert_eq!(job.options.max_tokens, 32);
+        assert_eq!(job.options.sampler.temperature, 0.0);
+        assert_eq!(job.options.sampler.top_p, 0.5);
+        assert_eq!(job.options.sampler.seed, 7);
+        assert_eq!(job.options.sampler.frequency_penalty, 0.5);
+        assert_eq!(job.options.sampler.presence_penalty, 0.25);
+        assert_eq!(job.options.stop, ["END", "X"]);
+        assert!(job.stream && job.include_usage);
+    }
+
+    #[test]
+    fn probabilities_are_asked_for_in_each_endpoints_way() {
+        let asked = |body: &str, kind: Kind| job(body, kind).map(|job| job.options.probabilities);
+        let chat = |fields: &str| {
+            let body = format!(r#"{{"messages": [{{"role": "user", "content": "x"}}]{fields}}}"#);
+            asked(&body, Kind::Chat)
+        };
+        assert_eq!(chat(""), Ok(None));
+        assert_eq!(chat(r#", "logprobs": false, "top_logprobs": 3"#), Ok(None));
+        assert_eq!(chat(r#", "logprobs": true"#), Ok(Some(0)));
+        assert_eq!(
+            chat(r#", "logprobs": true, "top_logprobs": 5"#),
+            Ok(Some(5))
+        );
+        assert!(chat(r#", "logprobs": true, "top_logprobs": 5000"#).is_err());
+        assert_eq!(chat(r#", "n_probs": 4"#), Ok(Some(4)));
+        let text = |fields: &str| asked(&format!(r#"{{"prompt": "x"{fields}}}"#), Kind::Text);
+        assert_eq!(text(""), Ok(None));
+        assert_eq!(text(r#", "logprobs": null"#), Ok(None));
+        assert_eq!(text(r#", "logprobs": 2"#), Ok(Some(2)));
+        assert_eq!(text(r#", "logprobs": 0"#), Ok(Some(0)));
+        assert!(text(r#", "logprobs": -1"#).is_err());
+        let echo = job(r#"{"prompt": "x", "echo": true}"#, Kind::Text).unwrap();
+        assert!(echo.echo);
+    }
+
+    #[test]
+    fn defaults_apply_to_missing_fields() {
+        let job = job(
+            r#"{"prompt":"Once","stop":"\n","max_completion_tokens":5}"#,
+            Kind::Text,
+        )
+        .unwrap();
+        let Input::Text(prompt) = &job.input else {
+            panic!("expected text")
+        };
+        assert_eq!(prompt, "Once");
+        assert_eq!(job.options.stop, ["\n"]);
+        assert_eq!(job.options.max_tokens, 5);
+        assert_eq!(job.options.sampler.top_k, SamplerConfig::default().top_k);
+        assert!(!job.stream && !job.include_usage);
+    }
+
+    #[test]
+    fn bad_requests_explain_themselves() {
+        assert!(job(r#"{}"#, Kind::Chat).unwrap_err().contains("messages"));
+        assert!(job(r#"{"messages":[]}"#, Kind::Chat).is_err());
+        assert!(
+            job(r#"{"messages":[{"content":"x"}]}"#, Kind::Chat)
+                .unwrap_err()
+                .contains("role")
+        );
+        assert!(
+            job(
+                r#"{"messages":[{"role":"tool","content":"x"}]}"#,
+                Kind::Chat
+            )
+            .unwrap_err()
+            .contains("tool")
+        );
+        assert!(
+            job(
+                r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#,
+                Kind::Chat
+            )
+            .is_err()
+        );
+        assert!(job(r#"{"prompt":7}"#, Kind::Text).is_err());
+        assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
+    }
+}

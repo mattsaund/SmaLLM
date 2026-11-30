@@ -124,14 +124,20 @@ SmaLLM/
 │   │   ├── forward/inkling.rs  Inkling 2: depth attention, its loop, relative bias
 │   │   └── tests.rs         the forward pass against a slow oracle
 │   ├── sampler.rs           picks the next token
+│   ├── sampler/dry.rs       the penalty on repeated sequences
 │   ├── chat.rs              chat formats
 │   ├── generate.rs          the generation loop
 │   ├── testing.rs           synthetic models for unit tests
 │   └── bin/smallm/          the command line program
 │       ├── main.rs          command dispatch and help
 │       ├── args.rs          option parsing
-│       ├── commands/        run, serve, embed, pull, info, bench, config, uninstall
-│       ├── server/          HTTP and the OpenAI-compatible API
+│       ├── commands/        run, serve, embed, pull, info, bench, perplexity, config,
+│       │                    uninstall
+│       ├── server/          the OpenAI-compatible API
+│       │   ├── http.rs      reads HTTP requests and writes responses
+│       │   ├── api.rs       the endpoints
+│       │   ├── request.rs   what a completion request asks for
+│       │   └── response.rs  the responses to one
 │       ├── models.rs        where downloaded models live
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads
@@ -186,7 +192,7 @@ engine and explains the design choices.
 | support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml |
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
 | add a chat format | `Template` in `chat.rs`: detection, rendering and a test. If the format can switch thinking, `Format` and `Thinking` there too |
-| add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`server/api.rs`) |
+| add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`server/request.rs`) |
 | follow another JSON schema keyword | `Converter` in `grammar/schema.rs`, with a case in `grammar/tests.rs` |
 | add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
 | add a command | a file in `src/bin/smallm/commands/` and a line in `main.rs` |

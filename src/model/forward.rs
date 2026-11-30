@@ -64,7 +64,7 @@ use super::recurrent::{self, RecurrentState};
 use super::rwkv::{self, RwkvScratch};
 use super::weights::{
     AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights,
-    PerLayerInputs, PerLayerWeights, Plain,
+    PerLayerInputs, PerLayerWeights, Plain, Weights,
 };
 use inkling::{Buffers, InklingScratch};
 use mamba::MambaScratch;
@@ -84,6 +84,13 @@ const DEFAULT_BATCH: usize = 64;
 /// multiply to fill the prompt route's tiles. On x86, 128 read prompts 21
 /// to 51 percent faster than 32 for 13 to 44 MB more scratch memory.
 const DEFAULT_BATCH_EXPERTS: usize = 128;
+
+/// Rows of logits computed together when every token's are wanted. Each is
+/// a float per vocabulary entry, half a megabyte for the larger ones.
+const LOGIT_ROWS: usize = 8;
+
+/// Receives the logits after each token: the token's number and the scores.
+type Each<'e> = &'e mut dyn FnMut(usize, &[f32]);
 
 /// Attention over fewer multiply-adds than this runs on the calling thread.
 const INLINE_ATTENTION_WORK: usize = 64 * 1024;
@@ -591,6 +598,9 @@ pub struct Session {
     scratch: Scratch,
     /// Logits for the token after the last evaluated one.
     logits: Vec<f32>,
+    /// Logits of several tokens, for [`eval_each`](Self::eval_each). Empty
+    /// until it is used.
+    logit_rows: Vec<f32>,
     /// The tokens in the context, in order.
     tokens: Vec<u32>,
     /// Where the context may be cut back to without reading tokens again,
@@ -820,6 +830,7 @@ impl Session {
             state_end,
             scratch,
             logits,
+            logit_rows: Vec::new(),
             tokens: Vec::new(),
             anchor: None,
             prompting: false,
@@ -945,7 +956,7 @@ impl Session {
         }
         let replay = self.tokens[resume..len].to_vec();
         self.tokens.truncate(resume);
-        self.run(&replay, false);
+        self.run(&replay, false, None);
     }
 
     /// Removes tokens `keep..keep + discard` from the context and moves the
@@ -984,7 +995,7 @@ impl Session {
             let mut rest = self.tokens[..keep].to_vec();
             rest.extend_from_slice(&self.tokens[keep + discard..]);
             self.clear();
-            self.run(&rest, false);
+            self.run(&rest, false, None);
             return;
         }
         // The anchor moves down with the tokens that follow the gap.
@@ -1005,9 +1016,26 @@ impl Session {
     /// Appends `tokens` to the context and computes the logits for the
     /// token after them.
     pub fn eval(&mut self, tokens: &[u32]) -> Result<()> {
-        if tokens.is_empty() {
-            return Ok(());
+        self.check(tokens)?;
+        if !tokens.is_empty() {
+            self.run(tokens, true, None);
         }
+        Ok(())
+    }
+
+    /// Like [`eval`](Self::eval), and calls `each` with the logits after
+    /// every one of `tokens`, in order: the token's index and the scores of
+    /// what could follow it.
+    pub fn eval_each(&mut self, tokens: &[u32], mut each: impl FnMut(usize, &[f32])) -> Result<()> {
+        self.check(tokens)?;
+        if !tokens.is_empty() {
+            self.run(tokens, true, Some(&mut each));
+        }
+        Ok(())
+    }
+
+    /// Whether `tokens` can be appended to the context.
+    fn check(&self, tokens: &[u32]) -> Result<()> {
         let needed = self.tokens.len() + tokens.len();
         if needed > self.n_ctx {
             return Err(Error::ContextFull {
@@ -1021,28 +1049,38 @@ impl Session {
                 "token id {bad} is outside the vocabulary of {n_vocab}"
             )));
         }
-        self.run(tokens, true);
         Ok(())
     }
 
-    /// Evaluates `tokens` in batches. Only the last batch computes logits,
-    /// and only when `want_logits` is set.
-    fn run(&mut self, tokens: &[u32], want_logits: bool) {
+    /// Evaluates `tokens` in batches. The logits after the last token are
+    /// computed when `want_logits` is set, and those after every token when
+    /// there is an `each` to receive them.
+    fn run(&mut self, tokens: &[u32], want_logits: bool, mut each: Option<Each<'_>>) {
         // A recurrent state is saved just before the last token of a
         // prompt, where a later prompt is likely to go back to (see
         // `recurrent.rs`). Single generated tokens are not worth a copy.
         let held = usize::from(tokens.len() > 1 && !self.recurrent.is_empty());
         let (head, last) = tokens.split_at(tokens.len() - held);
-        let mut batches = head.chunks(self.batch).peekable();
-        while let Some(batch) = batches.next() {
-            let final_batch = held == 0 && batches.peek().is_none();
-            self.forward(batch, want_logits && final_batch);
+        let mut done = 0;
+        while done < tokens.len() {
+            if done == head.len() {
+                self.recurrent.save();
+            }
+            let batch = match head.len() - done.min(head.len()) {
+                0 => last,
+                left => &head[done..done + left.min(self.batch)],
+            };
+            let final_batch = done + batch.len() == tokens.len();
+            match &mut each {
+                // The numbers of the tokens are those of the whole call.
+                Some(each) => {
+                    let mut numbered = |index: usize, logits: &[f32]| each(done + index, logits);
+                    self.forward(batch, true, Some(&mut numbered));
+                }
+                None => self.forward(batch, want_logits && final_batch, None),
+            }
             self.release_cache();
-        }
-        if held == 1 {
-            self.recurrent.save();
-            self.forward(last, want_logits);
-            self.release_cache();
+            done += batch.len();
         }
     }
 
@@ -1052,8 +1090,9 @@ impl Session {
         self.recurrent.saved()
     }
 
-    /// Runs one batch through the model.
-    fn forward(&mut self, tokens: &[u32], want_logits: bool) {
+    /// Runs one batch through the model, for the logits after its last token
+    /// or for those after every token.
+    fn forward(&mut self, tokens: &[u32], want_logits: bool, each: Option<Each<'_>>) {
         let Session {
             model,
             kernels,
@@ -1065,6 +1104,7 @@ impl Session {
             state_end,
             scratch,
             logits,
+            logit_rows,
             tokens: history,
             profile,
             ..
@@ -1101,6 +1141,12 @@ impl Session {
         } = scratch;
 
         let count = tokens.len();
+        // The rows whose logits are wanted are the last ones of the batch.
+        let wanted = match (&each, want_logits) {
+            (Some(_), _) => 0..count,
+            (None, true) => count - 1..count,
+            (None, false) => count..count,
+        };
         let first_position = kv.len();
         let (d, eps) = (config.n_embd, config.norm_eps);
 
@@ -1120,6 +1166,7 @@ impl Session {
         let mut pass = Pass {
             engine: Engine { kernels, pool, map },
             config,
+            weights,
             rope,
             kv,
             conv,
@@ -1141,7 +1188,7 @@ impl Session {
                 experts: &mut *experts,
                 inkling: inkling_scratch,
             };
-            pass.inkling(inkling, x, &mut buffers, want_logits);
+            pass.inkling(inkling, x, &mut buffers, wanted.clone());
         }
 
         let state_end = *state_end;
@@ -1151,10 +1198,8 @@ impl Session {
             // that block still stores its state for every token.
             let active = if index + 1 < state_end {
                 0..count
-            } else if want_logits {
-                count - 1..count
             } else {
-                count..count
+                wanted.clone()
             };
             let keeps_state =
                 spec.owns_kv() || spec.mixer == Mixer::ShortConv || pass.recurrent.has(index);
@@ -1268,27 +1313,23 @@ impl Session {
         pass.recurrent.advance(first_position + count);
         history.extend_from_slice(tokens);
 
-        if want_logits {
-            let last = &x[(count - 1) * d..count * d];
-            let normalized = &mut h[..d];
-            let bias = weights.output_norm_bias.as_deref();
-            norm(kernels, last, &weights.output_norm, bias, eps, normalized);
-            pass.multiply(
-                normalized,
-                d,
-                &mut [Target::new(&weights.output, &mut logits[..])],
-            );
-            if config.logit_scale != 1.0 {
-                let scale = 1.0 / config.logit_scale;
-                logits.iter_mut().for_each(|logit| *logit *= scale);
+        match each {
+            None if want_logits => pass.logits(x, h, wanted, logits),
+            None => {}
+            Some(each) => {
+                let n_vocab = config.n_vocab;
+                logit_rows.resize(LOGIT_ROWS * n_vocab, 0.0);
+                for start in wanted.step_by(LOGIT_ROWS) {
+                    let rows = start..(start + LOGIT_ROWS).min(count);
+                    let out = &mut logit_rows[..rows.len() * n_vocab];
+                    pass.logits(x, h, rows.clone(), out);
+                    for (row, scores) in rows.zip(out.chunks_exact(n_vocab)) {
+                        each(row, scores);
+                    }
+                }
+                let last = (count - 1) % LOGIT_ROWS * n_vocab;
+                logits.copy_from_slice(&logit_rows[last..last + n_vocab]);
             }
-            if config.logit_softcap > 0.0 {
-                let cap = config.logit_softcap;
-                logits
-                    .iter_mut()
-                    .for_each(|logit| *logit = cap * (*logit / cap).tanh());
-            }
-            pass.lap(Phase::Logits);
         }
     }
 }
@@ -1297,6 +1338,7 @@ impl Session {
 pub(super) struct Pass<'a> {
     pub(super) engine: Engine<'a>,
     pub(super) config: &'a Config,
+    weights: &'a Weights,
     rope: &'a RopeTables,
     kv: &'a mut KvCache,
     conv: &'a mut ConvState,
@@ -1327,6 +1369,34 @@ impl Pass<'_> {
 
     pub(super) fn multiply(&mut self, x: &[f32], cols: usize, targets: &mut [Target<'_>]) {
         self.engine.multiply(self.acts, x, cols, targets);
+    }
+
+    /// Writes the logits of `rows` of the hidden state `x` to `out`. `h` is
+    /// scratch.
+    fn logits(&mut self, x: &[f32], h: &mut [f32], rows: Range<usize>, out: &mut [f32]) {
+        let (config, weights, kernels) = (self.config, self.weights, self.engine.kernels);
+        let (d, eps) = (config.n_embd, config.norm_eps);
+        let normalized = &mut h[..rows.len() * d];
+        let bias = weights.output_norm_bias.as_deref();
+        let inputs = x[rows.start * d..rows.end * d].chunks_exact(d);
+        for (row, normalized) in inputs.zip(normalized.chunks_exact_mut(d)) {
+            norm(kernels, row, &weights.output_norm, bias, eps, normalized);
+        }
+        self.multiply(
+            normalized,
+            d,
+            &mut [Target::new(&weights.output, &mut *out)],
+        );
+        if config.logit_scale != 1.0 {
+            let scale = 1.0 / config.logit_scale;
+            out.iter_mut().for_each(|logit| *logit *= scale);
+        }
+        if config.logit_softcap > 0.0 {
+            let cap = config.logit_softcap;
+            out.iter_mut()
+                .for_each(|logit| *logit = cap * (*logit / cap).tanh());
+        }
+        self.lap(Phase::Logits);
     }
 
     /// Multiplies the input rows of `h` by the `kept` targets, whose results

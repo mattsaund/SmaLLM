@@ -91,10 +91,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         sampler: sampler_config(&args, model)?,
         stop: args.all("stop"),
         show_special: args.has("show-special"),
-        reasoning: false,
         overflow,
         keep,
         grammar,
+        ..Options::default()
     };
     if verbose {
         eprintln!(
