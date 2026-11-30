@@ -11,7 +11,7 @@ use super::*;
 use crate::error::Error;
 use crate::kernels::{self, Kernels};
 use crate::tensor::TensorType;
-use crate::testing::TinyModel;
+use crate::testing::{Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
 const ARCHS: [&str; 22] = [
@@ -1447,6 +1447,149 @@ fn batching_and_threads_do_not_change_the_result() {
         assert_eq!(session.logits(), expected);
         assert_eq!(session.tokens(), PROMPT);
     }
+}
+
+/// Random tokens of a vocabulary of 40.
+fn random_tokens(rng: &mut Rng, n: usize) -> Vec<u32> {
+    (0..n).map(|_| (rng.next() % 40) as u32).collect()
+}
+
+/// Layers that attend over a window free what falls behind it, once a
+/// session says where its answers start. Nothing else may change: prompts,
+/// answers and cut-backs of any kind give the logits of a session that keeps
+/// its whole cache, up to the rounding of tokens that are read again.
+#[test]
+fn windowed_models_free_their_cache_without_changing_anything() {
+    for (arch, window) in [
+        ("gemma2", 3),
+        ("gemma2", 40),
+        ("gemma4", 3),
+        ("gpt-oss", 3),
+        ("gpt-oss", 64),
+        ("lfm3", 3),
+    ] {
+        let spec = TinyModel {
+            window,
+            ..TinyModel::new(arch, TensorType::F32)
+        };
+        let model = load(&spec);
+        let mut saved = 0;
+        for seed in 1..=4 {
+            let mut rng = Rng(seed * 7919 + 13);
+            let mut free = session(&model, 1, 32, None);
+            let mut whole = session(&model, 1, 32, None);
+            for step in 0..24 {
+                let len = free.tokens().len();
+                match rng.next() % 10 {
+                    // A prompt that keeps a random part of the context.
+                    0..=4 => {
+                        // Often most of a long context, sometimes little.
+                        let keep = (rng.next() as usize) % (len + 1);
+                        let keep = if rng.next() % 3 == 0 { keep } else { len };
+                        let added = 1 + (rng.next() as usize) % 500;
+                        let tokens = random_tokens(&mut rng, added.min(1800 - keep.min(1799)));
+                        free.truncate(keep);
+                        whole.truncate(keep);
+                        free.start_prompt();
+                        free.eval(&tokens).unwrap();
+                        free.start_answer();
+                        whole.eval(&tokens).unwrap();
+                    }
+                    // An answer, a token at a time.
+                    5..=8 => {
+                        for token in random_tokens(&mut rng, 1 + step % 25) {
+                            if free.tokens().len() >= 1900 {
+                                break;
+                            }
+                            free.eval(&[token]).unwrap();
+                            whole.eval(&[token]).unwrap();
+                        }
+                    }
+                    // A cut-back to anywhere, then one more token.
+                    _ => {
+                        if len == 0 {
+                            continue;
+                        }
+                        let keep = (rng.next() as usize) % len;
+                        free.truncate(keep);
+                        whole.truncate(keep);
+                        free.eval(&[7]).unwrap();
+                        whole.eval(&[7]).unwrap();
+                    }
+                }
+                assert_eq!(free.tokens(), whole.tokens());
+                let expected: Vec<f64> = whole.logits().iter().map(|v| *v as f64).collect();
+                let error = relative_error(free.logits(), &expected);
+                assert!(
+                    error < 1e-3,
+                    "{arch} window {window} seed {seed} step {step}: {error}"
+                );
+                saved = saved.max(whole.cache_bytes().saturating_sub(free.cache_bytes()));
+            }
+        }
+        assert!(
+            saved > 0,
+            "{arch} window {window}: nothing was freed in any step"
+        );
+    }
+}
+
+/// Context shifts of models with windows. Where the window's data is still
+/// there the result is that of a cache kept whole. Where it is not, the
+/// tokens that stay are read again, as if they had never been with the
+/// removed ones.
+#[test]
+fn windowed_models_shift_their_context() {
+    let spec = TinyModel {
+        window: 3,
+        ..TinyModel::new("gemma2", TensorType::F32)
+    };
+    let model = load(&spec);
+    let mut rng = Rng(99);
+    let prompt = random_tokens(&mut rng, 1000);
+
+    // Nothing the window needs was freed: the shift is the same as with a
+    // whole cache.
+    let mut free = session(&model, 1, 32, None);
+    let mut whole = session(&model, 1, 32, None);
+    free.start_prompt();
+    free.eval(&prompt).unwrap();
+    free.start_answer();
+    whole.eval(&prompt).unwrap();
+    free.shift(50, 400);
+    whole.shift(50, 400);
+    assert_eq!(free.tokens(), whole.tokens());
+    for token in random_tokens(&mut rng, 20) {
+        free.eval(&[token]).unwrap();
+        whole.eval(&[token]).unwrap();
+    }
+    let expected: Vec<f64> = whole.logits().iter().map(|v| *v as f64).collect();
+    assert!(relative_error(free.logits(), &expected) < 1e-3);
+    assert!(free.cache_bytes() < whole.cache_bytes());
+
+    // A window as wide as the kept start needs more than was kept: the
+    // shift reads the kept tokens again.
+    let spec = TinyModel {
+        window: 300,
+        ..TinyModel::new("gemma2", TensorType::F32)
+    };
+    let model = load(&spec);
+    let prompt = random_tokens(&mut rng, 1400);
+    let mut free = session(&model, 1, 32, None);
+    free.start_prompt();
+    free.eval(&prompt).unwrap();
+    free.start_answer();
+    free.shift(800, 500);
+    let kept: Vec<u32> = [&prompt[..800], &prompt[1300..]].concat();
+    assert_eq!(free.tokens(), kept);
+    let mut fresh = session(&model, 1, 32, None);
+    fresh.eval(&kept).unwrap();
+    for token in [5, 9, 30] {
+        free.eval(&[token]).unwrap();
+        fresh.eval(&[token]).unwrap();
+    }
+    let expected: Vec<f64> = fresh.logits().iter().map(|v| *v as f64).collect();
+    assert!(relative_error(free.logits(), &expected) < 1e-3);
 }
 
 #[test]

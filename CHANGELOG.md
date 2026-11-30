@@ -3,6 +3,17 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## Unreleased
+
+- **Layers with a sliding window free their cache.** Models that attend
+  over a window (Gemma 2, 3 and 4, Nemotron, gpt-oss, LFM2 and LFM3,
+  Inkling) keep what the window and the answer being written need, and give
+  back the rest in chunks of 256 positions. With a 3,964-token context,
+  Gemma 3 270M holds 38 MB instead of 84 MB of anonymous memory. A new
+  answer continues as before. A context cut back to before the answer reads
+  its tokens again. `Session::start_prompt` and `Session::start_answer` say
+  where those are, and without them nothing is freed.
+
 ## 0.4.0 - 2026-11-25
 
 - **Faster on ARM chips with the dot product extension** (Cortex-A55, A76

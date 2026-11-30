@@ -593,8 +593,39 @@ pub struct Session {
     logits: Vec<f32>,
     /// The tokens in the context, in order.
     tokens: Vec<u32>,
+    /// Where the context may be cut back to without reading tokens again,
+    /// for models that free parts of their cache: positions from here on.
+    /// Absent until [`start_answer`](Self::start_answer) is called, and then
+    /// nothing is freed.
+    anchor: Option<usize>,
+    /// Set while a prompt is read, when its positions are not yet an anchor.
+    prompting: bool,
     /// Stage timings, when profiling is on.
     profile: Option<Profile>,
+}
+
+/// How far back each layer of the key/value cache reaches, one entry per
+/// cached layer: zero for all of the context, otherwise the widest window of
+/// the layers that read it. A cache read by a layer without a window is kept
+/// in full. Inkling has a cache slot for each pass of its loop.
+fn cache_windows(config: &Config) -> Vec<usize> {
+    if let Some(inkling) = &config.inkling {
+        return (0..inkling.slots(config.n_layer))
+            .map(|slot| config.layers[inkling.layer_of_slot(config.n_layer, slot)].window)
+            .collect();
+    }
+    (0..config.n_layer)
+        .map(|owner| {
+            let readers = config.layers.iter().enumerate().filter(|(index, layer)| {
+                layer.kv_source == Some(owner) || (*index == owner && layer.owns_kv())
+            });
+            let widths: Vec<usize> = readers.map(|(_, layer)| layer.window).collect();
+            match widths.contains(&0) {
+                true => 0,
+                false => widths.into_iter().max().unwrap_or(0),
+            }
+        })
+        .collect()
 }
 
 impl Session {
@@ -775,12 +806,13 @@ impl Session {
             })
             .map_or(0, |index| index + 1);
         let logits = vec![0.0; c.n_vocab];
+        let windows = cache_windows(c);
         Ok(Session {
             model,
             kernels,
             pool,
             batch_pool,
-            kv: KvCache::new(&shapes, config.cache, kernels),
+            kv: KvCache::new(&shapes, config.cache, kernels).with_windows(windows),
             conv,
             recurrent,
             n_ctx,
@@ -789,6 +821,8 @@ impl Session {
             scratch,
             logits,
             tokens: Vec::new(),
+            anchor: None,
+            prompting: false,
             profile: None,
         })
     }
@@ -850,12 +884,46 @@ impl Session {
         &self.logits
     }
 
+    /// Says that the tokens evaluated next are a prompt, up to the next
+    /// call of [`start_answer`](Self::start_answer). Layers that attend over
+    /// a window may then drop what the window leaves behind while it is
+    /// read, since a later cut-back inside a prompt still re-reads tokens.
+    pub fn start_prompt(&mut self) {
+        self.prompting = true;
+    }
+
+    /// Says that an answer starts at the end of the context. Layers that
+    /// attend over a window keep what a cut-back to here needs, and may drop
+    /// the rest. A cut-back before this point reads the tokens again from
+    /// the start.
+    ///
+    /// Only sessions that call this and [`start_prompt`](Self::start_prompt)
+    /// save memory that way, as the generation loop does. Others keep all of
+    /// the cache.
+    pub fn start_answer(&mut self) {
+        self.prompting = false;
+        self.anchor = Some(self.tokens.len());
+        self.release_cache();
+    }
+
+    /// Frees what the cache no longer needs for cut-backs.
+    fn release_cache(&mut self) {
+        // While a prompt is read, the anchor is wherever it has got to.
+        match (self.prompting, self.anchor) {
+            (true, _) => self.kv.release(self.kv.len()),
+            (false, Some(anchor)) => self.kv.release(anchor),
+            (false, None) => {}
+        }
+    }
+
     /// Removes every token from position `len` on. The logits are stale
     /// until the next [`eval`](Self::eval).
     ///
     /// A model with convolution or recurrent blocks may have to read tokens
     /// before `len` again to rebuild their state (see `conv.rs` and
-    /// `recurrent.rs`).
+    /// `recurrent.rs`). So may one that attends over a window, when what
+    /// the window at `len` needs was freed (see [`start_answer`]
+    /// (Self::start_answer)).
     pub fn truncate(&mut self, len: usize) {
         if len >= self.tokens.len() {
             return;
@@ -864,13 +932,17 @@ impl Session {
         // stays where it is when asked for its own position, so this ends.
         let mut resume = len;
         loop {
-            let next = self.recurrent.rewind(self.conv.rewind(resume));
+            let held = self.kv.rewind(resume);
+            let next = self.recurrent.rewind(self.conv.rewind(held));
             if next == resume {
                 break;
             }
             resume = next;
         }
         self.kv.truncate(resume);
+        if self.anchor.is_some_and(|anchor| resume < anchor) {
+            self.anchor = None;
+        }
         let replay = self.tokens[resume..len].to_vec();
         self.tokens.truncate(resume);
         self.run(&replay, false);
@@ -898,13 +970,27 @@ impl Session {
         let config = model.config();
         let rope = &self.scratch.rope;
         let back = rope.back(discard);
-        self.kv.shift(keep, discard, |layer, key| {
+        let moved = self.kv.shift(keep, discard, |layer, key| {
             // Inkling's loop has more cache slots than layers, and none of
             // them rotates.
             let dims = config.layers.get(layer).map_or(0, |spec| spec.rope_dims);
             if dims > 0 {
                 rotate(&mut key[..dims], &back[rope.of_layer[layer]], config.rope);
             }
+        });
+        if !moved {
+            // A layer that attends over a window no longer holds what it
+            // would need. Read the remaining tokens again.
+            let mut rest = self.tokens[..keep].to_vec();
+            rest.extend_from_slice(&self.tokens[keep + discard..]);
+            self.clear();
+            self.run(&rest, false);
+            return;
+        }
+        // The anchor moves down with the tokens that follow the gap.
+        self.anchor = self.anchor.map(|anchor| match anchor {
+            anchor if anchor >= keep + discard => anchor - discard,
+            anchor => anchor.min(keep),
         });
         self.conv.shift(keep, discard);
         self.recurrent.shift(keep, discard);
@@ -951,10 +1037,12 @@ impl Session {
         while let Some(batch) = batches.next() {
             let final_batch = held == 0 && batches.peek().is_none();
             self.forward(batch, want_logits && final_batch);
+            self.release_cache();
         }
         if held == 1 {
             self.recurrent.save();
             self.forward(last, want_logits);
+            self.release_cache();
         }
     }
 

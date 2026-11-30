@@ -135,10 +135,12 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [ ] Speculative decoding: a small draft model, EAGLE3, and prompt lookup.
 - [ ] Saving a session's context to a file and loading it again.
 - [ ] An 8-bit and a 4-bit key/value cache, for long contexts. High value on boards.
-- [ ] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, Inkling),
-      as llama.cpp does. High value on boards: Gemma 4 and Nemotron 3.5 Bolt keep 512-position windows in 35 of
-      their 42 layers, and 40 of Inkling 2 Mini's 48 cache slots look back 1,024 positions. Inkling keeps 4 KB per
-      position and slot today, 805 MB at 4,096 tokens.
+- [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
+      Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the
+      point where the answer starts. On Gemma 3 270M, 84 MB became 38 MB at 3,964 tokens. High value on boards:
+      Gemma 4 and Nemotron 3.5 Bolt keep 512-position windows in 35 of their 42 layers, and 40 of Inkling 2 Mini's
+      48 cache slots look back 1,024 positions (4 KB per position and slot).
+- [ ] Inkling's cache freeing checked on the real model. It has only synthetic tests.
 - [x] Saved convolution states capped at 16 MB together, the oldest dropped first. Inkling 2 Mini's are 3.8 MB each
       and grew to 61 MB at 4,096 tokens. It keeps four now, LFM2 dozens.
 - [x] Sampling defaults from the model file (`general.sampling.*`: temperature, top-k, top-p, min-p, repetition

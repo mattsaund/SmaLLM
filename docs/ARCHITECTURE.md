@@ -362,6 +362,18 @@ twenty of Gemma 4 do, and convolution layers cost nothing per position. A
 conversation can be rolled back to any earlier position, which is how a
 chat that shares its beginning with the last one skips the shared part.
 
+Layers that attend over a window (Gemma 2, 3 and 4, gpt-oss, LFM2, Inkling)
+free the chunks that fall behind it. How far back a chunk may still be
+needed depends on the conversation, so the generation loop tells the
+session: while a prompt is read, only the window counts, and from the point
+where an answer starts, so does everything after that point, since the next
+turn goes back to it. The first 256 positions always stay, so that a short
+system prompt is found again. A cut-back to where data was freed reads the
+tokens again from the start, as a recurrent model does. Shifting a full
+context checks that the windows at the new length are held, and otherwise
+also reads the remaining tokens again. A cache read by several layers keeps
+what the widest of their windows needs.
+
 DeepSeek V2 and V3 attend through a latent. Each position keeps one small
 latent vector and one rotary key that every head shares: 576 floats per
 layer in DeepSeek V2 Lite, where its heads' keys and values would take

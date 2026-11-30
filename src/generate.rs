@@ -347,7 +347,9 @@ pub fn run_tokens_with(
         .count();
     let reused = shared.min(prompt.len() - 1);
     session.truncate(reused);
+    session.start_prompt();
     session.eval(&prompt[reused..])?;
+    session.start_answer();
     let prompt_time = start.elapsed();
 
     let start = Instant::now();

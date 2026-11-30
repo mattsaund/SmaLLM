@@ -192,7 +192,9 @@ fn memory_in_use() -> Option<Memory> {
 fn profile(session: &mut Session, prompt: &[u32], n_gen: usize) -> Result<(), String> {
     session.clear();
     session.set_profiling(true);
+    session.start_prompt();
     session.eval(prompt).map_err(|error| error.to_string())?;
+    session.start_answer();
     if let Some(profile) = session.profile() {
         print_profile("reading the prompt", &profile, prompt.len());
     }
@@ -233,7 +235,10 @@ fn print_profile(what: &str, profile: &smallm::model::Profile, tokens: usize) {
 fn measure(session: &mut Session, prompt: &[u32], n_gen: usize) -> Result<Run, String> {
     session.clear();
     let start = Instant::now();
+    // As the generation loop does, so that the memory shown is what it uses.
+    session.start_prompt();
     session.eval(prompt).map_err(|error| error.to_string())?;
+    session.start_answer();
     let prompt_time = start.elapsed().as_secs_f64();
 
     let start = Instant::now();

@@ -26,6 +26,12 @@ use crate::tensor::f16::f16_to_f32;
 /// Positions held by one chunk.
 pub const CHUNK_POSITIONS: usize = 256;
 
+/// Positions at the start of the context that a layer with a window always
+/// keeps, so that a short prompt prefix, such as a system prompt, is still
+/// in the cache when a later prompt starts with it. A whole number of
+/// chunks.
+pub const HEAD_POSITIONS: usize = CHUNK_POSITIONS;
+
 /// What the cache stores keys and values as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheType {
@@ -75,6 +81,35 @@ impl Chunk {
         match self {
             Chunk::F32(values) => values.len() * size_of::<f32>(),
             Chunk::F16(values) => values.len() * size_of::<u16>(),
+        }
+    }
+
+    /// Gives back the chunk's memory. What it held is gone, and it holds
+    /// nothing until [`Chunk::ensure`] makes room again.
+    fn free(&mut self) {
+        match self {
+            Chunk::F32(values) => *values = Box::default(),
+            Chunk::F16(values) => *values = Box::default(),
+        }
+    }
+
+    /// Makes room for `len` elements if the chunk was freed. What they hold
+    /// is not defined: the caller writes them.
+    fn ensure(&mut self, len: usize) {
+        let allocate = match self {
+            Chunk::F32(values) => values.is_empty(),
+            Chunk::F16(values) => values.is_empty(),
+        };
+        if allocate && len > 0 {
+            *self = Chunk::new(self.ty(), len);
+        }
+    }
+
+    /// The type the chunk stores.
+    fn ty(&self) -> CacheType {
+        match self {
+            Chunk::F32(_) => CacheType::F32,
+            Chunk::F16(_) => CacheType::F16,
         }
     }
 
@@ -141,6 +176,13 @@ pub struct KvCache {
     value_dims: Vec<usize>,
     /// Positions that hold valid data.
     len: usize,
+    /// How far back each layer's attention reaches, the current position
+    /// included, per layer. Zero: to the start of the context.
+    windows: Vec<usize>,
+    /// For each layer with a window, the positions it still holds, as ranges
+    /// in order that never touch. Layers without a window hold `0..len`,
+    /// and have no entry.
+    valid: Vec<Vec<Range<usize>>>,
     ty: CacheType,
     /// Rounds keys and values to 16-bit floats.
     kernels: &'static Kernels,
@@ -176,9 +218,21 @@ impl KvCache {
             head_dims,
             value_dims,
             len: 0,
+            windows: vec![0; shapes.len()],
+            valid: vec![Vec::new(); shapes.len()],
             ty,
             kernels,
         }
+    }
+
+    /// Limits how far back each layer's attention reaches: `windows[i]`
+    /// positions, the current one included, or all of them when zero. The
+    /// keys and values a layer with a window no longer needs can then be
+    /// freed with [`release`](Self::release).
+    pub fn with_windows(mut self, windows: Vec<usize>) -> KvCache {
+        assert_eq!(windows.len(), self.layers.len());
+        self.windows = windows;
+        self
     }
 
     /// Positions that hold valid data.
@@ -215,6 +269,16 @@ impl KvCache {
                 .iter()
                 .all(|head| head.keys.len() * CHUNK_POSITIONS >= len)
         );
+        // The new positions follow the last range that is held, or start a
+        // range of their own behind a gap.
+        for (valid, &window) in self.valid.iter_mut().zip(&self.windows) {
+            if window > 0 && len > self.len {
+                match valid.last_mut() {
+                    Some(last) if last.end == self.len => last.end = len,
+                    _ => valid.push(self.len..len),
+                }
+            }
+        }
         self.len = len;
     }
 
@@ -230,21 +294,83 @@ impl KvCache {
             head.keys.truncate(chunks);
             head.values.truncate(chunks);
         }
+        for (valid, &window) in self.valid.iter_mut().zip(&self.windows) {
+            if window > 0 {
+                keep_only(valid, 0..len);
+            }
+        }
+    }
+
+    /// Frees what layers with a window will not read again, for a context
+    /// that may still be cut back to any position from `anchor` on. Chunks
+    /// go as a whole, and the first [`HEAD_POSITIONS`] stay. The data a cut
+    /// back to an earlier position needs is gone, and [`rewind`](Self::rewind)
+    /// says so.
+    pub fn release(&mut self, anchor: usize) {
+        let anchor = anchor.min(self.len);
+        let first = HEAD_POSITIONS / CHUNK_POSITIONS;
+        for layer in 0..self.layers.len() {
+            let window = self.windows[layer];
+            if window == 0 {
+                continue;
+            }
+            // Attention at `anchor` reads no position below this one.
+            let needed = (anchor + 1).saturating_sub(window);
+            let limit = needed / CHUNK_POSITIONS;
+            let shape = self.layers[layer];
+            for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
+                for chunk in first..limit.min(head.keys.len()) {
+                    head.keys[chunk].free();
+                    head.values[chunk].free();
+                }
+            }
+            if limit > first {
+                cut_out(
+                    &mut self.valid[layer],
+                    HEAD_POSITIONS..limit * CHUNK_POSITIONS,
+                );
+            }
+        }
+    }
+
+    /// Whether every layer still holds what attention needs at position
+    /// `len`. Returns `len` if so, and zero otherwise: the context has to be
+    /// read again from its start.
+    pub fn rewind(&self, len: usize) -> usize {
+        for (valid, &window) in self.valid.iter().zip(&self.windows) {
+            if window > 0 && !covers(valid, (len + 1).saturating_sub(window)..len) {
+                return 0;
+            }
+        }
+        len
     }
 
     /// Removes positions `keep..keep + discard` and moves the later ones
     /// down to close the gap. `fix_key` is called with each moved key, one
     /// head at a time, so the caller can rotate it to its new position.
+    ///
+    /// Returns false, with nothing changed, when a layer with a window does
+    /// not hold all it would need at the new length. Then the tokens have to
+    /// be read again.
     pub fn shift(
         &mut self,
         keep: usize,
         discard: usize,
         mut fix_key: impl FnMut(usize, &mut [f32]),
-    ) {
+    ) -> bool {
         let len = self.len;
         let discard = discard.min(len.saturating_sub(keep));
         if discard == 0 {
-            return;
+            return true;
+        }
+        let new_len = len - discard;
+        let mut moved = Vec::with_capacity(self.layers.len());
+        for (valid, &window) in self.valid.iter().zip(&self.windows) {
+            let ranges = shifted(valid, keep, discard);
+            if window > 0 && !covers(&ranges, (new_len + 1).saturating_sub(window)..new_len) {
+                return false;
+            }
+            moved.push(ranges);
         }
         let at = |position: usize, dim: usize| {
             (
@@ -253,27 +379,41 @@ impl KvCache {
             )
         };
         let kernels = self.kernels;
+        let whole = 0..len;
         for (layer, shape) in self.layers.iter().enumerate() {
             let (dim, value_dim) = (shape.head_dim, shape.value_dim);
             let (mut row, mut value_row) = (vec![0.0; dim], vec![0.0; value_dim]);
+            let (window, valid) = (self.windows[layer], &self.valid[layer]);
             for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
                 // Moving down in increasing order never overwrites a row
                 // that is still to be moved. A 16-bit key is widened to be
                 // rotated and rounded again. A value comes back exactly.
-                for from in keep + discard..len {
-                    let ((source, start), (target, place)) =
-                        (at(from, dim), at(from - discard, dim));
-                    head.keys[source].get(start, &mut row);
-                    fix_key(layer, &mut row);
-                    head.keys[target].put(place, &row, kernels);
-                    let ((source, start), (target, place)) =
-                        (at(from, value_dim), at(from - discard, value_dim));
-                    head.values[source].get(start, &mut value_row);
-                    head.values[target].put(place, &value_row, kernels);
+                let held: &[Range<usize>] = match window {
+                    0 => std::slice::from_ref(&whole),
+                    _ => valid,
+                };
+                for range in held {
+                    for from in range.start.max(keep + discard)..range.end {
+                        let ((source, start), (target, place)) =
+                            (at(from, dim), at(from - discard, dim));
+                        head.keys[source].get(start, &mut row);
+                        fix_key(layer, &mut row);
+                        // A layer with a window may have freed the chunk the
+                        // row moves to.
+                        head.keys[target].ensure(CHUNK_POSITIONS * dim);
+                        head.keys[target].put(place, &row, kernels);
+                        let ((source, start), (target, place)) =
+                            (at(from, value_dim), at(from - discard, value_dim));
+                        head.values[source].get(start, &mut value_row);
+                        head.values[target].ensure(CHUNK_POSITIONS * value_dim);
+                        head.values[target].put(place, &value_row, kernels);
+                    }
                 }
             }
         }
+        self.valid = moved;
         self.truncate(len - discard);
+        true
     }
 
     /// Stores the key and value of `position` in `layer`. Both hold every
@@ -311,6 +451,10 @@ impl KvCache {
         end: usize,
         mut visit: impl FnMut(usize, Rows<'_>, Rows<'_>),
     ) {
+        debug_assert!(
+            self.windows[layer] == 0 || covers(&self.valid[layer], first..end.min(self.len)),
+            "layer {layer}: positions {first}..{end} were freed"
+        );
         let shape = self.layers[layer];
         let cache = &self.heads[shape.first + head];
         let (dim, value_dim) = (shape.head_dim, shape.value_dim);
@@ -328,6 +472,67 @@ impl KvCache {
             position = run_end;
         }
     }
+}
+
+/// Keeps only the part of `ranges` inside `within`.
+fn keep_only(ranges: &mut Vec<Range<usize>>, within: Range<usize>) {
+    for range in ranges.iter_mut() {
+        range.start = range.start.max(within.start);
+        range.end = range.end.min(within.end);
+    }
+    ranges.retain(|range| range.start < range.end);
+}
+
+/// Removes `cut` from `ranges`, which are sorted.
+fn cut_out(ranges: &mut Vec<Range<usize>>, cut: Range<usize>) {
+    let mut kept = Vec::with_capacity(ranges.len() + 1);
+    for range in ranges.drain(..) {
+        if range.start < cut.start {
+            kept.push(range.start..range.end.min(cut.start));
+        }
+        if range.end > cut.end {
+            kept.push(range.start.max(cut.end)..range.end);
+        }
+    }
+    *ranges = kept;
+}
+
+/// Where `ranges` end up when positions `keep..keep + discard` go and the
+/// later ones move down.
+fn shifted(ranges: &[Range<usize>], keep: usize, discard: usize) -> Vec<Range<usize>> {
+    let mut moved = Vec::with_capacity(ranges.len() + 1);
+    for range in ranges {
+        if range.start < keep {
+            moved.push(range.start..range.end.min(keep));
+        }
+        if range.end > keep + discard {
+            moved.push(range.start.max(keep + discard) - discard..range.end - discard);
+        }
+    }
+    // What was kept before `keep` and what moved to it join up.
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(moved.len());
+    for range in moved {
+        match joined.last_mut() {
+            Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
+/// Whether `ranges`, which are sorted, hold every position of `need`.
+fn covers(ranges: &[Range<usize>], need: Range<usize>) -> bool {
+    let mut at = need.start;
+    for range in ranges {
+        if at >= need.end {
+            break;
+        }
+        if range.start > at {
+            return false;
+        }
+        at = at.max(range.end);
+    }
+    at >= need.end
 }
 
 #[cfg(test)]
@@ -475,6 +680,128 @@ mod tests {
             seen.last(),
             Some(&((positions - 1) as f32, 1.0, (positions - 1) as f32))
         );
+    }
+
+    /// A cache of one head whose layer looks back `window` positions, filled
+    /// with `positions` recognizable rows.
+    fn windowed(window: usize, positions: usize, dim: usize) -> KvCache {
+        let mut cache = exact(&[(1, dim, dim)]).with_windows(vec![window]);
+        cache.reserve(positions);
+        for position in 0..positions {
+            cache.write(
+                0,
+                position,
+                &pattern(0, 0, position, dim, 0.0),
+                &pattern(0, 0, position, dim, 0.5),
+            );
+        }
+        cache.set_len(positions);
+        cache
+    }
+
+    #[test]
+    fn a_window_frees_what_falls_behind_it() {
+        let (dim, window, len) = (2, 300, 2000);
+        let mut cache = windowed(window, len, dim);
+        let full = cache.allocated_bytes();
+        cache.release(len);
+        // The window reaches back to 1701. Whole chunks before it go, and
+        // the first stays: 1 to 5 of 8.
+        assert_eq!(
+            cache.allocated_bytes(),
+            full - 5 * 2 * CHUNK_POSITIONS * dim * 4
+        );
+        // What is left reads back as it was written.
+        let mut seen = 0;
+        cache.for_each_run(0, 0, 1701, len, |first, keys, _| {
+            let keys = floats(keys);
+            assert_eq!(&keys[..dim], pattern(0, 0, first, dim, 0.0));
+            seen += keys.len() / dim;
+        });
+        assert_eq!(seen, len - 1701);
+
+        // Cutting back only works where the window's data is still held: in
+        // the head, or close enough to the end.
+        assert_eq!(cache.rewind(len), len);
+        assert_eq!(cache.rewind(1999), 1999);
+        // At 1835 the window starts at 1536, where the tail starts.
+        assert_eq!(cache.rewind(1835), 1835);
+        assert_eq!(cache.rewind(1834), 0, "needs a freed position");
+        assert_eq!(cache.rewind(0), 0);
+        assert_eq!(cache.rewind(200), 200, "the head is kept");
+        assert_eq!(cache.rewind(257), 0, "past the head");
+
+        // Releasing again, or for a smaller context, frees nothing more.
+        let left = cache.allocated_bytes();
+        cache.release(len);
+        assert_eq!(cache.allocated_bytes(), left);
+        cache.release(100);
+        assert_eq!(cache.allocated_bytes(), left);
+    }
+
+    #[test]
+    fn writing_past_a_gap_starts_a_new_range() {
+        let (dim, window) = (2, 4);
+        let mut cache = windowed(window, 1000, dim);
+        cache.release(1000);
+        // Cut back to the head, then grow again past the freed part.
+        assert_eq!(cache.rewind(200), 200);
+        cache.truncate(200);
+        for position in 200..700 {
+            cache.reserve(position + 1);
+            cache.write(
+                0,
+                position,
+                &pattern(1, 0, position, dim, 0.0),
+                &pattern(1, 0, position, dim, 0.5),
+            );
+            cache.set_len(position + 1);
+        }
+        assert_eq!(cache.rewind(700), 700);
+        cache.release(700);
+        assert_eq!(cache.rewind(700), 700);
+        cache.for_each_run(0, 0, 650, 700, |first, keys, _| {
+            assert_eq!(&floats(keys)[..dim], pattern(1, 0, first, dim, 0.0));
+        });
+    }
+
+    #[test]
+    fn a_shift_works_where_the_window_data_is_held() {
+        let (dim, window, len) = (2, 4, 1000);
+        let mut cache = windowed(window, len, dim);
+        cache.release(len);
+        // Freed is 256 to 767. Dropping 300 positions after the first 2
+        // moves the tail down, and the new end keeps its window.
+        assert!(cache.shift(2, 300, |_, key| key[0] += 0.25));
+        assert_eq!(cache.len(), 700);
+        assert_eq!(cache.rewind(700), 700);
+        let mut seen = Vec::new();
+        cache.for_each_run(0, 0, 697, 700, |first, keys, values| {
+            let (keys, values) = (floats(keys), floats(values));
+            for (index, (key, value)) in keys
+                .chunks_exact(dim)
+                .zip(values.chunks_exact(dim))
+                .enumerate()
+            {
+                let old = first + index + 300;
+                assert_eq!(key[0], pattern(0, 0, old, dim, 0.0)[0] + 0.25);
+                assert_eq!(key[1], pattern(0, 0, old, dim, 0.0)[1]);
+                assert_eq!(value, pattern(0, 0, old, dim, 0.5));
+                seen.push(old);
+            }
+        });
+        assert_eq!(seen, [997, 998, 999]);
+
+        // A shift that would leave the window short of data changes nothing.
+        let mut cache = windowed(300, 2000, dim);
+        cache.release(2000);
+        let before = cache.allocated_bytes();
+        assert!(!cache.shift(1000, 800, |_, _| panic!("nothing moves")));
+        assert_eq!((cache.len(), cache.allocated_bytes()), (2000, before));
+        assert_eq!(cache.rewind(1999), 1999);
+        // A shift whose window stays inside the tail works.
+        assert!(cache.shift(0, 1000, |_, _| {}));
+        assert_eq!(cache.len(), 1000);
     }
 
     #[test]
