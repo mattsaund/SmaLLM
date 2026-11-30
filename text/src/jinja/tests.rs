@@ -327,7 +327,8 @@ fn what_came_from_outside_is_told_apart() {
 
 /// Compares with what `tools/reference/jinja.py` wrote to the file that
 /// `SMALLM_JINJA_CASES` names:
-/// `cargo test --release --lib compare_with_jinja2 -- --ignored --nocapture`.
+/// `cargo test --release -p smallm-text compare_with_jinja2 -- --ignored
+/// --nocapture`.
 #[test]
 #[ignore = "needs a file from tools/reference/jinja.py"]
 fn compare_with_jinja2() {

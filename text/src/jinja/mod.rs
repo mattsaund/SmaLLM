@@ -60,6 +60,6 @@ impl Template {
 }
 
 /// Today's date, as `YYYY-MM-DD`.
-pub(crate) fn today() -> String {
+pub fn today() -> String {
     clock::now("%F")
 }

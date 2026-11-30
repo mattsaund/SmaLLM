@@ -32,6 +32,7 @@ mod tests;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use crate::chat::Format;
 use crate::error::Result;
 use crate::gguf::Gguf;
 use crate::grammar::TokenBytes;
@@ -132,10 +133,26 @@ impl Model {
         &self.tokenizer
     }
 
+    /// How a conversation with this model is written: with its own chat
+    /// template, or the built-in format that is recognized as. `None` for a
+    /// model without a chat template, or with one that is neither.
+    pub fn chat_format(&self) -> Option<Format> {
+        Format::of_template(self.chat_template()?, &self.tokenizer)
+    }
+
     /// The vocabulary as grammars follow it. Made the first time, since it
     /// takes a few megabytes that most uses never need.
     pub fn token_bytes(&self) -> Arc<TokenBytes> {
-        let made = || Arc::new(TokenBytes::new(&self.tokenizer));
+        let made = || {
+            let tokenizer = &self.tokenizer;
+            let tokens = 0..tokenizer.n_tokens() as u32;
+            let ends = tokens.clone();
+            let ends = ends.filter(|&token| tokenizer.is_end(token)).collect();
+            // A control token writes nothing.
+            Arc::new(TokenBytes::collect(tokens, ends, |token, out| {
+                tokenizer.append_piece(token, false, out);
+            }))
+        };
         Arc::clone(self.token_bytes.get_or_init(made))
     }
 

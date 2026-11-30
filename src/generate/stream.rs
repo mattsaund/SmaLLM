@@ -30,7 +30,7 @@ impl<'a> TextStream<'a> {
     }
 
     /// Adds the bytes of one token and delivers what can be delivered.
-    pub fn push(&mut self, piece: &[u8], on_text: &mut impl FnMut(&str) -> bool) -> Flow {
+    pub fn push(&mut self, piece: &[u8], on_text: &mut dyn FnMut(&str) -> bool) -> Flow {
         self.bytes.extend_from_slice(piece);
         // Move every complete character to `held`.
         loop {
@@ -97,7 +97,7 @@ impl<'a> TextStream<'a> {
     }
 
     /// Delivers everything still held, at the end of a generation.
-    pub fn finish(&mut self, on_text: &mut impl FnMut(&str) -> bool) {
+    pub fn finish(&mut self, on_text: &mut dyn FnMut(&str) -> bool) {
         if !self.bytes.is_empty() {
             self.held.push_str(&String::from_utf8_lossy(&self.bytes));
             self.bytes.clear();

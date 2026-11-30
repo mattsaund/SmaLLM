@@ -25,8 +25,19 @@ use own::OwnTemplate;
 
 use crate::error::Result;
 use crate::json::Json;
-use crate::model::Model;
-use crate::tokenizer::Tokenizer;
+
+/// What a format has to know of a model's vocabulary.
+pub trait Vocabulary {
+    /// The texts of the tokens that begin and end a text.
+    fn bos_text(&self) -> String;
+    fn eos_text(&self) -> String;
+
+    /// Whether the tokenizer starts a prompt with the first by itself.
+    fn adds_bos(&self) -> bool;
+
+    /// Whether there is a token with exactly this text.
+    fn has(&self, text: &str) -> bool;
+}
 
 /// Who wrote a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,12 +233,11 @@ impl From<Template> for Format {
 }
 
 impl Format {
-    /// The format of a model: its own template if it has one that runs, or
-    /// else the built-in format the template is recognized as. `None` for a
-    /// model without either.
-    pub fn for_model(model: &Model) -> Option<Format> {
-        let source = model.chat_template()?;
-        match Format::own(source, model.tokenizer()) {
+    /// The format of a model whose chat template is `source`: that template
+    /// if it runs, or else the built-in format it is recognized as. `None` if
+    /// there is none.
+    pub fn of_template(source: &str, vocabulary: &dyn Vocabulary) -> Option<Format> {
+        match Format::own(source, vocabulary) {
             Ok(format) => Some(format),
             Err(_) => Some(Format::built_in(Template::detect(source)?, Some(source))),
         }
@@ -235,8 +245,8 @@ impl Format {
 
     /// The format that the Jinja template `source` describes. A template
     /// that does not parse, or cannot write a plain question, is an error.
-    pub fn own(source: &str, tokenizer: &Tokenizer) -> Result<Format> {
-        let template = OwnTemplate::new(source, tokenizer)?;
+    pub fn own(source: &str, vocabulary: &dyn Vocabulary) -> Result<Format> {
+        let template = OwnTemplate::new(source, vocabulary)?;
         Ok(Format::of(Kind::Own(Arc::new(template))))
     }
 
@@ -302,9 +312,9 @@ impl Format {
     /// text of the model's end-of-text token, used by built-in formats that
     /// close turns with it.
     ///
-    /// The result alternates markup and content. Pass it to
-    /// [`Tokenizer::encode_parts`](crate::Tokenizer::encode_parts) with the
-    /// `markup` flag, so control tokens are read from markup only.
+    /// The result alternates markup and content. Pass it to the engine's
+    /// `Tokenizer::encode_parts` with the `markup` flag, so control tokens
+    /// are read from markup only.
     pub fn render(
         &self,
         messages: &[Message],

@@ -144,6 +144,24 @@ pub struct Tokenizer {
     rwkv: Option<rwkv::Escaped>,
 }
 
+impl crate::chat::Vocabulary for Tokenizer {
+    fn bos_text(&self) -> String {
+        self.text_of(self.bos)
+    }
+
+    fn eos_text(&self) -> String {
+        self.text_of(self.eos)
+    }
+
+    fn adds_bos(&self) -> bool {
+        self.add_bos
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.find(text.as_bytes()).is_some()
+    }
+}
+
 impl Tokenizer {
     /// Builds the tokenizer described by a model file's metadata.
     pub fn from_gguf(file: &Gguf) -> Result<Tokenizer> {
@@ -474,6 +492,12 @@ impl Tokenizer {
             &self.pre_name,
             self.kind == Kind::SentencePiece || self.pre.known,
         )
+    }
+
+    /// The text of a token that a model may not have.
+    fn text_of(&self, token: Option<u32>) -> String {
+        let text = token.map(|token| self.token_text(token));
+        String::from_utf8_lossy(text.unwrap_or_default()).into_owned()
     }
 
     /// The vocabulary text of `token`, exactly as stored in the file.

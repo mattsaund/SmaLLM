@@ -38,6 +38,11 @@ Each module depends only on the ones below it in this list:
 The program in `src/bin/smallm` and the C API in `capi` are two users of
 this library. Neither reaches past its public functions.
 
+`error`, `json`, `grammar`, `jinja` and `chat` are in a crate of their own,
+`text/`, which the library shows as modules. Nothing in them takes long next
+to a model that takes milliseconds for a token, so they are compiled for
+size, at about half of what they would take otherwise.
+
 ## Loading a model
 
 A GGUF file is a header, a list of metadata, a table of tensors and then the

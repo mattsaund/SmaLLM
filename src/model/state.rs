@@ -147,8 +147,8 @@ impl Fingerprint {
 }
 
 impl Session {
-    /// Writes the context to `out`, to be loaded by [`restore`]
-    /// (Self::restore). `note` is kept with it, for the caller's own use.
+    /// Writes the context to `out`, to be loaded by
+    /// [`restore`](Self::restore). `note` is kept with it, for the caller's own use.
     ///
     /// The file takes what the context takes in memory, such as 32 KB per
     /// token for Llama 3.2 1B.

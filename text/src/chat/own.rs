@@ -7,11 +7,10 @@
 //! texts in them. What it cannot do is put another way.
 
 use super::tools::{self, Syntax};
-use super::{Message, Part, Role, Thinking, ToolCall};
+use super::{Message, Part, Role, Thinking, ToolCall, Vocabulary};
 use crate::error::{Error, Result};
 use crate::jinja::{self, Value};
 use crate::json::Json;
-use crate::tokenizer::Tokenizer;
 
 /// A model's template, and what it can do.
 #[derive(Debug)]
@@ -66,17 +65,13 @@ struct Choices<'a> {
 
 impl OwnTemplate {
     /// Parses a template, and finds out what it can do.
-    pub fn new(source: &str, tokenizer: &Tokenizer) -> Result<OwnTemplate> {
-        let text = |token: Option<u32>| {
-            let text = token.map(|token| tokenizer.token_text(token));
-            String::from_utf8_lossy(text.unwrap_or_default()).into_owned()
-        };
+    pub fn new(source: &str, vocabulary: &dyn Vocabulary) -> Result<OwnTemplate> {
         let has = |text: &str| source.contains(text);
         let mut own = OwnTemplate {
             template: jinja::Template::parse(source)?,
-            bos: text(tokenizer.bos()),
-            eos: text(tokenizer.eos()),
-            adds_bos: tokenizer.adds_bos(),
+            bos: vocabulary.bos_text(),
+            eos: vocabulary.eos_text(),
+            adds_bos: vocabulary.adds_bos(),
             abilities: Abilities {
                 system: true,
                 tools: true,
@@ -94,12 +89,12 @@ impl OwnTemplate {
                 inkling: has("<|content_thinking|>"),
             },
         };
-        own.explore(tokenizer)?;
+        own.explore(vocabulary)?;
         Ok(own)
     }
 
     /// Finds out what the template can write.
-    fn explore(&mut self, tokenizer: &Tokenizer) -> Result<()> {
+    fn explore(&mut self, vocabulary: &dyn Vocabulary) -> Result<()> {
         // A plain question has to come out, one way or the other.
         let question = [Message::new(Role::User, "probe question")];
         let shows = |text: Result<String>, needle: &str| {
@@ -155,8 +150,7 @@ impl OwnTemplate {
         self.abilities.calls = good(&written);
         if !self.abilities.calls {
             // Calls can still be written as what the model said.
-            let has = |text: &str| tokenizer.find(text.as_bytes()).is_some();
-            self.syntax = Syntax::of_vocabulary(has);
+            self.syntax = Syntax::of_vocabulary(vocabulary);
             let written = self.probe(&talk(1), tools);
             self.abilities.results = shows(written, "probe result");
         }
@@ -388,8 +382,27 @@ fn merge_system(messages: &mut Vec<Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::TensorType;
-    use crate::testing::TinyModel;
+
+    /// A vocabulary that starts prompts with `<s>`.
+    struct Words;
+
+    impl Vocabulary for Words {
+        fn bos_text(&self) -> String {
+            "<s>".to_string()
+        }
+
+        fn eos_text(&self) -> String {
+            "</s>".to_string()
+        }
+
+        fn adds_bos(&self) -> bool {
+            true
+        }
+
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+    }
 
     /// A template whose turns are plain, with the given text for a call.
     fn template(call: &str, between: &str, wrap: [&str; 2]) -> String {
@@ -404,12 +417,8 @@ mod tests {
         )
     }
 
-    fn tokenizer() -> crate::Model {
-        crate::Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap()
-    }
-
     fn own(source: &str) -> OwnTemplate {
-        OwnTemplate::new(source, tokenizer().tokenizer()).unwrap()
+        OwnTemplate::new(source, &Words).unwrap()
     }
 
     fn written(own: &OwnTemplate, messages: &[Message], tools: &[Json]) -> String {
@@ -660,9 +669,8 @@ mod tests {
         );
 
         // A template that cannot write a question is an error.
-        let tokenizer = tokenizer();
-        assert!(OwnTemplate::new("nothing", tokenizer.tokenizer()).is_err());
-        assert!(OwnTemplate::new("{{ broken", tokenizer.tokenizer()).is_err());
+        assert!(OwnTemplate::new("nothing", &Words).is_err());
+        assert!(OwnTemplate::new("{{ broken", &Words).is_err());
     }
 
     #[test]
@@ -690,14 +698,13 @@ mod tests {
 
     /// Prints what is learned from real templates, the `.jinja` files in the
     /// folder `SMALLM_TEST_TEMPLATES`:
-    /// `cargo test --release --lib real_templates -- --ignored --nocapture`.
+    /// `cargo test --release -p smallm-text real_templates -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a folder of templates"]
     fn real_templates() {
         let Some(folder) = std::env::var_os("SMALLM_TEST_TEMPLATES") else {
             return;
         };
-        let model = tokenizer();
         let mut files: Vec<_> = std::fs::read_dir(folder)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -706,7 +713,7 @@ mod tests {
         for path in files {
             let source = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
-            match OwnTemplate::new(&source, model.tokenizer()) {
+            match OwnTemplate::new(&source, &Words) {
                 Ok(own) => println!("{name}: {:?} {:?}", own.abilities, own.syntax),
                 Err(error) => println!("{name}: {error}"),
             }

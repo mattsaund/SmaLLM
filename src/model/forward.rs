@@ -967,8 +967,8 @@ impl Session {
     /// A model with convolution or recurrent blocks may have to read tokens
     /// before `len` again to rebuild their state (see `conv.rs` and
     /// `recurrent.rs`). So may one that attends over a window, when what
-    /// the window at `len` needs was freed (see [`start_answer`]
-    /// (Self::start_answer)).
+    /// the window at `len` needs was freed (see
+    /// [`start_answer`](Self::start_answer)).
     pub fn truncate(&mut self, len: usize) {
         if len >= self.tokens.len() {
             return;
@@ -1153,8 +1153,8 @@ impl Session {
         Ok(())
     }
 
-    /// The logits after token `row` of the last [`eval_rows`]
-    /// (Self::eval_rows).
+    /// The logits after token `row` of the last
+    /// [`eval_rows`](Self::eval_rows).
     pub fn row_logits(&self, row: usize) -> &[f32] {
         let n = self.logits.len();
         &self.logit_rows[row * n..(row + 1) * n]

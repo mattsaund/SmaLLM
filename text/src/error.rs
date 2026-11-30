@@ -22,17 +22,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// Shorthand for a malformed-file error.
-    pub(crate) fn format(msg: impl Into<String>) -> Error {
+    pub fn format(msg: impl Into<String>) -> Error {
         Error::Format(msg.into())
     }
 
     /// Shorthand for an unsupported-feature error.
-    pub(crate) fn unsupported(msg: impl Into<String>) -> Error {
+    pub fn unsupported(msg: impl Into<String>) -> Error {
         Error::Unsupported(msg.into())
     }
 
     /// Shorthand for a bad-argument error.
-    pub(crate) fn invalid(msg: impl Into<String>) -> Error {
+    pub fn invalid(msg: impl Into<String>) -> Error {
         Error::Invalid(msg.into())
     }
 }

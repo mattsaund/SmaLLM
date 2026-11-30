@@ -409,23 +409,25 @@ pub fn run_tokens_with(
     session: &mut Session,
     prompt: &[u32],
     options: &Options,
-    on_piece: impl FnMut(Piece<'_>) -> bool,
+    mut on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> Result<Stats> {
     // The draft model's session is out of the way while it guesses for this
     // one.
     let mut drafter = session.take_drafter();
-    let result = run_drafted(session, drafter.as_deref_mut(), prompt, options, on_piece);
+    let draft = drafter.as_deref_mut();
+    let result = run_drafted(session, draft, prompt, options, &mut on_piece);
     session.put_drafter(drafter);
     result
 }
 
 /// [`run_tokens_with`], with guesses from a draft model when there is one.
+/// The loop is compiled once, whatever the callback.
 fn run_drafted(
     session: &mut Session,
     mut drafter: Option<&mut Session>,
     prompt: &[u32],
     options: &Options,
-    mut on_piece: impl FnMut(Piece<'_>) -> bool,
+    on_piece: &mut dyn FnMut(Piece<'_>) -> bool,
 ) -> Result<Stats> {
     if prompt.is_empty() {
         return Err(Error::invalid("the prompt is empty"));

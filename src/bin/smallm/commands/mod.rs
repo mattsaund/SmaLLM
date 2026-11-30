@@ -577,7 +577,7 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
             .and_then(Template::detect)
             .map(built_in)
     } else {
-        Format::for_model(model)
+        model.chat_format()
     };
     let Some(mut format) = format else {
         return Ok(None);

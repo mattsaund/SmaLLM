@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Element, Grammar, State};
-use crate::tokenizer::Tokenizer;
 
 /// The most states kept, at about a kilobyte each. Past it, all but the
 /// ones in use are dropped.
@@ -158,22 +157,9 @@ pub struct TokenBytes {
 }
 
 impl TokenBytes {
-    /// Collects the bytes of `tokenizer`'s tokens.
-    pub fn new(tokenizer: &Tokenizer) -> TokenBytes {
-        let tokens = 0..tokenizer.n_tokens() as u32;
-        let ends = tokens
-            .clone()
-            .filter(|&token| tokenizer.is_end(token))
-            .collect();
-        // A control token writes nothing.
-        TokenBytes::collect(tokens, ends, |token, out| {
-            tokenizer.append_piece(token, false, out);
-        })
-    }
-
     /// Collects tokens whose bytes `write` appends. Those in `ends` have
     /// none.
-    pub(super) fn collect(
+    pub fn collect(
         tokens: std::ops::Range<u32>,
         ends: Vec<u32>,
         mut write: impl FnMut(u32, &mut Vec<u8>),

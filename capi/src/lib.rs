@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 
-use smallm::chat::{Format, Message, Role};
+use smallm::chat::{Message, Role};
 use smallm::generate::{self, Finish, Options, Overflow};
 use smallm::model::CacheType;
 use smallm::{Error, Model, Sampler, SamplerConfig, Session, SessionConfig};
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn smallm_model_meta(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn smallm_model_has_chat_format(model: *const SmallmModel) -> bool {
     // SAFETY: guaranteed by the caller.
-    unsafe { model.as_ref() }.is_some_and(|model| Format::for_model(&model.0).is_some())
+    unsafe { model.as_ref() }.is_some_and(|model| model.0.chat_format().is_some())
 }
 
 /// Converts text to tokens.
@@ -803,7 +803,7 @@ pub unsafe extern "C" fn smallm_chat(
         return fail(Status::Invalid, "the conversation is empty") as i32;
     }
     let model = Arc::clone(session.0.model());
-    let Some(format) = Format::for_model(&model) else {
+    let Some(format) = model.chat_format() else {
         return fail(
             Status::NoChatFormat,
             "the model has no chat format. Use smallm_generate.",

@@ -39,13 +39,8 @@
 //! # Ok::<(), smallm::Error>(())
 //! ```
 
-pub mod chat;
-pub mod error;
 pub mod generate;
 pub mod gguf;
-pub mod grammar;
-pub mod jinja;
-pub mod json;
 pub mod kernels;
 pub mod model;
 pub mod sampler;
@@ -55,6 +50,8 @@ pub mod tokenizer;
 
 #[cfg(test)]
 mod testing;
+
+pub use smallm_text::{chat, error, grammar, jinja, json};
 
 pub use chat::{Format, Thinking};
 pub use error::{Error, Result};

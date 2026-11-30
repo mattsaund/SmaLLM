@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use smallm::generate::{self, Finish, Options};
+use smallm::grammar::Constraint;
 use smallm::json::Json;
 use smallm::{Grammar, Model, SamplerConfig, Session, SessionConfig};
 
@@ -116,5 +117,59 @@ fn answers_follow_their_grammar() {
                 word.chars().count() == 2 && word.chars().all(|c| ('é'..='ü').contains(&c));
             assert!(word == "yes" || word == "no" || accented, "{name}: {text}");
         }
+    }
+}
+
+/// Times the vocabulary index, the masks and the checks on a real model:
+/// `SMALLM_TEST_MODELS=... cargo test --release --test structured grammar_speed
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a test"]
+fn grammar_speed() {
+    use std::time::Instant;
+    let Some(folder) = std::env::var_os("SMALLM_TEST_MODELS") else {
+        return;
+    };
+    let path = PathBuf::from(folder).join("Llama-3.2-1B-Instruct-Q4_K_M.gguf");
+    let Ok(model) = Model::load(path) else {
+        return;
+    };
+    let start = Instant::now();
+    let tokens = model.token_bytes();
+    println!(
+        "index        {:8.2} ms",
+        start.elapsed().as_secs_f64() * 1e3
+    );
+    let schema = r#"{"type":"object","properties":{"name":{"type":"string"},
+        "code":{"type":"string","maxLength":40},"n":{"type":"integer"}},
+        "required":["name","code","n"]}"#;
+    let schema = Json::parse(schema).unwrap();
+    let grammar = Arc::new(Grammar::from_schema(&schema).unwrap());
+    let tokenizer = model.tokenizer();
+    let text = "{ \"name\": \"Ada Lovelace\", \"code\": \"The quick brown fox\", \"n\": 1234 }";
+    for round in 0..2 {
+        let mut constraint = Constraint::new(Arc::clone(&grammar), Arc::clone(&tokens));
+        let (mut checks, mut masks, mut slowest) = (0.0, 0.0, 0.0f64);
+        let pieces = tokenizer.encode(text, false, false);
+        let mut logits = vec![0f32; tokenizer.n_tokens()];
+        for &piece in &pieces {
+            let start = Instant::now();
+            assert!(constraint.allows(piece));
+            checks += start.elapsed().as_secs_f64();
+            logits.fill(1.0);
+            let start = Instant::now();
+            constraint.apply(&mut logits, &[]);
+            let time = start.elapsed().as_secs_f64();
+            masks += time;
+            slowest = slowest.max(time);
+            constraint.accept(piece);
+        }
+        let n = pieces.len() as f64;
+        println!(
+            "round {round}: {n} tokens, check {:.1} us, mask {:.2} ms, slowest {:.2} ms",
+            checks / n * 1e6,
+            masks / n * 1e3,
+            slowest * 1e3
+        );
     }
 }

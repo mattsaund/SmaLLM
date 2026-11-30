@@ -18,7 +18,7 @@
 //! A model whose template knows no tools is told about them in plain words,
 //! and asked to write calls as Qwen does.
 
-use super::{Message, Role, ToolCall};
+use super::{Message, Role, ToolCall, Vocabulary};
 use crate::grammar::Grammar;
 use crate::json::Json;
 
@@ -288,14 +288,14 @@ impl Syntax {
 
     /// The syntax of a model whose template shows the tools there are, but
     /// cannot write calls. Its vocabulary gives it away.
-    pub(super) fn of_vocabulary(has: impl Fn(&str) -> bool) -> Syntax {
-        if has("<|tool_call_start|>") {
+    pub(super) fn of_vocabulary(vocabulary: &dyn Vocabulary) -> Syntax {
+        if vocabulary.has("<|tool_call_start|>") {
             return Syntax::Python {
                 open: "<|tool_call_start|>".to_string(),
                 close: "<|tool_call_end|>".to_string(),
             };
         }
-        if has("<|tool_call|>") {
+        if vocabulary.has("<|tool_call|>") {
             return Syntax::Json {
                 open: "<|tool_call|>".to_string(),
                 name: "name".to_string(),

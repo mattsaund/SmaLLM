@@ -62,7 +62,7 @@ pub struct Grammar {
     root: u32,
 }
 
-/// A place in a grammar: the stacks of positions in [`Grammar::elements`]
+/// A place in a grammar: the stacks of positions in `Grammar::elements`
 /// that could come next. The last position of a stack is the next element,
 /// and the others are where to return to. Sorted, without repeats.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

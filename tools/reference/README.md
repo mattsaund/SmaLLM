@@ -88,7 +88,7 @@ the `jinja2` package and the folder of templates, such as llama.cpp's:
 ```sh
 python3 tools/reference/jinja.py llama.cpp/models/templates cases.json
 SMALLM_JINJA_CASES=cases.json \
-    cargo test --release --lib compare_with_jinja2 -- --ignored --nocapture
+    cargo test --release -p smallm-text compare_with_jinja2 -- --ignored --nocapture
 ```
 
 Of b12711's 1,066 cases, 878 come out the same and 166 are refused by both.

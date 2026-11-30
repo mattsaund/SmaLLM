@@ -76,11 +76,13 @@ jobs:
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           echo "Cargo.toml says $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          library=$(grep -m1 '^version' capi/Cargo.toml | cut -d'"' -f2)
-          if [ "$library" != "$version" ]; then
-            echo "::error::capi/Cargo.toml says $library but Cargo.toml says $version"
-            exit 1
-          fi
+          for part in capi text; do
+            other=$(grep -m1 '^version' $part/Cargo.toml | cut -d'"' -f2)
+            if [ "$other" != "$version" ]; then
+              echo "::error::$part/Cargo.toml says $other but Cargo.toml says $version"
+              exit 1
+            fi
+          done
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"
             exit 1

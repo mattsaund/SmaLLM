@@ -26,7 +26,11 @@ doc = false
 # The C API is a crate of its own, so the engine and the program never pay
 # for it. Build it with: cargo build --release -p smallm-capi
 [workspace]
-members = ["capi"]
+members = ["capi", "text"]
+
+# Ours as well. See text/Cargo.toml.
+[dependencies]
+smallm-text = { path = "text", version = "0.4.0" }
 
 # Release is what people install. The whole program is optimized as one unit,
 # which lets the compiler inline the kernels across module boundaries.
@@ -39,6 +43,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# What works on text is compiled for size. It is never what takes the time.
+[profile.release.package.smallm-text]
+opt-level = "z"
 
 # Tests run the real kernels on real matrices, so they need optimization to
 # finish quickly. Overflow and debug assertions stay on.

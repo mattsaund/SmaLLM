@@ -154,9 +154,9 @@ impl Template {
     /// turn, which is what makes the model answer. `eos` is the text of the
     /// model's end-of-text token, used by formats that close turns with it.
     ///
-    /// The result alternates markup and content. Pass it to
-    /// [`Tokenizer::encode_parts`](crate::Tokenizer::encode_parts) with the
-    /// `markup` flag, so control tokens are read from markup only.
+    /// The result alternates markup and content. Pass it to the engine's
+    /// `Tokenizer::encode_parts` with the `markup` flag, so control tokens
+    /// are read from markup only.
     pub fn render(self, messages: &[Message], add_assistant: bool, eos: &str) -> Vec<Part> {
         self.render_with(messages, add_assistant, eos, Thinking::Default)
     }
@@ -165,7 +165,7 @@ impl Template {
     /// formats that write one into the conversation: gpt-oss's level on
     /// Harmony's `Reasoning:` line, the thinking token at the top of
     /// Gemma 4's system turn, and Inkling 2's thinking effort.
-    /// [`Format`] adds what the other formats need.
+    /// [`Format`](super::Format) adds what the other formats need.
     pub fn render_with(
         self,
         messages: &[Message],
