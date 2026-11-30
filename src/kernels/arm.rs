@@ -2823,8 +2823,13 @@ unsafe fn fill_q6_k(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
 /// Run `run` of 32 weights of a block of the low-bit format `F` (see
 /// [`low`]), as signed bytes.
 #[inline(always)]
-unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> [int8x16_t; 2] {
-    // SAFETY: the caller guarantees a whole block, and `run` is below 8.
+unsafe fn low_run<const F: u8>(
+    tables: low::Tables,
+    block: *const u8,
+    run: usize,
+) -> [int8x16_t; 2] {
+    // SAFETY: the caller guarantees a whole block and the format's tables,
+    // and `run` is below 8.
     unsafe {
         match F {
             // Four runs of 2-bit weights in each 32 bytes. Q3_K has a third
@@ -2845,26 +2850,68 @@ unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> [int8x16_t; 2] {
                 };
                 [half(0), half(1)]
             }
-            low::IQ3_XXS | low::IQ3_S => {
-                let (words, signs) = low::iq3_words::<F>(block, run);
-                let words = words.as_ptr() as *const u8;
-                with_signs([vld1q_u8(words), vld1q_u8(words.add(16))], signs)
-            }
             low::IQ1_S | low::IQ1_M => {
-                let (codes, ups) = low::codes::<F>(block, run);
-                let [first, second] = expand_codes(codes, &low::IQ1_LOOKUP);
+                let weights = four_entries(tables.grid, low::places::<F>(block, run));
                 // Each group's byte is added to its eight weights.
-                let [up, up2] = eight_of_each(ups);
+                let ups = eight_of_each(low::ups::<F>(block, run));
                 let zero = vdupq_n_u8(low::zero(F) as u8);
-                let shifted =
-                    |weights, ups| vreinterpretq_s8_u8(vsubq_u8(vaddq_u8(weights, ups), zero));
-                [shifted(first, up), shifted(second, up2)]
+                let shifted = |half: usize| {
+                    vreinterpretq_s8_u8(vsubq_u8(vaddq_u8(weights[half], ups[half]), zero))
+                };
+                [shifted(0), shifted(1)]
+            }
+            low::IQ3_XXS => {
+                let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
+                negated(eight_words(low::iq3_words::<F>(block, run)), signs)
+            }
+            low::IQ3_S => {
+                let signs = masks_of(low::sign_bits::<F>(block, run));
+                negated(eight_words(low::iq3_words::<F>(block, run)), signs)
+            }
+            low::IQ2_S => {
+                let weights = four_entries(tables.grid, low::places::<F>(block, run));
+                negated(weights, masks_of(low::sign_bits::<F>(block, run)))
             }
             _ => {
-                let (codes, signs) = low::codes::<F>(block, run);
-                with_signs(expand_codes(codes, &low::IQ2_LOOKUP), signs)
+                let weights = four_entries(tables.grid, low::places::<F>(block, run));
+                let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
+                negated(weights, signs)
             }
         }
+    }
+}
+
+/// Four entries of a table, side by side.
+#[inline(always)]
+unsafe fn four_entries(table: *const u64, places: [usize; 4]) -> [uint8x16_t; 2] {
+    // SAFETY: the caller guarantees the places lie inside the table.
+    unsafe {
+        let first = vld1q_lane_u64::<1>(
+            table.add(places[1]),
+            vcombine_u64(vld1_u64(table.add(places[0])), vdup_n_u64(0)),
+        );
+        let second = vld1q_lane_u64::<1>(
+            table.add(places[3]),
+            vcombine_u64(vld1_u64(table.add(places[2])), vdup_n_u64(0)),
+        );
+        [vreinterpretq_u8_u64(first), vreinterpretq_u8_u64(second)]
+    }
+}
+
+/// Eight words side by side, without a trip through memory: a load that
+/// covers several fresh stores waits for all of them.
+#[inline(always)]
+unsafe fn eight_words(words: [u32; 8]) -> [uint8x16_t; 2] {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe {
+        let pair = |first: u32, second: u32| first as u64 | (second as u64) << 32;
+        let four = |first: u64, second: u64| {
+            vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(first), vcreate_u64(second)))
+        };
+        [
+            four(pair(words[0], words[1]), pair(words[2], words[3])),
+            four(pair(words[4], words[5]), pair(words[6], words[7])),
+        ]
     }
 }
 
@@ -2888,47 +2935,29 @@ unsafe fn eight_of_each(bytes: u32) -> [uint8x16_t; 2] {
     }
 }
 
-/// The magnitudes, negated where their bit of `signs` is set.
+/// A byte of ones for each of 32 bits that is set, and of zeros for the
+/// others.
 #[inline(always)]
-unsafe fn with_signs(magnitudes: [uint8x16_t; 2], signs: u32) -> [int8x16_t; 2] {
+unsafe fn masks_of(bits: u32) -> [uint8x16_t; 2] {
     // SAFETY: NEON is part of the AArch64 baseline.
     unsafe {
-        let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-        let [first, second] = eight_of_each(signs);
-        // Negating is inverting and adding one.
-        let negate = |magnitudes, bytes| {
-            let negative = vtstq_u8(bytes, bits);
-            vreinterpretq_s8_u8(vsubq_u8(veorq_u8(magnitudes, negative), negative))
-        };
-        [negate(magnitudes[0], first), negate(magnitudes[1], second)]
+        let places = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        let [first, second] = eight_of_each(bits);
+        [vtstq_u8(first, places), vtstq_u8(second, places)]
     }
 }
 
-/// The 32 levels that four grid codes stand for, 2-bit indices into the
-/// first four bytes of `lookup`.
+/// The magnitudes, negated where the masks are set.
 #[inline(always)]
-unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> [uint8x16_t; 2] {
-    static PLACES: [u8; 32] = {
-        let mut places = [0; 32];
-        let mut i = 0;
-        while i < 32 {
-            places[i] = i as u8 / 4;
-            i += 1;
-        }
-        places
-    };
-    // SAFETY: the tables hold 32 and 16 bytes.
+unsafe fn negated(magnitudes: [uint8x16_t; 2], masks: [uint8x16_t; 2]) -> [int8x16_t; 2] {
+    // SAFETY: NEON is part of the AArch64 baseline.
     unsafe {
-        // Each byte of the codes four times, for the four indices it holds,
-        // and each index moved to the bottom of its byte.
-        let bytes = vreinterpretq_u8_u64(vdupq_n_u64(codes));
-        let shifts = vreinterpretq_s8_u32(vdupq_n_u32(0xfafc_fe00));
-        let levels = vld1q_u8(lookup.as_ptr() as *const u8);
-        let half = |half: usize| {
-            let bytes = vqtbl1q_u8(bytes, vld1q_u8(PLACES.as_ptr().add(half * 16)));
-            vqtbl1q_u8(levels, vandq_u8(vshlq_u8(bytes, shifts), vdupq_n_u8(3)))
+        // Negating is inverting and adding one.
+        let negate = |half: usize| {
+            let inverted = veorq_u8(magnitudes[half], masks[half]);
+            vreinterpretq_s8_u8(vsubq_u8(inverted, masks[half]))
         };
-        [half(0), half(1)]
+        [negate(0), negate(1)]
     }
 }
 
@@ -2940,6 +2969,7 @@ unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> [uint8x16_t; 2] {
 #[inline(always)]
 unsafe fn low_row<const F: u8, D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
     let mut total = 0.0f32;
+    let tables = low::tables::<F>();
     // SAFETY: the caller guarantees `row` holds `n / 256` blocks and `act`
     // describes `n` activations in groups of 256.
     unsafe {
@@ -2949,8 +2979,8 @@ unsafe fn low_row<const F: u8, D: ByteDot>(row: *const u8, n: usize, act: ActRef
             let acts = act.q.add(g * 256);
             let mut sum = vdupq_n_s32(0);
             for four in 0..4 {
-                let [w0, w1] = low_run::<F>(block, 2 * four);
-                let [w2, w3] = low_run::<F>(block, 2 * four + 1);
+                let [w0, w1] = low_run::<F>(tables, block, 2 * four);
+                let [w2, w3] = low_run::<F>(tables, block, 2 * four + 1);
                 let acts = acts.add(four * 64);
                 let dot = |weights, sub: usize| {
                     D::add_products(vdupq_n_s32(0), weights, vld1q_s8(acts.add(sub * 16)))
@@ -3000,6 +3030,7 @@ unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
     // SAFETY: the caller guarantees `tile.cols / 256` blocks behind every row
     // pointer and a tile sized for them.
     unsafe {
+        let tables = low::tables::<F>();
         let zero = vdupq_n_f32(0.0);
         let mut any = vdupq_n_u32(0);
         for index in 0..tile.cols / 256 {
@@ -3030,7 +3061,8 @@ unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
             for run in 0..8 {
                 let mut halves = [[vdupq_n_u8(0); 4]; 2];
                 for r in 0..4 {
-                    let weights = low_run::<F>(rows[r].add(index * low::bytes(F)), run);
+                    let block = rows[r].add(index * low::bytes(F));
+                    let weights = low_run::<F>(tables, block, run);
                     halves[0][r] = vreinterpretq_u8_s8(weights[0]);
                     halves[1][r] = vreinterpretq_u8_s8(weights[1]);
                 }

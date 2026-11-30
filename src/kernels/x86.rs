@@ -2583,13 +2583,19 @@ decoded_row!(row_tq1_0, quant::decode_tq1_0, 54, 256);
 // ---------------------------------------------------------------------------
 
 /// Run `run` of 32 weights of a block of the low-bit format `F` (see
-/// [`low`]): their magnitudes and a mask with 255 where one is negative, or
-/// unsigned weights above the format's zero point and no mask.
+/// [`low`]): their magnitudes, and a byte of one or minus one with the sign
+/// of each. The formats without signs have unsigned weights above their zero
+/// point.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> (__m256i, __m256i) {
-    let none = _mm256_setzero_si256();
-    // SAFETY: the caller guarantees a whole block, and `run` is below 8.
+unsafe fn low_run<const F: u8>(
+    tables: low::Tables,
+    block: *const u8,
+    run: usize,
+) -> (__m256i, __m256i) {
+    let ones = _mm256_set1_epi8(1);
+    // SAFETY: the caller guarantees a whole block and the format's tables,
+    // and `run` is below 8.
     unsafe {
         match F {
             // Four runs of 2-bit weights in each 32 bytes. Q3_K has a third
@@ -2608,27 +2614,62 @@ unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> (__m256i, __m256
                     let four = _mm256_and_si256(set, _mm256_set1_epi8(4));
                     weights = _mm256_or_si256(weights, four);
                 }
-                (weights, none)
-            }
-            low::IQ3_XXS | low::IQ3_S => {
-                let (words, signs) = low::iq3_words::<F>(block, run);
-                let magnitudes = _mm256_loadu_si256(words.as_ptr() as *const __m256i);
-                (magnitudes, sign_mask(signs))
+                (weights, ones)
             }
             low::IQ1_S | low::IQ1_M => {
-                let (codes, ups) = low::codes::<F>(block, run);
-                let weights = expand_codes(codes, &low::IQ1_LOOKUP);
+                let weights = four_entries(tables.grid, low::places::<F>(block, run));
                 // Each group's byte is added to its eight weights.
-                let ups = _mm256_set1_epi32(ups as i32);
+                let ups = _mm256_set1_epi32(low::ups::<F>(block, run) as i32);
                 let each = _mm256_shuffle_epi8(ups, eight_of_each());
-                (_mm256_add_epi8(weights, each), none)
+                (_mm256_add_epi8(weights, each), ones)
+            }
+            low::IQ3_XXS => {
+                let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
+                (eight_words(low::iq3_words::<F>(block, run)), signs)
+            }
+            low::IQ3_S => {
+                let signs = signs_of(low::sign_bits::<F>(block, run));
+                (eight_words(low::iq3_words::<F>(block, run)), signs)
+            }
+            low::IQ2_S => {
+                let weights = four_entries(tables.grid, low::places::<F>(block, run));
+                (weights, signs_of(low::sign_bits::<F>(block, run)))
             }
             _ => {
-                let (codes, signs) = low::codes::<F>(block, run);
-                (expand_codes(codes, &low::IQ2_LOOKUP), sign_mask(signs))
+                let weights = four_entries(tables.grid, low::places::<F>(block, run));
+                let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
+                (weights, signs)
             }
         }
     }
+}
+
+/// Four entries of a table, side by side.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn four_entries(table: *const u64, places: [usize; 4]) -> __m256i {
+    // Each half of the register is two loads, straight into place.
+    macro_rules! two {
+        ($first:literal, $second:literal) => {{
+            let low = _mm_loadl_epi64(table.add(places[$first]) as *const __m128i);
+            let high = table.add(places[$second]) as *const f64;
+            _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(low), high))
+        }};
+    }
+    // SAFETY: the caller guarantees the places lie inside the table.
+    unsafe {
+        let (low, high) = (two!(0, 1), two!(2, 3));
+        _mm256_set_m128i(high, low)
+    }
+}
+
+/// Eight words side by side, without a trip through memory: a load that
+/// covers several fresh stores waits for all of them.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn eight_words(words: [u32; 8]) -> __m256i {
+    let [a, b, c, d, e, f, g, h] = words.map(|word| word as i32);
+    _mm256_setr_epi32(a, b, c, d, e, f, g, h)
 }
 
 /// A shuffle that repeats each of four bytes eight times, where both halves
@@ -2641,33 +2682,15 @@ unsafe fn eight_of_each() -> __m256i {
     _mm256_set_m128i(high, low)
 }
 
-/// 255 for each of 32 bytes whose bit of `signs` is set.
+/// Minus one for each of 32 bytes whose bit of `bits` is set, and one for the
+/// others.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn sign_mask(signs: u32) -> __m256i {
-    let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), eight_of_each());
-    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-    _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bits), bits)
-}
-
-/// The 32 levels that four grid codes stand for, 2-bit indices into `lookup`
-/// (see [`low::lookup`]).
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> __m256i {
-    // Each byte of the codes four times, for the four indices it holds.
-    let low = _mm_set_epi32(0x0303_0303, 0x0202_0202, 0x0101_0101, 0);
-    let high = _mm_set_epi32(0x0707_0707, 0x0606_0606, 0x0505_0505, 0x0404_0404);
-    let bytes = _mm256_set1_epi64x(codes as i64);
-    let bytes = _mm256_shuffle_epi8(bytes, _mm256_set_m128i(high, low));
-    // Each place keeps its own index, where it lies in the byte, and the
-    // ones in the upper half of a byte move to the lower.
-    let indices = _mm256_and_si256(bytes, _mm256_set1_epi32(0xc030_0c03u32 as i32));
-    let indices = _mm256_or_si256(indices, _mm256_srli_epi16::<4>(indices));
-    let indices = _mm256_and_si256(indices, _mm256_set1_epi8(15));
-    // SAFETY: the lookup holds 16 bytes.
-    let levels = unsafe { _mm_loadu_si128(lookup.as_ptr() as *const __m128i) };
-    _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(levels), indices)
+unsafe fn signs_of(bits: u32) -> __m256i {
+    let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(bits as i32), eight_of_each());
+    let places = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, places), places);
+    _mm256_or_si256(set, _mm256_set1_epi8(1))
 }
 
 /// The row kernel of the low-bit format `F`.
@@ -2679,6 +2702,7 @@ unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> __m256i {
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn row_low<const F: u8>(row: *const u8, n: usize, act: ActRef) -> f32 {
     let mut total = 0.0f32;
+    let tables = low::tables::<F>();
     // The two factors of a run, for the 8 pairs of products in each half.
     let halves = _mm256_set_m128i(_mm_set1_epi16(0x0302), _mm_set1_epi16(0x0100));
     for g in 0..n / 256 {
@@ -2691,10 +2715,9 @@ unsafe fn row_low<const F: u8>(row: *const u8, n: usize, act: ActRef) -> f32 {
             let mut sum = _mm256_setzero_si256();
             for run in 0..8 {
                 let mut run_acts = _mm256_loadu_si256(acts.add(run * 32) as *const __m256i);
-                let (weights, negative) = low_run::<F>(block, run);
+                let (weights, signs) = low_run::<F>(tables, block, run);
                 if low::signed(F) {
                     // The activations take the signs of the weights.
-                    let signs = _mm256_or_si256(negative, _mm256_set1_epi8(1));
                     run_acts = _mm256_sign_epi8(run_acts, signs);
                 }
                 let pairs = _mm256_maddubs_epi16(weights, run_acts);
@@ -2738,6 +2761,7 @@ unsafe fn add_lanes(v: __m256i) -> i32 {
 unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
     let (q, scale) = (tile.q.as_mut_ptr(), tile.scale.as_mut_ptr());
     let offset = tile.offset.as_mut_ptr();
+    let tables = low::tables::<F>();
     let mut has_offset = false;
     for block in 0..tile.cols / 256 {
         let at = rows.map(|row| row.add(block * low::bytes(F)));
@@ -2746,14 +2770,13 @@ unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
         unsafe {
             for run in 0..8 {
                 let weights = at.map(|row| {
-                    let (weights, negative) = low_run::<F>(row, run);
+                    let (weights, signs) = low_run::<F>(tables, row, run);
                     match F {
                         low::Q2_K | low::Q3_K => weights,
                         low::IQ1_S | low::IQ1_M => {
                             _mm256_sub_epi8(weights, _mm256_set1_epi8(low::zero(F) as i8))
                         }
-                        // Negating is inverting and adding one.
-                        _ => _mm256_sub_epi8(_mm256_xor_si256(weights, negative), negative),
+                        _ => _mm256_sign_epi8(weights, signs),
                     }
                 });
                 store_columns(q.add((block * 8 + run) * 256), weights);
