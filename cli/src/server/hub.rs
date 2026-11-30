@@ -51,6 +51,8 @@ struct Entry {
 /// Every model of a server.
 pub struct Hub {
     entries: Mutex<Vec<Entry>>,
+    /// Whether there is one model only.
+    single: bool,
     open: Open,
     /// How many models stay loaded.
     most: usize,
@@ -68,6 +70,7 @@ impl Hub {
         most: usize,
         api_key: Option<String>,
     ) -> Hub {
+        let single = models.len() == 1;
         let entries = models.into_iter().map(|(name, id)| Entry {
             name,
             id,
@@ -76,6 +79,7 @@ impl Hub {
         });
         Hub {
             entries: Mutex::new(entries.collect()),
+            single,
             open,
             most,
             api_key,
@@ -206,8 +210,11 @@ impl Hub {
         }
     }
 
-    /// The model a request names.
+    /// The model a request names, if that matters.
     fn wanted(&self, request: &Request) -> Option<String> {
+        if self.single {
+            return None;
+        }
         if let Some(name) = request.query_value("model") {
             return Some(name.to_string());
         }
