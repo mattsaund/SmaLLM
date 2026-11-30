@@ -250,7 +250,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each, and
       its memory too. Four chats at once that begin with 1,200 tokens of instructions take 1.7 seconds instead of 6.7
       on Llama 3.2 1B, and 86 MB instead of 180 (i7-14700K, 8 threads). Models with windows or states cannot yet.
-- [ ] Several answers to one request (`n`).
+- [x] Several answers to one request (`n`), at the same time, from one reading of the prompt. Four take 0.47 seconds
+      where one takes 0.17 (Llama 3.2 1B, short answers, i7-14700K, 8 threads).
 - [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
       held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5 and Granite 4.0, and on Gemma 3 and SmolLM2, whose
       templates have no tools.

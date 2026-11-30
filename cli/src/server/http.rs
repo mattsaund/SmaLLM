@@ -143,7 +143,7 @@ fn reason(status: u16) -> &'static str {
 }
 
 /// Where a response goes.
-pub trait Client: Write {
+pub trait Client: Write + Send {
     /// Whether nobody waits for it any more.
     fn gone(&self) -> bool;
 }

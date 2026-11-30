@@ -20,19 +20,19 @@
 //! message. See `pool.rs`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::Format;
-use smallm::generate::{self, Choice, Finish, Overflow, Piece, Stats};
+use smallm::generate::{self, Choice, Finish, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::model::{Embedder, Pooling, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Client, Request};
-use super::pool::Pool;
+use super::pool::{Pool, Taken};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 
 /// The longest answer to a request that sets no limit, in contexts.
@@ -493,87 +493,173 @@ impl Server {
 
         // The prompt comes back first when the request asks for it, and its
         // tokens with how likely each one was.
-        let mut answer = Answer::default();
+        let mut begun = Answer::default();
         if let (true, Input::Text(prompt)) = (job.echo, &job.input) {
-            answer.text.push_str(prompt);
+            begun.text.push_str(prompt);
         }
         if job.options.probabilities.is_some() {
-            answer.tokens = Some(Vec::new());
+            begun.tokens = Some(Vec::new());
         }
         if let (true, Some(top)) = (job.echo, job.options.probabilities) {
             match score_prompt(&mut session, &tokens, top) {
-                Ok(scored) => answer.tokens = Some(scored),
+                Ok(scored) => begun.tokens = Some(scored),
                 Err(error) => return send_error(out, 400, &error.to_string()),
             }
         }
 
         if job.stream {
             http::start_events(out)?;
-            if kind == Kind::Chat {
-                let first = envelope.chunk(Some("assistant"), Some(""), None, None);
-                http::send_event(out, &first.to_text())?;
+            for index in 0..job.count {
+                if kind == Kind::Chat {
+                    let first = envelope.chunk(index, Some("assistant"), Some(""), None, None);
+                    http::send_event(out, &first.to_text())?;
+                }
+                if job.echo {
+                    let logprobs = begun.tokens.as_ref();
+                    let logprobs = logprobs.map(|tokens| envelope.logprobs(tokens, 0));
+                    let first = envelope.chunk(index, None, Some(&begun.text), logprobs, None);
+                    http::send_event(out, &first.to_text())?;
+                }
             }
-            if job.echo {
-                let logprobs = answer.tokens.as_ref();
-                let logprobs = logprobs.map(|tokens| envelope.logprobs(tokens, 0));
-                let first = envelope.chunk(None, Some(&answer.text), logprobs, None);
-                http::send_event(out, &first.to_text())?;
+        }
+
+        // Answers beyond the first go on from what it has read of the
+        // prompt, in contexts that are free, and at the same time.
+        let others = match others(pool, &mut session, &tokens, job.count) {
+            Ok(others) => others,
+            Err(error) => return send_error(out, 400, &error.to_string()),
+        };
+        let writer = Mutex::new(&mut *out);
+        let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let answer = |session: &mut Session| loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= job.count {
+                break;
             }
-            let mut sent = answer.text.chars().count();
-            let result = run(&mut session, &tokens, &job, |piece| {
+            let result = self.answer(session, &tokens, &job, index, &begun, &envelope, &writer);
+            done.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((index, result));
+        };
+        let answer = &answer;
+        std::thread::scope(|scope| {
+            for mut other in others {
+                scope.spawn(move || answer(&mut other));
+            }
+            answer(&mut session);
+        });
+        drop(session);
+
+        let mut done = done
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        done.sort_by_key(|(index, _)| *index);
+        let mut answers = Vec::with_capacity(done.len());
+        for (_, result) in done {
+            match result {
+                Ok(answer) => answers.push(answer),
+                Err(error) if job.stream => {
+                    return http::send_event(out, &error_json(&error.to_string()).to_text());
+                }
+                Err(error) => return send_error(out, 500, &error.to_string()),
+            }
+        }
+        if !job.stream {
+            return send_json(out, 200, &envelope.complete(&answers));
+        }
+        if job.include_usage {
+            let stats: Vec<&Stats> = answers.iter().map(|(_, stats)| stats).collect();
+            http::send_event(out, &envelope.usage_chunk(&stats).to_text())?;
+        }
+        http::send_event(out, "[DONE]")
+    }
+
+    /// Writes answer `index` to a request, or collects it. `begun` is what
+    /// each one starts with.
+    #[allow(clippy::too_many_arguments)]
+    fn answer(
+        &self,
+        session: &mut Session,
+        tokens: &[u32],
+        job: &Job,
+        index: usize,
+        begun: &Answer,
+        envelope: &Envelope<'_>,
+        out: &Mutex<&mut impl Client>,
+    ) -> smallm::Result<(Answer, Stats)> {
+        let out = || out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut options = job.options.clone();
+        options.sampler.seed = options.sampler.seed.wrapping_add(index as u64);
+        let mut answer = begun.clone();
+        let mut sent = answer.text.chars().count();
+        let stats = run(session, tokens, job, &options, |piece| {
+            if job.stream {
                 let chunk = if piece.reasoning {
-                    envelope.reasoning_chunk(piece.text)
+                    envelope.reasoning_chunk(index, piece.text)
                 } else if !piece.calls.is_empty() {
-                    envelope.calls_chunk(job.allowed_calls(piece.calls))
+                    envelope.calls_chunk(index, job.allowed_calls(piece.calls))
                 } else {
                     let scored: Vec<Scored> = piece.tokens.iter().map(Scored::from).collect();
                     let logprobs = job.options.probabilities;
                     let logprobs = logprobs.map(|_| envelope.logprobs(&scored, sent));
                     sent += piece.text.chars().count();
-                    envelope.chunk(None, Some(piece.text), logprobs, None)
+                    envelope.chunk(index, None, Some(piece.text), logprobs, None)
                 };
-                http::send_event(out, &chunk.to_text()).is_ok()
-            });
-            match result {
-                Ok(stats) => {
-                    self.log(&id, &stats);
-                    let finish = Some(finish_reason(stats.finish));
-                    let mut last = envelope.chunk(None, None, None, finish);
-                    if let Json::Object(members) = &mut last {
-                        members.push(("timings".to_string(), timings(&stats)));
-                    }
-                    http::send_event(out, &last.to_text())?;
-                    if job.include_usage {
-                        http::send_event(out, &envelope.usage_chunk(&stats).to_text())?;
-                    }
-                    http::send_event(out, "[DONE]")
-                }
-                Err(error) => http::send_event(out, &error_json(&error.to_string()).to_text()),
+                return http::send_event(&mut **out(), &chunk.to_text()).is_ok();
             }
-        } else {
-            let result = run(&mut session, &tokens, &job, |piece| {
-                if piece.reasoning {
-                    answer.reasoning.push_str(piece.text);
-                } else {
-                    answer.text.push_str(piece.text);
-                }
-                answer
-                    .calls
-                    .extend_from_slice(job.allowed_calls(piece.calls));
-                if let Some(tokens) = &mut answer.tokens {
-                    tokens.extend(piece.tokens.iter().map(Scored::from));
-                }
-                !out.gone()
-            });
-            match result {
-                Ok(stats) => {
-                    self.log(&id, &stats);
-                    send_json(out, 200, &envelope.complete(&answer, &stats))
-                }
-                Err(error) => send_error(out, 500, &error.to_string()),
+            match piece.reasoning {
+                true => answer.reasoning.push_str(piece.text),
+                false => answer.text.push_str(piece.text),
             }
+            let calls = job.allowed_calls(piece.calls);
+            answer.calls.extend_from_slice(calls);
+            if let Some(tokens) = &mut answer.tokens {
+                tokens.extend(piece.tokens.iter().map(Scored::from));
+            }
+            !out().gone()
+        })?;
+        self.log(envelope.id, &stats);
+        if job.stream {
+            let finish = Some(finish_reason(stats.finish));
+            let mut last = envelope.chunk(index, None, None, None, finish);
+            if let Json::Object(members) = &mut last {
+                members.push(("timings".to_string(), timings(&stats)));
+            }
+            http::send_event(&mut **out(), &last.to_text())?;
+        }
+        Ok((answer, stats))
+    }
+}
+
+/// Contexts for more answers to one request than one, as far as there are
+/// free ones. They go on from what `session` reads of the prompt: all but its
+/// last token, which every answer evaluates anew.
+fn others<'p>(
+    pool: &'p Pool,
+    session: &mut Session,
+    tokens: &[u32],
+    count: usize,
+) -> smallm::Result<Vec<Taken<'p>>> {
+    let mut others = Vec::new();
+    if count > 1 {
+        let held = session.tokens().iter().zip(tokens);
+        let held = held.take_while(|(a, b)| a == b).count();
+        let last = tokens.len() - 1;
+        session.truncate(held.min(last));
+        session.start_prompt();
+        session.eval(&tokens[held.min(last)..last])?;
+        let start = session.start();
+        while others.len() + 1 < count {
+            let Some(mut other) = pool.take_free() else {
+                break;
+            };
+            if let Some(start) = &start {
+                other.go_on_from(start, start.tokens().len());
+            }
+            others.push(other);
         }
     }
+    Ok(others)
 }
 
 /// The body of a request as JSON.
@@ -589,10 +675,11 @@ pub(super) fn run(
     session: &mut Session,
     tokens: &[u32],
     job: &Job,
+    options: &Options,
     on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> smallm::Result<Stats> {
     if !job.prompt_only {
-        return generate::run_tokens_with(session, tokens, &job.options, on_piece);
+        return generate::run_tokens_with(session, tokens, options, on_piece);
     }
     Ok(Stats {
         prompt_tokens: tokens.len(),

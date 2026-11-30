@@ -52,7 +52,7 @@ impl Server {
                 open: None,
             };
             blocks.event("message_start", [("message", start)])?;
-            let result = run(&mut session, &tokens, &job, |piece| {
+            let result = run(&mut session, &tokens, &job, &job.options, |piece| {
                 let sent = match piece.calls.is_empty() {
                     true => blocks.piece(piece.reasoning, piece.text),
                     false => blocks.calls(job.allowed_calls(piece.calls)),
@@ -79,7 +79,7 @@ impl Server {
         } else {
             let (mut reasoning, mut text) = (String::new(), String::new());
             let mut calls = Vec::new();
-            let result = run(&mut session, &tokens, &job, |piece| {
+            let result = run(&mut session, &tokens, &job, &job.options, |piece| {
                 let kind = if piece.reasoning {
                     &mut reasoning
                 } else {

@@ -96,6 +96,18 @@ impl Pool {
         }
     }
 
+    /// Takes a context that is free now, an empty one rather than another.
+    pub fn take_free(&self) -> Option<Taken<'_>> {
+        let mut slots = self.slots();
+        let free = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| Some((index, slot.session.as_ref()?.tokens(), slot.used)));
+        let index = choose(free, &[], true)?;
+        slots[index].start = None;
+        Some(self.give(&mut slots, index))
+    }
+
     /// Waits for context `index`, and takes it. `None` when there is no such
     /// context.
     pub fn take_slot(&self, index: usize) -> Option<Taken<'_>> {

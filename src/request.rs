@@ -54,6 +54,9 @@ fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
     }
 }
 
+/// The most answers a request may ask for.
+const MAX_ANSWERS: usize = 64;
+
 /// The most tokens whose probabilities a request may ask for at each place.
 const MAX_PROBABILITIES: usize = 100;
 
@@ -78,6 +81,8 @@ pub enum Input {
 pub struct Job {
     pub input: Input,
     pub options: Options,
+    /// How many answers to give. Each has a seed of its own.
+    pub count: usize,
     /// Send the prompt back before the answer, as plain completions can ask.
     pub echo: bool,
     /// Generate nothing. Scoring a text is an echo of it with no answer.
@@ -345,9 +350,16 @@ impl Job {
         if options.reasoning_budget == Some(0) {
             thinking = thinking.or(Some(Thinking::Off));
         }
+        let count = match whole("n") {
+            Some(count) if count > MAX_ANSWERS => {
+                return Err(format!("'n' is a number up to {MAX_ANSWERS}"));
+            }
+            count => count.unwrap_or(1).max(1),
+        };
         Ok(Job {
             input,
             options,
+            count,
             echo: kind == Kind::Text && flag("echo"),
             prompt_only: kind == Kind::Text && whole("max_tokens") == Some(0),
             thinking,
@@ -715,6 +727,7 @@ mod tests {
         assert_eq!(job.options.sampler.frequency_penalty, 0.5);
         assert_eq!(job.options.sampler.presence_penalty, 0.25);
         assert_eq!(job.options.stop, ["END", "X"]);
+        assert_eq!(job.count, 1);
         assert!(job.stream && job.include_usage);
     }
 

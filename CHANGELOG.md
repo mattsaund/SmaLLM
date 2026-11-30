@@ -9,6 +9,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Intel's 10th and 11th generation Core. The multiplies of Q8_0, MXFP4 and
   the IQ formats take 28 percent less time with it in prompts (measured on an
   EPYC 9V45), and those of Q4_K as much.
+- **Several answers to one request** (`n` in OpenAI's API), at the same time
+  and from one reading of the prompt.
 - **More encoders.** ModernBERT, its rerankers included, EuroBERT and NeoBERT
   make embeddings. Ninety-two architectures in all.
 

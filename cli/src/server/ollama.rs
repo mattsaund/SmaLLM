@@ -59,7 +59,7 @@ impl Server {
         }
         let (mut text, mut reasoning) = (String::new(), String::new());
         let mut calls: Vec<ToolCall> = Vec::new();
-        let result = run(&mut session, &tokens, &job, |piece| {
+        let result = run(&mut session, &tokens, &job, &job.options, |piece| {
             let allowed = job.allowed_calls(piece.calls);
             if job.stream {
                 let (text, thoughts) = match piece.reasoning {
