@@ -44,6 +44,11 @@ env:
   # library is compiled again, for size, and a panic simply stops the
   # program. That takes a third off every binary at the same speed.
   #
+  # The inliner copies less, too. The kernels do not depend on it, and the
+  # rest of the program is a tenth smaller with no measurable difference.
+  # On Linux the tables for unwinding the stack are left out, which a
+  # program that stops on a panic never reads. Windows needs them.
+  #
   # Compiling the standard library needs a nightly compiler. This one is
   # pinned, so a release never changes because the compiler did. To move
   # it, pick a newer date and check that this workflow still passes.
@@ -54,7 +59,7 @@ env:
   # `toolchain`, which this would then replace.
   SMALL_TOOLCHAIN: nightly-2026-11-24
   SMALL_STD: -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
-  SMALL_FLAGS: -Zunstable-options -Cpanic=immediate-abort
+  SMALL_FLAGS: -Zunstable-options -Cpanic=immediate-abort -Cllvm-args=-inline-threshold=25
 
 jobs:
   version:
@@ -153,6 +158,9 @@ jobs:
         shell: bash
         run: |
           flags="$SMALL_FLAGS"
+          case "${{ matrix.target }}" in
+            *linux*) flags="$flags -Cforce-unwind-tables=no" ;;
+          esac
           case "${{ matrix.target }}" in
             riscv64*) flags="$flags -Ctarget-feature=+crt-static -Crelocation-model=static" ;;
             *windows*|armv7*) flags="$flags -Ctarget-feature=+crt-static" ;;
