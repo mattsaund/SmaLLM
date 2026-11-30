@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::gguf::Mapping;
 use crate::kernels::{self, ActRef, Kernels, RowDot};
-use crate::tensor::quant::Tile;
+use crate::tensor::quant::{self, Tile};
 use crate::tensor::{Family, TensorType};
 use crate::threads::ThreadPool;
 
@@ -135,9 +135,11 @@ struct QuantSet {
     scale: Vec<f32>,
     sums: Vec<i16>,
     wsum: Vec<f32>,
-    /// `scale * sum(q)` for each run of 16 elements: what the offsets of a
-    /// tile are multiplied by. Only filled for the tile route.
-    scaled_sums: Vec<f32>,
+    /// `sum(q)` for each run of 16 elements, and for each run of 32: what
+    /// the offsets of a tile are multiplied by. Only filled for the tile
+    /// route.
+    sums16: Vec<f32>,
+    sums32: Vec<f32>,
 }
 
 /// The buffers of a [`QuantSet`] while a batch is quantized. Threads share
@@ -147,7 +149,8 @@ struct QuantOut {
     scale: *mut f32,
     sums: *mut i16,
     wsum: *mut f32,
-    scaled_sums: *mut f32,
+    sums16: *mut f32,
+    sums32: *mut f32,
 }
 
 // SAFETY: see the type's description.
@@ -159,12 +162,13 @@ struct QuantSlots<'a> {
     scale: &'a mut [f32],
     sums: &'a mut [i16],
     wsum: &'a mut [f32],
-    scaled_sums: &'a mut [f32],
+    sums16: &'a mut [f32],
+    sums32: &'a mut [f32],
 }
 
 impl QuantOut {
-    /// The parts of every buffer that belong to vector `index`. The scaled
-    /// sums are empty unless `tiled` is set.
+    /// The parts of every buffer that belong to vector `index`. The sums
+    /// for tiles are empty unless `tiled` is set.
     ///
     /// # Safety
     ///
@@ -174,7 +178,7 @@ impl QuantOut {
     #[allow(clippy::mut_from_ref)]
     unsafe fn slots(&self, index: usize, cols: usize, group: usize, tiled: bool) -> QuantSlots<'_> {
         let (groups, runs) = (cols / group, cols / 16);
-        let scaled = if tiled { runs } else { 0 };
+        let (short, long) = if tiled { (runs, cols / 32) } else { (0, 0) };
         // SAFETY: guaranteed by the caller.
         unsafe {
             QuantSlots {
@@ -182,10 +186,8 @@ impl QuantOut {
                 scale: slice::from_raw_parts_mut(self.scale.add(index * groups), groups),
                 sums: slice::from_raw_parts_mut(self.sums.add(index * runs), runs),
                 wsum: slice::from_raw_parts_mut(self.wsum.add(index * groups), groups),
-                scaled_sums: slice::from_raw_parts_mut(
-                    self.scaled_sums.add(index * scaled),
-                    scaled,
-                ),
+                sums16: slice::from_raw_parts_mut(self.sums16.add(index * short), short),
+                sums32: slice::from_raw_parts_mut(self.sums32.add(index * long), long),
             }
         }
     }
@@ -209,14 +211,16 @@ impl QuantSet {
         self.sums.resize(count * cols / 16, 0);
         self.wsum.resize(count * cols / group, 0.0);
         if tiled {
-            self.scaled_sums.resize(count * cols / 16, 0.0);
+            self.sums16.resize(count * cols / 16, 0.0);
+            self.sums32.resize(count * cols / 32, 0.0);
         }
         let out = QuantOut {
             q: self.q.as_mut_ptr(),
             scale: self.scale.as_mut_ptr(),
             sums: self.sums.as_mut_ptr(),
             wsum: self.wsum.as_mut_ptr(),
-            scaled_sums: self.scaled_sums.as_mut_ptr(),
+            sums16: self.sums16.as_mut_ptr(),
+            sums32: self.sums32.as_mut_ptr(),
         };
         let quantize = |index: usize| {
             // SAFETY: every buffer was sized above for `count` vectors, and
@@ -224,12 +228,11 @@ impl QuantSet {
             let slots = unsafe { out.slots(index, cols, group, tiled) };
             let vector = &x[index * cols..(index + 1) * cols];
             kernels.quantize(vector, group, slots.q, slots.scale, slots.sums, slots.wsum);
-            let scaled = slots.scaled_sums.chunks_exact_mut(group / 16);
-            let sums = slots.sums.chunks_exact(group / 16);
-            for ((scaled, sums), scale) in scaled.zip(sums).zip(slots.scale.iter()) {
-                for (scaled, sum) in scaled.iter_mut().zip(sums) {
-                    *scaled = scale * *sum as f32;
-                }
+            for (float, sum) in slots.sums16.iter_mut().zip(slots.sums.iter()) {
+                *float = *sum as f32;
+            }
+            for (float, pair) in slots.sums32.iter_mut().zip(slots.sums.chunks_exact(2)) {
+                *float = (pair[0] as i32 + pair[1] as i32) as f32;
             }
         };
         // A vector is cheap to quantize, so a thread takes several at once.
@@ -241,9 +244,14 @@ impl QuantSet {
         }
     }
 
-    /// The scaled sums of vector `index`. See the field.
-    fn scaled_sums(&self, index: usize, cols: usize) -> &[f32] {
-        &self.scaled_sums[index * cols / 16..(index + 1) * cols / 16]
+    /// The sums of vector `index` for tiles: over 32 elements each for the
+    /// ones whose scales come in pairs, over 16 for the others.
+    fn tile_sums(&self, index: usize, cols: usize, pairs: bool) -> &[f32] {
+        let (sums, run) = match pairs {
+            true => (&self.sums32, 32),
+            false => (&self.sums16, 16),
+        };
+        &sums[index * cols / run..(index + 1) * cols / run]
     }
 
     /// The quantized form of vector `index`.
@@ -336,6 +344,7 @@ impl Job<'_> {
         // The group the activations were quantized in, which is not always
         // the weights' block: a block of Q2_0 spans two groups.
         let group = plan.family.group();
+        let pairs = quant::scales_pair_up(plan.ty);
         let height = self.kernels.tile_rows();
         let acts = self.acts(plan.family);
         let dot = self.kernels.tile_dot();
@@ -362,7 +371,7 @@ impl Job<'_> {
                     };
                     let tile = &mut tiles[filled];
                     self.kernels.fill_tile(tile, plan.ty, bytes, plan.row_bytes);
-                    debug_assert_eq!(tile.cols, self.cols);
+                    debug_assert_eq!((tile.cols, tile.pairs), (self.cols, pairs));
                     (firsts[filled], counts[filled]) = (row, count);
                     filled += 1;
                     row += count;
@@ -388,8 +397,8 @@ impl Job<'_> {
                     while first + 4 <= plan.vectors {
                         let index = |k: usize| plan.first_vector + first + k;
                         let four = [0, 1, 2, 3].map(|k| acts.act(index(k), self.cols, group));
-                        let sums =
-                            [0, 1, 2, 3].map(|k| acts.scaled_sums(index(k), self.cols).as_ptr());
+                        let sums = [0, 1, 2, 3]
+                            .map(|k| acts.tile_sums(index(k), self.cols, pairs).as_ptr());
                         for (t, tile) in set_tiles.iter().enumerate() {
                             let (start, count) = (firsts[t], counts[t]);
                             // SAFETY: as for the single kernel below, for
@@ -412,7 +421,7 @@ impl Job<'_> {
                 let inputs = plan.first_vector + first..plan.first_vector + plan.vectors;
                 for (slot, index) in (first..).zip(inputs) {
                     let act = acts.act(index, self.cols, group);
-                    let sums = acts.scaled_sums(index, self.cols).as_ptr();
+                    let sums = acts.tile_sums(index, self.cols, pairs).as_ptr();
                     for (t, tile) in set_tiles.iter().enumerate() {
                         let (start, count) = (firsts[t], counts[t]);
                         // SAFETY: the tile and the activations both hold

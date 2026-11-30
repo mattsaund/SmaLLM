@@ -1,5 +1,5 @@
 // Reference harness: drives the llama.cpp library that is already installed
-// on this machine, to produce ground truth for SmaLLM tests and benchmarks.
+// on this machine, to produce ground truth for SmaLLM tests.
 //
 //   ref tok    MODEL TEXTFILE [special]        token ids of the text
 //   ref tokraw MODEL TEXTFILE                  the same, without start and end tokens
@@ -12,7 +12,6 @@
 //   ref embed  MODEL TEXTFILE OUTFILE [rank]   an encoder's pooled output as
 //                                              raw f32: an embedding, or with
 //                                              rank, a reranker's scores
-//   ref bench  MODEL N_PROMPT N_GEN THREADS    prompt and generation speed
 //   ref mem    MODEL N_CTX N_TOKENS THREADS    memory in use after loading,
 //                                              with a context, and after
 //                                              reading tokens (Linux only)
@@ -22,17 +21,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static void quiet_log(enum ggml_log_level level, const char * text, void * user) {
     (void) user;
     if (level >= GGML_LOG_LEVEL_ERROR) fputs(text, stderr);
-}
-
-static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 static char * read_file(const char * path, size_t * len) {
@@ -113,39 +105,6 @@ int main(int argc, char ** argv) {
             if (llama_decode(ctx, llama_batch_get_one(toks + done, n))) { fprintf(stderr, "decode failed\n"); return 1; }
         }
         print_memory("tokens read");
-        return 0;
-    }
-
-    if (strcmp(mode, "bench") == 0) {
-        if (argc < 6) { fprintf(stderr, "bench MODEL N_PROMPT N_GEN THREADS\n"); return 2; }
-        int n_prompt = atoi(argv[3]), n_gen = atoi(argv[4]), threads = atoi(argv[5]);
-        struct llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = n_prompt + n_gen + 8;
-        cp.n_batch = n_prompt > 512 ? n_prompt : 512;
-        cp.n_threads = threads;
-        cp.n_threads_batch = threads;
-        cp.no_perf = true;
-        struct llama_context * ctx = llama_init_from_model(model, cp);
-        if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
-        llama_token * toks = malloc(sizeof(llama_token) * (n_prompt + 1));
-        // The same synthetic prompt SmaLLM's bench uses: token ids cycling
-        // through the low part of the vocabulary.
-        for (int i = 0; i < n_prompt; i++) toks[i] = 1 + (i * 7919) % (n_vocab > 1000 ? 1000 : n_vocab - 1);
-        // Warm up: page the weights in and start the threads.
-        llama_decode(ctx, llama_batch_get_one(toks, n_prompt < 8 ? n_prompt : 8));
-        llama_memory_clear(llama_get_memory(ctx), true);
-
-        double t0 = now_s();
-        if (llama_decode(ctx, llama_batch_get_one(toks, n_prompt))) { fprintf(stderr, "decode failed\n"); return 1; }
-        double t1 = now_s();
-        llama_token next = argmax(llama_get_logits_ith(ctx, -1), n_vocab);
-        for (int i = 0; i < n_gen; i++) {
-            if (llama_decode(ctx, llama_batch_get_one(&next, 1))) { fprintf(stderr, "decode failed\n"); return 1; }
-            next = argmax(llama_get_logits_ith(ctx, -1), n_vocab);
-        }
-        double t2 = now_s();
-        printf("threads %d  prompt %d tok %.2f tok/s  gen %d tok %.2f tok/s\n",
-               threads, n_prompt, n_prompt / (t1 - t0), n_gen, n_gen / (t2 - t1));
         return 0;
     }
 

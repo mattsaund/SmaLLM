@@ -98,12 +98,12 @@ fn row_dot(kernels: &Kernels, ty: TensorType, row: &[u8], n: usize, acts: &Acts)
     }
 }
 
-/// The scaled sums of an activation vector: what tile offsets multiply.
-fn scaled_sums(acts: &Acts) -> Vec<f32> {
-    acts.sums
-        .iter()
-        .enumerate()
-        .map(|(sub, sum)| acts.scale[sub * 16 / acts.group] * *sum as f32)
+/// The sums of an activation vector that tile offsets multiply: over 32
+/// elements for a tile whose scales come in pairs, over 16 for others.
+fn tile_sums(acts: &Acts, pairs: bool) -> Vec<f32> {
+    let run = if pairs { 2 } else { 1 };
+    let runs = acts.sums.chunks_exact(run);
+    runs.map(|sums| sums.iter().map(|sum| *sum as f32).sum())
         .collect()
 }
 
@@ -143,7 +143,7 @@ fn tile_dots(
             (kernels.tile_dot())(
                 &tile,
                 acts.as_ref(),
-                scaled_sums(acts).as_ptr(),
+                tile_sums(acts, tile.pairs).as_ptr(),
                 acts.group,
                 out.as_mut_ptr(),
             )
@@ -569,7 +569,7 @@ fn four_vector_tiles_match_one_vector_tiles_exactly() {
             let acts: Vec<Acts> = (0..4)
                 .map(|_| Acts::new(kernels, &rng.floats(n, -2.0, 2.0), group))
                 .collect();
-            let sums: Vec<Vec<f32>> = acts.iter().map(scaled_sums).collect();
+            let sums: Vec<Vec<f32>> = acts.iter().map(|a| tile_sums(a, tile.pairs)).collect();
             let mut expected = vec![f32::NAN; 4 * height];
             for (k, (act, sum)) in acts.iter().zip(&sums).enumerate() {
                 // SAFETY: the tile and the activations both hold `n` columns,
@@ -659,59 +659,94 @@ fn every_backend_fills_tiles_like_the_portable_fill() {
 #[test]
 fn tile_kernels_handle_the_whole_byte_range() {
     // No weight format produces -128, but a signed tile may hold any byte.
+    // Unsigned tiles hold weights up to their largest, next to activations
+    // as large as they come, which is where sums of 16 bits would overflow.
     let mut rng = Rng(22);
+    let kinds = [(true, 0u8, false), (true, 0, true), (false, 15, false)];
+    let more = [(false, 15, true), (false, 31, true), (false, 63, false)];
     for kernels in available() {
         for height in tile_heights(kernels) {
             for (n, group) in [(32, 32), (160, 32), (256, 256), (768, 256)] {
-                let q: Vec<i8> = (0..n * height)
-                    .map(|i| [-128i8, 127, -1, 0, 1, -127][(i * 7 + i / 5) % 6])
-                    .collect();
-                let tile = Tile {
-                    height,
-                    cols: n,
-                    q: q.as_slice().into(),
-                    scale: rng.floats(n / 16 * height, -0.5, 0.5).as_slice().into(),
-                    offset: rng.floats(n / 16 * height, -0.5, 0.5).as_slice().into(),
-                    has_offset: true,
-                    signed: true,
-                    ..Tile::default()
-                };
-                let x: Vec<f32> = (0..n)
-                    .map(|i| if i % 3 == 0 { -2.5 } else { 2.5 })
-                    .collect();
-                let acts = Acts::new(scalar(), &x, group);
-                let sums = scaled_sums(&acts);
-                let mut out = vec![0.0f32; height];
-                // SAFETY: the tile, `acts` and `sums` describe `n` columns,
-                // and `out` has one slot per row.
-                unsafe {
-                    (kernels.tile_dot())(
-                        &tile,
-                        acts.as_ref(),
-                        sums.as_ptr(),
-                        group,
-                        out.as_mut_ptr(),
-                    )
-                };
-                for (r, got) in out.iter().enumerate() {
-                    let mut expected = 0.0f64;
-                    let mut magnitude = 0.0f64;
-                    for col in 0..n {
-                        let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4] as f64;
-                        let term = tile.scale[col / 16 * height + r] as f64
-                            * weight
-                            * acts.q[col] as f64
-                            * acts.scale[col / group] as f64;
-                        expected += term;
-                        magnitude += term.abs();
+                for (signed, max, pairs) in kinds.into_iter().chain(more) {
+                    let levels = [-128i8, 127, -1, 0, 1, -127];
+                    let q: Vec<i8> = (0..n * height)
+                        .map(|i| match signed {
+                            true => levels[(i * 7 + i / 5) % 6],
+                            // The largest weight, and now and then none.
+                            false => max as i8 * (i % 11 != 10) as i8,
+                        })
+                        .collect();
+                    // Two sub-blocks have the same values in a tile of pairs.
+                    let mut values = || -> Vec<f32> {
+                        let random = rng.floats(n / 16 * height, -0.5, 0.5);
+                        let sub = |i: usize| match pairs {
+                            true => (i / height) & !1,
+                            false => i / height,
+                        };
+                        let value = |i| random[sub(i) * height + i % height];
+                        (0..random.len()).map(value).collect()
+                    };
+                    let tile = Tile {
+                        height,
+                        cols: n,
+                        q: q.as_slice().into(),
+                        scale: values().as_slice().into(),
+                        offset: values().as_slice().into(),
+                        has_offset: true,
+                        signed,
+                        max,
+                        pairs,
+                        ..Tile::default()
+                    };
+                    let x: Vec<f32> = (0..n)
+                        .map(|i| if i % 37 == 0 { -2.5 } else { 2.5 })
+                        .collect();
+                    let acts = Acts::new(scalar(), &x, group);
+                    let sums = tile_sums(&acts, pairs);
+                    let mut out = vec![0.0f32; height];
+                    // SAFETY: the tile, `acts` and `sums` describe `n`
+                    // columns, and `out` has one slot per row.
+                    unsafe {
+                        (kernels.tile_dot())(
+                            &tile,
+                            acts.as_ref(),
+                            sums.as_ptr(),
+                            group,
+                            out.as_mut_ptr(),
+                        )
+                    };
+                    for (r, got) in out.iter().enumerate() {
+                        let mut expected = 0.0f64;
+                        let mut magnitude = 0.0f64;
+                        for col in 0..n {
+                            let at = col / 16 * height + r;
+                            let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4] as f64;
+                            let act = acts.q[col] as f64 * acts.scale[col / group] as f64;
+                            for term in [
+                                tile.scale[at] as f64 * weight * act,
+                                tile.offset[at] as f64 * act,
+                            ] {
+                                expected += term;
+                                magnitude += term.abs();
+                            }
+                        }
+                        let what = format!(
+                            "{} n={n} group={group} signed={signed} max={max} pairs={pairs} row {r}",
+                            kernels.name
+                        );
+                        assert_close(*got, expected, magnitude, &what);
                     }
-                    for (sub, sum) in sums.iter().enumerate() {
-                        let term = tile.offset[sub * height + r] as f64 * *sum as f64;
-                        expected += term;
-                        magnitude += term.abs();
+                    // Four vectors give exactly the same.
+                    if let Some(dot4) = kernels.tile_dot4() {
+                        let mut four = vec![0.0f32; 4 * height];
+                        let refs = [0, 1, 2, 3].map(|_| acts.as_ref());
+                        let pointers = [sums.as_ptr(); 4];
+                        // SAFETY: as above, for four vectors.
+                        unsafe { dot4(&tile, &refs, &pointers, group, four.as_mut_ptr()) };
+                        for part in four.chunks(height) {
+                            assert_eq!(part, out, "{}", kernels.name);
+                        }
                     }
-                    let what = format!("{} n={n} group={group} row {r}", kernels.name);
-                    assert_close(*got, expected, magnitude, &what);
                 }
             }
         }
@@ -815,7 +850,7 @@ fn kernel_speed() {
             }
             let picos = start.elapsed().as_secs_f64() * 1e12 / (rounds * rows * cols) as f64;
             line.push_str(&format!("  fill {picos:>6.1}"));
-            let sums = scaled_sums(&acts);
+            let sums = tile_sums(&acts, tile.pairs);
             let mut out = [0.0f32; 8];
             let rounds = 40000;
             let start = std::time::Instant::now();
@@ -883,7 +918,10 @@ fn kernel_speed() {
                 .map(|_| Acts::new(scalar(), &rng.floats(cols, -3.0, 3.0), 32))
                 .collect();
             let batch: Vec<&Acts> = (0..vectors).map(|v| &batch[v % distinct]).collect();
-            let sums: Vec<Vec<f32>> = batch.iter().map(|acts| scaled_sums(acts)).collect();
+            let sums: Vec<Vec<f32>> = batch
+                .iter()
+                .map(|acts| tile_sums(acts, tiles[0].pairs))
+                .collect();
             let mut out = [0.0f32; 32];
             let mut best = f64::MAX;
             for _ in 0..20 {

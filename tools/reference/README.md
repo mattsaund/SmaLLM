@@ -5,7 +5,8 @@ side of that comparison.
 
 | File | Role |
 |---|---|
-| `ref.c` | A small program on the llama.cpp library: tokens, greedy generation, raw logits and speed. |
+| `ref.c` | A small program on the llama.cpp library: tokens, greedy generation, raw logits and memory. |
+| `speed.py` | Compares the speed of SmaLLM, llama.cpp and Ollama. |
 | `golden.sh` | Runs `ref` over a table of models and writes `tests/golden/*.golden`. |
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
@@ -98,14 +99,31 @@ The others are templates that jinja2 refuses and SmaLLM runs, for a loop over
 
 ## Compare speed
 
+`speed.py` runs the engines in turns, keeps the best run of each, and prints
+a table. llama.cpp is its release for the platform, measured with its own
+`llama-bench`. Ollama needs a server that runs on the CPU only.
+
 ```sh
-./ref bench model.gguf 256 96 4      # prompt tokens, generated tokens, threads
-smallm bench model.gguf -p 256 -n 96 -t 4
+python3 tools/reference/speed.py --smallm target/release/smallm \
+    --llama llama-b12858 --tuned --ollama 127.0.0.1:11434 -t 8 model.gguf
 ```
 
-Both read the same synthetic prompt and generate greedily. Run each several
-times, taking turns, and keep the best run of each. A busy machine only ever
-makes a run slower.
+Three things make a comparison fair, and earlier ones here got them wrong:
+
+- **The same depth.** `smallm bench` and Ollama generate after the prompt.
+  `llama-bench` generates from an empty context unless `-d` says otherwise,
+  which made Qwen3 0.6B look 11 percent faster than it is after 256 tokens.
+- **The engine's own program.** A program on llama.cpp's library that did not
+  set up threads as `llama-bench` does measured its generation 2 to 8 percent
+  too slow, and its prompts up to a third too slow on a model of 160 MB.
+- **Its best setting as well.** llama.cpp's release uses OpenMP, whose
+  threads go to sleep between steps. With `OMP_WAIT_POLICY=active`,
+  `OMP_PROC_BIND=true` and `OMP_PLACES=cores` they spin and stay on their
+  cores, and llama.cpp generates 4 to 45 percent faster on the i7-14700K.
+  `--tuned` measures that too. The tables say which is which.
+
+A busy machine only ever makes a run slower, so the best run is the honest
+one.
 
 ## Compare architectures
 

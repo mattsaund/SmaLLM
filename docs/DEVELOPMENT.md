@@ -70,10 +70,14 @@ the caches, as generation reads it. On the desktop the tile kernel takes 6
 to 8, the fill 20 to 30, and the direct kernels 21 to 47. The same numbers
 on the board decide most of what follows.
 
-Then build the llama.cpp harness on the board and compare, the way
-[tools/reference/README.md](../tools/reference/README.md) describes:
-`ref bench` and `ref mem` against `smallm bench`, the two taking turns,
-best of several runs.
+Then compare with llama.cpp and Ollama, the way
+[tools/reference/README.md](../tools/reference/README.md) describes. On a
+board, keep the engines on the fast cores and start each run cool:
+
+```sh
+python3 tools/reference/speed.py --smallm target/release/smallm \
+    --llama llama-b12858 --tuned --cpus 6,7 -t 2 -p 128 --cool 62 model.gguf
+```
 
 Run the tests on the board too. The golden tests want model files:
 
@@ -373,11 +377,11 @@ Findings:
 
 ## How the desktop numbers were measured
 
-- Speed: `smallm bench model.gguf -p 256 -n 96 -r 1 -t N`, and
-  `ref bench model.gguf 256 96 N` for llama.cpp, three rounds, the two
-  taking turns, best run of each.
-- Memory: `smallm bench model.gguf -c 4096 -p 240 -n 16 -r 1 -t 4` (256
-  tokens in all, one cache chunk) against `ref mem model.gguf 4096 256 4`.
+- Speed: `tools/reference/speed.py` with `--tuned`, six rounds, a prompt of
+  256 tokens and 64 generated after it.
+- Memory: the three servers, each asked to read about 256 tokens and to
+  generate 64 with a 4,096-token context, one request at a time. The figure
+  is `RssAnon` of the server's processes in `/proc/PID/status`.
 - A busy machine only makes runs slower, so the best run is the honest
   one. Check `uptime` before trusting a number.
 

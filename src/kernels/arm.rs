@@ -1073,85 +1073,130 @@ unsafe fn sdot_lane<const LANE: i32>(
 unsafe fn tile_rows<D: ByteDot>(
     tile: &Tile,
     act: ActRef,
-    scaled_sums: *const f32,
+    sums: *const f32,
     group: usize,
     out: *mut f32,
 ) {
     debug_assert_eq!(tile.height, 4);
-    let subs = tile.cols / 16;
-    let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
-    // SAFETY: the tile holds `cols * 4` weights and `subs * 4` scales and
-    // offsets. The caller guarantees activations for `cols` elements in
-    // groups of `group`, their scaled sums when the tile has offsets, and
-    // room for 4 outputs. Every index below stays inside those sizes.
+    debug_assert!(group == 32 || group == 256);
+    // SAFETY: forwarded contract.
     unsafe {
-        if tile.pairs {
-            // Sub-blocks share their scales in pairs: 32 columns are summed
-            // as integers and scaled once, with the weight and activation
-            // scales multiplied first. `tile_dot4_sdot` does the same.
-            let mut total = vdupq_n_f32(0.0);
-            for pair in 0..tile.cols / 32 {
-                let mut sums = zeros();
+        match (tile.pairs, group == 32, tile.has_offset) {
+            (true, true, false) => tile_pairs::<D, 1, false>(tile, act, sums, out),
+            (true, true, true) => tile_pairs::<D, 1, true>(tile, act, sums, out),
+            (true, false, false) => tile_pairs::<D, 8, false>(tile, act, sums, out),
+            (true, false, true) => tile_pairs::<D, 8, true>(tile, act, sums, out),
+            (false, _, false) => tile_subs::<D, false>(tile, act, sums, group, out),
+            (false, _, true) => tile_subs::<D, true>(tile, act, sums, group, out),
+        }
+    }
+}
+
+/// [`tile_rows`] for tiles whose sub-blocks share their scales and offsets
+/// in pairs: 32 columns are summed as integers and scaled once. A group of
+/// activations holds `PAIRS` pairs. [`tile_pairs4`] does the same, in the
+/// same order.
+///
+/// Where a group is one pair, the two scales are multiplied before the sums
+/// are known, so that the next operation is the last. A Cortex-A76 looks
+/// ahead 128 instructions, about one pair of four vectors, and waiting for
+/// one more operation there cost 7 percent. A longer group gathers its pairs
+/// first, which saves the product of the scales.
+#[inline(always)]
+unsafe fn tile_pairs<D: ByteDot, const PAIRS: usize, const OFFSETS: bool>(
+    tile: &Tile,
+    act: ActRef,
+    sums: *const f32,
+    out: *mut f32,
+) {
+    let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
+    // SAFETY: the tile holds `cols * 4` weights and `cols / 16 * 4` scales
+    // and offsets. The caller guarantees activations for `cols` elements,
+    // their sums when the tile has offsets, and room for 4 outputs. Every
+    // index below stays inside those sizes.
+    unsafe {
+        let mut total = vdupq_n_f32(0.0);
+        for g in 0..tile.cols / (PAIRS * 32) {
+            let mut partial = vdupq_n_f32(0.0);
+            for pair in g * PAIRS..(g + 1) * PAIRS {
+                let mut integers = zeros();
                 for step in pair * 8..pair * 8 + 8 {
                     let weights = vld1q_s8(q.add(step * 16));
                     let four = (act.q.add(step * 4) as *const u32).read_unaligned();
-                    sums = D::add_lanes(sums, weights, vreinterpretq_s8_u32(vdupq_n_u32(four)));
+                    let acts = vreinterpretq_s8_u32(vdupq_n_u32(four));
+                    integers = D::add_lanes(integers, weights, acts);
                 }
-                let scales = vmulq_n_f32(
-                    vld1q_f32(scale.add(pair * 8)),
-                    *act.scale.add(pair * 32 / group),
-                );
-                total = vfmaq_f32(total, vcvtq_f32_s32(sums), scales);
+                let floats = vcvtq_f32_s32(integers);
+                let scales = vld1q_f32(scale.add(pair * 8));
+                let act_scale = *act.scale.add(g);
+                if PAIRS == 1 {
+                    total = vfmaq_f32(total, floats, vmulq_n_f32(scales, act_scale));
+                } else {
+                    partial = vfmaq_f32(partial, floats, scales);
+                }
+                if OFFSETS {
+                    let offsets = vld1q_f32(offset.add(pair * 8));
+                    let sum = *sums.add(pair);
+                    if PAIRS == 1 {
+                        total = vfmaq_n_f32(total, offsets, sum * act_scale);
+                    } else {
+                        partial = vfmaq_n_f32(partial, offsets, sum);
+                    }
+                }
             }
-            if tile.has_offset {
-                total = vaddq_f32(total, offset_terms(subs, offset, scaled_sums));
+            if PAIRS > 1 {
+                total = vfmaq_n_f32(total, partial, *act.scale.add(g));
             }
-            vst1q_f32(out, total);
-            return;
         }
+        vst1q_f32(out, total);
+    }
+}
+
+/// [`tile_rows`] for tiles with scales of their own for every 16 columns.
+#[inline(always)]
+unsafe fn tile_subs<D: ByteDot, const OFFSETS: bool>(
+    tile: &Tile,
+    act: ActRef,
+    sums: *const f32,
+    group: usize,
+    out: *mut f32,
+) {
+    let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
+    // SAFETY: as in `tile_pairs`.
+    unsafe {
         let mut total = vdupq_n_f32(0.0);
         let mut sub = 0;
         for g in 0..tile.cols / group {
             // Two sub-blocks at a time, each with its own accumulator, so
             // that neither waits for the addition of the other. A group of
             // activations always holds an even number of sub-blocks.
-            let mut even = vdupq_n_f32(0.0);
-            let mut odd = vdupq_n_f32(0.0);
+            let mut halves = [vdupq_n_f32(0.0); 2];
             for _ in 0..group / 32 {
-                even = sub_block::<D>(even, q, scale, act, sub);
-                odd = sub_block::<D>(odd, q, scale, act, sub + 1);
-                sub += 2;
+                for half in &mut halves {
+                    *half = sub_block::<D>(*half, q, scale, act, sub);
+                    if OFFSETS {
+                        *half = shifted(*half, offset, sums, sub);
+                    }
+                    sub += 1;
+                }
             }
-            total = vfmaq_n_f32(total, vaddq_f32(even, odd), *act.scale.add(g));
-        }
-        if tile.has_offset {
-            total = vaddq_f32(total, offset_terms(subs, offset, scaled_sums));
+            let partial = vaddq_f32(halves[0], halves[1]);
+            total = vfmaq_n_f32(total, partial, *act.scale.add(g));
         }
         vst1q_f32(out, total);
     }
 }
 
-/// The offset part of a tile's 4 outputs for one vector: each sub-block's
-/// offsets times the vector's scaled sum for it. Four accumulators, so that
-/// no addition waits for the one before. `subs` is a multiple of two, and
-/// the loop takes the sub-blocks in pairs.
+/// The offset term of sub-block `sub`, added to `acc`.
 #[inline(always)]
-unsafe fn offset_terms(subs: usize, offset: *const f32, scaled_sums: *const f32) -> float32x4_t {
-    // SAFETY: the caller guarantees `subs * 4` offsets and `subs` scaled
-    // sums.
-    unsafe {
-        let mut terms = [vdupq_n_f32(0.0); 4];
-        let mut sub = 0;
-        while sub < subs {
-            for lane in 0..2 {
-                let offsets = vld1q_f32(offset.add((sub + lane) * 4));
-                let at = (sub & 2) + lane;
-                terms[at] = vfmaq_n_f32(terms[at], offsets, *scaled_sums.add(sub + lane));
-            }
-            sub += 2;
-        }
-        vaddq_f32(vaddq_f32(terms[0], terms[1]), vaddq_f32(terms[2], terms[3]))
-    }
+unsafe fn shifted(
+    acc: float32x4_t,
+    offset: *const f32,
+    sums: *const f32,
+    sub: usize,
+) -> float32x4_t {
+    // SAFETY: the caller guarantees the offsets and the sums cover it.
+    unsafe { vfmaq_n_f32(acc, vld1q_f32(offset.add(sub * 4)), *sums.add(sub)) }
 }
 
 /// See [`TileDot4`], for tiles of 4 rows and CPUs with the dot product
@@ -1168,40 +1213,93 @@ unsafe fn offset_terms(subs: usize, offset: *const f32, scaled_sums: *const f32)
 unsafe fn tile_dot4_sdot(
     tile: &Tile,
     acts: &[ActRef; 4],
-    scaled_sums: &[*const f32; 4],
+    sums: &[*const f32; 4],
     group: usize,
     out: *mut f32,
 ) {
     debug_assert_eq!(tile.height, 4);
-    let subs = tile.cols / 16;
+    debug_assert!(group == 32 || group == 256);
+    // SAFETY: forwarded contract.
+    unsafe {
+        match (tile.pairs, group == 32, tile.has_offset) {
+            (true, true, false) => tile_pairs4::<1, false>(tile, acts, sums, out),
+            (true, true, true) => tile_pairs4::<1, true>(tile, acts, sums, out),
+            (true, false, false) => tile_pairs4::<8, false>(tile, acts, sums, out),
+            (true, false, true) => tile_pairs4::<8, true>(tile, acts, sums, out),
+            (false, _, false) => tile_subs4::<false>(tile, acts, sums, group, out),
+            (false, _, true) => tile_subs4::<true>(tile, acts, sums, group, out),
+        }
+    }
+}
+
+/// [`tile_pairs`] for four vectors. A pair takes two operations per vector
+/// besides its eight `sdot`s, or three with offsets, where scaling every 16
+/// columns would take twice that.
+#[inline(always)]
+unsafe fn tile_pairs4<const PAIRS: usize, const OFFSETS: bool>(
+    tile: &Tile,
+    acts: &[ActRef; 4],
+    sums: &[*const f32; 4],
+    out: *mut f32,
+) {
     let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
-    // SAFETY: as in `tile_rows`, for each of the four vectors, and `out`
+    // SAFETY: as in `tile_pairs`, for each of the four vectors, and `out`
     // has room for 4 outputs per vector.
     unsafe {
-        if tile.pairs {
-            // As in `tile_rows`: 32 columns summed as integers, then scaled
-            // once. That is three operations per vector besides the eight
-            // `sdot`s, where scaling every 16 columns took six.
-            let mut total = [vdupq_n_f32(0.0); 4];
-            for pair in 0..tile.cols / 32 {
-                let sums = pair_sums4(q, acts, pair);
-                let weight_scales = vld1q_f32(scale.add(pair * 8));
-                for (vector, total) in total.iter_mut().enumerate() {
-                    let act_scale = *acts[vector].scale.add(pair * 32 / group);
-                    let scales = vmulq_n_f32(weight_scales, act_scale);
-                    *total = vfmaq_f32(*total, vcvtq_f32_s32(sums[vector]), scales);
+        let mut total = [vdupq_n_f32(0.0); 4];
+        for g in 0..tile.cols / (PAIRS * 32) {
+            let mut partial = [vdupq_n_f32(0.0); 4];
+            for pair in g * PAIRS..(g + 1) * PAIRS {
+                let integers = pair_sums4(q, acts, pair);
+                let scales = vld1q_f32(scale.add(pair * 8));
+                for vector in 0..4 {
+                    let act_scale = *acts[vector].scale.add(g);
+                    let floats = vcvtq_f32_s32(integers[vector]);
+                    if PAIRS == 1 {
+                        let scales = vmulq_n_f32(scales, act_scale);
+                        total[vector] = vfmaq_f32(total[vector], floats, scales);
+                    } else {
+                        partial[vector] = vfmaq_f32(partial[vector], floats, scales);
+                    }
+                }
+                if OFFSETS {
+                    let offsets = vld1q_f32(offset.add(pair * 8));
+                    for vector in 0..4 {
+                        let sum = *sums[vector].add(pair);
+                        if PAIRS == 1 {
+                            let sum = sum * *acts[vector].scale.add(g);
+                            total[vector] = vfmaq_n_f32(total[vector], offsets, sum);
+                        } else {
+                            partial[vector] = vfmaq_n_f32(partial[vector], offsets, sum);
+                        }
+                    }
                 }
             }
-            for (vector, total) in total.into_iter().enumerate() {
-                let total = if tile.has_offset {
-                    vaddq_f32(total, offset_terms(subs, offset, scaled_sums[vector]))
-                } else {
-                    total
-                };
-                vst1q_f32(out.add(4 * vector), total);
+            if PAIRS > 1 {
+                for vector in 0..4 {
+                    let act_scale = *acts[vector].scale.add(g);
+                    total[vector] = vfmaq_n_f32(total[vector], partial[vector], act_scale);
+                }
             }
-            return;
         }
+        for (vector, total) in total.into_iter().enumerate() {
+            vst1q_f32(out.add(4 * vector), total);
+        }
+    }
+}
+
+/// [`tile_subs`] for four vectors.
+#[inline(always)]
+unsafe fn tile_subs4<const OFFSETS: bool>(
+    tile: &Tile,
+    acts: &[ActRef; 4],
+    sums: &[*const f32; 4],
+    group: usize,
+    out: *mut f32,
+) {
+    let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
+    // SAFETY: as in `tile_pairs4`.
+    unsafe {
         let mut total = [vdupq_n_f32(0.0); 4];
         let mut sub = 0;
         for g in 0..tile.cols / group {
@@ -1209,19 +1307,20 @@ unsafe fn tile_dot4_sdot(
             let mut odd = [vdupq_n_f32(0.0); 4];
             for _ in 0..group / 32 {
                 sub_block_pair4(&mut even, &mut odd, q, scale, acts, sub);
+                if OFFSETS {
+                    for vector in 0..4 {
+                        even[vector] = shifted(even[vector], offset, sums[vector], sub);
+                        odd[vector] = shifted(odd[vector], offset, sums[vector], sub + 1);
+                    }
+                }
                 sub += 2;
             }
-            for (vector, total) in total.iter_mut().enumerate() {
-                let both = vaddq_f32(even[vector], odd[vector]);
-                *total = vfmaq_n_f32(*total, both, *acts[vector].scale.add(g));
+            for vector in 0..4 {
+                let partial = vaddq_f32(even[vector], odd[vector]);
+                total[vector] = vfmaq_n_f32(total[vector], partial, *acts[vector].scale.add(g));
             }
         }
         for (vector, total) in total.into_iter().enumerate() {
-            let total = if tile.has_offset {
-                vaddq_f32(total, offset_terms(subs, offset, scaled_sums[vector]))
-            } else {
-                total
-            };
             vst1q_f32(out.add(4 * vector), total);
         }
     }
@@ -1356,22 +1455,16 @@ unsafe fn sub_block<D: ByteDot>(
 }
 
 /// [`tile_rows`] for every CPU.
-unsafe fn tile_dot(tile: &Tile, act: ActRef, scaled_sums: *const f32, group: usize, out: *mut f32) {
+unsafe fn tile_dot(tile: &Tile, act: ActRef, sums: *const f32, group: usize, out: *mut f32) {
     // SAFETY: forwarded contract.
-    unsafe { tile_rows::<Widening>(tile, act, scaled_sums, group, out) }
+    unsafe { tile_rows::<Widening>(tile, act, sums, group, out) }
 }
 
 /// [`tile_rows`] for CPUs with the dot product extension.
 #[target_feature(enable = "dotprod")]
-unsafe fn tile_dot_sdot(
-    tile: &Tile,
-    act: ActRef,
-    scaled_sums: *const f32,
-    group: usize,
-    out: *mut f32,
-) {
+unsafe fn tile_dot_sdot(tile: &Tile, act: ActRef, sums: *const f32, group: usize, out: *mut f32) {
     // SAFETY: forwarded contract.
-    unsafe { tile_rows::<Sdot>(tile, act, scaled_sums, group, out) }
+    unsafe { tile_rows::<Sdot>(tile, act, sums, group, out) }
 }
 
 /// Reads an unaligned little-endian u32 at `p`.

@@ -14,6 +14,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and Q8_0 rows on CPUs without a kernel 29 to 65 percent. Releases now check
   that no kernel calls another function, and a build from source uses the
   same setting, so that what is measured is what ships.
+- **Prompts are read faster, on x86 up to 1.46 times as fast.** A tile of
+  weights now meets four tokens at once on x86 too, so each weight register
+  is loaded once for four, and formats with one scale for 32 weights scale
+  them once. On an i7-14700K with 8 threads, Llama 3.2 1B goes from 854 to
+  1,228 tokens per second, Phi-4-mini from 254 to 371, Gemma 2 2B from 389 to
+  556 and gpt-oss-20b from 192 to 241. On ARM with the dot product extension,
+  the offsets of Q4_K, Q5_K, Q4_1 and Q5_1 are added on the way instead of in
+  a pass of their own: on an Allwinner A733's two fast cores, Llama 3.2 1B
+  goes from 39 to 55 tokens per second and Qwen3 0.6B from 76 to 104.
 - **AVX-512's byte multiply** where a CPU has no AVX-VNNI: AMD's Zen 4 and
   Intel's 10th and 11th generation Core. The multiplies of Q8_0, MXFP4 and
   the IQ formats take 28 percent less time with it in prompts (measured on an

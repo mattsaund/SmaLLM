@@ -20,22 +20,22 @@ use std::arch::x86_64::*;
 use std::slice;
 
 use super::scalar;
-use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, TileDot};
+use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Decoder, Group, Tile};
 
 /// Kernels for every CPU with AVX2.
-pub static KERNELS: Kernels = kernels("avx2", tile_dot);
+pub static KERNELS: Kernels = kernels("avx2", tile_dot, tile_dot4);
 
 /// Kernels for CPUs that also have AVX-VNNI.
-pub static KERNELS_VNNI: Kernels = kernels("avx2+vnni", tile_dot_vnni);
+pub static KERNELS_VNNI: Kernels = kernels("avx2+vnni", tile_dot_vnni, tile_dot4_vnni);
 
 /// Kernels for CPUs that have the same instruction as a part of AVX-512.
-pub static KERNELS_AVX512: Kernels = kernels("avx2+avx512vnni", tile_dot_avx512);
+pub static KERNELS_AVX512: Kernels = kernels("avx2+avx512vnni", tile_dot_avx512, tile_dot4_avx512);
 
-/// Builds a kernel table. Only the tile kernel differs between them.
-const fn kernels(name: &'static str, tile_dot: TileDot) -> Kernels {
+/// Builds a kernel table. Only the tile kernels differ between them.
+const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> Kernels {
     Kernels {
         name,
         dot,
@@ -60,7 +60,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot) -> Kernels {
         tile_rows: 8,
         signed_tiles: false,
         tile_dot,
-        tile_dot4: None,
+        tile_dot4: Some(tile_dot4),
         tile_fill,
     }
 }
@@ -144,210 +144,246 @@ unsafe fn hsum(v: __m256) -> f32 {
     _mm_cvtss_f32(single)
 }
 
-/// See [`TileDot`], for tiles of 8 rows.
+/// See [`TileDot`] and [`TileDot4`], for tiles of 8 rows
+/// and `V` vectors.
 ///
 /// A step loads 4 columns of all 8 rows, 32 bytes, and multiplies them with
-/// the same 4 activation bytes repeated in every lane. `maddubs` adds the
-/// products in pairs, which leaves two 16-bit sums per row. Four steps make
-/// a sub-block of 16 columns. Its sums are widened to one 32-bit sum per
-/// row, converted to floats once, and scaled with one scale per row.
+/// the same 4 activation bytes of a vector repeated in every lane. The steps
+/// of a run of columns that shares its scales are added as integers, which
+/// leaves one sum per row. The sums are converted to floats and scaled once:
+/// after 16 columns, or after 32 where the format has one scale for them.
 ///
-/// How early the 16-bit sums must be widened depends on the tile:
-///
-/// - Weights up to 31: the pair sums of all four steps fit in 16 bits, so
-///   they are added there and widened once.
-/// - Weights up to 63: two steps fit.
-/// - Signed weights: `maddubs` needs an unsigned operand, so it multiplies
-///   the weights' magnitudes with activations that carry the weights'
-///   signs. One step fills 16 bits.
-///
-/// With `VNNI`, one instruction per step multiplies and adds straight into
-/// 32-bit sums, so nothing has to fit in 16 bits. It also wants unsigned
-/// weights. Signed ones are moved up by 128, and the surplus, 128 times the
-/// sum of the activations, is taken off again. That sum is already known
-/// from quantizing them.
+/// The weights of a step are loaded once for all vectors. Every vector takes
+/// the same operations in the same order for any `V`, so its results do not
+/// depend on how many vectors are met together.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn tile_dot_impl<const VNNI: u8>(
+unsafe fn tile_kernel<const FORM: u8, const V: usize>(
     tile: &Tile,
-    act: ActRef,
-    scaled_sums: *const f32,
+    acts: &[ActRef; V],
+    sums: &[*const f32; V],
     group: usize,
     out: *mut f32,
 ) {
     debug_assert_eq!(tile.height, 8);
     debug_assert!(tile.signed || tile.max <= 63);
     debug_assert!(group == 32 || group == 256);
-    let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
-    let ones = _mm256_set1_epi16(1);
-    let zero = _mm256_setzero_ps();
-
-    // The weights and activations of step `$step`.
-    macro_rules! operands {
-        ($step:expr) => {{
-            let weights = _mm256_loadu_si256(q.add($step * 32) as *const __m256i);
-            let four = (act.q.add($step * 4) as *const i32).read_unaligned();
-            (weights, _mm256_set1_epi32(four))
-        }};
-    }
-    // The pair sums of step `$step`, for unsigned weights.
-    macro_rules! pairs {
-        ($step:expr) => {{
-            let (weights, acts) = operands!($step);
-            _mm256_maddubs_epi16(weights, acts)
-        }};
-    }
-    // The row sums of the sub-block that starts at step `$step`, by the
-    // VNNI instruction. `$flip` is XORed into the weights first. Two chains
-    // of two steps keep each addition from waiting on three others.
-    macro_rules! vnni_rows {
-        ($step:expr, $flip:expr) => {{
-            let (w0, a0) = operands!($step);
-            let (w1, a1) = operands!($step + 1);
-            let (w2, a2) = operands!($step + 2);
-            let (w3, a3) = operands!($step + 3);
-            let none = _mm256_setzero_si256();
-            let even = dpbusd::<VNNI>(none, _mm256_xor_si256(w0, $flip), a0);
-            let even = dpbusd::<VNNI>(even, _mm256_xor_si256(w2, $flip), a2);
-            let odd = dpbusd::<VNNI>(none, _mm256_xor_si256(w1, $flip), a1);
-            let odd = dpbusd::<VNNI>(odd, _mm256_xor_si256(w3, $flip), a3);
-            _mm256_add_epi32(even, odd)
-        }};
-    }
-    // The row sums of step `$step`, for signed weights.
-    macro_rules! signed_rows {
-        ($step:expr) => {{
-            let (weights, acts) = operands!($step);
-            let magnitudes = _mm256_abs_epi8(weights);
-            let pairs = _mm256_maddubs_epi16(magnitudes, _mm256_sign_epi8(acts, weights));
-            _mm256_madd_epi16(pairs, ones)
-        }};
-    }
-    // The scaled row sums of sub-block `$sub`, added to `$acc`. `$sums`
-    // yields the row sums of the sub-block whose first step is `$first`.
-    macro_rules! scaled {
-        ($acc:expr, $sub:expr, |$first:ident| $sums:expr) => {{
-            let $first = $sub * 4;
-            let sums = _mm256_cvtepi32_ps($sums);
-            _mm256_fmadd_ps(sums, _mm256_loadu_ps(scale.add($sub * 8)), $acc)
-        }};
-    }
-    // The offset term of sub-block `$sub`, added to `$acc`.
-    macro_rules! shifted {
-        ($acc:expr, $sub:expr) => {{
-            let offsets = _mm256_loadu_ps(offset.add($sub * 8));
-            _mm256_fmadd_ps(offsets, broadcast(scaled_sums.add($sub)), $acc)
-        }};
-    }
-    // Walks a tile whose activation groups hold `$pairs` pairs of
-    // sub-blocks. The two sub-blocks of a pair have accumulators of their
-    // own, so neither waits for the addition of the other. With
-    // `$offsets`, the offset term is gathered on the way, again in two
-    // accumulators.
+    // Four vectors are worth a loop of its own for each group size. One
+    // vector, which is what a batch has left over, is not.
     macro_rules! walk {
-        ($pairs:expr, $offsets:expr, |$first:ident| $sums:expr) => {{
-            let mut total = zero;
-            let (mut shift_even, mut shift_odd) = (zero, zero);
-            let mut sub = 0;
-            for g in 0..tile.cols / ($pairs * 32) {
-                let (mut even, mut odd) = (zero, zero);
-                for _ in 0..$pairs {
-                    even = scaled!(even, sub, |$first| $sums);
-                    odd = scaled!(odd, sub + 1, |$first| $sums);
-                    if $offsets {
-                        shift_even = shifted!(shift_even, sub);
-                        shift_odd = shifted!(shift_odd, sub + 1);
-                    }
-                    sub += 2;
+        ($signed:literal, $fit:literal, $steps:literal) => {
+            match (V, group) {
+                (1, _) => {
+                    tile_walk::<FORM, $signed, $fit, $steps, 0, V>(tile, acts, sums, group, out)
                 }
-                let partial = _mm256_add_ps(even, odd);
-                total = _mm256_fmadd_ps(partial, broadcast(act.scale.add(g)), total);
-            }
-            _mm256_add_ps(total, _mm256_add_ps(shift_even, shift_odd))
-        }};
-    }
-    // The walk for either group size, each with a loop of its own.
-    macro_rules! reduce {
-        ($offsets:expr, |$first:ident| $sums:expr) => {
-            if group == 32 {
-                walk!(1, $offsets, |$first| $sums)
-            } else {
-                walk!(8, $offsets, |$first| $sums)
+                (_, 32) => {
+                    const RUNS: usize = 8 / $steps;
+                    tile_walk::<FORM, $signed, $fit, $steps, RUNS, V>(tile, acts, sums, group, out)
+                }
+                _ => {
+                    const RUNS: usize = 64 / $steps;
+                    tile_walk::<FORM, $signed, $fit, $steps, RUNS, V>(tile, acts, sums, group, out)
+                }
             }
         };
     }
+    // SAFETY: forwarded contract.
+    unsafe {
+        match (tile.pairs, tile.signed) {
+            (true, true) => walk!(true, 1, 8),
+            (false, true) => walk!(true, 1, 4),
+            // How many steps fit 16 bits matters without VNNI only.
+            (true, false) if FORM != NONE || tile.max <= 15 => walk!(false, 8, 8),
+            (true, false) => walk!(false, 4, 8),
+            (false, false) if FORM != NONE || tile.max <= 31 => walk!(false, 4, 4),
+            (false, false) => walk!(false, 2, 4),
+        }
+    }
+}
 
+/// The loop of [`tile_kernel`] over the columns, in runs of `STEPS` steps
+/// that share their scales, `RUNS` of them to a group of activations. Zero
+/// `RUNS` leave that to the arguments.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn tile_walk<
+    const FORM: u8,
+    const SIGNED: bool,
+    const FIT: usize,
+    const STEPS: usize,
+    const RUNS: usize,
+    const V: usize,
+>(
+    tile: &Tile,
+    acts: &[ActRef; V],
+    sums: &[*const f32; V],
+    group: usize,
+    out: *mut f32,
+) {
+    let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
+    let runs = if RUNS == 0 { group / (STEPS * 4) } else { RUNS };
+    let zero = _mm256_setzero_ps();
+    let mut total = [zero; V];
+    let mut run = 0;
     // SAFETY: the tile holds `cols * 8` weights and `cols / 16 * 8` scales
     // and offsets. The caller guarantees activations for `cols` elements in
-    // groups of `group`, their scaled sums when the tile has offsets, and
-    // room for 8 outputs. Every index below stays inside those sizes.
+    // groups of `group`, their sums when the tile has offsets, and room for
+    // 8 outputs per vector. Every index below stays inside those sizes.
     unsafe {
-        let total = if VNNI != NONE && tile.signed {
-            let flip = _mm256_set1_epi8(-128);
-            reduce!(tile.has_offset, |s| {
-                let surplus = 128 * *act.sums.add(s / 4) as i32;
-                _mm256_sub_epi32(vnni_rows!(s, flip), _mm256_set1_epi32(surplus))
-            })
-        } else if VNNI != NONE {
-            let flip = _mm256_setzero_si256();
-            reduce!(tile.has_offset, |s| vnni_rows!(s, flip))
-        } else if tile.signed {
-            // Signed tiles come from formats without offsets.
-            reduce!(tile.has_offset, |s| {
-                let low = _mm256_add_epi32(signed_rows!(s), signed_rows!(s + 1));
-                let high = _mm256_add_epi32(signed_rows!(s + 2), signed_rows!(s + 3));
-                _mm256_add_epi32(low, high)
-            })
-        } else if tile.max <= 31 {
-            reduce!(tile.has_offset, |s| {
-                let low = _mm256_add_epi16(pairs!(s), pairs!(s + 1));
-                let high = _mm256_add_epi16(pairs!(s + 2), pairs!(s + 3));
-                _mm256_madd_epi16(_mm256_add_epi16(low, high), ones)
-            })
-        } else {
-            reduce!(tile.has_offset, |s| {
-                let low = _mm256_add_epi16(pairs!(s), pairs!(s + 1));
-                let high = _mm256_add_epi16(pairs!(s + 2), pairs!(s + 3));
-                _mm256_add_epi32(_mm256_madd_epi16(low, ones), _mm256_madd_epi16(high, ones))
-            })
-        };
-        _mm256_storeu_ps(out, total);
+        for g in 0..tile.cols / (runs * STEPS * 4) {
+            // Runs of 16 columns take turns with two accumulators, so that
+            // no addition waits for the one before.
+            let mut halves = [[zero; V]; 2];
+            for index in 0..runs {
+                let half = if STEPS == 4 { index % 2 } else { 0 };
+                let integers = run_sums::<FORM, SIGNED, FIT, STEPS, V>(q, acts, run * STEPS);
+                let at = run * (STEPS / 4) * 8;
+                let scales = _mm256_loadu_ps(scale.add(at));
+                for v in 0..V {
+                    let floats = _mm256_cvtepi32_ps(integers[v]);
+                    halves[half][v] = _mm256_fmadd_ps(floats, scales, halves[half][v]);
+                }
+                // Signed weights that were moved up by 128 have that many
+                // scales too much per activation, which is an offset too.
+                let moved = SIGNED && FORM != NONE;
+                if tile.has_offset || moved {
+                    let mut offsets = zero;
+                    if tile.has_offset {
+                        offsets = _mm256_loadu_ps(offset.add(at));
+                    }
+                    if moved {
+                        offsets = _mm256_fnmadd_ps(scales, _mm256_set1_ps(128.0), offsets);
+                    }
+                    for v in 0..V {
+                        let sum = broadcast(sums[v].add(run));
+                        halves[half][v] = _mm256_fmadd_ps(offsets, sum, halves[half][v]);
+                    }
+                }
+                run += 1;
+            }
+            for v in 0..V {
+                let mut partial = halves[0][v];
+                if STEPS == 4 {
+                    partial = _mm256_add_ps(partial, halves[1][v]);
+                }
+                total[v] = _mm256_fmadd_ps(partial, broadcast(acts[v].scale.add(g)), total[v]);
+            }
+        }
+        for (v, total) in total.iter().enumerate() {
+            _mm256_storeu_ps(out.add(8 * v), *total);
+        }
     }
 }
 
-/// The tile kernel for every CPU with AVX2.
+/// The integer sums of the `STEPS` steps from `first` on, one lane per row,
+/// for each vector.
+///
+/// Without VNNI, `maddubs` adds the products in pairs to 16 bits, and those
+/// have to be widened before they overflow. The sums of `FIT` steps fit:
+/// eight for weights up to 15, four up to 31 and two up to 63. `maddubs`
+/// needs one unsigned operand, so signed weights give it their magnitudes
+/// and their signs go to the activations. One step of those fills 16 bits.
+///
+/// With VNNI, one instruction per step multiplies and adds straight into
+/// 32-bit sums. It also wants unsigned weights. Signed ones are moved up by
+/// 128, and [`tile_walk`] takes the surplus off.
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn tile_dot(tile: &Tile, act: ActRef, scaled_sums: *const f32, group: usize, out: *mut f32) {
-    // SAFETY: forwarded contract.
-    unsafe { tile_dot_impl::<NONE>(tile, act, scaled_sums, group, out) }
+#[inline]
+unsafe fn run_sums<
+    const FORM: u8,
+    const SIGNED: bool,
+    const FIT: usize,
+    const STEPS: usize,
+    const V: usize,
+>(
+    q: *const i8,
+    acts: &[ActRef; V],
+    first: usize,
+) -> [__m256i; V] {
+    let mut sums = [_mm256_setzero_si256(); V];
+    // The weights of step `$step`, and the activations of vector `$v`.
+    macro_rules! weights {
+        ($step:expr) => {
+            _mm256_loadu_si256(q.add((first + $step) * 32) as *const __m256i)
+        };
+    }
+    macro_rules! four {
+        ($v:expr, $step:expr) => {{
+            let four = acts[$v].q.add((first + $step) * 4) as *const i32;
+            _mm256_set1_epi32(four.read_unaligned())
+        }};
+    }
+    // SAFETY: the caller guarantees the tile and every vector's activations
+    // cover the steps.
+    unsafe {
+        if FORM != NONE {
+            for step in 0..STEPS {
+                let mut weights = weights!(step);
+                if SIGNED {
+                    weights = _mm256_xor_si256(weights, _mm256_set1_epi8(-128));
+                }
+                for v in 0..V {
+                    sums[v] = dpbusd::<FORM>(sums[v], weights, four!(v, step));
+                }
+            }
+            return sums;
+        }
+        let ones = _mm256_set1_epi16(1);
+        let mut step = 0;
+        while step < STEPS {
+            let mut narrow = [_mm256_setzero_si256(); V];
+            for k in step..step + FIT {
+                let weights = weights!(k);
+                for v in 0..V {
+                    let pairs = match SIGNED {
+                        true => {
+                            let signed = _mm256_sign_epi8(four!(v, k), weights);
+                            _mm256_maddubs_epi16(_mm256_abs_epi8(weights), signed)
+                        }
+                        false => _mm256_maddubs_epi16(weights, four!(v, k)),
+                    };
+                    narrow[v] = _mm256_add_epi16(narrow[v], pairs);
+                }
+            }
+            for v in 0..V {
+                sums[v] = _mm256_add_epi32(sums[v], _mm256_madd_epi16(narrow[v], ones));
+            }
+            step += FIT;
+        }
+    }
+    sums
 }
 
-/// The tile kernel for CPUs with AVX-VNNI.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn tile_dot_vnni(
-    tile: &Tile,
-    act: ActRef,
-    scaled_sums: *const f32,
-    group: usize,
-    out: *mut f32,
-) {
-    // SAFETY: forwarded contract. This table is only chosen when the CPU
-    // reports the extension.
-    unsafe { tile_dot_impl::<VEX>(tile, act, scaled_sums, group, out) }
+/// Defines the tile kernels of one form of `vpdpbusd`: for one vector and
+/// for four.
+macro_rules! tile_kernels {
+    ($form:ident, $one:ident, $four:ident) => {
+        /// See [`tile_kernel`].
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $one(tile: &Tile, act: ActRef, sums: *const f32, group: usize, out: *mut f32) {
+            // SAFETY: forwarded contract. A table is only chosen when the
+            // CPU has its form of the instruction.
+            unsafe { tile_kernel::<$form, 1>(tile, &[act], &[sums], group, out) }
+        }
+
+        /// See [`tile_kernel`].
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $four(
+            tile: &Tile,
+            acts: &[ActRef; 4],
+            sums: &[*const f32; 4],
+            group: usize,
+            out: *mut f32,
+        ) {
+            // SAFETY: as above.
+            unsafe { tile_kernel::<$form, 4>(tile, acts, sums, group, out) }
+        }
+    };
 }
 
-/// The tile kernel for CPUs with AVX-512's form of the instruction.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn tile_dot_avx512(
-    tile: &Tile,
-    act: ActRef,
-    scaled_sums: *const f32,
-    group: usize,
-    out: *mut f32,
-) {
-    // SAFETY: as above.
-    unsafe { tile_dot_impl::<EVEX>(tile, act, scaled_sums, group, out) }
-}
+tile_kernels!(NONE, tile_dot, tile_dot4);
+tile_kernels!(VEX, tile_dot_vnni, tile_dot4_vnni);
+tile_kernels!(EVEX, tile_dot_avx512, tile_dot4_avx512);
 
 /// Which form of [`dpbusd`] a tile kernel uses: none, the one of AVX-VNNI or
 /// the one of AVX-512.

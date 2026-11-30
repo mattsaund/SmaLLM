@@ -58,16 +58,16 @@ pub type DotFloat = unsafe fn(row: *const u8, x: *const f32, n: usize) -> f32;
 /// Reduces every row of a [`Tile`] against one quantized activation vector:
 ///
 /// ```text
-/// out[r] = sum over i of (scale[i / 16][r] * q[i][r] * act.q[i] * act.scale[i / group])
-///        + sum over s of (offset[s][r] * scaled_sums[s])
+/// out[r] = sum over i of
+///     (scale[i / 16][r] * q[i][r] + offset[i / 16][r]) * act.q[i] * act.scale[i / group]
 /// ```
 ///
-/// `scaled_sums` holds `act.scale * sum(act.q)` for each run of 16 elements
-/// and is only read when the tile has offsets. `group` is the group size
-/// the activations were quantized with, 32 or 256. `out` receives one float
-/// per row of the tile.
+/// `sums` holds the sum of `act.q` over each run of 16 elements, or of 32
+/// when the tile's scales and offsets come in pairs (`Tile::pairs`). `group`
+/// is the group size the activations were quantized with, 32 or 256. `out`
+/// receives one float per row of the tile.
 pub type TileDot =
-    unsafe fn(tile: &Tile, act: ActRef, scaled_sums: *const f32, group: usize, out: *mut f32);
+    unsafe fn(tile: &Tile, act: ActRef, sums: *const f32, group: usize, out: *mut f32);
 
 /// [`TileDot`] for four activation vectors at once. `out` receives the
 /// outputs of each vector in turn, one float per row of the tile.
@@ -75,13 +75,8 @@ pub type TileDot =
 /// It must give exactly what four calls to the backend's [`TileDot`] give,
 /// so that a token's results never depend on how its batch is grouped. A
 /// backend has one when reading a weight once for several tokens pays.
-pub type TileDot4 = unsafe fn(
-    tile: &Tile,
-    acts: &[ActRef; 4],
-    scaled_sums: &[*const f32; 4],
-    group: usize,
-    out: *mut f32,
-);
+pub type TileDot4 =
+    unsafe fn(tile: &Tile, acts: &[ActRef; 4], sums: &[*const f32; 4], group: usize, out: *mut f32);
 
 /// Fills a tile with the rows in `data`, exactly as [`Tile::fill`] does, or
 /// as [`Tile::fill_signed`] does for a backend with signed tiles.

@@ -1023,18 +1023,24 @@ pub(super) unsafe fn tile_fill(
 pub(super) unsafe fn tile_dot(
     tile: &Tile,
     act: ActRef,
-    scaled_sums: *const f32,
+    sums: *const f32,
     group: usize,
     out: *mut f32,
 ) {
     let (height, cols) = (tile.height, tile.cols);
+    // The columns that share a scale and an offset.
+    let run = if tile.pairs { 32 } else { 16 };
     // SAFETY: the caller guarantees activations quantized for `cols`
-    // elements in groups of `group`, their scaled sums when the tile has
-    // offsets, and room for one output per row.
-    let (a, act_scale, out) = unsafe {
+    // elements in groups of `group`, their sums when the tile has offsets,
+    // and room for one output per row.
+    let (a, act_scale, sums, out) = unsafe {
         (
             slice::from_raw_parts(act.q, cols),
             slice::from_raw_parts(act.scale, cols / group),
+            match tile.has_offset {
+                true => slice::from_raw_parts(sums, cols / run),
+                false => &[],
+            },
             slice::from_raw_parts_mut(out, height),
         )
     };
@@ -1042,22 +1048,19 @@ pub(super) unsafe fn tile_dot(
         let mut total = 0.0f32;
         for (g, act_scale) in act_scale.iter().enumerate() {
             let mut partial = 0.0f32;
-            for sub in g * group / 16..(g + 1) * group / 16 {
+            for index in g * group / run..(g + 1) * group / run {
                 let mut integer = 0i32;
-                for col in sub * 16..sub * 16 + 16 {
+                for col in index * run..(index + 1) * run {
                     let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4];
                     integer += weight as i32 * a[col] as i32;
                 }
-                partial += tile.scale[sub * height + r] * integer as f32;
+                let at = index * run / 16 * height + r;
+                partial += tile.scale[at] * integer as f32;
+                if let Some(sum) = sums.get(index) {
+                    partial += tile.offset[at] * sum;
+                }
             }
             total += partial * act_scale;
-        }
-        if tile.has_offset {
-            // SAFETY: see above.
-            let sums = unsafe { slice::from_raw_parts(scaled_sums, cols / 16) };
-            for (sub, sum) in sums.iter().enumerate() {
-                total += tile.offset[sub * height + r] * sum;
-            }
         }
         *out = total;
     }
