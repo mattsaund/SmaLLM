@@ -239,12 +239,15 @@ impl<T: Copy + Default> Aligned<T> {
 impl<T> std::ops::Deref for Aligned<T> {
     type Target = [T];
 
+    // Tile kernels do this a few times per call of some 50 nanoseconds.
+    #[inline(always)]
     fn deref(&self) -> &[T] {
         &self.data[self.start..self.start + self.len]
     }
 }
 
 impl<T> std::ops::DerefMut for Aligned<T> {
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T] {
         &mut self.data[self.start..self.start + self.len]
     }
@@ -547,6 +550,7 @@ pub(crate) fn decode_q5_1(block: &[u8], out: &mut Group) {
 
 /// Q8_0, 34 bytes: half scale, then 32 signed bytes.
 /// weight = scale * byte
+#[inline]
 pub(crate) fn decode_q8_0(block: &[u8], out: &mut Group) {
     let b: &[u8; 34] = block.try_into().expect("Q8_0 block is 34 bytes");
     for j in 0..32 {
@@ -562,6 +566,7 @@ pub const IQ4_NL_LEVELS: [i8; 16] = [
 
 /// IQ4_NL, 18 bytes: half scale, then 16 bytes of nibbles that index
 /// [`IQ4_NL_LEVELS`]. weight = scale * level
+#[inline]
 pub(crate) fn decode_iq4_nl(block: &[u8], out: &mut Group) {
     let b: &[u8; 18] = block.try_into().expect("IQ4_NL block is 18 bytes");
     for j in 0..16 {
@@ -1099,6 +1104,7 @@ pub(crate) fn e8m0_half(e: u8) -> f32 {
 /// MXFP4, 17 bytes: an E8M0 exponent, then 16 bytes of nibbles that index
 /// [`MXFP4_LEVELS`]. Low nibbles are weights 0..16, high nibbles 16..32.
 /// weight = 2^(e - 128) * level
+#[inline]
 pub(crate) fn decode_mxfp4(block: &[u8], out: &mut Group) {
     let b: &[u8; 17] = block.try_into().expect("MXFP4 block is 17 bytes");
     for j in 0..16 {
@@ -1171,6 +1177,7 @@ pub(crate) fn decode_nvfp4(block: &[u8], out: &mut Group) {
 /// Q1_0, 18 bytes: half scale, then 16 bytes of sign bits for 128 weights.
 /// Bit `j % 8` of byte `j / 8` belongs to weight `j`. A set bit is plus.
 /// weight = d or -d
+#[inline]
 pub(crate) fn decode_q1_0(block: &[u8], out: &mut Group) {
     let b: &[u8; 18] = block.try_into().expect("Q1_0 block is 18 bytes");
     for (j, q) in out.q[..128].iter_mut().enumerate() {
@@ -1183,6 +1190,7 @@ pub(crate) fn decode_q1_0(block: &[u8], out: &mut Group) {
 /// Q2_0, 18 bytes: half scale, then 16 bytes of 2-bit values for 64
 /// weights. Byte `j / 4` holds weight `j`, starting at bit `2 * (j % 4)`.
 /// weight = d * (value - 1)
+#[inline]
 pub(crate) fn decode_q2_0(block: &[u8], out: &mut Group) {
     let b: &[u8; 18] = block.try_into().expect("Q2_0 block is 18 bytes");
     for (j, q) in out.q[..64].iter_mut().enumerate() {

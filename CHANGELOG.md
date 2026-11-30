@@ -5,6 +5,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Prompts are fast again on ARM64.** The ready-made 0.5.0 programs and
+  libraries for ARM64 read prompts 2.3 times slower than they should have: a
+  compiler setting that makes them smaller had turned a helper of the NEON
+  tile kernel into a function call. On an Allwinner A733, LFM3 1.7B went from
+  17.9 to 40.5 tokens per second, as in 0.4.0. Builds from source were not
+  affected. The same setting cost x86 prompts of Q4_0 files up to 10 percent,
+  and Q8_0 rows on CPUs without a kernel 29 to 65 percent. Releases now check
+  that no kernel calls another function, and a build from source uses the
+  same setting, so that what is measured is what ships.
 - **AVX-512's byte multiply** where a CPU has no AVX-VNNI: AMD's Zen 4 and
   Intel's 10th and 11th generation Core. The multiplies of Q8_0, MXFP4 and
   the IQ formats take 28 percent less time with it in prompts (measured on an

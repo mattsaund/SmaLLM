@@ -1,3 +1,11 @@
+# The inliner copies less, which takes a tenth off the program. Released
+# programs are built the same way (see .github/workflows/release.yml), so
+# what is measured on a build from source is what ships. Kernels must not
+# depend on it: mark their helpers `#[inline(always)]` where that is allowed,
+# and check with tools/check_kernels.py.
+[target.'cfg(all())']
+rustflags = ["-C", "llvm-args=-inline-threshold=25"]
+
 # A Windows smallm.exe runs on a machine with nothing else installed. The C
 # runtime is linked into it instead of expected to be there already as the
 # Visual C++ Redistributable, which a fresh Windows does not have.

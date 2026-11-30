@@ -57,7 +57,16 @@ cargo test --release --lib kernel_speed -- --ignored --nocapture
 ```
 
 The last command times each row kernel on a matrix that stays in the CPU
-cache. Use it when you change a kernel.
+cache. Use it when you change a kernel. Builds inline little, to be small
+(`.cargo/config.toml`), so mark a kernel's helpers `#[inline(always)]`, or
+`#[inline]` where they have a `#[target_feature]`, and do not give closures
+to an array's `map` in an inner loop. `tools/check_kernels.py` finds the
+calls that are left. It needs a build with its symbols:
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --target-dir target/symbols
+python3 tools/check_kernels.py target/symbols/release/smallm
+```
 
 Measure before and after a change to a hot path, on a quiet machine, and
 take the best of several runs: a busy machine only makes a run slower.
@@ -211,6 +220,7 @@ SmaLLM/
 │   ├── gen_pretok.py        writes the BPE families from llama.cpp's source
 │   ├── gen_unicode_maps.py  writes the WordPiece lowercase and accent tables
 │   ├── gen_iq_tables.py     writes the IQ grids from ggml's source
+│   ├── check_kernels.py     checks that a build's kernels call no other functions
 │   └── reference/           makes the golden files from llama.cpp
 │       ├── ref.c            the llama.cpp side of the golden tests
 │       ├── golden.sh        runs ref over the models

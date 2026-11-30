@@ -44,10 +44,11 @@ env:
   # library is compiled again, for size, and a panic simply stops the
   # program. That takes a third off every binary at the same speed.
   #
-  # The inliner copies less, too. The kernels do not depend on it, and the
-  # rest of the program is a tenth smaller with no measurable difference.
-  # On Linux the tables for unwinding the stack are left out, which a
-  # program that stops on a panic never reads. Windows needs them.
+  # The inliner copies less, too, as .cargo/config.toml asks of builds from
+  # source. That takes a tenth off the program. It must not reach into the
+  # kernels, which tools/check_kernels.py checks below. On Linux the tables
+  # for unwinding the stack are left out, which a program that stops on a
+  # panic never reads. Windows needs them.
   #
   # Compiling the standard library needs a nightly compiler. This one is
   # pinned, so a release never changes because the compiler did. To move
@@ -110,10 +111,12 @@ jobs:
             target: x86_64-unknown-linux-musl
             library: x86_64-unknown-linux-gnu
             env_name: X86_64_UNKNOWN_LINUX_MUSL
+            kernels: true
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-musl
             library: aarch64-unknown-linux-gnu
             env_name: AARCH64_UNKNOWN_LINUX_MUSL
+            kernels: true
           # 32-bit ARM and RISC-V are cross-built with the linker Rust
           # ships, and run under emulation before they are packaged.
           - os: ubuntu-22.04
@@ -200,6 +203,16 @@ jobs:
           got=$(${{ matrix.qemu }} "target/${{ matrix.target }}/release/smallm" version)
           echo "$got"
           [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
+
+      # A helper of a kernel that is called instead of inlined changes no
+      # result, only the speed, so nothing else would notice. The program is
+      # built once more with its symbols, and its kernels may call nothing.
+      - name: Check that the kernels are inlined
+        if: matrix.kernels
+        shell: bash
+        run: |
+          CARGO_PROFILE_RELEASE_STRIP=false cargo rustc --release --locked --target ${{ matrix.target }} --target-dir target/symbols -p smallm-program --bin smallm $SMALL_STD -- $LINK_FLAGS
+          python3 tools/check_kernels.py "target/symbols/${{ matrix.target }}/release/smallm"
 
       - name: Check it is built for Intel
         if: ${{ matrix.cross }}

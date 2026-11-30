@@ -1227,6 +1227,26 @@ unsafe fn tile_dot4_sdot(
     }
 }
 
+/// The 16 activations of sub-block `sub` for each of four vectors.
+///
+/// Written out on purpose. As a closure given to an array's `map`, called
+/// for two sub-blocks, it became a function of its own in release builds,
+/// which inline less. The call in the innermost loop, and the registers
+/// saved around it, made prompts 2.3 times slower.
+#[inline(always)]
+unsafe fn four_acts(acts: &[ActRef; 4], sub: usize) -> [int8x16_t; 4] {
+    // SAFETY: the caller guarantees every vector covers the sub-block.
+    unsafe {
+        let at = sub * 16;
+        [
+            vld1q_s8(acts[0].q.add(at)),
+            vld1q_s8(acts[1].q.add(at)),
+            vld1q_s8(acts[2].q.add(at)),
+            vld1q_s8(acts[3].q.add(at)),
+        ]
+    }
+}
+
 /// The integer sums of 32 columns, sub-blocks `2 * pair` and the next, for
 /// each row and each of four vectors.
 ///
@@ -1240,17 +1260,13 @@ unsafe fn pair_sums4(q: *const i8, acts: &[ActRef; 4], pair: usize) -> [int32x4_
     // cover the pair, and that the CPU has the dot product extension.
     unsafe {
         let sub = pair * 2;
-        let values = |half: usize| {
-            [0, 1, 2, 3].map(|vector| vld1q_s8(acts[vector].q.add((sub + half) * 16)))
-        };
-        let (first, second) = (values(0), values(1));
+        let (first, second) = (four_acts(acts, sub), four_acts(acts, sub + 1));
         let mut sums = [zeros(), zeros(), zeros(), zeros()];
-        let weights = |half: usize, k: usize| vld1q_s8(q.add(((sub + half) * 4 + k) * 16));
         // One step of one sub-block for every vector. The lane is a constant
         // of the instruction, so the steps are written out.
         macro_rules! step {
             ($half:literal, $values:ident, $k:literal) => {
-                let weights = weights($half, $k);
+                let weights = vld1q_s8(q.add(((sub + $half) * 4 + $k) * 16));
                 for vector in 0..4 {
                     sums[vector] = sdot_lane::<$k>(sums[vector], weights, $values[vector]);
                 }
@@ -1285,18 +1301,15 @@ unsafe fn sub_block_pair4(
     // cover sub-blocks `sub` and `sub + 1`, and that the CPU has the dot
     // product extension.
     unsafe {
-        let values = |half: usize| {
-            [0, 1, 2, 3].map(|vector| vld1q_s8(acts[vector].q.add((sub + half) * 16)))
-        };
-        let (first, second) = (values(0), values(1));
+        let (first, second) = (four_acts(acts, sub), four_acts(acts, sub + 1));
         let mut sums = [[vdupq_n_s32(0); 2]; 4];
-        let weights = |half: usize, k: usize| vld1q_s8(q.add(((sub + half) * 4 + k) * 16));
         // One step of both sub-blocks for every vector: eight independent
         // chains. The lane is a constant of the instruction, so the four
         // steps are written out.
         macro_rules! step {
             ($k:literal) => {
-                let (low, high) = (weights(0, $k), weights(1, $k));
+                let low = vld1q_s8(q.add((sub * 4 + $k) * 16));
+                let high = vld1q_s8(q.add(((sub + 1) * 4 + $k) * 16));
                 for vector in 0..4 {
                     sums[vector][0] = sdot_lane::<$k>(sums[vector][0], low, first[vector]);
                     sums[vector][1] = sdot_lane::<$k>(sums[vector][1], high, second[vector]);
