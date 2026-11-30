@@ -168,42 +168,34 @@ unsafe fn tile_kernel<const FORM: u8, const V: usize>(
     debug_assert_eq!(tile.height, 8);
     debug_assert!(tile.signed || tile.max <= 63);
     debug_assert!(group == 32 || group == 256);
-    // Four vectors are worth a loop of its own for each group size. One
-    // vector, which is what a batch has left over, is not.
     macro_rules! walk {
-        ($signed:literal, $fit:literal, $steps:literal) => {
-            match (V, group) {
-                (1, _) => {
-                    tile_walk::<FORM, $signed, $fit, $steps, 0, V>(tile, acts, sums, group, out)
-                }
-                (_, 32) => {
-                    const RUNS: usize = 8 / $steps;
-                    tile_walk::<FORM, $signed, $fit, $steps, RUNS, V>(tile, acts, sums, group, out)
-                }
-                _ => {
-                    const RUNS: usize = 64 / $steps;
-                    tile_walk::<FORM, $signed, $fit, $steps, RUNS, V>(tile, acts, sums, group, out)
-                }
-            }
+        ($signed:literal, $fit:literal, $steps:literal, $runs:literal) => {
+            tile_walk::<FORM, $signed, $fit, $steps, $runs, V>(tile, acts, sums, group, out)
         };
     }
+    // Four vectors are worth a loop of its own for the groups that hold one
+    // run of 32 columns, which is what Q4_0 has. The others share theirs.
+    let single = V > 1 && group == 32;
     // SAFETY: forwarded contract.
     unsafe {
         match (tile.pairs, tile.signed) {
-            (true, true) => walk!(true, 1, 8),
-            (false, true) => walk!(true, 1, 4),
+            (true, true) => walk!(true, 1, 8, 0),
+            (false, true) => walk!(true, 1, 4, 0),
             // How many steps fit 16 bits matters without VNNI only.
-            (true, false) if FORM != NONE || tile.max <= 15 => walk!(false, 8, 8),
-            (true, false) => walk!(false, 4, 8),
-            (false, false) if FORM != NONE || tile.max <= 31 => walk!(false, 4, 4),
-            (false, false) => walk!(false, 2, 4),
+            (true, false) if FORM != NONE || tile.max <= 15 => match single {
+                true => walk!(false, 8, 8, 1),
+                false => walk!(false, 8, 8, 0),
+            },
+            (true, false) => walk!(false, 4, 8, 0),
+            (false, false) if FORM != NONE || tile.max <= 31 => walk!(false, 4, 4, 0),
+            (false, false) => walk!(false, 2, 4, 0),
         }
     }
 }
 
 /// The loop of [`tile_kernel`] over the columns, in runs of `STEPS` steps
-/// that share their scales, `RUNS` of them to a group of activations. Zero
-/// `RUNS` leave that to the arguments.
+/// that share their scales. A group of activations holds `RUNS` of them, or
+/// as many as `group` says where that is zero.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
 unsafe fn tile_walk<
@@ -221,7 +213,10 @@ unsafe fn tile_walk<
     out: *mut f32,
 ) {
     let (q, scale, offset) = (tile.q.as_ptr(), tile.scale.as_ptr(), tile.offset.as_ptr());
-    let runs = if RUNS == 0 { group / (STEPS * 4) } else { RUNS };
+    let runs = match RUNS {
+        0 => group / (STEPS * 4),
+        runs => runs,
+    };
     let zero = _mm256_setzero_ps();
     let mut total = [zero; V];
     let mut run = 0;
