@@ -88,6 +88,7 @@ SmaLLM/
 │   │   ├── mod.rs           the list of element types and their sizes
 │   │   ├── quant.rs         the bit layout of every quantized block
 │   │   ├── iq_tables.rs     the IQ formats' grids, from tools/gen_iq_tables.py
+│   │   ├── low.rs           what the SIMD kernels of the low-bit formats share
 │   │   └── f16.rs           half-float conversion
 │   ├── kernels/             the hot loops
 │   │   ├── mod.rs           the kernel table and backend selection

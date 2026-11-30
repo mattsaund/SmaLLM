@@ -23,7 +23,8 @@ use super::scalar;
 use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
-use crate::tensor::quant::{self, Decoder, Group, Tile, low};
+use crate::tensor::low;
+use crate::tensor::quant::{self, Decoder, Group, Tile};
 
 /// Kernels for every CPU with AVX2.
 pub static KERNELS: Kernels = kernels("avx2", tile_dot, tile_dot4);
@@ -2610,21 +2611,21 @@ unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> (__m256i, __m256
                 (weights, none)
             }
             low::IQ3_XXS | low::IQ3_S => {
-                let (words, signs) = quant::iq3_words::<F>(block, run);
+                let (words, signs) = low::iq3_words::<F>(block, run);
                 let magnitudes = _mm256_loadu_si256(words.as_ptr() as *const __m256i);
                 (magnitudes, sign_mask(signs))
             }
             low::IQ1_S | low::IQ1_M => {
-                let (codes, ups) = quant::low_codes::<F>(block, run);
-                let weights = expand_codes(codes, &quant::IQ1_LOOKUP);
+                let (codes, ups) = low::codes::<F>(block, run);
+                let weights = expand_codes(codes, &low::IQ1_LOOKUP);
                 // Each group's byte is added to its eight weights.
                 let ups = _mm256_set1_epi32(ups as i32);
                 let each = _mm256_shuffle_epi8(ups, eight_of_each());
                 (_mm256_add_epi8(weights, each), none)
             }
             _ => {
-                let (codes, signs) = quant::low_codes::<F>(block, run);
-                (expand_codes(codes, &quant::IQ2_LOOKUP), sign_mask(signs))
+                let (codes, signs) = low::codes::<F>(block, run);
+                (expand_codes(codes, &low::IQ2_LOOKUP), sign_mask(signs))
             }
         }
     }
@@ -2650,7 +2651,7 @@ unsafe fn sign_mask(signs: u32) -> __m256i {
 }
 
 /// The 32 levels that four grid codes stand for, 2-bit indices into `lookup`
-/// (see [`quant::low_lookup`]).
+/// (see [`low::lookup`]).
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
 unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> __m256i {
@@ -2685,7 +2686,7 @@ unsafe fn row_low<const F: u8>(row: *const u8, n: usize, act: ActRef) -> f32 {
         // `act` describes `n` activations in groups of 256.
         unsafe {
             let block = row.add(g * low::bytes(F));
-            let scales = quant::low_scales::<F>(block);
+            let scales = low::scales::<F>(block);
             let acts = act.q.add(g * 256);
             let mut sum = _mm256_setzero_si256();
             for run in 0..8 {
@@ -2757,7 +2758,7 @@ unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
                 });
                 store_columns(q.add((block * 8 + run) * 256), weights);
             }
-            let scales = at.map(|row| quant::low_scales::<F>(row));
+            let scales = at.map(|row| low::scales::<F>(row));
             for half in 0..2 {
                 let first = (block * 16 + half * 8) * 8;
                 let mut values = [_mm256_setzero_ps(); 8];

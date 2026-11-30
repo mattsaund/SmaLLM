@@ -23,6 +23,7 @@ use std::arch::asm;
 use super::scalar;
 use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4};
 use crate::tensor::TensorType;
+use crate::tensor::low;
 use crate::tensor::quant::{self, Tile};
 
 /// Kernels for every AArch64 CPU.
@@ -96,6 +97,15 @@ fn row_quant_widening(ty: TensorType) -> DotQuant {
         TensorType::Q5K => row_q5_k,
         TensorType::Q6K => row_q6_k,
         TensorType::Iq4Xs => row_iq4_xs,
+        TensorType::Q2K => row_low::<{ low::Q2_K }, Widening>,
+        TensorType::Q3K => row_low::<{ low::Q3_K }, Widening>,
+        TensorType::Iq1S => row_low::<{ low::IQ1_S }, Widening>,
+        TensorType::Iq1M => row_low::<{ low::IQ1_M }, Widening>,
+        TensorType::Iq2Xxs => row_low::<{ low::IQ2_XXS }, Widening>,
+        TensorType::Iq2Xs => row_low::<{ low::IQ2_XS }, Widening>,
+        TensorType::Iq2S => row_low::<{ low::IQ2_S }, Widening>,
+        TensorType::Iq3Xxs => row_low::<{ low::IQ3_XXS }, Widening>,
+        TensorType::Iq3S => row_low::<{ low::IQ3_S }, Widening>,
         _ => scalar::row_quant(ty),
     }
 }
@@ -116,6 +126,15 @@ fn row_quant_sdot(ty: TensorType) -> DotQuant {
         TensorType::Q5K => row_q5_k_sdot,
         TensorType::Q6K => row_q6_k_sdot,
         TensorType::Iq4Xs => row_iq4_xs_sdot,
+        TensorType::Q2K => row_low_sdot::<{ low::Q2_K }>,
+        TensorType::Q3K => row_low_sdot::<{ low::Q3_K }>,
+        TensorType::Iq1S => row_low_sdot::<{ low::IQ1_S }>,
+        TensorType::Iq1M => row_low_sdot::<{ low::IQ1_M }>,
+        TensorType::Iq2Xxs => row_low_sdot::<{ low::IQ2_XXS }>,
+        TensorType::Iq2Xs => row_low_sdot::<{ low::IQ2_XS }>,
+        TensorType::Iq2S => row_low_sdot::<{ low::IQ2_S }>,
+        TensorType::Iq3Xxs => row_low_sdot::<{ low::IQ3_XXS }>,
+        TensorType::Iq3S => row_low_sdot::<{ low::IQ3_S }>,
         _ => scalar::row_quant(ty),
     }
 }
@@ -2296,6 +2315,15 @@ unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8],
         TensorType::Q5K => fill_k4::<true>,
         TensorType::Q6K => fill_q6_k,
         TensorType::Iq4Xs => fill_iq4_xs,
+        TensorType::Q2K => fill_low::<{ low::Q2_K }>,
+        TensorType::Q3K => fill_low::<{ low::Q3_K }>,
+        TensorType::Iq1S => fill_low::<{ low::IQ1_S }>,
+        TensorType::Iq1M => fill_low::<{ low::IQ1_M }>,
+        TensorType::Iq2Xxs => fill_low::<{ low::IQ2_XXS }>,
+        TensorType::Iq2Xs => fill_low::<{ low::IQ2_XS }>,
+        TensorType::Iq2S => fill_low::<{ low::IQ2_S }>,
+        TensorType::Iq3Xxs => fill_low::<{ low::IQ3_XXS }>,
+        TensorType::Iq3S => fill_low::<{ low::IQ3_S }>,
         _ => return tile.fill_signed(ty, height, data, row_bytes),
     };
     if height != 4 {
@@ -2787,6 +2815,233 @@ unsafe fn fill_q6_k(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
 // ---------------------------------------------------------------------------
 // Instantiations
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Low-bit formats
+// ---------------------------------------------------------------------------
+
+/// Run `run` of 32 weights of a block of the low-bit format `F` (see
+/// [`low`]), as signed bytes.
+#[inline(always)]
+unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> [int8x16_t; 2] {
+    // SAFETY: the caller guarantees a whole block, and `run` is below 8.
+    unsafe {
+        match F {
+            // Four runs of 2-bit weights in each 32 bytes. Q3_K has a third
+            // bit for each weight, in the first 32 bytes.
+            low::Q2_K | low::Q3_K => {
+                let first = if F == low::Q2_K { 16 } else { 32 };
+                let at = block.add(first + run / 4 * 32);
+                let shift = vdupq_n_s8(-2 * (run % 4) as i8);
+                let bit = vdupq_n_u8(1 << run);
+                let half = |half: usize| {
+                    let bytes = vld1q_u8(at.add(half * 16));
+                    let two = vandq_u8(vshlq_u8(bytes, shift), vdupq_n_u8(3));
+                    if F == low::Q2_K {
+                        return vreinterpretq_s8_u8(two);
+                    }
+                    let set = vtstq_u8(vld1q_u8(block.add(half * 16)), bit);
+                    vreinterpretq_s8_u8(vsubq_u8(two, vbicq_u8(vdupq_n_u8(4), set)))
+                };
+                [half(0), half(1)]
+            }
+            low::IQ3_XXS | low::IQ3_S => {
+                let (words, signs) = low::iq3_words::<F>(block, run);
+                let words = words.as_ptr() as *const u8;
+                with_signs([vld1q_u8(words), vld1q_u8(words.add(16))], signs)
+            }
+            low::IQ1_S | low::IQ1_M => {
+                let (codes, ups) = low::codes::<F>(block, run);
+                let [first, second] = expand_codes(codes, &low::IQ1_LOOKUP);
+                // Each group's byte is added to its eight weights.
+                let [up, up2] = eight_of_each(ups);
+                let zero = vdupq_n_u8(low::zero(F) as u8);
+                let shifted =
+                    |weights, ups| vreinterpretq_s8_u8(vsubq_u8(vaddq_u8(weights, ups), zero));
+                [shifted(first, up), shifted(second, up2)]
+            }
+            _ => {
+                let (codes, signs) = low::codes::<F>(block, run);
+                with_signs(expand_codes(codes, &low::IQ2_LOOKUP), signs)
+            }
+        }
+    }
+}
+
+/// Each of the four bytes of `bytes` eight times.
+#[inline(always)]
+unsafe fn eight_of_each(bytes: u32) -> [uint8x16_t; 2] {
+    static PLACES: [u8; 32] = {
+        let mut places = [0; 32];
+        let mut i = 0;
+        while i < 32 {
+            places[i] = i as u8 / 8;
+            i += 1;
+        }
+        places
+    };
+    // SAFETY: the table holds 32 bytes.
+    unsafe {
+        let bytes = vreinterpretq_u8_u32(vdupq_n_u32(bytes));
+        let place = |half: usize| vld1q_u8(PLACES.as_ptr().add(half * 16));
+        [vqtbl1q_u8(bytes, place(0)), vqtbl1q_u8(bytes, place(1))]
+    }
+}
+
+/// The magnitudes, negated where their bit of `signs` is set.
+#[inline(always)]
+unsafe fn with_signs(magnitudes: [uint8x16_t; 2], signs: u32) -> [int8x16_t; 2] {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe {
+        let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        let [first, second] = eight_of_each(signs);
+        // Negating is inverting and adding one.
+        let negate = |magnitudes, bytes| {
+            let negative = vtstq_u8(bytes, bits);
+            vreinterpretq_s8_u8(vsubq_u8(veorq_u8(magnitudes, negative), negative))
+        };
+        [negate(magnitudes[0], first), negate(magnitudes[1], second)]
+    }
+}
+
+/// The 32 levels that four grid codes stand for, 2-bit indices into the
+/// first four bytes of `lookup`.
+#[inline(always)]
+unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> [uint8x16_t; 2] {
+    static PLACES: [u8; 32] = {
+        let mut places = [0; 32];
+        let mut i = 0;
+        while i < 32 {
+            places[i] = i as u8 / 4;
+            i += 1;
+        }
+        places
+    };
+    // SAFETY: the tables hold 32 and 16 bytes.
+    unsafe {
+        // Each byte of the codes four times, for the four indices it holds,
+        // and each index moved to the bottom of its byte.
+        let bytes = vreinterpretq_u8_u64(vdupq_n_u64(codes));
+        let shifts = vreinterpretq_s8_u32(vdupq_n_u32(0xfafc_fe00));
+        let levels = vld1q_u8(lookup.as_ptr() as *const u8);
+        let half = |half: usize| {
+            let bytes = vqtbl1q_u8(bytes, vld1q_u8(PLACES.as_ptr().add(half * 16)));
+            vqtbl1q_u8(levels, vandq_u8(vshlq_u8(bytes, shifts), vdupq_n_u8(3)))
+        };
+        [half(0), half(1)]
+    }
+}
+
+/// The row kernel of the low-bit format `F`.
+///
+/// The sums of four sub-blocks of 16 are added across their lanes into one
+/// register and multiplied with their factors. Q2_K's minimums come off
+/// through the sums of the activations. Only the block's scales are floats.
+#[inline(always)]
+unsafe fn low_row<const F: u8, D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    let mut total = 0.0f32;
+    // SAFETY: the caller guarantees `row` holds `n / 256` blocks and `act`
+    // describes `n` activations in groups of 256.
+    unsafe {
+        for g in 0..n / 256 {
+            let block = row.add(g * low::bytes(F));
+            let scales = low::scales::<F>(block);
+            let acts = act.q.add(g * 256);
+            let mut sum = vdupq_n_s32(0);
+            for four in 0..4 {
+                let [w0, w1] = low_run::<F>(block, 2 * four);
+                let [w2, w3] = low_run::<F>(block, 2 * four + 1);
+                let acts = acts.add(four * 64);
+                let dot = |weights, sub: usize| {
+                    D::add_products(vdupq_n_s32(0), weights, vld1q_s8(acts.add(sub * 16)))
+                };
+                let first = vpaddq_s32(dot(w0, 0), dot(w1, 1));
+                let second = vpaddq_s32(dot(w2, 2), dot(w3, 3));
+                let factors = vld1_s16(scales.factors.as_ptr().add(four * 4));
+                sum = vmlaq_s32(sum, vpaddq_s32(first, second), vmovl_s16(factors));
+            }
+            let mut value = scales.scale * vaddvq_s32(sum) as f32;
+            if F == low::Q2_K {
+                let mut weighed = vdupq_n_s32(0);
+                for four in 0..4 {
+                    let sums = vld1_s16(act.sums.add(g * 16 + four * 4));
+                    let minimums = vld1_s16(scales.minimums.as_ptr().add(four * 4));
+                    weighed = vmlal_s16(weighed, sums, minimums);
+                }
+                value -= scales.minimum * vaddvq_s32(weighed) as f32;
+            }
+            total += value * *act.scale.add(g);
+        }
+    }
+    total
+}
+
+/// [`low_row`] for CPUs without the dot product extension, or with a product
+/// `D` that the caller vouches for.
+unsafe fn row_low<const F: u8, D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { low_row::<F, D>(row, n, act) }
+}
+
+/// [`low_row`] with the dot product extension.
+#[target_feature(enable = "dotprod")]
+unsafe fn row_low_sdot<const F: u8>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { low_row::<F, Sdot>(row, n, act) }
+}
+
+/// Fills a tile with rows of the low-bit format `F`.
+unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
+    let (q, scale, offset) = (
+        tile.q.as_mut_ptr(),
+        tile.scale.as_mut_ptr(),
+        tile.offset.as_mut_ptr(),
+    );
+    // SAFETY: the caller guarantees `tile.cols / 256` blocks behind every row
+    // pointer and a tile sized for them.
+    unsafe {
+        let zero = vdupq_n_f32(0.0);
+        let mut any = vdupq_n_u32(0);
+        for index in 0..tile.cols / 256 {
+            let mut scales = [const { None }; 4];
+            for r in 0..4 {
+                scales[r] = Some(low::scales::<F>(rows[r].add(index * low::bytes(F))));
+            }
+            for part in 0..4 {
+                let mut values = [zero; 4];
+                let mut offsets = [zero; 4];
+                for (r, row) in scales.iter().flatten().enumerate() {
+                    let floats = |integers: &[i16; 16]| {
+                        let four = vld1_s16(integers.as_ptr().add(part * 4));
+                        vcvtq_f32_s32(vmovl_s16(four))
+                    };
+                    values[r] = vmulq_n_f32(floats(&row.factors), row.scale);
+                    // Only Q2_K has offsets. Zero times a scale that is not
+                    // a number is not one either, as in the portable fill.
+                    offsets[r] = match F {
+                        low::Q2_K => vnegq_f32(vmulq_n_f32(floats(&row.minimums), row.minimum)),
+                        _ => vsubq_f32(zero, vmulq_n_f32(values[r], 0.0)),
+                    };
+                    any = vorrq_u32(any, nonzero(offsets[r]));
+                }
+                store_affine(scale.add((index * 16 + part * 4) * 4), values, 1);
+                store_affine(offset.add((index * 16 + part * 4) * 4), offsets, 1);
+            }
+            for run in 0..8 {
+                let mut halves = [[vdupq_n_u8(0); 4]; 2];
+                for r in 0..4 {
+                    let weights = low_run::<F>(rows[r].add(index * low::bytes(F)), run);
+                    halves[0][r] = vreinterpretq_u8_s8(weights[0]);
+                    halves[1][r] = vreinterpretq_u8_s8(weights[1]);
+                }
+                for (half, weights) in halves.into_iter().enumerate() {
+                    store_columns(q.add((index * 16 + run * 2 + half) * 64), weights);
+                }
+            }
+        }
+        vmaxvq_u32(any) != 0
+    }
+}
 
 /// Defines the two instances of a generic row kernel: one for every CPU and
 /// one for CPUs with the dot product extension.

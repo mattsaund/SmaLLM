@@ -6,6 +6,8 @@
 
 pub mod f16;
 mod iq_tables;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod low;
 pub mod quant;
 
 /// The element types this engine can compute with.
