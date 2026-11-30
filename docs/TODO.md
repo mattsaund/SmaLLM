@@ -124,8 +124,8 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] The weight formats NVFP4, Q1_0 and Q2_0, with AVX2 and NEON kernels for NVFP4 and Q2_0.
 - [ ] The weight format F8_E4M3, which llama.cpp added after b11846.
 - [ ] PLaMo 2's tokenizer.
-- [ ] Models split across several GGUF files (`-00001-of-00004.gguf`), the way large models ship. The downloader
-      skips them today, and the loader reads one file.
+- [x] Models split across several GGUF files (`-00001-of-00004.gguf`), the way large models ship. `pull` gets all
+      the files, and they are mapped as one.
 
 ## Generation
 

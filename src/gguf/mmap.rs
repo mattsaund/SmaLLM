@@ -4,16 +4,27 @@
 //! shared with the page cache, so loading is instant and the weights cost no
 //! private memory. Platforms without a mapping call read the file into the
 //! heap instead.
+//!
+//! A model in several files is mapped as one: the files lie one after
+//! another in a range of addresses, and an offset says where a tensor is
+//! whichever file it came from.
 
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
 
 use crate::error::Result;
 
-/// The bytes of a model file, mapped or owned.
+/// Files that are mapped together start at multiples of this, which is what
+/// Windows maps at and a multiple of every page size in use.
+const FILE_ALIGNMENT: usize = 64 * 1024;
+
+/// The bytes of a model's files, mapped or owned.
 pub struct Mapping {
     ptr: *const u8,
     len: usize,
+    /// Where each file is. What lies between two of them is not to be read.
+    files: Vec<Range<usize>>,
     backing: Backing,
 }
 
@@ -33,45 +44,75 @@ unsafe impl Sync for Mapping {}
 impl Mapping {
     /// Opens `path` read-only.
     pub fn open(path: &Path) -> Result<Mapping> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        if len > usize::MAX as u64 {
-            return Err(crate::Error::invalid(
-                "the file is larger than this system can address",
-            ));
+        Mapping::open_all(&[path])
+    }
+
+    /// Opens files that belong together read-only, one after another.
+    /// [`files`](Self::files) says where each one is.
+    pub fn open_all<P: AsRef<Path>>(paths: &[P]) -> Result<Mapping> {
+        let too_large =
+            || crate::Error::invalid("the model is larger than this system can address");
+        let mut files = Vec::with_capacity(paths.len());
+        let mut opened = Vec::with_capacity(paths.len());
+        let mut end = 0usize;
+        for path in paths {
+            let path = path.as_ref();
+            let file = match File::open(path) {
+                // The name matters when a part of a model is missing.
+                Err(error) if paths.len() > 1 => {
+                    let what = format!("{}: {error}", path.display());
+                    return Err(std::io::Error::new(error.kind(), what).into());
+                }
+                file => file?,
+            };
+            let len = usize::try_from(file.metadata()?.len()).map_err(|_| too_large())?;
+            let start = end
+                .checked_next_multiple_of(FILE_ALIGNMENT)
+                .ok_or_else(too_large)?;
+            end = start.checked_add(len).ok_or_else(too_large)?;
+            files.push(start..end);
+            opened.push(file);
         }
-        let len = len as usize;
-        if len == 0 {
-            return Ok(Mapping::from_vec(Vec::new()));
+        if files.iter().any(|file| file.is_empty()) {
+            return Mapping::read_files(opened, files);
         }
-        Mapping::map_file(file, len)
+        Mapping::map_files(opened, files)
     }
 
     /// Wraps bytes that are already in memory.
     pub fn from_vec(bytes: Vec<u8>) -> Mapping {
+        let whole = 0..bytes.len();
         Mapping {
             ptr: bytes.as_ptr(),
             len: bytes.len(),
+            files: vec![whole],
             backing: Backing::Heap(bytes),
         }
     }
 
-    /// The whole file.
+    /// All the files, with what lies between them.
     pub fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `ptr` points at `len` readable bytes for as long as `self`
-        // lives, and nothing writes to them.
+        // SAFETY: `ptr` points at `len` bytes for as long as `self` lives,
+        // and nothing writes to them. Those of the files are readable, and
+        // the parser hands out no others.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    /// Size of the file in bytes.
+    /// Where each file is, in order.
+    pub fn files(&self) -> &[Range<usize>] {
+        &self.files
+    }
+
+    /// Size of the mapping in bytes: of the file, or of all of them with
+    /// what lies between them.
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// True when the file has no bytes.
+    /// True when there are no bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -91,10 +132,13 @@ impl Mapping {
         if self.len == 0 {
             return Ok(());
         }
-        // SAFETY: the range is this mapping's own, which stays valid for
-        // as long as `self` does. Locking only changes how pages are kept.
-        if unsafe { sys::mlock(self.ptr.cast(), self.len) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        for file in &self.files {
+            // SAFETY: the range is this mapping's own, which stays valid for
+            // as long as `self` does. Locking only changes how pages are
+            // kept.
+            if unsafe { sys::mlock(self.ptr.add(file.start).cast(), file.len()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
         Ok(())
     }
@@ -108,74 +152,130 @@ impl Mapping {
         ))
     }
 
+    /// Maps `files` at their places. The first one is mapped over the whole
+    /// range, which reserves the addresses, and the others over it.
     #[cfg(unix)]
-    fn map_file(file: File, len: usize) -> Result<Mapping> {
+    fn map_files(opened: Vec<File>, files: Vec<Range<usize>>) -> Result<Mapping> {
         use std::os::fd::AsRawFd;
-        // SAFETY: a private read-only mapping of an open file. The kernel
-        // validates every argument, and failure is reported as MAP_FAILED.
-        let ptr = unsafe {
-            sys::mmap(
-                std::ptr::null_mut(),
-                len,
-                sys::PROT_READ,
-                sys::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
+        let len = files.last().map_or(0, |file| file.end);
+        let (shared, fixed) = (sys::MAP_PRIVATE, sys::MAP_PRIVATE | sys::MAP_FIXED);
+        let map = |at: *mut std::ffi::c_void, len: usize, flags, file: &File| {
+            // SAFETY: private read-only mappings of open files. The kernel
+            // validates every argument, and failure is reported as
+            // MAP_FAILED. A fixed address is only given within a mapping of
+            // this function's own.
+            unsafe { sys::mmap(at, len, sys::PROT_READ, flags, file.as_raw_fd(), 0) }
         };
+        let ptr = map(std::ptr::null_mut(), len, shared, &opened[0]);
         if ptr as isize == -1 {
             // Some filesystems cannot be mapped. Reading still works there.
-            return Mapping::read_file(file, len);
+            return Mapping::read_files(opened, files);
         }
-        Ok(Mapping {
+        let mapping = Mapping {
             ptr: ptr as *const u8,
             len,
+            files,
             backing: Backing::Mapped,
-        })
+        };
+        for (place, file) in mapping.files.iter().zip(&opened).skip(1) {
+            // SAFETY: the place lies within the mapping above.
+            let at = unsafe { ptr.add(place.start) };
+            if map(at, place.len(), fixed, file) as isize == -1 {
+                let files = mapping.files.clone();
+                drop(mapping);
+                return Mapping::read_files(opened, files);
+            }
+        }
+        Ok(mapping)
     }
 
+    /// Maps `files` at their places, in a range of addresses that was free a
+    /// moment ago. Another thread may have taken some of it since, which is
+    /// why this tries a few times.
     #[cfg(windows)]
-    fn map_file(file: File, len: usize) -> Result<Mapping> {
+    fn map_files(opened: Vec<File>, files: Vec<Range<usize>>) -> Result<Mapping> {
         use std::os::windows::io::AsRawHandle;
-        // SAFETY: both calls validate their arguments and return null on
-        // failure. The view keeps the file data alive after the mapping
-        // handle is closed.
-        unsafe {
-            let mapping = sys::CreateFileMappingW(
-                file.as_raw_handle() as *mut _,
-                std::ptr::null_mut(),
-                sys::PAGE_READONLY,
-                0,
-                0,
-                std::ptr::null(),
-            );
-            if mapping.is_null() {
-                return Mapping::read_file(file, len);
-            }
-            let view = sys::MapViewOfFile(mapping, sys::FILE_MAP_READ, 0, 0, 0);
-            sys::CloseHandle(mapping);
-            if view.is_null() {
-                return Mapping::read_file(file, len);
-            }
-            Ok(Mapping {
-                ptr: view as *const u8,
+        let len = files.last().map_or(0, |file| file.end);
+        for _ in 0..8 {
+            let mut mapping = Mapping {
+                ptr: std::ptr::null(),
                 len,
+                files: Vec::new(),
                 backing: Backing::Mapped,
-            })
+            };
+            if files.len() > 1 {
+                // SAFETY: reserves addresses and frees them again, which
+                // touches no memory. Failure is reported as null.
+                let free = unsafe {
+                    let at = sys::VirtualAlloc(std::ptr::null(), len, sys::RESERVE, sys::NO_ACCESS);
+                    if !at.is_null() {
+                        sys::VirtualFree(at, 0, sys::RELEASE);
+                    }
+                    at
+                };
+                if free.is_null() {
+                    break;
+                }
+                mapping.ptr = free as *const u8;
+            }
+            for (place, file) in files.iter().zip(&opened) {
+                // SAFETY: the calls validate their arguments and return null
+                // on failure. The view keeps the file data alive after the
+                // handle of its mapping is closed.
+                let view = unsafe {
+                    let handle = sys::CreateFileMappingW(
+                        file.as_raw_handle() as *mut _,
+                        std::ptr::null_mut(),
+                        sys::PAGE_READONLY,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    );
+                    if handle.is_null() {
+                        break;
+                    }
+                    let at = match mapping.ptr.is_null() {
+                        true => std::ptr::null(),
+                        false => mapping.ptr.wrapping_add(place.start).cast(),
+                    };
+                    let view = sys::MapViewOfFileEx(handle, sys::FILE_MAP_READ, 0, 0, 0, at);
+                    sys::CloseHandle(handle);
+                    view
+                };
+                if view.is_null() {
+                    break;
+                }
+                if mapping.ptr.is_null() {
+                    mapping.ptr = view as *const u8;
+                }
+                mapping.files.push(place.clone());
+            }
+            if mapping.files.len() == files.len() {
+                return Ok(mapping);
+            }
         }
+        Mapping::read_files(opened, files)
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn map_file(file: File, len: usize) -> Result<Mapping> {
-        Mapping::read_file(file, len)
+    fn map_files(opened: Vec<File>, files: Vec<Range<usize>>) -> Result<Mapping> {
+        Mapping::read_files(opened, files)
     }
 
-    /// Reads the whole file into the heap.
-    fn read_file(mut file: File, len: usize) -> Result<Mapping> {
+    /// Reads `files` into the heap, at their places.
+    fn read_files(opened: Vec<File>, files: Vec<Range<usize>>) -> Result<Mapping> {
         use std::io::Read;
-        let mut bytes = Vec::with_capacity(len);
-        file.read_to_end(&mut bytes)?;
-        Ok(Mapping::from_vec(bytes))
+        let mut bytes = Vec::with_capacity(files.last().map_or(0, |file| file.end));
+        for (mut file, place) in opened.into_iter().zip(&files) {
+            bytes.resize(place.start, 0);
+            file.read_to_end(&mut bytes)?;
+            if bytes.len() != place.end {
+                return Err(crate::Error::invalid("a file changed while it was read"));
+            }
+        }
+        let mut mapping = Mapping::from_vec(bytes);
+        mapping.files = files;
+        Ok(mapping)
     }
 }
 
@@ -184,16 +284,19 @@ impl Drop for Mapping {
         match self.backing {
             #[cfg(unix)]
             Backing::Mapped => {
-                // SAFETY: `ptr` and `len` are exactly what mmap returned.
+                // SAFETY: `ptr` and `len` are exactly what mmap returned,
+                // and the other files lie within that.
                 unsafe {
                     sys::munmap(self.ptr as *mut _, self.len);
                 }
             }
             #[cfg(windows)]
             Backing::Mapped => {
-                // SAFETY: `ptr` is the address MapViewOfFile returned.
-                unsafe {
-                    sys::UnmapViewOfFile(self.ptr as *const _);
+                for file in &self.files {
+                    // SAFETY: each is the address of a view of its own.
+                    unsafe {
+                        sys::UnmapViewOfFile(self.ptr.add(file.start) as *const _);
+                    }
                 }
             }
             Backing::Heap(_) => {}
@@ -208,6 +311,7 @@ mod sys {
 
     pub const PROT_READ: c_int = 1;
     pub const MAP_PRIVATE: c_int = 2;
+    pub const MAP_FIXED: c_int = 0x10;
 
     /// `off_t`. It is 32 bits wide only on 32-bit systems whose C library
     /// predates large file support by default.
@@ -243,6 +347,10 @@ mod sys {
 
     pub const PAGE_READONLY: u32 = 0x02;
     pub const FILE_MAP_READ: u32 = 0x04;
+    /// `MEM_RESERVE`, `MEM_RELEASE` and `PAGE_NOACCESS`.
+    pub const RESERVE: u32 = 0x2000;
+    pub const RELEASE: u32 = 0x8000;
+    pub const NO_ACCESS: u32 = 0x01;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -254,13 +362,21 @@ mod sys {
             size_low: u32,
             name: *const u16,
         ) -> *mut c_void;
-        pub fn MapViewOfFile(
+        pub fn MapViewOfFileEx(
             mapping: *mut c_void,
             access: u32,
             offset_high: u32,
             offset_low: u32,
             bytes: usize,
+            address: *const c_void,
         ) -> *mut c_void;
+        pub fn VirtualAlloc(
+            address: *const c_void,
+            bytes: usize,
+            kind: u32,
+            protect: u32,
+        ) -> *mut c_void;
+        pub fn VirtualFree(address: *mut c_void, bytes: usize, kind: u32) -> i32;
         pub fn UnmapViewOfFile(address: *const c_void) -> i32;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
     }
@@ -301,6 +417,47 @@ mod tests {
         drop(map);
         std::fs::remove_file(&path).unwrap();
         assert!(Mapping::from_vec(Vec::new()).lock().is_ok());
+    }
+
+    #[test]
+    fn several_files_lie_one_after_another() {
+        let dir = std::env::temp_dir().join(format!("smallm-mmap-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Lengths that end within a page, at its end, and beyond the
+        // alignment.
+        let contents = [
+            vec![1u8; 5000],
+            vec![2u8; 65536],
+            vec![3u8; 70000],
+            vec![4u8; 1],
+        ];
+        let paths: Vec<_> = (0..contents.len())
+            .map(|index| dir.join(index.to_string()))
+            .collect();
+        for (path, bytes) in paths.iter().zip(&contents) {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let map = Mapping::open_all(&paths).unwrap();
+        assert_eq!(map.is_mapped(), cfg!(any(unix, windows)));
+        for _ in 0..2 {
+            for (file, bytes) in map.files().iter().zip(&contents) {
+                assert_eq!(file.start % FILE_ALIGNMENT, 0);
+                assert_eq!(&map.as_slice()[file.clone()], &bytes[..]);
+            }
+        }
+        assert_eq!(map.len(), map.files()[3].end);
+        // A file that is not there is named.
+        let missing = [paths[0].clone(), dir.join("missing")];
+        let error = Mapping::open_all(&missing).err().unwrap().to_string();
+        assert!(error.contains("missing"), "{error}");
+        // So is one without bytes read, if there is nothing to map.
+        std::fs::write(&paths[1], b"").unwrap();
+        let copy = Mapping::open_all(&paths).unwrap();
+        assert!(!copy.is_mapped());
+        assert_eq!(&copy.as_slice()[copy.files()[2].clone()], &contents[2][..]);
+        drop(copy);
+        drop(map);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

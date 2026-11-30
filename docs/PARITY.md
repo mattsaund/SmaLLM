@@ -111,6 +111,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Missing from SmaLLM | DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Bloom, MPT, T5, RWKV's distillations of Qwen and more | Has them | Has some |
 | Image and audio input | No | Yes | Images |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
+| Models in several files | Yes, downloaded and loaded | Yes | Yes |
 | Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV | Same, plus PLaMo 2 | Same |
 | Embeddings | BERT, nomic-bert, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same, and ModernBERT, Jina, NeoBERT, EuroBERT | Yes |
 | Reranking | Yes | Yes | No |

@@ -73,7 +73,8 @@ SmaLLM/
 │   ├── gguf/                reads model files
 │   │   ├── mod.rs           header, metadata and the tensor table
 │   │   ├── reader.rs        bounds-checked little-endian cursor
-│   │   └── mmap.rs          memory maps the file on each system
+│   │   ├── split.rs         the names of models in several files
+│   │   └── mmap.rs          memory maps the files on each system
 │   ├── tensor/              weight formats
 │   │   ├── mod.rs           the list of element types and their sizes
 │   │   ├── quant.rs         the bit layout of every quantized block

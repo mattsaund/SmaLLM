@@ -115,15 +115,36 @@ pub fn paint(style: &str, text: &str) -> String {
     }
 }
 
+/// Makes the program end when what reads its output does, as in
+/// `smallm list | head -1`. Not for a server, which outlives its clients.
+pub fn end_with_the_pipe() {
+    sys::end_with_the_pipe();
+}
+
 #[cfg(unix)]
 mod sys {
     use std::ffi::c_int;
 
     const SIGINT: c_int = 2;
+    const SIGPIPE: c_int = 13;
 
     unsafe extern "C" {
         fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
         fn _exit(code: c_int) -> !;
+    }
+
+    /// Ends the program in silence, as a tool whose output nobody reads any
+    /// more does.
+    extern "C" fn on_closed_pipe(_signal: c_int) {
+        // SAFETY: as above. 141 is the conventional status.
+        unsafe { _exit(141) }
+    }
+
+    pub fn end_with_the_pipe() {
+        // SAFETY: the handler is async-signal-safe.
+        unsafe {
+            signal(SIGPIPE, on_closed_pipe);
+        }
     }
 
     /// Runs inside the signal, so it only touches atomics and `_exit`.
@@ -194,6 +215,9 @@ mod sys {
     unsafe extern "system" fn on_control(kind: u32) -> i32 {
         i32::from(kind == CTRL_C_EVENT && super::take_interrupt())
     }
+
+    /// Writes fail here instead, which ends the program as well.
+    pub fn end_with_the_pipe() {}
 
     pub fn install() {
         // SAFETY: the handler only touches atomics.
@@ -271,6 +295,8 @@ mod sys {
 
 #[cfg(not(any(unix, windows)))]
 mod sys {
+    pub fn end_with_the_pipe() {}
+
     pub fn install() {}
 
     pub fn enable_ansi() -> bool {

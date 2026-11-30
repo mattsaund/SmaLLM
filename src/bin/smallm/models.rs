@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use smallm::gguf::{Part, parts};
+
 /// The folder downloaded models are kept in.
 ///
 /// `SMALLM_MODELS`, then the `models` setting, override the default, which
@@ -33,10 +35,19 @@ pub fn models_dir() -> PathBuf {
 
 /// One downloaded model.
 pub struct Entry {
-    /// The file name without its `.gguf` extension.
+    /// The file name without its `.gguf` extension, and without the number
+    /// of a part when the model is in several files.
     pub name: String,
+    /// The file, or the first of several.
     pub path: PathBuf,
+    /// Its size, that of all the files.
     pub bytes: u64,
+}
+
+/// The files of the model at `path`, which are several when its name is that
+/// of a part.
+pub fn files(path: &Path) -> Vec<PathBuf> {
+    parts(path).unwrap_or_else(|| vec![path.to_path_buf()])
 }
 
 /// The models in `dir`, sorted by name.
@@ -47,12 +58,15 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     let mut models: Vec<Entry> = entries
         .filter_map(|entry| {
             let path = entry.ok()?.path();
-            let name = path
-                .file_name()?
-                .to_str()?
-                .strip_suffix(".gguf")?
-                .to_string();
-            let bytes = path.metadata().ok()?.len();
+            let file = path.file_name()?.to_str()?;
+            let name = match Part::parse(file) {
+                // The first part stands for all of them.
+                Some(part) if part.number > 1 => return None,
+                Some(part) => part.name.to_string(),
+                None => file.strip_suffix(".gguf")?.to_string(),
+            };
+            let size = |path: &PathBuf| path.metadata().map_or(0, |meta| meta.len());
+            let bytes = files(&path).iter().map(size).sum();
             Some(Entry { name, path, bytes })
         })
         .collect();
@@ -76,7 +90,10 @@ pub fn resolve(name: &str) -> Result<PathBuf, String> {
 /// The lookup half of [`resolve`], in a given folder.
 pub fn resolve_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let models = list(dir);
-    let wanted = name.strip_suffix(".gguf").unwrap_or(name);
+    let wanted = match Part::parse(name) {
+        Some(part) => part.name,
+        None => name.strip_suffix(".gguf").unwrap_or(name),
+    };
     if let Some(exact) = models.iter().find(|model| model.name == wanted) {
         return Ok(exact.path.clone());
     }
@@ -154,6 +171,22 @@ mod tests {
         assert_eq!(names, ["a-model", "b-model"]);
         assert_eq!(models[0].bytes, 10);
         assert!(list(&dir.0.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn a_model_in_several_files_is_listed_once() {
+        let dir = TempDir::new("parts");
+        for part in 1..=3 {
+            dir.add(&format!("big-Q4_0-{part:05}-of-00003.gguf"), part * 10);
+        }
+        let models = list(&dir.0);
+        assert_eq!(models.len(), 1);
+        assert_eq!((models[0].name.as_str(), models[0].bytes), ("big-Q4_0", 60));
+        for name in ["big-Q4_0", "q4_0", "big-Q4_0-00002-of-00003.gguf"] {
+            let path = resolve_in(&dir.0, name).unwrap();
+            assert!(path.ends_with("big-Q4_0-00001-of-00003.gguf"), "{name}");
+            assert_eq!(files(&path).len(), 3);
+        }
     }
 
     #[test]

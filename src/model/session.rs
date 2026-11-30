@@ -330,13 +330,18 @@ impl Session {
                 hash.add(&frequency.to_le_bytes());
             }
         }
-        // The file's length and a little of it here and there, so that
-        // models of the same shape are told apart without reading them.
-        let file = model.gguf().mapping().as_slice();
-        hash.add(&(file.len() as u64).to_le_bytes());
-        for part in 0..64 {
-            let start = file.len() / 64 * part;
-            hash.add(&file[start..(start + 64).min(file.len())]);
+        // The size and the start of some tensors, so that models of the same
+        // shape are told apart without reading them.
+        let file = model.gguf();
+        let tensors = file.tensors();
+        hash.add(&(tensors.len() as u64).to_le_bytes());
+        for index in 0..64 {
+            let Some(tensor) = tensors.get(index * tensors.len() / 64) else {
+                continue;
+            };
+            let data = file.tensor_data(tensor);
+            hash.add(&(data.len() as u64).to_le_bytes());
+            hash.add(&data[..data.len().min(64)]);
         }
         hash
     }

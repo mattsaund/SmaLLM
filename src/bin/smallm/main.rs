@@ -59,6 +59,9 @@ fn main() -> ExitCode {
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--help" || arg == "-h");
     let rest = rest.into_iter();
+    if command != "serve" {
+        term::end_with_the_pipe();
+    }
 
     let result = match (command.as_str(), wants_help) {
         ("help" | "--help" | "-h", _) => show(HELP.to_string()),

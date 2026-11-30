@@ -8,13 +8,19 @@
 //!
 //! Parsing copies nothing large. Strings, arrays and tensor data stay in the
 //! file mapping, and the accessors hand out slices of it.
+//!
+//! A large model may come in several files, each a GGUF of its own with some
+//! of the tensors. They are read as if they were one.
 
 mod mmap;
 mod reader;
+mod split;
 
 pub use mmap::Mapping;
+pub use split::{Part, parts};
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -347,9 +353,26 @@ pub struct Gguf {
 }
 
 impl Gguf {
-    /// Opens and parses the file at `path`.
+    /// Opens and parses the file at `path`. If it is one of several that a
+    /// model is split over (`name-00001-of-00004.gguf`), the others are
+    /// opened with it.
     pub fn open(path: impl AsRef<Path>) -> Result<Gguf> {
-        Gguf::parse(Arc::new(Mapping::open(path.as_ref())?))
+        let path = path.as_ref();
+        let file = Gguf::parse_files(Arc::new(Mapping::open(path)?))?;
+        let count = file.get_usize("split.count").unwrap_or(1);
+        if count <= 1 {
+            return Ok(file);
+        }
+        match parts(path) {
+            Some(paths) if paths.len() == count => {
+                drop(file);
+                Gguf::parse(Arc::new(Mapping::open_all(&paths)?))
+            }
+            _ => Err(Error::format(format!(
+                "this is one of {count} files that belong together, and their names have to \
+                 end in -00001-of-{count:05}.gguf and so on"
+            ))),
+        }
     }
 
     /// Reads the whole file into memory and keeps it there. See
@@ -363,10 +386,63 @@ impl Gguf {
         Gguf::parse(Arc::new(Mapping::from_vec(bytes)))
     }
 
-    /// Parses the header, metadata and tensor table of a mapped file.
+    /// Parses the header, metadata and tensor table of a mapped file, or of
+    /// all the files of a model.
     pub fn parse(map: Arc<Mapping>) -> Result<Gguf> {
-        let data = map.as_slice();
-        let mut reader = Reader::new(data, 0);
+        let file = Gguf::parse_files(map)?;
+        let expected = file.get_usize("split.tensors.count");
+        let count = file.get_usize("split.count").unwrap_or(1);
+        if count != file.map.files().len() && count > 1
+            || expected.is_some_and(|expected| expected != file.tensors.len())
+        {
+            return Err(Error::format(
+                "the files are not the parts of one model, or not all of them",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// [`parse`](Self::parse), without checking that the files belong
+    /// together.
+    fn parse_files(map: Arc<Mapping>) -> Result<Gguf> {
+        let mut file = Gguf {
+            map: Arc::clone(&map),
+            version: 0,
+            entries: Vec::new(),
+            tensors: Vec::new(),
+            tensor_index: HashMap::new(),
+            data_start: 0,
+            alignment: DEFAULT_ALIGNMENT,
+        };
+        // The metadata is the first file's. The others only number
+        // themselves.
+        for (index, part) in map.files().iter().enumerate() {
+            let parsed = Gguf::parse_file(&map, part.clone())?;
+            if index == 0 {
+                file.version = parsed.version;
+                file.entries = parsed.entries;
+                file.data_start = parsed.data_start;
+                file.alignment = parsed.alignment;
+            }
+            for tensor in parsed.tensors {
+                let name = tensor.name.clone();
+                if file.tensor_index.insert(name, file.tensors.len()).is_some() && index > 0 {
+                    return Err(Error::format(format!(
+                        "tensor {} is in two of the files",
+                        tensor.name
+                    )));
+                }
+                file.tensors.push(tensor);
+            }
+        }
+        Ok(file)
+    }
+
+    /// Parses the file in the range `part` of a mapping. Offsets count from
+    /// the start of the mapping.
+    fn parse_file(map: &Arc<Mapping>, part: Range<usize>) -> Result<Gguf> {
+        let data = &map.as_slice()[..part.end];
+        let mut reader = Reader::new(data, part.start);
 
         if reader.remaining() < 4 || reader.u32()? != MAGIC {
             return Err(Error::format("not a GGUF file (bad magic)"));
@@ -404,11 +480,11 @@ impl Gguf {
         }
 
         let mut file = Gguf {
-            map: Arc::clone(&map),
+            map: Arc::clone(map),
             version,
             entries,
             tensors: Vec::with_capacity(tensor_count),
-            tensor_index: HashMap::with_capacity(tensor_count),
+            tensor_index: HashMap::new(),
             data_start: 0,
             alignment: DEFAULT_ALIGNMENT,
         };
@@ -460,7 +536,8 @@ impl Gguf {
             });
         }
 
-        file.data_start = align_up(reader.pos(), file.alignment)
+        file.data_start = align_up(reader.pos() - part.start, file.alignment)
+            .and_then(|start| start.checked_add(part.start))
             .ok_or_else(|| Error::format("tensor data offset overflows"))?;
         for (index, relative) in relative_offsets.into_iter().enumerate() {
             let tensor = &mut file.tensors[index];
@@ -477,7 +554,6 @@ impl Gguf {
                     )));
                 }
             }
-            file.tensor_index.insert(tensor.name.clone(), index);
         }
         Ok(file)
     }
@@ -860,6 +936,62 @@ mod tests {
         let w = file.tensor("blk.0.w").unwrap();
         assert_eq!(w.ty, Some(TensorType::Q8_0));
         assert_eq!(file.tensor_data(w), &[7; 34]);
+    }
+
+    /// A model's files, with a tensor each.
+    fn split_sample(count: u32) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|number| {
+                let mut builder = Builder::new();
+                if number == 0 {
+                    builder.string("general.architecture", "llama");
+                }
+                builder.u32("split.no", number);
+                builder.u32("split.count", count);
+                builder.u32("split.tensors.count", count);
+                let values: Vec<f32> = (0..20_000).map(|i| (i as f32) + number as f32).collect();
+                builder.tensor_f32(&format!("t{number}"), &[20_000], &values);
+                builder.build()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_model_in_several_files_reads_as_one() {
+        let dir = std::env::temp_dir().join(format!("smallm-gguf-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |number: usize| dir.join(format!("m-{number:05}-of-00003.gguf"));
+        let files = split_sample(3);
+        for (index, bytes) in files.iter().enumerate() {
+            std::fs::write(path(index + 1), bytes).unwrap();
+        }
+        // Any of them names the model.
+        for number in [1, 3] {
+            let file = Gguf::open(path(number)).unwrap();
+            assert_eq!(file.get_str("general.architecture"), Some("llama"));
+            assert_eq!(file.tensors().len(), 3);
+            for part in 0..3 {
+                let tensor = file.tensor(&format!("t{part}")).unwrap();
+                let data = file.tensor_data(tensor);
+                let last = f32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+                assert_eq!(last, 19_999.0 + part as f32);
+            }
+        }
+        // Without its name, or without the others, it is not a model.
+        let error = |path: &Path| Gguf::open(path).err().unwrap().to_string();
+        std::fs::write(dir.join("m.gguf"), &files[0]).unwrap();
+        assert!(error(&dir.join("m.gguf")).contains("one of 3 files"));
+        assert!(Gguf::from_bytes(files[0].clone()).is_err());
+        // Parts of different models are not one, nor is one twice.
+        std::fs::write(path(2), &files[0]).unwrap();
+        assert!(error(&path(1)).contains("two of the files"));
+        let mut other = Builder::new();
+        other.u32("split.count", 3);
+        std::fs::write(path(2), other.build()).unwrap();
+        assert!(error(&path(1)).contains("not all of them"));
+        std::fs::remove_file(path(2)).unwrap();
+        assert!(error(&path(1)).contains("m-00002-of-00003.gguf"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

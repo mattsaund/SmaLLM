@@ -59,6 +59,11 @@ This is why a model loads in a few milliseconds. The pages of the file are
 shared with the system's page cache, so the weights cost no memory of the
 process's own, and a second program on the same model shares them.
 
+A large model comes in several files (`name-00001-of-00004.gguf`). They are
+mapped one after another into a single range of addresses, each from a
+multiple of 64 KB on, and their tensor tables become one. A tensor is still
+an offset, so nothing past the loader knows of the files.
+
 A model file is untrusted input. Every read goes through a cursor that
 checks its bounds, sizes are checked before they are multiplied, and each
 tensor's shape is checked against the configuration before the forward pass

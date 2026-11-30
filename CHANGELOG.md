@@ -30,6 +30,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Keys are rotated before they are rounded, as llama.cpp does. At 2,000
   tokens Qwen3 0.6B generates 12 percent faster with it and reads the prompt
   9 percent slower, Llama 3.2 1B 2 and 3 percent (i7-14700K, 6 threads).
+- **Models in several files** (`name-00001-of-00004.gguf`), as large ones
+  are published. `pull` downloads all of them, any of them names the model,
+  and they are mapped as one, so nothing is copied.
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`

@@ -35,6 +35,7 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -201,8 +202,8 @@ impl Model {
             .sum()
     }
 
-    /// Size of the model file in bytes.
+    /// Size of the model in bytes, all its files together.
     pub fn file_size(&self) -> usize {
-        self.file.mapping().len()
+        self.file.mapping().files().iter().map(Range::len).sum()
     }
 }

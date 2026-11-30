@@ -15,6 +15,7 @@ use crate::args::{self, Args, Spec, switch};
 use crate::models::{self, human_bytes};
 use crate::screen::{Screen, clock};
 use crate::sha256::Sha256;
+use smallm::gguf::Part;
 use smallm::json::Json;
 
 /// Quantizations to prefer when the user names none, best first. Q4_K_M is
@@ -71,17 +72,40 @@ fn parse_source(arg: &str) -> Result<Source, String> {
     }
 }
 
-/// Picks the model file to download from a repository listing.
+/// The files of the model that `path` in a repository names: itself, or all
+/// the parts of one in several files.
+fn model_files(path: &str) -> Vec<String> {
+    let (folder, name) = match path.rfind('/') {
+        Some(slash) => path.split_at(slash + 1),
+        None => ("", path),
+    };
+    match Part::parse(name) {
+        Some(part) => part.names().map(|name| format!("{folder}{name}")).collect(),
+        None => vec![path.to_string()],
+    }
+}
+
+/// Picks the model to download from a repository listing.
 ///
-/// `files` are `(path, size)` pairs. Returns the path, or an error that
-/// lists what the repository holds.
+/// `files` are `(path, size)` pairs. Returns the path, the first one's when
+/// the model is in several files, or an error that lists what the repository
+/// holds.
 fn choose_file(files: &[(String, u64)], tag: Option<&str>) -> Result<String, String> {
-    // Vision projectors and pieces of split models are not whole models.
-    let models: Vec<&(String, u64)> = files
+    // Vision projectors are not models. The first part of one in several
+    // files stands for all of them.
+    let size = |wanted: &String| files.iter().find(|(path, _)| path == wanted);
+    let models: Vec<(String, u64)> = files
         .iter()
         .filter(|(path, _)| {
             let lower = path.to_lowercase();
-            lower.ends_with(".gguf") && !lower.contains("mmproj") && !lower.contains("-of-")
+            lower.ends_with(".gguf") && !lower.contains("mmproj")
+        })
+        .filter_map(|(path, _)| {
+            let parts = model_files(path);
+            let sizes = parts.iter().map(|part| size(part).map(|(_, size)| size));
+            // A part alone, without the others, is no model either.
+            let total = sizes.sum::<Option<u64>>()?;
+            (parts[0] == *path).then(|| (path.clone(), total))
         })
         .collect();
     if models.is_empty() {
@@ -408,18 +432,34 @@ fn short_hash(hash: &str) -> String {
     }
 }
 
+/// A file to download.
+struct Fetch {
+    url: String,
+    name: String,
+    /// Bytes, or zero when not known.
+    size: u64,
+    sha256: Option<String>,
+}
+
 pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &[])?;
     let source = parse_source(args.positional(0).ok_or_else(pull_help)?)?;
     let mut screen = Screen::new();
-    let (url, file_name, mut size, sha256) = match source {
+    let base_name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+    let fetches: Vec<Fetch> = match source {
         Source::Url(url) => {
-            let path = url.split(['?', '#']).next().unwrap_or(&url);
-            let name = path.rsplit('/').next().unwrap_or_default().to_string();
-            if !name.to_lowercase().ends_with(".gguf") {
+            let end = url.find(['?', '#']).unwrap_or(url.len());
+            let (path, rest) = url.split_at(end);
+            if !path.to_lowercase().ends_with(".gguf") {
                 return Err("the URL must point at a .gguf file".to_string());
             }
-            (url, name, 0, None)
+            let fetch = |path: String| Fetch {
+                name: base_name(&path),
+                url: path + rest,
+                size: 0,
+                sha256: None,
+            };
+            model_files(path).into_iter().map(fetch).collect()
         }
         Source::Repo { repo, tag } => {
             screen.log("Resolving", &format!("{repo} on Hugging Face"));
@@ -437,15 +477,29 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
                 .map(|file| (file.path.clone(), file.size))
                 .collect();
             let path = choose_file(&listing, tag.as_deref())?;
-            let chosen = files
-                .iter()
-                .find(|file| file.path == path)
-                .ok_or("the chosen file is not in the listing")?;
+            let mut fetches = Vec::new();
+            for path in model_files(&path) {
+                let file = files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .ok_or("the chosen file is not in the listing")?;
+                fetches.push(Fetch {
+                    url: format!("https://huggingface.co/{repo}/resolve/main/{path}"),
+                    name: base_name(&path),
+                    size: file.size,
+                    sha256: file.sha256.clone(),
+                });
+            }
+            let parts = match fetches.len() {
+                1 => String::new(),
+                count => format!(" in {count} files"),
+            };
+            let total: u64 = fetches.iter().map(|fetch| fetch.size).sum();
             screen.log(
                 "Choosing",
                 &format!(
-                    "{path} ({}){}",
-                    human_bytes(chosen.size),
+                    "{path} ({}{parts}){}",
+                    human_bytes(total),
                     if tag.is_none() {
                         ", the default size and quality"
                     } else {
@@ -453,66 +507,66 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
                     }
                 ),
             );
-            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-            (
-                format!("https://huggingface.co/{repo}/resolve/main/{path}"),
-                name,
-                chosen.size,
-                chosen.sha256.clone(),
-            )
+            fetches
         }
     };
 
     let dir = models::models_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let dest = dir.join(&file_name);
-    let name = file_name
-        .strip_suffix(".gguf")
-        .unwrap_or(&file_name)
-        .to_string();
-    if dest.is_file() {
-        screen.log(
-            "Present",
-            &format!("{} is already downloaded", dest.display()),
-        );
-        screen.finish();
-        println!("Run it with: smallm run {name}");
-        return Ok(());
-    }
-    if size == 0 {
-        screen.log("Asking", &format!("{url} for its size"));
-        size = remote_size(&url).unwrap_or(0);
-    }
-    screen.log("Downloading", &url);
-    screen.log(
-        "Into",
-        &format!(
-            "{}{}",
-            dest.display(),
-            if size > 0 {
-                format!(", {}", human_bytes(size))
-            } else {
-                String::new()
-            }
-        ),
-    );
-    let item = Download {
-        url: &url,
-        size,
-        sha256: sha256.as_deref(),
+    let first = dir.join(&fetches[0].name);
+    let name = match Part::parse(&fetches[0].name) {
+        Some(part) => part.name.to_string(),
+        None => fetches[0].name.trim_end_matches(".gguf").to_string(),
     };
-    download(&mut screen, &item, &dest)?;
-
-    // Say whether this version of the engine can run what arrived.
-    match smallm::Model::load(&dest) {
-        Ok(model) => screen.log("Checked", &super::describe(&model)),
-        Err(error) => screen.warn(
-            "Warning",
-            &format!("this version of smallm cannot run it yet: {error}"),
-        ),
+    let mut fetched = false;
+    for fetch in &fetches {
+        let dest = dir.join(&fetch.name);
+        if dest.is_file() {
+            screen.log(
+                "Present",
+                &format!("{} is already downloaded", dest.display()),
+            );
+            continue;
+        }
+        let mut size = fetch.size;
+        if size == 0 {
+            screen.log("Asking", &format!("{} for its size", fetch.url));
+            size = remote_size(&fetch.url).unwrap_or(0);
+        }
+        screen.log("Downloading", &fetch.url);
+        screen.log(
+            "Into",
+            &format!(
+                "{}{}",
+                dest.display(),
+                if size > 0 {
+                    format!(", {}", human_bytes(size))
+                } else {
+                    String::new()
+                }
+            ),
+        );
+        let item = Download {
+            url: &fetch.url,
+            size,
+            sha256: fetch.sha256.as_deref(),
+        };
+        download(&mut screen, &item, &dest)?;
+        fetched = true;
     }
-    screen.log("Saved", &dest.display().to_string());
+
+    if fetched {
+        // Say whether this version of the engine can run what arrived.
+        match smallm::Model::load(&first) {
+            Ok(model) => screen.log("Checked", &super::describe(&model)),
+            Err(error) => screen.warn(
+                "Warning",
+                &format!("this version of smallm cannot run it yet: {error}"),
+            ),
+        }
+        screen.log("Saved", &first.display().to_string());
+    }
     screen.finish();
     println!("Run it with: smallm run {name}");
     Ok(())
@@ -570,14 +624,24 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .ok_or("which model? Usage: smallm rm <model>")?;
     // Only downloaded models are removed, never an arbitrary path.
     let path = models::resolve_in(&models::models_dir(), name)?;
+    let files = models::files(&path);
     // Ask first, as uninstall does. Without a terminal to ask on, only
     // --yes deletes.
     if !args.has("yes") {
         if !std::io::stdin().is_terminal() {
             return Err("nothing was deleted. Pass --yes to delete without being asked.".into());
         }
-        let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-        print!("Delete {} ({})? [y/N] ", path.display(), human_bytes(size));
+        let size = |file| std::fs::metadata(file).map_or(0, |meta| meta.len());
+        let total: u64 = files.iter().map(size).sum();
+        let more = match files.len() {
+            1 => String::new(),
+            count => format!(" and its {} other files", count - 1),
+        };
+        print!(
+            "Delete {}{more} ({})? [y/N] ",
+            path.display(),
+            human_bytes(total)
+        );
         std::io::stdout().flush().ok();
         let mut answer = String::new();
         std::io::stdin().lock().read_line(&mut answer).ok();
@@ -586,8 +650,15 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
             return Ok(());
         }
     }
-    std::fs::remove_file(&path)
-        .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+    for file in &files {
+        match std::fs::remove_file(file) {
+            // A download that was cut off has fewer.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => {
+                result.map_err(|error| format!("could not remove {}: {error}", file.display()))?;
+            }
+        }
+    }
     println!(
         "removed {}",
         path.file_name()
@@ -675,5 +746,26 @@ mod tests {
             choose_file(&listing, Some("Q4_K_M")).unwrap(),
             "m-Q4_K_M.gguf"
         );
+    }
+
+    #[test]
+    fn models_in_several_files_are_downloaded_whole() {
+        let listing = files(&[
+            "Q8_0/m-Q8_0-00002-of-00003.gguf",
+            "Q8_0/m-Q8_0-00001-of-00003.gguf",
+            "Q8_0/m-Q8_0-00003-of-00003.gguf",
+            "m-Q2_K-00001-of-00002.gguf",
+        ]);
+        let first = "Q8_0/m-Q8_0-00001-of-00003.gguf";
+        assert_eq!(choose_file(&listing, None).unwrap(), first);
+        assert_eq!(
+            model_files(first)[2],
+            "Q8_0/m-Q8_0-00003-of-00003.gguf".to_string()
+        );
+        // One whose other part is not there cannot be had.
+        let error = choose_file(&listing, Some("Q2_K")).unwrap_err();
+        assert!(error.contains("3.0 MB"), "{error}");
+        assert!(!error.contains("m-Q2_K"), "{error}");
+        assert_eq!(model_files("a/m-Q4_0.gguf"), ["a/m-Q4_0.gguf"]);
     }
 }

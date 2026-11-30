@@ -57,7 +57,7 @@ name is enough when it singles one out.
 | `serve <model>` | Serves `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize` and `/detokenize`, or for an embedding model `/v1/embeddings` and `/v1/rerank` |
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
-| `pull <user/repo>` | Downloads a model from Hugging Face. `user/repo:q8_0` picks a quantization |
+| `pull <user/repo>` | Downloads a model from Hugging Face, all its files. `user/repo:q8_0` picks a quantization |
 | `list`, `rm <model>` | Lists downloaded models, deletes one |
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
