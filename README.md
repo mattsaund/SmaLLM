@@ -2,17 +2,17 @@
 
 SmaLLM is a CPU inference engine for language models in GGUF format, the
 format llama.cpp and Ollama use. It targets single-board computers, mini PCs
-and old laptops. One binary of 1.1 to 1.7 MB, no dependencies, no required
+and old laptops. One binary of 1.1 to 1.8 MB, no dependencies, no required
 configuration. Anonymous memory beyond the mapped model file is a few MB.
 
 **Binary size, release builds:**\
-1.60 MB Linux (x86_64), 1.32 MB Linux (arm64)\
-1.33 MB Linux (armv7), 1.08 MB Linux (riscv64)\
-1.50 MB macOS (Intel), 1.30 MB macOS (Apple silicon)\
-1.74 MB Windows (x86_64), 1.46 MB Windows (arm64)
+1.66 MB Linux (x86_64), 1.37 MB Linux (arm64)\
+1.34 MB Linux (armv7), 1.09 MB Linux (riscv64)\
+1.57 MB macOS (Intel), 1.33 MB macOS (Apple silicon)\
+1.81 MB Windows (x86_64), 1.51 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
-7.7 MB. llama.cpp b11846: 627 MB. [Memory](#memory) has the method and the
+7.6 MB. llama.cpp b12858: 637 MB. [Memory](#memory) has the method and the
 trade-offs.
 
 ## Install
@@ -169,15 +169,20 @@ about them in words.
 
 Llama 3.2 1B, Q4_K_M, in tokens per second:
 
-| Threads | Prompt, SmaLLM | Prompt, llama.cpp | Generation, SmaLLM | Generation, llama.cpp |
-|---|---|---|---|---|
-| 1 | **126** | 101 | 24.0 | **25.2** |
-| 4 | **470** | 373 | **49.6** | 44.4 |
-| 8 | **829** | 707 | **51.7** | 45.6 |
+| Threads | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|---|---|---|
+| 1 | **182** | 104 | 101 | 26.1 | **27.0** | 25.3 |
+| 2 | **351** | 198 | 201 | **42.0** | 39.3 | 40.3 |
+| 4 | **678** | 386 | 389 | **48.9** | 46.4 | 48.0 |
+| 8 | **1209** | 706 | 716 | **52.4** | 48.9 | 50.9 |
+| 2, ARM board | **53.6** | 29.2 | 41.7 | **11.4** | 10.0 | 10.7 |
 
-Measured on an Intel Core i7-14700K under Linux, against llama.cpp b11846
-with its `alderlake` CPU backend: a 256-token prompt and 96 generated
-tokens, the best of three runs, with the engines taking turns.
+Intel Core i7-14700K under Linux, and an Allwinner A733's two Cortex-A76
+cores. Release builds of llama.cpp b12858 and Ollama 0.40.18 on the CPU, a
+256-token prompt (128 on the board) and 64 tokens generated after it, the best
+of five runs (three), the engines taking turns. With its threads tuned,
+llama.cpp reaches 744 and 51.4 on 8 threads.
+[docs/PARITY.md](docs/PARITY.md) has 28 more models and formats.
 
 **Guessing ahead.** Where an answer repeats its context, as in edits of code,
 summaries and lists, or where a grammar leaves one way to go on, the next
@@ -201,18 +206,19 @@ before it is used. Anonymous memory (RssAnon), Llama 3.2 1B Q4_K_M:
 
 | | Model loaded | Session, 4,096-token context | After 256 tokens |
 |---|---|---|---|
-| SmaLLM | **7.6 MB** | **7.7 MB** | **24 MB** |
-| llama.cpp | 498 MB | 627 MB | 636 MB |
+| SmaLLM | **7.5 MB** | **7.6 MB** | **26 MB** |
+| llama.cpp | 508 MB | 637 MB | 668 MB |
 
-The difference grows with the weights llama.cpp repacks. On gpt-oss-20b
-(MXFP4) it is 59 MB against 9,966 MB.
+As servers, after the same request, SmaLLM holds 32 MB, llama.cpp 695 MB and
+Ollama 1,038 MB. The difference grows with the weights. On gpt-oss-20b (MXFP4)
+the servers hold 66 MB, 9,957 MB and 11,817 MB.
 
 ### How it works
 
 - **Weights are read in place.** The GGUF file is memory mapped, and the
   kernels read its quantized blocks in the file's layout. llama.cpp repacks
   most weight tensors into an interleaved layout in anonymous memory at
-  load, which is most of its 498 MB. SmaLLM packs a few rows into a
+  load, which is most of its 508 MB. SmaLLM packs a few rows into a
   cache-sized tile per prompt batch instead, the packing step of BLAS-style
   matrix multiplication (GotoBLAS, BLIS). Generation reads the file layout
   directly.
@@ -245,8 +251,8 @@ The difference grows with the weights llama.cpp repacks. On gpt-oss-20b
 
 - **Total memory still includes the model.** The figures above leave out
   file-backed pages, and full speed needs the file resident. The total for
-  Llama 3.2 1B after 256 tokens is 0.83 GB for SmaLLM and 1.4 GB for
-  llama.cpp.
+  a server with Llama 3.2 1B is 0.80 GB for SmaLLM, 1.47 GB for llama.cpp and
+  1.07 GB for Ollama, which does not map the file.
 - **Under memory pressure, speed depends on storage.** The kernel evicts
   file pages and faults them back in on access. That is workable on NVMe or
   eMMC and slow on an SD card. llama.cpp's repacked copy is anonymous memory
@@ -258,20 +264,21 @@ The difference grows with the weights llama.cpp repacks. On gpt-oss-20b
 - **Packing on every prompt batch.** Tiles are packed per batch, not once at
   load. On x86 the kernels absorb the cost (see [Speed](#speed)). On an
   Allwinner A733's Cortex-A76 cores packing takes about 6 percent of a
-  prompt's time, and Q4_0 prompts run 9 percent behind llama.cpp on the two
-  fast cores and ahead of it on all eight ([docs/PARITY.md](docs/PARITY.md)).
-  Q4_K_M prompts run 1.8 times as fast there.
+  prompt's time, and Q4_0 prompts run 7 percent behind llama.cpp on the two
+  fast cores ([docs/PARITY.md](docs/PARITY.md)). Q4_K_M prompts run 1.5 to 3.5
+  times as fast there.
 
 Measured with `smallm bench`, which prints these figures on Linux, against
-llama.cpp b11846 on an Intel Core i7-14700K with a 4,096-token context.
+llama.cpp b12858 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.08 to 1.74 MB depending on the
-platform. The engine as a shared library is 1.04 to 1.42 MB. llama.cpp
-b12711's CPU-only libraries total 8.3 MB on the same machine, and 23.6 MB
-with the ones its server and chat need. llama.cpp has features SmaLLM lacks,
-listed in [docs/TODO.md](docs/TODO.md).
+The program (chat, server, downloader) is 1.09 to 1.81 MB depending on the
+platform. The engine as a shared library is 1.08 to 1.49 MB. llama.cpp
+b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
+the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
+CPU libraries. Both have features SmaLLM lacks, listed in
+[docs/TODO.md](docs/TODO.md).
 
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the

@@ -115,7 +115,7 @@ Three things make a comparison fair, and earlier ones here got them wrong:
   which made Qwen3 0.6B look 11 percent faster than it is after 256 tokens.
 - **The engine's own program.** A program on llama.cpp's library that did not
   set up threads as `llama-bench` does measured its generation 2 to 8 percent
-  too slow, and its prompts up to a third too slow on a model of 160 MB.
+  too slow, and its prompts up to 38 percent on small models.
 - **Its best setting as well.** llama.cpp's release uses OpenMP, whose
   threads go to sleep between steps. With `OMP_WAIT_POLICY=active`,
   `OMP_PROC_BIND=true` and `OMP_PLACES=cores` they spin and stay on their

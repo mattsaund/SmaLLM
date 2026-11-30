@@ -9,11 +9,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   libraries for ARM64 read prompts 2.3 times slower than they should have: a
   compiler setting that makes them smaller had turned a helper of the NEON
   tile kernel into a function call. On an Allwinner A733, LFM3 1.7B went from
-  17.9 to 40.5 tokens per second, as in 0.4.0. Builds from source were not
-  affected. The same setting cost x86 prompts of Q4_0 files up to 10 percent,
-  and Q8_0 rows on CPUs without a kernel 29 to 65 percent. Releases now check
-  that no kernel calls another function, and a build from source uses the
-  same setting, so that what is measured is what ships.
+  17.9 to 41.5 tokens per second. Builds from source were not affected. The
+  same setting cost x86 prompts of Q4_0 files up to 10 percent, and Q8_0 rows
+  on CPUs without a kernel 29 to 65 percent. Releases now check that no kernel
+  calls another function, and a build from source uses the same setting, so
+  that what is measured is what ships.
 - **Prompts are read faster, on x86 up to 1.46 times as fast.** A tile of
   weights now meets four tokens at once on x86 too, so each weight register
   is loaded once for four, and formats with one scale for 32 weights scale
@@ -21,8 +21,23 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   1,228 tokens per second, Phi-4-mini from 254 to 371, Gemma 2 2B from 389 to
   556 and gpt-oss-20b from 192 to 241. On ARM with the dot product extension,
   the offsets of Q4_K, Q5_K, Q4_1 and Q5_1 are added on the way instead of in
-  a pass of their own: on an Allwinner A733's two fast cores, Llama 3.2 1B
-  goes from 39 to 55 tokens per second and Qwen3 0.6B from 76 to 104.
+  a pass of their own: on the A733's two fast cores, Llama 3.2 1B goes from 39
+  to 54 tokens per second, Qwen3 0.6B from 76 to 103, and Nemotron 3.5 Bolt E4B
+  from 15 to 19.5. Norms and residual additions run on every thread.
+- **Low-bit files run twice as fast.** Q2_K, Q3_K, Q1_0 and the IQ1 to IQ3
+  formats have kernels of their own on x86 and ARM64, instead of portable
+  decoders. On the i7-14700K with 8 threads, Llama 3.2 1B in Q2_K goes from 604
+  and 35 tokens per second (prompt and generation) to 975 and 70, in IQ2_M
+  from 590 and 35 to 954 and 77, and in IQ3_M from 603 and 34 to 918 and 60.
+  On the A733 it reads prompts at 48 to 52 tokens per second in these formats
+  where llama.cpp reads 7 to 13, and generates faster as well.
+- **Inkling 2 Mini is twice as fast:** 98.6 tokens per second in prompts (48.6
+  before) and 12.9 generated (8.1 before), where llama.cpp b12858 has 64.5 and
+  10.9.
+- **Gemma 2, 3n and 4 generate 5 to 7 percent faster.** The soft cap on their
+  logits took a scalar `tanh` per vocabulary entry. Attention with one
+  key/value head splits its query heads between threads that have nothing
+  else to do, which makes Gemma 4 E2B 17 percent faster at 3,500 tokens.
 - **AVX-512's byte multiply** where a CPU has no AVX-VNNI: AMD's Zen 4 and
   Intel's 10th and 11th generation Core. The multiplies of Q8_0, MXFP4 and
   the IQ formats take 28 percent less time with it in prompts (measured on an
@@ -32,6 +47,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **More models.** ModernBERT, its rerankers included, EuroBERT and NeoBERT
   make embeddings, and MiniCPM 5's mixture of experts runs. Ninety-three
   architectures in all.
+- **The comparisons are measured again**, with llama.cpp's own `llama-bench`
+  from its release, with Ollama, and on the A733 too. The program that measured
+  llama.cpp before made it 2 to 8 percent too slow in generation and up to 38
+  percent in the prompts of small models, so comparisons in the notes of
+  earlier versions are too good. `tools/reference/speed.py` repeats the new
+  ones. Against the current llama.cpp and Ollama, SmaLLM reads prompts faster
+  on all 29 models and formats measured. It generates faster than llama.cpp's
+  release on 28 of them, and about as fast as Ollama and as llama.cpp with its
+  threads tuned. Four clients at once get 168 tokens per second together from
+  Llama 3.2 1B, 171 from llama.cpp and 179 from Ollama.
 
 ## 0.5.0 - 2026-11-30
 

@@ -5,101 +5,94 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.5.0 (2026-11-30).
-
-- **llama.cpp:** counted from the source of b11846, and of b12711 where that
-  is named (see "Keeping this page current" below).
-- **Ollama:** from what is known of its features, not checked against its
-  source. Treat that column as approximate.
+State as of SmaLLM 0.6.1 (2026-11-30), against llama.cpp b12858 and Ollama
+0.40.18. Features of llama.cpp are counted from its source (see "Keeping this
+page current" below). Ollama's are from what is known of it, except where
+they are measured.
 
 ## Measured
 
-x86 CPU, Intel Core i7-14700K, 8 threads, llama.cpp b11846 with its
-`alderlake` backend, engines taking turns, best of two runs.
+Intel Core i7-14700K under Linux, 8 threads on its performance cores. SmaLLM
+and llama.cpp are their release builds, and Ollama is its release on the CPU.
+All numbers come from `tools/reference/speed.py`, which runs the engines in
+turns and keeps the best of five runs: a 256-token prompt, and 64 tokens
+generated after it. "Tuned" is llama.cpp with `OMP_WAIT_POLICY=active`,
+`OMP_PROC_BIND=true` and `OMP_PLACES=cores`, the fastest setting found for it.
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 1.08 to 1.74 MB, no dependencies | 8.3 MB of CPU libraries, 23.6 MB with its server (b12711) | Much larger, bundles GPU runtimes |
-| Anonymous memory, Llama 3.2 1B, 4K context | 24 MB | 636 MB | Not measured (built on llama.cpp) |
-| Anonymous memory, gpt-oss-20b | 59 MB | 9,966 MB | Not measured |
-| Generation speed | Faster on 15 of 15 models, by 8 to 64% | 5% faster on one thread (Llama 3.2 1B) | Not measured |
-| Prompt speed | Faster on 14 of 15, by 15 to 113%, RWKV-7 0.97x | | Not measured |
-| Four clients at once, Llama 3.2 1B | 132 tokens per second together | 126 (b12711) | Not measured |
-| ARM speed (A733, see below) | Q4_K_M prompts 1.8x as fast, generation 9% ahead. Q4_0 prompts 9% behind on 2 cores, ahead on all 8, generation 1% ahead | Mature NEON, i8mm and SVE kernels | llama.cpp's |
+| Binary size | 1.09 to 1.81 MB, no dependencies | 8.5 MB of CPU libraries, 27 MB with its server | 45 MB, with 65 MB of CPU libraries |
+| A server's own memory, Llama 3.2 1B | 32 MB | 695 MB | 1,038 MB |
+| A server's own memory, gpt-oss-20b | 66 MB | 9,957 MB | 11,817 MB |
+| Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.48 times as fast on average, 1.44 times tuned | SmaLLM is 1.52 times as fast |
+| Generation speed | Ahead of llama.cpp on 28, of llama.cpp tuned on 20, of Ollama on 21 | SmaLLM is 1.18 times as fast on average, 1.03 times tuned | SmaLLM is 1.04 times as fast |
+| Four clients at once, Llama 3.2 1B | 168 tokens per second together | 171, 177 tuned | 179 |
 
-Speed by model, tokens per second, 256-token prompt, 64 generated:
+Tokens per second, the fastest in bold:
 
-| Model | Prompt: SmaLLM | Prompt: llama.cpp | Generation: SmaLLM | Generation: llama.cpp |
-|---|---|---|---|---|
-| Llama 3.2 1B | 814 | 658 | 51.4 | 45.0 |
-| Qwen3 0.6B | 1581 | 1221 | 98.9 | 74.4 |
-| Gemma 2 2B | 368 | 296 | 23.2 | 20.8 |
-| Phi-4-mini 3.8B | 252 | 193 | 16.6 | 15.3 |
-| gpt-oss-20b (MXFP4) | 187 | 103 | 15.9 | 14.3 |
-| DeepSeek-Coder-V2-Lite | 189 | 162 | 24.5 | 21.2 |
-| Granite 4.0 H 1B | 474 | 406 | 39.2 | 32.7 |
-| Mamba 2.8B | 214 | 141 | 24.3 | 20.3 |
-| RWKV-7 1.5B | 423 | 435 | 43.8 | 33.5 |
-| Inkling 2 Mini (UD-Q2_K_XL) | 43.7 | 38.1 | 6.6 | 5.8 |
+| Model | Prompt: SmaLLM | llama.cpp | tuned | Ollama | Generation: SmaLLM | llama.cpp | tuned | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| SmolLM2 135M | **5,824** | 2,788 | 2,830 | 2,753 | **428** | 261 | 380 | 371 |
+| Pythia 160M | **6,365** | 5,984 | 6,096 | 5,637 | **524** | 390 | 501 | 471 |
+| Gemma 3 270M | **5,670** | 2,968 | 3,021 | 2,490 | 167 | 150 | **175** | 170 |
+| ERNIE 4.5 0.3B | **3,671** | 2,417 | 2,424 | 2,301 | **178** | 145 | 163 | 160 |
+| LFM2.5 350M | **3,560** | 2,387 | 2,421 | 2,315 | **200** | 169 | 191 | 193 |
+| Granite 4.0 H 350M | **2,561** | 1,960 | 2,035 | 1,852 | **168** | 120 | 151 | 151 |
+| Hunyuan 0.5B | **2,035** | 1,438 | 1,482 | 1,342 | **112** | 92.1 | 104 | 103 |
+| Falcon-H1 0.5B | **1,590** | 1,221 | 1,251 | 1,116 | **114** | 79.4 | 107 | 106 |
+| Qwen3 0.6B | **1,845** | 1,362 | 1,371 | 1,303 | **102** | 82.0 | 93.0 | 90.9 |
+| Qwen3.5 0.8B | **1,541** | 1,080 | 1,111 | 1,014 | **72.8** | 62.1 | 70.4 | 63.6 |
+| Llama 3.2 1B | **1,196** | 734 | 737 | 722 | **53.0** | 49.0 | 51.4 | 50.6 |
+| OLMo 2 1B | **979** | 655 | 666 | 637 | **49.4** | 45.3 | 47.9 | 47.5 |
+| Granite 4.0 H 1B | **704** | 470 | 480 | 446 | **42.4** | 34.9 | 38.7 | 38.1 |
+| Granite 3.1 1B A400M (MoE) | **1,751** | 1,068 | 1,077 | 1,080 | **149** | 110 | 140 | 140 |
+| Mamba 2 130M (Q8_0) | **3,893** | 3,255 | 3,337 | 3,069 | **278** | 203 | 268 | 271 |
+| RWKV-7 0.1B (Q8_0) | **4,088** | 3,714 | 3,819 | 3,659 | **290** | 182 | 272 | 271 |
+| LFM3 1.7B | **820** | 477 | 483 | 462 | **38.8** | 35.6 | 37.6 | 36.7 |
+| Gemma 2 2B | **573** | 320 | 340 | 324 | **24.0** | 22.4 | 23.3 | 23.4 |
+| Gemma 3n E2B | **584** | 276 | 297 | 285 | **26.8** | 22.7 | 25.2 | 25.1 |
+| Gemma 4 E2B (Q4_0) | **1,254** | 923 | 921 | 887 | 26.9 | 25.8 | 27.1 | **27.5** |
+| Phi-4-mini 3.8B | **363** | 211 | 220 | 221 | **16.7** | 16.0 | 16.4 | 16.5 |
+| Llama 3.2 1B (Q2_K) | **975** | 693 | 703 | 712 | 69.7 | 68.9 | 73.0 | **74.7** |
+| Llama 3.2 1B (Q3_K_M) | **1,017** | 748 | 762 | 678 | 60.3 | 58.4 | 61.0 | **61.9** |
+| Llama 3.2 1B (IQ3_M) | **918** | 710 | 752 | 748 | **60.1** | 53.4 | 56.2 | 55.3 |
+| Llama 3.2 1B (IQ2_M) | **954** | 730 | 745 | 744 | 77.3 | 73.6 | **78.5** | 78.2 |
+| Llama 3.2 1B (IQ2_XXS) | **939** | 751 | 767 | 763 | 82.3 | 81.1 | 86.9 | **88.5** |
+| Llama 3.2 1B (IQ1_M) | **917** | 727 | 738 | 735 | 70.6 | 79.1 | 84.4 | **85.5** |
+| gpt-oss-20b (MXFP4) | **235** | 116 | 123 | 120 | 16.1 | 15.9 | **16.7** | **16.7** |
+| Inkling 2 Mini (UD-Q2_K_XL) | **98.6** | 64.5 | 66.9 | 62.1 | **12.9** | 10.9 | **12.9** | 12.5 |
 
-The architectures added in 0.5.0, against llama.cpp b12711:
+Files are Q4_K_M where nothing else is named. Generation reads the whole
+model once per token, and this machine's memory delivers 46 GB/s at most, so
+on most models all engines generate near the same ceiling, 57 tokens per
+second for Llama 3.2 1B. Prompts are arithmetic.
 
-| Model | Prompt: SmaLLM | Prompt: llama.cpp | Generation: SmaLLM | Generation: llama.cpp |
-|---|---|---|---|---|
-| Qwen3.5 0.8B | 988 | 622 | 49 | 35 |
-| Falcon-H1 0.5B | 1025 | 673 | 79 | 50 |
-| OLMo 2 1B | 610 | 367 | 34.5 | 27 |
-| Pythia 160M | 4953 | 3712 | 318 | 194 |
-| Gemma 3n E2B | 386 | 181 | 23 | 18 |
+Comparisons in earlier versions of this page used a program on llama.cpp's
+library that measured it too slow, by 2 to 8 percent in generation and by up to
+38 percent in the prompts of small models. The ones here replace them.
 
-Inkling 2 Mini is newer than b11846, so it was measured against llama.cpp
-b12711, while the desktop was in use (load 6 to 8). SmaLLM reads prompts 64
-tokens at a time, and 128 for the models with experts (gpt-oss, DeepSeek
-and Inkling). At 32 tokens, as in 0.3.0, gpt-oss and DeepSeek read prompts
-at 130 and 132 tokens per second.
+What each engine's server holds in memory of its own (`RssAnon`) after one
+request of about 256 tokens and 64 generated, with a 4,096-token context and
+one request at a time, and in brackets with the pages of the model file it has
+mapped:
 
-Anonymous memory (RssAnon) with a 4,096-token context and 256 tokens read:
+| Model | SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|
+| SmolLM2 135M | 15 MB (117) | 142 MB (256) | 251 MB (287) |
+| Qwen3 0.6B | 53 MB (433) | 747 MB (1,133) | 931 MB (967) |
+| Llama 3.2 1B | 32 MB (804) | 695 MB (1,473) | 1,038 MB (1,074) |
+| OLMo 2 1B | 61 MB (849) | 1,090 MB (1,994) | 1,523 MB (1,559) |
+| Granite 4.0 H 1B | 129 MB (990) | 868 MB (1,737) | 1,114 MB (1,150) |
+| Gemma 2 2B | 54 MB (1,685) | 1,467 MB (3,106) | 2,191 MB (2,227) |
+| Gemma 3n E2B | 44 MB (1,491) | 1,377 MB (4,273) | 3,401 MB (3,437) |
+| Phi-4-mini 3.8B | 70 MB (2,448) | 1,883 MB (4,240) | 3,040 MB (3,076) |
+| gpt-oss-20b (MXFP4) | 66 MB (7,050) | 9,957 MB (21,450) | 11,817 MB (11,851) |
+| Inkling 2 Mini (UD-Q2_K_XL) | 171 MB (5,277) | 1,083 MB (9,554) | 9,470 MB (9,497) |
 
-| Model | SmaLLM | llama.cpp |
-|---|---|---|
-| Llama 3.2 1B | 24 MB | 658 MB |
-| Qwen3 0.6B | 41 MB | 723 MB |
-| Gemma 2 2B | 43 MB | 1,403 MB |
-| Phi-4-mini 3.8B | 51 MB | 1,831 MB |
-| gpt-oss-20b | 59 MB | 9,966 MB |
-| DeepSeek-Coder-V2-Lite | 72 MB | 6,699 MB |
-| Granite 4.0 H 1B | 134 MB | 787 MB |
-| Mamba 2.8B | 92 MB | 1,450 MB |
-| RWKV-7 1.5B | 43 MB | 723 MB |
-| Inkling 2 Mini (UD-Q2_K_XL) | 154 MB | 1,450 MB |
+Mapped pages can be dropped and read again, and every process that maps the
+file shares them. The README's Memory section has the trade-offs.
 
-These figures leave out the mapped model file, which both engines need in
-memory at full speed. The README's Memory section has the trade-offs. The
-larger prompt batches cost 2 to 6 MB of scratch memory on the dense models,
-and 26 MB (gpt-oss) and 44 MB (DeepSeek) on the expert models.
-
-## Measured on ARM
-
-Allwinner A733 (2 Cortex-A76, 6 Cortex-A55, dot product, no i8mm, 12 GB),
-prompt and generation on the two A76 cores, 2 threads, tokens per second,
-against llama.cpp b12711 (its prebuilt `ubuntu-arm64` build). A 128-token
-prompt and 64 generated tokens, the engines alternating, each run started at
-the same temperature, best of three. [DEVELOPMENT.md](DEVELOPMENT.md) has
-the details.
-
-| Model (format) | Prompt: SmaLLM | Prompt: llama.cpp | Generation: SmaLLM | Generation: llama.cpp |
-|---|---|---|---|---|
-| LFM3-1.7B (Q4_0) | 40.6 | 44.6 | 8.8 | 8.7 |
-| Nemotron 3.5 Bolt E4B (Q4_K_M) | 15.0 | 8.5 | 2.9 | 2.7 |
-
-Generation on this board is limited by memory, which reads 9.9 GB/s with
-one core or two. LFM3 reads 1.07 GB per token, so about 9.2 tokens per
-second is the most an engine gets here.
-
-With prompts on all 8 cores, its default, SmaLLM reads them at 50.3 (LFM3)
-and 19.1 (Nemotron) tokens per second. llama.cpp got slower when the A55s
-joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
-(Nemotron), llama.cpp 1.3 GB and 6.8 GB.
+@@ARM@@
 
 ## Hardware
 
@@ -108,6 +101,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | x86 CPU | AVX2, AVX-VNNI, AVX-512 VNNI at 256 bits | AVX2, AVX-512, AMX and more | Yes (llama.cpp) |
 | ARM64 CPU | NEON, dot product | NEON, dot product, i8mm, SVE, KleidiAI | Yes (llama.cpp) |
 | ARMv7, RISC-V | Portable code | Vector kernels for RISC-V | No builds |
+| Low-bit formats (Q2_K, Q3_K, IQ1 to IQ3) | SIMD on x86 and ARM64 | SIMD on x86 and ARM64 | llama.cpp's |
 | GPU | None | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
 | NPU | None | Hexagon, OpenVINO, CANN | None |
 | Split across machines | No | Yes (RPC) | No |
@@ -118,8 +112,8 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 89 decoders and 5 encoders | 190 names in b12711, including vision, audio and TTS | Most popular families |
-| Missing from SmaLLM | DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Bloom, MPT, T5, RWKV's distillations of Qwen and more | Has them | Has some |
+| Architectures | 90 decoders and 5 encoders | 184 names, including vision, audio and TTS | Most popular families |
+| Missing from SmaLLM | DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Hunyuan V4, Raon 1, Bloom, MPT, T5, RWKV's distillations of Qwen and more | Has them | Has some |
 | Image and audio input | No | Yes | Images |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
@@ -151,7 +145,8 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
 | Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, infill, transcription, TTS, without Ollama's | Its own, Anthropic Messages |
-| Parallel requests | Yes, in shared batches (`--parallel`, 4 by default) | Yes (slots, continuous batching) | Yes |
+| Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
+| Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
@@ -163,9 +158,11 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 
 ## Summary
 
-**Ahead:** memory (6 to 170 times less anonymous memory), size (a fifth
-of llama.cpp's libraries, a fifteenth with its server), and CPU speed on x86, with one client and
-with several.
+**Ahead:** memory (6 to 150 times less of a process's own), size (a fifth of
+llama.cpp's libraries, a sixteenth with its server), and prompts on x86 and
+ARM, 1.4 to 1.5 times as fast on average on x86 and 1.4 to 7 times on ARM's
+Q4_K_M and low-bit files. Generation is ahead of llama.cpp and Ollama as they
+are released.
 
 **At parity:** CPU inference for the most-used model families, every
 common weight format, tokenizers, chat templates, tools, grammars and JSON
@@ -180,25 +177,21 @@ handling.
 2. No image or audio input. About half of llama.cpp's architectures, with
    the widely used ones among them.
 3. Converting and quantizing models.
-
-**On ARM** (one board so far, the A733): memory is as far ahead as on x86.
-On Q4_K_M SmaLLM reads prompts 1.8 times as fast as llama.cpp and generates
-9 percent faster. On Q4_0, llama.cpp's current release reads prompts 10
-percent faster on the two fast cores (it was 3.5 times as fast before the
-NEON work), while SmaLLM is ahead with all 8 cores, its default. Both
-generate at the board's memory limit, SmaLLM 1 percent ahead. Q4_0 prompts on
-the fast cores are the largest gap left on the target hardware. See
-[DEVELOPMENT.md](DEVELOPMENT.md).
+4. Four clients at once, 2 percent behind llama.cpp's release and 6 behind
+   Ollama.
+5. Generation against a tuned llama.cpp on one x86 thread (4 percent), and
+   with gpt-oss, IQ2_XXS and IQ1 files (4 to 16 percent).
+6. Q4_0 prompts on two ARM cores (7 percent).
 
 ## Keeping this page current
 
 - **SmaLLM:** tick [TODO.md](TODO.md) and change this page in the same
   commit when a gap closes.
-- **Speed and memory:** `smallm bench <model> -p 256 -n 64 -r 1 -t 8`
-  against `ref bench <model> 256 64 8`, and
-  `smallm bench <model> -c 4096 -p 240 -n 16 -r 1 -t 4` against
-  `ref mem <model> 4096 256 4`, the engines taking turns.
-  [tools/reference/README.md](../tools/reference/README.md) builds `ref`.
+- **Speed:** `tools/reference/speed.py`, described in
+  [tools/reference/README.md](../tools/reference/README.md), with the release
+  builds of all three engines on a quiet machine.
+- **Memory:** `RssAnon` and `RssFile` of each server's processes after the
+  same request.
 - **llama.cpp:** count from its source when updating the reference version:
 
   ```sh
