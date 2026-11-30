@@ -274,8 +274,7 @@ pub(super) const Q8_PIECE: usize = 8 * Q8_GROUP;
 /// sum of the whole block, with a pattern of signs of its own. A second time
 /// it gives the values back, times the length of a block. Blocks are a power
 /// of two long, and no longer than [`Q8_PIECE`].
-#[inline(always)]
-pub(super) fn hadamard_impl(values: &mut [f32], block: usize) {
+fn hadamard(values: &mut [f32], block: usize) {
     let mut other = [0.0f32; Q8_PIECE];
     for values in values.chunks_exact_mut(block) {
         // Every stage pairs the two halves and writes the pairs side by
@@ -297,8 +296,7 @@ pub(super) fn hadamard_impl(values: &mut [f32], block: usize) {
 
 /// Rounds `values` to 8-bit integers, and returns the scale that makes them
 /// `values` again, near enough.
-#[inline(always)]
-pub(super) fn to_q8_impl(values: &[f32], out: &mut [i8]) -> f32 {
+fn round_group(values: &[f32], out: &mut [i8]) -> f32 {
     // Kept apart per lane, so that the loop vectorizes.
     let mut largest = [0.0f32; LANES];
     let mut chunks = values.chunks_exact(LANES);
@@ -319,6 +317,45 @@ pub(super) fn to_q8_impl(values: &[f32], out: &mut [i8]) -> f32 {
         *out = ((bits & 0x007f_ffff) - 0x0040_0000) as i8;
     }
     scale
+}
+
+/// Rounds `values` in groups, see [`Kernels`](super::to_q8), rotated in blocks
+/// of `rotation` first when that is more than one. The same code for every
+/// backend: it runs once per query, next to products with all the keys.
+#[inline(never)]
+pub(super) fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
+    let mut own = [0.0f32; Q8_PIECE];
+    let pieces = values
+        .chunks(Q8_PIECE)
+        .zip(out.chunks_mut(Q8_PIECE))
+        .zip(scales.chunks_mut(Q8_PIECE / Q8_GROUP));
+    for ((values, out), scales) in pieces {
+        let own = &mut own[..values.len()];
+        own.copy_from_slice(values);
+        if rotation > 1 {
+            hadamard(own, rotation);
+        }
+        let groups = own.chunks(Q8_GROUP).zip(out.chunks_mut(Q8_GROUP));
+        for ((values, out), scale) in groups.zip(scales) {
+            *scale = round_group(values, out);
+        }
+    }
+}
+
+/// The row that [`to_q8`] rounded.
+#[inline(never)]
+pub(super) fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotation: usize) {
+    let groups = out.chunks_mut(Q8_GROUP).zip(values.chunks(Q8_GROUP));
+    for ((out, values), scale) in groups.zip(scales) {
+        for (out, &value) in out.iter_mut().zip(values) {
+            *out = value as f32 * scale;
+        }
+    }
+    if rotation > 1 {
+        hadamard(out, rotation);
+        let spread = 1.0 / rotation as f32;
+        out.iter_mut().for_each(|value| *value *= spread);
+    }
 }
 
 /// [`Kernels::dot_rows_any`] for rows of 8-bit integers: rotates and rounds
@@ -344,7 +381,6 @@ pub(super) unsafe fn dot_rows_q8_with(
     let groups = len.div_ceil(Q8_GROUP);
     // What a rotated product is too large by.
     let spread = 1.0 / rotation.max(1) as f32;
-    let mut own = [0.0f32; Q8_PIECE];
     let mut rounded = [0i8; Q8_PIECE];
     let mut factors = [0.0f32; Q8_PIECE / Q8_GROUP];
     for h in 0..n_queries {
@@ -358,18 +394,8 @@ pub(super) unsafe fn dot_rows_q8_with(
         };
         scores.fill(0.0);
         for (piece, query) in query.chunks(Q8_PIECE).enumerate() {
-            let own = &mut own[..query.len()];
-            own.copy_from_slice(query);
-            if rotation > 1 {
-                hadamard_impl(own, rotation);
-            }
-            let parts = own
-                .chunks(Q8_GROUP)
-                .zip(rounded.chunks_mut(Q8_GROUP))
-                .zip(&mut factors);
-            for ((values, out), factor) in parts {
-                *factor = to_q8_impl(values, out) * spread;
-            }
+            to_q8(query, &mut factors, &mut rounded, rotation);
+            factors.iter_mut().for_each(|factor| *factor *= spread);
             let query = &rounded[..query.len()];
             let at = piece * Q8_PIECE;
             for (j, score) in scores.iter_mut().enumerate() {

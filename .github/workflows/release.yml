@@ -109,9 +109,11 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             library: x86_64-unknown-linux-gnu
+            env_name: X86_64_UNKNOWN_LINUX_MUSL
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-musl
             library: aarch64-unknown-linux-gnu
+            env_name: AARCH64_UNKNOWN_LINUX_MUSL
           # 32-bit ARM and RISC-V are cross-built with the linker Rust
           # ships, and run under emulation before they are packaged.
           - os: ubuntu-22.04
@@ -156,6 +158,11 @@ jobs:
       # need the same flag to link musl statically. The musl that Rust
       # ships for RISC-V cannot be moved around in memory, so that program
       # is linked for a fixed address.
+      #
+      # Linux programs are linked with the linker Rust ships, which merges
+      # functions that came out the same and packs the list of addresses to
+      # adjust at the start. That is 3 percent of the program. The libraries
+      # do without: older systems cannot load a packed list.
       - name: Choose the compiler flags
         shell: bash
         run: |
@@ -168,13 +175,16 @@ jobs:
             *windows*|armv7*) flags="$flags -Ctarget-feature=+crt-static" ;;
           esac
           echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+          link=
           if [ -n "${{ matrix.env_name }}" ]; then
             echo "CARGO_TARGET_${{ matrix.env_name }}_LINKER=rust-lld" >> "$GITHUB_ENV"
+            link="-Clink-arg=-z -Clink-arg=pack-relative-relocs -Clink-arg=--icf=all"
           fi
+          echo "LINK_FLAGS=$link" >> "$GITHUB_ENV"
 
       - name: Build the program
         shell: bash
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin smallm $SMALL_STD
+        run: cargo rustc --release --locked --target ${{ matrix.target }} --bin smallm $SMALL_STD -- $LINK_FLAGS
 
       - name: Build the library
         if: matrix.library

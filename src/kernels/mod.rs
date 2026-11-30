@@ -196,39 +196,12 @@ pub const Q8_GROUP: usize = 32;
 /// of the others. That matters for keys: rounded as they are, those of
 /// Qwen3 0.6B changed its answers three times as much.
 pub fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotate: bool) {
-    let rotation = rotation(values.len(), rotate);
-    let mut own = [0.0f32; scalar::Q8_PIECE];
-    let pieces = values
-        .chunks(own.len())
-        .zip(out.chunks_mut(scalar::Q8_PIECE))
-        .zip(scales.chunks_mut(scalar::Q8_PIECE / Q8_GROUP));
-    for ((values, out), scales) in pieces {
-        let own = &mut own[..values.len()];
-        own.copy_from_slice(values);
-        if rotation > 1 {
-            scalar::hadamard_impl(own, rotation);
-        }
-        let groups = own.chunks(Q8_GROUP).zip(out.chunks_mut(Q8_GROUP));
-        for ((values, out), scale) in groups.zip(scales) {
-            *scale = scalar::to_q8_impl(values, out);
-        }
-    }
+    scalar::to_q8(values, scales, out, rotation(values.len(), rotate));
 }
 
 /// The row that [`to_q8`] rounded, near enough.
 pub fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotated: bool) {
-    let groups = out.chunks_mut(Q8_GROUP).zip(values.chunks(Q8_GROUP));
-    for ((out, values), scale) in groups.zip(scales) {
-        for (out, &value) in out.iter_mut().zip(values) {
-            *out = value as f32 * scale;
-        }
-    }
-    let rotation = rotation(out.len(), rotated);
-    if rotation > 1 {
-        scalar::hadamard_impl(out, rotation);
-        let spread = 1.0 / rotation as f32;
-        out.iter_mut().for_each(|value| *value *= spread);
-    }
+    scalar::from_q8(values, scales, out, rotation(out.len(), rotated));
 }
 
 /// Length of the blocks a row of `len` elements is rotated in: the largest
