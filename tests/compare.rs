@@ -9,7 +9,8 @@
 //!     cargo test --release --test compare -- --ignored --nocapture
 //! ```
 //!
-//! `ids.txt` holds token ids separated by spaces. The test evaluates them in
+//! A LoRA adapter and its scale may follow in both commands. `ids.txt` holds
+//! token ids separated by spaces. The test evaluates them in
 //! one batch and one token at a time, and prints how far the logits after
 //! the last token are from the reference. It fails when the reference's top
 //! token is not near the top here, or when the logits are far apart.
@@ -88,10 +89,17 @@ fn logits_match_the_reference() {
         return;
     };
     let parts: Vec<&str> = spec.split_whitespace().collect();
-    let [model_path, ids_path, reference_path] = parts[..] else {
-        panic!("SMALLM_COMPARE needs three paths: model, ids, reference logits");
+    let (model_path, ids_path, reference_path, adapter) = match parts[..] {
+        [model, ids, reference] => (model, ids, reference, None),
+        [model, ids, reference, path, scale] => (model, ids, reference, Some((path, scale))),
+        _ => panic!("SMALLM_COMPARE needs three paths: model, ids, reference logits"),
     };
-    let model = Arc::new(Model::load(model_path).expect("model loads"));
+    let mut model = Model::load(model_path).expect("model loads");
+    if let Some((path, scale)) = adapter {
+        let scale = scale.parse().expect("the scale is a number");
+        model.load_adapter(path, scale).expect("adapter loads");
+    }
+    let model = Arc::new(model);
     let ids: Vec<u32> = std::fs::read_to_string(ids_path)
         .expect("ids file")
         .split_whitespace()

@@ -5,8 +5,10 @@
 //   ref tokraw MODEL TEXTFILE                  the same, without start and end tokens
 //   ref gen    MODEL TEXTFILE N [threads]      greedy generation: ids and text
 //   ref logits MODEL TEXTFILE OUTFILE          raw f32 logits after the prompt
-//   ref ids    MODEL IDSFILE OUTFILE           raw f32 logits after the token
-//                                              ids listed in IDSFILE
+//   ref ids    MODEL IDSFILE OUTFILE [LORA SCALE]
+//                                              raw f32 logits after the token
+//                                              ids listed in IDSFILE, with a
+//                                              LoRA adapter if one is given
 //   ref embed  MODEL TEXTFILE OUTFILE [rank]   an encoder's pooled output as
 //                                              raw f32: an embedding, or with
 //                                              rank, a reranker's scores
@@ -183,7 +185,7 @@ int main(int argc, char ** argv) {
     }
 
     if (strcmp(mode, "ids") == 0) {
-        if (argc < 5) { fprintf(stderr, "ids MODEL IDSFILE OUTFILE\n"); return 2; }
+        if (argc < 5) { fprintf(stderr, "ids MODEL IDSFILE OUTFILE [LORA SCALE]\n"); return 2; }
         size_t len;
         char * list = read_file(argv[3], &len);
         llama_token * toks = malloc(sizeof(llama_token) * (len + 1));
@@ -197,6 +199,12 @@ int main(int argc, char ** argv) {
         cp.no_perf = true;
         struct llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
+        if (argc > 6) {
+            struct llama_adapter_lora * lora = llama_adapter_lora_init(model, argv[5]);
+            if (!lora) { fprintf(stderr, "cannot load the adapter\n"); return 1; }
+            float scale = atof(argv[6]);
+            if (llama_set_adapters_lora(ctx, &lora, 1, &scale)) { fprintf(stderr, "cannot use the adapter\n"); return 1; }
+        }
         if (llama_decode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "decode failed\n"); return 1; }
         FILE * out = fopen(argv[4], "wb");
         fwrite(llama_get_logits_ith(ctx, -1), sizeof(float), n_vocab, out);

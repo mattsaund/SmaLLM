@@ -26,7 +26,7 @@ use crate::args::{Args, Spec, switch, value};
 use crate::models;
 
 /// Options of every command that runs a model.
-pub const SESSION_SPECS: [Spec; 7] = [
+pub const SESSION_SPECS: [Spec; 8] = [
     value(
         "threads",
         Some('t'),
@@ -64,6 +64,11 @@ pub const SESSION_SPECS: [Spec; 7] = [
         "Read the whole model into memory at load and keep it there, for slow storage. \
          Needs a locked-memory limit (ulimit -l) as large as the file",
     ),
+    value(
+        "lora",
+        None,
+        "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again",
+    ),
 ];
 
 /// Options for what happens when the context window fills.
@@ -99,6 +104,22 @@ pub const DRAFT_SPECS: [Spec; 2] = [
 /// Reads `--draft-max`.
 pub fn guess_option(args: &Args) -> Result<Option<usize>, String> {
     args.number("draft-max")
+}
+
+/// Adds the LoRA adapters of `--lora` to a model.
+fn add_adapters(model: &mut Model, args: &Args) -> Result<(), String> {
+    for entry in args.all("lora").iter().flat_map(|list| list.split(',')) {
+        // A file, and after a colon how much of it.
+        let (path, scale) = match entry.rsplit_once(':') {
+            Some((path, number)) if number.parse::<f32>().is_ok() => (path, number),
+            _ => (entry, "1"),
+        };
+        let scale = scale.parse().unwrap_or(1.0);
+        model
+            .load_adapter(path, scale)
+            .map_err(|error| format!("--lora: {path}: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Gives a session the draft model of `--model-draft`, if there is one.
@@ -363,7 +384,8 @@ pub fn load_model(name: &str, args: &Args) -> Result<Loaded, String> {
     }
     let path = models::resolve(name)?;
     let start = Instant::now();
-    let model = Model::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut model = Model::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    add_adapters(&mut model, args)?;
     if args.has("mlock") {
         let size = models::human_bytes(model.file_size() as u64);
         model.lock_in_memory().map_err(|error| {

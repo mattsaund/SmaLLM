@@ -9,6 +9,8 @@ difference in the math shows in its logits.
     tiny.py OUT --ref ./ref             also runs llama.cpp and SmaLLM on them
     tiny.py OUT --ref ./ref glm4 qwen2  only these
 
+Some of the models also run with a random LoRA adapter.
+
 `ref` is built as README.md says. SmaLLM runs through tests/compare.rs.
 Nothing here needs a package: the GGUF writer is below.
 """
@@ -616,6 +618,28 @@ def openelm():
     return model
 
 
+# Models that also run with an adapter, and the matrices it changes.
+LORA = {
+    "llama": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down. output.",
+    "olmo2": "attn_q. attn_v. ffn_down.",
+    "gptneox": "attn_qkv. attn_output. ffn_up. ffn_down.",
+    "gemma": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down.",
+    "falcon-h1": "attn_q. attn_v. ffn_up. ssm_in. ssm_out.",
+}
+
+
+def adapter(model, parts, rank=4):
+    """A random LoRA adapter for the matrices whose names have one of `parts`."""
+    lora = Model(model.arch, 99)
+    lora.meta.update({"general.type": "adapter", "adapter.type": "lora",
+                      "adapter.lora.alpha": 6.0})
+    for name, (cols, *rows), _ in [tensor for tensor in model.tensors if len(tensor[1]) == 2]:
+        if any(part in name for part in parts.split()):
+            lora.add(name + ".lora_a", rank, cols, scale=0.2)
+            lora.add(name + ".lora_b", rows[0], rank, scale=0.2)
+    return lora
+
+
 def main():
     arguments = sys.argv[1:]
     ref = None
@@ -633,13 +657,22 @@ def main():
         file.write(" ".join(str(chooser.randrange(3, VOCAB)) for _ in range(IDS)))
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     failed = []
+    runs = []
     for name in names:
         path = os.path.join(out, name + ".gguf")
-        ENTRIES[name]().write(path)
+        model = ENTRIES[name]()
+        model.write(path)
+        runs.append((name, path, []))
+        if name in LORA:
+            lora = os.path.join(out, name + ".lora.gguf")
+            adapter(model, LORA[name]).write(lora)
+            runs.append((name + " + LoRA", path, [lora, "0.8"]))
+    for name, path, lora in runs:
         if not ref:
             continue
-        reference = os.path.join(out, name + ".bin")
-        theirs = subprocess.run([ref, "ids", path, ids, reference], capture_output=True, text=True)
+        reference = os.path.join(out, name.split()[0] + ".bin")
+        theirs = subprocess.run([ref, "ids", path, ids, reference, *lora], capture_output=True,
+                                text=True)
         if theirs.returncode:
             lines = [line for line in theirs.stderr.splitlines() if "rror" in line]
             print("%-16s llama.cpp refuses it: %s" % (name, " | ".join(lines[:3])))
@@ -648,7 +681,7 @@ def main():
         ours = subprocess.run(
             ["cargo", "test", "--release", "--test", "compare", "--", "--ignored", "--nocapture",
              "logits_match"], cwd=root, capture_output=True, text=True,
-            env={**os.environ, "SMALLM_COMPARE": "%s %s %s" % (path, ids, reference)})
+            env={**os.environ, "SMALLM_COMPARE": " ".join([path, ids, reference, *lora])})
         errors = re.findall(r"batch \d+ against the reference: max error ([\d.]+), cosine ([\d.]+)",
                             ours.stdout)
         exact = re.findall(r"reference against float math: max error ([\d.]+)", ours.stdout)
@@ -665,7 +698,7 @@ def main():
         if not good:
             failed.append(name)
     if failed:
-        sys.exit("%d of %d differ: %s" % (len(failed), len(names), ", ".join(failed)))
+        sys.exit("%d of %d differ: %s" % (len(failed), len(runs), ", ".join(failed)))
 
 
 main()

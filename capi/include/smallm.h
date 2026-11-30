@@ -130,6 +130,15 @@ const char *smallm_last_error(void);
 /* Opens a GGUF model file. Returns NULL on failure. */
 smallm_model *smallm_model_load(const char *path);
 
+/*
+ * Adds a LoRA adapter, a GGUF file made for this model, to what the model
+ * does. scale is how much of it, 1 being as it was trained. Several adapters
+ * add up. Call it before making sessions: afterwards it fails. Returns 0, or
+ * a negative status.
+ */
+int32_t smallm_model_load_adapter(smallm_model *model, const char *path,
+                                  float scale);
+
 /* Releases a model. Sessions made from it stay valid. */
 void smallm_model_free(smallm_model *model);
 

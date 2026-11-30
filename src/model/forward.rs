@@ -60,7 +60,7 @@ use crate::threads::{ThreadPool, default_batch_threads, default_threads};
 use super::Model;
 use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Routing};
 use super::context::Context;
-use super::matmul::{ActScratch, Engine, Target};
+use super::matmul::{ActScratch, Engine, SharedOutput, Target};
 use super::profile::{Phase, Profile, lap};
 use super::rope::{RopeTables, rope_factors, rotate};
 use super::rwkv::{self, RwkvScratch};
@@ -579,6 +579,7 @@ impl Worker {
             kernels: self.kernels,
             pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
             map: self.model.gguf().mapping(),
+            adapters: self.model.adapters(),
         };
         let mut targets = [Target::new(linear, &mut out)];
         engine.multiply(&mut self.scratch.acts, x, linear.matrix.cols, &mut targets);
@@ -674,7 +675,12 @@ impl Worker {
             part.context.kv.reserve(end);
         }
         let mut pass = Pass {
-            engine: Engine { kernels, pool, map },
+            engine: Engine {
+                kernels,
+                pool,
+                map,
+                adapters: model.adapters(),
+            },
             config,
             weights,
             rope,
@@ -1758,26 +1764,6 @@ struct RelBias<'a> {
     /// `len` weights per distance.
     table: &'a [f32],
     len: usize,
-}
-
-/// Where a parallel loop writes, shared between its threads.
-struct SharedOutput(*mut f32);
-
-// SAFETY: every unit of work writes a slice of its own.
-unsafe impl Sync for SharedOutput {}
-
-impl SharedOutput {
-    /// The `len` floats starting at `start`.
-    ///
-    /// # Safety
-    ///
-    /// The range must lie inside the output, and no other thread may use it
-    /// at the same time.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn slice(&self, start: usize, len: usize) -> &mut [f32] {
-        // SAFETY: guaranteed by the caller.
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
-    }
 }
 
 /// Computes attention for every token and head of `query`, reading the

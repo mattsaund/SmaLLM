@@ -330,6 +330,9 @@ impl Session {
                 hash.add(&frequency.to_le_bytes());
             }
         }
+        for scale in model.adapters().scales() {
+            hash.add(&scale.to_le_bytes());
+        }
         // The size and the start of some tensors, so that models of the same
         // shape are told apart without reading them.
         let file = model.gguf();

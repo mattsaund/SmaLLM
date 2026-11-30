@@ -126,7 +126,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
 | Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | No |
-| LoRA, control vectors | No | Yes | LoRA |
+| LoRA, control vectors | LoRA | Yes | LoRA |
 | Key/value cache | 32- or 16-bit floats or 8-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
@@ -165,7 +165,7 @@ reranking, reasoning output, and full-context handling.
 2. No image or audio input. About half of llama.cpp's architectures, with
    the widely used ones among them.
 3. The server runs one model at a time.
-4. LoRA, and converting or quantizing models.
+4. Converting and quantizing models.
 
 **On ARM** (one board so far, the A733): memory is as far ahead as on x86.
 On Q4_K_M SmaLLM reads prompts 1.8 times as fast as llama.cpp and generates

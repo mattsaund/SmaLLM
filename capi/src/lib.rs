@@ -227,6 +227,34 @@ pub unsafe extern "C" fn smallm_model_load(path: *const c_char) -> *mut SmallmMo
     }
 }
 
+/// Adds a LoRA adapter, a GGUF file made for this model, to what the model
+/// does. `scale` is how much of it, 1 being as it was trained. Several
+/// adapters add up. Call it before making sessions: afterwards it fails.
+/// Returns 0, or a negative status.
+///
+/// # Safety
+///
+/// `model` must be null or a live model that no other thread is using, and
+/// `path` null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_model_load_adapter(
+    model: *mut SmallmModel,
+    path: *const c_char,
+    scale: f32,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (Some(model), Some(path)) = (unsafe { (model.as_mut(), text_arg(path)) }) else {
+        return fail(Status::Invalid, "the model or the path is null") as i32;
+    };
+    let Some(model) = Arc::get_mut(&mut model.0) else {
+        return fail(Status::Invalid, "the model is already in use by a session") as i32;
+    };
+    match model.load_adapter(&path, scale) {
+        Ok(()) => Status::Ok as i32,
+        Err(error) => fail(fail_with(&error), format!("{path}: {error}")) as i32,
+    }
+}
+
 /// Releases a model. Sessions made from it stay valid.
 ///
 /// # Safety
@@ -922,6 +950,10 @@ mod tests {
             assert!(smallm_model_load(null()).is_null());
             assert!(!last_error().is_empty());
             smallm_model_free(null_mut());
+            assert_eq!(
+                smallm_model_load_adapter(null_mut(), null(), 1.0),
+                Status::Invalid as i32
+            );
             assert_eq!(smallm_model_n_vocab(null()), Status::Invalid as i32);
             assert_eq!(smallm_model_n_ctx_train(null()), Status::Invalid as i32);
             assert_eq!(smallm_model_n_params(null()), 0);

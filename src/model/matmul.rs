@@ -30,6 +30,7 @@ use crate::tensor::quant::Tile;
 use crate::tensor::{Family, TensorType};
 use crate::threads::ThreadPool;
 
+use super::adapter::Adapters;
 use super::weights::Linear;
 
 /// Targets one call can plan without allocating. More are allowed.
@@ -83,6 +84,7 @@ pub(super) struct Engine<'a> {
     pub kernels: &'static Kernels,
     pub pool: &'a ThreadPool,
     pub map: &'a Mapping,
+    pub adapters: &'a Adapters,
 }
 
 /// One output of a multiplication: a linear map and where its result goes.
@@ -103,6 +105,26 @@ impl<'a> Target<'a> {
             out,
             inputs: None,
         }
+    }
+}
+
+/// Where a parallel loop writes, shared between its threads.
+pub(super) struct SharedOutput(pub *mut f32);
+
+// SAFETY: every unit of work writes a slice of its own.
+unsafe impl Sync for SharedOutput {}
+
+impl SharedOutput {
+    /// The `len` floats starting at `start`.
+    ///
+    /// # Safety
+    ///
+    /// The range must lie inside the output, and no other thread may use it
+    /// at the same time.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice(&self, start: usize, len: usize) -> &mut [f32] {
+        // SAFETY: guaranteed by the caller.
+        unsafe { slice::from_raw_parts_mut(self.0.add(start), len) }
     }
 }
 
@@ -574,6 +596,33 @@ impl Engine<'_> {
                         *value += bias;
                     }
                 }
+            }
+        }
+        if !self.adapters.is_empty() {
+            self.adapt(x, cols, targets);
+        }
+    }
+
+    /// Adds what adapters make of the input to each target's output. A
+    /// vector is computed alone, so a batch changes nothing.
+    fn adapt(&self, x: &[f32], cols: usize, targets: &mut [Target<'_>]) {
+        for target in targets {
+            let (rows, first_row) = (target.linear.rows, target.linear.first_row);
+            let first = target.inputs.as_ref().map_or(0, |inputs| inputs.start);
+            let count = target.out.len() / rows.max(1);
+            for delta in self.adapters.of(&target.linear.matrix) {
+                let out = SharedOutput(target.out.as_mut_ptr());
+                let one = |index: usize| {
+                    let input = &x[(first + index) * cols..][..cols];
+                    // SAFETY: the output has a row for every vector, and
+                    // each vector is handed to one thread.
+                    let out = unsafe { out.slice(index * rows, rows) };
+                    delta.add(self.kernels, input, first_row, out);
+                };
+                let work = delta.rank() * (cols + rows);
+                let grain = rows_per_chunk(count, work, self.pool.threads());
+                self.pool
+                    .ranges(count, grain, &|range| range.for_each(&one));
             }
         }
     }

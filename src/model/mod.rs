@@ -4,16 +4,24 @@
 //! |--------------------|----------------------------------------------------------|
 //! | `config.rs`        | Hyperparameters, and the switches between architectures. |
 //! | `weights.rs`       | Finds each tensor in the file and checks its shape.      |
+//! | `adapter.rs`       | LoRA adapters, which add to the weights.                 |
+//! | `session.rs`       | A conversation: what it reads, and what comes out.       |
+//! | `shared.rs`        | What several conversations share, and whose turn it is.  |
+//! | `context.rs`       | What a conversation's earlier tokens left behind.        |
 //! | `kv.rs`            | The key/value cache, grown in chunks.                    |
 //! | `conv.rs`          | The state of short convolution blocks, with rollback.    |
 //! | `recurrent.rs`     | The state of recurrent blocks, with a saved copy.        |
-//! | `encoder.rs`       | Encoder models, for embeddings and reranking.            |
+//! | `state.rs`         | Contexts saved to files and read back.                   |
+//! | `forward.rs`       | The forward pass. `forward/` has its less usual parts.   |
 //! | `matmul.rs`        | The parallel matrix multiply.                            |
-//! | `forward.rs`       | The forward pass and the [`Session`] type.               |
-//! | `forward/mla.rs`   | Latent attention (DeepSeek V2 and V3).                   |
-//! | `forward/mamba.rs` | Mamba blocks: a convolution and a selective scan.        |
 //! | `rwkv.rs`          | RWKV blocks: time and channel mixing with a state.       |
+//! | `inkling.rs`       | What only the Inkling models have.                       |
+//! | `encoder.rs`       | Encoder models, for embeddings and reranking.            |
+//! | `embed.rs`         | Embeddings, from encoders and decoders.                  |
+//! | `rope.rs`          | The tables of rotary positions.                          |
+//! | `profile.rs`       | Where the time goes.                                     |
 
+mod adapter;
 mod config;
 mod context;
 mod conv;
@@ -45,6 +53,7 @@ use crate::gguf::Gguf;
 use crate::grammar::TokenBytes;
 use crate::tokenizer::Tokenizer;
 
+pub use adapter::Adapters;
 pub use config::{
     ARCHITECTURES, Activation, Config, DeltaNet, Gating, Inkling, LayerSpec, Loop, Mixer, Mla,
     Rope, Routing, Rwkv, Ssm, Temperature, Yarn,
@@ -76,6 +85,8 @@ pub struct Model {
     tokenizer: Tokenizer,
     /// The vocabulary as grammars follow it, once one was asked for.
     token_bytes: OnceLock<Arc<TokenBytes>>,
+    /// What LoRA adapters add to the weights.
+    adapters: Adapters,
 }
 
 impl Model {
@@ -103,6 +114,7 @@ impl Model {
                 encoder: Some(encoder),
                 tokenizer,
                 token_bytes: OnceLock::new(),
+                adapters: Adapters::default(),
             });
         }
         let mut config = Config::from_gguf(&file, tokenizer.n_tokens())?;
@@ -114,7 +126,25 @@ impl Model {
             encoder: None,
             tokenizer,
             token_bytes: OnceLock::new(),
+            adapters: Adapters::default(),
         })
+    }
+
+    /// Adds a LoRA adapter, a GGUF file made for this model, to what the
+    /// weights do. `scale` is how much of it, 1 being as it was trained.
+    /// Several adapters add up.
+    pub fn load_adapter(&mut self, path: impl AsRef<Path>, scale: f32) -> Result<()> {
+        self.adapters.load(&self.file, path.as_ref(), scale)
+    }
+
+    /// [`load_adapter`](Self::load_adapter) with a file that was parsed.
+    pub fn adapt_from(&mut self, adapter: Gguf, scale: f32) -> Result<()> {
+        self.adapters.add(&self.file, adapter, scale)
+    }
+
+    /// The LoRA adapters in use.
+    pub fn adapters(&self) -> &Adapters {
+        &self.adapters
     }
 
     /// The model's shape and switches.

@@ -117,6 +117,7 @@ def _load_library():
         "smallm_version": ([], c_char),
         "smallm_last_error": ([], c_char),
         "smallm_model_load": ([c_char], c_void),
+        "smallm_model_load_adapter": ([c_void, c_char, ctypes.c_float], c_int),
         "smallm_model_free": ([c_void], None),
         "smallm_model_n_vocab": ([c_void], c_int),
         "smallm_model_n_ctx_train": ([c_void], c_int),
@@ -180,6 +181,11 @@ class Model:
     def __init__(self, path):
         self._handle = _lib.smallm_model_load(os.fsencode(path))
         if not self._handle:
+            raise SmallmError(_last_error())
+
+    def load_adapter(self, path, scale=1.0):
+        """Adds a LoRA adapter, scaled. Only before a session is made."""
+        if _lib.smallm_model_load_adapter(self._handle, os.fsencode(path), scale) < 0:
             raise SmallmError(_last_error())
 
     def close(self):

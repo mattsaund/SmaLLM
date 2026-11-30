@@ -2716,6 +2716,190 @@ fn caches_of_8_bit_integers_stay_close_to_the_oracle() {
     }
 }
 
+/// The rank of the test's adapters, and their alpha.
+const RANK: usize = 6;
+const ALPHA: f32 = 9.0;
+
+/// A LoRA adapter for the model in `bytes`, and the model with the adapter's
+/// changes made to its weights, which are floats. `pick` says which of them
+/// the adapter changes.
+fn adapter_and_merged(bytes: &[u8], scale: f32, pick: impl Fn(&str) -> bool) -> (Vec<u8>, Vec<u8>) {
+    let file = Gguf::from_bytes(bytes.to_vec()).unwrap();
+    let mut builder = crate::gguf::testing::Builder::new();
+    builder
+        .string("general.type", "adapter")
+        .string(
+            "general.architecture",
+            file.get_str("general.architecture").unwrap(),
+        )
+        .string("adapter.type", "lora")
+        .f32("adapter.lora.alpha", ALPHA);
+    let mut merged = bytes.to_vec();
+    let mut rng = Rng(77);
+    for tensor in file.tensors().iter().filter(|tensor| pick(&tensor.name)) {
+        assert_eq!(tensor.ty, Some(TensorType::F32), "{}", tensor.name);
+        let (cols, rows) = (tensor.cols(), tensor.rows());
+        let a = rng.floats(RANK * cols, -0.3, 0.3);
+        // B in 16-bit floats, as most adapters are.
+        let b: Vec<u16> = rng
+            .floats(rows * RANK, -0.3, 0.3)
+            .iter()
+            .map(|&value| crate::tensor::f16::f32_to_f16(value))
+            .collect();
+        let of_b = |index: usize| crate::tensor::f16::f16_to_f32(b[index]);
+        for row in 0..rows {
+            for col in 0..cols {
+                let sum: f32 = (0..RANK)
+                    .map(|k| of_b(row * RANK + k) * a[k * cols + col])
+                    .sum();
+                let at = tensor.offset + (row * cols + col) * 4;
+                let old = f32::from_le_bytes(merged[at..at + 4].try_into().unwrap());
+                let new = old + scale * ALPHA / RANK as f32 * sum;
+                merged[at..at + 4].copy_from_slice(&new.to_le_bytes());
+            }
+        }
+        let halves = b.iter().flat_map(|half| half.to_le_bytes()).collect();
+        builder.tensor_f32(
+            &format!("{}.lora_a", tensor.name),
+            &[cols as u64, RANK as u64],
+            &a,
+        );
+        builder.tensor(
+            &format!("{}.lora_b", tensor.name),
+            &[RANK as u64, rows as u64],
+            1,
+            halves,
+        );
+    }
+    builder.tensor_f32("blk.0.attn_norm.weight", &[2], &[1.0, 1.0]);
+    (builder.build(), merged)
+}
+
+#[test]
+fn adapters_do_what_changed_weights_do() {
+    // Separate and fused projections, experts, latent attention, hybrids.
+    for arch in [
+        "llama",
+        "phi3",
+        "qwen2moe",
+        "gemma2",
+        "deepseek2",
+        "granitehybrid",
+        "gpt2",
+    ] {
+        let bytes = TinyModel::new(arch, TensorType::F32).build();
+        let wanted = |name: &str| {
+            let parts = ["attn_q", "attn_v", "attn_output.", "ffn_down.", "ffn_up."];
+            parts.iter().any(|part| name.contains(part))
+                && name.ends_with("weight")
+                && !name.contains("norm")
+        };
+        let (adapter, merged) = adapter_and_merged(&bytes, 0.7, wanted);
+        let base = Arc::new(Model::from_bytes(bytes.clone()).unwrap());
+        let merged = Arc::new(Model::from_bytes(merged).unwrap());
+        let mut adapted = Model::from_bytes(bytes).unwrap();
+        adapted
+            .adapt_from(Gguf::from_bytes(adapter).unwrap(), 0.7)
+            .unwrap();
+        let adapted = Arc::new(adapted);
+        let expected: Vec<f64> = logits(&merged, &LONG_PROMPT, 1, 1)
+            .iter()
+            .map(|&value| value as f64)
+            .collect();
+        assert!(
+            relative_error(&logits(&base, &LONG_PROMPT, 1, 1), &expected) > 1e-2,
+            "{arch}"
+        );
+        for (threads, batch) in [(1, 1), (3, 5), (4, 32)] {
+            let error = relative_error(&logits(&adapted, &LONG_PROMPT, threads, batch), &expected);
+            assert!(error < 2e-4, "{arch} batch {batch}: error {error}");
+        }
+        // A few tokens together are exactly the single ones.
+        let alone = logits(&adapted, &PROMPT, 1, 1);
+        assert_eq!(logits(&adapted, &PROMPT, 3, 7), alone, "{arch}");
+        // A saved context is not for the model without the adapter.
+        let mut one = session(&adapted, 2, 8, None);
+        one.eval(&PROMPT).unwrap();
+        let file = saved(&one);
+        assert!(session(&base, 2, 8, None).restore(&mut &file[..]).is_err());
+        assert!(
+            session(&adapted, 2, 8, None)
+                .restore(&mut &file[..])
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn adapters_that_do_not_fit_are_refused() {
+    let bytes = TinyModel::new("llama", TensorType::F32).build();
+    let name = "blk.0.attn_q.weight";
+    let width = TinyModel::new("llama", TensorType::F32).n_embd as u64;
+    let refuse = |change: &dyn Fn(&mut crate::gguf::testing::Builder), why: &str| {
+        let mut builder = crate::gguf::testing::Builder::new();
+        builder.string("general.type", "adapter");
+        builder.string("adapter.type", "lora");
+        change(&mut builder);
+        let mut model = Model::from_bytes(bytes.clone()).unwrap();
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        let error = model.adapt_from(file, 1.0).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert!(model.adapters().is_empty());
+    };
+    refuse(
+        &|b| {
+            b.string("general.architecture", "qwen3");
+        },
+        "qwen3",
+    );
+    let half = |b: &mut crate::gguf::testing::Builder, cols: u64, rank: u64| {
+        b.string("general.architecture", "llama");
+        let values = vec![0.5; (cols * rank) as usize];
+        b.tensor_f32(&format!("{name}.lora_a"), &[cols, rank], &values);
+    };
+    refuse(&|b| half(b, width, 2), "only half");
+    let both = |b: &mut crate::gguf::testing::Builder, cols: u64, rank: u64| {
+        half(b, cols, rank);
+        let values = vec![0.5; (2 * width) as usize];
+        b.tensor_f32(&format!("{name}.lora_b"), &[2, width], &values);
+    };
+    refuse(&|b| both(b, width / 2, 2), "another shape");
+    refuse(&|b| both(b, width, 3), "another shape");
+    refuse(
+        &|b| {
+            both(b, width, 2);
+            b.tensor_f32("blk.0.attn_q.bias", &[1], &[1.0]);
+        },
+        "attn_q.bias",
+    );
+    refuse(
+        &|b| {
+            b.string("general.architecture", "llama");
+            b.tensor_f32(
+                "blk.9.attn_q.weight.lora_a",
+                &[width, 1],
+                &vec![0.0; width as usize],
+            );
+        },
+        "no such tensor",
+    );
+    refuse(
+        &|b| {
+            b.string("general.architecture", "llama");
+            b.tensor_f32(
+                "token_embd.weight.lora_a",
+                &[width, 1],
+                &vec![0.0; width as usize],
+            );
+            b.tensor_f32("token_embd.weight.lora_b", &[1, 1], &[0.0]);
+        },
+        "token_embd",
+    );
+    let mut model = Model::from_bytes(bytes.clone()).unwrap();
+    let whole = Gguf::from_bytes(bytes.clone()).unwrap();
+    assert!(model.adapt_from(whole, 1.0).is_err());
+}
+
 /// Saves a context, with a note.
 fn saved(session: &Session) -> Vec<u8> {
     let mut file = Vec::new();

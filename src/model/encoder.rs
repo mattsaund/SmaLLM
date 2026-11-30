@@ -332,6 +332,7 @@ impl Runner {
             kernels: self.kernels,
             pool: &self.pool,
             map: file.mapping(),
+            adapters: model.adapters(),
         };
         let kernels = self.kernels;
         let eps = encoder.eps;
