@@ -1,4 +1,4 @@
-//! The `smallm` command line program.
+//! The `smallm` command line program, on the engine.
 //!
 //! | File          | Role                                               |
 //! |---------------|----------------------------------------------------|
@@ -46,7 +46,8 @@ Commands:
 Run 'smallm <command> --help' for the options of a command.
 ";
 
-fn main() -> ExitCode {
+/// Runs the program, as its arguments say.
+pub fn main() -> ExitCode {
     config::init();
     let mut raw = std::env::args().skip(1);
     let Some(command) = raw.next() else {

@@ -17,5 +17,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "smallm-cli"
+version = "0.4.0"
+dependencies = [
+ "smallm",
+]
+
+[[package]]
+name = "smallm-program"
+version = "0.4.0"
+dependencies = [
+ "smallm-cli",
+]
+
+[[package]]
 name = "smallm-text"
 version = "0.4.0"

@@ -140,17 +140,18 @@ SmaLLM/
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
 │   │   └── guess.rs         guesses tokens ahead (speculative decoding)
-│   ├── testing.rs           synthetic models for unit tests
-│   └── bin/smallm/          the command line program
-│       ├── main.rs          command dispatch and help
+│   └── testing.rs           synthetic models for unit tests
+├── cli/                     the program around the engine, as a crate compiled for size
+│   └── src/
+│       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
 │       ├── commands/        run, serve, embed, pull, info, bench, perplexity, config,
 │       │                    uninstall
-│       ├── server/          the OpenAI-compatible API
+│       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
-│       │   ├── api.rs       the endpoints
-│       │   ├── response.rs  the responses to one
 │       │   ├── hub.rs       the models, loaded when a request wants them
+│       │   ├── api.rs       the endpoints of a model
+│       │   ├── response.rs  the responses in OpenAI's form
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
 │       │   ├── pool.rs      the contexts, and which request gets which
@@ -160,6 +161,7 @@ SmaLLM/
 │       ├── screen.rs        the log and progress bar of downloads
 │       ├── sha256.rs        checks downloads against Hugging Face
 │       └── term.rs          Ctrl+C, colors and the terminal width
+├── program/                 the program's main, a crate compiled for speed
 ├── text/                    what works on text, as a crate compiled for size
 │   └── src/
 │       ├── lib.rs           the module list
@@ -240,11 +242,11 @@ engine and explains the design choices.
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
 | run more of Jinja | a filter, test, method or function in `text/src/jinja/filters.rs`, with a case in its `tests.rs` that jinja2 confirms |
 | read another kind of tool call | `Syntax` in `text/src/chat/tools.rs`: learning it, reading it, and a case in the tests of `own.rs` |
-| add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`request.rs`) |
+| add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`cli/src/commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`request.rs`) |
 | follow another JSON schema keyword | `Converter` in `text/src/grammar/schema.rs`, with a case in its `tests.rs` |
 | add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
-| add a command | a file in `src/bin/smallm/commands/` and a line in `main.rs` |
-| add an API endpoint | `route` in `src/bin/smallm/server/api.rs` |
+| add a command | a file in `cli/src/commands/` and a line in `lib.rs` |
+| add an API endpoint | `route` in `cli/src/server/api.rs` |
 | add a C function | `capi/src/lib.rs` and `capi/include/smallm.h`, together |
 
 ## Rules

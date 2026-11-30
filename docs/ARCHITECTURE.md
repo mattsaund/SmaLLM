@@ -35,13 +35,16 @@ Each module depends only on the ones below it in this list:
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
 
-The program in `src/bin/smallm` and the C API in `capi` are two users of
+The program in `cli` and the C API in `capi` are two users of
 this library. Neither reaches past its public functions.
 
 `error`, `json`, `grammar`, `jinja` and `chat` are in a crate of their own,
 `text/`, which the library shows as modules. Nothing in them takes long next
 to a model that takes milliseconds for a token, so they are compiled for
-size, at about half of what they would take otherwise.
+size, at about half of what they would take otherwise. So is the program in
+`cli/`. Its `main` is in a third crate, `program/`, which is compiled for
+speed, because the linker optimizes everything the way the last crate is
+compiled.
 
 ## Loading a model
 

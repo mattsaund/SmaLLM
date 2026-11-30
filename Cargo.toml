@@ -17,16 +17,12 @@ exclude = ["/.github", "/docs", "/tests/golden"]
 name = "smallm"
 path = "src/lib.rs"
 
-# The command line program, built on the engine.
-[[bin]]
-name = "smallm"
-path = "src/bin/smallm/main.rs"
-doc = false
-
-# The C API is a crate of its own, so the engine and the program never pay
-# for it. Build it with: cargo build --release -p smallm-capi
+# The command line program is in `cli`, and `program` is its `main`. The C API
+# is a crate of its own too, so that the program never pays for it. Build it
+# with: cargo build --release -p smallm-capi
 [workspace]
-members = ["capi", "text"]
+members = ["capi", "cli", "program", "text"]
+default-members = [".", "program"]
 
 # Ours as well. See text/Cargo.toml.
 [dependencies]
@@ -44,8 +40,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# What works on text is compiled for size. It is never what takes the time.
+# What works on text, and the program around the engine, are compiled for
+# size. They are never what takes the time.
 [profile.release.package.smallm-text]
+opt-level = "z"
+
+[profile.release.package.smallm-cli]
 opt-level = "z"
 
 # Tests run the real kernels on real matrices, so they need optimization to

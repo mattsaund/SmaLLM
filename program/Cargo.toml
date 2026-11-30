@@ -1,0 +1,20 @@
+[package]
+name = "smallm-program"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.85"
+description = "The smallm program"
+repository = "https://github.com/mattsaund/SmaLLM"
+license = "MIT"
+publish = false
+
+# Only `main`. The optimizer works on the whole program as this crate asks
+# for, so it has to be compiled for speed, and the rest of the program, which
+# is compiled for size, is in `cli`.
+[[bin]]
+name = "smallm"
+path = "main.rs"
+doc = false
+
+[dependencies]
+smallm-cli = { path = "../cli" }
