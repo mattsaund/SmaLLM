@@ -81,52 +81,17 @@ pub struct DecodedRow {
 /// `bytes` must hold a whole number of blocks of type `ty`. A float type has
 /// no blocks and leaves the row empty.
 pub fn decode_row(ty: TensorType, bytes: &[u8], row: &mut DecodedRow) {
-    let n = match decoder(ty) {
+    let decode = decoder(ty);
+    let n = match decode {
         Some(_) => bytes.len() / ty.block_bytes() * ty.block_len(),
         None => 0,
     };
     row.q.resize(n, 0);
     row.scale.resize(n / 16, 0.0);
     row.offset.resize(n / 16, 0.0);
-    // One loop per format, so that each has its decoder built in.
-    match ty {
-        TensorType::F32 | TensorType::F16 | TensorType::BF16 => {}
-        TensorType::Q4_0 => decode_blocks(ty, bytes, row, decode_q4_0),
-        TensorType::Q4_1 => decode_blocks(ty, bytes, row, decode_q4_1),
-        TensorType::Q5_0 => decode_blocks(ty, bytes, row, decode_q5_0),
-        TensorType::Q5_1 => decode_blocks(ty, bytes, row, decode_q5_1),
-        TensorType::Q8_0 => decode_blocks(ty, bytes, row, decode_q8_0),
-        TensorType::Iq4Nl => decode_blocks(ty, bytes, row, decode_iq4_nl),
-        TensorType::Q2K => decode_blocks(ty, bytes, row, decode_q2_k),
-        TensorType::Q3K => decode_blocks(ty, bytes, row, decode_q3_k),
-        TensorType::Q4K => decode_blocks(ty, bytes, row, decode_q4_k),
-        TensorType::Q5K => decode_blocks(ty, bytes, row, decode_q5_k),
-        TensorType::Q6K => decode_blocks(ty, bytes, row, decode_q6_k),
-        TensorType::Iq4Xs => decode_blocks(ty, bytes, row, decode_iq4_xs),
-        TensorType::Iq3S => decode_blocks(ty, bytes, row, decode_iq3_s),
-        TensorType::Iq3Xxs => decode_blocks(ty, bytes, row, decode_iq3_xxs),
-        TensorType::Iq2S => decode_blocks(ty, bytes, row, decode_iq2_s),
-        TensorType::Iq2Xs => decode_blocks(ty, bytes, row, decode_iq2_xs),
-        TensorType::Iq2Xxs => decode_blocks(ty, bytes, row, decode_iq2_xxs),
-        TensorType::Iq1M => decode_blocks(ty, bytes, row, decode_iq1_m),
-        TensorType::Iq1S => decode_blocks(ty, bytes, row, decode_iq1_s),
-        TensorType::Tq2_0 => decode_blocks(ty, bytes, row, decode_tq2_0),
-        TensorType::Tq1_0 => decode_blocks(ty, bytes, row, decode_tq1_0),
-        TensorType::Mxfp4 => decode_blocks(ty, bytes, row, decode_mxfp4),
-        TensorType::Nvfp4 => decode_blocks(ty, bytes, row, decode_nvfp4),
-        TensorType::Q1_0 => decode_blocks(ty, bytes, row, decode_q1_0),
-        TensorType::Q2_0 => decode_blocks(ty, bytes, row, decode_q2_0),
-    }
-}
-
-/// Decodes the blocks of a row one after another with `decode`.
-#[inline(always)]
-fn decode_blocks(
-    ty: TensorType,
-    bytes: &[u8],
-    row: &mut DecodedRow,
-    decode: impl Fn(&[u8], &mut Group),
-) {
+    let Some(decode) = decode else { return };
+    // One loop for every format. The formats in wide use have fills of their
+    // own in the SIMD kernels, so this one is small instead of fast.
     let group = ty.block_len();
     let subs = group / 16;
     let mut decoded = Group::new();

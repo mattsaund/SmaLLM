@@ -126,6 +126,7 @@ fn row_quant(ty: TensorType) -> DotQuant {
         TensorType::Tq2_0 => row_tq2_0,
         TensorType::Tq1_0 => row_tq1_0,
         TensorType::Nvfp4 => row_nvfp4,
+        TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
         _ => scalar::row_quant(ty),
     }
@@ -2691,6 +2692,33 @@ unsafe fn signs_of(bits: u32) -> __m256i {
     let places = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
     let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, places), places);
     _mm256_or_si256(set, _mm256_set1_epi8(1))
+}
+
+/// The row kernel of Q1_0: blocks of 128 signs, a set bit for plus, times one
+/// scale. The activations take the signs and are added up.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_q1_0(row: *const u8, n: usize, act: ActRef) -> f32 {
+    let mut total = _mm256_setzero_ps();
+    for b in 0..n / 128 {
+        // SAFETY: the caller guarantees `row` holds `n / 128` blocks of 18
+        // bytes and `act` describes `n` activations in groups of 32.
+        unsafe {
+            let block = row.add(b * 18);
+            let mut sum = _mm256_setzero_ps();
+            for g in 0..4 {
+                let bits = (block.add(2 + 4 * g) as *const u32).read_unaligned();
+                let acts = act.q.add(b * 128 + g * 32) as *const __m256i;
+                let signed = _mm256_sign_epi8(_mm256_loadu_si256(acts), signs_of(!bits));
+                let pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), signed);
+                let integers = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                let scale = broadcast(act.scale.add(b * 4 + g));
+                sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(integers), scale, sum);
+            }
+            let scale = f16_to_f32((block as *const u16).read_unaligned());
+            total = _mm256_fmadd_ps(sum, _mm256_set1_ps(scale), total);
+        }
+    }
+    hsum(total)
 }
 
 /// The row kernel of the low-bit format `F`.

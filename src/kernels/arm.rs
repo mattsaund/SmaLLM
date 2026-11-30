@@ -92,6 +92,7 @@ fn row_quant_widening(ty: TensorType) -> DotQuant {
         TensorType::Iq4Nl => row_iq4_nl,
         TensorType::Mxfp4 => row_mxfp4,
         TensorType::Nvfp4 => row_nvfp4,
+        TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
         TensorType::Q4K => row_q4_k,
         TensorType::Q5K => row_q5_k,
@@ -121,6 +122,7 @@ fn row_quant_sdot(ty: TensorType) -> DotQuant {
         TensorType::Iq4Nl => row_iq4_nl_sdot,
         TensorType::Mxfp4 => row_mxfp4_sdot,
         TensorType::Nvfp4 => row_nvfp4_sdot,
+        TensorType::Q1_0 => row_q1_0_sdot,
         TensorType::Q2_0 => row_q2_0_sdot,
         TensorType::Q4K => row_q4_k_sdot,
         TensorType::Q5K => row_q5_k_sdot,
@@ -1978,6 +1980,37 @@ unsafe fn q2_0_values(p: *const u8) -> [uint8x16_t; 4] {
     }
 }
 
+/// Q1_0: blocks of 128 signs, a set bit for plus, times one scale.
+#[inline(always)]
+unsafe fn q1_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: the caller guarantees `row` holds `n / 128` blocks of 18 bytes
+    // and `act` describes `n` activations in groups of 32.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        for b in 0..n / 128 {
+            let p = row.add(b * 18);
+            let mut groups = [vdupq_n_s32(0); 4];
+            for (g, sum) in groups.iter_mut().enumerate() {
+                let bits = (p.add(2 + 4 * g) as *const u32).read_unaligned();
+                let a = act.q.add(b * 128 + g * 32);
+                // One for a set bit, and minus one for the others.
+                let ones = vdupq_n_u8(1);
+                let [first, second] = negated([ones, ones], masks_of(!bits));
+                *sum = D::add_products(*sum, first, vld1q_s8(a));
+                *sum = D::add_products(*sum, second, vld1q_s8(a.add(16)));
+            }
+            // One sum per group and lane, with the groups' scales.
+            let sums = vpaddq_s32(
+                vpaddq_s32(groups[0], groups[1]),
+                vpaddq_s32(groups[2], groups[3]),
+            );
+            let scales = vmulq_n_f32(vld1q_f32(act.scale.add(4 * b)), half(p));
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), scales);
+        }
+        vaddvq_f32(acc)
+    }
+}
+
 /// Row kernel for Q2_0: 18-byte blocks of 64 weights, each a 2-bit value
 /// of 0 to 3 that stands for one less, and a half scale per block.
 /// `weight = d * (value - 1)`.
@@ -3114,6 +3147,7 @@ variants!(row_iq4_nl, row_iq4_nl_sdot, block_row, Iq4Nl);
 variants!(row_mxfp4, row_mxfp4_sdot, block_row, Mxfp4);
 variants!(row_iq4_xs, row_iq4_xs_sdot, iq4_xs_row);
 variants!(row_nvfp4, row_nvfp4_sdot, nvfp4_row);
+variants!(row_q1_0, row_q1_0_sdot, q1_0_row);
 variants!(row_q2_0, row_q2_0_sdot, q2_0_row);
 variants!(row_q4_k, row_q4_k_sdot, q4_k_row);
 variants!(row_q5_k, row_q5_k_sdot, q5_k_row);
