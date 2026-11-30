@@ -450,9 +450,10 @@ mod tests {
         let missing = [paths[0].clone(), dir.join("missing")];
         let error = Mapping::open_all(&missing).err().unwrap().to_string();
         assert!(error.contains("missing"), "{error}");
-        // So is one without bytes read, if there is nothing to map.
-        std::fs::write(&paths[1], b"").unwrap();
-        let copy = Mapping::open_all(&paths).unwrap();
+        // An empty file cannot be mapped. Then all of them are read.
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        let copy = Mapping::open_all(&[&paths[0], &empty, &paths[2]]).unwrap();
         assert!(!copy.is_mapped());
         assert_eq!(&copy.as_slice()[copy.files()[2].clone()], &contents[2][..]);
         drop(copy);
