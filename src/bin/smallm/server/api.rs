@@ -1,9 +1,7 @@
-//! The OpenAI-compatible API.
+//! The OpenAI-compatible API of one model.
 //!
 //! | Method | Path                   | Purpose                           |
 //! |--------|------------------------|-----------------------------------|
-//! | GET    | `/health`              | Liveness check.                   |
-//! | GET    | `/v1/models`           | Names the loaded model.           |
 //! | POST   | `/v1/chat/completions` | Answers a conversation.           |
 //! | POST   | `/v1/completions`      | Completes a plain text prompt.    |
 //! | POST   | `/tokenize`            | Text to token ids.                |
@@ -14,15 +12,14 @@
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
-//! One model is loaded. Requests that come at the same time run together, as
-//! many as there are contexts, and the others wait. Contexts are kept between
+//! Requests that come at the same time run together, as many as there are
+//! contexts, and the others wait. Contexts are kept between
 //! requests, so a chat that grows by one message only pays for the new
 //! message. See `pool.rs`.
 
-use std::io::{BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,13 +33,6 @@ use smallm::{Model, SamplerConfig, Session};
 use super::http::{self, Request};
 use super::pool::Pool;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
-
-/// Connections served at once. More than this are turned away, which keeps
-/// a flood of requests from exhausting threads.
-const MAX_CONNECTIONS: usize = 32;
-
-/// How long a client may take to send its request.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Everything the request handlers share.
 pub struct Server {
@@ -58,8 +48,6 @@ pub struct Server {
     pub template: Option<Format>,
     /// The name clients see for the loaded model.
     pub model_id: String,
-    /// When set, requests must carry it as a bearer token.
-    pub api_key: Option<String>,
     /// What to do when a request fills the context, and the tokens at the
     /// start to keep. A chat keeps its opening, the system prompt and the first
     /// question, when `keep` is unset.
@@ -77,18 +65,11 @@ pub struct Server {
     pub reasoning_budget: Option<usize>,
     /// Where clients may save the context, from `--slot-save-path`.
     pub slot_folder: Option<PathBuf>,
-    connections: AtomicUsize,
     next_id: AtomicU64,
 }
 
 impl Server {
-    pub fn new(
-        model: Arc<Model>,
-        pool: Pool,
-        template: Option<Format>,
-        model_id: String,
-        api_key: Option<String>,
-    ) -> Server {
+    pub fn new(model: Arc<Model>, pool: Pool, template: Option<Format>) -> Server {
         Server {
             sampler: SamplerConfig::from_model_file(model.gguf()),
             model,
@@ -99,81 +80,16 @@ impl Server {
             pool: Some(pool),
             embedder: None,
             template,
-            model_id,
-            api_key,
+            model_id: String::new(),
             overflow: Overflow::default(),
             keep: None,
-            connections: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
         }
     }
 
-    /// Accepts connections until the process ends.
-    pub fn run(self: Arc<Server>, listener: TcpListener) {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let server = Arc::clone(&self);
-            if server.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
-                server.connections.fetch_sub(1, Ordering::Relaxed);
-                let mut stream = stream;
-                let _ = send_error(&mut stream, 503, "the server is busy");
-                continue;
-            }
-            let spawned = std::thread::Builder::new()
-                .name("smallm-http".to_string())
-                .spawn(move || {
-                    server.connection(stream);
-                    server.connections.fetch_sub(1, Ordering::Relaxed);
-                });
-            if spawned.is_err() {
-                self.connections.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Serves the one request of a connection.
-    fn connection(&self, stream: TcpStream) {
-        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-        let _ = stream.set_nodelay(true);
-        let Ok(mut writer) = stream.try_clone() else {
-            return;
-        };
-        let mut reader = BufReader::new(stream);
-        let outcome = match Request::read(&mut reader) {
-            Ok(Some(request)) => self.route(&request, &mut writer),
-            Ok(None) => Ok(()),
-            Err(rejection) => send_error(&mut writer, rejection.status, rejection.message),
-        };
-        // A failed write means the client left. There is nobody to tell.
-        let _ = outcome;
-    }
-
     /// Sends a request to its handler.
-    fn route(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
-        if let Some(key) = &self.api_key {
-            let sent = request
-                .header("authorization")
-                .and_then(|value| value.strip_prefix("Bearer "));
-            if sent != Some(key.as_str()) {
-                return send_error(out, 401, "missing or wrong API key");
-            }
-        }
+    pub fn route(&self, request: &Request, out: &mut impl Write) -> std::io::Result<()> {
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/health" | "/v1/health") => {
-                send_json(out, 200, &Json::object([("status", Json::string("ok"))]))
-            }
-            ("GET", "/v1/models") => {
-                let model = Json::object([
-                    ("id", Json::string(&self.model_id)),
-                    ("object", Json::string("model")),
-                    ("owned_by", Json::string("smallm")),
-                ]);
-                let list = Json::object([
-                    ("object", Json::string("list")),
-                    ("data", Json::Array(vec![model])),
-                ]);
-                send_json(out, 200, &list)
-            }
             ("POST", "/v1/chat/completions") => self.generate(request, out, Kind::Chat),
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
             ("POST", "/tokenize") => self.tokens(request, out, true),
@@ -185,10 +101,7 @@ impl Server {
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
             (
                 _,
-                "/health"
-                | "/v1/health"
-                | "/v1/models"
-                | "/v1/chat/completions"
+                "/v1/chat/completions"
                 | "/v1/completions"
                 | "/tokenize"
                 | "/detokenize"
@@ -205,14 +118,13 @@ impl Server {
     }
 
     /// A server for an embedding or reranking model.
-    pub fn for_embedder(embedder: Embedder, model_id: String, api_key: Option<String>) -> Server {
+    pub fn for_embedder(embedder: Embedder) -> Server {
         Server {
             model: Arc::clone(embedder.model()),
             pool: None,
             embedder: Some(Mutex::new(embedder)),
             template: None,
-            model_id,
-            api_key,
+            model_id: String::new(),
             overflow: Overflow::default(),
             keep: None,
             sampler: SamplerConfig::default(),
@@ -220,7 +132,6 @@ impl Server {
             guess: None,
             reasoning_budget: None,
             slot_folder: None,
-            connections: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
         }
     }

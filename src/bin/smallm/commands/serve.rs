@@ -1,10 +1,11 @@
-//! `smallm serve`: an OpenAI-compatible API for one model.
+//! `smallm serve`: an OpenAI-compatible API for one model, or several.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use smallm::Session;
+use smallm::gguf::Part;
 use smallm::model::{Embedder, Pooling};
 
 use super::embed::{POOLING, pooling};
@@ -13,13 +14,18 @@ use super::{
     describe, load_model, overflow_options, sampler_config, session_config,
 };
 use crate::args::{self, Args, Spec, value};
+use crate::models;
 use crate::server::api::Server;
+use crate::server::hub::Hub;
 use crate::server::pool::Pool;
 
 /// Requests answered at once when the command line does not say.
 const PARALLEL: usize = 4;
 
-const SPECS: [Spec; 6] = [
+/// Models that stay loaded when the command line does not say.
+const MODELS: usize = 2;
+
+const SPECS: [Spec; 7] = [
     value(
         "host",
         None,
@@ -31,6 +37,11 @@ const SPECS: [Spec; 6] = [
         "parallel",
         None,
         "Requests answered at once, each in a context of its own (default: 4, and contexts not in use are shared)",
+    ),
+    value(
+        "models-max",
+        None,
+        "Models that stay loaded at once, when several are served (default: 2)",
     ),
     value(
         "slot-save-path",
@@ -53,9 +64,11 @@ fn specs() -> Vec<Spec> {
 
 pub fn help() -> String {
     format!(
-        "Usage: smallm serve <model> [options]\n\n\
+        "Usage: smallm serve [model...] [options]\n\n\
          Serves the model over HTTP, in the API that OpenAI clients speak:\n\
-         /v1/chat/completions, /v1/completions and /v1/models.\n\
+         /v1/chat/completions, /v1/completions and /v1/models. With several\n\
+         models, or with none for all that are downloaded, a request's\n\
+         'model' says which. They are loaded when one is wanted.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank. The sampling options set the\n\
@@ -67,35 +80,76 @@ pub fn help() -> String {
 
 pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &specs())?;
-    let name = args
-        .positional(0)
-        .ok_or("which model? Usage: smallm serve <model>")?;
     let host = args.get("host").unwrap_or("127.0.0.1");
     let port: u16 = args.number("port")?.unwrap_or(8080);
     let api_key = args.get("api-key").map(str::to_string);
+    let most = args.number("models-max")?.unwrap_or(MODELS).max(1);
 
-    let loaded = load_model(name, &args)?;
-    let model = &loaded.model;
-
-    // Clients name the model in requests. The file name is what people
-    // know it by.
-    let model_id = crate::models::resolve(name)
-        .ok()
-        .and_then(|path| {
-            path.file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| name.to_string());
+    // Clients name the model in requests. The file name is what people know
+    // it by.
+    let mut names: Vec<String> = Vec::new();
+    while let Some(name) = args.positional(names.len()) {
+        names.push(name.to_string());
+    }
+    let given = !names.is_empty();
+    if !given {
+        let dir = models::models_dir();
+        names.extend(models::list(&dir).into_iter().map(|model| model.name));
+    }
+    let mut list = Vec::new();
+    for name in names {
+        let path = models::resolve(&name)?;
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let id = match Part::parse(&file) {
+            Some(part) => part.name.to_string(),
+            None => file.trim_end_matches(".gguf").to_string(),
+        };
+        list.push((path.to_string_lossy().into_owned(), id));
+    }
+    if list.is_empty() {
+        return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
+    }
+    for option in ["lora", "control-vector", "model-draft"] {
+        if list.len() > 1 && args.given(option) {
+            return Err(format!(
+                "--{option} is for one model, and there are several"
+            ));
+        }
+    }
 
     let listener = TcpListener::bind((host, port))
         .map_err(|error| format!("cannot listen on {host}:{port}: {error}"))?;
     let address = listener
         .local_addr()
         .map_or_else(|_| format!("{host}:{port}"), |address| address.to_string());
+    let (first, count) = (list[0].1.clone(), list.len());
+    let reachable_by_others = !matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if reachable_by_others && api_key.is_none() {
+        eprintln!("smallm: warning: other machines can reach this server and no --api-key is set");
+    }
+    let open = Box::new(move |name: &str| open(name, &args));
+    let hub = Hub::new(list, open, most, api_key);
+    // A model that was asked for is loaded now, so that a fault in it shows.
+    if given {
+        hub.model(Some(&first))?;
+    }
+    if count > 1 {
+        eprintln!("{count} models, loaded when a request wants them, {most} at a time");
+    }
+    eprintln!("listening on http://{address}");
+
+    Arc::new(hub).run(listener);
+    Ok(())
+}
+
+/// Loads a model to serve.
+fn open(name: &str, args: &Args) -> Result<Server, String> {
+    let loaded = load_model(name, args)?;
+    let model = &loaded.model;
     eprintln!("{}", describe(model));
 
     // An embedding model serves embeddings or scores. Others generate.
-    let server = if let Some(pooling) = pooling(&args, model)? {
+    if let Some(pooling) = pooling(args, model)? {
         let threads = args
             .number("threads-batch")?
             .or(args.number("threads")?)
@@ -106,40 +160,31 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             Pooling::Rank => eprintln!("a reranking model, served at /v1/rerank"),
             _ => eprintln!("an embedding model, served at /v1/embeddings"),
         }
-        Server::for_embedder(embedder, model_id, api_key.clone())
-    } else {
-        let template = chat_template(&args, model)?;
-        let mut session = Session::new(model.clone(), session_config(&args)?)
-            .map_err(|error| error.to_string())?;
-        super::add_drafter(&mut session, &args)?;
-        eprintln!(
-            "{}, {} kernels, context {}, chat format {}",
-            super::thread_counts(&session),
-            session.kernels(),
-            session.n_ctx(),
-            template.as_ref().map_or("none", |format| format.name())
-        );
-        let parallel: Option<usize> = args.number("parallel")?;
-        let count = parallel.unwrap_or(PARALLEL);
-        if !(1..=64).contains(&count) {
-            return Err("--parallel must be 1 to 64".into());
-        }
-        let pool = Pool::new(session, count, parallel.is_some());
-        let mut server = Server::new(model.clone(), pool, template, model_id, api_key.clone());
-        (server.overflow, server.keep) = overflow_options(&args)?;
-        server.sampler = sampler_config(&args, model)?;
-        server.seed = args.number("seed")?;
-        server.guess = super::guess_option(&args)?;
-        server.reasoning_budget = super::reasoning_budget(&args)?;
-        server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
-        server
-    };
-    let reachable_by_others = !matches!(host, "127.0.0.1" | "localhost" | "::1");
-    if reachable_by_others && api_key.is_none() {
-        eprintln!("smallm: warning: other machines can reach this server and no --api-key is set");
+        return Ok(Server::for_embedder(embedder));
     }
-    eprintln!("listening on http://{address}");
-
-    Arc::new(server).run(listener);
-    Ok(())
+    let template = chat_template(args, model)?;
+    let mut session =
+        Session::new(model.clone(), session_config(args)?).map_err(|error| error.to_string())?;
+    super::add_drafter(&mut session, args)?;
+    eprintln!(
+        "{}, {} kernels, context {}, chat format {}",
+        super::thread_counts(&session),
+        session.kernels(),
+        session.n_ctx(),
+        template.as_ref().map_or("none", |format| format.name())
+    );
+    let parallel: Option<usize> = args.number("parallel")?;
+    let count = parallel.unwrap_or(PARALLEL);
+    if !(1..=64).contains(&count) {
+        return Err("--parallel must be 1 to 64".into());
+    }
+    let pool = Pool::new(session, count, parallel.is_some());
+    let mut server = Server::new(model.clone(), pool, template);
+    (server.overflow, server.keep) = overflow_options(args)?;
+    server.sampler = sampler_config(args, model)?;
+    server.seed = args.number("seed")?;
+    server.guess = super::guess_option(args)?;
+    server.reasoning_budget = super::reasoning_budget(args)?;
+    server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
+    Ok(server)
 }

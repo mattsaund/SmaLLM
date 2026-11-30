@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 /// Every setting the file can hold: its name, its default and what it
 /// does. The names are those of the command-line options they stand for.
-pub const SETTINGS: [(&str, &str, &str); 44] = [
+pub const SETTINGS: [(&str, &str, &str); 45] = [
     (
         "ctx",
         "auto",
@@ -228,6 +228,11 @@ pub const SETTINGS: [(&str, &str, &str); 44] = [
         "api-key",
         "",
         "Key smallm serve requires as a bearer token. Empty for none.",
+    ),
+    (
+        "models-max",
+        "auto",
+        "Models that stay loaded at once when smallm serve has several. auto: 2.",
     ),
     (
         "parallel",

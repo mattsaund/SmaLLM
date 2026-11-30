@@ -52,6 +52,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   `reasoning_budget` in a request. 0 turns thinking off.
 - **The sampling steps in any order**, with `--samplers` and the server's
   `samplers`, under llama.cpp's names.
+- **Several models in one server.** `smallm serve a.gguf b.gguf` serves
+  both, and `smallm serve` every model that is downloaded. A request's
+  `model` says which. They load when they are wanted, in about 20 ms, and two
+  stay loaded (`--models-max` changes that). Three models took 22 MB of
+  memory of their own after a question each.
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`
