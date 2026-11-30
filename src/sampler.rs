@@ -1,7 +1,8 @@
 //! Picks the next token from the model's logits.
 //!
 //! The steps run in llama.cpp's default order, each narrowing the
-//! candidates. A step whose setting is off is skipped.
+//! candidates, or in another that the settings give. A step whose setting is
+//! off is skipped.
 //!
 //! 1. Logit bias: adds a fixed amount to chosen tokens' logits.
 //! 2. Penalties: lower the logits of recently used tokens, by a factor,
@@ -92,10 +93,69 @@ pub struct SamplerConfig {
     /// How slowly adaptive-p forgets the probabilities of earlier choices,
     /// from 0 to 0.99.
     pub adaptive_decay: f32,
+    /// The steps, in the order they are taken. What is left out is not done.
+    /// The bias comes before them, and adaptive-p's draw after.
+    pub order: Vec<Step>,
     /// Added to the logits of chosen tokens. Negative infinity bans one.
     pub logit_bias: Vec<(u32, f32)>,
     /// Seed of the random draw. The same seed repeats the same choices.
     pub seed: u64,
+}
+
+/// One step in choosing a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Penalties,
+    Dry,
+    TopNSigma,
+    TopK,
+    Typical,
+    TopP,
+    MinP,
+    Xtc,
+    Temperature,
+}
+
+impl Step {
+    /// Every step, in llama.cpp's order.
+    pub const ALL: [Step; 9] = [
+        Step::Penalties,
+        Step::Dry,
+        Step::TopNSigma,
+        Step::TopK,
+        Step::Typical,
+        Step::TopP,
+        Step::MinP,
+        Step::Xtc,
+        Step::Temperature,
+    ];
+
+    /// The step with one of llama.cpp's names.
+    pub fn from_name(name: &str) -> Option<Step> {
+        Some(match name.replace('-', "_").as_str() {
+            "penalties" => Step::Penalties,
+            "dry" => Step::Dry,
+            "top_n_sigma" => Step::TopNSigma,
+            "top_k" => Step::TopK,
+            "typ_p" | "typical_p" | "typical" | "typ" => Step::Typical,
+            "top_p" | "nucleus" => Step::TopP,
+            "min_p" => Step::MinP,
+            "xtc" => Step::Xtc,
+            "temperature" | "temp" => Step::Temperature,
+            _ => return None,
+        })
+    }
+
+    /// Reads an order: names with semicolons or commas between them.
+    pub fn parse_order(text: &str) -> Result<Vec<Step>, String> {
+        let names = text.split([';', ',']).map(str::trim);
+        names
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                Step::from_name(name).ok_or_else(|| format!("there is no sampler '{name}'"))
+            })
+            .collect()
+    }
 }
 
 impl Default for SamplerConfig {
@@ -125,6 +185,7 @@ impl Default for SamplerConfig {
             dry_breakers: ["\n", ":", "\"", "*"].map(String::from).to_vec(),
             adaptive_target: -1.0,
             adaptive_decay: 0.9,
+            order: Step::ALL.to_vec(),
             logit_bias: Vec::new(),
             seed: 0,
         }
@@ -303,13 +364,19 @@ impl Sampler {
             adaptive,
             drawn,
         } = self;
+        let takes = |step: Step| config.order.contains(&step);
         let any_penalty = config.repeat_penalty != 1.0
             || config.frequency_penalty != 0.0
             || config.presence_penalty != 0.0;
-        let penalize = any_penalty && config.repeat_last_n > 0 && !history.is_empty();
-        let dry = config.uses_dry();
-        let greedy =
-            config.temperature <= 0.0 && config.dynatemp_range <= 0.0 && config.mirostat == 0;
+        let penalize = any_penalty
+            && config.repeat_last_n > 0
+            && !history.is_empty()
+            && takes(Step::Penalties);
+        let dry = config.uses_dry() && takes(Step::Dry);
+        let greedy = config.temperature <= 0.0
+            && config.dynatemp_range <= 0.0
+            && config.mirostat == 0
+            && takes(Step::Temperature);
 
         // The common greedy case needs no candidate list at all.
         if greedy && !penalize && !dry && config.logit_bias.is_empty() {
@@ -330,154 +397,117 @@ impl Sampler {
                 candidate.logit += bias;
             }
         }
+        // Mirostat takes the place of the other steps.
+        if config.mirostat != 0 || greedy {
+            if penalize {
+                penalties(config, recent, history, candidates);
+            }
+            if dry {
+                dry::apply(config, breakers, history, candidates);
+            }
+            return match greedy {
+                true => best(candidates).token,
+                false => mirostat(config, rng, mu, candidates, probabilities, logits.len()),
+            };
+        }
 
-        if penalize {
-            // Sorting the recent tokens puts equal ones next to each other,
-            // so each distinct token is handled once, with its count.
-            recent.clear();
-            recent
-                .extend_from_slice(&history[history.len().saturating_sub(config.repeat_last_n)..]);
-            recent.sort_unstable();
-            for uses in recent.chunk_by(|a, b| a == b) {
-                let Some(candidate) = candidates.get_mut(uses[0] as usize) else {
-                    continue;
-                };
-                // Dividing a negative logit would raise it, so those are
-                // multiplied instead.
-                if candidate.logit > 0.0 {
-                    candidate.logit /= config.repeat_penalty;
-                } else {
-                    candidate.logit *= config.repeat_penalty;
+        // Whether the candidates are in order of logit, and what their
+        // logits are still to be divided by.
+        let (mut sorted, mut temperature) = (false, 1.0);
+        for step in &config.order {
+            // These four need the candidates in order, and their
+            // probabilities.
+            let ranked = match step {
+                Step::Typical => config.typical_p < 1.0 && candidates.len() > 1,
+                Step::TopP => config.top_p < 1.0,
+                Step::MinP => config.min_p > 0.0,
+                Step::Xtc => {
+                    config.xtc_probability > 0.0
+                        && config.xtc_threshold <= 0.5
+                        && candidates.len() >= 2
+                        && rng.next_f32() <= config.xtc_probability
                 }
-                candidate.logit -=
-                    uses.len() as f32 * config.frequency_penalty + config.presence_penalty;
-            }
-        }
-        if dry {
-            dry::apply(config, breakers, history, candidates);
-        }
-        if greedy {
-            return best(candidates).token;
-        }
-
-        let descending = |a: &Candidate, b: &Candidate| b.logit.total_cmp(&a.logit);
-        if config.mirostat != 0 {
-            return mirostat(config, rng, mu, candidates, probabilities, logits.len());
-        }
-
-        // Top-n-sigma, on the logits of every candidate.
-        if config.top_n_sigma > 0.0 && candidates.len() > 1 {
-            let finite = candidates.iter().filter(|c| c.logit > f32::NEG_INFINITY);
-            let (count, sum, max) = finite.fold((0usize, 0f64, f32::NEG_INFINITY), |acc, c| {
-                (acc.0 + 1, acc.1 + c.logit as f64, acc.2.max(c.logit))
-            });
-            if count > 0 {
-                let mean = sum / count as f64;
-                let variance = candidates
-                    .iter()
-                    .filter(|c| c.logit > f32::NEG_INFINITY)
-                    .map(|c| (c.logit as f64 - mean).powi(2))
-                    .sum::<f64>()
-                    / count as f64;
-                let floor = max - config.top_n_sigma * variance.sqrt() as f32;
-                candidates.retain(|c| c.logit >= floor);
-            }
-        }
-
-        // Top-k. A partial selection finds the k best without sorting the
-        // whole vocabulary.
-        if config.top_k > 0 && config.top_k < candidates.len() {
-            candidates.select_nth_unstable_by(config.top_k - 1, descending);
-            candidates.truncate(config.top_k);
-        }
-        candidates.sort_unstable_by(descending);
-
-        // Probabilities of the survivors, before temperature.
-        softmax(candidates, 1.0, probabilities);
-
-        // Typical: rank by how far each token's surprise is from the
-        // entropy, and keep the closest ones up to the target mass.
-        if config.typical_p < 1.0 && candidates.len() > 1 {
-            let entropy: f32 = probabilities
-                .iter()
-                .filter(|&&p| p > 0.0)
-                .map(|&p| -p * p.ln())
-                .sum();
-            let distance = |p: f32| (-p.ln() - entropy).abs();
-            order.clear();
-            order.extend(0..candidates.len());
-            order.sort_by(|&a, &b| {
-                distance(probabilities[a]).total_cmp(&distance(probabilities[b]))
-            });
-            let mut cumulative = 0.0;
-            let mut keep = order.len();
-            for (rank, &index) in order.iter().enumerate() {
-                cumulative += probabilities[index];
-                if cumulative > config.typical_p {
-                    keep = rank + 1;
-                    break;
+                _ => false,
+            };
+            if ranked {
+                if !sorted {
+                    candidates.sort_unstable_by(descending);
+                    sorted = true;
                 }
+                softmax(candidates, temperature, probabilities);
             }
-            // Keep the chosen ones in order of logit, which the later
-            // steps expect.
-            let mut kept = vec![false; candidates.len()];
-            order[..keep].iter().for_each(|&index| kept[index] = true);
-            let mut flags = kept.iter();
-            candidates.retain(|_| *flags.next().unwrap_or(&false));
-            softmax(candidates, 1.0, probabilities);
-        }
-
-        // Top-p: the shortest prefix that reaches the target mass.
-        if config.top_p < 1.0 {
-            let mut cumulative = 0.0;
-            let mut keep = candidates.len();
-            for (index, probability) in probabilities.iter().enumerate() {
-                cumulative += probability;
-                if cumulative >= config.top_p {
-                    keep = index + 1;
-                    break;
+            match step {
+                Step::Penalties if penalize => {
+                    penalties(config, recent, history, candidates);
+                    sorted = false;
                 }
+                Step::Dry if dry => {
+                    dry::apply(config, breakers, history, candidates);
+                    sorted = false;
+                }
+                Step::TopNSigma => top_n_sigma(config, candidates),
+                // A partial selection finds the best without sorting the
+                // whole vocabulary.
+                Step::TopK if config.top_k > 0 && config.top_k < candidates.len() => {
+                    if !sorted {
+                        candidates.select_nth_unstable_by(config.top_k - 1, descending);
+                    }
+                    candidates.truncate(config.top_k);
+                }
+                Step::Typical if ranked => typical(config, order, candidates, probabilities),
+                // The shortest prefix that reaches the target mass.
+                Step::TopP if ranked => {
+                    let mut cumulative = 0.0;
+                    let mut keep = candidates.len();
+                    for (index, probability) in probabilities.iter().enumerate() {
+                        cumulative += probability;
+                        if cumulative >= config.top_p {
+                            keep = index + 1;
+                            break;
+                        }
+                    }
+                    candidates.truncate(keep.max(1));
+                }
+                // Relative to the most likely token.
+                Step::MinP if ranked => {
+                    let threshold = probabilities[0] * config.min_p;
+                    let keep = probabilities.iter().take_while(|&&p| p >= threshold);
+                    let keep = keep.count().max(1);
+                    candidates.truncate(keep);
+                }
+                // With some probability, drop every token above the
+                // threshold but the least likely of them, so that the
+                // obvious choice is not always taken.
+                Step::Xtc if ranked => {
+                    let above = probabilities.iter();
+                    let above = above.take_while(|&&p| p >= config.xtc_threshold).count();
+                    if above >= 2 {
+                        candidates.drain(..above - 1);
+                    }
+                }
+                Step::Temperature => {
+                    temperature = match config.dynatemp_range > 0.0 {
+                        true => {
+                            softmax(candidates, temperature, probabilities);
+                            dynamic_temperature(probabilities, config)
+                        }
+                        false => config.temperature,
+                    };
+                    if temperature <= 0.0 {
+                        let best = best(candidates);
+                        candidates.clear();
+                        candidates.push(best);
+                        temperature = 1.0;
+                    }
+                }
+                _ => {}
             }
-            candidates.truncate(keep.max(1));
         }
 
-        // Min-p: relative to the most likely token.
-        if config.min_p > 0.0 {
-            let threshold = probabilities[0] * config.min_p;
-            let keep = probabilities[..candidates.len()]
-                .iter()
-                .take_while(|&&p| p >= threshold)
-                .count();
-            candidates.truncate(keep.max(1));
-        }
-
-        // XTC: with some probability, drop every token above the threshold
-        // but the least likely of them, so that the obvious choice is not
-        // always taken.
-        if config.xtc_probability > 0.0
-            && config.xtc_threshold <= 0.5
-            && candidates.len() >= 2
-            && rng.next_f32() <= config.xtc_probability
-        {
-            softmax(candidates, 1.0, probabilities);
-            let above = probabilities
-                .iter()
-                .take_while(|&&p| p >= config.xtc_threshold)
-                .count();
-            if above >= 2 {
-                candidates.drain(..above - 1);
-            }
-        }
-
-        // Temperature, then a draw proportional to probability.
-        softmax(candidates, 1.0, probabilities);
-        let temperature = if config.dynatemp_range > 0.0 {
-            dynamic_temperature(probabilities, config)
-        } else {
-            config.temperature
-        };
-        if temperature <= 0.0 {
-            return candidates[0].token;
+        // A draw proportional to probability, from the candidates in order,
+        // so that the same seed draws the same.
+        if !sorted {
+            candidates.sort_unstable_by(descending);
         }
         softmax(candidates, temperature, probabilities);
         if config.adaptive_target >= 0.0 {
@@ -497,6 +527,103 @@ impl Sampler {
             self.adaptive = (probability + decay * sum, 1.0 + decay * weight);
         }
     }
+}
+
+/// The order of candidates by how likely they are.
+fn descending(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+    b.logit.total_cmp(&a.logit)
+}
+
+/// The candidate for `token`, among the whole vocabulary or what earlier
+/// steps left of it.
+fn find(candidates: &mut [Candidate], token: u32) -> Option<&mut Candidate> {
+    let place = match candidates.get(token as usize) {
+        Some(candidate) if candidate.token == token => token as usize,
+        _ => candidates.iter().position(|c| c.token == token)?,
+    };
+    Some(&mut candidates[place])
+}
+
+/// Takes the penalties off the logits of recent tokens.
+fn penalties(
+    config: &SamplerConfig,
+    recent: &mut Vec<u32>,
+    history: &[u32],
+    candidates: &mut [Candidate],
+) {
+    // Sorting the recent tokens puts equal ones next to each other, so each
+    // distinct token is handled once, with its count.
+    recent.clear();
+    recent.extend_from_slice(&history[history.len().saturating_sub(config.repeat_last_n)..]);
+    recent.sort_unstable();
+    for uses in recent.chunk_by(|a, b| a == b) {
+        let token = uses[0];
+        let Some(candidate) = find(candidates, token) else {
+            continue;
+        };
+        // Dividing a negative logit would raise it, so those are multiplied
+        // instead.
+        if candidate.logit > 0.0 {
+            candidate.logit /= config.repeat_penalty;
+        } else {
+            candidate.logit *= config.repeat_penalty;
+        }
+        candidate.logit -= uses.len() as f32 * config.frequency_penalty + config.presence_penalty;
+    }
+}
+
+/// Keeps the candidates within some standard deviations of the best.
+fn top_n_sigma(config: &SamplerConfig, candidates: &mut Vec<Candidate>) {
+    if config.top_n_sigma <= 0.0 || candidates.len() <= 1 {
+        return;
+    }
+    let finite = candidates.iter().filter(|c| c.logit > f32::NEG_INFINITY);
+    let (count, sum, max) = finite.fold((0usize, 0f64, f32::NEG_INFINITY), |acc, c| {
+        (acc.0 + 1, acc.1 + c.logit as f64, acc.2.max(c.logit))
+    });
+    if count > 0 {
+        let mean = sum / count as f64;
+        let variance = candidates
+            .iter()
+            .filter(|c| c.logit > f32::NEG_INFINITY)
+            .map(|c| (c.logit as f64 - mean).powi(2))
+            .sum::<f64>()
+            / count as f64;
+        let floor = max - config.top_n_sigma * variance.sqrt() as f32;
+        candidates.retain(|c| c.logit >= floor);
+    }
+}
+
+/// Ranks the candidates by how far each one's surprise is from the entropy,
+/// and keeps the closest ones up to the target mass, in order of logit.
+fn typical(
+    config: &SamplerConfig,
+    order: &mut Vec<usize>,
+    candidates: &mut Vec<Candidate>,
+    probabilities: &[f32],
+) {
+    let entropy: f32 = probabilities
+        .iter()
+        .filter(|&&p| p > 0.0)
+        .map(|&p| -p * p.ln())
+        .sum();
+    let distance = |p: f32| (-p.ln() - entropy).abs();
+    order.clear();
+    order.extend(0..candidates.len());
+    order.sort_by(|&a, &b| distance(probabilities[a]).total_cmp(&distance(probabilities[b])));
+    let mut cumulative = 0.0;
+    let mut keep = order.len();
+    for (rank, &index) in order.iter().enumerate() {
+        cumulative += probabilities[index];
+        if cumulative > config.typical_p {
+            keep = rank + 1;
+            break;
+        }
+    }
+    let mut kept = vec![false; candidates.len()];
+    order[..keep].iter().for_each(|&index| kept[index] = true);
+    let mut flags = kept.iter();
+    candidates.retain(|_| *flags.next().unwrap_or(&false));
 }
 
 /// Adaptive-p: an index drawn with a preference for probabilities near the
@@ -654,6 +781,67 @@ fn softmax(candidates: &[Candidate], temperature: f32, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_run_in_the_order_given() {
+        // Probabilities of about 0.63, 0.23, 0.09 and 0.03.
+        let logits = [3.0f32, 2.0, 1.0, 0.0];
+        let drawn = |order: &str, temperature: f32| {
+            let mut seen = [false; 4];
+            for seed in 0..300 {
+                let config = SamplerConfig {
+                    temperature,
+                    top_k: 0,
+                    top_p: 0.8,
+                    min_p: 0.0,
+                    order: Step::parse_order(order).unwrap(),
+                    seed,
+                    ..SamplerConfig::default()
+                };
+                seen[Sampler::new(config).sample(&logits, &[]) as usize] = true;
+            }
+            seen
+        };
+        // Top-p before the temperature keeps the best two, whatever that is.
+        assert_eq!(drawn("top_p;temperature", 8.0), [true, true, false, false]);
+        // After a high one the four are almost as likely as each other.
+        assert_eq!(drawn("temperature,top_p", 8.0), [true; 4]);
+        // And after a low one only the best is left.
+        assert_eq!(drawn("temp;nucleus", 0.4), [true, false, false, false]);
+        // Without a temperature it is 1, also when that is set to 0.
+        assert_eq!(drawn("top-p", 0.0), [true, true, false, false]);
+        assert_eq!(drawn("", 0.0), [true; 4]);
+        assert_eq!(drawn("temperature", 0.0), [true, false, false, false]);
+        assert!(Step::parse_order("top_k;wishes").is_err());
+        assert_eq!(
+            Step::parse_order("penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature"),
+            Ok(Step::ALL.to_vec())
+        );
+    }
+
+    #[test]
+    fn penalties_find_what_earlier_steps_left() {
+        let logits = [1.0f32, 5.0, 4.0, 3.0];
+        let config = SamplerConfig {
+            temperature: 0.5,
+            top_k: 2,
+            top_p: 1.0,
+            min_p: 0.0,
+            presence_penalty: 50.0,
+            dry_multiplier: 1.0,
+            order: Step::parse_order("top_k;penalties;dry;temperature").unwrap(),
+            ..SamplerConfig::default()
+        };
+        // Tokens 1 and 2 are left. One was used, so it is the other.
+        for seed in 0..20 {
+            let config = SamplerConfig {
+                seed,
+                ..config.clone()
+            };
+            let mut sampler = Sampler::new(config);
+            assert_eq!(sampler.sample(&logits, &[1, 3, 1, 3, 0]), 2);
+        }
+    }
 
     #[test]
     fn frequency_and_presence_penalties_count_recent_uses() {

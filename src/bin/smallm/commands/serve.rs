@@ -130,6 +130,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         server.sampler = sampler_config(&args, model)?;
         server.seed = args.number("seed")?;
         server.guess = super::guess_option(&args)?;
+        server.reasoning_budget = super::reasoning_budget(&args)?;
         server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
         server
     };

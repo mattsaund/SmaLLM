@@ -321,9 +321,17 @@ pub(crate) struct TinyModel {
     /// Normalizes Mamba 1's time step, B and C (Falcon Mamba).
     pub ssm_norms: bool,
     pub seed: u64,
+    /// Texts of some control tokens, instead of plain words.
+    pub controls: Vec<(usize, &'static str)>,
 }
 
 impl TinyModel {
+    /// The text of `id` as a control token.
+    fn control(&self, id: usize) -> Option<&'static str> {
+        let found = self.controls.iter().find(|(control, _)| *control == id);
+        found.map(|(_, text)| *text)
+    }
+
     /// A model small enough to evaluate in microseconds: two layers, or
     /// more for the architectures whose layers differ.
     pub fn new(arch: &'static str, ty: TensorType) -> TinyModel {
@@ -433,6 +441,7 @@ impl TinyModel {
             ssm_groups: 1,
             ssm_norms: false,
             seed: 1,
+            controls: Vec::new(),
         };
         if matches!(
             arch,
@@ -883,12 +892,18 @@ impl TinyModel {
                 0 => "<unk>".to_string(),
                 1 => "<s>".to_string(),
                 2 => "</s>".to_string(),
-                _ => format!("w{id}"),
+                _ => match self.control(id) {
+                    Some(text) => text.to_string(),
+                    None => format!("w{id}"),
+                },
             })
             .collect();
         let refs: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
         let types: Vec<i32> = (0..self.n_vocab)
-            .map(|id| if id < 3 { 3 } else { 1 })
+            .map(|id| match id < 3 || self.control(id).is_some() {
+                true => 3,
+                false => 1,
+            })
             .collect();
         builder
             .string("tokenizer.ggml.model", "llama")

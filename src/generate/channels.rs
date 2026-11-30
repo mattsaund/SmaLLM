@@ -120,6 +120,35 @@ impl Channels {
         self.to != To::Reasoning && self.header.is_none() && !self.naming
     }
 
+    /// Whether the next token is part of the reasoning itself.
+    pub fn reasoning(&self) -> bool {
+        self.to == To::Reasoning && self.header.is_none() && !self.naming
+    }
+
+    /// The tokens that end the reasoning and begin the answer.
+    pub fn closing(&self, tokenizer: &Tokenizer) -> Vec<u32> {
+        let text = |text: &str| tokenizer.encode(text, false, false);
+        if let Some([start, channel, message, end]) = self.harmony {
+            return [
+                vec![end, start],
+                text("assistant"),
+                vec![channel],
+                text("final"),
+                vec![message],
+            ]
+            .concat();
+        }
+        if let Some([message, _, text, end]) = self.inkling {
+            return vec![end, message, text];
+        }
+        match (self.gemma, self.think) {
+            (Some((_, close)), _) => vec![close],
+            // On a line of its own, as models are trained to write it.
+            (None, Some((_, close))) => [text("\n"), vec![close], text("\n\n")].concat(),
+            (None, None) => Vec::new(),
+        }
+    }
+
     /// The tokens that may come before an answer, such as the one that opens
     /// the reasoning.
     pub fn markers(&self) -> Vec<u32> {

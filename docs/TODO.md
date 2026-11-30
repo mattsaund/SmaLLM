@@ -152,7 +152,7 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 - [x] DRY, llama.cpp's sampler against repeated sequences, and adaptive-p. DRY's penalties match llama.cpp b12711's
       on 60 random histories.
 - [x] Token probabilities in the server (`logprobs`, `top_logprobs`, `n_probs`), and `echo` to score a prompt.
-- [ ] The order of the samplers as an option (`--samplers`), which is fixed today.
+- [x] The order of the samplers as an option (`--samplers`, and `samplers` in the server).
 - [x] Speculative decoding by prompt lookup, on by default (`--draft-max`), and with a small draft model
       (`--model-draft`). Guessed tokens are evaluated in batches that compute exactly as single tokens do, so the
       answer is the same byte for byte. On Llama 3.2 1B a code edit came out 2.5 times as fast and a JSON list 1.8
@@ -186,8 +186,8 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       `<|think|>`, and gpt-oss takes low, medium or high on its Harmony `Reasoning:` line. On a board, a thinking
       model can spend tens of seconds before its answer.
 - [x] SmolLM3's system block (`## Metadata`, with its reasoning mode), which its own template writes.
-- [ ] `--max-tokens` counting reasoning and answer tokens apart, so that a small limit does not end before the
-      answer begins. The help says today that the limit includes reasoning.
+- [x] `--reasoning-budget`, which ends the reasoning after so many tokens. `--max-tokens` then counts the answer
+      alone, so that a small limit does not end before the answer begins.
 
 ## Speed
 

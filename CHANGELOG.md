@@ -46,6 +46,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   of OpenAI's API, with grammars, JSON schemas, tools, every sampler and the
   thinking switch. New too are sibling sessions, saved contexts, embeddings,
   reranking and the 8-bit cache. The library has them as `smallm::request`.
+- **A budget for reasoning.** `--reasoning-budget 200` ends a model's
+  reasoning after 200 tokens, so that its answer begins, and `--max-tokens`
+  then counts the answer alone. The server takes it as an option and as
+  `reasoning_budget` in a request. 0 turns thinking off.
+- **The sampling steps in any order**, with `--samplers` and the server's
+  `samplers`, under llama.cpp's names.
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 /// Every setting the file can hold: its name, its default and what it
 /// does. The names are those of the command-line options they stand for.
-pub const SETTINGS: [(&str, &str, &str); 42] = [
+pub const SETTINGS: [(&str, &str, &str); 44] = [
     (
         "ctx",
         "auto",
@@ -170,6 +170,12 @@ pub const SETTINGS: [(&str, &str, &str); 42] = [
         "How slowly adaptive-p forgets earlier choices, from 0 to 0.99.",
     ),
     (
+        "samplers",
+        "auto",
+        "The sampling steps in the order to take them, with ; between.\n\
+         # auto: penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature.",
+    ),
+    (
         "seed",
         "auto",
         "Seed of the random choices. auto: a new one every time.",
@@ -205,6 +211,12 @@ pub const SETTINGS: [(&str, &str, &str); 42] = [
         "auto",
         "Whether a reasoning model thinks first: on or off, or low, medium or high\n\
          # for gpt-oss and Inkling. auto: as the model does.",
+    ),
+    (
+        "reasoning-budget",
+        "auto",
+        "End the reasoning after this many tokens, which max-tokens then leaves out.\n\
+         # auto: no end.",
     ),
     (
         "host",

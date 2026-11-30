@@ -15,6 +15,7 @@ mod guess;
 mod rail;
 mod stream;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,8 +74,13 @@ impl Overflow {
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Stop after this many tokens. Zero continues until the model ends its
-    /// answer or the context is full.
+    /// answer or the context is full. Reasoning counts, unless it has a
+    /// limit of its own.
     pub max_tokens: usize,
+    /// End the model's reasoning after this many tokens, so that its answer
+    /// begins. `None` leaves it as long as it is. Only reasoning that is told
+    /// from the answer can be ended.
+    pub reasoning_budget: Option<usize>,
     /// How tokens are chosen.
     pub sampler: SamplerConfig,
     /// Stop when the output contains any of these strings. The matching
@@ -500,6 +506,18 @@ fn run_drafted(
         rail = Rail::within(grammar, model.token_bytes(), &begun).or(rail);
     }
     let mut generated = 0;
+    // Tokens of reasoning, and what is still to be written to end it.
+    let mut reasoned = 0;
+    let mut closing: VecDeque<u32> = VecDeque::new();
+    let budget = options.reasoning_budget;
+    if budget == Some(0) && channels.reasoning() {
+        closing.extend(channels.closing(tokenizer));
+    }
+    // What counts against the limit of tokens.
+    let counted = |generated: usize, reasoned: usize| match budget {
+        Some(_) => generated - reasoned,
+        None => generated,
+    };
     // A sampled token is evaluated only when another one is wanted, so the
     // last token of an answer costs nothing. Guesses of what follows it are
     // evaluated with it.
@@ -510,7 +528,7 @@ fn run_drafted(
     let mut source = Source::Match3;
     let (mut guessed, mut accepted) = (0, 0);
     let finish = 'answer: loop {
-        if options.max_tokens > 0 && generated >= options.max_tokens {
+        if options.max_tokens > 0 && counted(generated, reasoned) >= options.max_tokens {
             break Finish::Length;
         }
         guesses.clear();
@@ -534,13 +552,18 @@ fn run_drafted(
             let room = session.n_ctx() - session.tokens().len() - 1;
             let left = match options.max_tokens {
                 0 => usize::MAX,
-                max => max - generated - 1,
+                max => max - counted(generated, reasoned) - 1,
             };
             // Guesses that would crowd out other sessions cost more than
             // they bring.
             let room = guesser.room(room.min(left)).min(session.free_rows() - 1);
             if let (Some(rail), true) = (&mut rail, room > 0 && channels.answering()) {
                 rail.forced(room, &mut guesses);
+                source = Source::Forced;
+            }
+            // What ends the reasoning is known, so it runs as one batch.
+            if !closing.is_empty() {
+                guesses.extend(closing.iter().take(room));
                 source = Source::Forced;
             }
             if guesses.is_empty() && room > 0 {
@@ -589,12 +612,19 @@ fn run_drafted(
                 }
                 _ => None,
             };
-            let token = held.unwrap_or_else(|| sampler.sample(logits, history));
-            sampler.accept();
-            if tokenizer.is_end(token) {
-                break Some(Finish::End);
-            }
+            let token = match closing.pop_front() {
+                Some(token) => token,
+                None => {
+                    let token = held.unwrap_or_else(|| sampler.sample(logits, history));
+                    sampler.accept();
+                    if tokenizer.is_end(token) {
+                        break Some(Finish::End);
+                    }
+                    token
+                }
+            };
             generated += 1;
+            reasoned += usize::from(!channels.answering());
             pending = Some(token);
 
             let mut piece = Vec::new();
@@ -608,6 +638,12 @@ fn run_drafted(
             let special = options.show_special || marker;
             tokenizer.append_piece(token, special, &mut piece);
             let routed = channels.route(token, &piece);
+            if budget.is_some_and(|budget| reasoned >= budget)
+                && channels.reasoning()
+                && closing.is_empty()
+            {
+                closing.extend(channels.closing(tokenizer));
+            }
             // What may be a call is not answer yet.
             let cleared;
             let routed = match (routed, &mut watcher) {
@@ -754,6 +790,67 @@ mod tests {
         let prompt = [1, 5, 9, 12, 7, 30, 8, 8, 21, 3];
         let stats = run_tokens(&mut session, &prompt, &options, |_| true).unwrap();
         (stats, session.tokens().to_vec())
+    }
+
+    #[test]
+    fn reasoning_ends_when_its_budget_does() {
+        const OPEN: u32 = 30;
+        const CLOSE: u32 = 31;
+        let mut spec = TinyModel::new("llama", TensorType::F32);
+        spec.controls = vec![(OPEN as usize, "<think>"), (CLOSE as usize, "</think>")];
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let config = SessionConfig {
+            n_ctx: 256,
+            threads: 1,
+            ..Default::default()
+        };
+        // The prompt opens the reasoning. The model never ends it, nor the
+        // answer, since it may not.
+        let prompt = [1, 5, 9, OPEN];
+        let end = model.tokenizer().eos().unwrap();
+        let run = |budget: Option<usize>, max_tokens: usize| {
+            let mut session = Session::new(Arc::clone(&model), config.clone()).unwrap();
+            let options = Options {
+                max_tokens,
+                reasoning: true,
+                reasoning_budget: budget,
+                sampler: SamplerConfig {
+                    temperature: 0.0,
+                    logit_bias: [OPEN, CLOSE, end]
+                        .map(|id| (id, f32::NEG_INFINITY))
+                        .to_vec(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (mut thoughts, mut answer) = (String::new(), String::new());
+            let stats = run_tokens_with(&mut session, &prompt, &options, |piece| {
+                match piece.reasoning {
+                    true => thoughts.push_str(piece.text),
+                    false => answer.push_str(piece.text),
+                }
+                true
+            })
+            .unwrap();
+            let closed = session.tokens().iter().position(|&token| token == CLOSE);
+            (
+                stats.generated_tokens,
+                closed,
+                thoughts.is_empty(),
+                answer.is_empty(),
+            )
+        };
+        // Without a budget the limit ends it within the reasoning.
+        assert_eq!(run(None, 12), (12, None, false, true));
+        // With one, the answer gets the tokens of the limit to itself. What
+        // closes the reasoning counts with it.
+        for budget in [0, 1, 7] {
+            let (generated, closed, no_thoughts, no_answer) = run(Some(budget), 12);
+            let closed = closed.expect("the reasoning was closed") + 1 - prompt.len();
+            assert!(closed > budget, "{closed} for {budget}");
+            assert_eq!((no_thoughts, no_answer), (budget == 0, false));
+            assert_eq!(generated, closed + 12, "{budget}");
+        }
     }
 
     #[test]

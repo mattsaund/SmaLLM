@@ -157,7 +157,7 @@ pub(super) fn apply(
         0
     };
     for (token, length) in longest {
-        let Some(candidate) = candidates.get_mut(token as usize) else {
+        let Some(candidate) = super::find(candidates, token) else {
             continue;
         };
         if breakers.is_one(token) {

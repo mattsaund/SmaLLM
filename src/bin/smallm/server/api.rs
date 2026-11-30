@@ -73,6 +73,8 @@ pub struct Server {
     pub seed: Option<u64>,
     /// Tokens to guess ahead, from `--draft-max`.
     pub guess: Option<usize>,
+    /// Tokens a model may reason for, unless a request says otherwise.
+    pub reasoning_budget: Option<usize>,
     /// Where clients may save the context, from `--slot-save-path`.
     pub slot_folder: Option<PathBuf>,
     connections: AtomicUsize,
@@ -92,6 +94,7 @@ impl Server {
             model,
             seed: None,
             guess: None,
+            reasoning_budget: None,
             slot_folder: None,
             pool: Some(pool),
             embedder: None,
@@ -215,6 +218,7 @@ impl Server {
             sampler: SamplerConfig::default(),
             seed: None,
             guess: None,
+            reasoning_budget: None,
             slot_folder: None,
             connections: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
@@ -475,6 +479,9 @@ impl Server {
             Err(error) => return send_error(out, 400, &error.to_string()),
         };
         job.options.guess = self.guess;
+        if job.options.reasoning_budget.is_none() {
+            job.options.reasoning_budget = self.reasoning_budget;
+        }
         if tokens.is_empty() {
             return send_error(out, 400, "the prompt is empty");
         }

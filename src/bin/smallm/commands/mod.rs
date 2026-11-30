@@ -19,6 +19,7 @@ use smallm::generate::{Finish, Overflow, Stats};
 use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
+use smallm::sampler::Step;
 use smallm::tensor::type_name;
 use smallm::{Model, SamplerConfig, Session, SessionConfig};
 
@@ -149,6 +150,13 @@ pub fn add_drafter(session: &mut Session, args: &Args) -> Result<(), String> {
         .map_err(|error| format!("--model-draft: {error}"))
 }
 
+/// Reads `--reasoning-budget`.
+pub fn reasoning_budget(args: &Args) -> Result<Option<usize>, String> {
+    let budget: Option<i64> = args.number("reasoning-budget")?;
+    // Below zero stands for no limit, as in llama.cpp.
+    Ok(budget.and_then(|budget| usize::try_from(budget).ok()))
+}
+
 /// Reads `--overflow` and `--keep`.
 pub fn overflow_options(args: &Args) -> Result<(Overflow, Option<usize>), String> {
     let overflow = match args.get("overflow") {
@@ -163,7 +171,7 @@ pub fn overflow_options(args: &Args) -> Result<(Overflow, Option<usize>), String
 
 /// Sampling options. Where the model file recommends a setting, that is the
 /// default, else the built-in one in parentheses.
-pub const SAMPLER_SPECS: [Spec; 26] = [
+pub const SAMPLER_SPECS: [Spec; 27] = [
     value(
         "temp",
         None,
@@ -276,6 +284,12 @@ pub const SAMPLER_SPECS: [Spec; 26] = [
         "How slowly adaptive-p forgets earlier choices, from 0 to 0.99 (default: 0.9)",
     ),
     value(
+        "samplers",
+        None,
+        "The sampling steps in the order to take them, with ';' between (default: \
+         penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature)",
+    ),
+    value(
         "logit-bias",
         None,
         "Add to a token's logit, as TOKEN+BIAS or TOKEN-BIAS (-inf bans it). Repeatable",
@@ -294,7 +308,7 @@ pub const SAMPLER_SPECS: [Spec; 26] = [
 ];
 
 /// Options that choose how a prompt is formatted.
-pub const TEMPLATE_SPECS: [Spec; 6] = [
+pub const TEMPLATE_SPECS: [Spec; 7] = [
     value(
         "template",
         None,
@@ -327,6 +341,12 @@ pub const TEMPLATE_SPECS: [Spec; 6] = [
         None,
         "Whether a reasoning model thinks first: on or off, or low, medium or high for gpt-oss and \
          Inkling. gpt-oss cannot turn it off (default: as the model does)",
+    ),
+    value(
+        "reasoning-budget",
+        None,
+        "End the reasoning after this many tokens, which --max-tokens then leaves out. \
+         -1 for no end (default: -1)",
     ),
 ];
 
@@ -533,6 +553,12 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
         adaptive_decay: args
             .number("adaptive-decay")?
             .unwrap_or(defaults.adaptive_decay),
+        order: match args.get("samplers") {
+            None => defaults.order,
+            Some(text) => {
+                Step::parse_order(text).map_err(|error| format!("--samplers: {error}"))?
+            }
+        },
         logit_bias,
         seed: args.number("seed")?.unwrap_or(clock_seed),
     })
@@ -584,6 +610,8 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
         return Ok(None);
     }
     let thinking = match args.get("think") {
+        // No reasoning at all is what a model has a switch for.
+        None if reasoning_budget(args)? == Some(0) => Thinking::Off,
         None => Thinking::Default,
         Some(name) => Thinking::from_name(name).ok_or_else(|| {
             format!("--think is on, off, low, medium, high or auto, not '{name}'")

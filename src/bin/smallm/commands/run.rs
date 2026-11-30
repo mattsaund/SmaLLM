@@ -24,7 +24,8 @@ const SPECS: [Spec; 8] = [
     value(
         "max-tokens",
         Some('n'),
-        "Stop after this many tokens, reasoning included (default: no limit)",
+        "Stop after this many tokens, reasoning included unless --reasoning-budget is given \
+         (default: no limit)",
     ),
     value(
         "system",
@@ -98,6 +99,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let (overflow, keep) = super::overflow_options(&args)?;
     let options = Options {
         max_tokens: args.number("max-tokens")?.unwrap_or(0),
+        reasoning_budget: super::reasoning_budget(&args)?,
         sampler: sampler_config(&args, model)?,
         stop: args.all("stop"),
         show_special: args.has("show-special"),

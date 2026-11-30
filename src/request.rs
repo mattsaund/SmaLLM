@@ -12,6 +12,7 @@ use crate::error::{Error, Result as EngineResult};
 use crate::generate::{self, Options, Overflow, ToolUse};
 use crate::grammar::Grammar;
 use crate::json::Json;
+use crate::sampler::Step;
 use crate::{Model, SamplerConfig};
 
 /// Tokens kept free for the answer when a long chat is trimmed to fit.
@@ -287,6 +288,15 @@ impl Job {
             },
             adaptive_target: float("adaptive_target", defaults.adaptive_target),
             adaptive_decay: float("adaptive_decay", defaults.adaptive_decay),
+            // Samplers that other servers have are left out.
+            order: match body.get("samplers") {
+                Some(Json::Array(names)) => names
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .filter_map(Step::from_name)
+                    .collect(),
+                _ => defaults.order.clone(),
+            },
             logit_bias,
             seed: whole("seed").map_or(seed.unwrap_or(clock_seed), |seed| seed as u64),
         };
@@ -311,6 +321,7 @@ impl Job {
             reasoning: kind == Kind::Chat,
             probabilities: probabilities(body, kind)?,
             grammar: grammar(body)?.map(Arc::new),
+            reasoning_budget: whole("reasoning_budget").or_else(|| whole("thinking_budget_tokens")),
             ..Options::default()
         };
         let flag = |name: &str| body.get(name).and_then(Json::as_bool).unwrap_or(false);
@@ -329,8 +340,11 @@ impl Job {
             .get("reasoning_effort")
             .or_else(|| argument("reasoning_effort"))
             .and_then(Json::as_str);
-        let thinking =
+        let mut thinking =
             thinking_choice(argument("enable_thinking").and_then(Json::as_bool), effort)?;
+        if options.reasoning_budget == Some(0) {
+            thinking = thinking.or(Some(Thinking::Off));
+        }
         Ok(Job {
             input,
             options,
@@ -645,6 +659,7 @@ mod tests {
             (0.5, usize::MAX)
         );
         assert_eq!(sampler.dry_breakers, ["\n"]);
+        assert_eq!(sampler.order, Step::ALL);
         assert_eq!(sampler.seed, 42);
         // llama.cpp's form, where false bans a token.
         let pairs = Json::parse(r#"[[3, false], [4, 1]]"#).unwrap();
@@ -655,6 +670,27 @@ mod tests {
         assert!(logit_bias(&Json::parse(r#"{"x": 1}"#).unwrap()).is_err());
         let bad = Json::parse(r#"{"prompt": "x", "mirostat": 3}"#).unwrap();
         assert!(Job::from_json(&bad, Kind::Text, &defaults, None).is_err());
+    }
+
+    #[test]
+    fn samplers_and_a_reasoning_budget_are_read() {
+        let chat = |fields: &str| {
+            let body = format!(r#"{{"messages": [{{"role": "user", "content": "x"}}], {fields}}}"#);
+            job(&body, Kind::Chat).unwrap()
+        };
+        let asked = chat(r#""samplers": ["top_k", "infill", "temperature"]"#);
+        let order = [Step::TopK, Step::Temperature];
+        assert_eq!(asked.options.sampler.order, order);
+        let asked = chat(r#""reasoning_budget": 100"#);
+        assert_eq!(asked.options.reasoning_budget, Some(100));
+        assert_eq!(asked.thinking, None);
+        // None at all is what the switch for thinking does.
+        let asked = chat(r#""thinking_budget_tokens": 0"#);
+        assert_eq!(asked.thinking, Some(Thinking::Off));
+        assert_eq!(
+            chat(r#""reasoning_budget": -1"#).options.reasoning_budget,
+            None
+        );
     }
 
     #[test]
