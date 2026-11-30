@@ -950,14 +950,22 @@ impl Pass<'_, '_> {
             d,
             &mut [Target::new(&weights.output, &mut *out)],
         );
-        if config.logit_scale != 1.0 {
-            let scale = 1.0 / config.logit_scale;
-            out.iter_mut().for_each(|logit| *logit *= scale);
-        }
-        if config.logit_softcap > 0.0 {
-            let cap = config.logit_softcap;
-            out.iter_mut()
-                .for_each(|logit| *logit = cap * (*logit / cap).tanh());
+        let (scale, cap) = (1.0 / config.logit_scale, config.logit_softcap);
+        if scale != 1.0 || cap > 0.0 {
+            // A vocabulary of 262,144 is worth the threads' while.
+            let len = out.len();
+            let logits = SharedOutput(out.as_mut_ptr());
+            self.engine.pool.ranges(len, 16 * 1024, &|range| {
+                // SAFETY: the ranges are disjoint and lie inside `out`.
+                let logits = unsafe { logits.slice(range.start, range.len()) };
+                if scale != 1.0 {
+                    logits.iter_mut().for_each(|logit| *logit *= scale);
+                }
+                if cap > 0.0 {
+                    let soft = |logit: f32| cap * tanh_approx(logit / cap);
+                    logits.iter_mut().for_each(|logit| *logit = soft(*logit));
+                }
+            });
         }
         self.lap(Phase::Logits);
     }
@@ -1842,7 +1850,9 @@ struct RelBias<'a> {
 ///
 /// The unit of work is one token and one key/value head. Query heads that
 /// share that head are handled together, so its keys and values are read
-/// from memory once instead of once per query head.
+/// from memory once instead of once per query head. Where that leaves
+/// threads without work, as one token does in a model with one key/value
+/// head, the query heads are split between them.
 fn attend(
     engine: &Engine<'_>,
     parts: &[Part<'_>],
@@ -1855,12 +1865,20 @@ fn attend(
     let kernels = engine.kernels;
     let (head_dim, q_dim, n_kv) = (spec.head_dim, spec.q_dim(), spec.n_head_kv);
     let shared = spec.n_head / n_kv;
-    let group_dim = shared * head_dim;
-    let units = query.q.len() / q_dim * n_kv;
+    let groups = query.q.len() / q_dim * n_kv;
+    // Two query heads at least, since a pair costs little more than one.
+    let pieces = (engine.pool.threads() / groups.max(1)).clamp(1, shared.div_ceil(2));
+    let per_piece = shared.div_ceil(pieces);
+    let pieces = shared.div_ceil(per_piece);
+    let units = groups * pieces;
     let output = SharedOutput(out.as_mut_ptr());
 
     let unit = |index: usize, slot: usize| {
+        let (index, piece) = (index / pieces, index % pieces);
         let (token, kv_head) = (index / n_kv, index % n_kv);
+        // The query heads of this unit, among the ones that share the head.
+        let heads = piece * per_piece..shared.min((piece + 1) * per_piece);
+        let group_dim = heads.len() * head_dim;
         let row = query.first_row + token;
         let part = part_of(parts, row);
         let (kv, position) = (&part.context.kv, part.position(row));
@@ -1879,8 +1897,9 @@ fn attend(
         let visible = end - first;
         // Each head's scores, with room for its sink at the end.
         let stride = visible + usize::from(query.sinks.is_some());
-        // The query heads that read this key/value head sit side by side.
-        let group = token * q_dim + kv_head * group_dim;
+        // The query heads that read one key/value head sit side by side.
+        let first_head = kv_head * shared + heads.start;
+        let group = token * q_dim + first_head * head_dim;
 
         // SAFETY: this thread is the only user of its slot, and this unit
         // the only writer of its slice of the output.
@@ -1895,7 +1914,7 @@ fn attend(
                 .map(|value| value * spec.attention_scale),
         );
         scores.clear();
-        scores.resize(shared * stride, 0.0);
+        scores.resize(heads.len() * stride, 0.0);
 
         kv.for_each_run(layer, kv_head, first, end, |run_first, keys, _| {
             kernels.dot_rows_any(
@@ -1910,7 +1929,7 @@ fn attend(
             if let Some(bias) = &query.bias {
                 let len = bias.len;
                 let extent = bias.table.len() / len;
-                let at = token * spec.n_head + kv_head * shared + head;
+                let at = token * spec.n_head + first_head + head;
                 let relative = &bias.queries[at * len..(at + 1) * len];
                 let sink = bias.sinks[at];
                 for (index, score) in head_scores[..visible].iter_mut().enumerate() {
@@ -1928,12 +1947,12 @@ fn attend(
                 let cap = query.softcap;
                 head_scores[..visible]
                     .iter_mut()
-                    .for_each(|score| *score = cap * (*score / cap).tanh());
+                    .for_each(|score| *score = cap * tanh_approx(*score / cap));
             }
             // A sink joins the softmax as one more score. Its weight is
             // never used, so the others add up to less than one.
             if let Some(sinks) = query.sinks {
-                head_scores[visible] = sinks[kv_head * shared + head];
+                head_scores[visible] = sinks[first_head + head];
             }
             kernels.softmax(head_scores);
         }
@@ -1953,7 +1972,7 @@ fn attend(
     } else {
         visible
     };
-    let work_per_unit = 2 * visible * group_dim;
+    let work_per_unit = 2 * visible * per_piece * head_dim;
     if units * work_per_unit <= INLINE_ATTENTION_WORK {
         (0..units).for_each(|index| unit(index, 0));
     } else {

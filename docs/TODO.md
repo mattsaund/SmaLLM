@@ -16,7 +16,7 @@ default binary stays small.
       Inkling 2 with its loop
 - [x] Twenty-eight weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
       exactly as in ggml
-- [x] Kernels for AVX2, AVX-VNNI, NEON and the ARM dot product extension
+- [x] Kernels for AVX2, AVX-VNNI, AVX-512 VNNI, NEON and the ARM dot product extension
 - [x] Prompt reading in packed tiles
 - [x] Anonymous memory in megabytes, with weights read in place from the mapped file
 - [x] A half-precision key/value cache, allocated as the context fills
@@ -107,8 +107,10 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       Hunyuan, InternLM2, MiniCPM, Phi-MoE and about thirty more. Each one's logits match llama.cpp b12711's on a
       small random model (`tools/reference/tiny.py`). Qwen3.5 0.8B, ERNIE 4.5 0.3B, Hunyuan 0.5B, OLMo 2 1B,
       Falcon-H1 0.5B, Pythia 160M and Gemma 3n E2B are golden tests.
+- [x] MiniCPM 5's mixture of experts.
 - [ ] Newer ones: DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Nemotron 3 Super
-      (experts in a latent space).
+      (experts in a latent space), Hunyuan V4 and V4 Flash, and Raon 1 (delta attention, hyper-connections and
+      latent attention).
 - [x] The other hybrids: Falcon-H1, Jamba and Nemotron-H.
 - [ ] RWKV's distillations of Qwen (rwkv6qwen2, arwkv7).
 - [x] Older families still in circulation: GPT-2, GPT-NeoX (Pythia), Falcon, StableLM, StarCoder and StarCoder2.
@@ -213,8 +215,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
             instead of four: 2 to 3 percent of the multiplies in a test.
       - [ ] Fill the next tiles inside the passes over the current ones. The fill is limited by its stores and
             the passes by the vector pipes, so they could overlap: about 3 percent.
-      - [ ] Skip the tile offsets' stores when they are all zero, and run the norms on every thread: about 1
-            percent together.
+      - [x] Run the norms on every thread.
+      - [ ] Skip the tile offsets' stores when they are all zero: under 1 percent.
       - [ ] Fuse the gate with quantizing for the down projection: both stream the batch's 7680-wide activations
             through memory.
       - Splitting the columns of wide matrices was tried and made LFM3's feed-forward down 36 percent slower:
@@ -231,10 +233,24 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Prompt reading for mixtures of experts. A default batch of 128 tokens for models with experts: on x86
       DeepSeek reads prompts at 189 tokens per second against llama.cpp's 162 (0.83x before, at 32), and gpt-oss at
       187 against 103, for 44 and 26 MB of scratch memory.
+- [x] Tiles that meet four vectors at once on x86, and scales and offsets per 32 columns there: 26 to 38 percent
+      less time per weight, up to 46 percent faster prompts.
+- [x] The offsets of Q4_K, Q5_K, Q4_1 and Q5_1 on NEON in the main loop of the tile kernel: 49 to 30 picoseconds
+      per weight on an A76, prompts of Q4_K_M files 36 to 40 percent faster.
+- [x] Kernels for the low-bit formats, Q2_K, Q3_K, Q1_0 and IQ1 to IQ3, on x86 and NEON. They were decoded by the
+      portable code: 160 to 250 picoseconds per weight on the i7-14700K, 32 to 77 now, and 520 to 870 on an A76, 110
+      to 375 now.
+- [x] Inkling 2 Mini, which the newest llama.cpp read and generated faster: 48.6 and 8.1 tokens per second, 100 and
+      12.8 now (llama.cpp b12858: 64 and 10.9, or 67 and 12.9 with its threads tuned).
+- [x] Norms and residual additions on every thread.
+- [ ] IQ1_M generation, 10 percent behind llama.cpp, and IQ3 on NEON, whose words are put together in general
+      registers.
+- [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
+      while one thread works between the multiplies and while loops start. The other threads could fetch what the
+      next multiply reads: at most 10 percent for Qwen3 0.6B and 7 for Llama 3.2 1B.
 - [ ] The prompt batch for expert models on ARM boards, not measured yet (no expert model on the A733).
-- [ ] Generation on one thread, about 5 percent behind llama.cpp on Llama 3.2 1B.
-- [ ] RWKV-7 prompt reading, level with llama.cpp. Its low-rank maps take about 13 percent of single-threaded
-      prompt time, because the float route handles their short rows one dot product at a time.
+- [ ] RWKV-7's low-rank maps, about 13 percent of single-threaded prompt time, because the float route handles
+      their short rows one dot product at a time.
 - [ ] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
       attention takes 29 percent of generation time at 3,000 tokens. Splitting by position, with partial softmaxes
       merged at the end, would fix it.

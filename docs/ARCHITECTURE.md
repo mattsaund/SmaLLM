@@ -309,9 +309,21 @@ checks every format against ggml's own expansion, number for number.
 plain scalar code. The kernels for the common formats are written again
 with SIMD in `kernels/x86.rs` and `kernels/arm.rs`, and the tests hold every
 one of them to the scalar result on random blocks, on extreme values and on
-every row length. On x86, the rarer formats are decoded by the scalar code
-a block at a time and multiplied with AVX2, which is most of the gain for
-little code.
+every row length. The ternary formats have no SIMD decoder. On x86 the
+scalar code decodes their blocks, and AVX2 multiplies.
+
+The low-bit formats with blocks of 256 weights (Q2_K, Q3_K, IQ1, IQ2 and
+IQ3) share one kernel shape on each CPU. Their weights are small integers
+times an integer factor per 16 or 32 weights, so a block is summed as
+integers and scaled once. `tensor/low.rs` gathers the factors and where the
+weights lie in a grid. The grids are packed to two bits per value in the
+program, and written out to eight bytes per entry, 2 to 16 KB, the first
+time a kernel needs them.
+
+A helper of a kernel has to be inlined into it. The program is compiled
+with little inlining, to be small, and a helper that is called instead has
+once made prompts 2.3 times slower without changing a result.
+`tools/check_kernels.py` looks for such calls in every release.
 
 | Backend | Runs on | Byte multiply |
 |---|---|---|
@@ -359,12 +371,16 @@ the tile's offsets. NEON's `sdot` multiplies signed bytes, so NEON tiles go
 the other way: a format's zero point (8 for Q4_0, 32 for Q6_K) comes off the
 weights at fill time, and the tiles of most formats need no offset term.
 
-With the dot product extension, NEON also multiplies a tile by four vectors
-at once. `sdot` by lane repeats four bytes of one vector across the
-register, so each weight register loaded serves four vectors, and the
-tile's four rows times four vectors keep four sums going. Formats with one
-scale per 32 weights or more (Q4_0, Q8_0, Q4_K and others) sum 32 columns
-as integers before scaling, where the tile's scale layout steps every 16.
+A tile meets four vectors at once, with AVX2 and with NEON's dot product
+extension, so each weight register loaded serves four. On NEON `sdot` by
+lane repeats four bytes of one vector across the register. On x86 they are
+broadcast. Formats with one scale per 32 weights or more (Q4_0, Q8_0, Q4_K
+and others) sum 32 columns as integers before scaling, where the tile's
+scale layout steps every 16, and their offsets join the same loop with one
+multiply-add per 32 columns, times the sum of the activations there. A
+single vector, which is what a batch may have left over, takes the same
+operations in the same order, so a token's results never depend on how its
+batch was grouped.
 
 A thread fills up to three tiles at a time, as many as fit in about 32 KB,
 and each group of vectors meets all of them before the next group. A
