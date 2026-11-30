@@ -2093,16 +2093,80 @@ unsafe fn k4_minimum_term(minimums: &[i32; 8], sums: *const i16) -> i32 {
     total
 }
 
+/// [`k4_minimum_term`] in vector registers, for several vectors that share
+/// the minimums. For one, waiting for the minimums to reach those registers
+/// costs more than it saves.
+#[inline(always)]
+unsafe fn k4_minimum_term4(minimums: [int32x4_t; 2], sums: *const i16) -> i32 {
+    // SAFETY: the caller guarantees 16 readable sums.
+    unsafe {
+        let first = vpaddlq_s16(vld1q_s16(sums));
+        let second = vpaddlq_s16(vld1q_s16(sums.add(8)));
+        vaddvq_s32(vmlaq_s32(
+            vmulq_s32(first, minimums[0]),
+            second,
+            minimums[1],
+        ))
+    }
+}
+
 /// Q4_K: 144-byte super-blocks of eight 32-weight sub-blocks.
 /// `weight = d * scale * nibble - dmin * minimum`.
 #[inline(always)]
 unsafe fn q4_k_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
-    // SAFETY: forwarded contract.
-    unsafe { q4_k_rows::<D, 1>(row, n, &[act])[0] }
+    const BLOCK_BYTES: usize = 144;
+    let mut total = 0.0f32;
+    // SAFETY: the caller guarantees `row` holds `n / 256` super-blocks and
+    // `act` describes `n` quantized activations.
+    unsafe {
+        let low_nibble = vdupq_n_u8(0x0f);
+        for sb in 0..n / 256 {
+            let p = row.add(sb * BLOCK_BYTES);
+            let acts = act.q.add(sb * 256);
+            let act_scale = *act.scale.add(sb);
+            let d = half(p) * act_scale;
+            let dmin = half(p.add(2)) * act_scale;
+            let (scales, minimums) = k4_scales(p.add(4));
+            let minimum_term = k4_minimum_term(&minimums, act.sums.add(sb * 16));
+
+            let mut sum = vdupq_n_s32(0);
+            for pair in 0..4 {
+                // 32 bytes hold two sub-blocks: low nibbles, then high nibbles.
+                let bits0 = vld1q_u8(p.add(16 + pair * 32));
+                let bits1 = vld1q_u8(p.add(16 + pair * 32 + 16));
+                let a = acts.add(pair * 64);
+                let low = D::add_products(
+                    vdupq_n_s32(0),
+                    vreinterpretq_s8_u8(vandq_u8(bits0, low_nibble)),
+                    vld1q_s8(a),
+                );
+                let low = D::add_products(
+                    low,
+                    vreinterpretq_s8_u8(vandq_u8(bits1, low_nibble)),
+                    vld1q_s8(a.add(16)),
+                );
+                let high = D::add_products(
+                    vdupq_n_s32(0),
+                    vreinterpretq_s8_u8(vshrq_n_u8::<4>(bits0)),
+                    vld1q_s8(a.add(32)),
+                );
+                let high = D::add_products(
+                    high,
+                    vreinterpretq_s8_u8(vshrq_n_u8::<4>(bits1)),
+                    vld1q_s8(a.add(48)),
+                );
+                sum = vmlaq_n_s32(sum, low, scales[pair * 2]);
+                sum = vmlaq_n_s32(sum, high, scales[pair * 2 + 1]);
+            }
+            total += d * vaddvq_s32(sum) as f32 - dmin * minimum_term as f32;
+        }
+    }
+    total
 }
 
 /// [`q4_k_row`] for `V` vectors, which share the unpacked weights. Each takes
-/// the same operations for any `V`.
+/// the operations of the kernel for one, which is a loop of its own because
+/// it is faster that way.
 #[inline(always)]
 unsafe fn q4_k_rows<D: ByteDot, const V: usize>(
     row: *const u8,
@@ -2138,10 +2202,14 @@ unsafe fn q4_k_rows<D: ByteDot, const V: usize>(
                 }
             }
             let (d, dmin) = (half(p), half(p.add(2)));
+            let minimums = [
+                vld1q_s32(minimums.as_ptr()),
+                vld1q_s32(minimums.as_ptr().add(4)),
+            ];
             for v in 0..V {
                 let act_scale = *acts[v].scale.add(sb);
                 let (d, dmin) = (d * act_scale, dmin * act_scale);
-                let minimum_term = k4_minimum_term(&minimums, acts[v].sums.add(sb * 16));
+                let minimum_term = k4_minimum_term4(minimums, acts[v].sums.add(sb * 16));
                 total[v] += d * vaddvq_s32(sum[v]) as f32 - dmin * minimum_term as f32;
             }
         }

@@ -883,6 +883,20 @@ fn kernel_speed() {
             let picos = start.elapsed().as_secs_f64() * 1e12 / (rounds * rows * cols) as f64;
             std::hint::black_box(sink);
             line.push_str(&format!("  {} {picos:>6.1}", kernels.name));
+            // Four vectors at once, counted per weight and vector.
+            if let Some(dot4) = kernels.row_dot4(ty) {
+                let refs = [0, 1, 2, 3].map(|_| acts.as_ref());
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    for row in matrix.chunks_exact(row_bytes) {
+                        // SAFETY: each row and vector holds `cols` values.
+                        std::hint::black_box(unsafe { dot4(row.as_ptr(), cols, &refs) });
+                    }
+                }
+                let count = 4 * rounds * rows * cols;
+                let picos = start.elapsed().as_secs_f64() * 1e12 / count as f64;
+                line.push_str(&format!("  row4 {picos:>5.1}"));
+            }
         }
 
         // The tile route: filling a tile, then reducing it once. Both are
