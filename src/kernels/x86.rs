@@ -2759,15 +2759,14 @@ unsafe fn add_lanes(v: __m256i) -> i32 {
 /// Fills a tile with rows of the low-bit format `F`.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
-    let (q, scale) = (tile.q.as_mut_ptr(), tile.scale.as_mut_ptr());
-    let offset = tile.offset.as_mut_ptr();
+    let q = tile.q.as_mut_ptr();
     let tables = low::tables::<F>();
     let mut has_offset = false;
     for block in 0..tile.cols / 256 {
-        let at = rows.map(|row| row.add(block * low::bytes(F)));
         // SAFETY: `tile_fill` guarantees blocks for every column of eight
         // rows, and `prepare` sized the tile for them.
         unsafe {
+            let at = rows.map(|row| row.add(block * low::bytes(F)));
             for run in 0..8 {
                 let weights = at.map(|row| {
                     let (weights, signs) = low_run::<F>(tables, row, run);
@@ -2782,39 +2781,56 @@ unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
                 store_columns(q.add((block * 8 + run) * 256), weights);
             }
             let scales = at.map(|row| low::scales::<F>(row));
-            for half in 0..2 {
-                let first = (block * 16 + half * 8) * 8;
-                let mut values = [_mm256_setzero_ps(); 8];
-                let mut offsets = values;
-                for (r, row) in scales.iter().enumerate() {
-                    let part = row.factors.as_ptr().add(half * 8) as *const __m128i;
-                    let factors = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(part)));
-                    values[r] = _mm256_mul_ps(_mm256_set1_ps(row.scale), factors);
-                    offsets[r] = match F {
-                        low::Q2_K => {
-                            let part = row.minimums.as_ptr().add(half * 8) as *const __m128i;
-                            let minimums = _mm256_cvtepi16_epi32(_mm_loadu_si128(part));
-                            let minimums = _mm256_cvtepi32_ps(minimums);
-                            let product = _mm256_mul_ps(_mm256_set1_ps(row.minimum), minimums);
-                            _mm256_xor_ps(product, _mm256_set1_ps(-0.0))
-                        }
-                        // Tiles keep the zero point of Q3_K in their offsets.
-                        // The other formats have none, and zero times a
-                        // scale that is not a number is not one either, as
-                        // in the portable fill.
-                        _ => {
-                            let zero = if F == low::Q3_K { low::zero(F) } else { 0 };
-                            let product = _mm256_mul_ps(_mm256_set1_ps(zero as f32), values[r]);
-                            _mm256_sub_ps(_mm256_setzero_ps(), product)
-                        }
-                    };
-                    let some = _mm256_cmp_ps::<_CMP_NEQ_UQ>(offsets[r], _mm256_setzero_ps());
-                    has_offset |= _mm256_movemask_ps(some) != 0;
-                }
-                store_affine(scale.add(first), values, 1);
-                store_affine(offset.add(first), offsets, 1);
-            }
+            // Tiles keep the zero point of Q3_K in their offsets. The other
+            // formats have none there.
+            let zero = if F == low::Q3_K { low::zero(F) } else { 0 };
+            has_offset |= store_low_scales(tile, block, &scales, zero as f32, F == low::Q2_K);
         }
     }
     has_offset
+}
+
+/// Writes the scales and the offsets of block `block` of a tile of a low-bit
+/// format, whose unsigned weights lie above `zero`, or have minimums. Returns
+/// true if some offset is not zero. One function for all of the formats, to
+/// be small.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline(never)]
+unsafe fn store_low_scales(
+    tile: &mut Tile,
+    block: usize,
+    rows: &[low::Scales; 8],
+    zero: f32,
+    minimums: bool,
+) -> bool {
+    let mut any = _mm256_setzero_ps();
+    // SAFETY: the caller guarantees that the tile has the block.
+    unsafe {
+        for half in 0..2 {
+            let mut values = [_mm256_setzero_ps(); 8];
+            let mut offsets = values;
+            for (r, row) in rows.iter().enumerate() {
+                let floats = |integers: &[i16; 16]| {
+                    let part = integers.as_ptr().add(half * 8) as *const __m128i;
+                    _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(part)))
+                };
+                values[r] = _mm256_mul_ps(_mm256_set1_ps(row.scale), floats(&row.factors));
+                offsets[r] = if minimums {
+                    let product = _mm256_mul_ps(_mm256_set1_ps(row.minimum), floats(&row.minimums));
+                    _mm256_xor_ps(product, _mm256_set1_ps(-0.0))
+                } else {
+                    // Zero times a scale that is not a number is not one
+                    // either, as in the portable fill.
+                    let product = _mm256_mul_ps(_mm256_set1_ps(zero), values[r]);
+                    _mm256_sub_ps(_mm256_setzero_ps(), product)
+                };
+                let some = _mm256_cmp_ps::<_CMP_NEQ_UQ>(offsets[r], _mm256_setzero_ps());
+                any = _mm256_or_ps(any, some);
+            }
+            let first = (block * 16 + half * 8) * 8;
+            store_affine(tile.scale.as_mut_ptr().add(first), values, 1);
+            store_affine(tile.offset.as_mut_ptr().add(first), offsets, 1);
+        }
+    }
+    _mm256_movemask_ps(any) != 0
 }

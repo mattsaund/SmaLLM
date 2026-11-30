@@ -3022,54 +3022,67 @@ unsafe fn row_low_sdot<const F: u8>(row: *const u8, n: usize, act: ActRef) -> f3
 
 /// Fills a tile with rows of the low-bit format `F`.
 unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
-    let (q, scale, offset) = (
-        tile.q.as_mut_ptr(),
-        tile.scale.as_mut_ptr(),
-        tile.offset.as_mut_ptr(),
-    );
-    // SAFETY: the caller guarantees `tile.cols / 256` blocks behind every row
-    // pointer and a tile sized for them.
-    unsafe {
-        let tables = low::tables::<F>();
-        let zero = vdupq_n_f32(0.0);
-        let mut any = vdupq_n_u32(0);
-        for index in 0..tile.cols / 256 {
-            let mut scales = [const { None }; 4];
-            for r in 0..4 {
-                scales[r] = Some(low::scales::<F>(rows[r].add(index * low::bytes(F))));
-            }
-            for part in 0..4 {
-                let mut values = [zero; 4];
-                let mut offsets = [zero; 4];
-                for (r, row) in scales.iter().flatten().enumerate() {
-                    let floats = |integers: &[i16; 16]| {
-                        let four = vld1_s16(integers.as_ptr().add(part * 4));
-                        vcvtq_f32_s32(vmovl_s16(four))
-                    };
-                    values[r] = vmulq_n_f32(floats(&row.factors), row.scale);
-                    // Only Q2_K has offsets. Zero times a scale that is not
-                    // a number is not one either, as in the portable fill.
-                    offsets[r] = match F {
-                        low::Q2_K => vnegq_f32(vmulq_n_f32(floats(&row.minimums), row.minimum)),
-                        _ => vsubq_f32(zero, vmulq_n_f32(values[r], 0.0)),
-                    };
-                    any = vorrq_u32(any, nonzero(offsets[r]));
-                }
-                store_affine(scale.add((index * 16 + part * 4) * 4), values, 1);
-                store_affine(offset.add((index * 16 + part * 4) * 4), offsets, 1);
-            }
+    let q = tile.q.as_mut_ptr();
+    let tables = low::tables::<F>();
+    let mut has_offset = false;
+    for block in 0..tile.cols / 256 {
+        // SAFETY: the caller guarantees `tile.cols / 256` blocks behind every
+        // row pointer and a tile sized for them.
+        unsafe {
+            let at = rows.map(|row| row.add(block * low::bytes(F)));
             for run in 0..8 {
                 let mut halves = [[vdupq_n_u8(0); 4]; 2];
                 for r in 0..4 {
-                    let block = rows[r].add(index * low::bytes(F));
-                    let weights = low_run::<F>(tables, block, run);
+                    let weights = low_run::<F>(tables, at[r], run);
                     halves[0][r] = vreinterpretq_u8_s8(weights[0]);
                     halves[1][r] = vreinterpretq_u8_s8(weights[1]);
                 }
                 for (half, weights) in halves.into_iter().enumerate() {
-                    store_columns(q.add((index * 16 + run * 2 + half) * 64), weights);
+                    store_columns(q.add((block * 16 + run * 2 + half) * 64), weights);
                 }
             }
+            let scales = at.map(|row| low::scales::<F>(row));
+            has_offset |= store_low_scales(tile, block, &scales, F == low::Q2_K);
+        }
+    }
+    has_offset
+}
+
+/// Writes the scales and the offsets of block `block` of a tile of a low-bit
+/// format. Only Q2_K has offsets, from its minimums. Returns true if some
+/// offset is not zero. One function for all of the formats, to be small.
+#[inline(never)]
+unsafe fn store_low_scales(
+    tile: &mut Tile,
+    block: usize,
+    rows: &[low::Scales; 4],
+    minimums: bool,
+) -> bool {
+    // SAFETY: the caller guarantees that the tile has the block.
+    unsafe {
+        let zero = vdupq_n_f32(0.0);
+        let mut any = vdupq_n_u32(0);
+        for part in 0..4 {
+            let mut values = [zero; 4];
+            let mut offsets = [zero; 4];
+            for (r, row) in rows.iter().enumerate() {
+                let floats = |integers: &[i16; 16]| {
+                    let four = vld1_s16(integers.as_ptr().add(part * 4));
+                    vcvtq_f32_s32(vmovl_s16(four))
+                };
+                values[r] = vmulq_n_f32(floats(&row.factors), row.scale);
+                offsets[r] = if minimums {
+                    vnegq_f32(vmulq_n_f32(floats(&row.minimums), row.minimum))
+                } else {
+                    // Zero times a scale that is not a number is not one
+                    // either, as in the portable fill.
+                    vsubq_f32(zero, vmulq_n_f32(values[r], 0.0))
+                };
+                any = vorrq_u32(any, nonzero(offsets[r]));
+            }
+            let first = (block * 16 + part * 4) * 4;
+            store_affine(tile.scale.as_mut_ptr().add(first), values, 1);
+            store_affine(tile.offset.as_mut_ptr().add(first), offsets, 1);
         }
         vmaxvq_u32(any) != 0
     }

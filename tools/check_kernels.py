@@ -32,11 +32,11 @@ CHOOSERS = {"row_quant", "row_quant_sdot", "row_quant_widening"}
 # What a kernel may call. A failed check never runs. `memset` and `memcpy`
 # are for whole buffers. The portable decoders of the formats without a SIMD
 # decoder take far longer than the call, `to_q8` runs once per query,
-# `f32_to_f16` takes the few values left over at the end of a row, and tables
-# are written out once.
+# `f32_to_f16` takes the few values left over at the end of a row, tables are
+# written out once, and `store_low_scales` runs once per 256 columns.
 ALLOWED = re.compile(
     r"panic|slice_index|slice_start|slice_end|bounds|_failed|abort|^mem(?:cpy|set|move)"
-    r"|quant::decode_|scalar::to_q8|f16::f32_to_f16|OnceLock|low::tables"
+    r"|quant::decode_|scalar::to_q8|f16::f32_to_f16|OnceLock|low::tables|store_low_scales"
 )
 
 HEADER = re.compile(r"^[0-9a-f]+ <(.+)>:$")
