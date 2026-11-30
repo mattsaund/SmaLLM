@@ -126,7 +126,7 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 | Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
 | Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | No |
-| LoRA, control vectors | LoRA | Yes | LoRA |
+| LoRA, control vectors | Yes | Yes | LoRA |
 | Key/value cache | 32- or 16-bit floats or 8-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |

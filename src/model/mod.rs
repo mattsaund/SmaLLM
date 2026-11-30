@@ -4,7 +4,7 @@
 //! |--------------------|----------------------------------------------------------|
 //! | `config.rs`        | Hyperparameters, and the switches between architectures. |
 //! | `weights.rs`       | Finds each tensor in the file and checks its shape.      |
-//! | `adapter.rs`       | LoRA adapters, which add to the weights.                 |
+//! | `adapter.rs`       | LoRA adapters and control vectors.                       |
 //! | `session.rs`       | A conversation: what it reads, and what comes out.       |
 //! | `shared.rs`        | What several conversations share, and whose turn it is.  |
 //! | `context.rs`       | What a conversation's earlier tokens left behind.        |
@@ -48,7 +48,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::chat::Format;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use crate::grammar::TokenBytes;
 use crate::tokenizer::Tokenizer;
@@ -85,7 +85,7 @@ pub struct Model {
     tokenizer: Tokenizer,
     /// The vocabulary as grammars follow it, once one was asked for.
     token_bytes: OnceLock<Arc<TokenBytes>>,
-    /// What LoRA adapters add to the weights.
+    /// What LoRA adapters and control vectors add.
     adapters: Adapters,
 }
 
@@ -142,7 +142,25 @@ impl Model {
         self.adapters.add(&self.file, adapter, scale)
     }
 
-    /// The LoRA adapters in use.
+    /// Adds a control vector, a GGUF file with a direction for each block, to
+    /// what the blocks put out. `scale` is how much of it. Several add up.
+    pub fn load_control_vector(&mut self, path: impl AsRef<Path>, scale: f32) -> Result<()> {
+        self.steer_with(&Gguf::open(path)?, scale)
+    }
+
+    /// [`load_control_vector`](Self::load_control_vector) with a file that
+    /// was parsed.
+    pub fn steer_with(&mut self, file: &Gguf, scale: f32) -> Result<()> {
+        // These models' blocks have other outputs than one row per token, or
+        // run more than once.
+        if self.is_encoder() || self.weights.altup.is_some() || self.weights.inkling.is_some() {
+            return Err(Error::unsupported("control vectors for this model"));
+        }
+        let shape = (self.config.n_layer, self.config.n_embd);
+        self.adapters.steer(shape, file, scale)
+    }
+
+    /// The LoRA adapters and control vectors in use.
     pub fn adapters(&self) -> &Adapters {
         &self.adapters
     }

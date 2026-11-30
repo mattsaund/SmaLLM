@@ -33,12 +33,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Models in several files** (`name-00001-of-00004.gguf`), as large ones
   are published. `pull` downloads all of them, any of them names the model,
   and they are mapped as one, so nothing is copied.
-- **LoRA adapters.** `--lora adapter.gguf` adds one to a model, and
-  `--lora adapter.gguf:0.5` half of it. Several add up. Their matrices are
+- **LoRA adapters and control vectors.** `--lora adapter.gguf` adds one to a
+  model, and `--lora adapter.gguf:0.5` half of it. Several add up, and
+  `--control-vector` takes control vectors the same way. Their matrices are
   read in place. One of rank 16 for every matrix of Llama 3.2 1B costs 5
   percent of generation speed, 8 of prompt speed and 0.1 MB (i7-14700K, 6
-  threads). The library has `Model::load_adapter`, the C API
-  `smallm_model_load_adapter` and the Python binding `Model.load_adapter`.
+  threads). The library has `Model::load_adapter` and
+  `load_control_vector`, the C API `smallm_model_load_adapter` and
+  `smallm_model_load_control_vector`, and the Python binding both on `Model`.
 - **Embeddings and reranking with decoders.** Qwen3-Embedding,
   Qwen3-Reranker and EmbeddingGemma work in `smallm embed`, `rerank` and
   `serve`, and any other model makes embeddings with `--pooling mean`, `cls`

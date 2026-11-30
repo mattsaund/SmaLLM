@@ -139,6 +139,13 @@ smallm_model *smallm_model_load(const char *path);
 int32_t smallm_model_load_adapter(smallm_model *model, const char *path,
                                   float scale);
 
+/*
+ * Adds a control vector, a GGUF file with a direction for each block, as
+ * smallm_model_load_adapter adds an adapter.
+ */
+int32_t smallm_model_load_control_vector(smallm_model *model,
+                                         const char *path, float scale);
+
 /* Releases a model. Sessions made from it stay valid. */
 void smallm_model_free(smallm_model *model);
 

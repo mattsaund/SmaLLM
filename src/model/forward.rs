@@ -744,7 +744,9 @@ impl Worker {
             };
             // RWKV blocks take a path of their own.
             if let MixerWeights::Rwkv(_) = &layer.mixer {
+                let rows = run.active.start * d..run.active.end * d;
                 pass.rwkv_block(&run, layer, x, h, rwkv_scratch, gate);
+                pass.steer(index, &mut x[rows]);
                 continue;
             }
 
@@ -814,6 +816,7 @@ impl Worker {
             }
             // Mamba blocks are their mixer alone.
             if let FeedForward::None = layer.ffn {
+                pass.steer(index, x_active);
                 pass.lap(Phase::Norm);
                 continue;
             }
@@ -853,6 +856,7 @@ impl Worker {
             if let Some(scale) = layer.output_scale {
                 x_active.iter_mut().for_each(|value| *value *= scale);
             }
+            pass.steer(index, x_active);
             pass.lap(Phase::Norm);
         }
         for part in pass.parts.iter_mut() {
@@ -914,6 +918,17 @@ pub(super) struct LayerRun<'a> {
 impl Pass<'_, '_> {
     pub(super) fn lap(&mut self, phase: Phase) {
         lap(self.profile, phase);
+    }
+
+    /// Adds what a control vector has for block `layer` to its outputs.
+    fn steer(&self, layer: usize, x: &mut [f32]) {
+        if let Some(direction) = self.engine.adapters.direction(layer) {
+            for row in x.chunks_exact_mut(direction.len()) {
+                for (value, added) in row.iter_mut().zip(direction) {
+                    *value += added;
+                }
+            }
+        }
     }
 
     /// The only conversation of the batch, for the blocks that run one at a

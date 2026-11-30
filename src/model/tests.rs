@@ -2831,6 +2831,54 @@ fn adapters_do_what_changed_weights_do() {
 }
 
 #[test]
+fn control_vectors_are_added_to_the_outputs_of_blocks() {
+    for arch in ["llama", "mamba", "rwkv7", "lfm2", "phi2", "granitehybrid"] {
+        let spec = TinyModel::new(arch, TensorType::F32);
+        let (width, layers) = (spec.n_embd, spec.n_layer);
+        let bytes = spec.build();
+        let mut rng = Rng(5);
+        let vector = |file: &mut crate::gguf::testing::Builder, rng: &mut Rng, layer: usize| {
+            let values = rng.floats(width, -0.2, 0.2);
+            file.tensor_f32(&format!("direction.{layer}"), &[width as u64], &values);
+        };
+        let mut file = crate::gguf::testing::Builder::new();
+        (1..layers).for_each(|layer| vector(&mut file, &mut rng, layer));
+        let file = Gguf::from_bytes(file.build()).unwrap();
+        let steered = |scales: &[f32]| {
+            let mut model = Model::from_bytes(bytes.clone()).unwrap();
+            for &scale in scales {
+                model.steer_with(&file, scale).unwrap();
+            }
+            Arc::new(model)
+        };
+        let base = logits(&load(&spec), &PROMPT, 1, 1);
+        let whole = steered(&[0.5]);
+        let alone = logits(&whole, &PROMPT, 1, 1);
+        assert_ne!(alone, base, "{arch}");
+        assert_eq!(logits(&whole, &PROMPT, 3, 7), alone, "{arch}");
+        // Scales add up, and opposite ones cancel.
+        let halves = logits(&steered(&[0.25, 0.25]), &PROMPT, 1, 1);
+        let expected: Vec<f64> = alone.iter().map(|&value| value as f64).collect();
+        assert!(relative_error(&halves, &expected) < 1e-5, "{arch}");
+        let none = logits(&steered(&[0.5, -0.5]), &PROMPT, 1, 1);
+        assert_eq!(none, base, "{arch}");
+        // One that is not for this model is refused.
+        let mut other = crate::gguf::testing::Builder::new();
+        other.tensor_f32("direction.1", &[3], &[1.0; 3]);
+        let other = Gguf::from_bytes(other.build()).unwrap();
+        let mut model = Model::from_bytes(bytes.clone()).unwrap();
+        assert!(model.steer_with(&other, 1.0).is_err());
+        let empty = crate::gguf::testing::Builder::new().build();
+        assert!(
+            model
+                .steer_with(&Gguf::from_bytes(empty).unwrap(), 1.0)
+                .is_err()
+        );
+        assert_eq!(logits(&Arc::new(model), &PROMPT, 1, 1), base);
+    }
+}
+
+#[test]
 fn adapters_that_do_not_fit_are_refused() {
     let bytes = TinyModel::new("llama", TensorType::F32).build();
     let name = "blk.0.attn_q.weight";

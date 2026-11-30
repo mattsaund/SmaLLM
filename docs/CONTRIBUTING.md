@@ -111,7 +111,7 @@ SmaLLM/
 │   │   ├── session.rs       the Session type: one conversation
 │   │   ├── shared.rs        sessions that share their threads and run together
 │   │   ├── context.rs       what a model keeps of one conversation
-│   │   ├── adapter.rs       LoRA adapters, which add to the weights
+│   │   ├── adapter.rs       LoRA adapters and control vectors
 │   │   ├── kv.rs            the key/value cache
 │   │   ├── conv.rs          short convolution state, with rollback
 │   │   ├── recurrent.rs     recurrent block states, with saved copies

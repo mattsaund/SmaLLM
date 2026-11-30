@@ -124,7 +124,7 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       match llama.cpp b12711's (`tools/reference/tiny.py`).
 - [ ] Adapters of embeddings and of stacked experts, adapters that a sequence of tokens turns on (aLoRA), and scales
       per request (llama-server's `/lora-adapters`).
-- [ ] Control vectors.
+- [x] Control vectors (`--control-vector file.gguf:scale`), checked against llama.cpp b12711 on four architectures.
 - [x] The weight formats NVFP4, Q1_0 and Q2_0, with AVX2 and NEON kernels for NVFP4 and Q2_0.
 - [ ] The weight format F8_E4M3, which llama.cpp added after b11846.
 - [ ] PLaMo 2's tokenizer.

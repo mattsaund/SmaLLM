@@ -26,7 +26,7 @@ use crate::args::{Args, Spec, switch, value};
 use crate::models;
 
 /// Options of every command that runs a model.
-pub const SESSION_SPECS: [Spec; 8] = [
+pub const SESSION_SPECS: [Spec; 9] = [
     value(
         "threads",
         Some('t'),
@@ -69,6 +69,11 @@ pub const SESSION_SPECS: [Spec; 8] = [
         None,
         "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again",
     ),
+    value(
+        "control-vector",
+        None,
+        "A control vector for the model, a GGUF file, or file:scale",
+    ),
 ];
 
 /// Options for what happens when the context window fills.
@@ -106,18 +111,23 @@ pub fn guess_option(args: &Args) -> Result<Option<usize>, String> {
     args.number("draft-max")
 }
 
-/// Adds the LoRA adapters of `--lora` to a model.
+/// Adds the LoRA adapters of `--lora` and the control vectors of
+/// `--control-vector` to a model.
 fn add_adapters(model: &mut Model, args: &Args) -> Result<(), String> {
-    for entry in args.all("lora").iter().flat_map(|list| list.split(',')) {
-        // A file, and after a colon how much of it.
-        let (path, scale) = match entry.rsplit_once(':') {
-            Some((path, number)) if number.parse::<f32>().is_ok() => (path, number),
-            _ => (entry, "1"),
-        };
-        let scale = scale.parse().unwrap_or(1.0);
-        model
-            .load_adapter(path, scale)
-            .map_err(|error| format!("--lora: {path}: {error}"))?;
+    for option in ["lora", "control-vector"] {
+        for entry in args.all(option).iter().flat_map(|list| list.split(',')) {
+            // A file, and after a colon how much of it.
+            let (path, scale) = match entry.rsplit_once(':') {
+                Some((path, number)) if number.parse::<f32>().is_ok() => (path, number),
+                _ => (entry, "1"),
+            };
+            let scale = scale.parse().unwrap_or(1.0);
+            match option {
+                "lora" => model.load_adapter(path, scale),
+                _ => model.load_control_vector(path, scale),
+            }
+            .map_err(|error| format!("--{option}: {path}: {error}"))?;
+        }
     }
     Ok(())
 }

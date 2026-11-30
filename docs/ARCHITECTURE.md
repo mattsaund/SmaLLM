@@ -62,7 +62,8 @@ process's own, and a second program on the same model shares them.
 A LoRA adapter is a GGUF file too, with two narrow matrices for each weight
 matrix it changes. The multiply adds their product to the matrix's output,
 one vector at a time (`model/adapter.rs`). Merging them into the weights
-would take a copy of the weights.
+would take a copy of the weights. A control vector is added to the outputs
+of the blocks.
 
 A large model comes in several files (`name-00001-of-00004.gguf`). They are
 mapped one after another into a single range of addresses, each from a

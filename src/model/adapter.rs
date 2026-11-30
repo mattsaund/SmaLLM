@@ -1,10 +1,13 @@
-//! LoRA adapters: what training changed in a model's weight matrices, kept
-//! in a small file of its own.
+//! LoRA adapters and control vectors: small files that change what a model
+//! does, beside its own.
 //!
-//! An adapter adds the product of two narrow matrices to a weight matrix, so
+//! An adapter holds what training changed in the weight matrices. It adds the product of two narrow matrices to a weight matrix, so
 //! that `y = W x` becomes `y = W x + scale * B (A x)`. A has a few rows, its
 //! rank, and B as many columns. The weights stay as they are in the model's
 //! file, and the matrices of the adapter are read in place as well.
+//!
+//! A control vector holds a direction for each block, which is added to the
+//! block's output at every token.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,11 +29,14 @@ const MAX_RANK: usize = 512;
 /// instead.
 const ELSEWHERE: [&str; 4] = ["_embd.", "attn_kv_b.", "attn_k_b.", "attn_v_b."];
 
-/// The adapters of a model, by the matrix they belong to.
+/// The adapters and control vectors of a model.
 #[derive(Default)]
 pub struct Adapters {
-    /// By where the matrix starts in the model's file.
+    /// The adapters, by where the matrix they change starts in the model's
+    /// file.
     deltas: HashMap<usize, Vec<Delta>>,
+    /// By block, what is added to its output. Empty for nothing.
+    directions: Vec<Vec<f32>>,
     /// What each file was read with, for telling saved contexts apart.
     scales: Vec<f32>,
 }
@@ -129,6 +135,51 @@ impl Adapters {
     /// What to add to `matrix`.
     pub(super) fn of(&self, matrix: &Matrix) -> &[Delta] {
         self.deltas.get(&matrix.offset).map_or(&[], |list| list)
+    }
+
+    /// What to add to every output of block `layer`.
+    pub(super) fn direction(&self, layer: usize) -> Option<&[f32]> {
+        let direction = self.directions.get(layer)?;
+        (!direction.is_empty()).then_some(direction)
+    }
+
+    /// Adds the control vector in `file`, for a model of `layers` blocks and
+    /// outputs of `width`.
+    pub(super) fn steer(
+        &mut self,
+        (layers, width): (usize, usize),
+        file: &Gguf,
+        scale: f32,
+    ) -> Result<()> {
+        let mut found = vec![Vec::new(); layers];
+        for tensor in file.tensors() {
+            // `direction.N` is for block N. Block 0 has none.
+            let layer = tensor.name.strip_prefix("direction.");
+            let Some(layer) = layer.and_then(|number| number.parse::<usize>().ok()) else {
+                continue;
+            };
+            let fits = tensor.ty == Some(TensorType::F32) && tensor.dims == [width];
+            if !fits || layer >= layers {
+                return Err(Error::invalid(format!(
+                    "{} does not fit a model of {layers} blocks and {width} channels",
+                    tensor.name
+                )));
+            }
+            found[layer] = vec![0.0; width];
+            dequantize_row(TensorType::F32, file.tensor_data(tensor), &mut found[layer]);
+        }
+        if found.iter().all(Vec::is_empty) {
+            return Err(Error::format("not a control vector"));
+        }
+        self.directions.resize(layers, Vec::new());
+        for (sum, direction) in self.directions.iter_mut().zip(found) {
+            sum.resize(direction.len().max(sum.len()), 0.0);
+            for (sum, value) in sum.iter_mut().zip(direction) {
+                *sum += scale * value;
+            }
+        }
+        self.scales.push(scale);
+        Ok(())
     }
 
     /// The scales of the files that were loaded, in order.
