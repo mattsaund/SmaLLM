@@ -6,9 +6,9 @@ and old laptops. One binary of 1.1 to 1.7 MB, no dependencies, no required
 configuration. Anonymous memory beyond the mapped model file is a few MB.
 
 **Binary size, release builds:**\
-1.59 MB Linux (x86_64), 1.32 MB Linux (arm64)\
-1.32 MB Linux (armv7), 1.08 MB Linux (riscv64)\
-1.50 MB macOS (Intel), 1.29 MB macOS (Apple silicon)\
+1.60 MB Linux (x86_64), 1.32 MB Linux (arm64)\
+1.33 MB Linux (armv7), 1.08 MB Linux (riscv64)\
+1.50 MB macOS (Intel), 1.30 MB macOS (Apple silicon)\
 1.74 MB Windows (x86_64), 1.46 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
