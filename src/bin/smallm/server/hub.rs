@@ -4,6 +4,7 @@
 //! |--------|---------------|------------------------------------|
 //! | GET    | `/health`     | Liveness check.                    |
 //! | GET    | `/v1/models`  | Names the models.                  |
+//! | GET    | `/api/tags`   | Names them for Ollama's clients, as do `/api/ps`, `/api/version` and `/`. |
 //! | any    | anything else | For a model, see `api.rs`.         |
 //!
 //! With one model, every request is for it, whatever name it gives. With
@@ -13,6 +14,7 @@
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +22,9 @@ use std::time::Duration;
 use smallm::json::Json;
 
 use super::api::{Server, send_error, send_json};
-use super::http::Request;
+use super::http::{self, Request};
+use super::ollama;
+use crate::models;
 
 /// Connections served at once. More than this are turned away, which keeps
 /// a flood of requests from exhausting threads.
@@ -175,9 +179,19 @@ impl Hub {
                 send_json(out, 200, &Json::object([("status", Json::string("ok"))]))
             }
             ("GET", "/v1/models" | "/models") => send_json(out, 200, &self.list()),
-            (_, "/health" | "/v1/health" | "/v1/models" | "/models") => {
-                send_error(out, 405, "method not allowed")
+            // Programs made for Ollama look for these first.
+            ("GET" | "HEAD", "/") => http::respond(out, 200, "text/plain", b"SmaLLM is running"),
+            ("GET", "/api/version") => {
+                let version = Json::object([("version", Json::string(smallm::VERSION))]);
+                send_json(out, 200, &version)
             }
+            ("GET", "/api/tags") => send_json(out, 200, &self.tags(false)),
+            ("GET", "/api/ps") => send_json(out, 200, &self.tags(true)),
+            (
+                _,
+                "/health" | "/v1/health" | "/v1/models" | "/models" | "/" | "/api/version"
+                | "/api/tags" | "/api/ps",
+            ) => send_error(out, 405, "method not allowed"),
             _ => match self.model(self.wanted(request).as_deref()) {
                 Ok(server) => server.route(request, out),
                 Err(message) => send_error(out, 404, &message),
@@ -193,6 +207,23 @@ impl Hub {
         let body = std::str::from_utf8(&request.body).ok()?;
         let body = Json::parse(body).ok()?;
         Some(body.get("model")?.as_str()?.to_string())
+    }
+
+    /// The models in Ollama's shape, or only those that are loaded.
+    fn tags(&self, loaded: bool) -> Json {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = entries.iter().filter(|e| !loaded || e.server.is_some());
+        let models = entries.map(|entry| {
+            let path = Path::new(&entry.name);
+            let files = models::files(path);
+            let size = |file: &PathBuf| file.metadata().map_or(0, |meta| meta.len());
+            let modified = path.metadata().and_then(|meta| meta.modified()).ok();
+            ollama::entry(&entry.id, files.iter().map(size).sum(), modified)
+        });
+        Json::object([("models", Json::Array(models.collect()))])
     }
 
     /// The models, and which of them are loaded.
@@ -225,7 +256,11 @@ fn choose(ids: &[&str], wanted: Option<&str>) -> Option<usize> {
     if ids.len() == 1 {
         return Some(0);
     }
-    let wanted = wanted?.trim_end_matches(".gguf").to_lowercase();
+    // Programs made for Ollama add a tag to names without one.
+    let wanted = wanted?
+        .trim_end_matches(":latest")
+        .trim_end_matches(".gguf")
+        .to_lowercase();
     let exact = ids.iter().position(|id| id.to_lowercase() == wanted);
     exact.or_else(|| {
         let mut parts = (0..ids.len()).filter(|&at| ids[at].to_lowercase().contains(&wanted));
@@ -244,6 +279,7 @@ mod tests {
             (Some("qwen3-0.6b-q4_k_m"), Some(0)),
             (Some("Qwen3-Embedding.gguf"), Some(1)),
             (Some("llama"), Some(2)),
+            (Some("Llama-3.2-1B:latest"), Some(2)),
             (Some("0.6b"), Some(0)),
             (Some("qwen3"), None),
             (Some("mistral"), None),

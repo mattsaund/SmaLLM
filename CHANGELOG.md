@@ -52,6 +52,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   `reasoning_budget` in a request. 0 turns thinking off.
 - **The sampling steps in any order**, with `--samplers` and the server's
   `samplers`, under llama.cpp's names.
+- **Anthropic's and Ollama's APIs** next to OpenAI's. `/v1/messages` takes
+  tools, thinking and streams, and `/v1/messages/count_tokens` counts.
+  `/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`,
+  `/api/ps` and `/api/version` work as Ollama's do.
 - **Several models in one server.** `smallm serve a.gguf b.gguf` serves
   both, and `smallm serve` every model that is downloaded. A request's
   `model` says which. They load when they are wanted, in about 20 ms, and two

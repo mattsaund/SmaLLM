@@ -255,11 +255,13 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] Arguments of a tool call streamed as they are written. A call comes in one piece today.
 - [ ] Tools in the chat and the one-shot command, with MCP servers.
 - [ ] An endpoint for code infill.
-- [ ] The Anthropic Messages API and the OpenAI Responses API.
+- [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
+- [ ] The OpenAI Responses API.
 - [ ] Speech endpoints (transcription and text to speech), with the models above.
 - [x] Several models, loaded and unloaded on demand: `smallm serve a.gguf b.gguf`, or `smallm serve` for every one that
       is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms.
-- [ ] The Ollama API next to the OpenAI one.
+- [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for
+      downloading or making models.
 - [x] Sampling options on `serve`, as defaults for requests.
 - [ ] A built-in web page, and metrics.
 

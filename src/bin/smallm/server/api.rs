@@ -5,6 +5,7 @@
 //! | POST   | `/v1/chat/completions` | Answers a conversation.           |
 //! | POST   | `/v1/completions`      | Completes a plain text prompt.    |
 //! | POST   | `/v1/messages`         | Anthropic's API, see `anthropic.rs`. |
+//! | POST   | `/api/...`             | Ollama's API, see `ollama.rs`.    |
 //! | POST   | `/tokenize`            | Text to token ids.                |
 //! | POST   | `/detokenize`          | Token ids to text.                |
 //! | POST   | `/apply-template`      | A conversation as the model's prompt. |
@@ -43,7 +44,7 @@ pub struct Server {
     /// The embedder of an embedding or reranking model.
     pub embedder: Option<Mutex<Embedder>>,
     /// The model either of them runs.
-    model: Arc<Model>,
+    pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
     /// request can change.
     pub template: Option<Format>,
@@ -95,6 +96,11 @@ impl Server {
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
             ("POST", "/v1/messages") => self.messages(request, out),
             ("POST", "/v1/messages/count_tokens") => self.count_tokens(request, out),
+            ("POST", "/api/chat") => self.ollama_answer(request, out, Kind::Chat),
+            ("POST", "/api/generate") => self.ollama_answer(request, out, Kind::Text),
+            ("POST", "/api/embed") => self.ollama_embed(request, out, false),
+            ("POST", "/api/embeddings") => self.ollama_embed(request, out, true),
+            ("POST", "/api/show") => self.ollama_show(out),
             ("POST", "/tokenize") => self.tokens(request, out, true),
             ("POST", "/detokenize") => self.tokens(request, out, false),
             ("POST", "/apply-template") => self.apply_template(request, out),
@@ -108,6 +114,11 @@ impl Server {
                 | "/v1/completions"
                 | "/v1/messages"
                 | "/v1/messages/count_tokens"
+                | "/api/chat"
+                | "/api/generate"
+                | "/api/embed"
+                | "/api/embeddings"
+                | "/api/show"
                 | "/tokenize"
                 | "/detokenize"
                 | "/apply-template"
@@ -142,7 +153,7 @@ impl Server {
     }
 
     /// The embedder, or the error a request for one gets.
-    fn embedder(
+    pub(super) fn embedder(
         &self,
         out: &mut impl Write,
     ) -> std::io::Result<Option<std::sync::MutexGuard<'_, Embedder>>> {

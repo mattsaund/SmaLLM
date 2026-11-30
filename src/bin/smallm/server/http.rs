@@ -158,12 +158,24 @@ pub fn respond(
     stream.flush()
 }
 
-/// Starts a server-sent event stream. Events follow with [`send_event`],
-/// and the stream ends when the connection is closed.
-pub fn start_events(stream: &mut impl Write) -> io::Result<()> {
-    stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+/// Starts a response that is written as it is made, and ends when the
+/// connection is closed.
+pub fn start_stream(stream: &mut impl Write, content_type: &str) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
+    stream.flush()
+}
+
+/// Starts a stream of server-sent events, which follow with [`send_event`].
+pub fn start_events(stream: &mut impl Write) -> io::Result<()> {
+    start_stream(stream, "text/event-stream")
+}
+
+/// Sends a line of a stream.
+pub fn send_line(stream: &mut impl Write, line: &str) -> io::Result<()> {
+    writeln!(stream, "{line}")?;
     stream.flush()
 }
 

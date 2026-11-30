@@ -151,6 +151,8 @@ SmaLLM/
 │       │   ├── api.rs       the endpoints
 │       │   ├── response.rs  the responses to one
 │       │   ├── hub.rs       the models, loaded when a request wants them
+│       │   ├── anthropic.rs Anthropic's Messages API
+│       │   ├── ollama.rs    Ollama's API
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   └── slots.rs     shows, saves and loads the contexts
 │       ├── models.rs        where downloaded models live

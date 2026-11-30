@@ -1,0 +1,477 @@
+//! Ollama's API.
+//!
+//! | Method | Path              | Purpose                                  |
+//! |--------|-------------------|------------------------------------------|
+//! | POST   | `/api/chat`       | Answers a conversation.                  |
+//! | POST   | `/api/generate`   | Answers a prompt, or completes a text.   |
+//! | POST   | `/api/embed`      | Embeds texts. `/api/embeddings` for one. |
+//! | POST   | `/api/show`       | What a model is.                         |
+//! | GET    | `/api/tags`       | The models. `hub.rs` has these three.    |
+//! | GET    | `/api/ps`         | The models that are loaded.              |
+//! | GET    | `/api/version`    | The version of the program.              |
+//!
+//! Requests are rewritten in the form of OpenAI's API. Answers are lines of
+//! JSON, one for each piece, unless the request asks for a single one.
+
+use std::io::Write;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use smallm::chat::ToolCall;
+use smallm::generate::{Finish, Stats};
+use smallm::json::Json;
+use smallm::model::{Pooling, normalize};
+use smallm::request::{Job, Kind};
+
+use super::api::{Server, parse_body, run, send_json};
+use super::http::{self, Request};
+
+/// A list of members under construction.
+type Members = Vec<(String, Json)>;
+
+impl Server {
+    /// Handles `/api/chat`, and `/api/generate` with a prompt instead of
+    /// messages.
+    pub(super) fn ollama_answer(
+        &self,
+        request: &Request,
+        out: &mut impl Write,
+        kind: Kind,
+    ) -> std::io::Result<()> {
+        let start = Instant::now();
+        let read = parse_body(request).and_then(|body| {
+            let raw = kind == Kind::Text && self.completes(&body);
+            let body = translate(&body, kind, raw)?;
+            let kind = if raw { Kind::Text } else { Kind::Chat };
+            let mut job = Job::from_json(&body, kind, &self.sampler, self.seed)?;
+            // Its streams are on unless they are turned off.
+            job.stream = body.get("stream") != Some(&Json::Bool(false));
+            Ok((self.prepare(&mut job)?, job))
+        });
+        let ((pool, tokens), job) = match read {
+            Ok(read) => read,
+            Err(message) => return refuse(out, &message),
+        };
+        let mut session = pool.take(&tokens);
+        let line = |text: &str, reasoning: &str, calls: &[ToolCall], end: Members| {
+            self.ollama_line(kind, (text, reasoning), calls, end)
+        };
+        if job.stream {
+            http::start_stream(out, "application/x-ndjson")?;
+        }
+        let (mut text, mut reasoning) = (String::new(), String::new());
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let result = run(&mut session, &tokens, &job, |piece| {
+            let allowed = job.allowed_calls(piece.calls);
+            if job.stream {
+                let (text, thoughts) = match piece.reasoning {
+                    true => ("", piece.text),
+                    false => (piece.text, ""),
+                };
+                let line = line(text, thoughts, allowed, Vec::new());
+                return http::send_line(out, &line.to_text()).is_ok();
+            }
+            match piece.reasoning {
+                true => reasoning.push_str(piece.text),
+                false => text.push_str(piece.text),
+            }
+            calls.extend_from_slice(allowed);
+            true
+        });
+        let stats = match result {
+            Ok(stats) => stats,
+            Err(error) if job.stream => {
+                let error = Json::object([("error", Json::string(error.to_string()))]);
+                return http::send_line(out, &error.to_text());
+            }
+            Err(error) => return refuse(out, &error.to_string()),
+        };
+        self.log(&self.unique_id(), &stats);
+        let last = line(&text, &reasoning, &calls, ending(&stats, start.elapsed()));
+        match job.stream {
+            true => http::send_line(out, &last.to_text()),
+            false => send_json(out, 200, &last),
+        }
+    }
+
+    /// Whether a prompt is completed as it is: when the request says so, or
+    /// the model has no chat format to answer it with.
+    fn completes(&self, body: &Json) -> bool {
+        body.get("raw") == Some(&Json::Bool(true)) || self.template.is_none()
+    }
+
+    /// One line of an answer. The last one has `end`.
+    fn ollama_line(
+        &self,
+        kind: Kind,
+        (text, reasoning): (&str, &str),
+        calls: &[ToolCall],
+        end: Members,
+    ) -> Json {
+        let mut members = vec![
+            ("model".to_string(), Json::string(&self.model_id)),
+            ("created_at".to_string(), Json::String(now())),
+        ];
+        let mut thoughts = Vec::new();
+        if !reasoning.is_empty() {
+            thoughts.push(("thinking".to_string(), Json::string(reasoning)));
+        }
+        match kind {
+            Kind::Chat => {
+                let mut message = vec![
+                    ("role".to_string(), Json::string("assistant")),
+                    ("content".to_string(), Json::string(text)),
+                ];
+                message.extend(thoughts);
+                if !calls.is_empty() {
+                    let calls = calls.iter().map(|call| {
+                        let arguments = Json::parse(&call.arguments);
+                        let function = Json::object([
+                            ("name", Json::string(&call.name)),
+                            ("arguments", arguments.unwrap_or(Json::Object(Vec::new()))),
+                        ]);
+                        Json::object([("function", function)])
+                    });
+                    message.push(("tool_calls".to_string(), Json::Array(calls.collect())));
+                }
+                members.push(("message".to_string(), Json::Object(message)));
+            }
+            Kind::Text => {
+                members.push(("response".to_string(), Json::string(text)));
+                members.extend(thoughts);
+            }
+        }
+        members.push(("done".to_string(), Json::Bool(!end.is_empty())));
+        members.extend(end);
+        Json::Object(members)
+    }
+
+    /// Handles `/api/embed`, and the older `/api/embeddings` for one text.
+    pub(super) fn ollama_embed(
+        &self,
+        request: &Request,
+        out: &mut impl Write,
+        one: bool,
+    ) -> std::io::Result<()> {
+        let start = Instant::now();
+        let body = match parse_body(request) {
+            Ok(body) => body,
+            Err(message) => return refuse(out, &message),
+        };
+        let input = body.get(if one { "prompt" } else { "input" });
+        let texts: Vec<&str> = match input {
+            Some(Json::String(text)) => vec![text],
+            Some(Json::Array(items)) => items.iter().filter_map(Json::as_str).collect(),
+            _ => return refuse(out, "there is no text to embed"),
+        };
+        let Some(mut embedder) = self.embedder(out)? else {
+            return Ok(());
+        };
+        if embedder.pooling() == Pooling::Rank {
+            return refuse(out, "this is a reranking model");
+        }
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut used = 0;
+        for text in texts {
+            let tokens = embedder.tokens(text);
+            used += tokens.len();
+            let mut vector = match embedder.embed(&tokens) {
+                Ok(vector) => vector,
+                Err(error) => return refuse(out, &error.to_string()),
+            };
+            if let Some(kept) = body.get("dimensions").and_then(Json::as_usize) {
+                vector.truncate(kept.max(1));
+            }
+            normalize(&mut vector);
+            let numbers = vector.iter().map(|&value| Json::Number(value as f64));
+            vectors.push(Json::Array(numbers.collect()));
+        }
+        let answer = match one {
+            true => Json::object([("embedding", vectors.pop().unwrap_or(Json::Null))]),
+            false => Json::object([
+                ("model", Json::string(&self.model_id)),
+                ("embeddings", Json::Array(vectors)),
+                ("total_duration", nanoseconds(start.elapsed())),
+                ("load_duration", Json::Number(0.0)),
+                ("prompt_eval_count", Json::Number(used as f64)),
+            ]),
+        };
+        send_json(out, 200, &answer)
+    }
+
+    /// Handles `/api/show`.
+    pub(super) fn ollama_show(&self, out: &mut impl Write) -> std::io::Result<()> {
+        let model = &self.model;
+        let file = model.gguf();
+        let arch = file.get_str("general.architecture").unwrap_or("");
+        let mut capabilities = vec![Json::string("completion")];
+        match &self.template {
+            Some(format) => {
+                if format.can_switch_thinking() {
+                    capabilities.push(Json::string("thinking"));
+                }
+                capabilities.push(Json::string("tools"));
+            }
+            None if self.pool.is_none() => capabilities = vec![Json::string("embedding")],
+            None => {}
+        }
+        let number = |count: usize| Json::Number(count as f64);
+        let info = Json::Object(vec![
+            ("general.architecture".to_string(), Json::string(arch)),
+            (
+                "general.parameter_count".to_string(),
+                number(model.n_params() as usize),
+            ),
+            (
+                format!("{arch}.context_length"),
+                number(model.config().n_ctx_train),
+            ),
+            (
+                format!("{arch}.embedding_length"),
+                number(model.config().n_embd),
+            ),
+        ]);
+        let answer = Json::object([
+            (
+                "template",
+                Json::string(model.chat_template().unwrap_or_default()),
+            ),
+            ("details", details(arch)),
+            ("model_info", info),
+            ("capabilities", Json::Array(capabilities)),
+        ]);
+        send_json(out, 200, &answer)
+    }
+}
+
+/// What is said of every model in lists.
+fn details(family: &str) -> Json {
+    Json::object([
+        ("format", Json::string("gguf")),
+        ("family", Json::string(family)),
+    ])
+}
+
+/// A model of `/api/tags` and `/api/ps`.
+pub(super) fn entry(id: &str, bytes: u64, modified: Option<SystemTime>) -> Json {
+    let modified = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    Json::object([
+        ("name", Json::string(id)),
+        ("model", Json::string(id)),
+        (
+            "modified_at",
+            Json::String(timestamp(modified.unwrap_or_default())),
+        ),
+        ("size", Json::Number(bytes as f64)),
+        ("digest", Json::string("")),
+        ("details", details("")),
+    ])
+}
+
+/// Sends an error in Ollama's shape.
+fn refuse(out: &mut impl Write, message: &str) -> std::io::Result<()> {
+    send_json(out, 400, &Json::object([("error", Json::string(message))]))
+}
+
+fn nanoseconds(time: Duration) -> Json {
+    Json::Number(time.as_nanos() as f64)
+}
+
+/// What the last line of an answer adds.
+fn ending(stats: &Stats, total: Duration) -> Members {
+    let reason = match stats.finish {
+        Finish::Length | Finish::Context => "length",
+        _ => "stop",
+    };
+    let number = |count: usize| Json::Number(count as f64);
+    [
+        ("done_reason", Json::string(reason)),
+        ("total_duration", nanoseconds(total)),
+        ("load_duration", number(0)),
+        ("prompt_eval_count", number(stats.prompt_tokens)),
+        ("prompt_eval_duration", nanoseconds(stats.prompt_time)),
+        ("eval_count", number(stats.generated_tokens)),
+        ("eval_duration", nanoseconds(stats.generate_time)),
+    ]
+    .map(|(name, value)| (name.to_string(), value))
+    .to_vec()
+}
+
+/// The time, as RFC 3339 writes it.
+fn now() -> String {
+    timestamp(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+/// A time since 1970 as RFC 3339 writes it.
+fn timestamp(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (days, second) = (seconds / 86_400, seconds % 86_400);
+    // Days are counted from March 1st of the year 0, so that the day a leap
+    // year has more is the last of a year, and in eras of 400 years, which
+    // are all of one length.
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let (day, month) = (
+        day - (153 * month + 2) / 5 + 1,
+        if month < 10 { month + 3 } else { month - 9 },
+    );
+    let year = era * 400 + year + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        second / 3600,
+        second / 60 % 60,
+        second % 60,
+        time.subsec_millis()
+    )
+}
+
+/// A request of Ollama's form in that of OpenAI's API. One with a prompt
+/// becomes a chat, unless it is completed as it is.
+fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
+    let mut members: Members = Vec::new();
+    let mut set = |name: &str, value: Json| members.push((name.to_string(), value));
+    let message = |role: &str, content: &Json| {
+        Json::object([("role", Json::string(role)), ("content", content.clone())])
+    };
+    match (kind, body.get("prompt")) {
+        (Kind::Chat, _) => {
+            let given = body.get("messages").and_then(Json::as_array);
+            let given = given.ok_or("'messages' must be an array")?;
+            let messages = given.iter().map(translate_message);
+            set("messages", Json::Array(messages.collect::<Result<_, _>>()?));
+        }
+        (Kind::Text, Some(prompt @ Json::String(_))) if raw => set("prompt", prompt.clone()),
+        (Kind::Text, Some(prompt @ Json::String(_))) => {
+            let system = body.get("system").map(|system| message("system", system));
+            let messages = system.into_iter().chain([message("user", prompt)]);
+            set("messages", Json::Array(messages.collect()));
+        }
+        _ => return Err("'prompt' must be a string".to_string()),
+    }
+    if body
+        .get("images")
+        .is_some_and(|images| images.as_array().is_some_and(|list| !list.is_empty()))
+    {
+        return Err("images are not supported".to_string());
+    }
+    for name in ["tools", "stream"] {
+        if let Some(value) = body.get(name) {
+            set(name, value.clone());
+        }
+    }
+    match body.get("format") {
+        Some(Json::String(name)) if name == "json" => {
+            let format = Json::object([("type", Json::string("json_object"))]);
+            set("response_format", format);
+        }
+        Some(schema @ Json::Object(_)) => set("json_schema", schema.clone()),
+        _ => {}
+    }
+    match body.get("think") {
+        Some(on @ Json::Bool(_)) => {
+            let arguments = Json::object([("enable_thinking", on.clone())]);
+            set("chat_template_kwargs", arguments);
+        }
+        Some(level @ Json::String(_)) => set("reasoning_effort", level.clone()),
+        _ => {}
+    }
+    if let Some(Json::Object(options)) = body.get("options") {
+        for (name, value) in options {
+            let theirs = match name.as_str() {
+                // Below zero stands for no limit.
+                "num_predict" if value.as_usize().is_none() => continue,
+                "num_predict" => "max_tokens",
+                same => same,
+            };
+            set(theirs, value.clone());
+        }
+    }
+    Ok(Json::Object(members))
+}
+
+/// A message of Ollama's form in OpenAI's. They differ in the calls' shape
+/// and a few names.
+fn translate_message(message: &Json) -> Result<Json, String> {
+    let Json::Object(given) = message else {
+        return Err("a message is an object".to_string());
+    };
+    let mut members: Members = Vec::new();
+    for (name, value) in given {
+        let (name, value) = match name.as_str() {
+            "thinking" => ("reasoning_content", value.clone()),
+            "tool_name" => ("name", value.clone()),
+            "images" if value.as_array().is_some_and(|list| !list.is_empty()) => {
+                return Err("images are not supported".to_string());
+            }
+            same => (same, value.clone()),
+        };
+        members.push((name.to_string(), value));
+    }
+    Ok(Json::Object(members))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_written_as_rfc_3339_does() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400, "2000-02-29T00:00:00.000Z"),
+            (951_868_800, "2000-03-01T00:00:00.000Z"),
+            (1_735_689_599, "2024-12-31T23:59:59.000Z"),
+            (1_796_021_961, "2026-11-30T06:59:21.000Z"),
+            (4_107_542_400, "2100-03-01T00:00:00.000Z"),
+        ] {
+            assert_eq!(timestamp(Duration::from_secs(seconds)), expected);
+        }
+        assert!(timestamp(Duration::from_millis(1_005)).ends_with("01.005Z"));
+    }
+
+    fn translated(body: &str, kind: Kind, raw: bool) -> Result<String, String> {
+        translate(&Json::parse(body).unwrap(), kind, raw).map(|body| body.to_text())
+    }
+
+    #[test]
+    fn requests_are_rewritten() {
+        let chat = r#"{"model": "m", "messages": [
+              {"role": "user", "content": "Weather?"},
+              {"role": "assistant", "content": "", "thinking": "Hm.",
+               "tool_calls": [{"function": {"name": "f", "arguments": {"x": 1}}}]},
+              {"role": "tool", "content": "Rain", "tool_name": "f"}],
+            "stream": false, "format": {"type": "array"}, "think": false,
+            "options": {"num_predict": 50, "temperature": 0, "stop": ["X"], "num_ctx": 4096}}"#;
+        let expected = r#"{"messages":[{"role":"user","content":"Weather?"},{"role":"assistant","content":"","reasoning_content":"Hm.","tool_calls":[{"function":{"name":"f","arguments":{"x":1}}}]},{"role":"tool","content":"Rain","name":"f"}],"stream":false,"json_schema":{"type":"array"},"chat_template_kwargs":{"enable_thinking":false},"max_tokens":50,"temperature":0,"stop":["X"],"num_ctx":4096}"#;
+        assert_eq!(translated(chat, Kind::Chat, false).unwrap(), expected);
+        let body = Json::parse(expected).unwrap();
+        let defaults = smallm::SamplerConfig::default();
+        let job = Job::from_json(&body, Kind::Chat, &defaults, None).unwrap();
+        assert_eq!(job.options.max_tokens, 50);
+        assert_eq!(job.options.stop, ["X"]);
+
+        let prompt = r#"{"prompt": "Hi", "system": "Be brief.", "format": "json",
+                         "options": {"num_predict": -1}}"#;
+        assert_eq!(
+            translated(prompt, Kind::Text, false).unwrap(),
+            r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}],"response_format":{"type":"json_object"}}"#
+        );
+        assert_eq!(
+            translated(r#"{"prompt": "Once"}"#, Kind::Text, true).unwrap(),
+            r#"{"prompt":"Once"}"#
+        );
+        for bad in [
+            r#"{"prompt": "x", "images": ["abc"]}"#,
+            r#"{"system": "x"}"#,
+        ] {
+            assert!(translated(bad, Kind::Text, false).is_err(), "{bad}");
+        }
+        assert!(translated(r#"{"prompt": "x"}"#, Kind::Chat, false).is_err());
+    }
+}
