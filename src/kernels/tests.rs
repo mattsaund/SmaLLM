@@ -619,6 +619,40 @@ fn four_vector_tiles_match_one_vector_tiles_exactly() {
     }
 }
 
+/// A row kernel for four vectors must give exactly what four single calls
+/// give, so that a token's results never depend on what it is computed with.
+#[test]
+fn four_vector_rows_match_one_vector_rows_exactly() {
+    let mut rng = Rng(31);
+    for kernels in available() {
+        for ty in QUANT_TYPES {
+            let Some(dot4) = kernels.row_dot4(ty) else {
+                continue;
+            };
+            let group = group_of(ty);
+            for blocks in [1, 2, 5] {
+                let n = blocks * ty.block_len().max(group);
+                let row = random_weights(&mut rng, ty, n, 3.2);
+                let acts: Vec<Acts> = (0..4)
+                    .map(|_| Acts::new(kernels, &rng.floats(n, -2.0, 2.0), group))
+                    .collect();
+                let single = [0, 1, 2, 3].map(|k| row_dot(kernels, ty, &row, n, &acts[k]));
+                let refs = [0, 1, 2, 3].map(|k| acts[k].as_ref());
+                // SAFETY: the row holds `n` weights, and each of the four
+                // vectors `n` activations.
+                let four = unsafe { dot4(row.as_ptr(), n, &refs) };
+                assert_eq!(
+                    four.map(f32::to_bits),
+                    single.map(f32::to_bits),
+                    "{} {}",
+                    kernels.name,
+                    ty.name()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn every_backend_fills_tiles_like_the_portable_fill() {
     let mut rng = Rng(23);

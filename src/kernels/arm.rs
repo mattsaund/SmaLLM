@@ -21,18 +21,26 @@ use std::arch::aarch64::*;
 use std::arch::asm;
 
 use super::scalar;
-use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4};
+use super::{ActRef, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::low;
 use crate::tensor::quant::{self, Tile};
 
 /// Kernels for every AArch64 CPU.
-pub static KERNELS: Kernels = kernels("neon", row_quant_widening, dot_rows_q8, tile_dot, None);
+pub static KERNELS: Kernels = kernels(
+    "neon",
+    row_quant_widening,
+    |_| None,
+    dot_rows_q8,
+    tile_dot,
+    None,
+);
 
 /// Kernels for CPUs with the dot product extension.
 pub static KERNELS_DOTPROD: Kernels = kernels(
     "neon+dotprod",
     row_quant_sdot,
+    row_quant4,
     dot_rows_q8_sdot,
     tile_dot_sdot,
     Some(tile_dot4_sdot),
@@ -43,6 +51,7 @@ pub static KERNELS_DOTPROD: Kernels = kernels(
 const fn kernels(
     name: &'static str,
     row_quant: fn(TensorType) -> DotQuant,
+    row_quant4: fn(TensorType) -> Option<DotQuant4>,
     dot_rows_q8: RowsQ8Fn,
     tile_dot: TileDot,
     tile_dot4: Option<TileDot4>,
@@ -70,6 +79,7 @@ const fn kernels(
         row_f16,
         row_bf16,
         row_quant,
+        row_quant4,
         tile_rows: 4,
         // `sdot` multiplies signed bytes, so zero points come off the
         // weights at fill time instead of costing an offset pass.
@@ -2087,51 +2097,53 @@ unsafe fn k4_minimum_term(minimums: &[i32; 8], sums: *const i16) -> i32 {
 /// `weight = d * scale * nibble - dmin * minimum`.
 #[inline(always)]
 unsafe fn q4_k_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { q4_k_rows::<D, 1>(row, n, &[act])[0] }
+}
+
+/// [`q4_k_row`] for `V` vectors, which share the unpacked weights. Each takes
+/// the same operations for any `V`.
+#[inline(always)]
+unsafe fn q4_k_rows<D: ByteDot, const V: usize>(
+    row: *const u8,
+    n: usize,
+    acts: &[ActRef; V],
+) -> [f32; V] {
     const BLOCK_BYTES: usize = 144;
-    let mut total = 0.0f32;
+    let mut total = [0.0f32; V];
     // SAFETY: the caller guarantees `row` holds `n / 256` super-blocks and
-    // `act` describes `n` quantized activations.
+    // each of `acts` describes `n` quantized activations.
     unsafe {
         let low_nibble = vdupq_n_u8(0x0f);
         for sb in 0..n / 256 {
             let p = row.add(sb * BLOCK_BYTES);
-            let acts = act.q.add(sb * 256);
-            let act_scale = *act.scale.add(sb);
-            let d = half(p) * act_scale;
-            let dmin = half(p.add(2)) * act_scale;
             let (scales, minimums) = k4_scales(p.add(4));
-            let minimum_term = k4_minimum_term(&minimums, act.sums.add(sb * 16));
-
-            let mut sum = vdupq_n_s32(0);
+            let mut sum = [vdupq_n_s32(0); V];
             for pair in 0..4 {
                 // 32 bytes hold two sub-blocks: low nibbles, then high nibbles.
                 let bits0 = vld1q_u8(p.add(16 + pair * 32));
                 let bits1 = vld1q_u8(p.add(16 + pair * 32 + 16));
-                let a = acts.add(pair * 64);
-                let low = D::add_products(
-                    vdupq_n_s32(0),
-                    vreinterpretq_s8_u8(vandq_u8(bits0, low_nibble)),
-                    vld1q_s8(a),
-                );
-                let low = D::add_products(
-                    low,
-                    vreinterpretq_s8_u8(vandq_u8(bits1, low_nibble)),
-                    vld1q_s8(a.add(16)),
-                );
-                let high = D::add_products(
-                    vdupq_n_s32(0),
-                    vreinterpretq_s8_u8(vshrq_n_u8::<4>(bits0)),
-                    vld1q_s8(a.add(32)),
-                );
-                let high = D::add_products(
-                    high,
-                    vreinterpretq_s8_u8(vshrq_n_u8::<4>(bits1)),
-                    vld1q_s8(a.add(48)),
-                );
-                sum = vmlaq_n_s32(sum, low, scales[pair * 2]);
-                sum = vmlaq_n_s32(sum, high, scales[pair * 2 + 1]);
+                let low0 = vreinterpretq_s8_u8(vandq_u8(bits0, low_nibble));
+                let low1 = vreinterpretq_s8_u8(vandq_u8(bits1, low_nibble));
+                let high0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(bits0));
+                let high1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(bits1));
+                for v in 0..V {
+                    let a = acts[v].q.add(sb * 256 + pair * 64);
+                    let low = D::add_products(vdupq_n_s32(0), low0, vld1q_s8(a));
+                    let low = D::add_products(low, low1, vld1q_s8(a.add(16)));
+                    let high = D::add_products(vdupq_n_s32(0), high0, vld1q_s8(a.add(32)));
+                    let high = D::add_products(high, high1, vld1q_s8(a.add(48)));
+                    sum[v] = vmlaq_n_s32(sum[v], low, scales[pair * 2]);
+                    sum[v] = vmlaq_n_s32(sum[v], high, scales[pair * 2 + 1]);
+                }
             }
-            total += d * vaddvq_s32(sum) as f32 - dmin * minimum_term as f32;
+            let (d, dmin) = (half(p), half(p.add(2)));
+            for v in 0..V {
+                let act_scale = *acts[v].scale.add(sb);
+                let (d, dmin) = (d * act_scale, dmin * act_scale);
+                let minimum_term = k4_minimum_term(&minimums, acts[v].sums.add(sb * 16));
+                total[v] += d * vaddvq_s32(sum[v]) as f32 - dmin * minimum_term as f32;
+            }
         }
     }
     total
@@ -2209,27 +2221,39 @@ unsafe fn q5_k_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
 /// as `32 * scale * sum(acts)`, which costs less than adjusting every byte.
 #[inline(always)]
 unsafe fn q6_k_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { q6_k_rows::<D, 1>(row, n, &[act])[0] }
+}
+
+/// [`q6_k_row`] for `V` vectors, as [`q4_k_rows`].
+#[inline(always)]
+unsafe fn q6_k_rows<D: ByteDot, const V: usize>(
+    row: *const u8,
+    n: usize,
+    acts: &[ActRef; V],
+) -> [f32; V] {
     const BLOCK_BYTES: usize = 210;
-    let mut total = 0.0f32;
-    // SAFETY: as in `q4_k_row`.
+    let mut total = [0.0f32; V];
+    // SAFETY: as in `q4_k_rows`.
     unsafe {
         let two_bits = vdupq_n_u8(3);
         for sb in 0..n / 256 {
             let p = row.add(sb * BLOCK_BYTES);
-            let acts = act.q.add(sb * 256);
-            let d = half(p.add(208)) * *act.scale.add(sb);
 
             // The sum over sub-blocks of scale * sum(acts), for the bias.
             let scale_bytes = vld1q_s8(p.add(192) as *const i8);
             let scales_low = vmovl_s8(vget_low_s8(scale_bytes));
             let scales_high = vmovl_high_s8(scale_bytes);
-            let sums_low = vld1q_s16(act.sums.add(sb * 16));
-            let sums_high = vld1q_s16(act.sums.add(sb * 16 + 8));
-            let mut bias = vmull_s16(vget_low_s16(scales_low), vget_low_s16(sums_low));
-            bias = vmlal_high_s16(bias, scales_low, sums_low);
-            bias = vmlal_s16(bias, vget_low_s16(scales_high), vget_low_s16(sums_high));
-            bias = vmlal_high_s16(bias, scales_high, sums_high);
-            let mut sum = vnegq_s32(vshlq_n_s32::<5>(bias));
+            let mut sum = [vdupq_n_s32(0); V];
+            for v in 0..V {
+                let sums_low = vld1q_s16(acts[v].sums.add(sb * 16));
+                let sums_high = vld1q_s16(acts[v].sums.add(sb * 16 + 8));
+                let mut bias = vmull_s16(vget_low_s16(scales_low), vget_low_s16(sums_low));
+                bias = vmlal_high_s16(bias, scales_low, sums_low);
+                bias = vmlal_s16(bias, vget_low_s16(scales_high), vget_low_s16(sums_high));
+                bias = vmlal_high_s16(bias, scales_high, sums_high);
+                sum[v] = vnegq_s32(vshlq_n_s32::<5>(bias));
+            }
 
             // The sub-block scales as 32-bit lanes, in the order the loop
             // below sums its sub-blocks: one register for each half and
@@ -2263,20 +2287,54 @@ unsafe fn q6_k_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
                     // into one register, one sub-block per lane, and scaled
                     // with one multiply-add, which keeps the chain through
                     // `sum` four long instead of sixteen.
-                    let sums = [0, 1, 2, 3].map(|run| {
-                        let sub = half_index * 8 + run * 2 + side;
-                        let value = vreinterpretq_s8_u8(values[run]);
-                        D::add_products(vdupq_n_s32(0), value, vld1q_s8(acts.add(sub * 16)))
-                    });
-                    let totals =
-                        vpaddq_s32(vpaddq_s32(sums[0], sums[1]), vpaddq_s32(sums[2], sums[3]));
-                    sum = vmlaq_s32(sum, totals, scales);
+                    let at = sb * 256 + half_index * 128 + side * 16;
+                    for v in 0..V {
+                        let a = acts[v].q.add(at);
+                        macro_rules! run {
+                            ($run:literal) => {
+                                D::add_products(
+                                    vdupq_n_s32(0),
+                                    vreinterpretq_s8_u8(values[$run]),
+                                    vld1q_s8(a.add($run * 32)),
+                                )
+                            };
+                        }
+                        let first = vpaddq_s32(run!(0), run!(1));
+                        let second = vpaddq_s32(run!(2), run!(3));
+                        sum[v] = vmlaq_s32(sum[v], vpaddq_s32(first, second), scales);
+                    }
                 }
             }
-            total += d * vaddvq_s32(sum) as f32;
+            let d = half(p.add(208));
+            for v in 0..V {
+                total[v] += d * *acts[v].scale.add(sb) * vaddvq_s32(sum[v]) as f32;
+            }
         }
     }
     total
+}
+
+/// The row kernels for four vectors. See [`DotQuant4`](super::DotQuant4).
+fn row_quant4(ty: TensorType) -> Option<DotQuant4> {
+    match ty {
+        TensorType::Q4K => Some(row4_q4_k),
+        TensorType::Q6K => Some(row4_q6_k),
+        _ => None,
+    }
+}
+
+/// [`q4_k_rows`] for four vectors.
+#[target_feature(enable = "dotprod")]
+unsafe fn row4_q4_k(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+    // SAFETY: forwarded contract.
+    unsafe { q4_k_rows::<Sdot, 4>(row, n, acts) }
+}
+
+/// [`q6_k_rows`] for four vectors.
+#[target_feature(enable = "dotprod")]
+unsafe fn row4_q6_k(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+    // SAFETY: forwarded contract.
+    unsafe { q6_k_rows::<Sdot, 4>(row, n, acts) }
 }
 
 /// The eight 6-bit scales of the IQ4_XS super-block at `p`, less 32, one

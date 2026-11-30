@@ -20,7 +20,7 @@ use std::arch::x86_64::*;
 use std::slice;
 
 use super::scalar;
-use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
+use super::{ActRef, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::low;
@@ -58,6 +58,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         row_f16,
         row_bf16,
         row_quant,
+        row_quant4,
         tile_rows: 8,
         signed_tiles: false,
         tile_dot,
@@ -2252,44 +2253,59 @@ unsafe fn k4_minimum_term(minimums: __m128i, sums: *const i16) -> __m128i {
 /// `weight = d * scale * nibble - dmin * minimum`.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn row_q4_k(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { q4_k_rows(row, n, &[act])[0] }
+}
+
+/// [`row_q4_k`] for `V` vectors, which share the unpacked weights. Each takes
+/// the same operations for any `V`.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn q4_k_rows<const V: usize>(row: *const u8, n: usize, acts: &[ActRef; V]) -> [f32; V] {
     const BLOCK_BYTES: usize = 144;
     let low_nibble = _mm256_set1_epi8(0x0f);
-    let mut acc = _mm256_setzero_ps();
-    let mut acc_min = _mm_setzero_ps();
+    let mut acc = [_mm256_setzero_ps(); V];
+    let mut acc_min = [_mm_setzero_ps(); V];
+    let mut out = [0.0; V];
     // SAFETY: the caller guarantees `row` holds `n / 256` super-blocks and
-    // `act` describes `n` quantized activations.
+    // each of `acts` describes `n` quantized activations.
     unsafe {
         for sb in 0..n / 256 {
             let p = row.add(sb * BLOCK_BYTES);
-            let acts = act.q.add(sb * 256);
-            let act_scale = broadcast(act.scale.add(sb));
-            let d = _mm256_mul_ps(half(p), act_scale);
-            let dmin = _mm256_castps256_ps128(_mm256_mul_ps(half(p.add(2)), act_scale));
-
             let k4 = k4_scales(p.add(4));
-            let minimum_term = k4_minimum_term(k4.minimums, act.sums.add(sb * 16));
-            acc_min = _mm_fnmadd_ps(dmin, _mm_cvtepi32_ps(minimum_term), acc_min);
-
-            let mut sum = _mm256_setzero_si256();
+            let mut sum = [_mm256_setzero_si256(); V];
             for pair in 0..4 {
                 // 32 bytes hold two sub-blocks: low nibbles, then high nibbles.
                 let bits = _mm256_loadu_si256(p.add(16 + pair * 32) as *const __m256i);
                 let low = _mm256_and_si256(bits, low_nibble);
                 let high = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), low_nibble);
-                let acts_low = _mm256_loadu_si256(acts.add(pair * 64) as *const __m256i);
-                let acts_high = _mm256_loadu_si256(acts.add(pair * 64 + 32) as *const __m256i);
                 let scale_low = _mm256_shuffle_epi8(k4.scales, mask(&SPREAD_SCALE_32[pair * 2]));
                 let scale_high =
                     _mm256_shuffle_epi8(k4.scales, mask(&SPREAD_SCALE_32[pair * 2 + 1]));
-                let term_low = _mm256_madd_epi16(_mm256_maddubs_epi16(low, acts_low), scale_low);
-                let term_high =
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(high, acts_high), scale_high);
-                sum = _mm256_add_epi32(sum, _mm256_add_epi32(term_low, term_high));
+                for v in 0..V {
+                    let acts = acts[v].q.add(sb * 256 + pair * 64) as *const __m256i;
+                    let pairs_low = _mm256_maddubs_epi16(low, _mm256_loadu_si256(acts));
+                    let pairs_high = _mm256_maddubs_epi16(high, _mm256_loadu_si256(acts.add(1)));
+                    let term_low = _mm256_madd_epi16(pairs_low, scale_low);
+                    let term_high = _mm256_madd_epi16(pairs_high, scale_high);
+                    sum[v] = _mm256_add_epi32(sum[v], _mm256_add_epi32(term_low, term_high));
+                }
             }
-            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sum), acc);
+            let (d, dmin) = (half(p), half(p.add(2)));
+            for v in 0..V {
+                let act_scale = broadcast(acts[v].scale.add(sb));
+                let dmin = _mm256_castps256_ps128(_mm256_mul_ps(dmin, act_scale));
+                let minimum_term = k4_minimum_term(k4.minimums, acts[v].sums.add(sb * 16));
+                acc_min[v] = _mm_fnmadd_ps(dmin, _mm_cvtepi32_ps(minimum_term), acc_min[v]);
+                let d = _mm256_mul_ps(d, act_scale);
+                acc[v] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sum[v]), acc[v]);
+            }
         }
-        hsum(acc) + hsum(_mm256_zextps128_ps256(acc_min))
+        for v in 0..V {
+            out[v] = hsum(acc[v]) + hsum(_mm256_zextps128_ps256(acc_min[v]));
+        }
     }
+    out
 }
 
 /// Q5_K: 176-byte super-blocks. Like Q4_K with a fifth bit per weight,
@@ -2353,22 +2369,29 @@ unsafe fn row_q5_k(row: *const u8, n: usize, act: ActRef) -> f32 {
 /// directly. The `- 32` is applied afterwards as `32 * scale * sum(acts)`.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn row_q6_k(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { q6_k_rows(row, n, &[act])[0] }
+}
+
+/// [`row_q6_k`] for `V` vectors, as [`q4_k_rows`].
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn q6_k_rows<const V: usize>(row: *const u8, n: usize, acts: &[ActRef; V]) -> [f32; V] {
     const BLOCK_BYTES: usize = 210;
     let low_nibble = _mm256_set1_epi8(0x0f);
     let two_bits = _mm256_set1_epi8(3);
-    let mut acc = _mm256_setzero_ps();
-    // SAFETY: as in `row_q4_k`.
+    let mut acc = [_mm256_setzero_ps(); V];
+    // SAFETY: as in `q4_k_rows`.
     unsafe {
         for sb in 0..n / 256 {
             let p = row.add(sb * BLOCK_BYTES);
-            let acts = act.q.add(sb * 256);
-            let d = _mm256_mul_ps(half(p.add(208)), broadcast(act.scale.add(sb)));
-
             let scales = _mm256_cvtepi8_epi16(_mm_loadu_si128(p.add(192) as *const __m128i));
-            let sums = _mm256_loadu_si256(act.sums.add(sb * 16) as *const __m256i);
-            let bias = _mm256_slli_epi32::<5>(_mm256_madd_epi16(scales, sums));
-            let mut sum = _mm256_sub_epi32(_mm256_setzero_si256(), bias);
-
+            let mut sum = [_mm256_setzero_si256(); V];
+            for v in 0..V {
+                let sums = _mm256_loadu_si256(acts[v].sums.add(sb * 16) as *const __m256i);
+                let bias = _mm256_slli_epi32::<5>(_mm256_madd_epi16(scales, sums));
+                sum[v] = _mm256_sub_epi32(_mm256_setzero_si256(), bias);
+            }
             for half_index in 0..2 {
                 // The eight scales of this half, repeated in both halves of
                 // the register so the shuffles can reach them.
@@ -2409,17 +2432,50 @@ unsafe fn row_q6_k(row: *const u8, n: usize, act: ActRef) -> f32 {
                     ),
                 ];
                 for (run, value) in values.into_iter().enumerate() {
-                    let run_acts =
-                        _mm256_loadu_si256(acts.add(half_index * 128 + run * 32) as *const __m256i);
                     let run_scales = _mm256_shuffle_epi8(half_scales, mask(&SPREAD_SCALE_16[run]));
-                    let term = _mm256_madd_epi16(_mm256_maddubs_epi16(value, run_acts), run_scales);
-                    sum = _mm256_add_epi32(sum, term);
+                    let at = sb * 256 + half_index * 128 + run * 32;
+                    for v in 0..V {
+                        let run_acts = _mm256_loadu_si256(acts[v].q.add(at) as *const __m256i);
+                        let pairs = _mm256_maddubs_epi16(value, run_acts);
+                        sum[v] = _mm256_add_epi32(sum[v], _mm256_madd_epi16(pairs, run_scales));
+                    }
                 }
             }
-            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sum), acc);
+            let d = half(p.add(208));
+            for v in 0..V {
+                let d = _mm256_mul_ps(d, broadcast(acts[v].scale.add(sb)));
+                acc[v] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sum[v]), acc[v]);
+            }
         }
-        hsum(acc)
+        let mut out = [0.0; V];
+        for v in 0..V {
+            out[v] = hsum(acc[v]);
+        }
+        out
     }
+}
+
+/// The row kernels for four vectors. See [`DotQuant4`](super::DotQuant4).
+fn row_quant4(ty: TensorType) -> Option<DotQuant4> {
+    match ty {
+        TensorType::Q4K => Some(row4_q4_k),
+        TensorType::Q6K => Some(row4_q6_k),
+        _ => None,
+    }
+}
+
+/// [`q4_k_rows`] for four vectors.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row4_q4_k(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+    // SAFETY: forwarded contract.
+    unsafe { q4_k_rows(row, n, acts) }
+}
+
+/// [`q6_k_rows`] for four vectors.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row4_q6_k(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+    // SAFETY: forwarded contract.
+    unsafe { q6_k_rows(row, n, acts) }
 }
 
 /// Row kernel for IQ4_XS: super-blocks of eight runs of 32, each laid out

@@ -25,7 +25,7 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use crate::gguf::Mapping;
-use crate::kernels::{self, ActRef, Kernels, RowDot};
+use crate::kernels::{self, ActRef, DotQuant4, Kernels, RowDot};
 use crate::tensor::quant::{self, Tile};
 use crate::tensor::{Family, TensorType};
 use crate::threads::ThreadPool;
@@ -295,6 +295,8 @@ impl ActScratch {
 #[derive(Clone, Copy)]
 struct Plan {
     dot: RowDot,
+    /// The kernel for four vectors at once, if there is one.
+    dot4: Option<DotQuant4>,
     ty: TensorType,
     family: Family,
     /// True when the rows take the tile route.
@@ -459,8 +461,25 @@ impl Job<'_> {
                 // receive buffers of the sizes their contracts require.
                 unsafe {
                     let weights = plan.data.add(row * plan.row_bytes);
-                    let inputs = plan.first_vector..plan.first_vector + plan.vectors;
-                    for (slot, index) in inputs.enumerate() {
+                    // Four vectors at a time where a kernel unpacks the row
+                    // once for them. It gives what four single calls would.
+                    let mut first = 0;
+                    if let Some(dot4) = plan.dot4 {
+                        let acts = self.acts(plan.family);
+                        let group = plan.family.group();
+                        while first + 4 <= plan.vectors {
+                            let index = plan.first_vector + first;
+                            let act = |k: usize| acts.act(index + k, self.cols, group);
+                            let four = [act(0), act(1), act(2), act(3)];
+                            let values = dot4(weights, self.cols, &four);
+                            for (k, value) in values.into_iter().enumerate() {
+                                *plan.out.add((first + k) * plan.rows + row) = value;
+                            }
+                            first += 4;
+                        }
+                    }
+                    let inputs = plan.first_vector + first..plan.first_vector + plan.vectors;
+                    for (slot, index) in (first..).zip(inputs) {
                         let value = match plan.dot {
                             RowDot::Float(dot) => {
                                 dot(weights, self.x.add(index * self.cols), self.cols)
@@ -568,6 +587,7 @@ impl Engine<'_> {
             assert!(offset + target.linear.rows * matrix.row_bytes <= self.map.len());
             *plan = Some(Plan {
                 dot: self.kernels.row_dot(matrix.ty),
+                dot4: self.kernels.row_dot4(matrix.ty).filter(|_| !exact),
                 ty: matrix.ty,
                 family: matrix.ty.family(),
                 tiled: tiles(target),
