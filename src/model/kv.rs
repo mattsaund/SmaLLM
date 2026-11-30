@@ -7,6 +7,8 @@
 //! - The context window has no built-in maximum. It ends where memory does.
 //! - Nothing is reserved up front, which matters on systems that refuse to
 //!   overcommit memory and on 32-bit address spaces.
+//! - Caches that begin with the same tokens can share the chunks of them. A
+//!   chunk is copied when one of them writes to it.
 //!
 //! Layers can differ in their number of heads and head width, and a layer
 //! without a cache of its own, such as a convolution block, takes no space.
@@ -20,6 +22,7 @@
 //! memory once more, and cost a little accuracy.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
@@ -70,6 +73,7 @@ impl CacheType {
 }
 
 /// One chunk of keys or values, in the cache's type.
+#[derive(Clone)]
 enum Chunk {
     F32(Box<[f32]>),
     F16(Box<[u16]>),
@@ -111,15 +115,12 @@ impl Chunk {
 
     /// Gives back the chunk's memory. What it held is gone, and it holds
     /// nothing until [`Chunk::ensure`] makes room again.
-    fn free(&mut self) {
-        match self {
-            Chunk::F32(values) => *values = Box::default(),
-            Chunk::F16(values) => *values = Box::default(),
-            Chunk::Q8 { values, scales, .. } => {
-                *values = Box::default();
-                *scales = Box::default();
-            }
-        }
+    fn free(chunk: &mut Arc<Chunk>) {
+        let empty = match **chunk {
+            Chunk::Q8 { dim, rotated, .. } => Chunk::new(CacheType::Q8, 0, dim, rotated),
+            _ => Chunk::new(chunk.ty(), 0, 0, false),
+        };
+        *chunk = Arc::new(empty);
     }
 
     /// Makes room for `rows` rows of `dim` elements if the chunk was freed.
@@ -253,8 +254,8 @@ fn groups(range: &Range<usize>, dim: usize) -> Range<usize> {
 /// Attention reads one head at a time, so it walks a plain sequential run.
 #[derive(Default)]
 struct HeadCache {
-    keys: Vec<Chunk>,
-    values: Vec<Chunk>,
+    keys: Vec<Arc<Chunk>>,
+    values: Vec<Arc<Chunk>>,
 }
 
 /// Where one layer's heads are in the cache.
@@ -350,7 +351,7 @@ impl KvCache {
         self.heads
             .iter()
             .flat_map(|head| head.keys.iter().chain(&head.values))
-            .map(Chunk::bytes)
+            .map(|chunk| chunk.bytes())
             .sum()
     }
 
@@ -361,9 +362,9 @@ impl KvCache {
         for (head, (&dim, &value_dim)) in self.heads.iter_mut().zip(dims) {
             while head.keys.len() < chunks {
                 let keys = Chunk::new(self.ty, CHUNK_POSITIONS, dim, rotates(value_dim));
-                head.keys.push(keys);
+                head.keys.push(Arc::new(keys));
                 let values = Chunk::new(self.ty, CHUNK_POSITIONS, value_dim, false);
-                head.values.push(values);
+                head.values.push(Arc::new(values));
             }
         }
     }
@@ -407,6 +408,31 @@ impl KvCache {
         }
     }
 
+    /// The first `len` positions as a cache of their own, whose memory the
+    /// two share until one of them writes to it. `None` when a layer has a
+    /// window, since what the window leaves behind could then not be freed.
+    pub fn start(&self, len: usize) -> Option<KvCache> {
+        if len > self.len || self.windows.iter().any(|&window| window > 0) {
+            return None;
+        }
+        let chunks = len.div_ceil(CHUNK_POSITIONS);
+        let heads = self.heads.iter().map(|head| HeadCache {
+            keys: head.keys[..chunks].to_vec(),
+            values: head.values[..chunks].to_vec(),
+        });
+        Some(KvCache {
+            layers: self.layers.clone(),
+            heads: heads.collect(),
+            head_dims: self.head_dims.clone(),
+            value_dims: self.value_dims.clone(),
+            len,
+            windows: self.windows.clone(),
+            valid: self.valid.clone(),
+            ty: self.ty,
+            kernels: self.kernels,
+        })
+    }
+
     /// Forgets everything, and frees every chunk.
     pub fn clear(&mut self) {
         self.len = 0;
@@ -433,8 +459,8 @@ impl KvCache {
             let shape = self.layers[layer];
             for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
                 for chunk in first..limit.min(head.keys.len()) {
-                    head.keys[chunk].free();
-                    head.values[chunk].free();
+                    Chunk::free(&mut head.keys[chunk]);
+                    Chunk::free(&mut head.values[chunk]);
                 }
             }
             if limit > first {
@@ -526,17 +552,17 @@ impl KvCache {
                 let chunks = len.div_ceil(CHUNK_POSITIONS);
                 let (dim, value_dim) = (shape.head_dim, shape.value_dim);
                 let ty = self.ty;
+                let empty = |dim, rotated| Arc::new(Chunk::new(ty, 0, dim, rotated));
                 head.keys
-                    .resize_with(chunks, || Chunk::new(ty, 0, dim, rotates(value_dim)));
-                head.values
-                    .resize_with(chunks, || Chunk::new(ty, 0, value_dim, false));
+                    .resize_with(chunks, || empty(dim, rotates(value_dim)));
+                head.values.resize_with(chunks, || empty(value_dim, false));
                 for range in &held {
                     for (chunk, rows) in chunk_rows(range.clone()) {
                         let scaled = |dim: usize| rows.start * dim..rows.end * dim;
-                        let keys = &mut head.keys[chunk];
+                        let keys = Arc::make_mut(&mut head.keys[chunk]);
                         keys.ensure(CHUNK_POSITIONS, shape.head_dim);
                         keys.restore(scaled(shape.head_dim), input)?;
-                        let values = &mut head.values[chunk];
+                        let values = Arc::make_mut(&mut head.values[chunk]);
                         values.ensure(CHUNK_POSITIONS, shape.value_dim);
                         values.restore(scaled(shape.value_dim), input)?;
                     }
@@ -554,8 +580,8 @@ impl KvCache {
             .zip(self.head_dims.iter().zip(&self.value_dims))
         {
             if let (Some(keys), Some(values)) = (head.keys.last_mut(), head.values.last_mut()) {
-                keys.ensure(CHUNK_POSITIONS, dim);
-                values.ensure(CHUNK_POSITIONS, value_dim);
+                Arc::make_mut(keys).ensure(CHUNK_POSITIONS, dim);
+                Arc::make_mut(values).ensure(CHUNK_POSITIONS, value_dim);
             }
         }
         Ok(())
@@ -616,13 +642,15 @@ impl KvCache {
                         fix_key(layer, &mut row);
                         // A layer with a window may have freed the chunk the
                         // row moves to.
-                        head.keys[target].ensure(CHUNK_POSITIONS, dim);
-                        head.keys[target].put(place, &row, kernels);
+                        let keys = Arc::make_mut(&mut head.keys[target]);
+                        keys.ensure(CHUNK_POSITIONS, dim);
+                        keys.put(place, &row, kernels);
                         let ((source, start), (target, place)) =
                             (at(from, value_dim), at(from - discard, value_dim));
                         head.values[source].get(start, &mut value_row);
-                        head.values[target].ensure(CHUNK_POSITIONS, value_dim);
-                        head.values[target].put(place, &value_row, kernels);
+                        let values = Arc::make_mut(&mut head.values[target]);
+                        values.ensure(CHUNK_POSITIONS, value_dim);
+                        values.put(place, &value_row, kernels);
                     }
                 }
             }
@@ -646,8 +674,10 @@ impl KvCache {
         let kernels = self.kernels;
         let heads = &mut self.heads[shape.first..shape.first + shape.n_heads];
         for (index, head) in heads.iter_mut().enumerate() {
-            head.keys[chunk].put(start, &key[index * dim..][..dim], kernels);
-            head.values[chunk].put(
+            let keys = Arc::make_mut(&mut head.keys[chunk]);
+            keys.put(start, &key[index * dim..][..dim], kernels);
+            let values = Arc::make_mut(&mut head.values[chunk]);
+            values.put(
                 value_start,
                 &value[index * value_dim..][..value_dim],
                 kernels,
@@ -788,6 +818,47 @@ mod tests {
             Rows::F16(values) => values.iter().map(|&half| f16_to_f32(half)).collect(),
             Rows::Q8 { .. } => unreachable!("no test reads these back"),
         }
+    }
+
+    #[test]
+    fn caches_share_their_start_until_one_writes() {
+        let (layers, heads, dim, positions) = (2, 2, 4, CHUNK_POSITIONS + 40);
+        let mut first = exact(&[(heads, dim, dim); 2]);
+        fill(&mut first, layers, heads, positions, dim);
+        let held = |cache: &KvCache, position: usize| {
+            let mut row = Vec::new();
+            cache.for_each_run(1, 1, position, position + 1, |_, keys, _| {
+                row = floats(keys)
+            });
+            row
+        };
+        // The start ends within the second chunk.
+        let mut second = first.start(CHUNK_POSITIONS + 10).unwrap();
+        assert_eq!(second.len(), CHUNK_POSITIONS + 10);
+        let shared = |a: &KvCache, b: &KvCache, chunk: usize| {
+            Arc::ptr_eq(&a.heads[0].keys[chunk], &b.heads[0].keys[chunk])
+        };
+        assert!(shared(&first, &second, 0) && shared(&first, &second, 1));
+        let other = row(1, heads, 7, dim, 0.25);
+        let position = CHUNK_POSITIONS + 10;
+        second.reserve(position + 1);
+        for layer in 0..layers {
+            second.write(layer, position, &other, &other);
+        }
+        second.set_len(position + 1);
+        // What was written to is not shared any more, and the other cache
+        // still has what it had.
+        assert!(shared(&first, &second, 0) && !shared(&first, &second, 1));
+        assert_eq!(held(&first, position), pattern(1, 1, position, dim, 0.0));
+        assert_eq!(held(&second, position), pattern(1, 1, 7, dim, 0.25));
+        for same in [0, CHUNK_POSITIONS - 1, CHUNK_POSITIONS + 9] {
+            assert_eq!(held(&second, same), pattern(1, 1, same, dim, 0.0));
+        }
+        // Clearing one leaves the other.
+        first.clear();
+        assert_eq!(held(&second, 3), pattern(1, 1, 3, dim, 0.0));
+        assert!(second.start(position + 2).is_none());
+        assert!(exact(&[(1, 2, 2)]).with_windows(vec![8]).start(0).is_none());
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
 pub use kv::CacheType;
 pub use profile::{Phase, Profile};
-pub use session::{Session, SessionConfig};
+pub use session::{Session, SessionConfig, Start};
 pub use weights::{
     Absorb, Altup, AltupLayer, AttentionWeights, ChannelMix, ConvWeights, DeltaGates, DeltaWeights,
     Dense, ExpertMatrix, Experts, FeedForward, Head, HeadMatrix, Layer, Linear, LowRank,

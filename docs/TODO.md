@@ -245,7 +245,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       3.2 1B get 132 tokens per second together where one gets 41, against llama-server's 126 and 36 (i7-14700K, 8
       threads). An answer does not depend on what else runs.
 - [ ] Batches of several conversations for RWKV and Inkling, whose steps take turns today.
-- [ ] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each.
+- [x] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each, and
+      its memory too. Four chats at once that begin with 1,200 tokens of instructions take 1.7 seconds instead of 6.7
+      on Llama 3.2 1B, and 86 MB instead of 180 (i7-14700K, 8 threads). Models with windows or states cannot yet.
 - [ ] Several answers to one request (`n`).
 - [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
       held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5 and Granite 4.0, and on Gemma 3 and SmolLM2, whose

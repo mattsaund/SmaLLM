@@ -5,7 +5,7 @@
 //! and cutting back or shifting one means doing it to all.
 
 use super::Model;
-use super::config::{Config, Mixer};
+use super::config::{Config, LayerSpec, Mixer};
 use super::conv::ConvState;
 use super::kv::{CacheType, KvCache};
 use super::recurrent::{self, RecurrentState};
@@ -139,6 +139,27 @@ impl Context {
     /// Bytes of memory held.
     pub fn bytes(&self) -> usize {
         self.kv.allocated_bytes() + self.conv.bytes() + self.recurrent.bytes()
+    }
+
+    /// The first `len` tokens' part of the key/value cache, sharing memory
+    /// with it. `None` for models that keep anything else.
+    pub fn start(&self, config: &Config, len: usize) -> Option<KvCache> {
+        let attends = |layer: &LayerSpec| {
+            matches!(layer.mixer, Mixer::Attention | Mixer::None) && layer.beside.is_none()
+        };
+        if config.inkling.is_some() || !config.layers.iter().all(attends) {
+            return None;
+        }
+        self.kv.start(len)
+    }
+
+    /// Goes on from `tokens`, which a cache holds.
+    pub fn go_on(&mut self, tokens: &[u32], kv: KvCache) {
+        self.reset();
+        self.kv = kv;
+        self.tokens = tokens.to_vec();
+        self.conv.advance(tokens.len());
+        self.recurrent.advance(tokens.len());
     }
 
     /// Says that a prompt is read next.

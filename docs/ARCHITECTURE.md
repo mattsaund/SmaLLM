@@ -626,6 +626,15 @@ conversation at a time, so their steps take turns.
 On Llama 3.2 1B (i7-14700K, 8 threads) one session generates 45 tokens per
 second, two 86 together, four 150 and six 188.
 
+Conversations that begin with the same tokens, such as the instructions of an
+app, share them. When a request is done, the server keeps the start of its
+context (`Session::start`): the whole chunks of its cache, which are counted
+references and cost nothing. A new conversation goes on from the start that
+has the most of its prompt (`Session::go_on_from`). A chunk is copied when
+one of its users writes to it, so what two conversations have in common is
+in memory once. Models with recurrent states, convolutions or windows have
+more to a position than its chunks, and do not share.
+
 ### Chat formats
 
 A model file describes its chat format as a Jinja program, and `jinja/` runs

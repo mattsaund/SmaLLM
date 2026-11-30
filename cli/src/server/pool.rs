@@ -4,16 +4,27 @@
 //! back, such as a chat that grows by a message, should get the context that
 //! has read most of it already. And contexts cost memory, so an empty one is
 //! only filled when it has to be.
+//!
+//! Conversations that begin with the same tokens, such as the instructions of
+//! an app, share them: a new one goes on from the start of another, even of
+//! one that is in use, and the two share its memory.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use smallm::Session;
+use smallm::model::Start;
+
+/// A new conversation goes on from the start of another for at least this
+/// many tokens. Fewer are read as fast as they are found.
+const SHARED: usize = 64;
 
 /// One context.
 struct Slot {
     /// Away while a request uses it.
     session: Option<Session>,
+    /// The start of what it holds, for the others.
+    start: Option<Start>,
     /// When it was used last, counted in requests.
     used: u64,
 }
@@ -37,6 +48,7 @@ impl Pool {
         sessions.insert(0, session);
         let slots = sessions.into_iter().map(|session| Slot {
             session: Some(session),
+            start: None,
             used: 0,
         });
         Pool {
@@ -76,7 +88,9 @@ impl Pool {
                 .iter()
                 .map(|&(index, session, used)| (index, session.tokens(), used));
             if let Some(index) = choose(contexts, prompt, self.spread) {
-                return self.give(&mut slots, index);
+                let mut taken = self.give(&mut slots, index);
+                go_on(&mut slots, index, &mut taken, prompt);
+                return taken;
             }
             slots = self.wait(slots);
         }
@@ -108,6 +122,17 @@ impl Pool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Keeps the start of a context for the others, once a request is done
+    /// with it.
+    fn put_back(&self, index: usize, session: Option<Session>) {
+        let start = session.as_ref().and_then(Session::start);
+        let mut slots = self.slots();
+        slots[index].session = session;
+        slots[index].start = start;
+        drop(slots);
+        self.freed.notify_all();
+    }
+
     fn give(&self, slots: &mut [Slot], index: usize) -> Taken<'_> {
         let newest = slots.iter().map(|slot| slot.used).max().unwrap_or(0);
         slots[index].used = newest + 1;
@@ -119,6 +144,34 @@ impl Pool {
     }
 }
 
+/// Lets the context at `index`, which was taken, go on from the start of
+/// another when that has more of `prompt` than it has itself.
+fn go_on(slots: &mut [Slot], index: usize, taken: &mut Taken<'_>, prompt: &[u32]) {
+    let starts = slots.iter().filter_map(|slot| slot.start.as_ref());
+    let best = starts
+        .map(|start| (common(start.tokens(), prompt), start))
+        .max_by_key(|(shared, _)| *shared);
+    if let Some((shared, start)) = best {
+        if shared >= common(taken.tokens(), prompt) + SHARED {
+            taken.go_on_from(start, shared);
+        }
+    }
+    // What it will hold instead is not in its own start any more, which
+    // would keep the memory.
+    let own = &mut slots[index].start;
+    let kept = own.as_ref().map(|start| common(start.tokens(), prompt));
+    match kept {
+        Some(kept) if kept >= SHARED => own.iter_mut().for_each(|start| start.truncate(kept)),
+        _ => *own = None,
+    }
+}
+
+/// How many tokens two lists begin with that are the same.
+fn common(held: &[u32], prompt: &[u32]) -> usize {
+    let same = held.iter().zip(prompt).take_while(|(a, b)| a == b);
+    same.count()
+}
+
 /// Chooses a context for `prompt` among those that are free: the index, the
 /// tokens it holds and when it was used last.
 fn choose<'a>(
@@ -126,10 +179,7 @@ fn choose<'a>(
     prompt: &[u32],
     spread: bool,
 ) -> Option<usize> {
-    let shared = |held: &[u32]| {
-        let same = held.iter().zip(prompt).take_while(|(a, b)| a == b);
-        same.count()
-    };
+    let shared = |held: &[u32]| common(held, prompt);
     // One whose conversation the prompt goes on with. That two begin with
     // the same instructions does not make them one.
     let goes_on = free
@@ -170,8 +220,7 @@ impl DerefMut for Taken<'_> {
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        self.pool.slots()[self.index].session = self.session.take();
-        self.pool.freed.notify_all();
+        self.pool.put_back(self.index, self.session.take());
     }
 }
 

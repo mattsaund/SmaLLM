@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::Model;
 use super::context::Context;
 use super::forward::{Each, LOGIT_ROWS, Part, Want, Worker};
-use super::kv::CacheType;
+use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::matmul::TILE_BATCH;
 use super::profile::Profile;
 use super::shared::{Shared, Step};
@@ -69,7 +69,61 @@ pub struct Session {
     drafter: Option<Box<Session>>,
 }
 
+/// The start of a conversation that another can go on from. It shares the
+/// memory of the conversation it was taken from, and keeps it.
+pub struct Start {
+    tokens: Vec<u32>,
+    kv: KvCache,
+    /// What runs the sessions it is good for.
+    shared: Arc<Shared>,
+}
+
+impl Start {
+    /// The tokens it holds.
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Lets go of every token from position `len` on.
+    pub fn truncate(&mut self, len: usize) {
+        self.kv.truncate(len);
+        self.tokens.truncate(len);
+    }
+}
+
 impl Session {
+    /// The start of this conversation, for its siblings to go on from
+    /// instead of reading the same tokens again: as much as fills whole
+    /// chunks of the cache. `None` for a model whose blocks keep more than
+    /// keys and values, or that attends over a window.
+    pub fn start(&self) -> Option<Start> {
+        let len = self.tokens().len() / CHUNK_POSITIONS * CHUNK_POSITIONS;
+        if len == 0 {
+            return None;
+        }
+        Some(Start {
+            tokens: self.tokens()[..len].to_vec(),
+            kv: self.context().start(self.model.config(), len)?,
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
+    /// Replaces the context with the first `len` tokens of `start`. The
+    /// memory is shared until this conversation writes to it. Returns false,
+    /// with nothing changed, when the start is not a sibling's. The logits
+    /// are stale until the next [`eval`](Self::eval).
+    pub fn go_on_from(&mut self, start: &Start, len: usize) -> bool {
+        let len = len.min(start.tokens.len());
+        if !Arc::ptr_eq(&self.shared, &start.shared) || len == 0 {
+            return false;
+        }
+        let Some(kv) = start.kv.start(len) else {
+            return false;
+        };
+        self.context_mut().go_on(&start.tokens[..len], kv);
+        true
+    }
+
     /// Starts an empty conversation with `model`.
     pub fn new(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
         if model.is_encoder() || !model.config().causal {

@@ -357,9 +357,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 Requests that come at the same time run together, four by default
 (`--parallel`). Their tokens share one pass over the weights: four answers at
 once from Llama 3.2 1B come at 132 tokens per second together, where one
-comes at 41 (i7-14700K, 8 threads). `smallm serve a.gguf b.gguf` serves both
-models, loaded when a request wants them. Clients made for Anthropic's and
-Ollama's APIs work too.
+comes at 41 (i7-14700K, 8 threads). What conversations begin with, such as the
+same instructions, is read once and is in memory once.
+`smallm serve a.gguf b.gguf` serves both models, loaded when a request wants
+them. Clients made for Anthropic's and Ollama's APIs work too.
 
 Each release has the library for Linux, macOS and Windows, shared and
 static, with the header and the Python binding.

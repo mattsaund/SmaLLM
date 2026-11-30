@@ -2948,6 +2948,48 @@ fn adapters_that_do_not_fit_are_refused() {
     assert!(model.adapt_from(whole, 1.0).is_err());
 }
 
+#[test]
+fn conversations_go_on_from_the_start_of_another() {
+    let long: Vec<u32> = (0..600u32).map(|i| 3 + (i * 7 + i / 11) % 37).collect();
+    for arch in ["llama", "qwen3", "deepseek2", "gpt2", "phi2", "qwen3moe"] {
+        let model = load(&TinyModel::new(arch, TensorType::F32));
+        let mut first = session(&model, 2, 32, None);
+        first.eval(&long[..512]).unwrap();
+        first.eval(&long[512..]).unwrap();
+        let start = first.start().unwrap();
+        assert_eq!(start.tokens(), &long[..512], "{arch}");
+        // It goes on as one that read the same tokens the same way, to the
+        // last bit, also from within a chunk.
+        for len in [512, 300] {
+            let mut second = first.sibling();
+            assert!(second.go_on_from(&start, len));
+            assert_eq!(second.tokens(), &long[..len]);
+            second.eval(&[9, 8, 7]).unwrap();
+            let mut alone = session(&model, 2, 32, None);
+            alone.eval(&long[..512]).unwrap();
+            alone.truncate(len);
+            alone.eval(&[9, 8, 7]).unwrap();
+            assert_eq!(second.logits(), alone.logits(), "{arch} {len}");
+        }
+        // The first is none the wiser.
+        first.eval(&[4, 5]).unwrap();
+        let mut whole = session(&model, 2, 32, None);
+        whole.eval(&long[..512]).unwrap();
+        whole.eval(&long[512..]).unwrap();
+        whole.eval(&[4, 5]).unwrap();
+        assert_eq!(first.logits(), whole.logits(), "{arch}");
+        // Only siblings can.
+        assert!(!session(&model, 2, 32, None).go_on_from(&start, 512));
+    }
+    // Models that keep more than keys and values, or not all of those.
+    for arch in ["granitehybrid", "lfm2", "gpt-oss", "rwkv7", "qwen35"] {
+        let model = load(&TinyModel::new(arch, TensorType::F32));
+        let mut session = session(&model, 2, 32, None);
+        session.eval(&long).unwrap();
+        assert!(session.start().is_none(), "{arch}");
+    }
+}
+
 /// Saves a context, with a note.
 fn saved(session: &Session) -> Vec<u8> {
     let mut file = Vec::new();

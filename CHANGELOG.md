@@ -25,6 +25,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   first only take memory when requests really come at once. `/slots` shows,
   saves and loads each of them. In the library, `Session::sibling` starts
   another conversation that shares the threads and buffers of the first.
+- **Conversations share what they have in common.** A request that begins
+  with the same tokens as another, such as the instructions of an app, goes
+  on from them instead of reading them, also while the other is answered, and
+  they are in memory once. Four chats at once that begin with 1,200 tokens of
+  instructions take 1.7 seconds instead of 6.7 on Llama 3.2 1B, and 86 MB
+  instead of 180 (i7-14700K, 8 threads). The library has `Session::start` and
+  `Session::go_on_from`.
 - **An 8-bit key/value cache.** `--cache-type q8` takes 56 percent of the
   16-bit cache's memory and has its perplexity (Qwen3 0.6B 32.55 and 32.56).
   Keys are rotated before they are rounded, as llama.cpp does. At 2,000
