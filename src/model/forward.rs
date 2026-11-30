@@ -53,7 +53,7 @@ use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
-use crate::kernels::{self, Kernels, exp_approx};
+use crate::kernels::{self, Kernels, exp_approx, tanh_approx};
 use crate::tensor::quant::dequantize_row;
 use crate::threads::{ThreadPool, default_batch_threads, default_threads};
 
@@ -1708,11 +1708,11 @@ fn apply_gate(
 fn situ(gate: &mut [f32], up: &[f32], beta: f32, linear: f32) {
     for (g, &u) in gate.iter_mut().zip(up) {
         let up = if linear > 0.0 {
-            linear * (u / linear).tanh()
+            linear * tanh_approx(u / linear)
         } else {
             u
         };
-        *g = beta * (*g / beta).tanh() / (1.0 + (-*g).exp()) * up;
+        *g = beta * tanh_approx(*g / beta) / (1.0 + exp_approx(-*g)) * up;
     }
 }
 

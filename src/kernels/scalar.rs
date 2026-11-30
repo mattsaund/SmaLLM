@@ -508,18 +508,7 @@ pub(super) unsafe fn mix_rows_impl(
 /// bits. Inputs are clamped to the range where the result is a normal float.
 #[inline(always)]
 pub(crate) fn exp_approx(x: f32) -> f32 {
-    const LOG2_E: f32 = std::f32::consts::LOG2_E;
-    // ln(2) split in two so that `k * LN2_HIGH` is exact.
-    const LN2_HIGH: f32 = 0.693_145_75;
-    const LN2_LOW: f32 = 1.428_606_8e-6;
-    // Adding and subtracting 1.5 * 2^23 rounds to the nearest integer
-    // without a rounding instruction, so the loop vectorizes everywhere.
-    const ROUND: f32 = 12_582_912.0;
-
-    let x = x.clamp(-87.0, 88.0);
-    let shifted = x * LOG2_E + ROUND;
-    let k = shifted - ROUND;
-    let r = (x - k * LN2_HIGH) - k * LN2_LOW;
+    let (r, two_k) = split_power(x.clamp(-87.0, 88.0));
     // Taylor series of exp(r) to the sixth power, in Horner form.
     let mut p = 1.0 / 720.0;
     p = p * r + 1.0 / 120.0;
@@ -528,13 +517,51 @@ pub(crate) fn exp_approx(x: f32) -> f32 {
     p = p * r + 0.5;
     p = p * r + 1.0;
     p = p * r + 1.0;
+    p * two_k
+}
+
+/// The hyperbolic tangent, within a few units in the last place, in
+/// operations that vectorize.
+///
+/// `t / (t + 2)` with `t = exp(2 x) - 1`. The one is never added to a small
+/// power and taken off again, so small results keep their digits.
+#[inline(always)]
+pub(crate) fn tanh_approx(x: f32) -> f32 {
+    // Beyond this the result rounds to one.
+    let (r, two_k) = split_power(2.0 * x.clamp(-10.0, 10.0));
+    // Taylor series of exp(r) - 1 to the seventh power.
+    let mut p = 1.0 / 5040.0;
+    p = p * r + 1.0 / 720.0;
+    p = p * r + 1.0 / 120.0;
+    p = p * r + 1.0 / 24.0;
+    p = p * r + 1.0 / 6.0;
+    p = p * r + 0.5;
+    p = p * r + 1.0;
+    let t = p * r * two_k + (two_k - 1.0);
+    t / (t + 2.0)
+}
+
+/// Splits `x` for a power of e: the rest `r`, at most half of ln(2) either
+/// way, and `2^k`, with `exp(x) = exp(r) * 2^k`.
+#[inline(always)]
+fn split_power(x: f32) -> (f32, f32) {
+    const LOG2_E: f32 = std::f32::consts::LOG2_E;
+    // ln(2) split in two so that `k * LN2_HIGH` is exact.
+    const LN2_HIGH: f32 = 0.693_145_75;
+    const LN2_LOW: f32 = 1.428_606_8e-6;
+    // Adding and subtracting 1.5 * 2^23 rounds to the nearest integer
+    // without a rounding instruction, so the loop vectorizes everywhere.
+    const ROUND: f32 = 12_582_912.0;
+
+    let shifted = x * LOG2_E + ROUND;
+    let k = shifted - ROUND;
+    let r = (x - k * LN2_HIGH) - k * LN2_LOW;
     // `shifted` holds `k` in its low bits, above the bits of `ROUND`, so
     // `2^k` comes from integer arithmetic on them. A float to integer cast
     // gives the same result, but Rust's cast saturates, which costs extra
     // steps and kept loops from vectorizing well on plain x86-64.
     let biased = shifted.to_bits().wrapping_sub(ROUND.to_bits() - 127);
-    let two_k = f32::from_bits(biased << 23);
-    p * two_k
+    (r, f32::from_bits(biased << 23))
 }
 
 /// See [`Kernels::silu_mul`]. `silu(x) = x / (1 + exp(-x))`.

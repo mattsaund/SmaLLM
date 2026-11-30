@@ -29,7 +29,7 @@ use crate::tensor::quant::Tile;
 
 /// A fast `exp` that loops vectorize, for model code outside the kernels:
 /// the Mamba scan and RWKV's decays.
-pub(crate) use scalar::exp_approx;
+pub(crate) use scalar::{exp_approx, tanh_approx};
 
 /// One activation vector, quantized for integer dot products.
 ///

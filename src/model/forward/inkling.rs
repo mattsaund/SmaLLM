@@ -24,14 +24,25 @@
 //! (`loop_gate`). Every pass has cache slots of its own, numbered as
 //! llama.cpp numbers them.
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use super::super::config::Config;
 use super::super::inkling::{InklingWeights, InputNorms, LoopGate, LoopLayer};
+use super::super::matmul::SharedOutput;
 use super::{
-    AttentionScratch, ExpertScratch, Kernels, Pass, Phase, Query, RelBias, Target, attend,
-    rms_norm_in_place, rms_norm_unit,
+    AttentionScratch, ExpertScratch, Kernels, Pass, Phase, Query, RelBias, Target, ThreadPool,
+    attend, exp_approx, rms_norm_in_place, rms_norm_unit, tanh_approx,
 };
+
+/// Tokens a thread takes at once in the loops between the multiplies. Each
+/// token is a few thousand floats.
+const TOKENS: usize = 4;
+
+thread_local! {
+    /// The streams of the token this thread mixes.
+    static MIX: RefCell<MixScratch> = RefCell::default();
+}
 
 /// The epsilon of the RMS norms inside the depth attention and the loop
 /// gates. llama.cpp fixes it rather than reading it from the file.
@@ -117,7 +128,6 @@ pub(super) struct InklingScratch {
     /// One sink score of zero per head, which joins every softmax.
     zero_sinks: Vec<f32>,
     loop_gates: GateScratch,
-    mix: MixScratch,
 }
 
 impl InklingScratch {
@@ -165,7 +175,6 @@ impl InklingScratch {
                 gain: looped(rows),
                 forget: looped(rows),
             },
-            mix: MixScratch::default(),
         }
     }
 }
@@ -254,7 +263,7 @@ impl Pass<'_, '_> {
                             &lp.message_query,
                             d,
                             0..count,
-                            &mut s.mix,
+                            self.engine.pool,
                             &mut s.messages[..4 * rows],
                         );
                         Some(lp)
@@ -276,7 +285,7 @@ impl Pass<'_, '_> {
                 &w.output_res_query,
                 d,
                 wanted.clone(),
-                &mut s.mix,
+                self.engine.pool,
                 out,
             );
             x[wanted.start * d..wanted.end * d].copy_from_slice(out);
@@ -326,7 +335,7 @@ impl Pass<'_, '_> {
                     queries,
                     d,
                     0..count,
-                    &mut s.mix,
+                    self.engine.pool,
                     &mut s.inputs[..n_queries * rows],
                 );
                 if distinct && n_queries == 1 {
@@ -356,16 +365,13 @@ impl Pass<'_, '_> {
         match &layer.norms {
             InputNorms::Local(gain) => {
                 let copies = if distinct { 3 } else { 1 };
-                for row in s.inputs[..copies * rows].chunks_exact_mut(d) {
-                    rms_norm_in_place(kernels, row, gain, eps);
-                }
+                let inputs = &mut s.inputs[..copies * rows];
+                norm_rows(kernels, self.engine.pool, inputs, gain, eps);
             }
             InputNorms::Global(norms) => {
                 let gains = [&norms.q, &norms.k, &norms.v];
                 for (input, gain) in s.inputs[..3 * rows].chunks_exact_mut(rows).zip(gains) {
-                    for row in input.chunks_exact_mut(d) {
-                        rms_norm_in_place(kernels, row, gain, eps);
-                    }
+                    norm_rows(kernels, self.engine.pool, input, gain, eps);
                 }
             }
         }
@@ -431,8 +437,9 @@ impl Pass<'_, '_> {
             InputNorms::Local(_) => (None, None),
         };
         let shape = (channels, taps);
-        convolve(history, shape, 0, &layer.k_conv, k_taps, k);
-        convolve(history, shape, kv_dim, &layer.v_conv, v_taps, v);
+        let pool = self.engine.pool;
+        convolve(pool, history, shape, 0, &layer.k_conv, k_taps, k);
+        convolve(pool, history, shape, kv_dim, &layer.v_conv, v_taps, v);
 
         // Lengths are capped, values normalized, and full-attention
         // queries scaled by position. Then the cache.
@@ -490,7 +497,7 @@ impl Pass<'_, '_> {
         // A sigmoid gate on every channel, the output projection, and its
         // convolution.
         for (value, gate) in out.iter_mut().zip(&s.gate[..count * q_dim]) {
-            *value *= 1.0 / (1.0 + (-gate).exp());
+            *value /= 1.0 + exp_approx(-gate);
         }
         self.multiply(
             out,
@@ -503,6 +510,7 @@ impl Pass<'_, '_> {
             history[at(token, attn_column)..at(token, attn_column + d)].copy_from_slice(row);
         }
         convolve(
+            self.engine.pool,
             history,
             shape,
             attn_column,
@@ -532,7 +540,7 @@ impl Pass<'_, '_> {
             &layer.ffn_res_query,
             d,
             0..count,
-            &mut s.mix,
+            self.engine.pool,
             &mut s.inputs[..rows],
         );
         if let Some(lp) = looped {
@@ -543,9 +551,8 @@ impl Pass<'_, '_> {
                 &mut s.loop_gates,
             );
         }
-        for row in s.inputs[..rows].chunks_exact_mut(d) {
-            rms_norm_in_place(kernels, row, &layer.ffn_norm, eps);
-        }
+        let inputs = &mut s.inputs[..rows];
+        norm_rows(kernels, self.engine.pool, inputs, &layer.ffn_norm, eps);
         self.lap(Phase::Norm);
         self.experts(
             &layer.experts,
@@ -560,6 +567,7 @@ impl Pass<'_, '_> {
             history[at(token, ffn_column)..at(token, ffn_column + d)].copy_from_slice(row);
         }
         convolve(
+            self.engine.pool,
             history,
             shape,
             ffn_column,
@@ -590,17 +598,21 @@ impl Pass<'_, '_> {
         let d = self.config.n_embd;
         let count = input.len() / d;
         let both = &mut s.both[..count * 2 * d];
-        for ((pair, x), m) in both
-            .chunks_exact_mut(2 * d)
-            .zip(input.chunks_exact(d))
-            .zip(message.chunks_exact(d))
-        {
-            let (left, right) = pair.split_at_mut(d);
-            left.copy_from_slice(x);
-            rms_norm_unit(kernels, left, MIX_EPS);
-            right.copy_from_slice(m);
-            rms_norm_unit(kernels, right, MIX_EPS);
-        }
+        let pool = self.engine.pool;
+        let pairs = SharedOutput(both.as_mut_ptr());
+        let rows = &*input;
+        pool.ranges(count, TOKENS, &|tokens| {
+            for token in tokens {
+                let part = token * d..(token + 1) * d;
+                // SAFETY: each token has a pair of rows of its own.
+                let pair = unsafe { pairs.slice(2 * part.start, 2 * d) };
+                let (left, right) = pair.split_at_mut(d);
+                left.copy_from_slice(&rows[part.clone()]);
+                rms_norm_unit(kernels, left, MIX_EPS);
+                right.copy_from_slice(&message[part]);
+                rms_norm_unit(kernels, right, MIX_EPS);
+            }
+        });
         let rank = gate.down.rows;
         let bottleneck = &mut s.bottleneck[..count * rank];
         self.multiply(
@@ -617,61 +629,91 @@ impl Pass<'_, '_> {
                 Target::new(&gate.forget, &mut *forget),
             ],
         );
-        for (((x, m), g), f) in input.iter_mut().zip(message).zip(&*gain).zip(&*forget) {
-            let (g, f) = (g.tanh(), f.tanh());
-            *x = (*x - f * *x) + g * m;
-        }
+        let (gain, forget) = (&*gain, &*forget);
+        let joined = SharedOutput(input.as_mut_ptr());
+        pool.ranges(count, TOKENS, &|tokens| {
+            let part = tokens.start * d..tokens.end * d;
+            // SAFETY: each token has a row of its own.
+            let input = unsafe { joined.slice(part.start, part.len()) };
+            let sources = message[part.clone()].iter();
+            let sources = sources.zip(&gain[part.clone()]).zip(&forget[part]);
+            for (x, ((m, &g), &f)) in input.iter_mut().zip(sources) {
+                let (g, f) = (tanh_approx(g), tanh_approx(f));
+                *x = (*x - f * *x) + g * m;
+            }
+        });
     }
+}
+
+/// Normalizes every row of `x`, as wide as `gain`, split between the threads
+/// of `pool`.
+fn norm_rows(kernels: &Kernels, pool: &ThreadPool, x: &mut [f32], gain: &[f32], eps: f32) {
+    let d = gain.len();
+    let count = x.len() / d;
+    let x = SharedOutput(x.as_mut_ptr());
+    pool.ranges(count, TOKENS, &|rows| {
+        for row in rows {
+            // SAFETY: `x` has `count` rows, and each goes to one thread.
+            let row = unsafe { x.slice(row * d, d) };
+            rms_norm_in_place(kernels, row, gain, eps);
+        }
+    });
 }
 
 /// Attention over depth, llama.cpp's `mix`. For each token in `rows`, the
 /// kept streams and the current one in `sources` are RMS-normalized, each
 /// is scored against every query of width `d`, and the softmax of the
 /// scores weighs their sum. `out` receives one block of `rows.len()` rows
-/// per query.
+/// per query. The tokens are split between the threads of `pool`.
 fn mix(
     kernels: &Kernels,
     sources: (&[Vec<f32>], &[f32]),
     queries: &[f32],
     d: usize,
     rows: Range<usize>,
-    s: &mut MixScratch,
+    pool: &ThreadPool,
     out: &mut [f32],
 ) {
     let (streams, current) = sources;
     let n_states = streams.len() + 1;
     let n_rows = rows.len();
-    s.states.resize(n_states * d, 0.0);
-    s.scores.resize(n_states, 0.0);
     let scale = 1.0 / (d as f32).sqrt();
-    for (index, token) in rows.enumerate() {
-        // The newest stream first, as llama.cpp stacks them, and the
-        // current one last.
-        let row = token * d..(token + 1) * d;
-        let sources = streams
-            .iter()
-            .rev()
-            .map(|stream| &stream[row.clone()])
-            .chain(std::iter::once(&current[row.clone()]));
-        for (state, source) in s.states.chunks_exact_mut(d).zip(sources) {
-            state.copy_from_slice(source);
-            rms_norm_unit(kernels, state, MIX_EPS);
-        }
-        for (q, query) in queries.chunks_exact(d).enumerate() {
-            for (score, state) in s.scores.iter_mut().zip(s.states.chunks_exact(d)) {
-                *score = kernels.dot(state, query) * scale;
-            }
-            kernels.softmax(&mut s.scores);
-            let at = (q * n_rows + index) * d;
-            let target = &mut out[at..at + d];
-            target.fill(0.0);
-            for (&weight, state) in s.scores.iter().zip(s.states.chunks_exact(d)) {
-                for (value, &x) in target.iter_mut().zip(state) {
-                    *value += weight * x;
+    assert_eq!(out.len(), queries.len() / d * n_rows * d);
+    let out = SharedOutput(out.as_mut_ptr());
+    pool.ranges(n_rows, TOKENS, &|range| {
+        MIX.with_borrow_mut(|s| {
+            s.states.resize(n_states * d, 0.0);
+            s.scores.resize(n_states, 0.0);
+            for index in range {
+                // The newest stream first, as llama.cpp stacks them, and the
+                // current one last.
+                let token = rows.start + index;
+                let row = token * d..(token + 1) * d;
+                let sources = streams
+                    .iter()
+                    .rev()
+                    .map(|stream| &stream[row.clone()])
+                    .chain(std::iter::once(&current[row.clone()]));
+                for (state, source) in s.states.chunks_exact_mut(d).zip(sources) {
+                    state.copy_from_slice(source);
+                    rms_norm_unit(kernels, state, MIX_EPS);
+                }
+                for (q, query) in queries.chunks_exact(d).enumerate() {
+                    for (score, state) in s.scores.iter_mut().zip(s.states.chunks_exact(d)) {
+                        *score = kernels.dot(state, query) * scale;
+                    }
+                    kernels.softmax(&mut s.scores);
+                    // SAFETY: each token has a row of its own for every
+                    // query, inside `out` by the assertion above.
+                    let target = unsafe { out.slice((q * n_rows + index) * d, d) };
+                    target.fill(0.0);
+                    for (&weight, state) in s.scores.iter().zip(s.states.chunks_exact(d)) {
+                        kernels.axpy(weight, state, target);
+                    }
                 }
             }
-        }
-    }
+        });
+    });
 }
 
 /// Scales a head element by element when `scale` is given, then shortens
@@ -699,6 +741,7 @@ fn clip(head: &mut [f32], scale: Option<&[f32]>, limit: f32) {
 /// its input plus the sums, scaled down by `sqrt(taps + 1)`, or by
 /// `sqrt(2 * taps + 1)` with the extra taps.
 fn convolve(
+    pool: &ThreadPool,
     history: &[f32],
     shape: (usize, usize),
     column: usize,
@@ -711,37 +754,38 @@ fn convolve(
     let count = out.len() / width;
     let multiplier = if extra.is_some() { 2 } else { 1 };
     let scale = 1.0 / ((multiplier * taps + 1) as f32).sqrt();
-    let input = |row: usize, channel: usize| history[row * channels + column + channel];
-    for token in 0..count {
-        let target = &mut out[token * width..(token + 1) * width];
-        for (channel, (value, taps_of)) in target
-            .iter_mut()
-            .zip(weights.chunks_exact(taps))
-            .enumerate()
-        {
-            let mut sum = 0.0;
-            for (tap, &weight) in taps_of.iter().enumerate() {
-                sum += input(token + tap, channel) * weight;
+    let input = |row: usize| &history[row * channels + column..][..width];
+    let out = SharedOutput(out.as_mut_ptr());
+    pool.ranges(count, TOKENS, &|tokens| {
+        for token in tokens {
+            // SAFETY: each token has `width` outputs of its own.
+            let target = unsafe { out.slice(token * width, width) };
+            target.fill(0.0);
+            for tap in 0..taps {
+                let weights = weights.chunks_exact(taps).map(|taps_of| taps_of[tap]);
+                for ((value, x), weight) in target.iter_mut().zip(input(token + tap)).zip(weights) {
+                    *value += x * weight;
+                }
             }
-            *value = sum;
-        }
-        if let Some((extra, heads)) = extra {
-            let per_head = width / heads;
-            let own = &extra[token * taps * heads..(token + 1) * taps * heads];
-            for lag in 0..taps {
-                let row = token + taps - 1 - lag;
-                for (head, part) in target.chunks_exact_mut(per_head).enumerate() {
-                    let tap = own[head * taps + lag];
-                    for (offset, value) in part.iter_mut().enumerate() {
-                        *value += tap * input(row, head * per_head + offset);
+            if let Some((extra, heads)) = extra {
+                let per_head = width / heads;
+                let own = &extra[token * taps * heads..(token + 1) * taps * heads];
+                for lag in 0..taps {
+                    let row = input(token + taps - 1 - lag);
+                    let parts = target.chunks_exact_mut(per_head);
+                    for (head, (part, x)) in parts.zip(row.chunks_exact(per_head)).enumerate() {
+                        let tap = own[head * taps + lag];
+                        for (value, x) in part.iter_mut().zip(x) {
+                            *value += tap * x;
+                        }
                     }
                 }
             }
+            for (value, x) in target.iter_mut().zip(input(token + taps - 1)) {
+                *value = (x + *value) * scale;
+            }
         }
-        for (channel, value) in target.iter_mut().enumerate() {
-            *value = (input(token + taps - 1, channel) + *value) * scale;
-        }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -765,7 +809,15 @@ mod tests {
         let history = [1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0];
         let weights = [0.5, 0.25, 1.0, 0.0, 0.0, 1.0];
         let mut out = [0.0; 4];
-        convolve(&history, (2, 3), 0, &weights, None, &mut out);
+        convolve(
+            &ThreadPool::new(1),
+            &history,
+            (2, 3),
+            0,
+            &weights,
+            None,
+            &mut out,
+        );
         let scale = 1.0 / 2.0;
         // Token 0 reads rows 0, 1, 2. Channel 0: 0.5 + 0.5 + 3 = 4, plus 3.
         assert_eq!(out[0], (3.0 + 4.0) * scale);
@@ -775,6 +827,7 @@ mod tests {
         let extra = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let mut with_extra = [0.0; 4];
         convolve(
+            &ThreadPool::new(1),
             &history,
             (2, 3),
             0,
@@ -801,7 +854,7 @@ mod tests {
             &query,
             2,
             0..1,
-            &mut MixScratch::default(),
+            &ThreadPool::new(2),
             &mut out,
         );
         // Normalized, the streams are (sqrt 2, 0) and (0, sqrt 2).

@@ -38,7 +38,7 @@
 use std::ops::Range;
 use std::slice;
 
-use crate::kernels::exp_approx;
+use crate::kernels::{exp_approx, tanh_approx};
 use crate::threads::ThreadPool;
 
 use super::config::Config;
@@ -248,7 +248,9 @@ impl Pass<'_, '_> {
         drop(targets);
 
         // Back up from the low ranks, into the parts the inputs used.
-        low_w.iter_mut().for_each(|value| *value = value.tanh());
+        low_w
+            .iter_mut()
+            .for_each(|value| *value = tanh_approx(*value));
         low_g.iter_mut().for_each(|value| *value = sigmoid(*value));
         let (decay, rest) = parts.split_at_mut(rows);
         let (rate, rest) = rest.split_at_mut(rows);
@@ -406,7 +408,7 @@ impl Pass<'_, '_> {
             for (index, correction) in corrections.chunks_exact(rank).enumerate() {
                 let at = (index * count + token) * rank;
                 for (out, value) in by_part[at..at + rank].iter_mut().zip(correction) {
-                    *out = value.tanh();
+                    *out = tanh_approx(*value);
                 }
             }
         }
@@ -447,7 +449,9 @@ impl Pass<'_, '_> {
             target(&w.gate, &mut *gate, part(4)),
         ];
         self.multiply(parts, d, &mut targets);
-        decay_low.iter_mut().for_each(|value| *value = value.tanh());
+        decay_low
+            .iter_mut()
+            .for_each(|value| *value = tanh_approx(*value));
         let decay = &mut parts[..rows];
         self.multiply(
             decay_low,

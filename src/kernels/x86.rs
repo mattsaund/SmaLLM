@@ -23,7 +23,7 @@ use super::scalar;
 use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
-use crate::tensor::quant::{self, Decoder, Group, Tile};
+use crate::tensor::quant::{self, Decoder, Group, Tile, low};
 
 /// Kernels for every CPU with AVX2.
 pub static KERNELS: Kernels = kernels("avx2", tile_dot, tile_dot4);
@@ -112,16 +112,16 @@ fn row_quant(ty: TensorType) -> DotQuant {
         TensorType::Q6K => row_q6_k,
         TensorType::Iq4Nl => row_iq4_nl,
         TensorType::Mxfp4 => row_mxfp4,
-        TensorType::Q2K => row_q2_k,
-        TensorType::Q3K => row_q3_k,
+        TensorType::Q2K => row_low::<{ low::Q2_K }>,
+        TensorType::Q3K => row_low::<{ low::Q3_K }>,
         TensorType::Iq4Xs => row_iq4_xs,
-        TensorType::Iq3S => row_iq3_s,
-        TensorType::Iq3Xxs => row_iq3_xxs,
-        TensorType::Iq2S => row_iq2_s,
-        TensorType::Iq2Xs => row_iq2_xs,
-        TensorType::Iq2Xxs => row_iq2_xxs,
-        TensorType::Iq1M => row_iq1_m,
-        TensorType::Iq1S => row_iq1_s,
+        TensorType::Iq3S => row_low::<{ low::IQ3_S }>,
+        TensorType::Iq3Xxs => row_low::<{ low::IQ3_XXS }>,
+        TensorType::Iq2S => row_low::<{ low::IQ2_S }>,
+        TensorType::Iq2Xs => row_low::<{ low::IQ2_XS }>,
+        TensorType::Iq2Xxs => row_low::<{ low::IQ2_XXS }>,
+        TensorType::Iq1M => row_low::<{ low::IQ1_M }>,
+        TensorType::Iq1S => row_low::<{ low::IQ1_S }>,
         TensorType::Tq2_0 => row_tq2_0,
         TensorType::Tq1_0 => row_tq1_0,
         TensorType::Nvfp4 => row_nvfp4,
@@ -443,6 +443,15 @@ unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8],
         TensorType::Q5K => fill_q5_k,
         TensorType::Q6K => fill_q6_k,
         TensorType::Iq4Xs => fill_iq4_xs,
+        TensorType::Q2K => fill_low::<{ low::Q2_K }>,
+        TensorType::Q3K => fill_low::<{ low::Q3_K }>,
+        TensorType::Iq1S => fill_low::<{ low::IQ1_S }>,
+        TensorType::Iq1M => fill_low::<{ low::IQ1_M }>,
+        TensorType::Iq2Xxs => fill_low::<{ low::IQ2_XXS }>,
+        TensorType::Iq2Xs => fill_low::<{ low::IQ2_XS }>,
+        TensorType::Iq2S => fill_low::<{ low::IQ2_S }>,
+        TensorType::Iq3Xxs => fill_low::<{ low::IQ3_XXS }>,
+        TensorType::Iq3S => fill_low::<{ low::IQ3_S }>,
         _ => return tile.fill(ty, height, data, row_bytes),
     };
     if height != 8 {
@@ -2566,13 +2575,222 @@ macro_rules! decoded_row {
     };
 }
 
-decoded_row!(row_q2_k, quant::decode_q2_k, 84, 256);
-decoded_row!(row_q3_k, quant::decode_q3_k, 110, 256);
-decoded_row!(row_iq3_s, quant::decode_iq3_s, 110, 256);
-decoded_row!(row_iq3_xxs, quant::decode_iq3_xxs, 98, 256);
-decoded_row!(row_iq2_s, quant::decode_iq2_s, 82, 256);
-decoded_row!(row_iq2_xs, quant::decode_iq2_xs, 74, 256);
-decoded_row!(row_iq2_xxs, quant::decode_iq2_xxs, 66, 256);
-decoded_row!(row_iq1_m, quant::decode_iq1_m, 56, 256);
-decoded_row!(row_iq1_s, quant::decode_iq1_s, 50, 256);
 decoded_row!(row_tq1_0, quant::decode_tq1_0, 54, 256);
+
+// ---------------------------------------------------------------------------
+// Low-bit formats
+// ---------------------------------------------------------------------------
+
+/// Run `run` of 32 weights of a block of the low-bit format `F` (see
+/// [`low`]): their magnitudes and a mask with 255 where one is negative, or
+/// unsigned weights above the format's zero point and no mask.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn low_run<const F: u8>(block: *const u8, run: usize) -> (__m256i, __m256i) {
+    let none = _mm256_setzero_si256();
+    // SAFETY: the caller guarantees a whole block, and `run` is below 8.
+    unsafe {
+        match F {
+            // Four runs of 2-bit weights in each 32 bytes. Q3_K has a third
+            // bit for each weight, in the first 32 bytes.
+            low::Q2_K | low::Q3_K => {
+                let first = if F == low::Q2_K { 16 } else { 32 };
+                let at = block.add(first + run / 4 * 32);
+                let bytes = _mm256_loadu_si256(at as *const __m256i);
+                let shift = _mm_cvtsi32_si128(2 * (run % 4) as i32);
+                let mut weights =
+                    _mm256_and_si256(_mm256_srl_epi16(bytes, shift), _mm256_set1_epi8(3));
+                if F == low::Q3_K {
+                    let bits = _mm256_loadu_si256(block as *const __m256i);
+                    let bit = _mm256_set1_epi8((1u8 << run) as i8);
+                    let set = _mm256_cmpeq_epi8(_mm256_and_si256(bits, bit), bit);
+                    let four = _mm256_and_si256(set, _mm256_set1_epi8(4));
+                    weights = _mm256_or_si256(weights, four);
+                }
+                (weights, none)
+            }
+            low::IQ3_XXS | low::IQ3_S => {
+                let (words, signs) = quant::iq3_words::<F>(block, run);
+                let magnitudes = _mm256_loadu_si256(words.as_ptr() as *const __m256i);
+                (magnitudes, sign_mask(signs))
+            }
+            low::IQ1_S | low::IQ1_M => {
+                let (codes, ups) = quant::low_codes::<F>(block, run);
+                let weights = expand_codes(codes, &quant::IQ1_LOOKUP);
+                // Each group's byte is added to its eight weights.
+                let ups = _mm256_set1_epi32(ups as i32);
+                let each = _mm256_shuffle_epi8(ups, eight_of_each());
+                (_mm256_add_epi8(weights, each), none)
+            }
+            _ => {
+                let (codes, signs) = quant::low_codes::<F>(block, run);
+                (expand_codes(codes, &quant::IQ2_LOOKUP), sign_mask(signs))
+            }
+        }
+    }
+}
+
+/// A shuffle that repeats each of four bytes eight times, where both halves
+/// of the register hold all four.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn eight_of_each() -> __m256i {
+    let low = _mm_set_epi64x(0x0101_0101_0101_0101, 0);
+    let high = _mm_set_epi64x(0x0303_0303_0303_0303, 0x0202_0202_0202_0202);
+    _mm256_set_m128i(high, low)
+}
+
+/// 255 for each of 32 bytes whose bit of `signs` is set.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn sign_mask(signs: u32) -> __m256i {
+    let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), eight_of_each());
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bits), bits)
+}
+
+/// The 32 levels that four grid codes stand for, 2-bit indices into `lookup`
+/// (see [`quant::low_lookup`]).
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn expand_codes(codes: u64, lookup: &[i8; 16]) -> __m256i {
+    // Each byte of the codes four times, for the four indices it holds.
+    let low = _mm_set_epi32(0x0303_0303, 0x0202_0202, 0x0101_0101, 0);
+    let high = _mm_set_epi32(0x0707_0707, 0x0606_0606, 0x0505_0505, 0x0404_0404);
+    let bytes = _mm256_set1_epi64x(codes as i64);
+    let bytes = _mm256_shuffle_epi8(bytes, _mm256_set_m128i(high, low));
+    // Each place keeps its own index, where it lies in the byte, and the
+    // ones in the upper half of a byte move to the lower.
+    let indices = _mm256_and_si256(bytes, _mm256_set1_epi32(0xc030_0c03u32 as i32));
+    let indices = _mm256_or_si256(indices, _mm256_srli_epi16::<4>(indices));
+    let indices = _mm256_and_si256(indices, _mm256_set1_epi8(15));
+    // SAFETY: the lookup holds 16 bytes.
+    let levels = unsafe { _mm_loadu_si128(lookup.as_ptr() as *const __m128i) };
+    _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(levels), indices)
+}
+
+/// The row kernel of the low-bit format `F`.
+///
+/// Products are added in pairs to 16 bits, and the factors of the two
+/// sub-blocks of a run multiply and widen them in one instruction. Zero
+/// points and minimums come off through the sums of the activations. Only
+/// the block's scale is a float.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_low<const F: u8>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    let mut total = 0.0f32;
+    // The two factors of a run, for the 8 pairs of products in each half.
+    let halves = _mm256_set_m128i(_mm_set1_epi16(0x0302), _mm_set1_epi16(0x0100));
+    for g in 0..n / 256 {
+        // SAFETY: the caller guarantees `row` holds `n / 256` blocks and
+        // `act` describes `n` activations in groups of 256.
+        unsafe {
+            let block = row.add(g * low::bytes(F));
+            let scales = quant::low_scales::<F>(block);
+            let acts = act.q.add(g * 256);
+            let mut sum = _mm256_setzero_si256();
+            for run in 0..8 {
+                let mut run_acts = _mm256_loadu_si256(acts.add(run * 32) as *const __m256i);
+                let (weights, negative) = low_run::<F>(block, run);
+                if low::signed(F) {
+                    // The activations take the signs of the weights.
+                    let signs = _mm256_or_si256(negative, _mm256_set1_epi8(1));
+                    run_acts = _mm256_sign_epi8(run_acts, signs);
+                }
+                let pairs = _mm256_maddubs_epi16(weights, run_acts);
+                let two = scales.factors.as_ptr().add(2 * run) as *const i32;
+                let factors = _mm256_set1_epi32(two.read_unaligned());
+                let factors = _mm256_shuffle_epi8(factors, halves);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, factors));
+            }
+            let mut integer = add_lanes(sum);
+            let sums = _mm256_loadu_si256(act.sums.add(g * 16) as *const __m256i);
+            // The sums of the activations times 16 integers of the block.
+            let weigh = |by: &[i16; 16]| {
+                let by = _mm256_loadu_si256(by.as_ptr() as *const __m256i);
+                add_lanes(_mm256_madd_epi16(by, sums))
+            };
+            if low::zero(F) != 0 {
+                integer -= low::zero(F) * weigh(&scales.factors);
+            }
+            let mut value = scales.scale * integer as f32;
+            if F == low::Q2_K {
+                value -= scales.minimum * weigh(&scales.minimums) as f32;
+            }
+            total += value * *act.scale.add(g);
+        }
+    }
+    total
+}
+
+/// Adds the eight lanes of an integer register.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn add_lanes(v: __m256i) -> i32 {
+    let quad = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let pair = _mm_add_epi32(quad, _mm_unpackhi_epi64(quad, quad));
+    let single = _mm_add_epi32(pair, _mm_shuffle_epi32::<1>(pair));
+    _mm_cvtsi128_si32(single)
+}
+
+/// Fills a tile with rows of the low-bit format `F`.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn fill_low<const F: u8>(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
+    let (q, scale) = (tile.q.as_mut_ptr(), tile.scale.as_mut_ptr());
+    let offset = tile.offset.as_mut_ptr();
+    let mut has_offset = false;
+    for block in 0..tile.cols / 256 {
+        let at = rows.map(|row| row.add(block * low::bytes(F)));
+        // SAFETY: `tile_fill` guarantees blocks for every column of eight
+        // rows, and `prepare` sized the tile for them.
+        unsafe {
+            for run in 0..8 {
+                let weights = at.map(|row| {
+                    let (weights, negative) = low_run::<F>(row, run);
+                    match F {
+                        low::Q2_K | low::Q3_K => weights,
+                        low::IQ1_S | low::IQ1_M => {
+                            _mm256_sub_epi8(weights, _mm256_set1_epi8(low::zero(F) as i8))
+                        }
+                        // Negating is inverting and adding one.
+                        _ => _mm256_sub_epi8(_mm256_xor_si256(weights, negative), negative),
+                    }
+                });
+                store_columns(q.add((block * 8 + run) * 256), weights);
+            }
+            let scales = at.map(|row| quant::low_scales::<F>(row));
+            for half in 0..2 {
+                let first = (block * 16 + half * 8) * 8;
+                let mut values = [_mm256_setzero_ps(); 8];
+                let mut offsets = values;
+                for (r, row) in scales.iter().enumerate() {
+                    let part = row.factors.as_ptr().add(half * 8) as *const __m128i;
+                    let factors = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(part)));
+                    values[r] = _mm256_mul_ps(_mm256_set1_ps(row.scale), factors);
+                    offsets[r] = match F {
+                        low::Q2_K => {
+                            let part = row.minimums.as_ptr().add(half * 8) as *const __m128i;
+                            let minimums = _mm256_cvtepi16_epi32(_mm_loadu_si128(part));
+                            let minimums = _mm256_cvtepi32_ps(minimums);
+                            let product = _mm256_mul_ps(_mm256_set1_ps(row.minimum), minimums);
+                            _mm256_xor_ps(product, _mm256_set1_ps(-0.0))
+                        }
+                        // Tiles keep the zero point of Q3_K in their offsets.
+                        // The other formats have none, and zero times a
+                        // scale that is not a number is not one either, as
+                        // in the portable fill.
+                        _ => {
+                            let zero = if F == low::Q3_K { low::zero(F) } else { 0 };
+                            let product = _mm256_mul_ps(_mm256_set1_ps(zero as f32), values[r]);
+                            _mm256_sub_ps(_mm256_setzero_ps(), product)
+                        }
+                    };
+                    let some = _mm256_cmp_ps::<_CMP_NEQ_UQ>(offsets[r], _mm256_setzero_ps());
+                    has_offset |= _mm256_movemask_ps(some) != 0;
+                }
+                store_affine(scale.add(first), values, 1);
+                store_affine(offset.add(first), offsets, 1);
+            }
+        }
+    }
+    has_offset
+}

@@ -205,6 +205,24 @@ fn exp_is_accurate_across_its_range() {
 }
 
 #[test]
+fn tanh_stays_close_to_the_real_one() {
+    let step = |i: i32| i as f32 * 1e-3;
+    for x in (-12_000..=12_000)
+        .map(step)
+        .chain([1e-6, -1e-6, 1e-3, 0.3466, 100.0])
+    {
+        let got = scalar::tanh_approx(x) as f64;
+        let expected = (x as f64).tanh();
+        assert!(
+            (got - expected).abs() <= 3e-7 * expected.abs(),
+            "tanh({x}) is {expected}, got {got}"
+        );
+    }
+    assert_eq!(scalar::tanh_approx(0.0), 0.0);
+    assert_eq!(scalar::tanh_approx(f32::INFINITY), 1.0);
+}
+
+#[test]
 fn float_kernels_match_the_definition() {
     let mut rng = Rng(11);
     for kernels in available() {
