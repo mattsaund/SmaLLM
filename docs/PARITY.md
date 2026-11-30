@@ -19,7 +19,7 @@ x86 CPU, Intel Core i7-14700K, 8 threads, llama.cpp b11846 with its
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 0.89 to 1.40 MB, no dependencies | 7.7 MB of CPU libraries | Much larger, bundles GPU runtimes |
+| Binary size | 1.08 to 1.74 MB, no dependencies | 8.3 MB of CPU libraries, 23.6 MB with its server (b12711) | Much larger, bundles GPU runtimes |
 | Anonymous memory, Llama 3.2 1B, 4K context | 24 MB | 636 MB | Not measured (built on llama.cpp) |
 | Anonymous memory, gpt-oss-20b | 59 MB | 9,966 MB | Not measured |
 | Generation speed | Faster on 15 of 15 models, by 8 to 64% | 5% faster on one thread (Llama 3.2 1B) | Not measured |
@@ -163,8 +163,8 @@ joined. Anonymous memory after the prompt: SmaLLM 26 MB (LFM3) and 38 MB
 
 ## Summary
 
-**Ahead:** memory (6 to 170 times less anonymous memory), size (about a
-fifth of llama.cpp's libraries), and CPU speed on x86, with one client and
+**Ahead:** memory (6 to 170 times less anonymous memory), size (a fifth
+of llama.cpp's libraries, a fifteenth with its server), and CPU speed on x86, with one client and
 with several.
 
 **At parity:** CPU inference for the most-used model families, every

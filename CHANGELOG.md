@@ -140,7 +140,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   where those are, and without them nothing is freed.
 - **Smaller for what it does.** The program is compiled for size apart from
   the engine, and Linux programs have their relocations packed and identical
-  functions merged. Together that is 123 KB off.
+  functions merged. Together that is 123 KB off. Binaries are 1.08 to 1.74 MB,
+  from 0.89 to 1.40.
 - **Changes to the library.** `chat::Format` is no longer `Copy`.
   `generate::chat`, `chat_tokens` and `chat_tokens_fitting` take `&Format` and
   return errors, since a model's template can fail. `chat::Message` has
