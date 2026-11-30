@@ -11,8 +11,8 @@ use smallm::generate::{self, Options, Stats};
 use smallm::{Model, Session};
 
 use super::{
-    CONTEXT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template, describe,
-    load_model, sampler_config, stats_line,
+    CONTEXT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
+    describe, load_model, sampler_config, stats_line,
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::term;
@@ -52,6 +52,7 @@ fn specs() -> Vec<Spec> {
         .chain(SESSION_SPECS)
         .chain(CONTEXT_SPECS)
         .chain(SAMPLER_SPECS)
+        .chain(GRAMMAR_SPECS)
         .chain(TEMPLATE_SPECS)
         .collect()
 }
@@ -78,6 +79,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         stats: verbose || (term::stderr_is_terminal() && !args.has("quiet")),
     };
 
+    let grammar = super::grammar_option(&args)?;
     let loaded = load_model(name, &args)?;
     let model = &loaded.model;
     let template = chat_template(&args, model)?;
@@ -92,6 +94,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         reasoning: false,
         overflow,
         keep,
+        grammar,
     };
     if verbose {
         eprintln!(

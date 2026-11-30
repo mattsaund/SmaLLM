@@ -22,11 +22,13 @@ Each module depends only on the ones below it in this list:
 | Module | Role |
 |---|---|
 | `error` | The error type. |
+| `json` | Reads and writes JSON. |
 | `gguf` | Reads the model file: metadata and the tensor table. |
 | `tensor` | Tensor types and the bit layout of quantized blocks. |
 | `kernels` | Dot products, scalar and SIMD, picked at startup. |
 | `threads` | The thread pool that runs the kernels in parallel. |
 | `tokenizer` | Text to token ids and back. |
+| `grammar` | Output that follows a grammar or a JSON schema. |
 | `model` | Weights, the forward pass and the key/value cache. |
 | `sampler` | Picks the next token from the logits. |
 | `chat` | Formats a conversation the way a model was trained on. |
@@ -463,6 +465,35 @@ The loop in `generate.rs` does the bookkeeping around it:
   follows those markers, so the reasoning can be shown faint, sent as its
   own field, or left out, and the markers never reach the output.
 
+### Answers that follow a grammar
+
+`grammar/` keeps an answer to a grammar, given in llama.cpp's GBNF or as a
+JSON schema, which `schema.rs` turns into one. Rules are compiled to byte
+ranges, so a token that ends in the middle of a character needs no special
+case. What may come next is a set of stacks, as in llama.cpp: the next byte
+range on top, and under it the places to return to.
+
+The states a grammar reaches are numbered as they are met, and the moves
+between them kept in tables. Most of a JSON document is in the same few
+states, so nearly every byte is one look at a table. The tables are dropped
+when there are more than 2,048 states, which only a grammar with long
+counted repeats reaches.
+
+The sampler picks a token freely first, and the grammar checks it, which
+takes about a microsecond. Only if it does not fit is the whole vocabulary
+masked and a second token picked. Drawing by probability, the two steps
+together choose each token as often as drawing from the fitting ones alone
+would. The mask walks the vocabulary in sorted order, so tokens with the
+same beginning share its work, and a beginning that does not fit skips all
+of them. For Llama 3's 128,256 tokens that takes 0.5 ms on average and 2 ms
+inside a string (Intel Core i7-14700K), and the masks of 64 states are kept.
+
+Reasoning is not constrained, when it is told from the answer. An answer
+that nothing can follow ends at once, without evaluating the model again for
+an end token.
+
+### Chat formats
+
 Chat formats are recognized from the template text in the model file and
 written out by hand. Running the template itself would take an interpreter
 several times the size of everything else in the module.
@@ -514,7 +545,7 @@ are nearly tied.
 ## What the engine does not do
 
 - It computes on the CPU. GPUs and NPUs are planned as further backends.
-- It runs text models of twenty-five architectures, and BERT and nomic-bert
+- It runs text models of twenty-seven architectures, and BERT and nomic-bert
   models for embeddings and reranking. No image or audio input.
 - It knows sixteen chat formats and does not interpret Jinja templates.
 - It reads one GGUF file per model. Models split across several files are

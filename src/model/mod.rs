@@ -29,9 +29,11 @@ mod weights;
 mod tests;
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::Result;
 use crate::gguf::Gguf;
+use crate::grammar::TokenBytes;
 use crate::tokenizer::Tokenizer;
 
 pub use config::{
@@ -60,6 +62,8 @@ pub struct Model {
     /// for the decoders that [`Session`] runs.
     encoder: Option<encoder::Encoder>,
     tokenizer: Tokenizer,
+    /// The vocabulary as grammars follow it, once one was asked for.
+    token_bytes: OnceLock<Arc<TokenBytes>>,
 }
 
 impl Model {
@@ -86,6 +90,7 @@ impl Model {
                 weights,
                 encoder: Some(encoder),
                 tokenizer,
+                token_bytes: OnceLock::new(),
             });
         }
         let mut config = Config::from_gguf(&file, tokenizer.n_tokens())?;
@@ -96,6 +101,7 @@ impl Model {
             weights,
             encoder: None,
             tokenizer,
+            token_bytes: OnceLock::new(),
         })
     }
 
@@ -123,6 +129,13 @@ impl Model {
     /// The model's tokenizer.
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
+    }
+
+    /// The vocabulary as grammars follow it. Made the first time, since it
+    /// takes a few megabytes that most uses never need.
+    pub fn token_bytes(&self) -> Arc<TokenBytes> {
+        let made = || Arc::new(TokenBytes::new(&self.tokenizer));
+        Arc::clone(self.token_bytes.get_or_init(made))
     }
 
     /// The underlying file: metadata and the tensor table.

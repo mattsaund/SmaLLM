@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::{Format, Template, Thinking};
 use smallm::generate::{Finish, Overflow, Stats};
+use smallm::grammar::Grammar;
+use smallm::json::Json;
 use smallm::model::CacheType;
 use smallm::tensor::type_name;
 use smallm::{Model, SamplerConfig, SessionConfig};
@@ -90,7 +92,6 @@ pub fn overflow_options(args: &Args) -> Result<(Overflow, Option<usize>), String
     Ok((overflow, args.number("keep")?))
 }
 
-/// Options of every command that generates text.
 /// Sampling options. Where the model file recommends a setting, that is the
 /// default, else the built-in one in parentheses.
 pub const SAMPLER_SPECS: [Spec; 19] = [
@@ -208,6 +209,55 @@ pub const TEMPLATE_SPECS: [Spec; 3] = [
     ),
 ];
 
+/// Options that keep an answer to a grammar.
+pub const GRAMMAR_SPECS: [Spec; 4] = [
+    value(
+        "grammar",
+        None,
+        "Keep the answer to this grammar, written in GBNF",
+    ),
+    value(
+        "grammar-file",
+        None,
+        "Keep the answer to the grammar in a file",
+    ),
+    value(
+        "json-schema",
+        Some('j'),
+        "Keep the answer to JSON that follows this schema ({} for any object)",
+    ),
+    value(
+        "json-schema-file",
+        None,
+        "Keep the answer to JSON that follows the schema in a file",
+    ),
+];
+
+/// Reads the grammar options.
+pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
+    let mut texts = Vec::new();
+    for spec in &GRAMMAR_SPECS {
+        let Some(given) = args.get(spec.long) else {
+            continue;
+        };
+        let text = match spec.long.strip_suffix("-file") {
+            Some(_) => std::fs::read_to_string(given).map_err(|e| format!("{given}: {e}"))?,
+            None => given.to_string(),
+        };
+        texts.push((spec.long.starts_with("json"), text));
+    }
+    let grammar = match &texts[..] {
+        [] => return Ok(None),
+        [(false, text)] => Grammar::parse(text),
+        [(true, text)] => {
+            let schema = Json::parse(text).map_err(|error| format!("JSON schema: {error}"))?;
+            Grammar::from_schema(&schema)
+        }
+        _ => return Err("give one grammar or one JSON schema".to_string()),
+    };
+    Ok(Some(Arc::new(grammar.map_err(|error| error.to_string())?)))
+}
+
 /// A model, and how long it took to open.
 pub struct Loaded {
     pub model: Arc<Model>,
@@ -282,7 +332,6 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
     })
 }
 
-/// Reads the sampling options. Without a seed, each run draws its own.
 /// Reads the sampling options. A setting not given on the command line or
 /// in the settings file takes the value the model file recommends, if any,
 /// else the built-in default. Without a seed, each run draws its own.

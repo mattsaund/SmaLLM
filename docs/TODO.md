@@ -126,7 +126,13 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 
 - [x] Sliding the context window when it fills, or keeping its start and dropping the middle.
 - [x] A half-precision key/value cache, to halve the memory of long contexts.
-- [ ] Grammar-constrained output (GBNF), and JSON that follows a schema.
+- [x] Grammar-constrained output (GBNF), and JSON that follows a schema, from the command line (`--grammar`,
+      `--json-schema`) and in the server (`response_format`, `grammar`, `json_schema`). A check takes about a
+      microsecond per token, and masking 128,256 tokens 0.5 ms.
+- [ ] Grammars in the C API and the Python binding.
+- [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
+- [ ] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the text
+      could be read as a prompt, several times faster than one token at a time.
 - [ ] Jinja chat templates, for models whose format is not one of the sixteen built in.
 - [x] More samplers: Mirostat 1 and 2, typical, XTC, top-n-sigma, dynamic temperature, presence and frequency
       penalties, and a bias on chosen tokens, in llama.cpp's order and with its option names.

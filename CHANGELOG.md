@@ -5,6 +5,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Answers that follow a grammar or a JSON schema.** `--grammar` and
+  `--grammar-file` take llama.cpp's GBNF, and `--json-schema` (`-j`) and
+  `--json-schema-file` a JSON schema. The server takes OpenAI's
+  `response_format` (`json_object` and `json_schema`) and llama.cpp's
+  `grammar` and `json_schema`. The schema keywords are types, properties in
+  the schema's order, required and additional ones, items and their number,
+  `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `$ref` within the document,
+  string lengths, patterns and the formats date, time, date-time and uuid,
+  and integer limits. Reasoning is free, only the answer is held to the
+  grammar. Generation is as fast as without one. The library has
+  `smallm::Grammar`, `generate::Options::grammar` and `smallm::json`.
 - **Layers with a sliding window free their cache.** Models that attend
   over a window (Gemma 2, 3 and 4, Nemotron, gpt-oss, LFM2 and LFM3,
   Inkling) keep what the window and the answer being written need, and give

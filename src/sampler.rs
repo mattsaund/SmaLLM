@@ -446,8 +446,9 @@ fn draw(rng: &mut Rng, probabilities: &[f32]) -> usize {
             return index;
         }
     }
-    // Rounding can leave the total a hair under one.
-    probabilities.len().saturating_sub(1)
+    // Rounding can leave the total a hair under one. A banned token, which
+    // has no probability at all, is still not drawn.
+    probabilities.iter().rposition(|&p| p > 0.0).unwrap_or(0)
 }
 
 /// Mirostat, after the temperature: truncates the candidates so that the

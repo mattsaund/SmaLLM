@@ -6,7 +6,6 @@
 //! | `commands/`   | One file per command.                              |
 //! | `server/`     | The HTTP API behind `smallm serve`.                |
 //! | `models.rs`   | Finds downloaded models.                           |
-//! | `json.rs`     | JSON for the API and the downloader.               |
 //! | `term.rs`     | Ctrl+C handling, and what the terminal can show.   |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
 //! | `sha256.rs`   | Checks that a download arrived intact.             |
@@ -15,7 +14,6 @@
 mod args;
 mod commands;
 mod config;
-mod json;
 mod models;
 mod screen;
 mod server;

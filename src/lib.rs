@@ -10,11 +10,13 @@
 //! | Module        | Role                                                     |
 //! |---------------|----------------------------------------------------------|
 //! | [`error`]     | The error type.                                          |
+//! | [`json`]      | Reads and writes JSON.                                   |
 //! | [`gguf`]      | Reads the model file: metadata and the tensor table.     |
 //! | [`tensor`]    | Tensor types and the bit layout of quantized blocks.     |
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
 //! | [`tokenizer`] | Text to token ids and back.                              |
+//! | [`grammar`]   | Output that follows a grammar or a JSON schema.          |
 //! | [`model`]     | Weights, the forward pass, and the key/value cache.      |
 //! | [`sampler`]   | Picks the next token from the logits.                    |
 //! | [`chat`]      | Formats a conversation the way a model was trained on.   |
@@ -40,6 +42,8 @@ pub mod chat;
 pub mod error;
 pub mod generate;
 pub mod gguf;
+pub mod grammar;
+pub mod json;
 pub mod kernels;
 pub mod model;
 pub mod sampler;
@@ -52,6 +56,7 @@ mod testing;
 
 pub use chat::{Format, Thinking};
 pub use error::{Error, Result};
+pub use grammar::Grammar;
 pub use model::{Model, Session, SessionConfig};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::Tokenizer;

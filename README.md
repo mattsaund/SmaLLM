@@ -83,6 +83,17 @@ choices: off is 0, which shortens its reasoning but does not end it. In the
 server, `chat_template_kwargs.enable_thinking` and `reasoning_effort` choose
 per request.
 
+**Structured output.** `--json-schema` (`-j`) keeps an answer to JSON that
+follows a schema, and `--grammar` to a grammar in llama.cpp's GBNF notation.
+The server takes OpenAI's `response_format` and llama.cpp's `grammar` and
+`json_schema`.
+
+```sh
+smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
+  "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+  "required": ["name", "age"]}'
+```
+
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
 where the file is, and writes it with the defaults the first time.

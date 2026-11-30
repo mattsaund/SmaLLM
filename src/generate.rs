@@ -9,10 +9,12 @@
 //! tokens already in the session, as every turn of a chat does, only the new
 //! part is evaluated.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::chat::{Format, Message};
 use crate::error::{Error, Result};
+use crate::grammar::{Constraint, Grammar, TokenBytes};
 use crate::model::Session;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
@@ -73,6 +75,10 @@ pub struct Options {
     /// Tokens at the start of the context that [`Overflow::Middle`] keeps.
     /// `None` keeps the prompt. At most half the window is kept either way.
     pub keep: Option<usize>,
+    /// What the answer must look like. Reasoning is free, when it is told
+    /// from the answer (see [`reasoning`](Options::reasoning)). An answer
+    /// that the grammar has nothing to add to ends there.
+    pub grammar: Option<Arc<Grammar>>,
 }
 
 /// A piece of generated text, and whether it belongs to the model's
@@ -312,8 +318,12 @@ pub fn run_tokens_with(
     if prompt.is_empty() {
         return Err(Error::invalid("the prompt is empty"));
     }
-    let model = std::sync::Arc::clone(session.model());
+    let model = Arc::clone(session.model());
     let tokenizer = model.tokenizer();
+    let mut rail = options
+        .grammar
+        .as_ref()
+        .map(|grammar| Rail::new(Arc::clone(grammar), model.token_bytes()));
     let keep = options.keep.unwrap_or(prompt.len());
     let mut dropped = 0;
 
@@ -387,7 +397,15 @@ pub fn run_tokens_with(
         if options.max_tokens > 0 && generated >= options.max_tokens {
             break Finish::Length;
         }
-        let token = sampler.sample(session.logits(), session.tokens());
+        let token = match &mut rail {
+            Some(rail) if channels.answering() => {
+                match rail.sample(&mut sampler, session, &channels) {
+                    Some(token) => token,
+                    None => break Finish::End,
+                }
+            }
+            _ => sampler.sample(session.logits(), session.tokens()),
+        };
         if tokenizer.is_end(token) {
             break Finish::End;
         }
@@ -412,6 +430,9 @@ pub fn run_tokens_with(
             Flow::Stop => break Finish::Stop,
             Flow::Cancel => break Finish::Canceled,
         }
+        if rail.as_ref().is_some_and(Rail::finished) {
+            break Finish::End;
+        }
     };
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
         for (stream, reasoning) in [(&mut thoughts, true), (&mut answer, false)] {
@@ -433,6 +454,75 @@ pub fn run_tokens_with(
         dropped_tokens: dropped,
         context_bytes: session.cache_bytes(),
     })
+}
+
+/// Keeps an answer to a grammar.
+struct Rail {
+    constraint: Constraint,
+    tokens: Arc<TokenBytes>,
+    /// Whether any of the answer was written.
+    started: bool,
+    /// Whether the answer may still come after white space. One token of it
+    /// is let through, so that a model cannot write it without end.
+    blank: bool,
+    /// The logits with the tokens that do not fit taken out.
+    logits: Vec<f32>,
+}
+
+impl Rail {
+    fn new(grammar: Arc<Grammar>, tokens: Arc<TokenBytes>) -> Rail {
+        Rail {
+            constraint: Constraint::new(grammar, Arc::clone(&tokens)),
+            tokens,
+            started: false,
+            blank: true,
+            logits: Vec::new(),
+        }
+    }
+
+    /// Whether the answer is whole, with nothing that could follow.
+    fn finished(&self) -> bool {
+        self.constraint.finished()
+    }
+
+    /// Picks a token of the answer, or nothing when none fits.
+    ///
+    /// The choice is free at first and only checked, which is quick. If it
+    /// does not fit, a second one is made among the tokens that do. Drawing
+    /// by probability, the two steps together choose each token as often as
+    /// drawing from the fitting ones alone would.
+    fn sample(
+        &mut self,
+        sampler: &mut Sampler,
+        session: &Session,
+        channels: &Channels,
+    ) -> Option<u32> {
+        // Before the answer has begun, the model may still open its
+        // reasoning. White space between the two is not part of the answer.
+        let mut also = Vec::new();
+        if !self.started {
+            also.extend(channels.markers());
+            if channels.fresh && self.blank {
+                also.extend_from_slice(self.tokens.blanks());
+            }
+        }
+        let mut token = sampler.sample(session.logits(), session.tokens());
+        if !self.constraint.allows(token) && !also.contains(&token) {
+            self.logits.clear();
+            self.logits.extend_from_slice(session.logits());
+            if !self.constraint.apply(&mut self.logits, &also) {
+                return None;
+            }
+            token = sampler.sample(&self.logits, session.tokens());
+        }
+        if self.constraint.allows(token) {
+            self.constraint.accept(token);
+            self.started = true;
+        } else if self.tokens.blanks().contains(&token) {
+            self.blank = false;
+        }
+        Some(token)
+    }
 }
 
 /// Follows which part of its output a model is writing: its reasoning or
@@ -515,6 +605,24 @@ impl Channels {
             header: None,
             fresh: false,
         }
+    }
+
+    /// Whether the next token is part of the answer, rather than reasoning
+    /// or a header.
+    fn answering(&self) -> bool {
+        !self.reasoning && self.header.is_none() && !self.naming
+    }
+
+    /// The tokens that may come before an answer, such as the one that opens
+    /// the reasoning.
+    fn markers(&self) -> Vec<u32> {
+        let mut markers = Vec::new();
+        markers.extend(self.think.map(|(open, _)| open));
+        markers.extend(self.gemma.map(|(open, _)| open));
+        markers.extend(self.harmony.into_iter().flatten());
+        markers.extend(self.inkling.into_iter().flatten());
+        markers.extend(self.constrain);
+        markers
     }
 
     /// Where the text of `token`, `piece`, goes: `None` to drop it, or the
@@ -857,6 +965,89 @@ mod tests {
             header: None,
             fresh: false,
         }
+    }
+
+    #[test]
+    fn a_grammar_holds_whatever_the_model_would_say() {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap());
+        let config = SessionConfig {
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(model, config).unwrap();
+        let grammar = Grammar::parse("root ::= (\"w5\" | \"w1\" [0-2]){3} \"w29\"?").unwrap();
+        let grammar = Some(Arc::new(grammar));
+        let mut texts = std::collections::HashSet::new();
+        for seed in 0..40 {
+            let options = Options {
+                max_tokens: 20,
+                sampler: SamplerConfig {
+                    temperature: if seed == 0 { 0.0 } else { 2.0 },
+                    seed,
+                    ..Default::default()
+                },
+                grammar: grammar.clone(),
+                ..Default::default()
+            };
+            let mut text = String::new();
+            let stats = run_tokens(&mut session, &[1, 5, 9], &options, |piece| {
+                text.push_str(piece);
+                true
+            })
+            .unwrap();
+            assert_eq!(stats.finish, Finish::End, "{text}");
+            let mut rest = text.strip_suffix("w29").unwrap_or(&text);
+            for _ in 0..3 {
+                let part = ["w5", "w10", "w11", "w12"]
+                    .iter()
+                    .find_map(|part| rest.strip_prefix(part));
+                rest = part.unwrap_or_else(|| panic!("{text}"));
+            }
+            assert_eq!(rest, "", "{text}");
+            // An answer that nothing can follow ends without an end token.
+            assert_eq!(
+                stats.generated_tokens,
+                if text.ends_with("w29") { 4 } else { 3 }
+            );
+            texts.insert(text);
+        }
+        assert!(texts.len() > 10, "{texts:?}");
+
+        // Nothing in the vocabulary fits this one.
+        let options = Options {
+            grammar: Some(Arc::new(Grammar::parse("root ::= \"x\"").unwrap())),
+            ..Default::default()
+        };
+        let stats = run_tokens(&mut session, &[1, 5, 9], &options, |_| true).unwrap();
+        assert_eq!((stats.finish, stats.generated_tokens), (Finish::End, 0));
+    }
+
+    #[test]
+    fn a_grammar_leaves_reasoning_alone() {
+        // The answer starts after the closing tag.
+        let mut router = channels(Some((10, 11)), None);
+        assert!(router.answering());
+        assert_eq!(router.markers(), [10, 5]);
+        router.route(10, b"<think>");
+        assert!(!router.answering());
+        router.route(20, b"plan");
+        assert!(!router.answering());
+        router.route(11, b"</think>");
+        assert!(router.answering() && router.fresh);
+        // Harmony's headers are free too, and so are its other channels.
+        let mut router = channels(None, Some([1, 2, 3, 4]));
+        assert!(router.answering());
+        for (token, text) in [(2, "<|channel|>"), (20, "analysis"), (3, "<|message|>")] {
+            router.route(token, text.as_bytes());
+            assert!(!router.answering(), "{text}");
+        }
+        for (token, text) in [(21, "so"), (4, "<|end|>"), (1, "<|start|>"), (22, "final")] {
+            router.route(token, text.as_bytes());
+            assert!(!router.answering(), "{text}");
+        }
+        router.route(3, b"<|message|>");
+        assert!(router.answering());
     }
 
     #[test]

@@ -21,11 +21,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::{Format, Message, Role, Thinking};
 use smallm::generate::{self, Finish, Options, Overflow, Stats};
+use smallm::grammar::Grammar;
+use smallm::json::Json;
 use smallm::model::{Embedder, Pooling, normalize};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Request};
-use crate::json::Json;
 
 /// Connections served at once. More than this are turned away, which keeps
 /// a flood of requests from exhausting threads.
@@ -672,6 +673,7 @@ impl Job {
             reasoning: kind == Kind::Chat,
             overflow: Overflow::default(),
             keep: None,
+            grammar: grammar(body)?.map(Arc::new),
         };
         let include_usage = body
             .get("stream_options")
@@ -697,6 +699,52 @@ impl Job {
             stream: body.get("stream").and_then(Json::as_bool).unwrap_or(false),
             include_usage,
         })
+    }
+}
+
+/// What a request wants the answer to look like: OpenAI's
+/// `response_format`, or llama.cpp's `grammar` and `json_schema`.
+fn grammar(body: &Json) -> Result<Option<Grammar>, String> {
+    let given = |name: &str| body.get(name).filter(|value| **value != Json::Null);
+    let mut schema = given("json_schema");
+    let mut any_object = false;
+    if let Some(format) = given("response_format") {
+        match format.get("type").and_then(Json::as_str) {
+            Some("text") => {}
+            // llama.cpp takes a schema here too.
+            Some("json_object") => match format.get("schema") {
+                Some(given) => schema = Some(given),
+                None => any_object = true,
+            },
+            Some("json_schema") => {
+                let wrapper = format.get("json_schema");
+                schema = wrapper.and_then(|wrapper| wrapper.get("schema"));
+                if schema.is_none() {
+                    return Err("'response_format' has no schema".to_string());
+                }
+            }
+            _ => {
+                return Err(
+                    "'response_format' is of the type text, json_object or json_schema".to_string(),
+                );
+            }
+        }
+    }
+    let text = match given("grammar") {
+        None => None,
+        Some(Json::String(text)) if text.is_empty() => None,
+        Some(Json::String(text)) => Some(text),
+        Some(_) => return Err("'grammar' must be a string".to_string()),
+    };
+    match (text, schema) {
+        (Some(_), _) if schema.is_some() || any_object => {
+            Err("give a grammar or a JSON schema, not both".to_string())
+        }
+        (Some(text), _) => Grammar::parse(text).map(Some).map_err(|e| e.to_string()),
+        (None, Some(schema)) => Grammar::from_schema(schema)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        (None, None) => Ok(any_object.then(Grammar::json_object)),
     }
 }
 
