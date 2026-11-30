@@ -2314,7 +2314,7 @@ unsafe fn q6_k_rows<D: ByteDot, const V: usize>(
     total
 }
 
-/// The row kernels for four vectors. See [`DotQuant4`](super::DotQuant4).
+/// The row kernels for four vectors. See [`DotQuant4`].
 fn row_quant4(ty: TensorType) -> Option<DotQuant4> {
     match ty {
         TensorType::Q4K => Some(row4_q4_k),
