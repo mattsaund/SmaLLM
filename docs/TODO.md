@@ -24,16 +24,32 @@ The leads in speed, memory and size have to hold. These come first:
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
 - [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
 
+### Every model on GPUs
+
+Also for the next release. These run on the CPU today, even where there is a GPU. Each one is for both Vulkan and Metal.
+Most of the list is from `src/model/device/support.rs`, which decides what a GPU runs.
+
+- [ ] Mixtures of experts (gpt-oss, Mixtral, Qwen3-MoE, GLM-4.5, DeepSeek-MoE, Granite MoE and the others).
+- [ ] Gemma 4, which needs inputs per layer and scales of blocks. Gemma 4 with experts as well, which the CPU refuses
+      too.
+- [ ] Gemma 3n, which needs inputs per layer, several residual streams and sparse gates.
+- [ ] Hybrids: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and beside
+      attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next, Kimi Linear) and lightning attention (MiniMax-01).
+- [ ] Models without attention: Mamba, Mamba 2, RWKV-6, RWKV-7 and RWKV's distillations.
+- [ ] Latent attention (DeepSeek V2 and V3), and sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
+- [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
+      K3). The blocks of Inkling 2 and Metis 16.
+- [ ] Attention by distance (BLOOM, MPT, Jais, Refact, Baichuan 13B).
+- [ ] Encoders: BERT and its relatives, Jina's, and T5.
+- [ ] LoRA adapters and control vectors.
+- [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
+- [ ] Embeddings as input, which images and audio need.
+- [ ] What few models have: norms inside of blocks (BitNet), blocks that run several times (Nanbeige, HRM-Text), adapters
+      that are part of the model (Granite Switch), scores of some tokens (Moshi, Qwen3-TTS), and the parts of ZAYA1,
+      Limite, K2 Horizon, Muse Spark, Arctic, Beam, Deci, Talkie, Raon 1 and ZONOS3.
+
 ### Later, for GPUs
 
-What 0.7.0 left out.
-
-- [ ] Mixtures of experts on GPUs. They run on the CPU today.
-- [ ] Gemma 4 with experts, on the CPU and on GPUs. Such files are refused today.
-- [ ] More kinds of blocks on GPUs: short convolutions (LFM), Mamba and delta nets (Granite 4.0 H, Falcon-H1, Qwen3.5),
-      inputs per layer (Gemma 4, Gemma 3n), latent attention, RWKV, and encoders. What a GPU does not know runs on the
-      CPU.
-- [ ] LoRA adapters and control vectors on GPUs, and draft models that read hidden states of a model there.
 - [ ] Compact formats in their own layouts on GPUs: IQ1 to IQ4, MXFP4, NVFP4 and the ternary ones. They are kept as
       8-bit integers there today, which takes more memory.
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.

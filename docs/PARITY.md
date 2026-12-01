@@ -279,8 +279,8 @@ full-context handling.
 6. Q4_0 prompts on ARM (7 percent on two cores).
 7. The first answer after a start on a GPU (2.6 seconds against CUDA's 1.8).
 
-Images, audio, speech, NPUs and splitting models across machines are next
-([TODO.md](TODO.md)).
+Images, audio, speech, NPUs, splitting models across machines, and the models
+that do not run on GPUs yet are next ([TODO.md](TODO.md)).
 
 ## Keeping this page current
 
