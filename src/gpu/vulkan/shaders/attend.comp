@@ -1,0 +1,311 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+
+layout(local_size_x = 128) in;
+
+#include "heads.glsl"
+
+// Attention. A workgroup does one query head of one row.
+//
+// It takes the visible positions a chunk at a time: scores them, turns the
+// scores into weights that are right up to a common factor, and adds the
+// weighted values up. When a chunk raises the largest score, what was added
+// up so far is scaled down to match. So nothing but the sums is kept from
+// one chunk to the next, however long the context is.
+//
+// The row's own position is left out of the chunks and comes last, since its
+// key and value may not have reached the cache yet.
+//
+// Drivers may compile variants of this to arithmetic that rounds differently.
+// So single rows and several take the same one, and agree to the last bit.
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer WordsOut {
+    uint at[];
+};
+
+shared vec4 query[2 * ROW_QUADS];
+shared vec4 own_key[2 * ROW_QUADS];
+shared vec4 own_value[2 * ROW_QUADS];
+shared float weights[256];
+shared vec4 parts[2 * WIDTH];
+
+// Positions whose values an invocation adds up in a chunk: those that leave
+// its share when divided by the number of shares.
+const uint SHARES = WIDTH / ROW_QUADS;
+const uint SLOTS = (256 + SHARES - 1) / SHARES;
+
+void main() {
+    uint index = first_row + gl_WorkGroupID.y;
+    uint head = gl_WorkGroupID.x;
+    uint invocation = gl_LocalInvocationIndex;
+    uint sharing = heads / kv_heads;
+    uint kv_head = head / sharing;
+
+    // Everything that the row's own query, key and value are made of.
+    Row row = rows.at[index];
+    float scale = has(SCALED) ? scales.at[index] : 1.0;
+    uint batch_row = gl_WorkGroupID.y;
+    uint q_at = head * DIM;
+    uint k_at = kv_head * DIM;
+    uint q_gain_at = has(ROW_NORM) || has(OWN_GAINS) ? head * DIM : 0;
+    uint k_gain_at = has(ROW_NORM) || has(OWN_GAINS) ? kv_head * DIM : 0;
+    bool gained = has(ROW_NORM) || has(HEAD_NORM);
+    Element new_query[ROUNDS];
+    Element key[ROUNDS];
+    float value[ROUNDS];
+    vec2 turn[ROUNDS];
+    vec3 squares = vec3(0.0);
+    [[unroll]] for (uint n = 0; n < ROUNDS; n++) {
+        uint j = invocation + n * WIDTH;
+        new_query[n] = Element(0.0, 0.0, 1.0, 1.0);
+        key[n] = Element(0.0, 0.0, 1.0, 1.0);
+        value[n] = 0.0;
+        turn[n] = vec2(1.0, 0.0);
+        if (j < DIM) {
+            uint other = j < ROPE ? partner(j) : j;
+            new_query[n].value = projected(q, batch_row, q_stride, q_at + j, scale);
+            new_query[n].other = projected(q, batch_row, q_stride, q_at + other, scale);
+            if (gained) {
+                new_query[n].gain = q_gain.at[q_gain_at + j];
+                new_query[n].other_gain = q_gain.at[q_gain_at + other];
+            }
+            if (j < ROPE) {
+                turn[n] = angle(index * ROPE, j);
+            }
+            float counted = new_query[n].value;
+            if (has(NORM_AFTER)) {
+                counted = rotated(j, new_query[n].value, new_query[n].other, turn[n]);
+            }
+            squares.x += counted * counted;
+            if (has(FUSED)) {
+                key[n].value = projected(k, index, k_stride, k_at + j, scale);
+                key[n].other = projected(k, index, k_stride, k_at + other, scale);
+                if (gained) {
+                    key[n].gain = k_gain.at[k_gain_at + j];
+                    key[n].other_gain = k_gain.at[k_gain_at + other];
+                }
+                value[n] = projected(v, index, k_stride, k_at + j, scale);
+                counted = key[n].value;
+                if (has(NORM_AFTER)) {
+                    counted = rotated(j, key[n].value, key[n].other, turn[n]);
+                }
+                squares.y += counted * counted;
+                squares.z += value[n] * value[n];
+            }
+        }
+    }
+    vec3 norms = vec3(1.0);
+    if (has(HEAD_NORM) || (has(VALUE_NORM) && has(FUSED))) {
+        norms = inversesqrt(workgroup_add(squares) / float(DIM) + eps);
+    }
+    if (has(ROW_NORM)) {
+        norms.x = rare.q_scales.at[batch_row];
+        norms.y = has(FUSED) ? rare.k_scales.at[index] : 1.0;
+    }
+    float factor = attention_scale;
+    if (has(TEMPERATURE)) {
+        factor *= row.temperature;
+    }
+    [[unroll]] for (uint n = 0; n < ROUNDS; n++) {
+        uint j = invocation + n * WIDTH;
+        if (j < DIM) {
+            float made = turned(j, new_query[n], norms.x, turn[n]);
+            if (has(HEAD_NORM) && has(NORM_AFTER)) {
+                made *= norms.x * new_query[n].gain;
+            }
+            query[j >> 2][j & 3] = made * factor;
+            if (has(FUSED)) {
+                made = turned(j, key[n], norms.y, turn[n]);
+                if (has(HEAD_NORM) && has(NORM_AFTER)) {
+                    made *= norms.y * key[n].gain;
+                }
+                new_key[j] = made;
+                new_value[j] = has(VALUE_NORM) ? value[n] * norms.z : value[n];
+            }
+        } else if (j < 8 * ROW_QUADS) {
+            query[j >> 2][j & 3] = 0.0;
+        }
+    }
+    barrier();
+
+    // Its own key and value join the cache. Every head that reads them makes
+    // them, and the first one writes them.
+    uint position = row.position;
+    uint own_chunk = position / 256;
+    uint own_slot = position % 256;
+    Quads chunk = row.table.at[layer * row.stride + own_chunk];
+    if (invocation < ROW_QUADS) {
+        uint quad = invocation;
+        uvec4 key_quad;
+        uvec4 value_quad;
+        if (has(FUSED)) {
+            key_quad = packed_key(quad);
+            value_quad = packed_value(quad);
+            if (head % sharing == 0) {
+                ChunkOut place = ChunkOut(chunk);
+                place.at[key_at(kv_head, own_slot, quad)] = key_quad;
+                place.at[value_at(kv_head, own_slot, quad)] = value_quad;
+            }
+        } else {
+            key_quad = chunk.at[key_at(kv_head, own_slot, quad)];
+            value_quad = chunk.at[value_at(kv_head, own_slot, quad)];
+        }
+        own_key[2 * quad] = low_half(key_quad);
+        own_key[2 * quad + 1] = high_half(key_quad);
+        own_value[2 * quad] = low_half(value_quad);
+        own_value[2 * quad + 1] = high_half(value_quad);
+    }
+    // Rows of one conversation need each other's keys in the cache. Then this
+    // runs twice, and the first time ends here.
+    if (has(FUSED) && rows_in_batch == 0) {
+        return;
+    }
+    barrier();
+
+    // The visible positions.
+    uint end = has(BOTH_WAYS) ? row.end : position + 1;
+    uint first = 0;
+    if (window > 0) {
+        if (has(CHUNKED)) {
+            first = position / window * window;
+        } else if (has(BOTH_WAYS)) {
+            first = position - min(position, window / 2);
+            end = min(end, position + window / 2 + 1);
+        } else {
+            first = position + 1 - min(position + 1, window);
+        }
+    }
+
+    // Which quads of the values an invocation adds up.
+    uint column = invocation % ROW_QUADS;
+    uint share = invocation / ROW_QUADS;
+    vec4 low_sum = vec4(0.0);
+    vec4 high_sum = vec4(0.0);
+    float weight_sum = 0.0;
+    float own_weight = 0.0;
+    float top = -1e30;
+    if (has(SINKS)) {
+        top = rare.sinks.at[head];
+        weight_sum = invocation == 0 ? 1.0 : 0.0;
+    }
+
+    for (uint c = first / 256; c <= (end - 1) / 256; c++) {
+        chunk = row.table.at[layer * row.stride + c];
+        uint start = c * 256;
+        uint low = max(first, start) - start;
+        uint high = min(end - start, 256);
+
+        // Scores of two positions each.
+        float score[2];
+        [[unroll]] for (uint n = 0; n < 2; n++) {
+            uvec4 keys[ROW_QUADS];
+            [[unroll]] for (uint quad = 0; quad < ROW_QUADS; quad++) {
+                keys[quad] = chunk.at[key_at(kv_head, invocation + n * WIDTH, quad)];
+            }
+            float dotted = 0.0;
+            [[unroll]] for (uint quad = 0; quad < ROW_QUADS; quad++) {
+                dotted += dot(low_half(keys[quad]), query[2 * quad]);
+                dotted += dot(high_half(keys[quad]), query[2 * quad + 1]);
+            }
+            score[n] = dotted;
+        }
+        float best = -1e30;
+        [[unroll]] for (uint n = 0; n < 2; n++) {
+            uint slot = invocation + n * WIDTH;
+            if (c == own_chunk && slot == own_slot) {
+                float dotted = 0.0;
+                for (uint i = 0; i < 2 * ROW_QUADS; i++) {
+                    dotted += dot(own_key[i], query[i]);
+                }
+                score[n] = dotted;
+            }
+            if (has(SOFTCAP)) {
+                score[n] = soft_capped(score[n], rare.softcap);
+            }
+            if (slot < low || slot >= high) {
+                score[n] = -1e30;
+            }
+            best = max(best, score[n]);
+        }
+        best = max(workgroup_max(best), top);
+        float shrink = exp(top - best);
+        top = best;
+        low_sum *= shrink;
+        high_sum *= shrink;
+        weight_sum *= shrink;
+        own_weight *= shrink;
+
+        // Weights.
+        [[unroll]] for (uint n = 0; n < 2; n++) {
+            uint slot = invocation + n * WIDTH;
+            float weight = slot >= low && slot < high ? exp(score[n] - best) : 0.0;
+            weights[slot] = weight;
+            weight_sum += weight;
+        }
+        barrier();
+        if (c == own_chunk) {
+            own_weight = weights[own_slot];
+        }
+
+        // Values.
+        if (share < SHARES) {
+            [[unroll]] for (uint block = 0; block < SLOTS; block += 8) {
+                uvec4 values[8];
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    uint slot = share + (block + i) * SHARES;
+                    values[i] = slot < 256 ? chunk.at[value_at(kv_head, slot, column)] : uvec4(0);
+                }
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    uint slot = share + (block + i) * SHARES;
+                    if (slot < 256) {
+                        bool own = c == own_chunk && slot == own_slot;
+                        float weight = own ? 0.0 : weights[slot];
+                        low_sum += weight * low_half(values[i]);
+                        high_sum += weight * high_half(values[i]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    float whole = workgroup_add(weight_sum);
+    parts[2 * invocation] = low_sum;
+    parts[2 * invocation + 1] = high_sum;
+    barrier();
+    if (share == 0) {
+        low_sum = own_weight * own_value[2 * column];
+        high_sum = own_weight * own_value[2 * column + 1];
+        [[unroll]] for (uint i = 0; i < SHARES; i++) {
+            low_sum += parts[2 * (column + i * ROW_QUADS)];
+            high_sum += parts[2 * (column + i * ROW_QUADS) + 1];
+        }
+        low_sum /= whole;
+        high_sum /= whole;
+        if (has(HEAD_GATES)) {
+            float gate = head_gate(batch_row, head, scale);
+            low_sum *= gate;
+            high_sum *= gate;
+        }
+        uint at = head * DIM + 8 * column;
+        [[unroll]] for (uint j = 0; j < 8; j += 2) {
+            if (8 * column + j < DIM) {
+                vec2 made = j < 4 ? vec2(low_sum[j], low_sum[j + 1])
+                                  : vec2(high_sum[j - 4], high_sum[j - 3]);
+                if (has(GATES)) {
+                    made *= vec2(element_gate(batch_row, at + j, scale),
+                                 element_gate(batch_row, at + j + 1, scale));
+                }
+                // Heads have an even width.
+                if (has(HALVES)) {
+                    WordsOut(result).at[result_pair(batch_row, at + j)] = packHalf2x16(made);
+                } else {
+                    result.at[batch_row * result_stride + at + j] = made.x;
+                    result.at[batch_row * result_stride + at + j + 1] = made.y;
+                }
+            }
+        }
+    }
+}

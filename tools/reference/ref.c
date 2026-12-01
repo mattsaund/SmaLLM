@@ -8,10 +8,37 @@
 //   ref ids    MODEL IDSFILE OUTFILE [LORA SCALE]
 //                                              raw f32 logits after the token
 //                                              ids listed in IDSFILE, with a
-//                                              LoRA adapter if one is given
-//   ref embed  MODEL TEXTFILE OUTFILE [rank]   an encoder's pooled output as
-//                                              raw f32: an embedding, or with
-//                                              rank, a reranker's scores
+//                                              LoRA adapter if one is given,
+//                                              and without flash attention if
+//                                              REF_NO_FLASH is set. A model
+//                                              with an encoder reads them with
+//                                              it, and decodes its start token
+//                                              and the same ids again
+//   ref embed  MODEL TEXTFILE OUTFILE [POOLING] [LORA SCALE]
+//                                              the pooled output of a text as
+//                                              raw f32. POOLING is mean, cls,
+//                                              last, or rank for a reranker's
+//                                              scores. The default is the
+//                                              model's own, also named by own
+//   ref states MODEL INPUT OUTFILE             the final hidden state of every token as
+//                                              raw f32, then the logits after the last
+//                                              one, if the model has logits. INPUT has
+//                                              the ids of tokens, or rows of floats in
+//                                              the place of their embeddings if its
+//                                              name ends in .rows
+//   ref decide MODEL IDSFILE ORDERSFILE OUTFILE
+//                                              the scores of a decision model's
+//                                              options as raw f32. ORDERSFILE
+//                                              has a number for each id: 1 to 3
+//                                              for the text of a question (noul,
+//                                              choice, score), 4 for that of an
+//                                              option, and 0 for the rest
+//   ref draft  MODEL DRAFT IDSFILE OUTFILE N   the scores that a draft model
+//                                              gives N tokens, as raw f32. The
+//                                              model reads the ids but the last
+//                                              one, and the tokens come after
+//                                              that: each is the best by the
+//                                              scores before it
 //   ref mem    MODEL N_CTX N_TOKENS THREADS    memory in use after loading,
 //                                              with a context, and after
 //                                              reading tokens (Linux only)
@@ -21,6 +48,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// From llama.cpp's llama-ext.h, which only C++ can include.
+extern bool set_decision_order(struct llama_batch_ext * batch, int32_t idx, int order)
+    __asm__("_Z34llama_batch_ext_set_decision_orderP15llama_batch_exti20llama_decision_order");
 
 static void quiet_log(enum ggml_log_level level, const char * text, void * user) {
     (void) user;
@@ -59,10 +90,120 @@ static void print_memory(const char * when) {
     printf("%-18s own %8.1f MB   file %8.1f MB\n", when, own / 1024.0, (file + shared) / 1024.0);
 }
 
+// Adds a LoRA adapter to what the model does.
+static int use_adapter(struct llama_model * model, struct llama_context * ctx, const char * path, const char * strength) {
+    struct llama_adapter_lora * lora = llama_adapter_lora_init(model, path);
+    if (!lora) { fprintf(stderr, "cannot load the adapter\n"); return 0; }
+    float scale = atof(strength);
+    if (llama_set_adapters_lora(ctx, &lora, 1, &scale)) { fprintf(stderr, "cannot use the adapter\n"); return 0; }
+    return 1;
+}
+
 static int argmax(const float * v, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (v[i] > v[best]) best = i;
     return best;
+}
+
+// Adds a token, a row in its place, or both to a batch. The state is what goes with it.
+static void add(struct llama_batch_ext * batch, llama_token token, llama_pos pos, bool output,
+                const float * row, int width, const float * state, int state_width) {
+    llama_pos places[4] = { pos, pos, pos, 0 };
+    struct llama_embd embd = { row, 1, (size_t) width }, more = { state, 1, (size_t) state_width };
+    int at = token >= 0 ? llama_batch_ext_add_token(batch, 0, token) : llama_batch_ext_add_embd(batch, 0, embd);
+    if (at < 0 || !llama_batch_ext_set_pos(batch, at, places) ||
+        (output && !llama_batch_ext_set_output_logits(batch, at, true)) ||
+        (token >= 0 && row && !llama_batch_ext_set_embd_token(batch, at, embd)) ||
+        (state && !llama_batch_ext_set_embd_state(batch, at, more))) {
+        fprintf(stderr, "cannot fill the batch\n");
+        exit(1);
+    }
+}
+
+static void run(struct llama_context * ctx, enum llama_process_type type, struct llama_batch_ext * batch) {
+    if (llama_process(ctx, type, batch)) { fprintf(stderr, "a draft model's batch failed\n"); exit(1); }
+    llama_batch_ext_clear(batch);
+}
+
+// Writes the scores that the draft model gives `count` tokens that follow `n` tokens and `next`, as
+// common/speculative.cpp drafts them.
+static void draft(struct llama_model * model, struct llama_model * draft_model, const llama_token * toks, int n,
+                  llama_token next, int count, FILE * out) {
+    char arch[64] = "", text[64];
+    llama_model_meta_val_str(draft_model, "general.architecture", arch, sizeof arch);
+    const int eagle = strcmp(arch, "eagle3") == 0, assists = strcmp(arch, "gemma4-assistant") == 0;
+    const int d = llama_model_n_embd(model), own = llama_model_n_embd(draft_model);
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(draft_model));
+    const int n_layer = llama_model_n_layer(model);
+    const int32_t * layers = llama_model_target_layer_ids(draft_model);
+    const int n_read = llama_model_target_layer_ids_n(draft_model), width = n_read * d;
+
+    struct llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = n + count + 64;
+    cp.n_batch = cp.n_ubatch = n + 64;
+    cp.n_threads = cp.n_threads_batch = 4;
+    cp.n_outputs_max = cp.n_batch;
+    cp.no_perf = true;
+    struct llama_context * ctx = llama_init_from_model(model, cp);
+    if (ctx) cp.ctx_other = ctx;
+    if (assists) cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    struct llama_context * dft = ctx ? llama_init_from_model(draft_model, cp) : NULL;
+    if (!dft) { fprintf(stderr, "cannot make the contexts\n"); exit(1); }
+
+    // What the model gives away while it reads.
+    for (int i = 0; i < n_read; i++) {
+        if (eagle && layers[i] == n_layer) llama_set_embeddings_nextn(ctx, true, false);
+        else llama_set_embeddings_layer_inp(ctx, layers[i], true);
+    }
+    if (assists) llama_set_embeddings_nextn(ctx, true, true);
+    llama_set_embeddings_nextn(dft, true, true);
+    if (llama_decode(ctx, llama_batch_get_one((llama_token *) toks, n))) { fprintf(stderr, "decode failed\n"); exit(1); }
+    float * read = malloc(sizeof(float) * (width + 1) * n);
+    for (int i = 0; i < n_read; i++) {
+        const float * given = eagle && layers[i] == n_layer
+            ? llama_get_embeddings_nextn(ctx) : llama_get_embeddings_layer_inp(ctx, layers[i]);
+        for (int row = 0; row < n; row++) memcpy(read + row * width + i * d, given + row * d, d * sizeof(float));
+    }
+    struct llama_batch_ext * batch = llama_batch_ext_init(dft);
+
+    if (eagle || assists) {
+        const float * row;
+        float * state = malloc(sizeof(float) * (own > d ? own : d));
+        const int carried = eagle ? own : d;
+        if (eagle) {
+            // The rows of the first model become those of the second, which go with the next tokens.
+            for (int i = 0; i < n; i++) add(batch, -1, i, true, read + i * width, width, NULL, 0);
+            run(dft, LLAMA_PROCESS_TYPE_ENCODE, batch);
+            float * fused = malloc(sizeof(float) * own * n);
+            memcpy(fused, llama_get_embeddings_nextn(dft), sizeof(float) * own * n);
+            for (int i = 0; i + 1 < n; i++) add(batch, toks[i + 1], i, false, fused + i * own, own, NULL, 0);
+            if (n > 1) run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+            row = fused + (n - 1) * own;
+        } else {
+            row = llama_get_embeddings_nextn_ith(ctx, n - 1);
+        }
+        memcpy(state, row, sizeof(float) * carried);
+        for (int i = 0; i < count; i++) {
+            if (eagle) add(batch, next, n - 1 + i, true, state, own, NULL, 0);
+            else add(batch, next, n, true, NULL, 0, state, d);
+            run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+            const float * scores = llama_get_logits_ith(dft, 0);
+            fwrite(scores, sizeof(float), n_vocab, out);
+            next = argmax(scores, n_vocab);
+            memcpy(state, llama_get_embeddings_nextn_ith(dft, 0), sizeof(float) * carried);
+        }
+        return;
+    }
+    // A block of masks behind the token.
+    const llama_token mask = llama_vocab_mask(llama_model_get_vocab(draft_model));
+    const bool causal = llama_model_meta_val_str(draft_model, "dflash.attention.causal", text, sizeof text) >= 0 &&
+        strcmp(text, "true") == 0;
+    llama_set_causal_attn(dft, causal);
+    for (int i = 0; i < n; i++) add(batch, -1, i, false, read + i * width, width, NULL, 0);
+    run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+    for (int i = 0; i <= count; i++) add(batch, i == 0 ? next : mask, n + i, true, NULL, 0, NULL, 0);
+    run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+    for (int i = 1; i <= count; i++) fwrite(llama_get_logits_ith(dft, i), sizeof(float), n_vocab, out);
 }
 
 int main(int argc, char ** argv) {
@@ -125,15 +266,25 @@ int main(int argc, char ** argv) {
         cp.embeddings = true;
         cp.no_perf = true;
         /* A reranker is only ranked when asked, as llama-server's --reranking does. */
-        if (argc > 5 && strcmp(argv[5], "rank") == 0) cp.pooling_type = LLAMA_POOLING_TYPE_RANK;
+        const char * pooling = argc > 5 ? argv[5] : "own";
+        if (strcmp(pooling, "mean") == 0) cp.pooling_type = LLAMA_POOLING_TYPE_MEAN;
+        if (strcmp(pooling, "cls") == 0) cp.pooling_type = LLAMA_POOLING_TYPE_CLS;
+        if (strcmp(pooling, "last") == 0) cp.pooling_type = LLAMA_POOLING_TYPE_LAST;
+        if (strcmp(pooling, "rank") == 0) cp.pooling_type = LLAMA_POOLING_TYPE_RANK;
         struct llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
-        /* A context without memory, as an encoder's, encodes when asked to decode. */
-        if (llama_decode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "decode failed\n"); return 1; }
+        if (argc > 7 && !use_adapter(model, ctx, argv[6], argv[7])) return 1;
+        /* A context without memory, as BERT's, encodes when asked to decode. T5's encoder has to
+           be asked to encode: decoding, it would only look back. */
+        struct llama_batch batch = llama_batch_get_one(toks, n);
+        if (llama_model_has_encoder(model) ? llama_encode(ctx, batch) : llama_decode(ctx, batch)) {
+            fprintf(stderr, "decode failed\n");
+            return 1;
+        }
         const float * embedding = llama_get_embeddings_seq(ctx, 0);
         if (!embedding) { fprintf(stderr, "no pooled output\n"); return 1; }
         int width = llama_pooling_type(ctx) == LLAMA_POOLING_TYPE_RANK
-            ? (int) llama_model_n_cls_out(model) : llama_model_n_embd(model);
+            ? (int) llama_model_n_cls_out(model) : llama_model_n_embd_out(model);
         FILE * out = fopen(argv[4], "wb");
         fwrite(embedding, sizeof(float), width, out);
         fclose(out);
@@ -143,11 +294,115 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    if (strcmp(mode, "states") == 0) {
+        if (argc < 5) { fprintf(stderr, "states MODEL INPUT OUTFILE\n"); return 2; }
+        size_t len;
+        char * input = read_file(argv[3], &len);
+        const char * dot = strrchr(argv[3], '.');
+        const int rows = dot && strcmp(dot, ".rows") == 0;
+        const int d = llama_model_n_embd(model), width = llama_model_n_embd_inp(model);
+        llama_token * toks = malloc(sizeof(llama_token) * (len + 1));
+        int n = rows ? (int) (len / sizeof(float) / d) : 0;
+        if (!rows) for (char * word = strtok(input, " \n"); word; word = strtok(NULL, " \n")) toks[n++] = atoi(word);
+        struct llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = cp.n_batch = cp.n_ubatch = n + 8;
+        cp.n_threads = 4;
+        cp.n_threads_batch = 4;
+        cp.embeddings = true;
+        cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        cp.no_perf = true;
+        struct llama_context * ctx = llama_init_from_model(model, cp);
+        if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
+        struct llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        /* Some models take wider rows, with what later blocks add for images. Sound has none of it. */
+        float * row = calloc(width, sizeof(float));
+        for (int i = 0; i < n; i++) {
+            /* Sound moves along every axis of a position alike. */
+            llama_pos pos[4] = { i, i, i, i };
+            if (rows) memcpy(row, (float *) input + (size_t) i * d, d * sizeof(float));
+            struct llama_embd embd = { row, 1, (size_t) width };
+            int at = rows ? llama_batch_ext_add_embd(batch, 0, embd) : llama_batch_ext_add_token(batch, 0, toks[i]);
+            if (at < 0 || !llama_batch_ext_set_pos(batch, at, pos) || !llama_batch_ext_set_output_embd(batch, at, true)) {
+                fprintf(stderr, "cannot fill the batch\n");
+                return 1;
+            }
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) { fprintf(stderr, "decode failed\n"); return 1; }
+        FILE * out = fopen(argv[4], "wb");
+        for (int i = 0; i < n; i++) {
+            const float * state = llama_get_embeddings_ith(ctx, i);
+            if (!state) { fprintf(stderr, "no hidden states\n"); return 1; }
+            fwrite(state, sizeof(float), llama_model_n_embd_out(model), out);
+        }
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        if (logits) fwrite(logits, sizeof(float), n_vocab, out);
+        fclose(out);
+        printf("%d positions\n", n);
+        return 0;
+    }
+
+    if (strcmp(mode, "decide") == 0) {
+        if (argc < 6) { fprintf(stderr, "decide MODEL IDSFILE ORDERSFILE OUTFILE\n"); return 2; }
+        size_t len, orders_len;
+        char * list = read_file(argv[3], &len);
+        char * orders = read_file(argv[4], &orders_len);
+        llama_token * toks = malloc(sizeof(llama_token) * (len + 1));
+        int * order = calloc(len + 1, sizeof(int));
+        int n = 0, n_orders = 0, n_options = 0;
+        for (char * word = strtok(list, " \n"); word; word = strtok(NULL, " \n")) toks[n++] = atoi(word);
+        for (char * word = strtok(orders, " \n"); word && n_orders < n; word = strtok(NULL, " \n")) {
+            order[n_orders] = atoi(word);
+            n_options += order[n_orders] == 4 && (n_orders == 0 || order[n_orders - 1] != 4);
+            n_orders++;
+        }
+        struct llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = cp.n_batch = cp.n_ubatch = n + 8;
+        cp.n_threads = 4;
+        cp.n_threads_batch = 4;
+        cp.embeddings = true;
+        cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        cp.no_perf = true;
+        struct llama_context * ctx = llama_init_from_model(model, cp);
+        if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
+        struct llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        for (int i = 0; i < n; i++) {
+            llama_pos pos = i;
+            int at = llama_batch_ext_add_token(batch, 0, toks[i]);
+            if (at < 0 || !llama_batch_ext_set_pos(batch, at, &pos) ||
+                !llama_batch_ext_set_output_embd(batch, at, true) || !set_decision_order(batch, at, order[i])) {
+                fprintf(stderr, "cannot fill the batch\n");
+                return 1;
+            }
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) { fprintf(stderr, "decode failed\n"); return 1; }
+        FILE * out = fopen(argv[5], "wb");
+        fwrite(llama_get_embeddings(ctx), sizeof(float), n_options, out);
+        fclose(out);
+        printf("%d tokens, %d options\n", n, n_options);
+        return 0;
+    }
+
+    if (strcmp(mode, "draft") == 0) {
+        if (argc < 7) { fprintf(stderr, "draft MODEL DRAFT IDSFILE OUTFILE N\n"); return 2; }
+        struct llama_model * draft_model = llama_model_load_from_file(argv[3], mp);
+        if (!draft_model) { fprintf(stderr, "cannot load the draft model\n"); return 1; }
+        size_t len;
+        char * list = read_file(argv[4], &len);
+        llama_token * toks = malloc(sizeof(llama_token) * (len + 1));
+        int n = 0;
+        for (char * word = strtok(list, " \n"); word; word = strtok(NULL, " \n")) toks[n++] = atoi(word);
+        FILE * out = fopen(argv[5], "wb");
+        draft(model, draft_model, toks, n - 1, toks[n - 1], atoi(argv[6]), out);
+        fclose(out);
+        printf("%d tokens read, %s drafted\n", n - 1, argv[6]);
+        return 0;
+    }
+
     if (strcmp(mode, "ids") == 0) {
         if (argc < 5) { fprintf(stderr, "ids MODEL IDSFILE OUTFILE [LORA SCALE]\n"); return 2; }
         size_t len;
         char * list = read_file(argv[3], &len);
-        llama_token * toks = malloc(sizeof(llama_token) * (len + 1));
+        llama_token * toks = malloc(sizeof(llama_token) * (len + 2));
         int n = 0;
         for (char * word = strtok(list, " \n"); word; word = strtok(NULL, " \n")) toks[n++] = atoi(word);
         struct llama_context_params cp = llama_context_default_params();
@@ -156,13 +411,16 @@ int main(int argc, char ** argv) {
         cp.n_threads = 4;
         cp.n_threads_batch = 4;
         cp.no_perf = true;
+        /* Some graphs of llama.cpp only run without flash attention. */
+        if (getenv("REF_NO_FLASH")) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         struct llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
-        if (argc > 6) {
-            struct llama_adapter_lora * lora = llama_adapter_lora_init(model, argv[5]);
-            if (!lora) { fprintf(stderr, "cannot load the adapter\n"); return 1; }
-            float scale = atof(argv[6]);
-            if (llama_set_adapters_lora(ctx, &lora, 1, &scale)) { fprintf(stderr, "cannot use the adapter\n"); return 1; }
+        if (argc > 6 && !use_adapter(model, ctx, argv[5], argv[6])) return 1;
+        if (llama_model_has_encoder(model)) {
+            if (llama_encode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "encode failed\n"); return 1; }
+            memmove(toks + 1, toks, n * sizeof(llama_token));
+            toks[0] = llama_model_decoder_start_token(model);
+            n++;
         }
         if (llama_decode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "decode failed\n"); return 1; }
         FILE * out = fopen(argv[4], "wb");

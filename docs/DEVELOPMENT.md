@@ -348,6 +348,26 @@ Measured 2026-11-30 on the A733, against llama.cpp b12858 and Ollama 0.40.18.
 - **All 8 cores** read Q4_K_M prompts 1.4 times as fast as the two A76s, 70.7
   against 53.6 for Llama 3.2 1B. llama.cpp now gains from them too.
 
+### 0.7.0
+
+The same method, with 2 threads on the A76 cores. Prompt and generation, in
+tokens per second:
+
+| Model | SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|
+| Llama 3.2 1B | 55.5 / 11.6 | 29.2 / 10.2 | 43.0 / 10.8 |
+| Qwen3 0.6B | 103 / 20.6 | 66.1 / 16.9 | 80.8 / 17.4 |
+| SmolLM2 135M | 413 / 60.7 | 120 / 55.8 | 131 / 56.8 |
+| Qwen3.5 0.8B | 81.2 / 15.3 | 49.0 / 12.7 | 59.4 / 13.1 |
+| LFM2.5 350M | 179 / 38.3 | 110 / 34.1 | 144 / 35.5 |
+| Granite 4.0 H 350M | 142 / 31.8 | 95.4 / 25.5 | 111 / 25.8 |
+
+Against 0.6.1, best of three in turns: Llama 3.2 1B 55.1 and 11.7 (0.6.1 55.6
+and 11.7), Granite 3.1 1B A400M 105.5 and 29.4 (105.2 and 29.4), Gemma 4 E2B 72.1
+and 6.5 (the same) and Mamba 2 130M 326 and 51.3 (326 and 51.6). Four clients of
+Llama 3.2 1B get 18.3 tokens per second together in 41 MB of own memory,
+llama.cpp 17.9 in 1,377 MB.
+
 ## Questions the board can answer
 
 1. **Is the tile route a win on these cores, and from which batch size?**
@@ -403,9 +423,21 @@ Measured 2026-11-30 on the A733, against llama.cpp b12858 and Ollama 0.40.18.
   handles one dot product at a time.
 - **Mamba 1** keeps a 32-bit copy of its decay rates, 21 MB for the 2.8B
   model.
-- **GPU, NPU**: nothing yet, planned for 0.7.0 ([TODO.md](TODO.md)). The
-  RK3588 has a Mali GPU and an NPU. The seam is the `Kernels` table and the
-  `device` field of the C API.
+- **GPUs of boards** were not tried. The RK3588 has a Mali GPU, which Vulkan
+  may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
+
+## Working on GPUs
+
+- `smallm devices` lists them, and `smallm bench --device 2` measures one.
+- The device tests compare models on a GPU with exact math on the CPU. They are
+  ignored by default and need a GPU:
+  `cargo test --release --lib model::device -- --ignored`.
+- Mesa's lavapipe is a Vulkan driver for CPUs, which CI uses. Point
+  `VK_DRIVER_FILES` at its `.json` file to test without a GPU.
+- A changed shader is compiled with `tools/shaders.py`, which needs `glslc`. A
+  test fails while the packed shaders are not those of the sources.
+- On a Mac, stop it from sleeping (`caffeinate`) and wait a few seconds between
+  runs: a machine without a fan slows down when it is warm.
 
 ## How the desktop numbers were measured
 

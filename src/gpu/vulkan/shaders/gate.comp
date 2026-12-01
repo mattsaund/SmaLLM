@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "activation.glsl"
+#include "tiles.glsl"
+
+// The activation of a feed-forward network, on rows of gates and up
+// projections.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint KIND = 0;
+// Without up projections, they count as ones.
+layout(constant_id = 2) const uint GATED = 1;
+// Both are still to be scaled by the row's norm.
+layout(constant_id = 3) const uint SCALED = 0;
+// Everything is tiles.
+layout(constant_id = 4) const uint TILED = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer VecsOut {
+    vec4 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Vecs gate;
+    Vecs up;
+    VecsOut result;
+    Floats scales;
+    vec4 parameters;
+    // Groups of four elements in a row.
+    uint count;
+};
+
+void main() {
+    uint at = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
+    if (at >= count) {
+        return;
+    }
+    float scale = SCALED != 0 ? scales.at[gl_WorkGroupID.y] : 1.0;
+    if (TILED != 0) {
+        at = tile_of_four(gl_WorkGroupID.y, at, 4 * count);
+        vec4 g = 16.0 * halves4(Pairs(gate).at[at]);
+        vec4 u = GATED != 0 ? 16.0 * halves4(Pairs(up).at[at]) : vec4(1.0);
+        PairsOut(result).at[at] = packed4(activate(KIND, g, u, parameters));
+        return;
+    }
+    at += gl_WorkGroupID.y * count;
+    vec4 u = GATED != 0 ? up.at[at] * scale : vec4(1.0);
+    result.at[at] = activate(KIND, gate.at[at] * scale, u, parameters);
+}

@@ -29,6 +29,23 @@ pub fn bf16_to_f32(half: u16) -> f32 {
     f32::from_bits((half as u32) << 16)
 }
 
+/// Converts an 8-bit float to an f32. It has four bits of exponent and three
+/// of mantissa (E4M3), no infinities, and one NaN of either sign.
+pub fn e4m3_to_f32(byte: u8) -> f32 {
+    let (exponent, mantissa) = ((byte as u32 >> 3) & 15, byte as u32 & 7);
+    let magnitude = match (exponent, mantissa) {
+        (15, 7) => f32::NAN,
+        // Zero or subnormal.
+        (0, _) => mantissa as f32 / 512.0,
+        // Normal: rebias the exponent from 7 to 127.
+        _ => f32::from_bits(((exponent + 120) << 23) | (mantissa << 20)),
+    };
+    match byte < 0x80 {
+        true => magnitude,
+        false => -magnitude,
+    }
+}
+
 /// Converts an f32 to IEEE binary16 bits, rounding to nearest, ties to even.
 pub fn f32_to_f16(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -97,6 +114,25 @@ mod tests {
         assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
         assert_eq!(f32_to_f16(1.0e9), 0x7c00);
         assert_eq!(f32_to_f16(1.0e-9), 0x0000);
+    }
+
+    #[test]
+    fn small_floats_are_powers_of_two_and_eighths() {
+        for byte in 0..=u8::MAX {
+            let (exponent, mantissa) = (i32::from(byte >> 3 & 15), f32::from(byte & 7) / 8.0);
+            let size = match exponent {
+                0 => mantissa * 2f32.powi(-6),
+                _ => (1.0 + mantissa) * 2f32.powi(exponent - 7),
+            };
+            let value = e4m3_to_f32(byte);
+            match byte & 0x7f {
+                0x7f => assert!(value.is_nan()),
+                _ => assert_eq!(value.abs(), size, "byte {byte:#04x}"),
+            }
+            assert_eq!(value.is_sign_negative(), byte >= 0x80);
+        }
+        assert_eq!(e4m3_to_f32(0x38), 1.0);
+        assert_eq!(e4m3_to_f32(0xfe), -448.0);
     }
 
     #[test]

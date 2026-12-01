@@ -286,6 +286,84 @@ fn rwkv_ends_turns_with_a_paragraph_break_that_stays_text() {
     assert_eq!(tokenizer.decode(&[3, 2, 4, 9, 10], false), "a\n\nb\u{e9}\\");
 }
 
+/// A small PLaMo vocabulary: four control tokens, the bytes from id 4 on,
+/// and a few words from 260 on. One of them scores as low as an unknown
+/// character.
+fn small_plamo(model: &str) -> Result<Tokenizer> {
+    let mut entries: Vec<(String, f32, i32)> = ["unk", "bos", "eos", "pad"]
+        .iter()
+        .map(|name| (format!("<|plamo:{name}|>"), 0.0, 3))
+        .collect();
+    entries.extend((0..256).map(|byte| (format!("<0x{byte:02X}>"), 0.0, 6)));
+    let words = [
+        ("a", -3.0, 1),
+        ("b", -3.0, 1),
+        ("ab", -5.0, 1),
+        ("ba", -6.0, 1),
+        ("aba", -8.0, 1),
+        ("\u{3042}", -4.0, 1),
+        ("\u{3044}", -4.0, 1),
+        ("\u{3042}\u{3044}", -8.0, 1),
+        (" ", -2.0, 1),
+        ("[PAD1]", -1000.0, 5),
+        ("[", -2.0, 1),
+        ("<|plamo:op|>", -1.0, 4),
+    ];
+    entries.extend(words.map(|(text, score, kind)| (text.to_string(), score, kind)));
+    let texts: Vec<&[u8]> = entries.iter().map(|entry| entry.0.as_bytes()).collect();
+    let scores: Vec<f32> = entries.iter().map(|entry| entry.1).collect();
+    let types: Vec<i32> = entries.iter().map(|entry| entry.2).collect();
+    let mut builder = Builder::new();
+    builder
+        .string("tokenizer.ggml.model", model)
+        .strings("tokenizer.ggml.tokens", &texts)
+        .f32s("tokenizer.ggml.scores", &scores)
+        .i32s("tokenizer.ggml.token_type", &types);
+    Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap())
+}
+
+/// Texts and the tokens llama.cpp gives them.
+#[test]
+fn plamo_takes_the_tokens_that_score_highest() {
+    let cases: [(&str, &[u32]); 9] = [
+        ("ab", &[262]),
+        // Two ways that score the same: the longer token first.
+        ("aba", &[264]),
+        ("abab", &[262, 262]),
+        ("bab", &[261, 262]),
+        ("\u{3042}\u{3044}", &[267]),
+        ("\u{3044}\u{3042}\u{3044}", &[266, 267]),
+        // A character without a token is spelled in bytes.
+        ("a \u{e9} b", &[260, 268, 199, 173, 268, 261]),
+        // What comes before a token that scores like an unknown character
+        // is tokenized as if the text ended there.
+        ("a[PAD1]b", &[101, 269, 261]),
+        ("[PAD2]", &[270, 84, 69, 72, 54, 97]),
+    ];
+    for model in ["plamo2", "plamo3"] {
+        let tokenizer = small_plamo(model).unwrap();
+        for (text, expected) in cases {
+            assert_eq!(tokenizer.encode(text, false, false), expected, "{text:?}");
+            assert_eq!(tokenizer.decode(expected, false), text);
+        }
+    }
+    let plamo2 = small_plamo("plamo2").unwrap();
+    let plamo3 = small_plamo("plamo3").unwrap();
+    // PLaMo 2 drops a byte order mark, and PLaMo 3 cuts texts into segments.
+    let texts: [(&str, &[u32], &[u32]); 4] = [
+        ("\u{feff}ab", &[262], &[243, 191, 195, 262]),
+        ("ab\u{ee00}b", &[262, 242, 188, 132, 261], &[262, 261]),
+        ("aaaab", &[260, 260, 260, 262], &[260, 260, 260, 260, 261]),
+        ("<|plamo:op|>a", &[271, 260], &[271, 260]),
+    ];
+    for (text, second, third) in texts {
+        assert_eq!(plamo2.encode(text, false, false), second, "{text:?}");
+        assert_eq!(plamo3.encode(text, false, false), third, "{text:?}");
+    }
+    assert_eq!((plamo2.bos(), plamo2.eos()), (Some(1), Some(2)));
+    assert!(!plamo2.adds_bos());
+}
+
 #[test]
 fn unknown_pre_tokenizers_are_reported() {
     assert_eq!(small_bpe().pre_tokenizer(), ("gpt-2", true));
@@ -315,6 +393,20 @@ fn special_ids_come_from_the_file_when_valid() {
     });
     assert_eq!(broken.bos(), None);
     assert_eq!(broken.encode("a", true, false), [0]);
+}
+
+#[test]
+fn a_plamo_vocabulary_has_every_byte() {
+    let mut builder = Builder::new();
+    let texts: Vec<String> = (0..255).map(|byte| format!("<0x{byte:02X}>")).collect();
+    let texts: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
+    builder
+        .string("tokenizer.ggml.model", "plamo2")
+        .strings("tokenizer.ggml.tokens", &texts)
+        .f32s("tokenizer.ggml.scores", &[0.0; 255])
+        .i32s("tokenizer.ggml.token_type", &[6; 255]);
+    let file = Gguf::from_bytes(builder.build()).unwrap();
+    assert!(Tokenizer::from_gguf(&file).is_err());
 }
 
 #[test]
@@ -366,4 +458,53 @@ fn score_keys_sort_like_scores() {
         );
     }
     assert!(score_key(-1.0) < score_key(-0.5));
+}
+
+#[test]
+fn most_files_may_ask_for_composed_characters() {
+    let composes = |builder: &mut Builder| {
+        builder.bool("tokenizer.ggml.normalizer.nfc", true);
+    };
+    let qwen = bpe(&["a", "b", "ab"], &["a b"], "qwen2", composes);
+    assert_eq!(qwen.encode("ab", false, false), [2]);
+    let mut builder = Builder::new();
+    builder
+        .string("tokenizer.ggml.model", "t5")
+        .strings("tokenizer.ggml.tokens", &[b"a", b"b"])
+        .f32s("tokenizer.ggml.scores", &[0.0; 2]);
+    composes(&mut builder);
+    let file = Gguf::from_bytes(builder.build()).unwrap();
+    let error = Tokenizer::from_gguf(&file).err().unwrap().to_string();
+    assert!(error.contains("NFC"), "{error}");
+}
+
+#[test]
+fn whitespace_vocabularies_have_no_spaces() {
+    let tokens = [
+        "h", "e", "l", "o", "he", "ll", "hell", "hello", "H", "<0xC3>",
+    ];
+    let merges = ["h e", "l l", "he ll", "hell o"];
+    let texts: Vec<&[u8]> = tokens.iter().map(|t| t.as_bytes()).collect();
+    let rules: Vec<&[u8]> = merges.iter().map(|m| m.as_bytes()).collect();
+    let whitespace = |lowercase: Option<bool>| {
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "whitespace")
+            .string("tokenizer.ggml.pre", "whitespace")
+            .strings("tokenizer.ggml.tokens", &texts)
+            .strings("tokenizer.ggml.merges", &rules);
+        if let Some(lowercase) = lowercase {
+            builder.bool("tokenizer.ggml.normalizer.lowercase", lowercase);
+        }
+        Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap()
+    };
+    let text = " hello\u{3000}Hello\n\thel lo \u{c9}";
+    // An unknown character is spelled by its bytes, as far as there are
+    // tokens for them.
+    for lowercase in [None, Some(false)] {
+        let ids = whitespace(lowercase).encode(text, true, true);
+        assert_eq!(ids, [7, 8, 1, 5, 3, 4, 2, 2, 3, 9]);
+    }
+    let ids = whitespace(Some(true)).encode(text, true, true);
+    assert_eq!(ids, [7, 7, 4, 2, 2, 3, 9]);
 }

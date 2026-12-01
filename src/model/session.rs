@@ -3,11 +3,14 @@
 //! A session has its own context. What runs the model, the threads and the
 //! buffers, can be shared: see [`Session::sibling`] and `shared.rs`.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::Model;
 use super::context::Context;
-use super::forward::{Each, LOGIT_ROWS, Part, Want, Worker};
+use super::device::Devices;
+use super::draft::{Drafter, Pick};
+use super::forward::{Each, LOGIT_ROWS, Part, Start as RowStart, Want, Worker};
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::matmul::TILE_BATCH;
 use super::profile::Profile;
@@ -15,10 +18,45 @@ use super::shared::{Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::Linear;
 use crate::error::{Error, Result};
+use crate::gpu::DeviceChoice;
 use crate::kernels::Kernels;
 
 /// Context length used when the caller does not choose one.
 const DEFAULT_CONTEXT: usize = 4096;
+
+/// What [`Session::tokens`] has at positions that embeddings took. No
+/// vocabulary has it.
+pub const NO_TOKEN: u32 = u32::MAX;
+
+/// What a model reads.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Tokens(&'a [u32]),
+    /// Rows of `n_embd` floats that take the place of token embeddings, one
+    /// for each position. The audio side of a speech model makes such rows.
+    Embeddings(&'a [f32]),
+}
+
+impl Input<'_> {
+    /// The positions it takes in a model `n_embd` wide.
+    pub(super) fn positions(&self, n_embd: usize) -> Result<usize> {
+        match self {
+            Input::Tokens(tokens) => Ok(tokens.len()),
+            Input::Embeddings(rows) if rows.len() % n_embd == 0 => Ok(rows.len() / n_embd),
+            Input::Embeddings(rows) => Err(Error::invalid(format!(
+                "{} floats are not rows of {n_embd}",
+                rows.len()
+            ))),
+        }
+    }
+}
+
+/// As many of `tokens` as can be read again: those before the first that
+/// embeddings took the place of.
+fn readable(tokens: &[u32]) -> &[u32] {
+    let end = tokens.iter().position(|&token| token == NO_TOKEN);
+    &tokens[..end.unwrap_or(tokens.len())]
+}
 
 /// Options for a [`Session`].
 #[derive(Clone, Default)]
@@ -42,6 +80,11 @@ pub struct SessionConfig {
     /// What the key/value cache stores: 16-bit floats by default, half the
     /// memory of 32-bit ones.
     pub cache: CacheType,
+    /// Where the model runs: on the CPU by default.
+    pub device: DeviceChoice,
+    /// How many of the model's layers run on GPUs, counted from its end. The
+    /// CPU runs the others. `None` for as many as fit.
+    pub gpu_layers: Option<usize>,
 }
 
 /// One conversation with a model.
@@ -66,7 +109,7 @@ pub struct Session {
     /// until it is used.
     logit_rows: Vec<f32>,
     /// A small model that guesses this one's next tokens.
-    drafter: Option<Box<Session>>,
+    drafter: Option<Box<Drafter>>,
 }
 
 /// The start of a conversation that another can go on from. It shares the
@@ -114,7 +157,9 @@ impl Session {
     /// are stale until the next [`eval`](Self::eval).
     pub fn go_on_from(&mut self, start: &Start, len: usize) -> bool {
         let len = len.min(start.tokens.len());
-        if !Arc::ptr_eq(&self.shared, &start.shared) || len == 0 {
+        // A draft model that reads hidden states would miss those of it.
+        let follows = self.drafter.as_ref().is_some_and(|d| d.reads_all());
+        if !Arc::ptr_eq(&self.shared, &start.shared) || len == 0 || follows {
             return false;
         }
         let Some(kv) = start.kv.start(len) else {
@@ -126,17 +171,43 @@ impl Session {
 
     /// Starts an empty conversation with `model`.
     pub fn new(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
-        if model.is_encoder() || !model.config().causal {
+        if model.is_draft() {
             return Err(Error::invalid(
-                "this is an embedding or reranking model, which an Embedder runs",
+                "this is a draft model, which only guesses for the model it was made for",
             ));
+        }
+        if model.is_diffusion() {
+            return Err(Error::invalid(
+                "this is a diffusion model, which a Diffuser runs",
+            ));
+        }
+        if model.is_decision() {
+            return Err(Error::invalid(
+                "this is a decision model, which a Decider runs",
+            ));
+        }
+        if model.is_encoder() || !model.config().causal {
+            return Err(Error::invalid(match model.is_speech() {
+                true => "this is the encoder of a speech model, which an Embedder runs",
+                false => "this is an embedding or reranking model, which an Embedder runs",
+            }));
         }
         Session::unchecked(model, config)
     }
 
+    /// Starts a session for a model that guesses for another one, which may be
+    /// a draft model that does nothing else. See
+    /// [`set_drafter`](Self::set_drafter).
+    pub fn for_drafting(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
+        match model.is_draft() {
+            true => Session::unchecked(model, config),
+            false => Session::new(model, config),
+        }
+    }
+
     /// Starts a session, also for a model that reads its whole input at
     /// once. Such an input must fit in one batch.
-    pub(super) fn unchecked(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
+    pub(crate) fn unchecked(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
         let c = model.config();
         let n_ctx = if config.n_ctx == 0 {
             c.n_ctx_train.min(DEFAULT_CONTEXT)
@@ -163,7 +234,13 @@ impl Session {
     ) -> Session {
         let number = shared.enter();
         let worker = shared.worker();
-        let context = Context::new(model.config(), config.cache, worker.kernels());
+        let context = Context::new(
+            model.config(),
+            config.cache,
+            n_ctx,
+            worker.kernels(),
+            worker.devices(),
+        );
         Session {
             context: Some(Box::new(context)),
             logits: vec![0.0; model.config().n_vocab],
@@ -198,8 +275,9 @@ impl Session {
             self.n_ctx,
             &self.shared,
         );
-        let drafter = self.drafter.as_ref();
-        sibling.drafter = drafter.map(|drafter| Box::new(drafter.sibling()));
+        if let Some(drafter) = &self.drafter {
+            sibling.use_drafter(drafter.sibling());
+        }
         sibling
     }
 
@@ -213,14 +291,16 @@ impl Session {
         self.context.as_ref().expect(HERE)
     }
 
-    fn context_mut(&mut self) -> &mut Context {
+    pub(super) fn context_mut(&mut self) -> &mut Context {
         self.context.as_mut().expect(HERE)
     }
 
     /// Gives this session a smaller model that guesses its next tokens
     /// while it generates (see [`Options::guess`](crate::generate::Options)).
     /// The vocabularies must be the same, and the smaller model one that
-    /// can be cut back (see [`max_rows`](Self::max_rows)).
+    /// can be cut back (see [`max_rows`](Self::max_rows)). A draft model that
+    /// reads hidden states must have been made for this session's model, and
+    /// empties its context.
     pub fn set_drafter(&mut self, drafter: Session) -> Result<()> {
         let (draft, own) = (drafter.model.tokenizer(), self.model.tokenizer());
         if !draft.same_vocabulary(own) {
@@ -233,18 +313,60 @@ impl Session {
                 "a draft model takes its wrong guesses back, which this one cannot",
             ));
         }
-        self.drafter = Some(Box::new(drafter));
+        if drafter.model.decoder_start().is_some() || self.model.decoder_start().is_some() {
+            return Err(Error::unsupported(
+                "draft models with encoders, or for models with one",
+            ));
+        }
+        let drafter = Drafter::new(&self.model, drafter)?;
+        if drafter.given().is_some() && !self.places().is_empty() {
+            return Err(Error::unsupported(
+                "a draft model that reads the hidden states of a model on a GPU",
+            ));
+        }
+        self.use_drafter(drafter);
         Ok(())
     }
 
-    /// Takes the draft model's session, for as long as one generation.
-    pub(crate) fn take_drafter(&mut self) -> Option<Box<Session>> {
-        self.drafter.take()
+    fn use_drafter(&mut self, drafter: Drafter) {
+        self.context_mut().given = drafter.given();
+        // It has not seen what is in the context.
+        if drafter.reads_all() {
+            self.reset();
+        }
+        self.drafter = Some(Box::new(drafter));
     }
 
-    /// Puts back what [`take_drafter`](Self::take_drafter) gave.
-    pub(crate) fn put_drafter(&mut self, drafter: Option<Box<Session>>) {
-        self.drafter = drafter;
+    /// Whether a draft model guesses for this session.
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    /// Adds up to `limit` tokens to `out` that the draft model, if there is
+    /// one, takes to follow the context and `next`. `pick` chooses each of
+    /// them by the scores of all.
+    pub fn draft(&mut self, next: u32, limit: usize, out: &mut Vec<u32>, pick: Pick<'_>) {
+        if let (Some(drafter), Some(context)) = (&mut self.drafter, &mut self.context) {
+            drafter.guess(context, next, limit, out, pick);
+        }
+    }
+
+    /// Evaluates tokens of a draft model's context, from rows that it made of
+    /// what its target computed. They come at the end of the context, or at
+    /// `position`.
+    pub(super) fn run_from(
+        &mut self,
+        tokens: &[u32],
+        start: RowStart<'_>,
+        position: Option<usize>,
+        want: Want<'_>,
+    ) {
+        let context = self.context.as_mut().expect(HERE);
+        let position = position.unwrap_or(context.tokens.len());
+        self.shared.alone(self.number, |worker| {
+            let part = Part::new(context, tokens).from(start, position);
+            worker.forward(&mut [part], want);
+        });
     }
 
     /// The model this session runs.
@@ -262,7 +384,8 @@ impl Session {
         self.n_ctx
     }
 
-    /// The tokens in the context, in order.
+    /// The tokens in the context, in order, and [`NO_TOKEN`] for those that
+    /// embeddings took the place of.
     pub fn tokens(&self) -> &[u32] {
         &self.context().tokens
     }
@@ -277,9 +400,29 @@ impl Session {
         self.batch_threads
     }
 
+    /// The layers that run on GPUs: the name of each, and its layers. Empty
+    /// when the CPU runs all.
+    pub fn places(&self) -> Vec<(String, Range<usize>)> {
+        let worker = self.shared.worker();
+        worker.devices().map_or(Vec::new(), Devices::places)
+    }
+
+    /// Bytes of device memory that the model takes there, and that this
+    /// session's context does.
+    pub fn device_bytes(&self) -> (u64, u64) {
+        let worker = self.shared.worker();
+        let model = worker.devices().map_or(0, Devices::bytes);
+        (model, self.context().kv.device_bytes())
+    }
+
     /// Name of the kernel backend in use.
     pub fn kernels(&self) -> &'static str {
         self.kernels.name
+    }
+
+    /// The kernels in use.
+    pub(super) fn table(&self) -> &'static Kernels {
+        self.kernels
     }
 
     /// Bytes of memory held for the context: the key/value cache and the
@@ -333,11 +476,12 @@ impl Session {
     /// before `len` again to rebuild their state (see `conv.rs` and
     /// `recurrent.rs`). So may one that attends over a window, when what
     /// the window at `len` needs was freed (see
-    /// [`start_answer`](Self::start_answer)).
+    /// [`start_answer`](Self::start_answer)). Embeddings cannot be read
+    /// again, so the context then ends before the first of them.
     pub fn truncate(&mut self, len: usize) {
         if len < self.tokens().len() {
             let again = self.context_mut().truncate(len);
-            self.run(&again, Goal::State);
+            self.run(readable(&again), Goal::State);
         }
     }
 
@@ -353,15 +497,25 @@ impl Session {
     /// stay, since a convolution's state is made of them. The logits are
     /// stale until the next [`eval`](Self::eval).
     pub fn shift(&mut self, keep: usize, discard: usize) {
-        let again = {
-            let worker = self.shared.worker();
-            let context = self.context.as_mut().expect(HERE);
-            context.shift(&self.model, worker.rope(), keep, discard)
-        };
-        if let Some(rest) = again {
-            self.clear();
-            self.run(&rest, Goal::State);
+        if let (Some(drafter), Some(context)) = (&mut self.drafter, &mut self.context) {
+            drafter.catch_up(context);
         }
+        let before = self.tokens().len();
+        if let Some(rest) = self.shift_context(keep, discard) {
+            self.clear();
+            self.run(readable(&rest), Goal::State);
+        } else if let Some(drafter) = &mut self.drafter {
+            let len = self.context.as_ref().expect(HERE).tokens.len();
+            drafter.shift(keep, before - len);
+        }
+    }
+
+    /// The same without reading anything again. Returns the tokens that have
+    /// to be, when the context cannot be moved.
+    pub(super) fn shift_context(&mut self, keep: usize, discard: usize) -> Option<Vec<u32>> {
+        let worker = self.shared.worker();
+        let context = self.context.as_mut().expect(HERE);
+        context.shift(&self.model, worker.rope(), keep, discard)
     }
 
     /// Empties the context without reading anything again, whatever state it
@@ -386,6 +540,10 @@ impl Session {
         }
         for scale in model.adapters().scales() {
             hash.add(&scale.to_le_bytes());
+        }
+        // Whether the indexer's keys are kept depends on the context's size.
+        if model.config().indexer_for(self.n_ctx).is_some() {
+            hash.add(b"indexer");
         }
         // The size and the start of some tensors, so that models of the same
         // shape are told apart without reading them.
@@ -415,12 +573,42 @@ impl Session {
         tokens: Vec<u32>,
         input: &mut Reader<'_>,
     ) -> Result<()> {
-        self.context_mut().restore_states(tokens, input)
+        let sizes = (self.n_ctx, self.model.config().n_vocab);
+        self.context_mut().restore_states(tokens, sizes, input)
     }
 
     /// Empties the context.
     pub fn clear(&mut self) {
         self.truncate(0);
+    }
+
+    /// Reads `tokens` with the encoder of a model that has one (T5), and
+    /// empties the context. What is evaluated then, from the model's
+    /// [`decoder_start`](super::Model::decoder_start) on, is written about
+    /// them.
+    pub fn encode(&mut self, tokens: &[u32]) -> Result<()> {
+        let Some(t5) = &self.model.weights().extras.t5 else {
+            return Err(Error::invalid("this model has no encoder to read with"));
+        };
+        t5.encoder
+            .check(self.model.config(), Input::Tokens(tokens))?;
+        if tokens.len() > self.n_ctx {
+            return Err(Error::ContextFull {
+                n_ctx: self.n_ctx,
+                needed: tokens.len(),
+            });
+        }
+        self.clear();
+        let context = self.context.as_mut().expect(HERE);
+        self.shared
+            .alone(self.number, |worker| worker.encode(context, tokens));
+        Ok(())
+    }
+
+    /// The tokens the encoder has read last, in a model that has one.
+    pub fn encoded(&self) -> &[u32] {
+        let encoded = self.context().encoded.as_ref();
+        encoded.map_or(&[], |encoded| &encoded.tokens)
     }
 
     /// Appends `tokens` to the context and computes the logits for the
@@ -431,22 +619,41 @@ impl Session {
         Ok(())
     }
 
-    /// Evaluates `tokens` and calls `each` with the final hidden state of
-    /// every one, in order, normalized as the output matrix reads it. An
-    /// [`Embedder`](super::Embedder) pools them.
-    pub(super) fn eval_hidden(
-        &mut self,
-        tokens: &[u32],
-        mut each: impl FnMut(usize, &[f32]),
-    ) -> Result<()> {
-        self.check(tokens)?;
-        self.run(tokens, Goal::Hidden(&mut each));
-        Ok(())
+    /// Like [`eval`](Self::eval), for rows that take the place of token
+    /// embeddings, as [`Input::Embeddings`] has them. Some models
+    /// [take none](super::Model::takes_embeddings).
+    pub fn eval_embeddings(&mut self, rows: &[f32]) -> Result<()> {
+        self.run_input(Input::Embeddings(rows), Goal::Last)
     }
 
-    /// Multiplies the vector `x` by `linear`, on this session's threads.
+    /// Evaluates `input` and calls `each` with the final hidden state of
+    /// every position, in order, normalized as the output matrix reads it.
+    /// [`logits_of`](Self::logits_of) has the logits of one.
+    pub fn eval_hidden(
+        &mut self,
+        input: Input<'_>,
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        self.run_input(input, Goal::Hidden(&mut each))
+    }
+
+    /// The logits of a final hidden state, or of several, row after row.
+    pub fn logits_of(&self, hidden: &[f32]) -> Result<Vec<f32>> {
+        let config = self.model.config();
+        let rows = Input::Embeddings(hidden).positions(config.n_embd)?;
+        let mut logits = vec![0.0; rows * config.n_vocab];
+        self.shared.worker().logits(hidden, &mut logits);
+        Ok(logits)
+    }
+
+    /// Multiplies the rows of `x` by `linear`, on this session's threads.
     pub(super) fn apply(&self, linear: &Linear, x: &[f32]) -> Vec<f32> {
-        self.shared.worker().apply(linear, x)
+        self.apply_of(&self.model, linear, x)
+    }
+
+    /// The same with a map of another model.
+    pub(super) fn apply_of(&self, model: &Model, linear: &Linear, x: &[f32]) -> Vec<f32> {
+        self.shared.worker().apply(model, linear, x)
     }
 
     /// Like [`eval`](Self::eval), and calls `each` with the logits after
@@ -455,6 +662,19 @@ impl Session {
     pub fn eval_each(&mut self, tokens: &[u32], mut each: impl FnMut(usize, &[f32])) -> Result<()> {
         self.check(tokens)?;
         self.run(tokens, Goal::Logits(&mut each));
+        Ok(())
+    }
+
+    /// Like [`eval_each`](Self::eval_each), for the logits after some of the
+    /// tokens: those whose indices are in `rows`, in order.
+    pub(crate) fn eval_some(
+        &mut self,
+        tokens: &[u32],
+        rows: &[usize],
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        self.check(tokens)?;
+        self.run(tokens, Goal::Some(rows, &mut each));
         Ok(())
     }
 
@@ -498,31 +718,74 @@ impl Session {
         &self.logit_rows[row * n..(row + 1) * n]
     }
 
-    /// Whether `tokens` can be appended to the context.
-    fn check(&self, tokens: &[u32]) -> Result<()> {
-        let needed = self.tokens().len() + tokens.len();
-        if needed > self.n_ctx {
-            return Err(Error::ContextFull {
-                n_ctx: self.n_ctx,
-                needed,
-            });
+    /// Whether `tokens` can be appended to the context. Makes room for them
+    /// on the GPUs, which may run out of memory.
+    fn check(&mut self, tokens: &[u32]) -> Result<()> {
+        if self.model.is_draft() {
+            return Err(Error::invalid("a draft model reads no tokens by itself"));
         }
+        self.check_room(tokens.len())?;
         let n_vocab = self.model.config().n_vocab;
         if let Some(&bad) = tokens.iter().find(|&&token| token as usize >= n_vocab) {
             return Err(Error::invalid(format!(
                 "token id {bad} is outside the vocabulary of {n_vocab}"
             )));
         }
+        let needed = self.tokens().len() + tokens.len();
+        self.context_mut().kv.reserve_devices(needed)
+    }
+
+    /// Whether the context has room for `count` more positions.
+    fn check_room(&self, count: usize) -> Result<()> {
+        if self.model.config().t5.is_some() && self.encoded().is_empty() {
+            return Err(Error::invalid(
+                "this model has an encoder, which must read something first",
+            ));
+        }
+        let needed = self.tokens().len() + count;
+        if needed > self.n_ctx {
+            return Err(Error::ContextFull {
+                n_ctx: self.n_ctx,
+                needed,
+            });
+        }
         Ok(())
     }
 
-    /// Evaluates `tokens` in batches.
-    fn run(&mut self, tokens: &[u32], mut goal: Goal<'_>) {
-        match goal {
-            Goal::Last if tokens.len() == 1 => return self.step(tokens, false),
-            Goal::Rows if !tokens.is_empty() => return self.step(tokens, true),
-            _ => {}
+    /// Checks `input` and evaluates it.
+    fn run_input(&mut self, input: Input<'_>, goal: Goal<'_>) -> Result<()> {
+        match input {
+            Input::Tokens(tokens) => {
+                self.check(tokens)?;
+                self.run(tokens, goal);
+            }
+            Input::Embeddings(rows) => {
+                if !self.model.takes_embeddings() {
+                    return Err(Error::unsupported("embeddings as this model's input"));
+                }
+                if !self.places().is_empty() {
+                    return Err(Error::unsupported("embeddings as input, on a GPU"));
+                }
+                let count = input.positions(self.model.config().n_embd)?;
+                self.check_room(count)?;
+                self.run_batches(&vec![NO_TOKEN; count], rows, goal);
+            }
         }
+        Ok(())
+    }
+
+    /// Evaluates `tokens`.
+    fn run(&mut self, tokens: &[u32], goal: Goal<'_>) {
+        match goal {
+            Goal::Last if tokens.len() == 1 => self.step(tokens, false),
+            Goal::Rows if !tokens.is_empty() => self.step(tokens, true),
+            _ => self.run_batches(tokens, &[], goal),
+        }
+    }
+
+    /// Evaluates `tokens` in batches. `embeddings` are the rows that take
+    /// the place of theirs, if any do.
+    fn run_batches(&mut self, tokens: &[u32], embeddings: &[f32], mut goal: Goal<'_>) {
         // A recurrent state is saved just before the last token of a
         // prompt, where a later prompt is likely to go back to (see
         // `recurrent.rs`). Single generated tokens are not worth a copy.
@@ -539,12 +802,29 @@ impl Session {
                 left => &head[done..done + left.min(self.batch)],
             };
             let final_batch = done + batch.len() == tokens.len();
+            let width = match embeddings.len() {
+                0 => 0,
+                _ => self.model.config().n_embd,
+            };
+            let rows = &embeddings[done * width..(done + batch.len()) * width];
             let context = self.context.as_mut().expect(HERE);
             let (logits, end) = (&mut self.logits, tokens.len());
             // Other sessions get their turn between two batches.
             self.shared.alone(self.number, |worker| {
-                let mut forward =
-                    |want: Want<'_>| worker.forward(&mut [Part::new(context, batch)], want);
+                // Hidden states may be given of tokens whose last layers would
+                // not be computed. They are computed apart, so that the logits
+                // come out as they would without.
+                let last = final_batch && matches!(goal, Goal::Last);
+                let mut given = None;
+                if last && worker.computes_more_for(context) {
+                    let part = Part::new(context, batch).with(rows);
+                    worker.forward(&mut [part], Want::State);
+                    given = context.given.take();
+                    context.truncate(context.tokens.len() - batch.len());
+                }
+                let mut forward = |want: Want<'_>| {
+                    worker.forward(&mut [Part::new(context, batch).with(rows)], want)
+                };
                 match &mut goal {
                     Goal::Last if final_batch => forward(Want::Last(logits)),
                     Goal::Last | Goal::State | Goal::Rows => forward(Want::State),
@@ -557,15 +837,32 @@ impl Session {
                             each(done + index, scores);
                         }));
                     }
+                    Goal::Some(rows, each) => {
+                        let here = rows.iter().filter(|&&row| row >= done);
+                        let here = here.take_while(|&&row| row < done + batch.len());
+                        let here: Vec<usize> = here.map(|row| row - done).collect();
+                        forward(Want::Some(&here, &mut |index, scores| {
+                            each(done + index, scores);
+                        }));
+                    }
                     Goal::Hidden(each) => {
                         forward(Want::Hidden(&mut |index, hidden| {
                             each(done + index, hidden);
                         }));
                     }
                 }
+                context.given = given.or(context.given.take());
             });
             self.context_mut().release();
+            self.follow();
             done += batch.len();
+        }
+    }
+
+    /// Lets a draft model read what the last batch gave it.
+    fn follow(&mut self) {
+        if let (Some(drafter), Some(context)) = (&mut self.drafter, &mut self.context) {
+            drafter.follow(context);
         }
     }
 
@@ -596,6 +893,7 @@ impl Session {
             false => self.logits = step.out,
         }
         self.context_mut().release();
+        self.follow();
     }
 
     /// The positions of the saved recurrent states, for tests.
@@ -622,7 +920,9 @@ enum Goal<'e> {
     Last,
     /// The logits after each of a few tokens.
     Rows,
-    /// The logits after every token, or its hidden state.
+    /// The logits after every token, after some of them, or the hidden state
+    /// of each.
     Logits(Each<'e>),
+    Some(&'e [usize], Each<'e>),
     Hidden(Each<'e>),
 }

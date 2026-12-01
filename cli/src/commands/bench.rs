@@ -81,9 +81,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .collect();
 
     // One short pass pages the weights in and starts the threads.
-    session
-        .eval(&prompt[..n_prompt.min(8)])
-        .map_err(|error| error.to_string())?;
+    read(&mut session, &prompt[..n_prompt.min(8)])?;
 
     let mut best = Run {
         prompt: 0.0,
@@ -106,6 +104,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             super::thread_counts(&session)
         ),
     );
+    if let Some(places) = super::places(&session) {
+        let (bytes, cache) = session.device_bytes();
+        let memory = human_bytes(bytes + cache);
+        row("device", format!("{places}, {memory} of its memory"));
+    }
     row(
         "load",
         format!("{:.1} ms", loaded.load_time.as_secs_f64() * 1e3),
@@ -193,7 +196,7 @@ fn profile(session: &mut Session, prompt: &[u32], n_gen: usize) -> Result<(), St
     session.clear();
     session.set_profiling(true);
     session.start_prompt();
-    session.eval(prompt).map_err(|error| error.to_string())?;
+    read(session, prompt)?;
     session.start_answer();
     if let Some(profile) = session.profile() {
         print_profile("reading the prompt", &profile, prompt.len());
@@ -231,13 +234,22 @@ fn print_profile(what: &str, profile: &smallm::model::Profile, tokens: usize) {
     );
 }
 
+/// Reads a prompt, with the encoder of a model that has one.
+fn read(session: &mut Session, prompt: &[u32]) -> Result<(), String> {
+    let read = match session.model().decoder_start() {
+        Some(start) => session.encode(prompt).and_then(|()| session.eval(&[start])),
+        None => session.eval(prompt),
+    };
+    read.map_err(|error| error.to_string())
+}
+
 /// Reads the prompt into an empty context, then generates greedily.
 fn measure(session: &mut Session, prompt: &[u32], n_gen: usize) -> Result<Run, String> {
     session.clear();
     let start = Instant::now();
     // As the generation loop does, so that the memory shown is what it uses.
     session.start_prompt();
-    session.eval(prompt).map_err(|error| error.to_string())?;
+    read(session, prompt)?;
     session.start_answer();
     let prompt_time = start.elapsed().as_secs_f64();
 

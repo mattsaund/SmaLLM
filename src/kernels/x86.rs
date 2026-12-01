@@ -42,6 +42,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         dot,
         axpy,
         scan_row,
+        decay_row,
         sum_squares,
         dot_rows,
         mix_rows,
@@ -1530,6 +1531,12 @@ unsafe fn to_half(x: *const f32, out: *mut u16, n: usize) {
 
 // The element-wise kernels reuse the portable loops. Compiled here with AVX2
 // enabled, the compiler vectorizes them eight floats at a time.
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn decay_row(row: *mut f32, decays: *const f32, x: *const f32, n: usize) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::decay_row_impl(row, decays, x, n) }
+}
 
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn sum_squares(x: *const f32, n: usize) -> f32 {

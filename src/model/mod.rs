@@ -4,10 +4,12 @@
 //! |--------------------|----------------------------------------------------------|
 //! | `config.rs`        | Hyperparameters, and the switches between architectures. |
 //! | `weights.rs`       | Finds each tensor in the file and checks its shape.      |
+//! | `head_norm.rs`     | The norms of queries and keys.                           |
 //! | `adapter.rs`       | LoRA adapters and control vectors.                       |
 //! | `session.rs`       | A conversation: what it reads, and what comes out.       |
 //! | `shared.rs`        | What several conversations share, and whose turn it is.  |
 //! | `context.rs`       | What a conversation's earlier tokens left behind.        |
+//! | `device.rs`        | The layers that run on a GPU. `device/` has its parts.   |
 //! | `kv.rs`            | The key/value cache, grown in chunks.                    |
 //! | `conv.rs`          | The state of short convolution blocks, with rollback.    |
 //! | `recurrent.rs`     | The state of recurrent blocks, with a saved copy.        |
@@ -16,21 +18,41 @@
 //! | `matmul.rs`        | The parallel matrix multiply.                            |
 //! | `rwkv.rs`          | RWKV blocks: time and channel mixing with a state.       |
 //! | `inkling.rs`       | What only the Inkling models have.                       |
+//! | `hyper.rs`         | The weights of hyper-connections.                        |
+//! | `blocks.rs`        | Those of indexers, and of rows for blocks of positions.  |
+//! | `engram.rs`        | Those of Engram, a table of n-grams.                     |
+//! | `metis.rs`         | What only Metis 16 has.                                  |
 //! | `encoder.rs`       | Encoder models, for embeddings and reranking.            |
+//! | `distance.rs`      | Attention scores that change with the distance.          |
+//! | `t5.rs`            | T5, whose encoder reads and whose decoder writes.        |
 //! | `embed.rs`         | Embeddings, from encoders and decoders.                  |
+//! | `decide.rs`        | The heads of decision models.                            |
+//! | `vocoder.rs`       | A vocoder: spectrogram frames from codes of sound.       |
+//! | `draft.rs`         | Draft models, which guess for another model.             |
+//! | `given.rs`         | The hidden states that one gives to its draft model.     |
 //! | `rope.rs`          | The tables of rotary positions.                          |
 //! | `profile.rs`       | Where the time goes.                                     |
 
 mod adapter;
+mod blocks;
 mod config;
 mod context;
 mod conv;
+mod decide;
+mod device;
+mod distance;
+mod draft;
 mod embed;
 mod encoder;
+mod engram;
 mod forward;
+mod given;
+mod head_norm;
+mod hyper;
 mod inkling;
 mod kv;
 mod matmul;
+mod metis;
 mod profile;
 mod recurrent;
 mod rope;
@@ -38,8 +60,12 @@ mod rwkv;
 mod session;
 mod shared;
 mod state;
+mod t5;
+mod vocoder;
 mod weights;
 
+#[cfg(test)]
+mod plain;
 #[cfg(test)]
 mod tests;
 
@@ -55,20 +81,40 @@ use crate::tokenizer::Tokenizer;
 
 pub use adapter::Adapters;
 pub use config::{
-    ARCHITECTURES, Activation, Config, DeltaNet, Gating, Inkling, LayerSpec, Loop, Mixer, Mla,
-    Rope, Routing, Rwkv, Ssm, Temperature, Yarn,
+    ARCHITECTURES, Activation, BlockRows, Candidates, Chunks, Compress, Config, Decay, Decision,
+    DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram, EngramLayer, Gating, Hyper, Index,
+    Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
+    Routing, RowSlot, Rwkv, Scored, Ssm, Switch, T5, Temperature, Yarn,
 };
+pub use decide::{Asked, DecisionHead, QuestionKind};
+pub use draft::{DraftWeights, Pick};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
+pub use head_norm::HeadNorm;
 pub use kv::CacheType;
 pub use profile::{Phase, Profile};
-pub use session::{Session, SessionConfig, Start};
+pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
+pub use t5::{CrossWeights, T5Weights};
+pub use vocoder::Vocoder;
 pub use weights::{
-    Absorb, Altup, AltupLayer, AttentionWeights, ChannelMix, ConvWeights, DeltaGates, DeltaWeights,
-    Dense, ExpertMatrix, Experts, FeedForward, Head, HeadMatrix, Layer, Linear, LowRank,
-    MambaWeights, Matrix, MixerWeights, MlaWeights, Norm, PerLayerInputs, PerLayerWeights, TimeMix,
-    TimeMix6, TimeMix7, TimeMixVersion, Weights,
+    Absorb, Altup, AltupLayer, AttentionWeights, CcaWeights, ChannelMix, ConvWeights, DeltaGates,
+    DeltaInput, DeltaWeights, Dense, DepthRouter, ExpertMatrix, ExpertTable, Experts, Extras,
+    Factor, Factored, FeedForward, Growth, Head, HeadMatrix, Join, Joins, Latent, Layer,
+    LightningWeights, Linear, LowRank, MambaWeights, Matrix, MixerWeights, MlaWeights, Norm,
+    PerLayerInputs, PerLayerWeights, SwitchedMap, Taps, TimeMix, TimeMix6, TimeMix7,
+    TimeMixVersion, ValueExperts, Values, Weights,
 };
+
+/// The text sides of speech models, as named in `general.architecture`. What
+/// they read or put out is made by an audio side, in a file of its own.
+pub const SPEECH: [&str; 6] = [
+    "qwen3tts",
+    "moshi",
+    "pockettts",
+    "zonos3",
+    "kokoro",
+    "tiny-voca",
+];
 
 /// A model file, opened and ready to run.
 ///
@@ -102,6 +148,12 @@ impl Model {
 
     /// Builds a model from a parsed file.
     pub fn from_gguf(file: Gguf) -> Result<Model> {
+        if Vocoder::is_in(&file) {
+            return Err(Error::invalid(
+                "this is a vocoder, which makes spectrogram frames of codes. A Vocoder runs it, \
+                 and so does smallm embed",
+            ));
+        }
         let tokenizer = Tokenizer::from_gguf(&file)?;
         let arch = file.get_str("general.architecture").unwrap_or("");
         if ENCODERS.contains(&arch) {
@@ -151,9 +203,15 @@ impl Model {
     /// [`load_control_vector`](Self::load_control_vector) with a file that
     /// was parsed.
     pub fn steer_with(&mut self, file: &Gguf, scale: f32) -> Result<()> {
-        // These models' blocks have other outputs than one row per token, or
-        // run more than once.
-        if self.is_encoder() || self.weights.altup.is_some() || self.weights.inkling.is_some() {
+        // These models' blocks have other outputs than one row per token,
+        // run more than once, or are in two stacks.
+        let weights = &self.weights;
+        if self.is_encoder()
+            || weights.altup.is_some()
+            || weights.inkling.is_some()
+            || weights.extras.metis.is_some()
+            || weights.extras.t5.is_some()
+        {
             return Err(Error::unsupported("control vectors for this model"));
         }
         let shape = (self.config.n_layer, self.config.n_embd);
@@ -184,6 +242,49 @@ impl Model {
     /// in the place of a [`Session`].
     pub fn is_encoder(&self) -> bool {
         self.encoder.is_some()
+    }
+
+    /// The token that writing starts from in a model whose encoder reads the
+    /// prompt (T5). `None` for the others, which go on from the prompt.
+    pub fn decoder_start(&self) -> Option<u32> {
+        self.config.t5.map(|t5| t5.start)
+    }
+
+    /// True for diffusion models, which fill in a whole answer at once. A
+    /// [`Diffuser`](crate::diffuse::Diffuser) runs them.
+    pub fn is_diffusion(&self) -> bool {
+        self.config.diffusion.is_some()
+    }
+
+    /// True for decision models, which score the options of questions. A
+    /// [`Decider`](crate::decide::Decider) runs them.
+    pub fn is_decision(&self) -> bool {
+        self.config.decision.is_some()
+    }
+
+    /// True for the text side of a speech model. It runs like any other,
+    /// though what comes out is not text.
+    pub fn is_speech(&self) -> bool {
+        SPEECH.contains(&self.config.arch.as_str())
+    }
+
+    /// Whether rows of floats can take the place of token embeddings (see
+    /// [`Input`]). Not so in models that read their tokens in other places
+    /// too.
+    pub fn takes_embeddings(&self) -> bool {
+        let (config, weights) = (&self.config, &self.weights);
+        config.arch != "cogvlm"
+            && config.engram.is_none()
+            && config.switch.is_none()
+            && config.hash_layers == 0
+            && weights.extras.value_embd.is_none()
+            && weights.inkling.is_none()
+    }
+
+    /// True for draft models that only guess the next tokens of another
+    /// model. See [`Session::set_drafter`].
+    pub fn is_draft(&self) -> bool {
+        self.config.draft.is_some()
     }
 
     /// How an embedding or reranking model pools its output. `None` for a

@@ -143,6 +143,23 @@ jobs:
   # `rust-version` in Cargo.toml is a promise, and `install.sh` builds with
   # whatever cargo it finds, including the older one a distribution ships.
   # This job keeps the promise true, warnings included, for both kernel sets.
+  # The GPU tests on Mesa's Vulkan driver for CPUs, which has no matrix units
+  # and another subgroup size than graphics cards.
+  gpu:
+    name: test GPUs on lavapipe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install lavapipe
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      - name: Run the GPU tests
+        env:
+          SMALLM_TEST_GPU: 0
+        run: |
+          cargo test --locked --lib device::tests -- --ignored --skip a_real_model --test-threads 1
+          cargo test --locked --lib matvec_multiplies -- --ignored
+
   msrv:
     name: build on the oldest Rust we claim
     runs-on: ubuntu-latest

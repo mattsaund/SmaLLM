@@ -64,6 +64,7 @@ const fn kernels(
         // NEON is always on, so these portable loops vectorize, and they
         // take little of the time.
         sum_squares: scalar::sum_squares,
+        decay_row: scalar::decay_row,
         to_half: scalar::to_half,
         dot_rows,
         mix_rows,

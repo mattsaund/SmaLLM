@@ -1,0 +1,135 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// A block's output joins the hidden state, and the hidden state is
+// normalized for what reads it next. Either half can be left out.
+//
+//     x += factor * [rms norm] update
+//     out = norm(x) * gain + bias
+//
+// Or only the gains are applied: `out = x * gain`.
+
+layout(local_size_x = 128) in;
+// 1: an update is added. 2: it is normalized first. 4: `out` is written.
+// 8: that norm is LayerNorm. 16: it has a bias. 32: it has gains. 64: there is
+// no norm, only gains. 128: `out` is tiles.
+layout(constant_id = 1) const uint PARTS = 0;
+// The update is rows of floats, or it is tiles, the results of this many
+// ranges of columns that are still to be added up.
+layout(constant_id = 2) const uint RANGES = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict buffer VecsOut {
+    vec4 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    VecsOut x;
+    Vecs update;
+    Vecs update_gain;
+    VecsOut result;
+    Vecs gain;
+    Vecs bias;
+    uint width;
+    // In groups of four.
+    uint x_stride;
+    uint update_stride;
+    uint result_stride;
+    // From one range's update to the next one's.
+    uint region;
+    float factor;
+    float eps;
+    // The same for the update's norm.
+    float update_eps;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+
+// Group `i` of four elements of the update of a row.
+vec4 updated(uint row, uint i) {
+    if (RANGES == 0) {
+        return update.at[row * update_stride + i];
+    }
+    uint at = tile_of_four(row, i, 4 * update_stride);
+    vec4 sum = vec4(0.0);
+    [[unroll]] for (uint r = 0; r < RANGES; r++) {
+        sum += halves4(Pairs(update).at[at + r * region]);
+    }
+    return 16.0 * sum;
+}
+
+// Ones for the elements of a group that are inside of the row.
+vec4 inside(uint i) {
+    return vec4(lessThan(uvec4(4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3), uvec4(width)));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint count = (width + 3) / 4;
+    uint at = row * x_stride;
+    uint to = row * result_stride;
+    float update_scale = 1.0;
+    if ((PARTS & 2) != 0) {
+        float sum = 0.0;
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 value = updated(row, i);
+            sum += dot(value, value);
+        }
+        update_scale = inversesqrt(workgroup_add(sum) / float(width) + update_eps);
+    }
+    vec3 sums = vec3(0.0);
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 value = x.at[at + i];
+        if ((PARTS & 1) != 0) {
+            vec4 added = updated(row, i);
+            if ((PARTS & 2) != 0) {
+                added *= update_scale * update_gain.at[i];
+            }
+            value += factor * added;
+            x.at[at + i] = value;
+        }
+        sums.x += dot(value, value);
+        sums.y += dot(value, inside(i));
+    }
+    if ((PARTS & 4) == 0) {
+        return;
+    }
+    // Every invocation reads back only what it wrote itself.
+    float mean = 0.0;
+    float scale = 1.0;
+    if ((PARTS & 8) != 0) {
+        mean = workgroup_add(sums).y / float(width);
+        float spread = 0.0;
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 value = (x.at[at + i] - mean) * inside(i);
+            spread += dot(value, value);
+        }
+        scale = inversesqrt(workgroup_add(spread) / float(width) + eps);
+    } else if ((PARTS & 64) == 0) {
+        scale = inversesqrt(workgroup_add(sums).x / float(width) + eps);
+    }
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 value = (x.at[at + i] - mean) * scale;
+        if ((PARTS & 32) != 0) {
+            value *= gain.at[i];
+        }
+        if ((PARTS & 16) != 0) {
+            value += bias.at[i];
+        }
+        if ((PARTS & 8) != 0) {
+            value *= inside(i);
+        }
+        if ((PARTS & 128) != 0) {
+            PairsOut(result).at[tile_of_four(row, i, 4 * result_stride)] = packed4(value);
+        } else {
+            result.at[to + i] = value;
+        }
+    }
+}

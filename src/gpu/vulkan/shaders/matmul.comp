@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Multiplies a matrix by a batch of vectors with cooperative matrices.
+//
+// A workgroup computes some rows for some of the vectors. It goes along the
+// columns 32 at a time. The weights of those are unpacked into shared memory,
+// and then the matrix units multiply them by the inputs. Memory is asked for
+// the next weights before that, so that they arrive while the units work.
+//
+// Inputs and results are tiles (`tiles.glsl`), so that an invocation loads or
+// stores what it holds of a matrix in one go. That matters as much as all the
+// rest. There is room for the rows and vectors of a whole workgroup.
+//
+// The units add up half floats fastest, and 32-bit ones take twice the
+// registers. The weights are made 16 times smaller on the way, so that the sums
+// do not overflow, and results are stored as they are.
+//
+// Shared memory is what limits how many workgroups run at once, so results go
+// straight to where they belong. Each subgroup sums a part of them, with
+// matrices of 16 by 16.
+//
+// A device has room for many more workgroups than a small matrix has. So its
+// columns can be split into ranges, whose results are added up by what reads
+// them.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint FORMAT = 0;
+// Rows, and vectors, of a tile.
+layout(constant_id = 2) const uint TILE_ROWS = 96;
+layout(constant_id = 3) const uint TILE_VECTORS = 128;
+// Matrices of 16 rows, and of 16 vectors, that a subgroup's part has.
+layout(constant_id = 5) const uint PART_ROWS = 2;
+layout(constant_id = 6) const uint PART_VECTORS = 4;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Halves {
+    f16vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer HalvesOut {
+    f16vec4 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Quads weights;
+    Halves x;
+    HalvesOut y;
+    uint rows;
+    uint groups;
+    uint row_quads;
+    uint vectors;
+    // Elements of a row of inputs and of results.
+    uint x_width;
+    uint y_width;
+    // Groups of columns in a range, and groups of four elements from one
+    // range's results to the next one's.
+    uint range_groups;
+    uint region;
+};
+
+#include "formats.glsl"
+#include "decode.glsl"
+
+const uint WIDTH = gl_WorkGroupSize.x;
+// Rows that an invocation unpacks.
+const uint LINES = (TILE_ROWS + WIDTH - 1) / WIDTH;
+
+// Weights, a row after another.
+shared f16vec4 left[TILE_ROWS * 8];
+
+#define MatrixA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatrixB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatrixC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void main() {
+    uint invocation = gl_LocalInvocationIndex;
+    uint row0 = gl_WorkGroupID.x * TILE_ROWS;
+    uint vector0 = gl_WorkGroupID.y * TILE_VECTORS;
+    const uint side = TILE_ROWS / (16 * PART_ROWS);
+    uint part_row = (gl_SubgroupID % side) * 16 * PART_ROWS;
+    uint part_vector = (gl_SubgroupID / side) * 16 * PART_VECTORS;
+    bool works = row0 + part_row < rows && vector0 + part_vector < vectors;
+    uint first_group = gl_WorkGroupID.z * range_groups;
+    uint end_group = min(first_group + range_groups, groups);
+    uvec4 raw[LINES][8];
+    uint starts[LINES];
+    [[unroll]] for (uint n = 0; n < LINES; n++) {
+        starts[n] = min(row0 + invocation + n * WIDTH, rows - 1) * row_quads;
+        fetch32(weights, starts[n], groups, first_group, raw[n]);
+    }
+    MatrixC total[PART_ROWS * PART_VECTORS];
+    [[unroll]] for (uint i = 0; i < PART_ROWS * PART_VECTORS; i++) {
+        total[i] = MatrixC(float16_t(0.0));
+    }
+    for (uint g = first_group; g < end_group; g++) {
+        [[unroll]] for (uint n = 0; n < LINES; n++) {
+            uint line = invocation + n * WIDTH;
+            if (line < TILE_ROWS) {
+                f16vec4 values[8];
+                unpack32(raw[n], g, values);
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    left[line * 8 + i] = values[i] * float16_t(0.0625);
+                }
+            }
+        }
+        if (g + 1 < end_group) {
+            [[unroll]] for (uint n = 0; n < LINES; n++) {
+                fetch32(weights, starts[n], groups, g + 1, raw[n]);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint k = 0; k < 2; k++) {
+            MatrixB b[PART_VECTORS];
+            [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+                uint lane = (vector0 + part_vector) / 16 + j;
+                uint at = lane * 4 * x_width + (2 * g + k) * 64;
+                coopMatLoad(b[j], x.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0; i < PART_ROWS; i++) {
+                MatrixA a;
+                uint at = (part_row + 16 * i) * 8 + 4 * k;
+                coopMatLoad(a, left, at, 8, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+                    uint part = PART_VECTORS * i + j;
+                    total[part] = coopMatMulAdd(a, b[j], total[part]);
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < PART_ROWS; i++) {
+        [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+            uint row = row0 + part_row + 16 * i;
+            uint vector = vector0 + part_vector + 16 * j;
+            if (row < rows && vector < vectors) {
+                uint at = gl_WorkGroupID.z * region + vector / 16 * 4 * y_width + row / 16 * 64;
+                coopMatStore(total[PART_VECTORS * i + j], y.at, at, 4,
+                             gl_CooperativeMatrixLayoutColumnMajor);
+            }
+        }
+    }
+}

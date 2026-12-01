@@ -230,6 +230,26 @@ impl<'a> Array<'a> {
         }
     }
 
+    /// Element `index` of an array of integers, exactly, unless it is
+    /// negative.
+    pub fn unsigned(&self, index: usize) -> Option<u64> {
+        match self.ty {
+            ValueType::U64 | ValueType::I64 if index < self.len => {
+                let raw = self.data[index * 8..(index + 1) * 8].try_into().ok()?;
+                match self.ty {
+                    ValueType::I64 => u64::try_from(i64::from_le_bytes(raw)).ok(),
+                    _ => Some(u64::from_le_bytes(raw)),
+                }
+            }
+            // Smaller numbers are exact as floats, and fractions are cut off
+            // by nothing but a file that is wrong.
+            _ => self
+                .number(index)
+                .filter(|value| *value >= 0.0 && value.fract() == 0.0)
+                .map(|value| value as u64),
+        }
+    }
+
     /// Element `index` of a numeric array, as a float.
     pub fn number(&self, index: usize) -> Option<f64> {
         let size = self.ty.fixed_size()?;
@@ -737,7 +757,7 @@ pub(crate) mod testing {
     //! A minimal GGUF writer, for building model files inside tests.
 
     /// Accumulates metadata and tensors, then serializes them.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct Builder {
         entries: Vec<u8>,
         n_entries: u64,
@@ -810,6 +830,17 @@ pub(crate) mod testing {
         pub fn i32s(&mut self, key: &str, values: &[i32]) -> &mut Builder {
             self.key(key, 9);
             self.entries.extend_from_slice(&5u32.to_le_bytes());
+            self.entries
+                .extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                self.entries.extend_from_slice(&value.to_le_bytes());
+            }
+            self
+        }
+
+        pub fn u64s(&mut self, key: &str, values: &[u64]) -> &mut Builder {
+            self.key(key, 9);
+            self.entries.extend_from_slice(&10u32.to_le_bytes());
             self.entries
                 .extend_from_slice(&(values.len() as u64).to_le_bytes());
             for value in values {

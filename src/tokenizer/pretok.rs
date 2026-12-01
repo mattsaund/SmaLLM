@@ -512,6 +512,17 @@ mod tests {
         // Kimi K2 keeps Han characters apart from other letters.
         let kimi = stages(family("kimi-k2"));
         assert_eq!(words(&kimi, "abc中文def"), ["abc", "中文", "def"]);
+        // Raon 1 does so with kana too, and puts words that single spaces part
+        // together.
+        let raon = stages(family("raon"));
+        assert_eq!(
+            words(&raon, "to be, or 12345  is\n"),
+            ["to be", ",", " or", " ", "12", "345", " ", " is", "\n"]
+        );
+        assert_eq!(
+            words(&raon, "안녕 세상 中文かな e\u{301}a b!/\r\n"),
+            ["안녕 세상", " 中文かな", " e\u{301}a b", "!/\r\n"]
+        );
     }
 
     #[test]

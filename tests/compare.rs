@@ -17,7 +17,9 @@
 
 use std::sync::Arc;
 
-use smallm::model::CacheType;
+use smallm::decide::Decider;
+use smallm::diffuse::Diffuser;
+use smallm::model::{Asked, CacheType, Embedder, Input, Pooling, QuestionKind, Vocoder};
 use smallm::{Model, Session, SessionConfig};
 
 /// How the logits compare.
@@ -33,6 +35,17 @@ struct Agreement {
 }
 
 fn agreement(got: &[f32], reference: &[f32]) -> Agreement {
+    // Tokens that are never an answer (Chameleon's image tokens) have the
+    // lowest logit there is, next to which every difference is nothing. Some
+    // of llama.cpp's graphs give them minus infinity.
+    let masked = |logits: &[f32], token: usize| logits[token] <= f32::MIN;
+    let tokens = (0..reference.len()).filter(|&token| {
+        assert_eq!(masked(got, token), masked(reference, token), "a mask");
+        !masked(reference, token)
+    });
+    let tokens: Vec<usize> = tokens.collect();
+    let of = |logits: &[f32]| -> Vec<f32> { tokens.iter().map(|&token| logits[token]).collect() };
+    let (got, reference) = (&of(got)[..], &of(reference)[..]);
     let scale = reference
         .iter()
         .fold(1e-9f64, |max, v| max.max(v.abs() as f64));
@@ -76,7 +89,21 @@ fn logits(model: &Arc<Model>, ids: &[u32], batch: usize, exact: bool) -> Vec<f32
         },
         ..Default::default()
     };
+    // A diffusion model reads them all at once, whatever the batch.
+    if model.is_diffusion() {
+        let mut diffuser = Diffuser::new(Arc::clone(model), config).expect("diffuser");
+        let mut logits = Vec::new();
+        diffuser
+            .read(ids, &[ids.len() - 1], |_, row| logits = row.to_vec())
+            .expect("evaluation");
+        return logits;
+    }
     let mut session = Session::new(Arc::clone(model), config).expect("session");
+    // A model with an encoder reads the ids with that, and writes them again.
+    if let Some(start) = model.decoder_start() {
+        session.encode(ids).expect("encoding");
+        session.eval(&[start]).expect("evaluation");
+    }
     session.eval(ids).expect("evaluation");
     session.logits().to_vec()
 }
@@ -100,16 +127,8 @@ fn logits_match_the_reference() {
         model.load_adapter(path, scale).expect("adapter loads");
     }
     let model = Arc::new(model);
-    let ids: Vec<u32> = std::fs::read_to_string(ids_path)
-        .expect("ids file")
-        .split_whitespace()
-        .map(|id| id.parse().expect("token ids are numbers"))
-        .collect();
-    let reference: Vec<f32> = std::fs::read(reference_path)
-        .expect("reference file")
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect();
+    let ids = numbers(ids_path);
+    let reference = floats(reference_path);
     assert_eq!(
         reference.len(),
         model.config().n_vocab,
@@ -153,6 +172,263 @@ fn logits_match_the_reference() {
     assert!(batched.cosine > 0.99999, "batching changes the result");
 }
 
+/// Reads a file of floats.
+fn floats(path: &str) -> Vec<f32> {
+    std::fs::read(path)
+        .expect("a file of floats")
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect()
+}
+
+/// Reads a file of numbers with spaces between them.
+fn numbers(path: &str) -> Vec<u32> {
+    let text = std::fs::read_to_string(path).expect("a file of numbers");
+    let words = text.split_whitespace();
+    words.map(|word| word.parse().expect("a number")).collect()
+}
+
+/// Compares the final hidden state of every token with a reference file from
+/// `ref states`, and the logits after the last one:
+///
+/// ```sh
+/// ref states model.gguf ids.txt reference.bin
+/// SMALLM_COMPARE_STATES="model.gguf ids.txt reference.bin" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// A file whose name ends in `.rows` holds floats in the place of the ids,
+/// rows that stand for the embeddings of tokens.
+#[test]
+#[ignore = "needs a model and a reference file, see above"]
+fn states_match_the_reference() {
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_STATES") else {
+        eprintln!("set SMALLM_COMPARE_STATES to \"model input reference\"");
+        return;
+    };
+    let parts: Vec<&str> = spec.split_whitespace().collect();
+    let [model_path, input_path, reference_path] = parts[..] else {
+        panic!("SMALLM_COMPARE_STATES needs three paths: model, input, reference");
+    };
+    let show = |what: &str, got: &[f32], reference: &[f32]| {
+        assert_eq!(got.len(), reference.len(), "{what}");
+        let found = agreement(got, reference);
+        println!(
+            "{what}: max error {:.5}, cosine {:.7}",
+            found.max_error, found.cosine
+        );
+        assert!(found.cosine > 0.999, "{what} point elsewhere");
+    };
+    let reference = floats(reference_path);
+    // A vocoder has frames in their place.
+    if let Ok(mut vocoder) = Vocoder::load(model_path, 0) {
+        let frames = vocoder.frames(&numbers(input_path)).expect("frames");
+        return show("frames", &frames, &reference);
+    }
+    let model = Arc::new(Model::load(model_path).expect("model loads"));
+    let d = model.config().n_embd;
+    let (mut ids, mut rows) = (Vec::new(), Vec::new());
+    let input = match input_path.ends_with(".rows") {
+        true => {
+            rows.extend(floats(input_path));
+            Input::Embeddings(&rows)
+        }
+        false => {
+            ids.extend(numbers(input_path));
+            Input::Tokens(&ids)
+        }
+    };
+    let count = match input {
+        Input::Tokens(ids) => ids.len(),
+        Input::Embeddings(rows) => rows.len() / d,
+    };
+    let (states, logits) = reference.split_at(count * d);
+    // An encoder has no logits, though llama.cpp makes some.
+    if model.is_encoder() {
+        let pooling = Pooling::Each;
+        let mut embedder = Embedder::with_pooling(model, 0, pooling).expect("an encoder");
+        let got = embedder.embed_input(input).expect("reading");
+        return show("states", &got, states);
+    }
+    for (batch, exact) in [(32, false), (1, false), (32, true)] {
+        let config = SessionConfig {
+            n_ctx: count + 8,
+            batch,
+            kernels: exact.then(smallm::kernels::exact),
+            cache: match exact {
+                true => CacheType::F32,
+                false => CacheType::F16,
+            },
+            ..Default::default()
+        };
+        let what = |part: &str| format!("{part}, batch {batch}, exact {exact}");
+        let mut session = Session::new(Arc::clone(&model), config).expect("session");
+        let mut got = Vec::new();
+        session
+            .eval_hidden(input, |_, hidden| got.extend_from_slice(hidden))
+            .expect("evaluation");
+        show(&what("states"), &got, states);
+        let scored = session.logits_of(&got[got.len() - d..]).expect("logits");
+        show(&what("logits of the last"), &scored, logits);
+        session.clear();
+        match input {
+            Input::Tokens(ids) => session.eval(ids),
+            Input::Embeddings(rows) => session.eval_embeddings(rows),
+        }
+        .expect("evaluation");
+        show(&what("logits"), session.logits(), logits);
+    }
+}
+
+/// Compares the scores of a decision model's options with a reference file
+/// from `ref decide`:
+///
+/// ```sh
+/// ref decide model.gguf ids.txt orders.txt reference.bin
+/// SMALLM_COMPARE_DECIDE="model.gguf ids.txt orders.txt reference.bin" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs a model and a reference file, see above"]
+fn decisions_match_the_reference() {
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_DECIDE") else {
+        eprintln!("set SMALLM_COMPARE_DECIDE to \"model ids orders reference\"");
+        return;
+    };
+    let parts: Vec<&str> = spec.split_whitespace().collect();
+    let [model_path, ids_path, orders_path, reference_path] = parts[..] else {
+        panic!("SMALLM_COMPARE_DECIDE needs four paths: model, ids, orders, reference");
+    };
+    let (ids, orders) = (numbers(ids_path), numbers(orders_path));
+    assert_eq!(ids.len(), orders.len());
+    // Runs of the same number are spans. An option belongs to the question
+    // before it, or to the only one.
+    let mut questions: Vec<Asked> = Vec::new();
+    let mut options: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0;
+    while start < orders.len() {
+        let order = orders[start];
+        let run = orders[start..].iter().take_while(|&&other| other == order);
+        let span = start..start + run.count();
+        start = span.end;
+        let kind = match order {
+            1 => QuestionKind::Noul,
+            2 => QuestionKind::Choice,
+            3 => QuestionKind::Score,
+            4 => {
+                match questions.last_mut() {
+                    Some(question) => question.options.push(span),
+                    None => options.push(span),
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        questions.push(Asked {
+            kind,
+            text: span,
+            options: std::mem::take(&mut options),
+        });
+    }
+    let reference = floats(reference_path);
+    let model = Arc::new(Model::load(model_path).expect("model loads"));
+    for batch in [32, 1] {
+        let config = SessionConfig {
+            batch,
+            ..Default::default()
+        };
+        let mut decider = Decider::new(Arc::clone(&model), config).expect("a decision model");
+        let got = decider.scores(&ids, &questions).expect("scores");
+        assert_eq!(got.len(), reference.len(), "one score per option");
+        let found = agreement(&got, &reference);
+        println!(
+            "{} tokens, {} options, batch {batch}: max error {:.5}, cosine {:.7}",
+            ids.len(),
+            got.len(),
+            found.max_error,
+            found.cosine
+        );
+        println!("scores: ours {got:?}, reference {reference:?}");
+    }
+}
+
+/// Compares the scores of a draft model's guesses with a reference file from
+/// `ref draft`:
+///
+/// ```sh
+/// ref draft model.gguf draft.gguf ids.txt reference.bin 6
+/// SMALLM_COMPARE_DRAFT="model.gguf draft.gguf ids.txt reference.bin" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs models and a reference file, see above"]
+fn drafts_match_the_reference() {
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_DRAFT") else {
+        eprintln!("set SMALLM_COMPARE_DRAFT to \"model draft ids reference\"");
+        return;
+    };
+    let parts: Vec<&str> = spec.split_whitespace().collect();
+    let [model_path, draft_path, ids_path, reference_path] = parts[..] else {
+        panic!("SMALLM_COMPARE_DRAFT needs four paths: model, draft, ids, reference");
+    };
+    let ids: Vec<u32> = std::fs::read_to_string(ids_path)
+        .expect("ids file")
+        .split_whitespace()
+        .map(|id| id.parse().expect("token ids are numbers"))
+        .collect();
+    // Tokens that the draft model does not score have the lowest score.
+    let reference: Vec<f32> = std::fs::read(reference_path)
+        .expect("reference file")
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()).max(f32::MIN))
+        .collect();
+    let model = Arc::new(Model::load(model_path).expect("the model loads"));
+    let draft = Arc::new(Model::load(draft_path).expect("the draft model loads"));
+    let (n_vocab, (&next, text)) = (model.config().n_vocab, ids.split_last().expect("ids"));
+    let scores = |batch: usize, exact: bool| -> Vec<f32> {
+        let config = SessionConfig {
+            n_ctx: ids.len() + 64,
+            batch,
+            kernels: exact.then(smallm::kernels::exact),
+            cache: if exact {
+                CacheType::F32
+            } else {
+                CacheType::F16
+            },
+            ..Default::default()
+        };
+        let mut session = Session::new(Arc::clone(&model), config.clone()).expect("session");
+        let drafter = Session::for_drafting(Arc::clone(&draft), config).expect("a draft model");
+        session.set_drafter(drafter).expect("they fit");
+        session.eval(text).expect("evaluation");
+        let mut all = Vec::new();
+        let count = reference.len() / n_vocab;
+        session.draft(next, count, &mut Vec::new(), &mut |scores, tokens| {
+            let mut row = vec![f32::MIN; n_vocab];
+            for (index, &score) in scores.iter().enumerate() {
+                row[tokens.get(index).map_or(index, |&token| token as usize)] = score;
+            }
+            all.extend(row);
+            (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+        });
+        all
+    };
+    let exact = scores(32, true);
+    assert_eq!(exact.len(), reference.len(), "scores for every guess");
+    for batch in [32, 7, 1] {
+        let found = agreement(&scores(batch, false), &reference);
+        println!(
+            "batch {batch} against the reference: max error {:.4}, cosine {:.6}",
+            found.max_error, found.cosine
+        );
+    }
+    let found = agreement(&reference, &exact);
+    println!(
+        "reference against float math: max error {:.4}",
+        found.max_error
+    );
+}
+
 /// Compares an encoder's pooled output with a reference file from
 /// `ref embed`:
 ///
@@ -161,6 +437,9 @@ fn logits_match_the_reference() {
 /// SMALLM_COMPARE_EMBED="model.gguf text.txt reference.bin" \
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
+///
+/// A LoRA adapter and its scale may follow in both commands, after the
+/// pooling in the first one.
 #[test]
 #[ignore = "needs a model and a reference file, see above"]
 fn embeddings_match_the_reference() {
@@ -169,18 +448,19 @@ fn embeddings_match_the_reference() {
         return;
     };
     let parts: Vec<&str> = spec.split_whitespace().collect();
-    let [model_path, text_path, reference_path] = parts[..] else {
+    let [model_path, text_path, reference_path, ref adapter @ ..] = parts[..] else {
         panic!("SMALLM_COMPARE_EMBED needs three paths: model, text, reference");
     };
-    let model = Arc::new(Model::load(model_path).expect("model loads"));
+    let mut model = Model::load(model_path).expect("model loads");
+    if let [path, scale] = adapter {
+        let scale = scale.parse().expect("the scale is a number");
+        model.load_adapter(path, scale).expect("adapter loads");
+    }
+    let model = Arc::new(model);
     let text = std::fs::read_to_string(text_path).expect("text file");
     let tokens = model.tokenizer().encode(&text, true, true);
-    let reference: Vec<f32> = std::fs::read(reference_path)
-        .expect("reference file")
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect();
-    let mut embedder = smallm::model::Embedder::new(Arc::clone(&model), 0).expect("an encoder");
+    let reference = floats(reference_path);
+    let mut embedder = Embedder::new(Arc::clone(&model), 0).expect("an encoder");
     let got = embedder.embed(&tokens).expect("embedding");
     assert_eq!(got.len(), reference.len(), "one value per reference value");
     let found = agreement(&got, &reference);

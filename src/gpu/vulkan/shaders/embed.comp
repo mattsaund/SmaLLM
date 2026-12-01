@@ -1,0 +1,46 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// The embeddings of tokens, which are rows of a matrix. An invocation makes
+// one element of a row.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint FORMAT = 0;
+// The result is written again, times the gains of the first norm.
+layout(constant_id = 2) const uint GAINED = 0;
+
+layout(push_constant, scalar) uniform Push {
+    Quads weights;
+    Words tokens;
+    Output x;
+    Output gained;
+    Floats gains;
+    uint width;
+    uint groups;
+    uint row_quads;
+    // Elements from one row to the next.
+    uint stride;
+    float scale;
+};
+
+#include "formats.glsl"
+
+void main() {
+    uint i = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
+    if (i >= width) {
+        return;
+    }
+    uint row = gl_WorkGroupID.y;
+    // An element is the product of its group with a vector that is one there
+    // and zero elsewhere.
+    vec4 one[8];
+    [[unroll]] for (uint k = 0; k < 8; k++) {
+        one[k] = vec4(equal(4 * uvec4(k) + uvec4(0, 1, 2, 3), uvec4(i % 32)));
+    }
+    float value = scale * group(weights, tokens.at[row] * row_quads, groups, i / 32, one, 1.0);
+    x.at[row * stride + i] = value;
+    if (GAINED != 0) {
+        gained.at[row * stride + i] = value * gains.at[i];
+    }
+}

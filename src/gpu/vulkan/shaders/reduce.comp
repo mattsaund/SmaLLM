@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// What an RMS norm scales each row by: `1 / sqrt(mean(x * x) + eps)`.
+
+layout(local_size_x = 128) in;
+// The rows are tiles.
+layout(constant_id = 1) const uint TILED = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Vecs x;
+    Output scales;
+    uint width;
+    // In groups of four.
+    uint stride;
+    float eps;
+};
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < width / 4; i += 128) {
+        vec4 value = TILED != 0 ? 16.0 * halves4(Pairs(x).at[tile_of_four(row, i, 4 * stride)])
+                                : x.at[row * stride + i];
+        sum += dot(value, value);
+    }
+    sum = workgroup_add(sum);
+    if (gl_LocalInvocationIndex == 0) {
+        scales.at[row] = inversesqrt(sum / float(width) + eps);
+    }
+}

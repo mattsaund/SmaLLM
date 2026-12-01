@@ -7,10 +7,14 @@
 use super::Model;
 use super::config::{Config, LayerSpec, Mixer};
 use super::conv::ConvState;
+use super::device::Devices;
+use super::forward::{CCA_ROWS, cca_kept};
+use super::given::Given;
 use super::kv::{CacheType, KvCache};
 use super::recurrent::{self, RecurrentState};
 use super::rope::{RopeTables, rotate};
 use super::state::{Reader, Writer};
+use super::t5::Encoded;
 use super::weights::MixerWeights;
 use crate::error::Result;
 use crate::kernels::Kernels;
@@ -21,6 +25,10 @@ pub(super) struct Context {
     pub conv: ConvState,
     /// The states of recurrent blocks (Mamba, RWKV).
     pub recurrent: RecurrentState,
+    /// What the encoder read, in a model that has one (T5).
+    pub encoded: Option<Box<Encoded>>,
+    /// What it gives to a draft model that reads hidden states.
+    pub given: Option<Box<Given>>,
     /// The tokens in the context, in order.
     pub tokens: Vec<u32>,
     /// Where the context may be cut back to without reading tokens again,
@@ -41,30 +49,31 @@ fn cache_windows(config: &Config) -> Vec<usize> {
             .map(|slot| config.layers[inkling.layer_of_slot(config.n_layer, slot)].window)
             .collect();
     }
-    (0..config.n_layer)
-        .map(|owner| {
-            let readers = config.layers.iter().enumerate().filter(|(index, layer)| {
-                layer.kv_source == Some(owner) || (*index == owner && layer.owns_kv())
-            });
-            let widths: Vec<usize> = readers.map(|(_, layer)| layer.window).collect();
-            match widths.contains(&0) {
-                true => 0,
-                false => widths.into_iter().max().unwrap_or(0),
-            }
-        })
-        .collect()
+    let layers = (0..config.n_layer).map(|owner| {
+        let readers = config.layers.iter().enumerate().filter(|(index, layer)| {
+            layer.kv_source == Some(owner) || (*index == owner && layer.owns_kv())
+        });
+        let widths: Vec<usize> = readers.map(|(_, layer)| layer.window).collect();
+        match widths.contains(&0) {
+            true => 0,
+            false => widths.into_iter().max().unwrap_or(0),
+        }
+    });
+    layers.chain(config.slots.iter().map(|_| 0)).collect()
 }
 
-/// Key/value heads, key width and value width of each cached layer. Layers
-/// that read another layer's cache have none of their own. Latent attention
-/// keeps keys only, and reads values out of them.
-fn cache_shapes(config: &Config) -> Vec<(usize, usize, usize)> {
+/// Key/value heads, key width and value width of each cached layer, in a
+/// context of `n_ctx` tokens. Layers that read another layer's cache have none
+/// of their own. Latent attention and DeepSeek V4's keep keys only, and read
+/// values out of them. Indexers that have nothing to do keep nothing.
+fn cache_shapes(config: &Config, n_ctx: usize) -> Vec<(usize, usize, usize)> {
+    let indexes = config.indexer_for(n_ctx).is_some();
     match &config.inkling {
         // Each pass of Inkling's loop has cache slots of its own.
         Some(inkling) => (0..inkling.slots(config.n_layer))
             .map(|slot| {
                 let layer = &config.layers[inkling.layer_of_slot(config.n_layer, slot)];
-                (layer.n_head_kv, layer.head_dim, layer.head_dim)
+                (layer.n_head_kv, layer.head_dim, layer.value_width())
             })
             .collect(),
         None => config
@@ -72,29 +81,52 @@ fn cache_shapes(config: &Config) -> Vec<(usize, usize, usize)> {
             .iter()
             .map(|layer| {
                 if layer.owns_kv() {
-                    let values = if config.mla.is_some() {
-                        0
-                    } else {
-                        layer.head_dim
-                    };
+                    let shared = layer.mla.is_some() || config.compress.is_some();
+                    let values = if shared { 0 } else { layer.value_width() };
                     (layer.n_head_kv, layer.head_dim, values)
                 } else {
                     (0, 0, 0)
                 }
             })
+            .chain(config.slots.iter().map(|slot| match slot.index_of {
+                Some(_) if !indexes => (0, 0, 0),
+                _ => (1, slot.width, 0),
+            }))
             .collect(),
     }
 }
 
+/// The positions that a row of each cached layer stands for.
+fn cache_ratios(config: &Config) -> impl Iterator<Item = usize> {
+    let layers = std::iter::repeat_n(1, config.n_layer);
+    layers.chain(config.slots.iter().map(|slot| slot.ratio))
+}
+
 impl Context {
-    /// An empty conversation.
-    pub fn new(config: &Config, cache: CacheType, kernels: &'static Kernels) -> Context {
+    /// An empty conversation of up to `n_ctx` tokens.
+    pub fn new(
+        config: &Config,
+        cache: CacheType,
+        n_ctx: usize,
+        kernels: &'static Kernels,
+        devices: Option<&Devices>,
+    ) -> Context {
+        let slots = config.slots.iter().zip(config.n_layer..);
+        let index_slots = slots.filter(|(slot, _)| slot.index_of.is_some());
+        let index_slots = index_slots.map(|(_, number)| number);
         let conv = match &config.inkling {
             // Inkling keeps the inputs of four convolutions in every slot.
             Some(inkling) => ConvState::new(
                 &vec![true; inkling.slots(config.n_layer)],
                 inkling.conv_taps,
                 inkling.conv_channels(config.n_embd, config.max_kv_dim()),
+            ),
+            // ZAYA1 keeps the projections of two positions. All of its layers
+            // have the same shape.
+            None if config.cca => ConvState::new(
+                &vec![true; config.n_layer],
+                CCA_ROWS + 1,
+                cca_kept(&config.layers[0]),
             ),
             None => {
                 let blocks: Vec<bool> = config
@@ -105,11 +137,33 @@ impl Context {
                 ConvState::new(&blocks, config.conv_kernel, config.n_embd)
             }
         };
+        let mut shapes = cache_shapes(config, n_ctx);
+        // Layers that run on a GPU keep their part there.
+        if let Some(devices) = devices {
+            shapes[devices.first_layer()..].fill((0, 0, 0));
+        }
+        // A layer that reads another one's keys needs them to stay.
+        let shared = config.layers.iter().any(|layer| layer.kv_source.is_some());
+        let kv = match config.causal || shared || config.draft.is_some() {
+            true => KvCache::new(&shapes, cache, kernels),
+            false => KvCache::for_one_batch(&shapes, cache, kernels),
+        };
+        let mut kv = kv
+            .with_windows(cache_windows(config))
+            .with_ratios(cache_ratios(config))
+            .with_indexers(index_slots);
+        kv.devices = devices.map_or(Vec::new(), Devices::new_caches);
         Context {
-            kv: KvCache::new(&cache_shapes(config), cache, kernels)
-                .with_windows(cache_windows(config)),
+            kv,
             conv,
             recurrent: RecurrentState::new(&recurrent::state_sizes(config)),
+            encoded: config.t5.map(|_| {
+                Box::new(Encoded {
+                    tokens: Vec::new(),
+                    kv: KvCache::new(&shapes, cache, kernels),
+                })
+            }),
+            given: None,
             tokens: Vec::new(),
             anchor: None,
             prompting: false,
@@ -120,9 +174,12 @@ impl Context {
     pub fn keeps(config: &Config, index: usize) -> bool {
         let layer = &config.layers[index];
         match layer.mixer {
-            Mixer::Attention => layer.owns_kv() || layer.beside.is_some(),
-            Mixer::None => false,
+            Mixer::Attention => {
+                layer.owns_kv() || layer.beside.is_some() || layer.own_index(index).is_some()
+            }
+            Mixer::Linear | Mixer::None => false,
             Mixer::ShortConv | Mixer::Mamba(_) | Mixer::DeltaNet(_) => true,
+            Mixer::Lightning(_) => true,
             Mixer::Rwkv6 | Mixer::Rwkv7 => true,
         }
     }
@@ -138,16 +195,24 @@ impl Context {
 
     /// Bytes of memory held.
     pub fn bytes(&self) -> usize {
-        self.kv.allocated_bytes() + self.conv.bytes() + self.recurrent.bytes()
+        let encoded = self.encoded.as_ref();
+        let encoded = encoded.map_or(0, |encoded| encoded.kv.allocated_bytes());
+        self.kv.allocated_bytes() + self.conv.bytes() + self.recurrent.bytes() + encoded
     }
 
     /// The first `len` tokens' part of the key/value cache, sharing memory
     /// with it. `None` for models that keep anything else.
     pub fn start(&self, config: &Config, len: usize) -> Option<KvCache> {
         let attends = |layer: &LayerSpec| {
-            matches!(layer.mixer, Mixer::Attention | Mixer::None) && layer.beside.is_none()
+            matches!(layer.mixer, Mixer::Attention | Mixer::Linear | Mixer::None)
+                && layer.beside.is_none()
         };
-        if config.inkling.is_some() || !config.layers.iter().all(attends) {
+        if config.inkling.is_some()
+            || config.t5.is_some()
+            || config.cca
+            || !config.layers.iter().all(attends)
+            || !self.recurrent.is_empty()
+        {
             return None;
         }
         self.kv.start(len)
@@ -200,6 +265,9 @@ impl Context {
             resume = next;
         }
         self.kv.truncate(resume);
+        if let Some(given) = &mut self.given {
+            given.truncate(resume);
+        }
         if self.anchor.is_some_and(|anchor| resume < anchor) {
             self.anchor = None;
         }
@@ -227,27 +295,39 @@ impl Context {
         let config = model.config();
         let back = rope.back(discard);
         // Learned positions are part of what the cache holds, and cannot be
-        // moved.
-        let movable = !config.learned_positions;
+        // moved. DeepSeek V4's rows hold values that are rotated, beside
+        // ones that are made of them.
+        let movable = !config.learned_positions && config.compress.is_none();
         let moved = movable
             && self.kv.shift(keep, discard, |layer, key| {
-                // Inkling's loop has more cache slots than layers, and none
-                // of them rotates.
+                // The keys of indexers come after the layers'. Inkling's loop
+                // has more cache slots than layers as well, and none of them
+                // rotates.
+                let extra = layer.checked_sub(config.n_layer);
+                let extra = extra.and_then(|extra| config.slots.get(extra));
+                if let (Some(slot), Some(indexer)) = (extra, &config.indexer) {
+                    if let Some(layer) = slot.index_of {
+                        let rotary = indexer.rotary(&config.layers[layer]);
+                        rotate(&mut key[rotary], &back[rope.kind(layer)], indexer.rope);
+                    }
+                    return;
+                }
                 let dims = config.layers.get(layer).map_or(0, |spec| spec.rope_dims);
                 if dims == 0 {
                     return;
                 }
                 // A norm after rotation has gains of its own, which come off
                 // for the rotation.
-                let gains = match &model.weights().layers[layer].mixer {
-                    MixerWeights::Attention(w) if config.norm_after_rotation => w.k_norm.as_deref(),
+                let norm = match &model.weights().layers[layer].mixer {
+                    MixerWeights::Attention(w) if config.norm_after_rotation => w.k_norm.as_ref(),
                     _ => None,
                 };
-                for (value, gain) in key.iter_mut().zip(gains.unwrap_or_default()) {
+                let gains = norm.map_or(&[][..], |norm| &norm.gain);
+                for (value, gain) in key.iter_mut().zip(gains) {
                     *value /= gain;
                 }
                 rotate(&mut key[..dims], &back[rope.kind(layer)], config.rope);
-                for (value, gain) in key.iter_mut().zip(gains.unwrap_or_default()) {
+                for (value, gain) in key.iter_mut().zip(gains) {
                     *value *= gain;
                 }
             });
@@ -265,6 +345,9 @@ impl Context {
         });
         self.conv.shift(keep, discard);
         self.recurrent.shift(keep, discard);
+        if let Some(given) = &mut self.given {
+            given.shift(keep + discard, discard);
+        }
         self.tokens.drain(keep..keep + discard);
         None
     }
@@ -275,6 +358,12 @@ impl Context {
         self.kv.clear();
         self.conv.rewind(0);
         self.recurrent.rewind(0);
+        if let Some(encoded) = &mut self.encoded {
+            encoded.clear();
+        }
+        if let Some(given) = &mut self.given {
+            given.truncate(0);
+        }
         self.tokens.clear();
         self.anchor = None;
         self.prompting = false;
@@ -284,15 +373,27 @@ impl Context {
     pub fn save_states(&self, out: &mut Writer<'_>) -> Result<()> {
         self.kv.save_to(out)?;
         self.conv.save_to(out)?;
-        self.recurrent.save_to(out)
+        self.recurrent.save_to(out)?;
+        match &self.encoded {
+            Some(encoded) => encoded.save_to(out),
+            None => Ok(()),
+        }
     }
 
     /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into
-    /// an empty context.
-    pub fn restore_states(&mut self, tokens: Vec<u32>, input: &mut Reader<'_>) -> Result<()> {
+    /// an empty context of `n_ctx` tokens of a vocabulary of `n_vocab`.
+    pub fn restore_states(
+        &mut self,
+        tokens: Vec<u32>,
+        (n_ctx, n_vocab): (usize, usize),
+        input: &mut Reader<'_>,
+    ) -> Result<()> {
         self.kv.restore_from(tokens.len(), input)?;
         self.conv.restore_from(tokens.len(), input)?;
         self.recurrent.restore_from(tokens.len(), input)?;
+        if let Some(encoded) = &mut self.encoded {
+            encoded.restore_from(n_ctx, n_vocab, input)?;
+        }
         self.tokens = tokens;
         Ok(())
     }

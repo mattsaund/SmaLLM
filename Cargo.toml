@@ -1,6 +1,6 @@
 [package]
 name = "smallm"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 # Edition 2024 needs 1.85, the Rust that Debian 13 and Raspberry Pi OS ship.
 rust-version = "1.85"
@@ -26,7 +26,7 @@ default-members = [".", "program"]
 
 # Ours as well. See text/Cargo.toml.
 [dependencies]
-smallm-text = { path = "text", version = "0.6.1" }
+smallm-text = { path = "text", version = "0.7.0" }
 
 # Release is what people install. The whole program is optimized as one unit,
 # which lets the compiler inline the kernels across module boundaries.

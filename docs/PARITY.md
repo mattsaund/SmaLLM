@@ -5,8 +5,11 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.6.1 (2026-11-30), against llama.cpp b12858 and Ollama
-0.40.18. Features of llama.cpp are counted from its source (see "Keeping this
+State as of SmaLLM 0.7.0 (2026-12-01), against llama.cpp b12870 and Ollama
+0.40.18. The CPU tables below are 0.6.1's, against llama.cpp b12858. 0.7.0's CPU
+speed was compared with 0.6.1's on twelve models on the desktop and four on the
+board. It is the same within noise, except that Qwen3 0.6B's prompts are about 2
+percent slower on the desktop and Granite 3.1's 4 percent faster. Features of llama.cpp are counted from its source (see "Keeping this
 page current" below). Ollama's were tried on 0.40.18 or read in its release
 notes where that was possible. The rest is what is known of it.
 
@@ -21,7 +24,7 @@ generated after it. "Tuned" is llama.cpp with `OMP_WAIT_POLICY=active`,
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 1.09 to 1.82 MB, no dependencies | 8.5 MB of CPU libraries, 27 MB with its server | 45 MB, with 65 MB of CPU libraries |
+| Binary size | 1.51 to 2.75 MB (Linux x86-64 2.34, with GPUs 2.55, ARM64 1.86), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
 | A server's own memory, Llama 3.2 1B | 32 MB | 695 MB | 1,038 MB |
 | A server's own memory, gpt-oss-20b | 66 MB | 9,957 MB | 11,817 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.48 times as fast on average, 1.44 times tuned | SmaLLM is 1.52 times as fast |
@@ -127,6 +130,58 @@ its own then, SmaLLM's 37 MB.
 Memory reads 9.9 GB/s on this board with one core or two, so generation is
 near its ceiling on every engine.
 
+On 0.7.0, Llama 3.2 1B holds 24 MB of its own in a server on this board and
+llama.cpp's 1,370 MB after one request.
+
+## Measured on GPUs
+
+A 512-token prompt and 128 tokens generated, the best of ten runs in two
+rounds. llama.cpp is b12870's `llama-bench`, CUDA and Vulkan, all layers on the
+GPU and flash attention on. SmaLLM is its Vulkan program. Ollama 0.40.18 uses
+CUDA, with prompts of 500 to 590 tokens. The cards are on PCIe x1 links, which
+slows loading.
+
+| NVIDIA RTX 5060 Ti | Prompt: SmaLLM | CUDA | Vulkan | Ollama | Generation: SmaLLM | CUDA | Vulkan | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| SmolLM2 135M | **79,739** | 49,884 | 35,167 | 37,864 | **902** | 803 | 636 | 722 |
+| Qwen3 0.6B | **39,088** | 26,721 | 24,765 | 22,228 | 396 | **408** | 357 | 354 |
+| Llama 3.2 1B | **27,362** | 19,372 | 16,849 | 18,462 | **359** | 345 | 311 | 323 |
+| OLMo 2 1B | **19,294** | 17,681 | 15,959 | Not measured | 342 | **346** | 302 | Not measured |
+| Gemma 2 2B | **14,860** | 10,144 | 9,204 | 5,338 | **165** | 152 | 145 | 144 |
+| Phi-4-mini 3.8B | **8,073** | 6,673 | 6,458 | Not measured | **133** | **133** | 120 | Not measured |
+
+| NVIDIA RTX 3060 | Prompt: SmaLLM | CUDA | Vulkan | Ollama | Generation: SmaLLM | CUDA | Vulkan | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| SmolLM2 135M | **51,274** | 29,840 | 25,837 | 22,076 | **718** | 579 | 539 | 513 |
+| Qwen3 0.6B | **19,513** | 16,213 | 14,246 | 13,221 | **341** | 297 | 294 | 260 |
+| Llama 3.2 1B | **12,467** | 11,298 | 10,030 | 10,691 | 262 | **272** | 255 | 254 |
+| OLMo 2 1B | 10,065 | **10,173** | 9,387 | Not measured | 258 | **269** | 251 | Not measured |
+| Gemma 2 2B | **6,278** | 5,686 | 5,145 | 3,294 | 117 | **119** | 110 | 110 |
+| Phi-4-mini 3.8B | **4,272** | 3,623 | 3,448 | Not measured | **94.0** | 88.1 | 82.9 | Not measured |
+
+Apple M4 (MacBook Air, 24 GB), Metal in all three, Ollama's prompts 510 to 600
+tokens:
+
+| Apple M4 | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|---|---|---|
+| SmolLM2 135M | 9,390 | **9,486** | 7,017 | **461** | 336 | 322 |
+| Qwen3 0.6B | **2,819** | 2,679 | 2,324 | **203** | 180 | 169 |
+| Llama 3.2 1B | **1,537** | 1,451 | 1,361 | **121** | 112 | 113 |
+| Gemma 2 2B | **728** | 676 | 634 | **54.4** | 54.0 | 53.2 |
+
+What a server holds after one request, with a 4,096-token context and one
+request at a time. The first number is memory of its own (`RssAnon`, on the M4
+`footprint`), the second the card's, on the RTX 5060 Ti:
+
+| | SmaLLM | llama.cpp CUDA | llama.cpp Vulkan | M4: SmaLLM | M4: llama.cpp |
+|---|---|---|---|---|---|
+| Llama 3.2 1B | 83 MB, 848 MiB | 305 MB, 1,120 MiB | 174 MB, 999 MiB | 124 MB | 270 MB |
+| Gemma 2 2B | 72 MB, 1,755 MiB | 316 MB, 2,280 MiB | 180 MB, 2,172 MiB | 192 MB | 579 MB |
+
+Ollama reports 1,005 and 2,005 MB of the card's memory for the two. The first
+answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
+2 2B's after 3.9 (3.1).
+
 ## Hardware
 
 | | SmaLLM | llama.cpp | Ollama |
@@ -135,7 +190,7 @@ near its ceiling on every engine.
 | ARM64 CPU | NEON, dot product | NEON, dot product, i8mm, SVE, KleidiAI | Yes (llama.cpp) |
 | ARMv7, RISC-V | Portable code | Vector kernels for RISC-V | No builds |
 | Low-bit formats (Q2_K, Q3_K, IQ1 to IQ3) | SIMD on x86 and ARM64 | SIMD on x86 and ARM64 | llama.cpp's |
-| GPU | None | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
+| GPU | Vulkan (tried on NVIDIA's cards only), Metal. Plain attention and feed-forward models, the rest on the CPU | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
 | NPU | None | Hexagon, OpenVINO, CANN | None |
 | Split across machines | No | Yes (RPC) | No |
 | CPU affinity option | Yes (`--cpus`, Linux and Android) | Yes | No |
@@ -145,13 +200,13 @@ near its ceiling on every engine.
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 90 decoders and 5 encoders | 183 names, including vision, audio and TTS | Most popular families |
-| Missing from SmaLLM | DeepSeek V3.2 and V4, Kimi Linear, MiniMax M3, GLM-5, Step 3.5, SmallThinker, Hunyuan V4, Raon 1, Bloom, MPT, T5, RWKV's distillations of Qwen and more | Has them | Has some |
+| Architectures | 181 of llama.cpp's 183 names. Speech models without their audio side | 183 names, including vision, audio and TTS | Most popular families |
+| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, `clip` and `gptj` (llama.cpp has no text graph for these two) | Has them, except those two | Has some |
 | Image and audio input | No | Yes | Yes, for some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
-| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV | Same, plus PLaMo 2 | Same |
-| Embeddings | BERT, nomic-bert, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same, and Jina's | Yes |
+| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2 | Same | Same |
+| Embeddings | BERT, nomic-bert, Jina's, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same | Yes |
 | Reranking | Yes | Yes | No |
 
 ## Generation
@@ -160,10 +215,10 @@ near its ceiling on every engine.
 |---|---|---|---|
 | Chat formats | Jinja engine that runs the model's template, and 16 built in | Jinja engine, and 54 built in | Go templates per model |
 | Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, DRY, adaptive-p, penalties, logit bias, in any order | The same | Most of llama.cpp's |
-| Grammar and JSON schema | GBNF (no token literals) and JSON schema | GBNF and JSON schema | JSON schema |
+| Grammar and JSON schema | GBNF (no token literals, no triggers) and JSON schema | GBNF and JSON schema | JSON schema |
 | Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
-| Speculative decoding | Lookup (on by default), grammar, draft model | Draft model, EAGLE3, lookup | Draft models |
+| Speculative decoding | Lookup (on by default), grammar, draft model, EAGLE-3, DFlash, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction, five kinds of lookup | Draft models |
 | LoRA, control vectors | Yes | Yes | LoRA |
 | Key/value cache | 32- or 16-bit floats or 8-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
@@ -177,7 +232,7 @@ near its ceiling on every engine.
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
-| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, infill, transcription, TTS, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
+| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, realtime, infill, transcription, TTS, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
@@ -191,33 +246,40 @@ near its ceiling on every engine.
 
 ## Summary
 
-**Ahead:** memory (6 to 150 times less of a process's own), size (a fifth of
-llama.cpp's libraries, a sixteenth with its server), and prompts on x86 and
-ARM, 1.4 to 1.5 times as fast on average on x86 and 1.2 to 7 times on ARM's
-Q4_K_M and low-bit files. Generation is ahead of llama.cpp's release on 28 of
-29 models and formats on x86 and on 13 of 14 on ARM, and with four clients.
+**Ahead:** memory (6 to 150 times less of a process's own on CPUs, 2 to 4 times
+on GPUs), size (a quarter of llama.cpp's CPU libraries, a tenth with its
+server), and prompts. Those are 1.4 to 1.5 times as fast on average on x86, and
+1.2 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead of the
+best llama.cpp build on 14 of 16 measurements, and of Ollama on all 12.
+Generation is ahead of llama.cpp's release on 28 of 29 models and formats on x86
+and on 13 of 14 on ARM, and with four clients. On the M4 it is ahead on all
+four models, by 1 to 37 percent.
 
 **At parity:** generation against Ollama and a tuned llama.cpp (1.03 to 1.04
 times as fast on average on x86, ahead of Ollama on 21 of 29 there and on 9 of
-9 on ARM), CPU inference for the most-used model families, every
-common weight format, tokenizers, chat templates, tools, grammars and JSON
-schemas, samplers, speculative decoding, LoRA and control vectors, the OpenAI,
-Anthropic and Ollama APIs, requests at the same time, several models in one
-server, embeddings and reranking, reasoning output, and full-context
-handling.
+9 on ARM). Generation on NVIDIA's cards against CUDA (ahead on 6 of 12
+measurements, level on 1, and 1 to 4 percent behind on 5). Architectures (181 of
+183 names), every common weight format, tokenizers, chat templates, tools,
+grammars and JSON schemas, samplers, speculative decoding, LoRA and control
+vectors, the OpenAI, Anthropic and Ollama APIs, requests at the same time,
+several models in one server, embeddings and reranking, reasoning output, and
+full-context handling.
 
 **Behind, ordered by how much each blocks users:**
 
-1. No GPU or NPU backend. It decides speed on any machine with a GPU.
-2. No image or audio input. About half of llama.cpp's architectures, with
-   the widely used ones among them.
-3. Converting and quantizing models.
-4. Generation against the faster of Ollama and a tuned llama.cpp on x86, on
+1. No image or audio input.
+2. Mixtures of experts, hybrids and other unusual models run on the CPU, also
+   where there is a GPU. Low-bit formats take more of a GPU's memory than their
+   files.
+3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried.
+4. Converting and quantizing models.
+5. Generation against the faster of Ollama and a tuned llama.cpp on x86, on
    one thread (4 percent) and on 8 with IQ1 (17 percent), IQ2_XXS and Q2_K
    (7), Gemma 3 270M (5), gpt-oss (4), and Q3_K_M, IQ2_M and Gemma 4 (1 to 3).
-5. Q4_0 prompts on ARM (7 percent on two cores).
+6. Q4_0 prompts on ARM (7 percent on two cores).
+7. The first answer after a start on a GPU (2.6 seconds against CUDA's 1.8).
 
-The first item and the missing architectures are planned for 0.7.0
+Images, audio, speech, NPUs and splitting models across machines are next
 ([TODO.md](TODO.md)).
 
 ## Keeping this page current

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::encoder::Runner;
 use super::forward::gelu_exact;
 use super::rwkv::layer_norm;
-use super::{CacheType, Model, Session, SessionConfig};
+use super::{CacheType, Input, Model, Session, SessionConfig};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 
@@ -26,16 +26,20 @@ pub enum Pooling {
     /// One token's output through a classifier: a reranker's score. The
     /// first token's in an encoder, the last one's in a decoder.
     Rank,
+    /// None: the output of every token, one after the other. The encoders of
+    /// speech models are read like this.
+    Each,
 }
 
 impl Pooling {
-    /// The pooling an option names: mean, cls or last. Scores are for models
-    /// made to give them.
+    /// The pooling an option names: mean, cls, last or none. Scores are for
+    /// models made to give them.
     pub fn from_name(name: &str) -> Option<Pooling> {
         match name {
             "mean" => Some(Pooling::Mean),
             "cls" => Some(Pooling::Cls),
             "last" => Some(Pooling::Last),
+            "none" => Some(Pooling::Each),
             _ => None,
         }
     }
@@ -86,13 +90,27 @@ impl Embedder {
     /// pool its output, or to pool it another way. Any decoder can be used
     /// like this.
     pub fn with_pooling(model: Arc<Model>, threads: usize, pooling: Pooling) -> Result<Embedder> {
-        let runs = if model.is_encoder() {
-            Runs::Encoder(Box::new(Runner::new(threads)?))
-        } else {
-            if pooling == Pooling::Rank && model.weights().head.classifier.is_none() {
-                return Err(Error::invalid("this model has no classifier to rank with"));
-            }
-            Runs::Decoder(Box::new(session(&model, threads, 1)?))
+        if model.decoder_start().is_some() {
+            return Err(Error::unsupported(
+                "embeddings from a model with a decoder too",
+            ));
+        }
+        if model.is_decision() {
+            return Err(Error::unsupported("embeddings from a decision model"));
+        }
+        if model.is_draft() {
+            return Err(Error::unsupported("embeddings from a draft model"));
+        }
+        let ranks = match model.encoder() {
+            Some(encoder) => encoder.ranks(),
+            None => model.weights().head.classifier.is_some(),
+        };
+        if pooling == Pooling::Rank && !ranks {
+            return Err(Error::invalid("this model has no classifier to rank with"));
+        }
+        let runs = match model.is_encoder() {
+            true => Runs::Encoder(Box::new(Runner::new(threads)?)),
+            false => Runs::Decoder(Box::new(session(&model, threads, 1)?)),
         };
         Ok(Embedder {
             model,
@@ -132,30 +150,41 @@ impl Embedder {
     /// The pooled output for `tokens`: an embedding, or a reranker's
     /// scores. Embeddings are not normalized. See [`normalize`].
     pub fn embed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        if tokens.is_empty() {
+        self.embed_input(Input::Tokens(tokens))
+    }
+
+    /// The same for rows that take the place of token embeddings, too.
+    pub fn embed_input(&mut self, input: Input<'_>) -> Result<Vec<f32>> {
+        let config = self.model.config();
+        let count = input.positions(config.n_embd)?;
+        if count == 0 {
             return Err(Error::invalid("the input is empty"));
         }
         let session = match &mut self.runs {
-            Runs::Encoder(runner) => return runner.embed(&self.model, tokens),
+            Runs::Encoder(runner) => return runner.embed(&self.model, input, self.pooling),
             Runs::Decoder(session) => session,
         };
-        let config = self.model.config();
-        if !config.causal && tokens.len() > session.batch() {
+        if !config.causal && count > session.batch() {
             // Such a model reads its whole input in one batch, so there must
             // be room for that.
-            let (threads, batch) = (session.batch_threads(), tokens.len());
+            let (threads, batch) = (session.batch_threads(), count);
             **session = session_for_batch(&self.model, threads, batch)?;
         }
         session.clear();
-        let (pooling, last) = (self.pooling, tokens.len() - 1);
+        let (pooling, last) = (self.pooling, count - 1);
         let averaged = self.model.weights().head.prediction.is_some();
         let mut pooled = vec![0.0f32; config.n_embd];
-        session.eval_hidden(tokens, |index, hidden| {
+        session.eval_hidden(input, |index, hidden| {
             let chosen = match pooling {
                 Pooling::Mean => true,
                 Pooling::Rank if averaged => true,
                 Pooling::Cls => index == 0,
                 Pooling::Last | Pooling::Rank => index == last,
+                Pooling::Each => {
+                    pooled.truncate(index * hidden.len());
+                    pooled.extend_from_slice(hidden);
+                    false
+                }
             };
             if chosen {
                 for (sum, value) in pooled.iter_mut().zip(hidden) {
@@ -164,7 +193,7 @@ impl Embedder {
             }
         })?;
         if pooling == Pooling::Mean || pooling == Pooling::Rank && averaged {
-            let share = 1.0 / tokens.len() as f32;
+            let share = 1.0 / count as f32;
             pooled.iter_mut().for_each(|value| *value *= share);
         }
         let head = &self.model.weights().head;

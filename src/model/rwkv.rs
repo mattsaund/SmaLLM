@@ -24,6 +24,17 @@
 //! take part of the first block's value. Each head's output `y` is then
 //! normalized, gated and projected back to the hidden state.
 //!
+//! The distillations of Qwen 2 put a time mixing in the place of attention
+//! and keep Qwen's norms and networks, so only the time mixing is here. That
+//! of RWKV-7 may leave out the norm and the gate. That of RWKV-6 reads the
+//! state after the token wrote to it, shares keys and values between heads,
+//! and scales the key by how much the state forgets:
+//!
+//! ```text
+//! S = diag(w) S + (k * (1 - w)) v^T
+//! y = S^T r / sqrt(head size)
+//! ```
+//!
 //! A block keeps nothing else: the previous token's two normalized inputs
 //! and the heads' matrices. So memory does not grow with the context. The
 //! state lives in `recurrent.rs`, which saves and restores it.
@@ -67,8 +78,8 @@ const INLINE_STATE_WORK: usize = 64 * 1024;
 /// inputs to the time mixing and to the channel mixing, then the matrix of
 /// every head.
 pub fn state_size(config: &Config) -> usize {
-    let head_size = config.rwkv.map_or(0, |rwkv| rwkv.head_size);
-    2 * config.n_embd + config.n_embd * head_size
+    let Some(rwkv) = config.rwkv else { return 0 };
+    (rwkv.shifts() + rwkv.head_size) * config.n_embd
 }
 
 /// Buffers of the RWKV blocks, sized for a full batch. Empty for other
@@ -113,7 +124,8 @@ impl RwkvScratch {
                 TimeMixVersion::V7(parts) => {
                     first_value = rows;
                     let value = parts.value_mix.as_ref().map_or(0, |(_, v1, _)| v1.rows);
-                    parts.w1.rows + parts.a1.rows + parts.g1.rows + value
+                    let gate = parts.gate.as_ref().map_or(0, |(g1, _)| g1.rows);
+                    parts.w1.rows + parts.a1.rows + gate + value
                 }
             };
             low = low.max(width);
@@ -161,11 +173,7 @@ impl Pass<'_, '_> {
             &mut s.shift[..rows],
         );
         self.lap(Phase::Norm);
-
-        match &time_mix.version {
-            TimeMixVersion::V6(parts) => self.time_mix6(run, time_mix, parts, h, s),
-            TimeMixVersion::V7(parts) => self.time_mix7(run, time_mix, parts, h, s),
-        }
+        self.time_mix_version(run, time_mix, h, s);
         let update = &h[..rows];
         per_token(
             self.engine.pool,
@@ -184,6 +192,47 @@ impl Pass<'_, '_> {
             active.iter_mut().for_each(|value| *value *= 0.5);
         }
         self.lap(Phase::Norm);
+    }
+
+    /// A time mixing in the place of attention. Reads the normalized inputs
+    /// in `h` and leaves the output of the active rows at the start of `h`.
+    pub(super) fn time_mix(
+        &mut self,
+        run: &LayerRun,
+        w: &TimeMix,
+        h: &mut [f32],
+        s: &mut RwkvScratch,
+    ) {
+        let (d, rows) = (self.config.n_embd, self.count * self.config.n_embd);
+        let pool = self.engine.pool;
+        let state = self.only().0.recurrent.block(run.index);
+        s.normed[..rows].copy_from_slice(&h[..rows]);
+        token_shift(pool, &h[..rows], &mut state[..d], &mut s.shift[..rows]);
+        self.time_mix_version(run, w, h, s);
+        h.copy_within(run.active.start * d..run.active.end * d, 0);
+    }
+
+    /// The time mixing of every row, of whichever version. Reads the
+    /// normalized rows and their token shift from the scratch, and leaves the
+    /// output in `h`.
+    fn time_mix_version(
+        &mut self,
+        run: &LayerRun,
+        w: &TimeMix,
+        h: &mut [f32],
+        s: &mut RwkvScratch,
+    ) {
+        match &w.version {
+            TimeMixVersion::V6(parts) => self.time_mix6(run, w, parts, h, s),
+            TimeMixVersion::V7(parts) => self.time_mix7(run, w, parts, h, s),
+        }
+    }
+
+    /// The matrices of a block's heads.
+    fn matrices(&mut self, block: usize) -> &mut [f32] {
+        let shifts = self.config.rwkv.map_or(0, |rwkv| rwkv.shifts());
+        let start = shifts * self.config.n_embd;
+        &mut self.only().0.recurrent.block(block)[start..]
     }
 
     /// RWKV-7's time mixing of every row. Reads the normalized rows and
@@ -210,7 +259,8 @@ impl Pass<'_, '_> {
         let (normed, shift) = (&mut normed[..rows], &shift[..rows]);
 
         // The six inputs: receptance, decay, key, value, learning rate and
-        // gate, each moved toward the previous token by its own amounts.
+        // gate, each moved toward the previous token by its own amounts. The
+        // last is not used without a gate.
         let pool = self.engine.pool;
         let parts = &mut parts[..6 * rows];
         let mut each_part = parts.chunks_exact_mut(rows);
@@ -224,9 +274,10 @@ impl Pass<'_, '_> {
 
         // Every map in one multiply, each reading its own input.
         let value_rank = w.value_mix.as_ref().map_or(0, |(_, v1, _)| v1.rows);
+        let gate_rank = w.gate.as_ref().map_or(0, |(g1, _)| g1.rows);
         let (low_w, rest) = low.split_at_mut(count * w.w1.rows);
         let (low_a, rest) = rest.split_at_mut(count * w.a1.rows);
-        let (low_g, rest) = rest.split_at_mut(count * w.g1.rows);
+        let (low_g, rest) = rest.split_at_mut(count * gate_rank);
         let low_v = &mut rest[..count * value_rank];
         let (r, rest) = rkv.split_at_mut(rows);
         let (k, rest) = rest.split_at_mut(rows);
@@ -239,8 +290,10 @@ impl Pass<'_, '_> {
             target(&time_mix.key, &mut *k, part(2)),
             target(&time_mix.value, &mut *v, part(3)),
             target(&w.a1, &mut *low_a, part(4)),
-            target(&w.g1, &mut *low_g, part(5)),
         ];
+        if let Some((g1, _)) = &w.gate {
+            targets.push(target(g1, &mut *low_g, part(5)));
+        }
         if let Some((_, v1, _)) = &w.value_mix {
             targets.push(target(v1, &mut *low_v, part(3)));
         }
@@ -258,7 +311,9 @@ impl Pass<'_, '_> {
         let value_mix = &mut rest[..rows];
         self.multiply(low_w, w.w1.rows, &mut [Target::new(&w.w2, &mut *decay)]);
         self.multiply(low_a, w.a1.rows, &mut [Target::new(&w.a2, &mut *rate)]);
-        self.multiply(low_g, w.g1.rows, &mut [Target::new(&w.g2, &mut *gate)]);
+        if let Some((_, g2)) = &w.gate {
+            self.multiply(low_g, gate_rank, &mut [Target::new(g2, &mut *gate)]);
+        }
         if let Some((_, _, v2)) = &w.value_mix {
             self.multiply(low_v, value_rank, &mut [Target::new(v2, &mut *value_mix)]);
         }
@@ -315,7 +370,7 @@ impl Pass<'_, '_> {
         self.lap(Phase::Rotate);
 
         let pool = self.engine.pool;
-        let state = &mut self.only().0.recurrent.block(run.index)[2 * d..];
+        let state = self.matrices(run.index);
         let inputs = Wkv7 {
             r,
             w: decay,
@@ -329,11 +384,12 @@ impl Pass<'_, '_> {
 
         // Each head's output: normalized, plus a bonus for the current
         // token's value, then gated.
-        let (norm_weight, norm_bias) = &time_mix.head_norm;
         let (r, k, v, gate) = (&*r, &*k, &*v, &*gate);
         per_token(pool, count, [(&mut *normed, d)], &|token, [y]| {
             let span = token * d..(token + 1) * d;
-            head_norm(y, head_size, norm_weight, norm_bias);
+            if let Some((weight, bias)) = &time_mix.head_norm {
+                head_norm(y, head_size, weight, bias);
+            }
             let heads = y
                 .chunks_exact_mut(head_size)
                 .zip(r[span.clone()].chunks_exact(head_size))
@@ -349,8 +405,10 @@ impl Pass<'_, '_> {
                     *y += bonus * v;
                 }
             }
-            for (y, gate) in y.iter_mut().zip(&gate[span]) {
-                *y *= gate;
+            if w.gate.is_some() {
+                for (y, gate) in y.iter_mut().zip(&gate[span]) {
+                    *y *= gate;
+                }
             }
         });
         self.multiply(
@@ -441,14 +499,18 @@ impl Pass<'_, '_> {
         let (v, rest) = rest.split_at_mut(rows);
         let gate = &mut rest[..rows];
         let part = |index: usize| Some(index * count..(index + 1) * count);
+        let kv_rows = count * time_mix.key.rows;
         let mut targets = [
             target(&w.decay_down, &mut *decay_low, part(0)),
-            target(&time_mix.key, &mut *k, part(1)),
-            target(&time_mix.value, &mut *v, part(2)),
+            target(&time_mix.key, &mut k[..kv_rows], part(1)),
+            target(&time_mix.value, &mut v[..kv_rows], part(2)),
             target(&time_mix.receptance, &mut *r, part(3)),
             target(&w.gate, &mut *gate, part(4)),
         ];
         self.multiply(parts, d, &mut targets);
+        let head_size = config.rwkv.map_or(d, |rwkv| rwkv.head_size);
+        repeat_heads(k, kv_rows, head_size);
+        repeat_heads(v, kv_rows, head_size);
         decay_low
             .iter_mut()
             .for_each(|value| *value = tanh_approx(*value));
@@ -460,32 +522,42 @@ impl Pass<'_, '_> {
         );
         self.lap(Phase::Project);
 
-        let buffers = [(&mut *decay, d), (&mut *gate, d)];
-        per_token(pool, count, buffers, &|_, [decay, gate]| {
+        // In the distillation of Qwen the gate is a plain sigmoid, and what
+        // the state forgets is made up for by the key.
+        let bonus = w.first.as_deref();
+        let buffers = [(&mut *decay, d), (&mut *gate, d), (&mut *k, d)];
+        per_token(pool, count, buffers, &|_, [decay, gate, key]| {
             for (decay, base) in decay.iter_mut().zip(&w.decay) {
                 *decay = exp_approx(-exp_approx(base + *decay));
             }
-            gate.iter_mut().for_each(|value| *value *= sigmoid(*value));
+            if bonus.is_some() {
+                gate.iter_mut().for_each(|value| *value *= sigmoid(*value));
+            } else {
+                gate.iter_mut().for_each(|value| *value = sigmoid(*value));
+                for (key, decay) in key.iter_mut().zip(&*decay) {
+                    *key -= *key * decay;
+                }
+            }
         });
         self.lap(Phase::Rotate);
 
-        let head_size = config.rwkv.map_or(d, |rwkv| rwkv.head_size);
         let pool = self.engine.pool;
-        let state = &mut self.only().0.recurrent.block(run.index)[2 * d..];
+        let state = self.matrices(run.index);
         let inputs = Wkv6 {
             r,
             w: decay,
             k,
             v,
-            u: &w.first,
+            u: bonus,
         };
         wkv6(pool, state, head_size, d, &inputs, normed);
         self.lap(Phase::Attention);
 
-        let (norm_weight, norm_bias) = &time_mix.head_norm;
         let gate = &*gate;
         per_token(pool, count, [(&mut *normed, d)], &|token, [y]| {
-            head_norm(y, head_size, norm_weight, norm_bias);
+            if let Some((weight, bias)) = &time_mix.head_norm {
+                head_norm(y, head_size, weight, bias);
+            }
             for (y, gate) in y.iter_mut().zip(&gate[token * d..(token + 1) * d]) {
                 *y *= gate;
             }
@@ -664,7 +736,15 @@ fn norm_and_shift(
         row.copy_from_slice(&x[token * d..(token + 1) * d]);
         layer_norm(row, weight, bias, eps);
     });
-    let normed = &*normed;
+    token_shift(pool, normed, last, shift);
+}
+
+/// Writes the token shift of every row of `normed` into `shift`: the previous
+/// row minus it. The row before the first is `last`, which then takes the
+/// last one.
+fn token_shift(pool: &ThreadPool, normed: &[f32], last: &mut [f32], shift: &mut [f32]) {
+    let d = last.len();
+    let count = normed.len() / d;
     let previous_batch = &*last;
     per_token(pool, count, [(shift, d)], &|token, [shift]| {
         let previous = match token {
@@ -677,6 +757,24 @@ fn norm_and_shift(
         }
     });
     last.copy_from_slice(&normed[(count - 1) * d..]);
+}
+
+/// Spreads keys or values that heads share over all of them. The first
+/// `shared` floats of `values` hold the shared heads of every token, and each
+/// one is repeated as often as it takes to fill the rest.
+fn repeat_heads(values: &mut [f32], shared: usize, head_size: usize) {
+    let (heads, all) = (shared / head_size, values.len() / head_size);
+    if heads == all {
+        return;
+    }
+    // From the back, so that nothing is overwritten before it was read.
+    let times = all / heads;
+    for head in (0..heads).rev() {
+        let from = head * head_size..(head + 1) * head_size;
+        for copy in (0..times).rev() {
+            values.copy_within(from.clone(), (head * times + copy) * head_size);
+        }
+    }
 }
 
 /// A target that reads the input vectors `inputs` of a multiply.
@@ -875,13 +973,14 @@ fn wkv7(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv7, out:
 }
 
 /// The per-token inputs of RWKV-6's state update, one row of `d` per token,
-/// and the bonus `u` for the current token, one per channel.
+/// and the bonus `u` for the current token, one per channel. The distillation
+/// of Qwen has none.
 struct Wkv6<'a> {
     r: &'a [f32],
     w: &'a [f32],
     k: &'a [f32],
     v: &'a [f32],
-    u: &'a [f32],
+    u: Option<&'a [f32]>,
 }
 
 /// RWKV-6's output and state update, for every token, head by head. Row `i`
@@ -890,6 +989,13 @@ struct Wkv6<'a> {
 /// ```text
 /// y    = sum over i of r[i] * (S[i] + u[i] * k[i] * v)
 /// S[i] = S[i] * w[i] + k[i] * v
+/// ```
+///
+/// Without the bonus, the output is read after the update:
+///
+/// ```text
+/// S[i] = S[i] * w[i] + k[i] * v
+/// y    = sum over i of r[i] * S[i] / sqrt(n)
 /// ```
 fn wkv6(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv6, out: &mut [f32]) {
     let heads = d / n;
@@ -901,7 +1007,8 @@ fn wkv6(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv6, out:
     let update = |head: usize| {
         // SAFETY: each head takes its own matrix and its own channels.
         let matrix = unsafe { shared.matrix(head, n * n) };
-        let u = &x.u[head * n..(head + 1) * n];
+        let u = x.u.map(|u| &u[head * n..(head + 1) * n]);
+        let scale = 1.0 / (n as f32).sqrt();
         for token in 0..count {
             let at = token * d + head * n;
             let span = at..at + n;
@@ -914,6 +1021,16 @@ fn wkv6(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv6, out:
             // SAFETY: as above.
             let y = unsafe { shared.out(at, n) };
             y.fill(0.0);
+            let Some(u) = u else {
+                for (((row, &r), &w), &k) in matrix.chunks_exact_mut(n).zip(r).zip(w).zip(k) {
+                    let r = r * scale;
+                    for ((y, s), v) in y.iter_mut().zip(row.iter_mut()).zip(v) {
+                        *s = *s * w + k * v;
+                        *y += r * *s;
+                    }
+                }
+                continue;
+            };
             let mut bonus = 0.0;
             for (((row, &r), &w), (&k, &u)) in matrix
                 .chunks_exact_mut(n)
@@ -1000,7 +1117,7 @@ mod tests {
                 w: &inputs[1],
                 k: &inputs[2],
                 v: &inputs[3],
-                u: &inputs[4][..d],
+                u: Some(&inputs[4][..d]),
             };
             let start = std::time::Instant::now();
             for _ in 0..rounds {
@@ -1012,6 +1129,61 @@ mod tests {
                 v7 * 1e6,
                 v6 * 1e6
             );
+        }
+    }
+
+    #[test]
+    fn shared_heads_are_repeated() {
+        // Two tokens, two shared heads of two, for six heads.
+        let mut values = vec![0.0; 24];
+        values[..8].copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        repeat_heads(&mut values, 8, 2);
+        let expected = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]];
+        for (head, value) in values.chunks_exact(2).enumerate() {
+            assert_eq!(value, expected[head / 3]);
+        }
+        // Heads that are not shared stay as they are.
+        let mut values = vec![1.0, 2.0, 3.0, 4.0];
+        repeat_heads(&mut values, 4, 2);
+        assert_eq!(values, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// Without a bonus, the output reads the state that the token just wrote
+    /// to.
+    #[test]
+    fn the_state_without_a_bonus_is_read_after_the_update() {
+        let (n, d, count) = (3, 6, 4);
+        let mut rng = crate::testing::Rng(5);
+        let mut row = || rng.floats(count * d, -1.0, 1.0);
+        let (r, w, k, v) = (row(), row(), row(), row());
+        let inputs = Wkv6 {
+            r: &r,
+            w: &w,
+            k: &k,
+            v: &v,
+            u: None,
+        };
+        let mut state = vec![0.0; d * n];
+        let mut out = vec![0.0; count * d];
+        wkv6(&ThreadPool::new(2), &mut state, n, d, &inputs, &mut out);
+        for token in 0..count {
+            for head in 0..d / n {
+                for j in 0..n {
+                    // The sum over the tokens so far, each decayed since.
+                    let mut expected = 0.0f64;
+                    for i in 0..n {
+                        let at = |token: usize| token * d + head * n + i;
+                        for then in 0..=token {
+                            let decay: f64 = (then + 1..=token).map(|t| w[at(t)] as f64).product();
+                            let wrote = k[at(then)] as f64 * v[then * d + head * n + j] as f64;
+                            expected += wrote * decay * r[at(token)] as f64;
+                        }
+                    }
+                    expected /= (n as f64).sqrt();
+                    let got = out[token * d + head * n + j] as f64;
+                    assert!((got - expected).abs() < 1e-5, "{got} vs {expected}");
+                }
+            }
         }
     }
 

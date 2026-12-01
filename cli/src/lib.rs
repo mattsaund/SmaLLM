@@ -35,6 +35,7 @@ Commands:
   rm <model>             Delete a downloaded model
   info <model>           Show what a model is
   bench <model>          Measure speed on this machine
+  devices                List the GPUs that models can run on
   perplexity <model>     Measure how well a model predicts a text
   tokenize <model> <text>  Show how a model reads a text
   embed <model> [text]   Print the embedding of a text, with an embedding model
@@ -72,6 +73,7 @@ pub fn main() -> ExitCode {
         ("pull", true) => show(commands::pull::pull_help()),
         ("info", true) => show(commands::info::help()),
         ("bench", true) => show(commands::bench::help()),
+        ("devices", true) => show(commands::devices::help()),
         ("tokenize", true) => show(commands::info::tokenize_help()),
         ("uninstall", true) => show(commands::uninstall::help()),
         ("perplexity", true) => show(commands::perplexity::help()),
@@ -87,6 +89,7 @@ pub fn main() -> ExitCode {
         ("rm" | "remove", false) => commands::pull::remove(rest),
         ("info", false) => commands::info::main(rest),
         ("bench", false) => commands::bench::main(rest),
+        ("devices", false) => commands::devices::main(rest),
         ("tokenize", false) => commands::info::tokenize(rest),
         ("uninstall", false) => commands::uninstall::main(rest),
         ("perplexity", false) => commands::perplexity::main(rest),

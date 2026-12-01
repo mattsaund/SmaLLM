@@ -8,13 +8,27 @@
 //! Binding checks every shape against the configuration, so the forward
 //! pass can index without further checks.
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
-use crate::gguf::{Gguf, TensorInfo};
+use crate::gguf::{Gguf, Mapping, TensorInfo};
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
 
-use super::config::{Config, DeltaNet, LayerSpec, Mixer, Mla, Ssm};
+use super::blocks::{CompressWeights, IndexerWeights};
+use super::config::{
+    Config, Decay, DeltaKind, DeltaNet, Indexer, LayerSpec, Mixer, Passes, Routing, Rwkv, Scored,
+    Ssm, Switch,
+};
+use super::decide::DecisionHead;
+use super::draft::{self, DraftWeights};
+use super::engram::EngramWeights;
+use super::forward::decays;
+use super::head_norm::HeadNorm;
+use super::hyper::HyperWeights;
 use super::inkling::InklingWeights;
+use super::metis::{self, MetisWeights};
+use super::t5::T5Weights;
 
 /// A weight matrix stored in the model file, one row after another.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +59,19 @@ pub struct Linear {
     pub bias: Option<Vec<f32>>,
 }
 
+impl Linear {
+    /// The map that `rows` of this one's rows make, from its row `first` on.
+    pub(super) fn part(&self, first: usize, rows: usize) -> Linear {
+        let bias = self.bias.as_ref();
+        Linear {
+            matrix: self.matrix,
+            first_row: self.first_row + first,
+            rows,
+            bias: bias.map(|bias| bias[first..first + rows].to_vec()),
+        }
+    }
+}
+
 /// The learned part of a norm. Either may be missing.
 #[derive(Default)]
 pub struct Norm {
@@ -63,10 +90,9 @@ pub struct AttentionWeights {
     /// The value map is `None` when the keys, before their norm and
     /// rotation, serve as values (Gemma 4).
     pub kv: Option<(Linear, Option<Linear>)>,
-    /// Normalization of queries and keys, when the model has it: per head,
-    /// or over all heads at once when the weight is that wide.
-    pub q_norm: Option<Vec<f32>>,
-    pub k_norm: Option<Vec<f32>>,
+    /// Normalization of queries and keys, when the model has it.
+    pub q_norm: Option<HeadNorm>,
+    pub k_norm: Option<HeadNorm>,
     /// Gates on the attention output, when the model has them: one per head
     /// or one per output, which is scaled by the sigmoid of its gate.
     pub gate: Option<Linear>,
@@ -77,7 +103,73 @@ pub struct AttentionWeights {
     /// another position with no value (gpt-oss). It lets a head attend to
     /// nothing.
     pub sinks: Option<Vec<f32>>,
+    /// What makes the values more than a projection of the block's input.
+    pub values: Option<Box<Values>>,
+    /// How much of its part along the token's own value each head's output
+    /// loses (Limite).
+    pub own_value: Option<Vec<f32>>,
     pub out: Linear,
+    /// The indexer of a layer that chooses what it attends to.
+    pub indexer: Option<Box<IndexerWeights>>,
+    /// The adapters of the queries, keys, values and output, when they are
+    /// part of the model.
+    pub switched: Option<Box<[SwitchedMap; 4]>>,
+}
+
+/// The adapters of one weight matrix in a model that has them built in
+/// (Granite Switch): the two narrow matrices of each, one adapter's after
+/// another's. The first is no adapter, only a place for it.
+pub struct SwitchedMap {
+    pub a: ExpertMatrix,
+    pub b: ExpertMatrix,
+}
+
+impl SwitchedMap {
+    /// Binds the adapters of `name`, a matrix of `rows` by `cols`.
+    fn bind(
+        file: &Gguf,
+        name: &str,
+        switch: &Switch,
+        rows: usize,
+        cols: usize,
+    ) -> Result<SwitchedMap> {
+        let narrow = |part: &str, rows: usize, cols: usize| -> Result<ExpertMatrix> {
+            let name = format!("{name}.{part}");
+            Ok(ExpertMatrix {
+                matrix: stacked(file, &name, switch.adapters + 1, rows, cols)?,
+                rows,
+                stride: rows,
+                offset: 0,
+            })
+        };
+        Ok(SwitchedMap {
+            a: narrow("lora_a", switch.rank, cols)?,
+            b: narrow("lora_b", rows, switch.rank)?,
+        })
+    }
+}
+
+/// What makes the values of an attention block more than a projection of
+/// its input. See `forward/values.rs`.
+pub enum Values {
+    /// The projection reads a blend of the token's embedding and the block's
+    /// input, with this much of the input (Ricursive).
+    Residual(f32),
+    /// An embedding of the token joins them, through a gate per head
+    /// (Limite).
+    Embedded(Linear),
+    /// Experts chosen for each token make them (K2 Horizon).
+    Experts(ValueExperts),
+}
+
+/// Value projections, of which a router picks a few for each token.
+pub struct ValueExperts {
+    pub routing: Routing,
+    pub router: Linear,
+    /// Added to the scores when experts are chosen, but not when their
+    /// outputs are weighed.
+    pub choice_bias: Option<Vec<f32>>,
+    pub experts: ExpertMatrix,
 }
 
 /// The weights of a short convolution block.
@@ -100,7 +192,9 @@ pub struct ConvWeights {
 /// One input projection yields the output gate `z` and the signal `x` that
 /// the convolution reads, and in Mamba 2 also each head's time step. They
 /// are bound as maps over that one matrix. In Mamba 2 the signal also
-/// carries B and C of every group, after the channels.
+/// carries B and C of every group, after the channels. In PLaMo 2 the rows of
+/// the gate and of the signal take turns, head by head, so both maps are the
+/// whole matrix.
 pub struct MambaWeights {
     pub z: Linear,
     pub x: Linear,
@@ -126,6 +220,8 @@ pub struct MambaWeights {
     /// Mamba 2: the gain of the RMS norm that each group's share of the
     /// output gets before the output projection.
     pub norm: Option<Vec<f32>>,
+    /// The epsilon of that norm, when it is not the model's (Metis 16).
+    pub norm_eps: Option<f32>,
     pub out: Linear,
 }
 
@@ -139,32 +235,62 @@ pub struct LowRank {
     pub gains: Option<[Vec<f32>; 3]>,
 }
 
-/// The weights of a gated delta net.
+/// The weights of a delta net.
 pub struct DeltaWeights {
-    /// Queries, keys and values, side by side.
-    pub qkv: Linear,
+    /// Queries, keys and values: one map that yields them side by side, or
+    /// one for each, in that order.
+    pub inputs: Vec<DeltaInput>,
     /// The output gate.
-    pub z: Linear,
+    pub z: Factored,
     /// Each head's correction and decay.
     pub gates: DeltaGates,
-    /// Added to what the decay is made of, one per head.
+    /// Added to what the decays are made of.
     pub alpha_bias: Vec<f32>,
-    /// Each head's decay rate, negative.
+    /// How much further a token opens the gate it writes to a head by than
+    /// the one it erases by, before their sigmoids. `None` where it is one
+    /// gate (not in Raon 1).
+    pub write: Option<Linear>,
+    /// Each head's decay rate (see [`Decay`]).
     pub rates: Vec<f32>,
-    /// The convolution kernel, tap by tap: `conv[tap * channels + channel]`.
-    pub conv: Vec<f32>,
-    /// Zeros, the bias that the convolution does not have.
+    /// Zeros, the bias that the convolutions do not have.
     pub conv_bias: Vec<f32>,
     /// The gain of the norm that each head's output gets.
     pub norm: Vec<f32>,
     pub out: Linear,
 }
 
+/// The weights of lightning attention.
+pub struct LightningWeights {
+    /// Each head's query, key and value, head by head.
+    pub qkv: Linear,
+    /// The output gate.
+    pub gate: Linear,
+    /// The gains of the norm of all heads' outputs.
+    pub norm: Vec<f32>,
+    pub out: Linear,
+    /// What each head keeps of its state from one token to the next.
+    pub decays: Vec<f32>,
+}
+
+/// A part of a delta net's queries, keys and values, or all of them.
+pub struct DeltaInput {
+    pub map: Linear,
+    /// The convolution kernel of its outputs, tap by tap: `conv[tap *
+    /// channels + channel]`.
+    pub conv: Vec<f32>,
+}
+
+/// A linear map, or the product of two: down to a low rank, and back up.
+pub struct Factored {
+    pub down: Option<Linear>,
+    pub up: Linear,
+}
+
 /// How a delta net's file stores what its heads' corrections (betas) and
 /// decays (alphas) are made of.
 pub enum DeltaGates {
     /// Betas and alphas of all heads.
-    Apart(Linear, Linear),
+    Apart(Linear, Factored),
     /// For each key head, the betas of the heads that read it, then their
     /// alphas (Qwen3-Next).
     Grouped(Linear),
@@ -181,8 +307,9 @@ pub struct TimeMix {
     pub key: Linear,
     pub value: Linear,
     pub output: Linear,
-    /// Weight and bias of the norm of each head's output.
-    pub head_norm: (Vec<f32>, Vec<f32>),
+    /// Weight and bias of the norm of each head's output. `None` in the
+    /// distillations of Qwen that have none.
+    pub head_norm: Option<(Vec<f32>, Vec<f32>)>,
     pub version: TimeMixVersion,
 }
 
@@ -210,15 +337,16 @@ pub struct TimeMix6 {
     pub decay: Vec<f32>,
     pub decay_down: Linear,
     pub decay_up: Linear,
-    /// The bonus each head gives the current token, per key channel.
-    pub first: Vec<f32>,
+    /// The bonus each head gives the current token, per key channel. `None`
+    /// in the distillations of Qwen, which read the state after the update.
+    pub first: Option<Vec<f32>>,
 }
 
 /// The parts of RWKV-7's time mixing. Its low-rank maps each take an input
 /// of their own: `{name}0 + {name}2 * f({name}1 * x)`.
 pub struct TimeMix7 {
     /// How far each input moves toward the previous token: receptance,
-    /// decay, key, value, in-context learning rate, then gate when there is
+    /// decay, key, value, in-context learning rate, then gate if there is
     /// one.
     pub lerp: Vec<f32>,
     /// The decay.
@@ -233,9 +361,8 @@ pub struct TimeMix7 {
     /// How much of the first block's value each channel takes. `None` in
     /// the first block.
     pub value_mix: Option<(Vec<f32>, Linear, Linear)>,
-    /// The gate on the output.
-    pub g1: Linear,
-    pub g2: Linear,
+    /// The gate on the output, when there is one.
+    pub gate: Option<(Linear, Linear)>,
     /// Per-channel scales of the normalized key that is removed from the
     /// state, of the key's change by the learning rate, and of the bonus
     /// for the current token.
@@ -283,31 +410,84 @@ pub enum Absorb {
 }
 
 /// The weights of a latent attention block (DeepSeek V2 and V3). See
-/// [`Mla`] for the shape.
+/// [`Mla`](super::config::Mla) for the shape.
 pub struct MlaWeights {
     /// The compression of the hidden state that queries are made from, and
     /// its norm. `None` when `q` reads the hidden state itself.
     pub q_a: Option<(Linear, Vec<f32>)>,
-    /// Every head's query: the unrotated part, then the rotary part.
+    /// Every head's query: the part that meets the latent, then the part
+    /// that meets the shared key.
     pub q: Linear,
-    /// The latent, then the rotary key that all heads share.
-    pub kv_a: Linear,
-    /// Normalization of the latent.
-    pub kv_a_norm: Vec<f32>,
+    /// The latent, then the key that all heads share, and the norm of the
+    /// latent. `None` in a layer that reads another layer's cache.
+    pub kv_a: Option<(Linear, Vec<f32>)>,
+    /// Normalization of the shared key, before it rotates (dots.note).
+    pub k_norm: Option<Vec<f32>>,
+    /// Factors on the heads' queries that grow with the position (Mistral
+    /// Large 4).
+    pub growth: Option<Growth>,
     pub absorb: Absorb,
     /// The value half of each head's up-projection: from the latent the
     /// head attended to, to its value.
     pub values: HeadMatrix,
+    /// Gates on the values, when the model has them: one per head or one per
+    /// element, which is scaled by the sigmoid of its gate (Ling 3, Hy 4).
+    pub gate: Option<Linear>,
+    /// One learned score per head that joins every softmax, as in
+    /// [`AttentionWeights::sinks`] (Hy 4).
+    pub sinks: Option<Vec<f32>>,
+    /// The indexer of a layer that chooses what it attends to.
+    pub indexer: Option<Box<IndexerWeights>>,
     pub out: Linear,
+}
+
+/// The weights of compressed convolutional attention (ZAYA1). See
+/// `forward/cca.rs`.
+pub struct CcaWeights {
+    pub q: Linear,
+    pub k: Linear,
+    pub v: Linear,
+    /// The first convolution: two taps per channel, the earlier one first.
+    pub conv: Vec<f32>,
+    pub conv_bias: Vec<f32>,
+    /// The second one: a square matrix per head for the position before,
+    /// then one per head for the position itself.
+    pub groups: Matrix,
+    pub groups_bias: Vec<f32>,
+    /// What the keys of each head are multiplied by.
+    pub temperature: Vec<f32>,
+    pub out: Linear,
+}
+
+/// Factors on the queries of each head, `scale * ln(position + 1) + offset`,
+/// which keep attention sharp over long contexts (Mistral Large 4).
+pub struct Growth {
+    pub scale: Vec<f32>,
+    pub offset: Vec<f32>,
+}
+
+impl Growth {
+    /// The factors at `position`, one per head.
+    pub fn at(&self, position: usize) -> impl Iterator<Item = f32> {
+        let log = (position as f64).ln_1p() as f32;
+        let heads = self.scale.iter().zip(&self.offset);
+        heads.map(move |(scale, offset)| scale * log + offset)
+    }
 }
 
 /// What a block mixes positions with.
 pub enum MixerWeights {
     Attention(AttentionWeights),
+    /// A linear map in the place of attention (DeciLM).
+    Linear(Linear),
     ShortConv(ConvWeights),
     Mla(MlaWeights),
+    /// DeepSeek V4's attention, see `forward/compress.rs`.
+    Compress(Box<CompressWeights>),
+    Cca(Box<CcaWeights>),
     Mamba(Box<MambaWeights>),
     Delta(Box<DeltaWeights>),
+    Lightning(Box<LightningWeights>),
     /// No mixer: the block is its feed-forward network alone (Nemotron-H).
     None,
     /// RWKV blocks run a path of their own, in `rwkv.rs`.
@@ -331,6 +511,26 @@ pub struct Dense {
     pub down: Linear,
     /// The gains of an RMS norm of what the down projection reads (BitNet).
     pub sub_norm: Option<Vec<f32>>,
+    /// What the down projection reads is divided by these (MPT files that
+    /// were quantized with AWQ).
+    pub divisors: Option<Vec<f32>>,
+    /// The adapters of the gate, up and down projections, when they are part
+    /// of the model.
+    pub switched: Option<Box<[SwitchedMap; 3]>>,
+}
+
+impl Dense {
+    /// A network of these maps and nothing beside them.
+    pub fn plain(gate: Option<Linear>, up: Linear, down: Linear) -> Dense {
+        Dense {
+            gate,
+            up,
+            down,
+            sub_norm: None,
+            divisors: None,
+            switched: None,
+        }
+    }
 }
 
 /// The same matrix of every expert, stored back to back in one tensor.
@@ -357,14 +557,116 @@ impl ExpertMatrix {
     }
 }
 
+/// A table of the experts that each token of the vocabulary goes through. It
+/// stays in the file, as 32-bit integers.
+pub struct ExpertTable {
+    /// Byte offset from the start of the file, and experts per token.
+    offset: usize,
+    used: usize,
+}
+
+impl ExpertTable {
+    /// The number that GGUF files have for 32-bit integers.
+    const I32: u32 = 26;
+
+    /// Binds the table of layer `layer`, with `used` of `count` experts for
+    /// every token, and checks that it names experts that there are.
+    fn bind(
+        file: &Gguf,
+        layer: usize,
+        (used, count): (usize, usize),
+        n_vocab: usize,
+    ) -> Result<ExpertTable> {
+        let name = format!("blk.{layer}.ffn_gate_tid2eid.weight");
+        let bad = |what: &str| Error::format(format!("tensor {name}: {what}"));
+        let tensor = file.tensor(&name).ok_or_else(|| bad("missing"))?;
+        if tensor.type_id != ExpertTable::I32 || tensor.dims != [used, n_vocab] {
+            return Err(bad("not a table of experts for every token"));
+        }
+        // The file reader knows the size of weights only.
+        let bytes = (used * n_vocab).checked_mul(size_of::<i32>());
+        let end = bytes.and_then(|bytes| tensor.offset.checked_add(bytes));
+        let table = end.and_then(|end| file.mapping().as_slice().get(tensor.offset..end));
+        let table = table.ok_or_else(|| bad("extends past the end of the file"))?;
+        let mut experts = table.chunks_exact(size_of::<i32>());
+        let known = |raw: &[u8]| {
+            let expert = i32::from_le_bytes(raw.try_into().expect("four bytes"));
+            usize::try_from(expert).is_ok_and(|expert| expert < count)
+        };
+        if !experts.all(known) {
+            return Err(bad("names an expert that is not there"));
+        }
+        Ok(ExpertTable {
+            offset: tensor.offset,
+            used,
+        })
+    }
+
+    /// The experts of `token`.
+    pub fn of<'m>(&self, map: &'m Mapping, token: u32) -> impl Iterator<Item = u32> + use<'m> {
+        let bytes = self.used * size_of::<i32>();
+        let start = self.offset + token as usize * bytes;
+        let experts = map.as_slice()[start..start + bytes].chunks_exact(size_of::<i32>());
+        experts.map(|raw| u32::from_le_bytes(raw.try_into().expect("four bytes")))
+    }
+}
+
+/// The rest of a router that makes a vector of each token and scores the
+/// experts through a small network of it (ZAYA1). See `forward/depth.rs`.
+pub struct DepthRouter {
+    /// How much of the vector of the block before joins. `None` in the first
+    /// block.
+    pub mix: Option<Vec<f32>>,
+    /// The gains of the norm of what the network reads.
+    pub norm: Vec<f32>,
+    pub first: Linear,
+    pub second: Linear,
+    /// One score per expert, and one for none of them.
+    pub out: Linear,
+    /// Added to the scores when an expert is chosen, but not when its output
+    /// is weighed.
+    pub bias: Vec<f32>,
+}
+
+impl DepthRouter {
+    /// Binds the router of layer `index`, which has `count` experts, when it
+    /// is one of these.
+    fn bind(file: &Gguf, index: usize, count: usize) -> Result<Option<DepthRouter>> {
+        let name = |part: &str| format!("blk.{index}.{part}");
+        if file.tensor(&name("ffn_router_norm.weight")).is_none() {
+            return Ok(None);
+        }
+        // The vectors are as wide in every block, or they could not join.
+        let first = file.tensor("blk.0.ffn_router_norm.weight");
+        let width = first.map_or(0, TensorInfo::n_elements);
+        Ok(Some(DepthRouter {
+            mix: match index {
+                0 => None,
+                _ => Some(vector(file, &name("ffn_router_eda.weight"), width)?),
+            },
+            norm: vector(file, &name("ffn_router_norm.weight"), width)?,
+            first: whole(file, &name("ffn_router_fc1"), width, width)?,
+            second: whole(file, &name("ffn_router_fc2"), width, width)?,
+            out: whole(file, &name("ffn_router_out"), count + 1, width)?,
+            bias: vector(file, &name("exp_probs_b.bias"), count + 1)?,
+        }))
+    }
+}
+
 /// A mixture of experts: each token goes through a few of many small
 /// feed-forward networks, chosen by a router.
 pub struct Experts {
     /// Scores every expert for a token.
     pub router: Linear,
+    /// The rest of the router, when that has more to it. The scores come
+    /// from there, and `router` makes what it reads.
+    pub depth: Option<Box<DepthRouter>>,
     /// Added to the scores when experts are chosen, but not when their
     /// outputs are weighed (LFM2 MoE).
     pub choice_bias: Option<Vec<f32>>,
+    /// The experts of each token of the vocabulary, for layers that do not
+    /// choose them by the scores (DeepSeek V4).
+    pub by_token: Option<ExpertTable>,
     /// `None` when the experts have no gates (Nemotron 3).
     pub gate: Option<ExpertMatrix>,
     pub up: ExpertMatrix,
@@ -380,6 +682,102 @@ pub struct Experts {
     /// A network that every token goes through as well (Qwen2 MoE), with
     /// an optional gate: one score per token, through a sigmoid.
     pub shared: Option<(Dense, Option<Linear>)>,
+    /// The space the experts work in, when it is not the hidden state's.
+    pub latent: Option<Latent>,
+    /// The gains that multiply what each expert puts out, which is then
+    /// RMS-normalized, before the router's weights apply (Muse Spark).
+    pub post_norm: Option<Vec<f32>>,
+    /// The second mixture of GroveMoE, whose router is the first one's.
+    pub chunks: Option<Box<Experts>>,
+}
+
+impl Experts {
+    /// Experts with nothing beside the usual.
+    pub fn plain(
+        router: Linear,
+        gate: Option<ExpertMatrix>,
+        up: ExpertMatrix,
+        down: ExpertMatrix,
+    ) -> Experts {
+        Experts {
+            router,
+            depth: None,
+            choice_bias: None,
+            by_token: None,
+            gate,
+            up,
+            down,
+            biases: None,
+            scales: [None, None, None],
+            shared: None,
+            latent: None,
+            post_norm: None,
+            chunks: None,
+        }
+    }
+
+    /// Number of experts.
+    pub fn count(&self) -> usize {
+        self.up.matrix.rows / self.up.stride
+    }
+
+    /// Width of what an expert reads and puts out.
+    pub fn width(&self) -> usize {
+        self.up.matrix.cols
+    }
+
+    /// Width of the space the experts work in, zero when it is the hidden
+    /// state's.
+    pub fn latent_width(&self) -> usize {
+        self.latent.as_ref().map_or(0, |latent| latent.down.rows)
+    }
+
+    /// Whether these are `count` experts that work on the hidden state, and
+    /// that a router alone picks.
+    pub fn usual(&self, count: usize) -> bool {
+        self.count() == count && self.latent.is_none() && self.depth.is_none()
+    }
+
+    /// The widest of the experts and the chunk experts inside.
+    fn widest(&self) -> usize {
+        let chunks = self.chunks.as_ref().map_or(0, |chunks| chunks.up.rows);
+        self.up.rows.max(chunks)
+    }
+}
+
+/// A smaller space that the experts of a layer work in (Nemotron 3 Super,
+/// Hy 4 Flash). The router and a shared expert stay outside of it.
+pub struct Latent {
+    /// Into the space.
+    pub down: Linear,
+    /// Out of it.
+    pub up: Linear,
+    /// The gains of an RMS norm of what the experts read (Muse Spark).
+    pub norm: Option<Vec<f32>>,
+    /// The gains of an RMS norm of the sum of what they put out (Kimi K3, Hy
+    /// 4 Flash).
+    pub sum_norm: Option<Vec<f32>>,
+}
+
+/// How the halves of a block join the hidden state, where they are not
+/// simply added to it.
+pub struct Joins {
+    pub attn: Join,
+    pub ffn: Join,
+}
+
+/// The hidden state becomes `stream * x + shift + branch * output`.
+pub struct Join {
+    pub stream: Factor,
+    /// One value for each channel. Empty for none.
+    pub shift: Vec<f32>,
+    pub branch: Factor,
+}
+
+/// A multiplier for all channels, or one for each.
+pub enum Factor {
+    One(f32),
+    Each(Vec<f32>),
 }
 
 /// RWKV's channel mixing, its feed-forward network:
@@ -405,6 +803,15 @@ pub enum FeedForward {
     ChannelMix(Box<ChannelMix>),
 }
 
+/// The small network that weighs what a block taps (Limite). See
+/// `forward/taps.rs`.
+pub struct Taps {
+    pub down: Linear,
+    /// Two weights per tap: those of what attention reads, then those of
+    /// what its output joins.
+    pub up: Linear,
+}
+
 /// The weights of one block.
 pub struct Layer {
     /// The norm of what the mixer reads. `None` in models that normalize
@@ -422,9 +829,29 @@ pub struct Layer {
     pub ffn: FeedForward,
     /// Normalization of the feed-forward output, when the model has it.
     pub ffn_post_norm: Option<Vec<f32>>,
+    /// Experts that read the block's input behind a norm of their own and
+    /// add to its output (Arctic).
+    pub experts_beside: Option<Box<(Norm, Experts)>>,
+    /// How the halves join the hidden state. `None` where both are simply
+    /// added.
+    pub joins: Option<Box<Joins>>,
+    /// How the block mixes the inputs of earlier ones, when it does.
+    pub taps: Option<Box<Taps>>,
     pub per_layer: Option<PerLayerWeights>,
-    /// A multiplier on the block's output, when the model has one.
+    /// A multiplier on the block's output, when the model has one. With
+    /// `Config::embedding_skips` it is on the embeddings that join it.
     pub output_scale: Option<f32>,
+}
+
+impl Layer {
+    /// The block's mixture of experts, when it has one.
+    pub fn experts(&self) -> Option<&Experts> {
+        match (&self.ffn, &self.experts_beside) {
+            (FeedForward::Experts(experts), _) => Some(experts),
+            (_, Some(beside)) => Some(&beside.1),
+            _ => None,
+        }
+    }
 }
 
 /// The weights of Gemma 3n's residual streams. See `forward/altup.rs`.
@@ -519,7 +946,8 @@ pub struct Head {
 }
 
 impl Head {
-    fn bind(file: &Gguf, d: usize) -> Result<Head> {
+    fn bind(file: &Gguf, config: &Config) -> Result<Head> {
+        let d = config.n_embd;
         // The widths come from the tensors.
         let mut width = d;
         let mut next = |name: &str| -> Result<Option<Linear>> {
@@ -530,7 +958,13 @@ impl Head {
             width = linear.rows;
             Ok(Some(linear))
         };
-        let dense = [next("dense_2")?, next("dense_3")?];
+        let output = match config.output_embeds {
+            true => Some(
+                next("output")?.ok_or_else(|| Error::format("missing tensor: output.weight"))?,
+            ),
+            false => None,
+        };
+        let dense = [output, next("dense_2")?, next("dense_3")?];
         let prediction = match next("cls")? {
             Some(linear) => {
                 let mut norm = norm(file, "cls.norm", d)?;
@@ -549,8 +983,9 @@ impl Head {
 
 /// Token embeddings that give every layer its own extra input (Gemma 4).
 pub struct PerLayerInputs {
-    /// One row per token: every layer's slice side by side.
-    pub token_embd: Matrix,
+    /// One row per token: every layer's slice side by side. EmbeddingGemma 2
+    /// has none.
+    pub token_embd: Option<Matrix>,
     /// Projects the main embedding to the same shape.
     pub model_proj: Linear,
     /// Normalizes each layer's slice of that projection.
@@ -574,7 +1009,9 @@ pub struct Weights {
     /// The divisors a LongRoPE model uses past its original context. Its
     /// short ones are in `rope_factors`.
     pub rope_factors_long: Option<Vec<f32>>,
-    pub layers: Vec<Layer>,
+    /// The layers in the order they run. One that runs several times is in
+    /// several places.
+    pub layers: Vec<Arc<Layer>>,
     pub per_layer_inputs: Option<PerLayerInputs>,
     /// The residual streams of Gemma 3n.
     pub altup: Option<Altup>,
@@ -583,6 +1020,123 @@ pub struct Weights {
     /// Everything else of an Inkling model, whose blocks are bound by
     /// `inkling.rs`. `layers` is empty then.
     pub inkling: Option<InklingWeights>,
+    pub extras: Extras,
+}
+
+/// What only a few models have beside their blocks. Empty for the others.
+#[derive(Default)]
+pub struct Extras {
+    /// Where the low stack's state starts at every token (HRM-Text).
+    pub low_state: Vec<f32>,
+    /// What joins the values, one row per token of the vocabulary (Limite).
+    pub value_embd: Option<Matrix>,
+    /// What embeddings are shifted by, and then scaled by (ZAYA1).
+    pub embd_scale: Option<(Vec<f32>, Vec<f32>)>,
+    /// The blocks of a Metis model, which `metis.rs` binds. `layers` is empty
+    /// then.
+    pub metis: Option<Box<MetisWeights>>,
+    /// Hyper-connections between the residual streams of a model.
+    pub hyper: Option<HyperWeights>,
+    /// The table that some models look n-grams up in.
+    pub engram: Option<EngramWeights>,
+    /// What weighs the streams that blocks read (Kimi K3).
+    pub residuals: Option<ResidualQueries>,
+    /// T5's encoder, and what its decoder attends to it with. `layers` are
+    /// the decoder's.
+    pub t5: Option<T5Weights>,
+    /// The head of a decision model.
+    pub decision: Option<DecisionHead>,
+    /// What a draft model has beside its blocks.
+    pub draft: Option<Box<DraftWeights>>,
+}
+
+/// The vectors that residual streams are scored by (`forward/residuals.rs`).
+pub struct ResidualQueries {
+    /// For each block what its attention reads, and then its network.
+    pub layers: Vec<[Vec<f32>; 2]>,
+    /// What the output reads.
+    pub output: Vec<f32>,
+}
+
+impl ResidualQueries {
+    fn bind(file: &Gguf, config: &Config) -> Result<ResidualQueries> {
+        let d = config.n_embd;
+        let layer = |index: usize| -> Result<[Vec<f32>; 2]> {
+            let query =
+                |half: &str| vector(file, &format!("blk.{index}.{half}_res_score.weight"), d);
+            Ok([query("attn")?, query("ffn")?])
+        };
+        Ok(ResidualQueries {
+            layers: (0..config.n_layer).map(layer).collect::<Result<_>>()?,
+            output: vector(file, "output_res_score.weight", d)?,
+        })
+    }
+}
+
+impl Extras {
+    fn bind(
+        file: &Gguf,
+        config: &Config,
+        layers: &[Arc<Layer>],
+        token_embd: Matrix,
+    ) -> Result<Extras> {
+        let d = config.n_embd;
+        let embeds = |layer: &Arc<Layer>| match &layer.mixer {
+            MixerWeights::Attention(weights) => {
+                matches!(weights.values.as_deref(), Some(Values::Embedded(_)))
+            }
+            _ => false,
+        };
+        Ok(Extras {
+            low_state: match config.passes {
+                Some(Passes::Hierarchy { .. }) => vector(file, "hrm.z_l_init", d)?,
+                _ => Vec::new(),
+            },
+            value_embd: match layers.iter().any(embeds) {
+                true => {
+                    // Every layer has values of the same width.
+                    let width = config.max_kv_dim();
+                    if config.layers.iter().any(|layer| layer.kv_dim() != width) {
+                        return Err(Error::unsupported("value embeddings of several widths"));
+                    }
+                    Some(matrix(file, "value_embd.weight", config.n_vocab, width)?)
+                }
+                false => None,
+            },
+            embd_scale: match file.tensor("res_scale_in.weight") {
+                Some(_) => Some((
+                    vector(file, "res_scale_in.bias", d)?,
+                    vector(file, "res_scale_in.weight", d)?,
+                )),
+                None => None,
+            },
+            metis: None,
+            hyper: match &config.hyper {
+                Some(hyper) => Some(HyperWeights::bind(file, config, hyper)?),
+                None => None,
+            },
+            engram: match &config.engram {
+                Some(engram) => Some(EngramWeights::bind(file, config, engram)?),
+                None => None,
+            },
+            residuals: match config.residual_group {
+                0 => None,
+                _ => Some(ResidualQueries::bind(file, config)?),
+            },
+            t5: match config.t5 {
+                Some(_) => Some(T5Weights::bind(file, config, token_embd)?),
+                None => None,
+            },
+            decision: match &config.decision {
+                Some(decision) => Some(DecisionHead::bind(file, config, decision)?),
+                None => None,
+            },
+            draft: match &config.draft {
+                Some(draft) => Some(Box::new(DraftWeights::bind(file, config, draft)?)),
+                None => None,
+            },
+        })
+    }
 }
 
 impl Weights {
@@ -596,24 +1150,20 @@ impl Weights {
         let vocab_rows = config
             .inkling
             .map_or(config.n_vocab, |inkling| inkling.n_vocab_padded);
-        let token_embd = matrix(file, "token_embd.weight", vocab_rows, d)?;
-        let output_matrix = match file.tensor("output.weight") {
-            Some(_) => matrix(file, "output.weight", vocab_rows, d)?,
-            None => token_embd,
+        let (token_embd, output) = match &config.draft {
+            Some(draft) => draft::ends(file, config, draft)?,
+            None => ends(file, config, vocab_rows)?,
         };
-        let output = Linear {
-            matrix: output_matrix,
-            first_row: 0,
-            rows: config.n_vocab,
-            bias: optional_vector(file, "output.bias", config.n_vocab)?,
-        };
-        // LFM2 files name the final norm after the embeddings, and NeoBERT's
-        // after the encoder.
+        // LFM2 files name the final norm after the embeddings, NeoBERT's
+        // after the encoder and T5's after the decoder.
         let output_norm = match file.tensor("output_norm.weight") {
+            None if config.t5.is_some() => norm(file, "dec.output_norm", d)?,
             None if file.tensor("enc.output_norm.weight").is_some() => {
                 norm(file, "enc.output_norm", d)?
             }
-            None if config.learned_gains => norm(file, "token_embd_norm", d)?,
+            None if config.learned_gains && !config.normed_streams() => {
+                norm(file, "token_embd_norm", d)?
+            }
             None => Norm::default(),
             Some(_) => norm(file, "output_norm", d)?,
         };
@@ -621,9 +1171,16 @@ impl Weights {
             true => Some(matrix(file, "position_embd.weight", config.n_ctx_train, d)?),
             false => None,
         };
-        let head = Head::bind(file, d)?;
-        if config.inkling.is_some() {
-            let inkling = super::inkling::bind(file, config)?;
+        let head = Head::bind(file, config)?;
+        if config.inkling.is_some() || config.metis.is_some() {
+            let inkling = match config.inkling {
+                Some(_) => Some(super::inkling::bind(file, config)?),
+                None => None,
+            };
+            let metis = match config.metis {
+                Some(_) => Some(Box::new(metis::bind(file, config)?)),
+                None => None,
+            };
             return Ok(Weights {
                 token_embd,
                 output,
@@ -636,7 +1193,11 @@ impl Weights {
                 per_layer_inputs: None,
                 altup: None,
                 embd_norm: None,
-                inkling: Some(inkling),
+                inkling,
+                extras: Extras {
+                    metis,
+                    ..Extras::default()
+                },
             });
         }
         // One table of rotary divisors serves every layer that uses one, so
@@ -651,7 +1212,7 @@ impl Weights {
                         "rotary divisors for layers that rotate different widths",
                     ));
                 }
-                optional_vector(file, "rope_freqs.weight", first.rope_dims / 2)?
+                divisors(file, "rope_freqs.weight", first.rope_dims / 2)?
             }
             _ => None,
         };
@@ -659,19 +1220,25 @@ impl Weights {
         let rotated = config
             .layers
             .iter()
-            .find(|layer| layer.mixer == Mixer::Attention)
-            .map_or(0, |layer| layer.rope_dims / 2);
+            .filter(|layer| layer.mixer == Mixer::Attention && layer.rope_factors)
+            .map(|layer| layer.rope_dims / 2)
+            .max()
+            .unwrap_or(0);
         let rope_factors = match rope_factors {
             Some(factors) => Some(factors),
-            None => optional_vector(file, "rope_factors_short.weight", rotated)?,
+            None => divisors(file, "rope_factors_short.weight", rotated)?,
         };
-        let rope_factors_long = optional_vector(file, "rope_factors_long.weight", rotated)?;
+        let rope_factors_long = divisors(file, "rope_factors_long.weight", rotated)?;
 
         let per_layer = config.per_layer_embd;
         let per_layer_inputs = if per_layer > 0 {
-            let width = per_layer * config.n_layer;
+            let width = per_layer.saturating_mul(config.n_layer);
+            let name = "per_layer_token_embd.weight";
             Some(PerLayerInputs {
-                token_embd: matrix(file, "per_layer_token_embd.weight", config.n_vocab, width)?,
+                token_embd: match config.output_embeds {
+                    true => None,
+                    false => Some(matrix(file, name, config.n_vocab, width)?),
+                },
                 model_proj: whole(file, "per_layer_model_proj", width, d)?,
                 proj_norm: vector(file, "per_layer_proj_norm.weight", per_layer)?,
             })
@@ -679,7 +1246,8 @@ impl Weights {
             None
         };
         // RWKV normalizes the embeddings, and so does ModernBERT.
-        let embd_norm = if config.rwkv.is_some() || config.embedding_norm {
+        let channel_mixing = config.rwkv.is_some_and(|rwkv| !rwkv.qwen);
+        let embd_norm = if channel_mixing || config.embedding_norm {
             let bias = optional_vector(file, "token_embd_norm.bias", d)?;
             Some((
                 vector(file, "token_embd_norm.weight", d)?,
@@ -689,29 +1257,59 @@ impl Weights {
             None
         };
 
-        let mut layers = Vec::with_capacity(config.n_layer);
-        for (index, spec) in config.layers.iter_mut().enumerate() {
-            let name = |part: &str| format!("blk.{index}.{part}");
+        let prefix = config.block_prefix;
+        let mut layers: Vec<Arc<Layer>> = Vec::with_capacity(config.n_layer);
+        let blocks: Vec<usize> = (0..config.n_layer).map(|i| config.block_of(i)).collect();
+        // Feed-forward widths, which come from the tensors.
+        let mut widths: Vec<(usize, usize)> = Vec::with_capacity(config.n_layer);
+        let normed = config.pre_norms || config.normed_streams();
+        for (layer, spec) in config.layers.iter_mut().enumerate() {
+            let index = blocks[layer];
+            // A block that runs again has the weights of its first run.
+            if config.passes.is_some() {
+                if let Some(first) = blocks[..layer].iter().position(|&other| other == index) {
+                    layers.push(Arc::clone(&layers[first]));
+                    (spec.n_ff, spec.n_ff_expert) = widths[first];
+                    widths.push(widths[first]);
+                    continue;
+                }
+            }
+            let name = |part: &str| format!("{prefix}.{index}.{part}");
             let layer_whole =
                 |part: &str, rows: usize, cols: usize| whole(file, &name(part), rows, cols);
+            for part in config.required {
+                let part = gains(file, &name(part));
+                if file.tensor(&part).is_none() {
+                    return Err(Error::format(format!("missing tensor: {part}")));
+                }
+            }
 
             let mixer = match spec.mixer {
-                Mixer::Attention if config.mla.is_some() => {
-                    let shape = config
-                        .mla
-                        .expect("the arm requires a latent attention shape");
-                    MixerWeights::Mla(mla(file, index, d, spec, &shape)?)
+                Mixer::Attention if spec.mla.is_some() => {
+                    MixerWeights::Mla(mla(file, index, d, spec, config.indexer.as_ref())?)
+                }
+                Mixer::Attention if config.compress.is_some() => {
+                    let shape = config.compress.expect("checked just above");
+                    let indexer = config.indexer.as_ref();
+                    let weights = CompressWeights::bind(file, index, d, spec, &shape, indexer)?;
+                    MixerWeights::Compress(Box::new(weights))
+                }
+                Mixer::Attention if config.cca => {
+                    MixerWeights::Cca(Box::new(cca(file, index, d, spec)?))
                 }
                 Mixer::Attention => {
                     let (q_dim, kv_dim) = (spec.q_dim(), spec.kv_dim());
+                    let (v_dim, out_dim) = (spec.v_dim(), spec.out_dim());
                     let owns_kv = spec.owns_kv();
+                    // Wider than the hidden state in a block that reads pairs.
+                    let read = config.draft.as_ref().map_or(d, |draft| draft.reads(d));
                     // Query, key and value are separate tensors or one fused
                     // tensor. A layer that reads another layer's cache has
                     // only a query.
                     let (q, kv) = if file.tensor(&name("attn_qkv.weight")).is_some() {
-                        let fused = matrix(file, &name("attn_qkv.weight"), q_dim + 2 * kv_dim, d)?;
-                        let bias =
-                            optional_vector(file, &name("attn_qkv.bias"), q_dim + 2 * kv_dim)?;
+                        let rows = q_dim + kv_dim + v_dim;
+                        let fused = matrix(file, &name("attn_qkv.weight"), rows, d)?;
+                        let bias = optional_vector(file, &name("attn_qkv.bias"), rows)?;
                         let part = |first_row: usize, rows: usize| Linear {
                             matrix: fused,
                             first_row,
@@ -722,23 +1320,28 @@ impl Weights {
                         };
                         (
                             part(0, q_dim),
-                            Some((part(q_dim, kv_dim), Some(part(q_dim + kv_dim, kv_dim)))),
+                            Some((part(q_dim, kv_dim), Some(part(q_dim + kv_dim, v_dim)))),
                         )
                     } else {
                         // With a gate for every output, each head's gate
                         // rows follow its query rows.
-                        let gated = file
-                            .tensor(&name("attn_q.weight"))
-                            .is_some_and(|tensor| tensor.rows() == 2 * q_dim);
+                        let gated = out_dim == q_dim
+                            && file
+                                .tensor(&name("attn_q.weight"))
+                                .is_some_and(|tensor| tensor.rows() == 2 * q_dim);
                         let q_rows = if gated { 2 * q_dim } else { q_dim };
-                        let q = layer_whole("attn_q", q_rows, d)?;
+                        let q = layer_whole("attn_q", q_rows, read)?;
                         let kv = if owns_kv {
-                            let k = layer_whole("attn_k", kv_dim, d)?;
+                            let k = layer_whole("attn_k", kv_dim, read)?;
                             // Gemma 4 may leave out the values, and then the
-                            // keys serve as values.
+                            // keys serve as values. Those of K2 Horizon may
+                            // come from experts.
+                            let routed = config.value_routing.is_some()
+                                && file.tensor(&name("attn_v_exps.weight")).is_some();
                             let v = match file.tensor(&name("attn_v.weight")) {
-                                None if config.value_norm => None,
-                                _ => Some(layer_whole("attn_v", kv_dim, d)?),
+                                None if config.value_norm && v_dim == kv_dim => None,
+                                None if routed => None,
+                                _ => Some(layer_whole("attn_v", v_dim, read)?),
                             };
                             Some((k, v))
                         } else {
@@ -747,39 +1350,67 @@ impl Weights {
                         (q, kv)
                     };
                     let unit_qk = config.unit_qk && spec.rope_dims > 0;
-                    // Norms of queries and keys are RMS norms here.
-                    if config.layer_norm && file.tensor(&name("attn_q_norm.weight")).is_some() {
-                        return Err(Error::unsupported("LayerNorm of queries and keys"));
+                    let qk_norm = |part: &str, heads: usize| match unit_qk {
+                        true => Ok(Some(HeadNorm::unit(spec.head_dim))),
+                        false => {
+                            let (kind, head_dim) = (config.qk_norms, spec.head_dim);
+                            HeadNorm::bind(file, &name(part), kind, heads, head_dim)
+                        }
+                    };
+                    let values = match &kv {
+                        Some((_, v)) => {
+                            let projected = v.is_some();
+                            values(file, index, d, spec, config.value_routing, projected)?
+                        }
+                        None => None,
+                    };
+                    let own_value =
+                        optional_vector(file, &name("attn_xsa_alpha.weight"), spec.n_head)?;
+                    if v_dim != kv_dim && (values.is_some() || own_value.is_some()) {
+                        return Err(Error::unsupported(format!(
+                            "layer {index}: such values with another width than the keys"
+                        )));
                     }
                     MixerWeights::Attention(AttentionWeights {
                         q,
                         kv: if owns_kv { kv } else { None },
-                        q_norm: match unit_qk {
-                            true => Some(vec![1.0; spec.head_dim]),
-                            false => {
-                                let part = name("attn_q_norm.weight");
-                                head_norm(file, &part, spec.head_dim, q_dim)?
-                            }
-                        },
-                        k_norm: match unit_qk {
-                            true => Some(vec![1.0; spec.head_dim]),
-                            false => {
-                                let part = name("attn_k_norm.weight");
-                                head_norm(file, &part, spec.head_dim, kv_dim)?
-                            }
-                        },
+                        q_norm: qk_norm("attn_q_norm", spec.n_head)?,
+                        k_norm: qk_norm("attn_k_norm", spec.n_head_kv)?,
                         gate: match file.tensor(&name("attn_gate.weight")) {
-                            Some(tensor) if tensor.rows() == q_dim => {
-                                Some(layer_whole("attn_gate", q_dim, d)?)
-                            }
-                            Some(_) => Some(layer_whole("attn_gate", spec.n_head, d)?),
+                            Some(_) => Some(output_gate(file, &name("attn_gate"), d, spec)?),
                             None => None,
                         },
-                        sub_norm: optional_vector(file, &name("attn_sub_norm.weight"), q_dim)?,
+                        sub_norm: optional_vector(file, &name("attn_sub_norm.weight"), out_dim)?,
                         sinks: optional_vector(file, &name("attn_sinks.weight"), spec.n_head)?,
-                        out: layer_whole("attn_output", d, q_dim)?,
+                        values: values.map(Box::new),
+                        own_value,
+                        out: layer_whole(config.attn_out, d, out_dim)?,
+                        indexer: match (spec.own_index(index), &config.indexer) {
+                            (Some(own), Some(shape)) => {
+                                let ratio = own.ratio;
+                                let weights =
+                                    IndexerWeights::bind(file, index, d, None, shape, ratio)?;
+                                Some(Box::new(weights))
+                            }
+                            _ => None,
+                        },
+                        switched: match &config.switch {
+                            Some(switch) => {
+                                let map = |part: &str, rows: usize, cols: usize| {
+                                    SwitchedMap::bind(file, &name(part), switch, rows, cols)
+                                };
+                                Some(Box::new([
+                                    map("attn_q", q_dim, d)?,
+                                    map("attn_k", kv_dim, d)?,
+                                    map("attn_v", kv_dim, d)?,
+                                    map("attn_output", d, q_dim)?,
+                                ]))
+                            }
+                            None => None,
+                        },
                     })
                 }
+                Mixer::Linear => MixerWeights::Linear(layer_whole("attn_output", d, d)?),
                 Mixer::ShortConv => {
                     let taps = config.conv_kernel;
                     let kernel = taps_first(file, &name("shortconv.conv.weight"), taps, d)?;
@@ -805,8 +1436,19 @@ impl Weights {
                 Mixer::DeltaNet(shape) => {
                     MixerWeights::Delta(Box::new(delta_net(file, index, d, &shape)?))
                 }
+                Mixer::Lightning(shape) => {
+                    let dim = shape.heads * shape.width;
+                    MixerWeights::Lightning(Box::new(LightningWeights {
+                        qkv: layer_whole("attn_qkv", 3 * dim, d)?,
+                        gate: layer_whole("attn_gate", dim, d)?,
+                        norm: vector(file, &name("attn_norm_2.weight"), dim)?,
+                        out: layer_whole("attn_output", d, dim)?,
+                        decays: decays(shape.heads, layer, config.n_layer),
+                    }))
+                }
                 Mixer::Rwkv6 | Mixer::Rwkv7 => {
-                    MixerWeights::Rwkv(Box::new(time_mix(file, index, spec.mixer, d)?))
+                    let rwkv = config.rwkv.expect("RWKV blocks have settings");
+                    MixerWeights::Rwkv(Box::new(time_mix(file, index, spec.mixer, d, &rwkv)?))
                 }
                 Mixer::None => MixerWeights::None,
             };
@@ -820,20 +1462,39 @@ impl Weights {
             // feed-forward network.
             let alone = matches!(spec.mixer, Mixer::Mamba(_)) || config.halves;
             let bare = match spec.mixer {
+                _ if spec.bare => true,
                 Mixer::None => false,
                 _ => alone && file.tensor(&name("ffn_norm.weight")).is_none(),
             };
             let ffn = match &config.routing {
                 _ if bare => FeedForward::None,
                 // RWKV blocks end with a channel mix.
-                _ if matches!(spec.mixer, Mixer::Rwkv6 | Mixer::Rwkv7) => {
+                _ if channel_mixing => {
                     let mix = channel_mix(file, index, d, spec.mixer)?;
                     spec.n_ff = mix.key.rows;
                     FeedForward::ChannelMix(Box::new(mix))
                 }
-                Some(routing) if file.tensor(&name("ffn_gate_inp.weight")).is_some() => {
-                    let experts = experts(file, index, d, routing.count, config.ungated)?;
-                    spec.n_ff_expert = experts.up.rows;
+                Some(routing)
+                    if !config.experts_beside
+                        && file.tensor(&name("ffn_gate_inp.weight")).is_some() =>
+                {
+                    let mut experts = mixture(file, index, d, routing, spec, config.ungated)?;
+                    if index < config.hash_layers {
+                        let table = ExpertTable::bind(
+                            file,
+                            index,
+                            (spec.experts_used, experts.count()),
+                            config.n_vocab,
+                        )?;
+                        experts.by_token = Some(table);
+                    }
+                    // Grok 2 has a plain network beside its experts.
+                    let down = file.tensor(&name("ffn_down.weight"));
+                    if let (None, Some(tensor)) = (&experts.shared, down) {
+                        let sizes = [d, tensor.cols()];
+                        let network = dense(file, &name("ffn"), "", sizes, config.ungated)?;
+                        experts.shared = Some((network, None));
+                    }
                     spec.n_ff = experts
                         .shared
                         .as_ref()
@@ -853,7 +1514,17 @@ impl Weights {
                             })?;
                     }
                     let sizes = [d, spec.n_ff];
-                    let network = dense(file, &name("ffn"), "", sizes, config.ungated)?;
+                    let mut network = dense(file, &name("ffn"), "", sizes, config.ungated)?;
+                    if let Some(switch) = &config.switch {
+                        let map = |part: &str, rows: usize, cols: usize| {
+                            SwitchedMap::bind(file, &name(part), switch, rows, cols)
+                        };
+                        network.switched = Some(Box::new([
+                            map("ffn_gate", spec.n_ff, d)?,
+                            map("ffn_up", spec.n_ff, d)?,
+                            map("ffn_down", d, spec.n_ff)?,
+                        ]));
+                    }
                     FeedForward::Dense(Box::new(network))
                 }
             };
@@ -868,8 +1539,26 @@ impl Weights {
                 None
             };
 
+            let experts_beside = match &config.routing {
+                Some(routing) if config.experts_beside => {
+                    let experts = mixture(file, index, d, routing, spec, config.ungated)?;
+                    // The scratch fits the block's own network.
+                    if experts.shared.is_some() {
+                        return Err(Error::format(format!(
+                            "layer {index}: a shared expert beside a network"
+                        )));
+                    }
+                    let norm = norm(file, &name("ffn_norm_exps"), d)?;
+                    Some(Box::new((norm, experts)))
+                }
+                _ if config.experts_beside => {
+                    return Err(Error::format("a model with experts needs their number"));
+                }
+                _ => None,
+            };
+
             // RWKV's layer norms always have biases.
-            if matches!(spec.mixer, Mixer::Rwkv6 | Mixer::Rwkv7) {
+            if channel_mixing {
                 for part in [config.attn_norm, config.ffn_norm] {
                     vector(file, &name(&format!("{part}.bias")), d)?;
                 }
@@ -885,9 +1574,9 @@ impl Weights {
                 }
             };
             // A block that is its feed-forward network alone has one norm,
-            // under the usual name of the first.
+            // under the usual name of the first where all blocks are halves.
             let ffn_norm = match spec.mixer {
-                Mixer::None => config.attn_norm,
+                Mixer::None if config.halves => config.attn_norm,
                 _ => config.ffn_norm,
             };
             let ffn_tensor = gains(file, &name(ffn_norm));
@@ -897,16 +1586,39 @@ impl Weights {
             } else {
                 Some(part_norm(ffn_norm)?)
             };
-            let attn_post_norm = if config.ffn_norm == "post_attention_norm" {
-                None
-            } else {
-                optional_vector(file, &gains(file, &name("post_attention_norm")), d)?
+            // Blocks that normalize only what they put out must do that.
+            let post_norm = |part: &str| -> Result<Option<Vec<f32>>> {
+                let part = gains(file, &name(part));
+                match normed {
+                    true => optional_vector(file, &part, d),
+                    false => vector(file, &part, d).map(Some),
+                }
             };
-            layers.push(Layer {
+            let [attn_post_norm, ffn_post_norm] = config.post_norms;
+            let attn_post_norm = match config.ffn_norm == attn_post_norm {
+                _ if config.unit_post_norm => Some(vec![1.0; d]),
+                true => None,
+                false => post_norm(attn_post_norm)?,
+            };
+            let ffn_post_norm = post_norm(ffn_post_norm)?;
+            let half_scales = [
+                half_scale(file, &name("attn_output"), attn_post_norm.is_some())?,
+                half_scale(file, &name("ffn_down"), ffn_post_norm.is_some())?,
+            ];
+            let joins = joins(file, index, d, spec, half_scales, config.residual_scale)?;
+            if joins.is_some() && (config.hyper.is_some() || config.altup) {
+                return Err(Error::unsupported(format!(
+                    "layer {index}: factors on what joins several residual streams"
+                )));
+            }
+            let output_scale = optional_vector(file, &name("layer_output_scale.weight"), 1)?;
+            widths.push((spec.n_ff, spec.n_ff_expert));
+            layers.push(Arc::new(Layer {
                 attn_norm: match config.pre_norms && spec.mixer != Mixer::None {
                     // The norm of the embeddings may be all the first block
                     // has.
                     true if config.embedding_norm
+                        && index == 0
                         && file.tensor(&gains(file, &name(config.attn_norm))).is_none() =>
                     {
                         None
@@ -919,12 +1631,22 @@ impl Weights {
                 attn_post_norm,
                 ffn_norm,
                 ffn,
-                ffn_post_norm: optional_vector(file, &gains(file, &name("post_ffw_norm")), d)?,
+                ffn_post_norm,
+                experts_beside,
+                joins,
+                taps: match spec.taps.len() {
+                    0 => None,
+                    count => {
+                        let down = from_width(file, &name("mudd_down"), d)?;
+                        let up = layer_whole("mudd_up", 2 * count, down.rows)?;
+                        Some(Box::new(Taps { down, up }))
+                    }
+                },
                 per_layer: per_layer_weights,
-                output_scale: optional_vector(file, &name("layer_output_scale.weight"), 1)?
-                    .map(|scale| scale[0]),
-            });
+                output_scale: output_scale.map(|scale| scale[0]),
+            }));
         }
+        let extras = Extras::bind(file, config, &layers, token_embd)?;
         Ok(Weights {
             token_embd,
             output,
@@ -941,8 +1663,35 @@ impl Weights {
             },
             embd_norm,
             inkling: None,
+            extras,
         })
     }
+}
+
+/// The token embeddings and the output matrix.
+fn ends(file: &Gguf, config: &mut Config, vocab_rows: usize) -> Result<(Matrix, Linear)> {
+    let d = config.n_embd;
+    let token_embd = matrix(file, "token_embd.weight", vocab_rows, d)?;
+    let mut scored = config.n_vocab;
+    let output = match file.tensor("output.weight") {
+        Some(tensor) if config.scored != Scored::All && tensor.rows() < scored => {
+            scored = tensor.rows();
+            config.masked_tokens = match config.scored {
+                Scored::Last => 0..config.n_vocab - scored,
+                _ => scored..config.n_vocab,
+            };
+            matrix(file, "output.weight", scored, d)?
+        }
+        Some(_) if !config.output_embeds => matrix(file, "output.weight", vocab_rows, d)?,
+        _ => token_embd,
+    };
+    let output = Linear {
+        matrix: output,
+        first_row: 0,
+        rows: scored,
+        bias: optional_vector(file, "output.bias", scored)?,
+    };
+    Ok((token_embd, output))
 }
 
 impl Weights {
@@ -971,34 +1720,144 @@ impl Weights {
             altup: None,
             embd_norm: None,
             inkling: None,
+            extras: Extras::default(),
         }
     }
 }
 
-/// Binds the time mixing of RWKV block `index`.
-fn time_mix(file: &Gguf, index: usize, mixer: Mixer, d: usize) -> Result<TimeMix> {
+/// Binds the compressed convolutional attention of layer `index`. Queries,
+/// keys and values are separate tensors or one fused tensor.
+fn cca(file: &Gguf, index: usize, d: usize, spec: &LayerSpec) -> Result<CcaWeights> {
     let name = |part: &str| format!("blk.{index}.{part}");
-    let square = |part: &str| whole(file, &name(part), d, d);
+    let (q_dim, kv_dim, width) = (spec.q_dim(), spec.kv_dim(), spec.head_dim);
+    let channels = q_dim + kv_dim;
+    let [q, k, v] = if file.tensor(&name("attn_qkv.weight")).is_some() {
+        let fused = matrix(file, &name("attn_qkv.weight"), q_dim + 2 * kv_dim, d)?;
+        let part = |first_row: usize, rows: usize| Linear {
+            matrix: fused,
+            first_row,
+            rows,
+            bias: None,
+        };
+        [
+            part(0, q_dim),
+            part(q_dim, kv_dim),
+            part(q_dim + kv_dim, kv_dim),
+        ]
+    } else {
+        [
+            whole(file, &name("attn_q"), q_dim, d)?,
+            whole(file, &name("attn_k"), kv_dim, d)?,
+            whole(file, &name("attn_v"), kv_dim, d)?,
+        ]
+    };
+    // A matrix per head and tap, back to back.
+    let part = name("cca_conv_grp.weight");
+    let (tensor, ty) = supported(file, &part)?;
+    if tensor.dims != [width, width, channels / width, 2] {
+        return Err(Error::format(format!(
+            "tensor {part} has shape {:?}",
+            tensor.dims
+        )));
+    }
+    let groups = Matrix {
+        ty,
+        rows: 2 * channels,
+        cols: width,
+        offset: tensor.offset,
+        row_bytes: ty
+            .row_bytes(width)
+            .ok_or_else(|| Error::format(format!("tensor {part} has a bad row size")))?,
+    };
+    Ok(CcaWeights {
+        q,
+        k,
+        v,
+        conv: vector(file, &name("ssm_conv1d.weight"), 2 * channels)?,
+        conv_bias: vector(file, &name("ssm_conv1d.bias"), channels)?,
+        groups,
+        groups_bias: vector(file, &name("cca_conv_grp.bias"), channels)?,
+        temperature: vector(file, &name("cca_temp.weight"), spec.n_head_kv)?,
+        out: whole(file, &name("attn_output"), d, q_dim)?,
+    })
+}
+
+/// Binds what makes the values of layer `index` more than a projection of
+/// its input, when something does. `projected` says that there is a value
+/// projection.
+fn values(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    spec: &LayerSpec,
+    routing: Option<Routing>,
+    projected: bool,
+) -> Result<Option<Values>> {
+    let name = |part: &str| format!("blk.{index}.{part}");
+    let has = |part: &str| file.tensor(&name(part)).is_some();
+    if let Some(routing) = routing.filter(|_| !projected) {
+        let (count, rows) = (routing.count, spec.kv_dim());
+        return Ok(Some(Values::Experts(ValueExperts {
+            routing,
+            // Its bias is not added to the scores.
+            router: Linear {
+                matrix: matrix(file, &name("attn_v_gate.weight"), count, d)?,
+                first_row: 0,
+                rows: count,
+                bias: None,
+            },
+            choice_bias: optional_vector(file, &name("attn_v_gate.bias"), count)?,
+            experts: ExpertMatrix {
+                matrix: stacked(file, &name("attn_v_exps.weight"), count, rows, d)?,
+                rows,
+                stride: rows,
+                offset: 0,
+            },
+        })));
+    }
+    if has("attn_vres_lambda.weight") {
+        let lambda = vector(file, &name("attn_vres_lambda.weight"), 1)?[0];
+        return Ok(Some(Values::Residual(1.0 / (1.0 + (-lambda).exp()))));
+    }
+    if has("attn_ve_gate.weight") {
+        let gate = whole(file, &name("attn_ve_gate"), spec.n_head_kv, d)?;
+        return Ok(Some(Values::Embedded(gate)));
+    }
+    Ok(None)
+}
+
+/// Binds the time mixing of RWKV block `index`.
+fn time_mix(file: &Gguf, index: usize, mixer: Mixer, d: usize, rwkv: &Rwkv) -> Result<TimeMix> {
+    let name = |part: &str| format!("blk.{index}.{part}");
+    let wide = |part: &str, rows: usize| whole(file, &name(part), rows, d);
     let version = if mixer == Mixer::Rwkv6 {
-        TimeMixVersion::V6(time_mix6(file, index, d)?)
+        TimeMixVersion::V6(time_mix6(file, index, d, rwkv.qwen)?)
     } else {
         TimeMixVersion::V7(time_mix7(file, index, d)?)
     };
+    // The distillations of Qwen may leave out the norm of the heads, and the
+    // one of RWKV-6 does.
+    let norm = file.tensor(&name("time_mix_ln.weight")).is_some();
+    let normed = !rwkv.qwen || (norm && mixer == Mixer::Rwkv7);
+    let kv_dim = rwkv.kv_heads * rwkv.head_size;
     Ok(TimeMix {
-        receptance: square("time_mix_receptance")?,
-        key: square("time_mix_key")?,
-        value: square("time_mix_value")?,
-        output: square("time_mix_output")?,
-        head_norm: (
-            vector(file, &name("time_mix_ln.weight"), d)?,
-            vector(file, &name("time_mix_ln.bias"), d)?,
-        ),
+        receptance: wide("time_mix_receptance", d)?,
+        key: wide("time_mix_key", kv_dim)?,
+        value: wide("time_mix_value", kv_dim)?,
+        output: wide("time_mix_output", d)?,
+        head_norm: match normed {
+            true => Some((
+                vector(file, &name("time_mix_ln.weight"), d)?,
+                vector(file, &name("time_mix_ln.bias"), d)?,
+            )),
+            false => None,
+        },
         version,
     })
 }
 
 /// Binds the parts of RWKV-6's time mixing in block `index`.
-fn time_mix6(file: &Gguf, index: usize, d: usize) -> Result<TimeMix6> {
+fn time_mix6(file: &Gguf, index: usize, d: usize, qwen: bool) -> Result<TimeMix6> {
     let name = |part: &str| format!("blk.{index}.{part}");
     // The low-rank map of the token shift: five parts of the same rank.
     let mix_down = from_width(file, &name("time_mix_w1"), d)?;
@@ -1041,7 +1900,10 @@ fn time_mix6(file: &Gguf, index: usize, d: usize) -> Result<TimeMix6> {
         decay: vector(file, &name("time_mix_decay.weight"), d)?,
         decay_up: whole(file, &name("time_mix_decay_w2"), d, decay_down.rows)?,
         decay_down,
-        first: vector(file, &name("time_mix_first.weight"), d)?,
+        first: match qwen {
+            true => None,
+            false => Some(vector(file, &name("time_mix_first.weight"), d)?),
+        },
     })
 }
 
@@ -1058,7 +1920,10 @@ fn time_mix7(file: &Gguf, index: usize, d: usize) -> Result<TimeMix7> {
     let base = |letter: &str| vector(file, &name(&format!("time_mix_{letter}0.weight")), d);
     let (w1, w2) = low_rank("w")?;
     let (a1, a2) = low_rank("a")?;
-    let (g1, g2) = low_rank("g")?;
+    let gate = match file.tensor(&name("time_mix_g1.weight")) {
+        Some(_) => Some(low_rank("g")?),
+        None => None,
+    };
     let value_mix = match index {
         0 => None,
         _ => {
@@ -1066,8 +1931,9 @@ fn time_mix7(file: &Gguf, index: usize, d: usize) -> Result<TimeMix7> {
             Some((base("v")?, v1, v2))
         }
     };
+    let parts = if gate.is_some() { 6 } else { 5 };
     Ok(TimeMix7 {
-        lerp: vector(file, &name("time_mix_lerp_fused.weight"), 6 * d)?,
+        lerp: vector(file, &name("time_mix_lerp_fused.weight"), parts * d)?,
         w0: base("w")?,
         w1,
         w2,
@@ -1075,8 +1941,7 @@ fn time_mix7(file: &Gguf, index: usize, d: usize) -> Result<TimeMix7> {
         a1,
         a2,
         value_mix,
-        g1,
-        g2,
+        gate,
         k_k: vector(file, &name("time_mix_k_k.weight"), d)?,
         k_a: vector(file, &name("time_mix_k_a.weight"), d)?,
         r_k: vector(file, &name("time_mix_r_k.weight"), d)?,
@@ -1148,14 +2013,178 @@ fn dense(
         return Err(Error::unsupported("matrices with scales of their own"));
     }
     Ok(Dense {
-        gate,
-        up,
-        down: whole(file, &part("down"), d, n_ff)?,
         sub_norm: optional_vector(file, &format!("{}.weight", part("sub_norm")), n_ff)?,
+        divisors: optional_vector(file, &format!("{prefix}.act{suffix}.scales"), n_ff)?,
+        ..Dense::plain(gate, up, whole(file, &part("down"), d, n_ff)?)
     })
 }
 
+/// Binds the gate `name` on a layer's attention output: one row per head, or
+/// one per element. The bias of the latter may be one value per head (Beam),
+/// which every element of the head then gets.
+fn output_gate(file: &Gguf, name: &str, d: usize, spec: &LayerSpec) -> Result<Linear> {
+    let (n_head, out_dim) = (spec.n_head, spec.out_dim());
+    let rows = match file.tensor(&format!("{name}.weight")) {
+        Some(tensor) if tensor.rows() == out_dim => out_dim,
+        _ => n_head,
+    };
+    let bias = format!("{name}.bias");
+    let per_head = file
+        .tensor(&bias)
+        .is_some_and(|tensor| tensor.n_elements() == n_head);
+    if rows == n_head || !per_head {
+        return whole(file, name, rows, d);
+    }
+    let bias = vector(file, &bias, n_head)?;
+    let each = |value: &f32| std::iter::repeat_n(*value, spec.value_width());
+    Ok(Linear {
+        matrix: matrix(file, &format!("{name}.weight"), rows, d)?,
+        first_row: 0,
+        rows,
+        bias: Some(bias.iter().flat_map(each).collect()),
+    })
+}
+
+/// How the halves of layer `index` join the hidden state: with the factors
+/// of its shape, with those that the file keeps apart from the halves' last
+/// matrices (`half_scales`), or with those that it learned (Muse Spark,
+/// ZAYA1, Limite). `scale` multiplies every output.
+fn joins(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    spec: &LayerSpec,
+    half_scales: [f32; 2],
+    scale: f32,
+) -> Result<Option<Box<Joins>>> {
+    let name = |half: &str, part: &str| format!("blk.{index}.{half}_{part}");
+    let has = |half: &str, part: &str| file.tensor(&name(half, part)).is_some();
+    let alphas = ["attn", "ffn"].map(|half| has(half, "resid_alpha.weight"));
+    let scaled = has("attn", "resid_scale.weight");
+    let plain = [spec.attn_scales, spec.ffn_scales, half_scales] == [[1.0; 2]; 3];
+    if plain && alphas == [false; 2] && !scaled {
+        return Ok(None);
+    }
+    let join = |number: usize, half: &str, [stream, branch]: [f32; 2]| -> Result<Join> {
+        let scale = branch * half_scales[number] * scale;
+        // A factor for each channel, times one for all of them.
+        let each = |part: &str, scale: f32| -> Result<Factor> {
+            let mut factors = vector(file, &name(half, part), d)?;
+            factors.iter_mut().for_each(|factor| *factor *= scale);
+            Ok(Factor::Each(factors))
+        };
+        let mut join = Join {
+            stream: Factor::One(stream),
+            shift: Vec::new(),
+            branch: Factor::One(scale),
+        };
+        if alphas[number] {
+            join.stream = each("resid_alpha.weight", stream)?;
+            join.branch = each("resid_beta.weight", scale)?;
+        } else if scaled {
+            let keep = name(half, "resid_scale.weight");
+            let single = file.tensor(&keep).is_some_and(|t| t.n_elements() == 1);
+            join.stream = match single {
+                true => Factor::One(vector(file, &keep, 1)?[0] * stream),
+                false => each("resid_scale.weight", stream)?,
+            };
+            let shift = optional_vector(file, &name(half, "resid_scale.bias"), d)?;
+            join.shift = shift.unwrap_or_default();
+            if has(half, "res_scale_hs.weight") {
+                join.branch = each("res_scale_hs.weight", scale)?;
+            }
+        }
+        Ok(join)
+    };
+    Ok(Some(Box::new(Joins {
+        attn: join(0, "attn", spec.attn_scales)?,
+        ffn: join(1, "ffn", spec.ffn_scales)?,
+    })))
+}
+
+/// Binds the mixture of experts of layer `index` with all that belongs to
+/// it, and sets the width of its experts.
+fn mixture(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    routing: &Routing,
+    spec: &mut LayerSpec,
+    ungated: bool,
+) -> Result<Experts> {
+    let mut experts = experts(file, index, d, routing.count, ungated)?;
+    let (count, used) = (experts.count(), spec.experts_used);
+    if used == 0 || used > count || (routing.groups > 1 && count != routing.count) {
+        return Err(Error::format(format!(
+            "layer {index}: {used} of {count} experts per token"
+        )));
+    }
+    if routing.normed && experts.latent.is_none() {
+        return Err(Error::unsupported(format!(
+            "layer {index}: such a router for experts without a space of their own"
+        )));
+    }
+    if let Some(shape) = routing.chunks {
+        let chunks = count / shape.size;
+        if count % shape.size != 0 || chunks < used || !experts.usual(count) {
+            return Err(Error::format(format!(
+                "layer {index}: {used} of {count} experts in chunks of {}",
+                shape.size
+            )));
+        }
+        let chunks = chunk_experts(file, index, d, chunks, &experts.router)?;
+        experts.chunks = Some(Box::new(chunks));
+    }
+    spec.n_ff_expert = experts.widest();
+    Ok(experts)
+}
+
+/// Binds the `count` chunk experts of layer `index` (GroveMoE), which are
+/// plain ones. `router` is that of the experts they belong to.
+fn chunk_experts(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    count: usize,
+    router: &Linear,
+) -> Result<Experts> {
+    let name = |part: &str| format!("blk.{index}.ffn_{part}_chexps.weight");
+    let n_ff = file.tensor(&name("down")).map_or(0, TensorInfo::cols);
+    let each = |part: &str, rows: usize, cols: usize| -> Result<ExpertMatrix> {
+        Ok(ExpertMatrix {
+            matrix: stacked(file, &name(part), count, rows, cols)?,
+            rows,
+            stride: rows,
+            offset: 0,
+        })
+    };
+    let gate = Some(each("gate", n_ff, d)?);
+    let (up, down) = (each("up", n_ff, d)?, each("down", d, n_ff)?);
+    Ok(Experts::plain(router.clone(), gate, up, down))
+}
+
+/// Binds the space that the experts of layer `index` work in, when they have
+/// one. Files name its projections in two ways.
+fn latent(file: &Gguf, index: usize, d: usize) -> Result<Option<Latent>> {
+    let name = |part: &str| format!("blk.{index}.{part}");
+    for space in ["ffn_latent", "ffn_routed"] {
+        let Some(tensor) = file.tensor(&name(&format!("{space}_down.weight"))) else {
+            continue;
+        };
+        let width = tensor.rows();
+        return Ok(Some(Latent {
+            down: whole(file, &name(&format!("{space}_down")), width, d)?,
+            up: whole(file, &name(&format!("{space}_up")), d, width)?,
+            norm: optional_vector(file, &name("ffn_pre_exp_norm.weight"), width)?,
+            sum_norm: optional_vector(file, &name(&format!("{space}_norm.weight")), width)?,
+        }));
+    }
+    Ok(None)
+}
+
 /// Binds the experts of layer `index`, and its shared expert if it has one.
+/// `count` is the most experts a layer has, and this one may have fewer
+/// (Nemotron 3 Puzzle).
 pub(super) fn experts(
     file: &Gguf,
     index: usize,
@@ -1168,6 +2197,20 @@ pub(super) fn experts(
         Error::format(format!("missing tensor: {}", name("ffn_down_exps.weight")))
     })?;
     let n_ff = down.cols();
+    let depth = DepthRouter::bind(file, index, count)?;
+    let count = match (file.tensor(&name("ffn_gate_inp.weight")), &depth) {
+        // A router with more to it scores the experts later.
+        (Some(router), None) => router.rows().min(count),
+        _ => count,
+    };
+    let latent = latent(file, index, d)?;
+    if depth.is_some() && latent.is_some() {
+        return Err(Error::unsupported(format!(
+            "layer {index}: experts in a space of their own, behind routers with a state"
+        )));
+    }
+    // What the experts read and put out.
+    let width = latent.as_ref().map_or(d, |latent| latent.down.rows);
     // Gate and up are separate tensors, or one with each expert's gate
     // rows followed by its up rows.
     let fused = file.tensor(&name("ffn_gate_up_exps.weight")).is_some();
@@ -1183,7 +2226,8 @@ pub(super) fn experts(
         ]
     };
     let (gate, up) = if fused {
-        let fused = stacked(file, &name("ffn_gate_up_exps.weight"), count, 2 * n_ff, d)?;
+        let part = name("ffn_gate_up_exps.weight");
+        let fused = stacked(file, &part, count, 2 * n_ff, width)?;
         let half = |offset: usize| ExpertMatrix {
             matrix: fused,
             rows: n_ff,
@@ -1194,7 +2238,7 @@ pub(super) fn experts(
     } else {
         let each = |part: &str| -> Result<ExpertMatrix> {
             Ok(ExpertMatrix {
-                matrix: stacked(file, &name(part), count, n_ff, d)?,
+                matrix: stacked(file, &name(part), count, n_ff, width)?,
                 rows: n_ff,
                 stride: n_ff,
                 offset: 0,
@@ -1219,40 +2263,47 @@ pub(super) fn experts(
         }
         None => None,
     };
-    // Nemotron 3 Super runs its experts in a smaller space.
-    if file.tensor(&name("ffn_latent_down.weight")).is_some() {
-        return Err(Error::unsupported("experts in a latent space"));
-    }
     let biases = if file.tensor(&name("ffn_down_exps.bias")).is_some() {
         Some([
             matrix(file, &name("ffn_gate_exps.bias"), count, n_ff)?,
             matrix(file, &name("ffn_up_exps.bias"), count, n_ff)?,
-            matrix(file, &name("ffn_down_exps.bias"), count, d)?,
+            matrix(file, &name("ffn_down_exps.bias"), count, width)?,
         ])
     } else {
         None
     };
+    let down = ExpertMatrix {
+        matrix: stacked(file, &name("ffn_down_exps.weight"), count, width, n_ff)?,
+        rows: width,
+        stride: width,
+        offset: 0,
+    };
+    // The router's bias, when it has one, is added to every score.
+    let router_rows = depth.as_ref().map_or(count, |depth| depth.norm.len());
+    let router = whole(file, &name("ffn_gate_inp"), router_rows, d)?;
     Ok(Experts {
-        // The router's bias, when it has one, is added to every score.
-        router: whole(file, &name("ffn_gate_inp"), count, d)?,
-        choice_bias: optional_vector(file, &name("exp_probs_b.bias"), count)?,
-        gate,
-        up,
+        choice_bias: match &depth {
+            Some(_) => None,
+            None => optional_vector(file, &name("exp_probs_b.bias"), count)?,
+        },
+        depth: depth.map(Box::new),
         biases,
         scales,
-        down: ExpertMatrix {
-            matrix: stacked(file, &name("ffn_down_exps.weight"), count, d, n_ff)?,
-            rows: d,
-            stride: d,
-            offset: 0,
-        },
         shared,
+        latent,
+        post_norm: optional_vector(file, &name("ffn_post_exp_norm.weight"), width)?,
+        ..Experts::plain(router, gate, up, down)
     })
 }
 
 /// Reads the kernel of a short convolution over `channels` channels. It is
 /// stored channel by channel, and the convolution reads it tap by tap.
-fn taps_first(file: &Gguf, name: &str, taps: usize, channels: usize) -> Result<Vec<f32>> {
+pub(super) fn taps_first(
+    file: &Gguf,
+    name: &str,
+    taps: usize,
+    channels: usize,
+) -> Result<Vec<f32>> {
     let stored = vector(file, name, taps * channels)?;
     let mut kernel = vec![0.0; taps * channels];
     for channel in 0..channels {
@@ -1263,10 +2314,95 @@ fn taps_first(file: &Gguf, name: &str, taps: usize, channels: usize) -> Result<V
     Ok(kernel)
 }
 
-/// Binds the gated delta net of layer `index`. Its projections are separate
-/// tensors, or fused in pairs: queries, keys and values with the output
-/// gate, and betas with alphas.
+/// Binds the delta net of layer `index`.
 fn delta_net(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<DeltaWeights> {
+    match shape.kind {
+        DeltaKind::Gated => gated_delta_net(file, index, d, shape),
+        DeltaKind::Kimi { .. } => kimi_delta(file, index, d, shape),
+    }
+}
+
+/// Binds Kimi's delta attention. Queries, keys and values have a convolution
+/// each, and projections that may be fused into one tensor. What the decays
+/// are made of comes from one map, or from two through a rank. So does the
+/// output gate.
+fn kimi_delta(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<DeltaWeights> {
+    let name = |part: &str| format!("blk.{index}.{part}");
+    let (heads, width, all) = (shape.heads, shape.width, shape.value_dim());
+    let fused = match file.tensor(&name("attn_qkv.weight")) {
+        Some(_) => Some(whole(file, &name("attn_qkv"), 3 * all, d)?),
+        None => None,
+    };
+    let input = |part: usize, letter: &str| -> Result<DeltaInput> {
+        let map = match &fused {
+            Some(fused) => Linear {
+                matrix: fused.matrix,
+                first_row: part * all,
+                rows: all,
+                bias: fused
+                    .bias
+                    .as_ref()
+                    .map(|bias| bias[part * all..(part + 1) * all].to_vec()),
+            },
+            None => whole(file, &name(&format!("attn_{letter}")), all, d)?,
+        };
+        let conv = name(&format!("ssm_conv1d_{letter}.weight"));
+        Ok(DeltaInput {
+            map,
+            conv: taps_first(file, &conv, shape.conv_kernel, all)?,
+        })
+    };
+    let factored = |part: &str| -> Result<Factored> {
+        let (first, second) = (name(&format!("{part}_a")), name(&format!("{part}_b")));
+        let has = |name: &str| file.tensor(&format!("{name}.weight")).is_some();
+        match (has(&first), has(&second)) {
+            (_, true) => Ok(Factored {
+                down: Some(whole(file, &first, shape.rank, d)?),
+                up: whole(file, &second, all, shape.rank)?,
+            }),
+            (true, false) => Ok(Factored {
+                down: None,
+                up: whole(file, &first, all, d)?,
+            }),
+            // Kimi K3 calls it by the part alone.
+            (false, false) => Ok(Factored {
+                down: None,
+                up: whole(file, &name(part), all, d)?,
+            }),
+        }
+    };
+    let mut rates = vector(file, &name("ssm_a"), heads)?;
+    let softplus = DeltaKind::Kimi {
+        decay: Decay::Softplus,
+    };
+    if shape.kind != softplus {
+        // Ling 3's files have these rates as they are, and those of Kimi K3
+        // and Raon 1 below zero.
+        rates.iter_mut().for_each(|rate| *rate = rate.abs());
+    }
+    Ok(DeltaWeights {
+        inputs: vec![input(0, "q")?, input(1, "k")?, input(2, "v")?],
+        z: factored("ssm_g")?,
+        gates: DeltaGates::Apart(
+            whole(file, &name("ssm_beta"), heads, d)?,
+            factored("ssm_f")?,
+        ),
+        alpha_bias: vector(file, &name("ssm_dt.bias"), all)?,
+        write: match file.tensor(&name("ssm_rda.weight")) {
+            Some(_) => Some(whole(file, &name("ssm_rda"), heads, d)?),
+            None => None,
+        },
+        rates,
+        conv_bias: vec![0.0; all],
+        norm: vector(file, &name("ssm_norm.weight"), width)?,
+        out: whole(file, &name("attn_output"), d, all)?,
+    })
+}
+
+/// Binds a gated delta net. Its projections are separate tensors, or fused in
+/// pairs: queries, keys and values with the output gate, and betas with
+/// alphas.
+fn gated_delta_net(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<DeltaWeights> {
     let name = |part: &str| format!("blk.{index}.{part}");
     let (heads, value_dim, channels) = (shape.heads, shape.value_dim(), shape.conv_channels());
     let halves = |part: &str, first: usize, second: usize| -> Result<(Linear, Linear)> {
@@ -1288,29 +2424,27 @@ fn delta_net(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<De
             whole(file, &name("attn_gate"), value_dim, d)?,
         )
     };
+    let alone = |up: Linear| Factored { down: None, up };
     let gates = if has("ssm_ba.weight") {
         DeltaGates::Grouped(whole(file, &name("ssm_ba"), 2 * heads, d)?)
     } else if has("ssm_beta_alpha.weight") {
         let (beta, alpha) = halves("ssm_beta_alpha", heads, heads)?;
-        DeltaGates::Apart(beta, alpha)
+        DeltaGates::Apart(beta, alone(alpha))
     } else {
-        DeltaGates::Apart(
-            whole(file, &name("ssm_beta"), heads, d)?,
-            whole(file, &name("ssm_alpha"), heads, d)?,
-        )
+        let alpha = whole(file, &name("ssm_alpha"), heads, d)?;
+        DeltaGates::Apart(whole(file, &name("ssm_beta"), heads, d)?, alone(alpha))
     };
+    let conv = name("ssm_conv1d.weight");
     Ok(DeltaWeights {
-        qkv,
-        z,
+        inputs: vec![DeltaInput {
+            map: qkv,
+            conv: taps_first(file, &conv, shape.conv_kernel, channels)?,
+        }],
+        z: alone(z),
         gates,
         alpha_bias: vector(file, &name("ssm_dt.bias"), heads)?,
+        write: None,
         rates: vector(file, &name("ssm_a"), heads)?,
-        conv: taps_first(
-            file,
-            &name("ssm_conv1d.weight"),
-            shape.conv_kernel,
-            channels,
-        )?,
         conv_bias: vec![0.0; channels],
         norm: vector(file, &name("ssm_norm.weight"), shape.width)?,
         out: whole(file, &name("ssm_out"), d, value_dim)?,
@@ -1320,7 +2454,7 @@ fn delta_net(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<De
 /// Binds the Mamba block of layer `index`. The input projection is split
 /// the way llama.cpp reads it: the signal, then the gate, in Mamba 1. The
 /// gate, then the signal with B and C, then the time steps, in Mamba 2.
-fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights> {
+pub(super) fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights> {
     let name = |part: &str| format!("blk.{index}.{part}");
     let (inner, state, heads, taps) = (ssm.inner, ssm.state, ssm.heads(), ssm.conv_kernel);
     let channels = ssm.conv_channels();
@@ -1350,42 +2484,65 @@ fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights>
             a: vector(file, &name("ssm_a"), heads)?,
             d: vector(file, &name("ssm_d"), heads)?,
             norm: optional_vector(file, &name("ssm_norm.weight"), inner)?,
+            norm_eps: None,
             out,
         });
     }
     let in_proj = matrix(file, &name("ssm_in.weight"), 2 * inner, d)?;
     let rank = ssm.dt_rank;
     let x_proj = matrix(file, &name("ssm_x.weight"), rank + 2 * state, inner)?;
-    // Stored channel by channel. The scan reads them element by element.
-    let stored = vector(file, &name("ssm_a"), inner * state)?;
-    let mut a = vec![0.0; inner * state];
-    for channel in 0..inner {
-        for element in 0..state {
-            a[element * inner + channel] = stored[channel * state + element];
+    let plamo = ssm.plamo_heads > 0;
+    let a = match plamo {
+        true => vector(file, &name("ssm_a"), heads)?,
+        false => {
+            // Stored channel by channel. The scan reads them element by
+            // element.
+            let stored = vector(file, &name("ssm_a"), inner * state)?;
+            let mut a = vec![0.0; inner * state];
+            for channel in 0..inner {
+                for element in 0..state {
+                    a[element * inner + channel] = stored[channel * state + element];
+                }
+            }
+            a
         }
-    }
+    };
+    // The time step, B and C, or in PLaMo 2 B, C and the time step.
+    let first_rows = match plamo {
+        true => [2 * state, 0, state],
+        false => [0, rank, rank + state],
+    };
+    let norm_of = |part: &str| gains(file, &name(part));
+    let normed = plamo || file.tensor(&norm_of("ssm_dt_norm")).is_some();
     Ok(MambaWeights {
-        z: rows_of(in_proj, inner, inner),
-        x: rows_of(in_proj, 0, inner),
+        z: match plamo {
+            true => rows_of(in_proj, 0, 2 * inner),
+            false => rows_of(in_proj, inner, inner),
+        },
+        x: match plamo {
+            true => rows_of(in_proj, 0, 2 * inner),
+            false => rows_of(in_proj, 0, inner),
+        },
         conv,
         conv_bias,
         low_rank: Some(LowRank {
-            dt: rows_of(x_proj, 0, rank),
-            b: rows_of(x_proj, rank, state),
-            c: rows_of(x_proj, rank + state, state),
-            gains: match file.tensor(&name("ssm_dt_norm.weight")) {
-                Some(_) => Some([
-                    vector(file, &name("ssm_dt_norm.weight"), rank)?,
-                    vector(file, &name("ssm_b_norm.weight"), state)?,
-                    vector(file, &name("ssm_c_norm.weight"), state)?,
+            dt: rows_of(x_proj, first_rows[0], rank),
+            b: rows_of(x_proj, first_rows[1], state),
+            c: rows_of(x_proj, first_rows[2], state),
+            gains: match normed {
+                true => Some([
+                    vector(file, &norm_of("ssm_dt_norm"), rank)?,
+                    vector(file, &norm_of("ssm_b_norm"), state)?,
+                    vector(file, &norm_of("ssm_c_norm"), state)?,
                 ]),
-                None => None,
+                false => None,
             },
         }),
-        dt: whole(file, &name("ssm_dt"), inner, rank)?,
+        dt: whole(file, &name("ssm_dt"), heads, rank)?,
         a,
-        d: vector(file, &name("ssm_d"), inner)?,
+        d: vector(file, &name("ssm_d"), heads)?,
         norm: None,
+        norm_eps: None,
         out,
     })
 }
@@ -1398,11 +2555,18 @@ fn mamba(file: &Gguf, index: usize, d: usize, ssm: &Ssm) -> Result<MambaWeights>
 /// (`attn_kv_b`, each head's key rows then its value rows). Newer files
 /// store its two halves apart, the key half transposed (`attn_k_b`,
 /// `attn_v_b`). Both are bound where they lie, without copying.
-fn mla(file: &Gguf, index: usize, d: usize, spec: &LayerSpec, shape: &Mla) -> Result<MlaWeights> {
+fn mla(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    spec: &LayerSpec,
+    indexer: Option<&Indexer>,
+) -> Result<MlaWeights> {
+    let shape = spec.mla.expect("a latent attention layer has its shape");
     let name = |part: &str| format!("blk.{index}.{part}");
     let n_head = spec.n_head;
     let (rank, nope, value) = (shape.kv_rank, shape.nope_dims, shape.value_dims);
-    let q_width = n_head * (nope + spec.rope_dims);
+    let q_width = n_head * shape.key_dims();
     let (q_a, q) = match file.tensor(&name("attn_q_a.weight")) {
         Some(tensor) => {
             let q_rank = tensor.rows();
@@ -1437,22 +2601,69 @@ fn mla(file: &Gguf, index: usize, d: usize, spec: &LayerSpec, shape: &Mla) -> Re
         };
         (Absorb::Columns(half(nope, 0)), half(value, nope))
     };
+    let gate = match file.tensor(&name("attn_gate.weight")) {
+        Some(tensor) => {
+            let rows = match tensor.rows() == n_head {
+                true => n_head,
+                false => n_head * value,
+            };
+            Some(whole(file, &name("attn_gate"), rows, d)?)
+        }
+        None => None,
+    };
+    let kv_a = match spec.owns_kv() {
+        true => Some((
+            whole(file, &name("attn_kv_a_mqa"), rank + shape.shared_dims, d)?,
+            vector(file, &name("attn_kv_a_norm.weight"), rank)?,
+        )),
+        false => None,
+    };
+    let indexer = match (spec.own_index(index), indexer) {
+        (Some(own), Some(shape)) => {
+            let compressed = q_a.as_ref().map(|(q_a, _): &(Linear, _)| q_a.rows);
+            let weights = IndexerWeights::bind(file, index, d, compressed, shape, own.ratio)?;
+            Some(Box::new(weights))
+        }
+        _ => None,
+    };
     Ok(MlaWeights {
         q_a,
         q,
-        kv_a: whole(file, &name("attn_kv_a_mqa"), rank + spec.rope_dims, d)?,
-        kv_a_norm: vector(file, &name("attn_kv_a_norm.weight"), rank)?,
+        kv_a,
+        k_norm: optional_vector(file, &name("attn_k_norm.weight"), shape.shared_dims)?,
+        growth: growth(file, &name("attn_ssmax"), n_head)?,
         absorb,
         values,
+        gate,
+        sinks: optional_vector(file, &name("attn_sinks.weight"), n_head)?,
         out: whole(file, &name("attn_output"), d, n_head * value)?,
+        indexer,
     })
+}
+
+/// Binds the factors on the queries of `heads` heads that grow with the
+/// position, when there are some.
+pub(super) fn growth(file: &Gguf, name: &str, heads: usize) -> Result<Option<Growth>> {
+    match optional_vector(file, &format!("{name}.weight"), heads)? {
+        Some(scale) => Ok(Some(Growth {
+            scale,
+            offset: vector(file, &format!("{name}.bias"), heads)?,
+        })),
+        None => Ok(None),
+    }
 }
 
 /// Binds a tensor that holds one `rows` by `cols` matrix per expert, as one
 /// tall matrix.
-fn stacked(file: &Gguf, name: &str, count: usize, rows: usize, cols: usize) -> Result<Matrix> {
+pub(super) fn stacked(
+    file: &Gguf,
+    name: &str,
+    count: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Matrix> {
     let (tensor, ty) = supported(file, name)?;
-    if tensor.dims != [cols, rows, count] {
+    if tensor.dims != [cols, rows, count] || tensor.n_elements() == 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}, expected [{cols}, {rows}, {count}]",
             tensor.dims
@@ -1505,7 +2716,7 @@ pub(super) fn matrix(file: &Gguf, name: &str, rows: usize, cols: usize) -> Resul
         2 => tensor.cols() == cols && tensor.rows() == rows,
         _ => false,
     };
-    if !shape_ok {
+    if !shape_ok || rows == 0 || cols == 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}, expected [{cols}, {rows}]",
             tensor.dims
@@ -1533,12 +2744,35 @@ fn gains(file: &Gguf, name: &str) -> String {
     }
 }
 
+/// The factor that a file may keep apart from `name`, the last matrix of one
+/// half of a block. It is on the matrix's output, so it can only be taken as a
+/// factor on what the half puts out when nothing else comes in between.
+fn half_scale(file: &Gguf, name: &str, normalized: bool) -> Result<f32> {
+    let scale = format!("{name}.scale");
+    let Some(tensor) = file.tensor(&scale) else {
+        return Ok(1.0);
+    };
+    let biased = file.tensor(&format!("{name}.bias")).is_some();
+    if normalized || biased || tensor.n_elements() != 1 {
+        return Err(Error::unsupported(format!("the scale {scale}")));
+    }
+    Ok(vector(file, &scale, 1)?[0])
+}
+
 /// Reads the norm `{name}.weight`, with `{name}.bias` when there is one.
-fn norm(file: &Gguf, name: &str, len: usize) -> Result<Norm> {
+pub(super) fn norm(file: &Gguf, name: &str, len: usize) -> Result<Norm> {
     Ok(Norm {
         gain: vector(file, &gains(file, name), len)?,
         bias: optional_vector(file, &format!("{name}.bias"), len)?.unwrap_or_default(),
     })
+}
+
+/// Like [`norm`], for norms a model may leave out.
+pub(super) fn optional_norm(file: &Gguf, name: &str, len: usize) -> Result<Option<Norm>> {
+    match file.tensor(&gains(file, name)) {
+        Some(_) => norm(file, name, len).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Reads the vector `name` of `len` elements as f32. A tensor of any shape
@@ -1556,17 +2790,16 @@ pub(super) fn vector(file: &Gguf, name: &str, len: usize) -> Result<Vec<f32>> {
     Ok(values)
 }
 
-/// A norm of queries or keys: one head wide, applied to each head, or as
-/// wide as all heads together (OLMoE), applied to the whole vector.
-fn head_norm(
-    file: &Gguf,
-    name: &str,
-    head_dim: usize,
-    all_heads: usize,
-) -> Result<Option<Vec<f32>>> {
+/// Reads the rotary divisors `name`, of which the layers use the first
+/// `len`. Step 3.5 has some for pairs that none of those layers rotate.
+fn divisors(file: &Gguf, name: &str, len: usize) -> Result<Option<Vec<f32>>> {
     match file.tensor(name) {
-        Some(tensor) if tensor.n_elements() == all_heads => vector(file, name, all_heads).map(Some),
-        _ => optional_vector(file, name, head_dim),
+        Some(tensor) if tensor.n_elements() > len => {
+            let mut all = vector(file, name, tensor.n_elements())?;
+            all.truncate(len);
+            Ok(Some(all))
+        }
+        _ => optional_vector(file, name, len),
     }
 }
 
@@ -1575,5 +2808,31 @@ pub(super) fn optional_vector(file: &Gguf, name: &str, len: usize) -> Result<Opt
     match file.tensor(name) {
         Some(_) => vector(file, name, len).map(Some),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::testing::Builder;
+
+    #[test]
+    fn a_factor_may_be_apart_from_its_matrix() {
+        let with = |values: &[f32], bias: bool, normalized: bool| {
+            let mut builder = Builder::new();
+            builder.tensor_f32("out.scale", &[values.len() as u64], values);
+            if bias {
+                builder.tensor_f32("out.bias", &[4], &[0.0; 4]);
+            }
+            let file = Gguf::from_bytes(builder.build()).unwrap();
+            assert_eq!(half_scale(&file, "other", normalized).unwrap(), 1.0);
+            half_scale(&file, "out", normalized)
+        };
+        assert_eq!(with(&[0.5], false, false).unwrap(), 0.5);
+        // It is on the output of the matrix, so nothing may come after it but
+        // the sum.
+        assert!(with(&[0.5], true, false).is_err());
+        assert!(with(&[0.5], false, true).is_err());
+        assert!(with(&[0.5, 0.5], false, false).is_err());
     }
 }

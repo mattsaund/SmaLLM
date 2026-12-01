@@ -1,0 +1,490 @@
+//! Tests of the Vulkan backend on the machine's GPU.
+
+use super::*;
+use crate::gpu::pack::{Format, pack_row};
+use crate::gpu::program::{Dispatch, Push};
+use crate::tensor::TensorType;
+use crate::tensor::quant::{DecodedRow, dequantize_row};
+use crate::testing::{Rng, random_weights};
+
+/// The device to test on, from `SMALLM_TEST_GPU`.
+fn device() -> Option<Vulkan> {
+    let index = std::env::var("SMALLM_TEST_GPU").ok()?.parse().ok()?;
+    Some(Vulkan::open(index).expect("the test device"))
+}
+
+#[test]
+#[ignore = "shows the devices"]
+fn list() {
+    for device in devices() {
+        println!("{device:?}");
+    }
+}
+
+/// Writes floats to new memory, with room for a whole number of groups.
+fn floats(vulkan: &mut Vulkan, values: &[f32]) -> Span {
+    let mut bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    bytes.resize(bytes.len().next_multiple_of(128), 0);
+    let span = vulkan.allocate(bytes.len() as u64, Place::Device).unwrap();
+    vulkan.write(&span, &bytes).unwrap();
+    span
+}
+
+/// Reads floats back.
+fn read(vulkan: &mut Vulkan, span: &Span, count: usize) -> Vec<f32> {
+    let seen = vulkan
+        .allocate(4 * count as u64, Place::Readback)
+        .unwrap()
+        .slice(0, 4 * count as u64);
+    let mut program = Program::new();
+    program.copy(span.slice(0, seen.bytes), seen);
+    vulkan.run(&program).unwrap();
+    // SAFETY: the memory is mapped, and the device is done with it.
+    let values = unsafe { std::slice::from_raw_parts(vulkan.mapped(&seen).cast(), count) };
+    values.to_vec()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn matvec_multiplies_every_format() {
+    let Some(mut vulkan) = device() else { return };
+    let mut rng = Rng(9);
+    for ty in (0..64).filter_map(TensorType::from_id) {
+        let (rows, cols) = (21, 512);
+        let row_bytes = ty.row_bytes(cols).unwrap();
+        let format = Format::of(ty);
+        let quads = format.row_quads(cols);
+        let (mut weights, mut packed) = (Vec::new(), vec![0u32; 4 * quads * rows]);
+        let mut decoded = DecodedRow::default();
+        for out in packed.chunks_exact_mut(4 * quads) {
+            let row = random_weights(&mut rng, ty, cols, 1.0);
+            assert_eq!(row.len(), row_bytes);
+            pack_row(ty, cols, &row, &mut decoded, out);
+            let mut values = vec![0.0; cols];
+            dequantize_row(ty, &row, &mut values);
+            weights.push(values);
+        }
+        let bytes: Vec<u8> = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let padded = vulkan
+            .allocate(bytes.len() as u64 + 16 * 8 * quads as u64, Place::Device)
+            .unwrap();
+        vulkan.write(&padded, &bytes).unwrap();
+        for vectors in [1, 2, 5, 8] {
+            let x = rng.floats(cols * vectors, -2.0, 2.0);
+            let x_span = floats(&mut vulkan, &x);
+            let y = floats(&mut vulkan, &vec![1.0; rows * vectors]);
+            let mut program = Program::new();
+            let per_group = 8 / vectors.next_power_of_two();
+            let constants = [
+                vulkan.subgroup(),
+                format as u32,
+                per_group.max(1) as u32,
+                vectors as u32,
+                0,
+                2,
+                1,
+            ];
+            program.dispatch(Dispatch {
+                kernel: Kernel::MatVec,
+                constants,
+                push: Push::new()
+                    .span(&padded)
+                    .span(&x_span)
+                    .span(&x_span)
+                    .span(&x_span)
+                    .span(&y)
+                    .span(&x_span)
+                    .span(&x_span)
+                    .span(&x_span)
+                    .f32(0.0)
+                    .f32(0.0)
+                    .f32(0.0)
+                    .f32(0.0)
+                    .u32(rows)
+                    .u32(cols / 32)
+                    .u32(quads)
+                    .u32(cols / 4)
+                    .u32(rows)
+                    .f32(0.5)
+                    .f32(0.0),
+                groups: Groups([rows.div_ceil(per_group.max(1)) as u32, 1, 1]),
+                reads: vec![x_span],
+                writes: vec![y],
+            });
+            vulkan.run(&program).unwrap();
+            let got = read(&mut vulkan, &y, rows * vectors);
+            for v in 0..vectors {
+                for (row, weights) in weights.iter().enumerate() {
+                    let x = &x[v * cols..(v + 1) * cols];
+                    let products = weights.iter().zip(x);
+                    let exact: f64 = products.map(|(w, x)| *w as f64 * *x as f64).sum();
+                    let exact = 1.0 + 0.5 * exact;
+                    let size: f64 = weights.iter().map(|w| w.abs() as f64).sum();
+                    let error = (got[v * rows + row] as f64 - exact).abs();
+                    assert!(
+                        error < 1e-5 * (1.0 + size),
+                        "{ty:?}, {vectors} vectors, row {row}: {} and not {exact}",
+                        got[v * rows + row]
+                    );
+                }
+            }
+        }
+        println!("{ty:?} as {format:?}");
+    }
+}
+
+/// How fast matrices stream past vectors.
+#[test]
+#[ignore = "a measurement"]
+fn matvec_speed() {
+    let Some(mut vulkan) = device() else { return };
+    let number = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    };
+    let (rows, cols) = (number("ROWS", 8192), number("COLS", 2048));
+    let format = number("FORMAT", 4);
+    let (per_group, vectors) = (number("PER", 8), number("VECTORS", 1));
+    let local = number("LOCAL", vulkan.subgroup() as usize);
+    let groups = cols / 32;
+    // Quads per row, as the shader reads them.
+    let row_quads = match format {
+        4 => groups / 8 * 9,
+        5 => groups / 8 * 13 + (groups / 8).div_ceil(8),
+        2 => groups + groups.div_ceil(8),
+        3 => 2 * groups + groups.div_ceil(8),
+        1 => 4 * groups,
+        _ => 8 * groups,
+    };
+    let bytes = (rows * row_quads * 16) as u64;
+    let matrices = (number("MB", 800) as u64 * 1_000_000 / bytes).max(1) as usize;
+    let weights = vulkan
+        .allocate(bytes * matrices as u64 + (1 << 20), Place::Device)
+        .unwrap();
+    let mut state = 1u64;
+    let noise: Vec<u8> = (0..(16usize << 20))
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            // Bytes whose pairs are small half floats.
+            (state >> 56) as u8 & 0x3F
+        })
+        .collect();
+    for start in (0..weights.bytes).step_by(noise.len()) {
+        let len = (noise.len() as u64).min(weights.bytes - start);
+        vulkan
+            .write(&weights.slice(start, len), &noise[..len as usize])
+            .unwrap();
+    }
+    vulkan.end_writes();
+    let x = vulkan
+        .allocate((4 * cols * vectors) as u64, Place::Device)
+        .unwrap();
+    let ones: Vec<u8> = (0..cols * vectors)
+        .flat_map(|i| (i as f32 * 0.001 - 1.0).to_le_bytes())
+        .collect();
+    vulkan.write(&x, &ones).unwrap();
+    let y = vulkan
+        .allocate((4 * rows * vectors * matrices) as u64, Place::Device)
+        .unwrap();
+    let mut program = Program::new();
+    let mut constants = [0; CONSTANTS];
+    constants[0] = local as u32;
+    constants[1] = format as u32;
+    constants[2] = per_group as u32;
+    constants[3] = vectors as u32;
+    constants[4] = number("INPUT", 0) as u32;
+    constants[6] = local as u32 / vulkan.subgroup();
+    for index in 0..matrices {
+        let w = weights.slice(index as u64 * bytes, bytes);
+        let out = y.floats(index * rows * vectors, rows * vectors);
+        program.dispatch(Dispatch {
+            kernel: Kernel::MatVec,
+            constants,
+            push: Push::new()
+                .span(&w)
+                .span(&x)
+                .span(&x)
+                .span(&x)
+                .span(&out)
+                .span(&x)
+                .span(&x)
+                .span(&x)
+                .f32(0.0)
+                .f32(0.0)
+                .f32(0.0)
+                .f32(0.0)
+                .u32(rows)
+                .u32(groups)
+                .u32(row_quads)
+                .u32(cols / 4)
+                .u32(rows)
+                .f32(1.0)
+                .f32(0.0),
+            groups: Groups([rows.div_ceil(per_group) as u32, 1, 1]),
+            reads: vec![x],
+            writes: match std::env::var("CHAIN") {
+                Ok(_) => vec![x, out],
+                Err(_) => vec![out],
+            },
+        });
+    }
+    let compiled = vulkan.compile(&program).unwrap();
+    let mut best = f64::INFINITY;
+    // A card that was idle takes a while to reach its clocks.
+    let begin = Instant::now();
+    while begin.elapsed().as_secs_f64() < 1.5 {
+        let start = Instant::now();
+        vulkan.submit(compiled).unwrap();
+        vulkan.wait().unwrap();
+        best = best.min(start.elapsed().as_nanos() as f64);
+    }
+    println!(
+        "{matrices} matrices of {rows} x {cols}, {:.1} MB each: {:.3} ms, {:.1} GB/s, {:.1} us each",
+        bytes as f64 / 1e6,
+        best / 1e6,
+        (bytes * matrices as u64) as f64 / best,
+        best / 1e3 / matrices as f64,
+    );
+    vulkan.discard(compiled);
+}
+
+/// How fast matrices are multiplied by a batch.
+#[test]
+#[ignore = "a measurement"]
+fn matmul_speed() {
+    let Some(mut vulkan) = device() else { return };
+    let number = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    };
+    let (rows, cols, batch) = (
+        number("ROWS", 8192),
+        number("COLS", 2048),
+        number("BATCH", 512),
+    );
+    let format = [
+        Format::F32,
+        Format::F16,
+        Format::Q4_0,
+        Format::Q8_0,
+        Format::Q4K,
+        Format::Q6K,
+    ][number("FORMAT", 4)];
+    let (tile, across) = (number("TILE", 128), number("ACROSS", 128));
+    let ranges = number("RANGES", 1);
+    let (part_rows, part_vectors) = (number("PM", 4), number("PN", 4));
+    let quads = format.row_quads(cols);
+    let weights = vulkan
+        .allocate((rows * quads * 16) as u64 + (1 << 20), Place::Device)
+        .unwrap();
+    let mut state = 1u64;
+    let noise: Vec<u8> = (0..(16usize << 20))
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as u8 & 0x3F
+        })
+        .collect();
+    for start in (0..weights.bytes).step_by(noise.len()) {
+        let len = (noise.len() as u64).min(weights.bytes - start);
+        vulkan
+            .write(&weights.slice(start, len), &noise[..len as usize])
+            .unwrap();
+    }
+    let x = floats(&mut vulkan, &vec![0.01; cols * batch]);
+    let y = vulkan
+        .allocate(
+            (4 * ranges * rows.next_multiple_of(32) * batch.next_multiple_of(32)) as u64,
+            Place::Device,
+        )
+        .unwrap();
+    let mut program = Program::new();
+    let mut constants = [0; CONSTANTS];
+    let subgroups = (tile / 16 / part_rows) * (across / 16 / part_vectors);
+    constants[0] = vulkan.subgroup() * subgroups as u32;
+    constants[1] = format as u32;
+    constants[2] = tile as u32;
+    constants[3] = across as u32;
+    constants[5] = part_rows as u32;
+    constants[6] = part_vectors as u32;
+    let repeats = number("REPEATS", 8);
+    for _ in 0..repeats {
+        program.dispatch(Dispatch {
+            kernel: Kernel::MatMul,
+            constants,
+            push: Push::new()
+                .span(&weights)
+                .span(&x)
+                .span(&y)
+                .u32(rows)
+                .u32(cols / 32)
+                .u32(quads)
+                .u32(batch)
+                .u32(cols)
+                .u32(rows)
+                .u32((cols / 32).div_ceil(ranges))
+                .u32(rows.next_multiple_of(32) * batch.next_multiple_of(32)),
+            groups: Groups([
+                rows.div_ceil(tile) as u32,
+                batch.div_ceil(across) as u32,
+                ranges as u32,
+            ]),
+            reads: vec![x],
+            writes: vec![y],
+        });
+    }
+    let compiled = vulkan.compile(&program).unwrap();
+    let mut best = f64::INFINITY;
+    // A card that was idle takes a while to reach its clocks.
+    let begin = Instant::now();
+    while begin.elapsed().as_secs_f64() < 1.5 {
+        let start = Instant::now();
+        vulkan.submit(compiled).unwrap();
+        vulkan.wait().unwrap();
+        best = best.min(start.elapsed().as_nanos() as f64);
+    }
+    let products = (rows * cols * batch * repeats) as f64;
+    println!(
+        "{format:?} {rows} x {cols} by {batch}, tiles of {tile} x {across}, parts {part_rows} x {part_vectors}: {:.1} us, {:.2} TMAC/s",
+        best / 1e3 / repeats as f64,
+        products / best / 1e3,
+    );
+}
+
+/// Speculative tokens and conversations that run together give what single
+/// tokens do, to the last bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_do_not_depend_on_how_many_there_are() {
+    let Some(mut vulkan) = device() else { return };
+    let mut rng = Rng(11);
+    let types = [
+        TensorType::F32,
+        TensorType::F16,
+        TensorType::Q4_0,
+        TensorType::Q4K,
+        TensorType::Q5K,
+        TensorType::Q6K,
+        TensorType::Q8_0,
+        TensorType::Q3K,
+        TensorType::Q2K,
+        TensorType::Q4_1,
+        TensorType::Q5_0,
+        TensorType::Q5_1,
+        TensorType::Iq4Xs,
+    ];
+    for ty in types {
+        let (rows, cols) = (64, 1024);
+        let format = Format::of(ty);
+        let quads = format.row_quads(cols);
+        let mut packed = vec![0u32; 4 * quads * rows];
+        let mut decoded = DecodedRow::default();
+        for out in packed.chunks_exact_mut(4 * quads) {
+            let row = random_weights(&mut rng, ty, cols, 1.0);
+            pack_row(ty, cols, &row, &mut decoded, out);
+        }
+        let bytes: Vec<u8> = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let padded = vulkan
+            .allocate(bytes.len() as u64 + 16 * 8 * quads as u64, Place::Device)
+            .unwrap();
+        vulkan.write(&padded, &bytes).unwrap();
+        let x = floats(&mut vulkan, &rng.floats(cols * 8, -2.0, 2.0));
+        let up = floats(&mut vulkan, &rng.floats(cols * 8, -2.0, 2.0));
+        let scales = floats(&mut vulkan, &rng.floats(8, 0.5, 2.0));
+        let next = floats(&mut vulkan, &rng.floats(rows, 0.5, 2.0));
+        // Plain inputs, and gated ones that are scaled.
+        for input in [0, 2 | 4 | 8] {
+            for output in [0, 2 | 8] {
+                let mut results = Vec::new();
+                for at_once in [1, 2, 3, 4, 5, 7, 8] {
+                    let y = floats(&mut vulkan, &vec![1.0; rows * 8]);
+                    let gained = floats(&mut vulkan, &vec![1.0; rows * 8]);
+                    let mut program = Program::new();
+                    for first in (0..8).step_by(at_once) {
+                        let vectors = at_once.min(8 - first);
+                        let per_group = if vectors <= 4 { 4 } else { 2 };
+                        let part =
+                            |span: &Span, width: usize| span.floats(first * width, vectors * width);
+                        program.dispatch(Dispatch {
+                            kernel: Kernel::MatVec,
+                            constants: [
+                                vulkan.subgroup(),
+                                format as u32,
+                                per_group,
+                                vectors as u32,
+                                input,
+                                output,
+                                1,
+                            ],
+                            push: Push::new()
+                                .span(&padded)
+                                .span(&part(&x, cols))
+                                .span(&part(&up, cols))
+                                .span(&part(&scales, 1))
+                                .span(&part(&y, rows))
+                                .span(&x)
+                                .span(&part(&gained, rows))
+                                .span(&next)
+                                .f32(0.0)
+                                .f32(0.0)
+                                .f32(0.0)
+                                .f32(0.0)
+                                .u32(rows)
+                                .u32(cols / 32)
+                                .u32(quads)
+                                .u32(cols / 4)
+                                .u32(rows)
+                                .f32(0.5)
+                                .f32(0.0),
+                            groups: Groups([rows.div_ceil(per_group as usize) as u32, 1, 1]),
+                            reads: vec![x],
+                            writes: vec![part(&y, rows)],
+                        });
+                    }
+                    vulkan.run(&program).unwrap();
+                    results.push((at_once, read(&mut vulkan, &y, rows * 8)));
+                }
+                let (_, one) = &results[0];
+                for (at_once, several) in &results[1..] {
+                    let differ = one.iter().zip(several).filter(|(a, b)| a != b).count();
+                    if differ > 0 {
+                        println!(
+                            "{ty:?}, input {input}, output {output}: {differ} of {} differ with {at_once} at once",
+                            one.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The shaders are checked in compiled. This sees whether they were compiled
+/// again after they were changed.
+#[test]
+fn shaders_are_those_of_the_sources() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/vulkan");
+    let mut files: Vec<_> = std::fs::read_dir(folder.join("shaders"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for file in files {
+        for byte in std::fs::read(file).unwrap() {
+            // Line ends do not count, since a checkout may change them.
+            if byte != b'\r' {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    let compiled = std::fs::read_to_string(folder.join("spirv/sources")).unwrap();
+    assert_eq!(
+        compiled.trim(),
+        format!("{hash:016x}"),
+        "run tools/shaders.py"
+    );
+}

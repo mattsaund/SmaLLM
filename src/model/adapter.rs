@@ -1,10 +1,15 @@
 //! LoRA adapters and control vectors: small files that change what a model
 //! does, beside its own.
 //!
-//! An adapter holds what training changed in the weight matrices. It adds the product of two narrow matrices to a weight matrix, so
-//! that `y = W x` becomes `y = W x + scale * B (A x)`. A has a few rows, its
-//! rank, and B as many columns. The weights stay as they are in the model's
-//! file, and the matrices of the adapter are read in place as well.
+//! An adapter holds what training changed in the weight matrices. It adds
+//! the product of two narrow matrices to a weight matrix, so that `y = W x`
+//! becomes `y = W x + scale * B (A x)`. A has a few rows, its rank, and B as
+//! many columns. The weights stay as they are in the model's file, and the
+//! matrices of the adapter are read in place as well.
+//!
+//! Token embeddings are looked up, not multiplied by. There A has a row for
+//! every token, as long as the rank, and B turns the token's row into what is
+//! added to its embedding (jina-embeddings-v3).
 //!
 //! A control vector holds a direction for each block, which is added to the
 //! block's output at every token.
@@ -19,6 +24,7 @@ use crate::kernels::{Kernels, RowDot};
 use crate::tensor::quant::dequantize_row;
 use crate::tensor::{Family, TensorType};
 
+use super::encoder::ENCODERS;
 use super::weights::Matrix;
 
 /// The widest adapter there is room for while it is applied.
@@ -29,12 +35,18 @@ const MAX_RANK: usize = 512;
 /// instead.
 const ELSEWHERE: [&str; 4] = ["_embd.", "attn_kv_b.", "attn_k_b.", "attn_v_b."];
 
+/// The embeddings of the tokens, which an encoder's adapter may change. A
+/// decoder's are often its output matrix as well.
+const TOKENS: &str = "token_embd.weight";
+
 /// The adapters and control vectors of a model.
 #[derive(Default)]
 pub struct Adapters {
     /// The adapters, by where the matrix they change starts in the model's
     /// file.
     deltas: HashMap<usize, Vec<Delta>>,
+    /// The adapters of the token embeddings.
+    tokens: Vec<Delta>,
     /// By block, what is added to its output. Empty for nothing.
     directions: Vec<Vec<f32>>,
     /// What each file was read with, for telling saved contexts apart.
@@ -106,6 +118,19 @@ impl Narrow {
     }
 }
 
+impl Narrow {
+    /// Row `row` of the matrix.
+    fn row(&self, file: &Gguf, row: usize, out: &mut [f32]) {
+        if !self.floats.is_empty() {
+            out.copy_from_slice(&self.floats[row * self.cols..(row + 1) * self.cols]);
+            return;
+        }
+        let start = self.offset + row * self.row_bytes;
+        let data = &file.mapping().as_slice()[start..start + self.row_bytes];
+        dequantize_row(self.ty, data, out);
+    }
+}
+
 impl Delta {
     /// Elements of the product between the two matrices.
     pub fn rank(&self) -> usize {
@@ -135,6 +160,18 @@ impl Adapters {
     /// What to add to `matrix`.
     pub(super) fn of(&self, matrix: &Matrix) -> &[Delta] {
         self.deltas.get(&matrix.offset).map_or(&[], |list| list)
+    }
+
+    /// Adds to the embedding of `token` what adapters make of it.
+    pub(super) fn embed(&self, kernels: &Kernels, token: usize, out: &mut [f32]) {
+        for delta in &self.tokens {
+            let mut between = [0.0f32; MAX_RANK];
+            let between = &mut between[..delta.a.cols];
+            delta.a.row(&delta.file, token, between);
+            for (row, value) in out.iter_mut().enumerate() {
+                *value += delta.scale * delta.b.dot(&delta.file, kernels, row, between);
+            }
+        }
     }
 
     /// What to add to every output of block `layer`.
@@ -214,8 +251,9 @@ impl Adapters {
             ));
         }
         let alpha = file.get_f32("adapter.lora.alpha").unwrap_or(0.0);
+        let encoder = ENCODERS.contains(&wanted);
         let file = Arc::new(file);
-        let mut deltas = Vec::new();
+        let (mut deltas, mut tokens) = (Vec::new(), Vec::new());
         for tensor in file.tensors() {
             let Some(name) = tensor.name.strip_suffix(".lora_a") else {
                 // llama.cpp skips changed norms too. The rest is the other
@@ -232,7 +270,9 @@ impl Adapters {
             let other = file
                 .tensor(&format!("{name}.lora_b"))
                 .ok_or_else(|| missing("the adapter has only half of it"))?;
-            if matrix.dims.len() > 2 || ELSEWHERE.iter().any(|part| name.contains(part)) {
+            let looked_up = encoder && name == TOKENS;
+            let elsewhere = ELSEWHERE.iter().any(|part| name.contains(part));
+            if matrix.dims.len() > 2 || elsewhere && !looked_up {
                 return Err(Error::unsupported(format!("an adapter of {name}")));
             }
             let delta = Delta {
@@ -244,23 +284,27 @@ impl Adapters {
                 },
                 file: Arc::clone(&file),
             };
-            let fits = (delta.a.cols, delta.b.rows) == (matrix.cols(), matrix.rows())
-                && delta.rank() == delta.b.cols;
-            if !fits {
+            // The embeddings' matrices lie the other way around.
+            let (rank, sizes) = match looked_up {
+                true => (delta.a.cols, (delta.b.rows, delta.a.rows)),
+                false => (delta.rank(), (delta.a.cols, delta.b.rows)),
+            };
+            if sizes != (matrix.cols(), matrix.rows()) || rank != delta.b.cols {
                 return Err(missing("the adapter has another shape"));
             }
-            if !(1..=MAX_RANK).contains(&delta.rank()) {
-                return Err(Error::unsupported(format!(
-                    "an adapter of rank {}",
-                    delta.rank()
-                )));
+            if !(1..=MAX_RANK).contains(&rank) {
+                return Err(Error::unsupported(format!("an adapter of rank {rank}")));
             }
-            deltas.push((matrix.offset, delta));
+            match looked_up {
+                true => tokens.push(delta),
+                false => deltas.push((matrix.offset, delta)),
+            }
         }
         // Only now, so that a file with a fault changes nothing.
         for (offset, delta) in deltas {
             self.deltas.entry(offset).or_default().push(delta);
         }
+        self.tokens.extend(tokens);
         self.scales.push(scale);
         Ok(())
     }

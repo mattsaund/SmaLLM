@@ -10,69 +10,52 @@ update PARITY.md, and add it to the [CHANGELOG](../CHANGELOG.md), in the
 same commit. Heavy items are planned as optional parts of the build, so the
 default binary stays small.
 
-## Planned for 0.7.0
+## Planned next
 
-Two gaps to close: the missing model architectures, and GPUs and NPUs. The
-leads in speed, memory and size have to hold.
+The leads in speed, memory and size have to hold. These come first:
 
-### Architectures
-
-llama.cpp b12864 knows 183 architectures and SmaLLM runs 95 of them. These
-are the other 88, by their names in GGUF files. One is finished when its
-logits match llama.cpp's on a small random model (`tools/reference/tiny.py`),
-and on the real model where that is small enough to test.
-
-- [ ] Dense decoders made of known parts: `deci`, `domynedge`, `llama-embed`, `minicpm3`, `muse-glimmer`,
-      `pangu-embedded`, `plm` and `talkie`.
-- [ ] Mixtures of experts made of known parts: `arctic`, `beam`, `cohere2moe`, `dbrx`, `exaone-moe`, `flint`, `grok`,
-      `grovemoe`, `kolibri1`, `laguna`, `maion-coder`, `maple`, `mimo2`, `smallthinker` and `step35`.
-- [ ] Experts in a latent space: `muse-spark`, and Nemotron 3 Super, a variant of an architecture that loads.
-- [ ] Decoders with a part of their own: `graniteswitch` (a router picks adapters), `hrm_text` and `nanbeige` (layers
-      that run several times), `k2-horizon` (experts for the values in attention), `limite` (connections across
-      layers), `ricursive` (value residuals) and `zaya1` (convolutions in attention).
-- [ ] Attention biased by distance (ALiBi): `bloom`, `jais`, `mpt`, `refact`, and the 13B Baichuan.
-- [ ] The text side of image models: `chameleon`, `cogvlm`, `deepseek2-ocr`, `hunyuan_vl`, `paddleocr` and
-      `sensenova_u1`. Reading images is an item of its own, under Models.
-- [ ] Encoders: `gemma-embedding2`, `jina-bert-v2` (ALiBi), `jina-bert-v3` (an adapter per task), `nomic-bert-moe`,
-      `t5encoder`, and T5 with its decoder (`t5`).
-- [ ] Decision models, which score the options of a question: `clef` and `vllm-decision2`.
-- [ ] Recurrent models and hybrids: `arwkv7` and `rwkv6qwen2` (RWKV's distillations of Qwen), `metis16`, `minimax-01`,
-      and `plamo2` with its tokenizer.
-- [ ] Delta attention: `bailingmoe3`, `clover_moe`, `kimi-linear`, and with hyper-connections `kimi-k3` and `raon1`.
-- [ ] Sparse attention: `deepseek32`, `dots3note`, `glm-dsa`, `minimax-m3` and `mistral-large4`.
-- [ ] Hyper-connections, most of them with sparse attention: `deepseek4`, `deepseek41`, `glm5-next`, `hy_v4`,
-      `hy_v4_flash`, `kimi-k31`, `qwen4exp` and `xing4_0`. These are the largest to write.
-- [ ] Diffusion models, which fill in a whole answer at once: `dream`, `llada`, `llada-moe` and `rnd1`.
-- [ ] Drafters, with the item on them under Generation: `dflash`, `eagle3` and `gemma4-assistant`.
-- [ ] Speech: `kokoro`, `moshi`, `pockettts`, `qwen3tts`, `tiny-voca`, `wavtokenizer-dec` and `zonos3`. They need sound
-      as input or output to be of use, so they come last.
-- [ ] `clip` and `gptj`, which llama.cpp has no graph for. `clip` files are the image and audio side of other models,
-      and come with image and audio input. GPT-J has nothing to be compared with.
-
-### GPUs and NPUs
-
-- [ ] The numbers to beat, measured first: llama.cpp's Vulkan, CUDA and Metal builds, and Ollama, on the same devices.
-- [ ] Devices in the engine. A device keeps weights and the key/value cache in its own memory, and computes the forward
-      pass or some of its layers. Options choose the device and the number of layers. The C API has a `device` field
-      already. Answers are checked against the CPU's.
-- [ ] A build with GPU support. The Linux programs are static, and a static program cannot load a driver's library
-      (musl answers "Dynamic loading not supported"). The GPU part has to be a program or a library of its own, linked
-      to the system's C library. It needs no crates, and the CPU program keeps its size.
-- [ ] Vulkan compute. It is the one API that reaches AMD, Intel and NVIDIA cards and the ARM GPUs in phones and boards,
-      so one backend covers them. Board GPUs need 32-bit storage fallbacks and small shared-memory tiles, and some (the
-      A733's PowerVR) have less bandwidth than the CPU, so they would not speed up generation.
-- [ ] Metal, for Apple's GPUs.
-- [ ] Several GPUs, and models split between GPUs and the CPU.
+- [ ] Images as input: the vision parts of the models whose text side runs (Qwen-VL, Gemma 3 and 4, Llama 4, Inkling 2
+      and others), in the command line and the server.
+- [ ] Audio as input: the audio encoders of models that listen, and transcription (`/v1/audio/transcriptions`).
+- [ ] Speech as output: the audio side of the speech models, whose text sides run, and `/v1/audio/speech`. The
+      WavTokenizer vocoder is there.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
-      Apple Core ML), so each one is a backend of its own. llama.cpp has Qualcomm's, Intel's and Huawei's. Apple's
-      Neural Engine is the first candidate here. The others wait for hardware to test on, and the A733's NPU cannot
-      run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
+      Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
+      A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
+- [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
+
+### Later, for GPUs
+
+What 0.7.0 left out.
+
+- [ ] Mixtures of experts on GPUs. They run on the CPU today.
+- [ ] Gemma 4 with experts, on the CPU and on GPUs. Such files are refused today.
+- [ ] More kinds of blocks on GPUs: short convolutions (LFM), Mamba and delta nets (Granite 4.0 H, Falcon-H1, Qwen3.5),
+      inputs per layer (Gemma 4, Gemma 3n), latent attention, RWKV, and encoders. What a GPU does not know runs on the
+      CPU.
+- [ ] LoRA adapters and control vectors on GPUs, and draft models that read hidden states of a model there.
+- [ ] Compact formats in their own layouts on GPUs: IQ1 to IQ4, MXFP4, NVFP4 and the ternary ones. They are kept as
+      8-bit integers there today, which takes more memory.
+- [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
+- [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
+- [ ] Vulkan tried on AMD's and Intel's cards and on board GPUs. It was tested on two drivers: NVIDIA's, on two
+      cards, and Mesa's for CPUs.
+- [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
+- [ ] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76.
+
+### Later, for models
+
+- [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
+      residual streams.
+- [ ] `clip` and `gptj`, the two of llama.cpp's 183 names it has no text graph for.
 
 ## Done
 
 - [x] GGUF loading by memory map, with every read bounds-checked
-- [x] Ninety-three architectures, including mixtures of experts, hybrids, the state-space and RWKV families, and
-      Inkling 2 with its loop
+- [x] 181 of llama.cpp's 183 architectures: mixtures of experts, hybrids, the state-space and RWKV families, sparse
+      attention, hyper-connections, diffusion, decision, draft and speech models
+- [x] GPUs: Vulkan and Metal, several at once, and models split between GPUs and the CPU, without a dependency
+- [x] The numbers of llama.cpp's Vulkan, CUDA and Metal builds and of Ollama, on the same GPUs, in PARITY.md
 - [x] Twenty-eight weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
       exactly as in ggml
 - [x] Kernels for AVX2, AVX-VNNI, AVX-512 VNNI, NEON and the ARM dot product extension
@@ -94,7 +77,7 @@ and on the real model where that is small enough to test.
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.6.1
+- [x] Tagged releases, the latest 0.7.0
 
 ## Fixes from board testing
 
@@ -125,8 +108,11 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
 
 ## Hardware
 
-GPUs through Vulkan and Metal, and NPUs, are planned for 0.7.0, at the top of
-this page.
+What is left for GPUs and NPUs is at the top of this page.
+
+- [x] Vulkan compute, and Metal for Apple's GPUs.
+- [x] Several GPUs, and some layers on GPUs (`--device`, `--gpu-layers`, `smallm devices`).
+- [x] A Linux program that uses GPUs, beside the static one, which cannot open a driver.
 
 - [ ] CUDA, where it outperforms Vulkan on NVIDIA's cards.
 - [ ] OpenCL, for the mobile GPUs llama.cpp reaches that way (Qualcomm Adreno).
@@ -137,7 +123,6 @@ this page.
 - [ ] NEON kernels for 32-bit ARM, and vector kernels for RISC-V.
 - [x] NEON kernels for IQ1, IQ2, IQ3, Q1_0, Q2_K and Q3_K, and AVX2 kernels for Q1_0.
 - [ ] NEON kernels for the ternary formats, TQ1_0 and TQ2_0.
-- [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
 - [x] `--cpus`, to run on a chosen set of CPUs (one cluster) without `taskset`, as llama.cpp's `--cpu-range` does.
       Linux and Android.
 - [x] `--mlock`, opt-in, to keep the weights resident on boards with slow storage. On an SD card, pages dropped
@@ -147,7 +132,7 @@ this page.
 
 ## Models
 
-The missing architectures are planned for 0.7.0, at the top of this page.
+- [x] Every architecture that llama.cpp b12870 has a graph for, each compared with it on a small random model.
 
 - [x] Mixture-of-experts models: Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite MoE and LFM2-MoE.
 - [x] Hybrids of attention and short convolutions: LFM2, LFM2.5 and LFM3.
@@ -176,8 +161,6 @@ The missing architectures are planned for 0.7.0, at the top of this page.
       decoder with `--pooling mean`, `cls` or `last`.
 - [x] More encoders: ModernBERT with its rerankers, EuroBERT and NeoBERT. ModernBERT's tokens and embeddings match
       llama.cpp b12711's on modernbert-embed-base and gte-reranker-modernbert-base.
-- [ ] Images and audio as input.
-- [ ] Text to speech models (OuteTTS, Qwen3-TTS).
 - [x] LoRA adapters (`--lora file.gguf:scale`), read in place. The logits of five architectures with a random adapter
       match llama.cpp b12711's (`tools/reference/tiny.py`).
 - [ ] Adapters of embeddings and of stacked experts, adapters that a sequence of tokens turns on (aLoRA), and scales
@@ -216,7 +199,9 @@ The missing architectures are planned for 0.7.0, at the top of this page.
       times, and prose no slower (i7-14700K, 8 threads).
 - [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
       measured while generating, so it should stop where it does not pay.
-- [ ] EAGLE3 and multi-token prediction heads as drafters.
+- [x] EAGLE-3, DFlash and Gemma 4's assistant as draft models (`--model-draft`). Checked on small random models, no real
+      file was tried.
+- [ ] Multi-token prediction heads as drafters.
 - [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
       instead of 3.8.

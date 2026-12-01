@@ -2,6 +2,8 @@
 
 pub mod bench;
 pub mod config;
+pub mod devices;
+pub mod diffuse;
 pub mod embed;
 pub mod info;
 pub mod perplexity;
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::{Format, Template, Thinking};
 use smallm::generate::{Finish, Overflow, Stats};
+use smallm::gpu::DeviceChoice;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
@@ -26,8 +29,15 @@ use smallm::{Model, SamplerConfig, Session, SessionConfig};
 use crate::args::{Args, Spec, switch, value};
 use crate::models;
 
+/// An option of every command that runs a model.
+pub const LORA: Spec = value(
+    "lora",
+    None,
+    "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again",
+);
+
 /// Options of every command that runs a model.
-pub const SESSION_SPECS: [Spec; 9] = [
+pub const SESSION_SPECS: [Spec; 11] = [
     value(
         "threads",
         Some('t'),
@@ -46,12 +56,23 @@ pub const SESSION_SPECS: [Spec; 9] = [
     value(
         "batch",
         Some('b'),
-        "Prompt tokens evaluated together (default: 64, or 128 for models with experts)",
+        "Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)",
     ),
     value(
         "cache-type",
         None,
         "What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)",
+    ),
+    value(
+        "device",
+        None,
+        "Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or \
+         1,2. auto takes the graphics cards, if the model runs on them (default: auto)",
+    ),
+    value(
+        "gpu-layers",
+        None,
+        "Layers that run on the GPU, counted from the model's end (default: as many as fit)",
     ),
     value(
         "cpus",
@@ -65,11 +86,7 @@ pub const SESSION_SPECS: [Spec; 9] = [
         "Read the whole model into memory at load and keep it there, for slow storage. \
          Needs a locked-memory limit (ulimit -l) as large as the file",
     ),
-    value(
-        "lora",
-        None,
-        "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again",
-    ),
+    LORA,
     value(
         "control-vector",
         None,
@@ -144,7 +161,8 @@ pub fn add_drafter(session: &mut Session, args: &Args) -> Result<(), String> {
         n_ctx: session.n_ctx(),
         ..session_config(args)?
     };
-    let drafter = Session::new(Arc::new(model), config).map_err(|error| error.to_string())?;
+    let drafter =
+        Session::for_drafting(Arc::new(model), config).map_err(|error| error.to_string())?;
     session
         .set_drafter(drafter)
         .map_err(|error| format!("--model-draft: {error}"))
@@ -444,6 +462,29 @@ pub fn load_model(name: &str, args: &Args) -> Result<Loaded, String> {
     })
 }
 
+/// Refuses the text side of a speech model, where a model is to answer in
+/// words.
+pub fn refuse_speech(model: &Model) -> Result<(), String> {
+    match model.is_speech() {
+        false => Ok(()),
+        true => Err(format!(
+            "this is the text side of a speech model ({}). Its audio side is in a file of its \
+             own, which SmaLLM does not run",
+            model.config().arch
+        )),
+    }
+}
+
+/// What computes, for status lines: "8 threads, avx2 kernels", and before that
+/// the GPUs.
+pub fn engine(session: &Session) -> String {
+    let cpu = format!("{}, {} kernels", thread_counts(session), session.kernels());
+    match places(session) {
+        Some(places) => format!("{places}, {cpu}"),
+        None => cpu,
+    }
+}
+
 /// The thread counts of a session, for status lines: "8 threads" or
 /// "8 threads, 20 for prompts".
 pub fn thread_counts(session: &smallm::Session) -> String {
@@ -456,6 +497,42 @@ pub fn thread_counts(session: &smallm::Session) -> String {
     } else {
         format!("{threads}, {} for prompts", session.batch_threads())
     }
+}
+
+/// Where a session runs, for status lines: "all 16 layers on NVIDIA GeForce
+/// RTX 3060", or `None` for the CPU.
+pub fn places(session: &Session) -> Option<String> {
+    let count = session.model().config().n_layer;
+    let places = session.places();
+    let place = |(name, layers): &(String, std::ops::Range<usize>)| match layers.len() {
+        all if all == count => format!("all {count} layers on {name}"),
+        some => format!("{some} of {count} layers on {name}"),
+    };
+    let places: Vec<String> = places.iter().map(place).collect();
+    (!places.is_empty()).then(|| places.join(", "))
+}
+
+/// Reads `--device`.
+fn device_option(args: &Args) -> Result<DeviceChoice, String> {
+    let numbers = match args.get("device") {
+        None | Some("auto") => return Ok(DeviceChoice::Auto),
+        Some("cpu") => return Ok(DeviceChoice::Cpu),
+        Some(numbers) => numbers,
+    };
+    let devices = smallm::gpu::devices();
+    let mut chosen = Vec::new();
+    for number in numbers.split(',') {
+        let index = number
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1));
+        let device = index.and_then(|index| devices.get(index));
+        chosen.push(device.cloned().ok_or_else(|| {
+            format!("--device: there is no GPU '{number}'. 'smallm devices' lists them")
+        })?);
+    }
+    Ok(DeviceChoice::Devices(chosen))
 }
 
 /// Reads the session options.
@@ -471,6 +548,8 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
             Some(name) => CacheType::from_name(name)
                 .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, f32"))?,
         },
+        device: device_option(args)?,
+        gpu_layers: args.number("gpu-layers")?,
     })
 }
 

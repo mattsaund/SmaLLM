@@ -86,7 +86,7 @@ impl Pool {
                 .collect();
             let contexts = free
                 .iter()
-                .map(|&(index, session, used)| (index, session.tokens(), used));
+                .map(|&(index, session, used)| (index, read(session), used));
             if let Some(index) = choose(contexts, prompt, self.spread) {
                 let mut taken = self.give(&mut slots, index);
                 go_on(&mut slots, index, &mut taken, prompt);
@@ -175,6 +175,15 @@ fn go_on(slots: &mut [Slot], index: usize, taken: &mut Taken<'_>, prompt: &[u32]
     match kept {
         Some(kept) if kept >= SHARED => own.iter_mut().for_each(|start| start.truncate(kept)),
         _ => *own = None,
+    }
+}
+
+/// What a context has read of prompts: what it holds, or what an encoder
+/// read for it.
+fn read(session: &Session) -> &[u32] {
+    match session.encoded() {
+        [] => session.tokens(),
+        encoded => encoded,
     }
 }
 

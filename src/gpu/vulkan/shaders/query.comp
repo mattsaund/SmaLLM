@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+
+layout(local_size_x = 128) in;
+
+#include "heads.glsl"
+
+// Makes the queries of a batch for `attend_many.comp`: normalized, rotated and
+// scaled, a head after another, each as tiles. A workgroup does one head of
+// one row.
+
+void main() {
+    uint batch_row = gl_WorkGroupID.y;
+    uint index = first_row + batch_row;
+    uint head = gl_WorkGroupID.x;
+    uint gain_at = has(ROW_NORM) || has(OWN_GAINS) ? head * DIM : 0;
+    bool gained = has(ROW_NORM) || has(HEAD_NORM);
+    Element query[ROUNDS];
+    vec2 turn[ROUNDS];
+    float squares = 0.0;
+    [[unroll]] for (uint n = 0; n < ROUNDS; n++) {
+        uint j = gl_LocalInvocationIndex + n * WIDTH;
+        query[n] = Element(0.0, 0.0, 1.0, 1.0);
+        turn[n] = vec2(1.0, 0.0);
+        if (j < DIM) {
+            uint other = j < ROPE ? partner(j) : j;
+            query[n].value = projected(q, batch_row, q_stride, head * DIM + j, 1.0);
+            query[n].other = projected(q, batch_row, q_stride, head * DIM + other, 1.0);
+            if (gained) {
+                query[n].gain = q_gain.at[gain_at + j];
+                query[n].other_gain = q_gain.at[gain_at + other];
+            }
+            if (j < ROPE) {
+                turn[n] = angle(index * ROPE, j);
+            }
+            float counted = query[n].value;
+            if (has(NORM_AFTER)) {
+                counted = rotated(j, query[n].value, query[n].other, turn[n]);
+            }
+            squares += counted * counted;
+        }
+    }
+    float norm = 1.0;
+    if (has(HEAD_NORM)) {
+        norm = inversesqrt(workgroup_add(squares) / float(DIM) + eps);
+    }
+    if (has(ROW_NORM)) {
+        norm = rare.q_scales.at[batch_row];
+    }
+    float factor = attention_scale;
+    if (has(TEMPERATURE)) {
+        factor *= rows.at[index].temperature;
+    }
+    [[unroll]] for (uint n = 0; n < ROUNDS; n++) {
+        uint j = gl_LocalInvocationIndex + n * WIDTH;
+        if (j < DIM) {
+            float made = turned(j, query[n], norm, turn[n]);
+            if (has(HEAD_NORM) && has(NORM_AFTER)) {
+                made *= norm * query[n].gain;
+            }
+            new_key[j] = made * factor;
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < ROW_QUADS) {
+        uint quad = gl_LocalInvocationIndex;
+        uint at = query_quads(head, batch_row) + (quad / 2) * 32 + (batch_row % 16) * 2 + quad % 2;
+        ChunkOut(result).at[at] = packed_key(quad);
+    }
+}

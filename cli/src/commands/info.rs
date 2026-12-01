@@ -2,7 +2,7 @@
 
 use smallm::chat::Template;
 use smallm::gguf::{Value, ValueType};
-use smallm::model::{LayerSpec, Mixer};
+use smallm::model::{DeltaKind, LayerSpec, Mixer, Passes};
 use smallm::tokenizer::Kind;
 
 use super::{describe, human_count, load_model, main_weight_type};
@@ -47,6 +47,23 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     row("file size", human_bytes(model.file_size() as u64));
     row("weights", main_weight_type(model).to_string());
     row("layers", config.n_layer.to_string());
+    if let Some(t5) = &model.weights().extras.t5 {
+        let layers = t5.encoder.n_layer();
+        row("encoder", format!("{layers} layers that read the prompt"));
+    }
+    if model.is_decision() {
+        row("head", "scores the options of questions".to_string());
+    }
+    if model.is_speech() {
+        row("speech", "the text side of a speech model".to_string());
+    }
+    if let Some(diffusion) = &config.diffusion {
+        let how = match diffusion.blocks {
+            true => "in blocks",
+            false => "as a whole",
+        };
+        row("diffusion", format!("fills in an answer {how}"));
+    }
     let dense = config
         .layers
         .iter()
@@ -78,16 +95,20 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let heads = spread(attention.iter().map(|layer| layer.n_head));
         let widths = spread(attention.iter().map(|layer| layer.head_dim));
         let kv_heads = spread(attention.iter().map(|layer| layer.n_head_kv));
-        let shape = match &config.mla {
-            // Latent attention caches a latent and one rotary key per
+        let shape = match &attention[0].mla {
+            // Latent attention caches a latent and one shared key per
             // position, which every head's key and value come from.
             Some(mla) => {
-                let rotary = spread(attention.iter().map(|layer| layer.rope_dims));
+                let kind = match attention[0].rope_dims {
+                    0 => "shared",
+                    _ => "rotary",
+                };
                 format!(
-                    "{heads} heads, keys of {} and values of {}, from a latent of {} and a rotary key of {rotary}",
-                    mla.nope_dims + attention[0].rope_dims,
+                    "{heads} heads, keys of {} and values of {}, from a latent of {} and a {kind} key of {}",
+                    mla.key_dims(),
                     mla.value_dims,
-                    mla.kv_rank
+                    mla.kv_rank,
+                    mla.shared_dims
                 )
             }
             None => format!("{heads} heads of {widths}, {kv_heads} key/value heads"),
@@ -106,9 +127,13 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         _ => None,
     });
     if let Some(shape) = delta.clone().next() {
+        let kind = match shape.kind {
+            DeltaKind::Gated => "gated delta net",
+            DeltaKind::Kimi { .. } => "delta attention",
+        };
         row(
             "blocks",
-            format!("{n_attention} attention, {} gated delta net", delta.count()),
+            format!("{n_attention} attention, {} {kind}", delta.count()),
         );
         row(
             "state",
@@ -138,6 +163,24 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
                 ssm.inner,
                 ssm.heads(),
                 ssm.state
+            ),
+        );
+    }
+    let lightning = config.layers.iter().filter_map(|layer| match layer.mixer {
+        Mixer::Lightning(shape) => Some(shape),
+        _ => None,
+    });
+    if let Some(shape) = lightning.clone().next() {
+        let count = lightning.count();
+        row(
+            "blocks",
+            format!("{n_attention} attention, {count} lightning attention"),
+        );
+        row(
+            "state",
+            format!(
+                "{} heads of {} by {} floats",
+                shape.heads, shape.width, shape.width
             ),
         );
     }
@@ -183,6 +226,26 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             ),
         );
     }
+    match config.passes {
+        Some(Passes::Repeated { blocks, .. }) => row(
+            "loop",
+            format!("{blocks} blocks run {} times", config.n_layer / blocks),
+        ),
+        Some(Passes::Hierarchy { blocks, cycles }) => row(
+            "loop",
+            format!("two stacks of {blocks} blocks, one run {cycles} times per run of the other"),
+        ),
+        None => {}
+    }
+    if let Some(switch) = &config.switch {
+        row(
+            "adapters",
+            format!(
+                "{} of rank {}, switched by tokens",
+                switch.adapters, switch.rank
+            ),
+        );
+    }
     let sharing = attention
         .iter()
         .filter(|layer| layer.kv_source.is_some())
@@ -203,6 +266,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         Kind::WordPiece => "WordPiece".to_string(),
         Kind::Unigram => "Unigram".to_string(),
         Kind::Rwkv => "RWKV World".to_string(),
+        Kind::Plamo => "PLaMo".to_string(),
     };
     row(
         "tokenizer",

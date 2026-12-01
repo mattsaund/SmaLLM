@@ -417,22 +417,15 @@ pub fn run_tokens_with(
     options: &Options,
     mut on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> Result<Stats> {
-    // The draft model's session is out of the way while it guesses for this
-    // one.
-    let mut drafter = session.take_drafter();
-    let draft = drafter.as_deref_mut();
-    let result = run_drafted(session, draft, prompt, options, &mut on_piece);
-    session.put_drafter(drafter);
+    let result = run_loop(session, prompt, options, &mut on_piece);
     // Sessions that share what runs the model need not wait for this one.
     session.rest();
     result
 }
 
-/// [`run_tokens_with`], with guesses from a draft model when there is one.
-/// The loop is compiled once, whatever the callback.
-fn run_drafted(
+/// [`run_tokens_with`], compiled once, whatever the callback.
+fn run_loop(
     session: &mut Session,
-    mut drafter: Option<&mut Session>,
     prompt: &[u32],
     options: &Options,
     on_piece: &mut dyn FnMut(Piece<'_>) -> bool,
@@ -446,21 +439,27 @@ fn run_drafted(
         .grammar
         .as_ref()
         .map(|grammar| Rail::new(Arc::clone(grammar), model.token_bytes()));
-    let keep = options.keep.unwrap_or(prompt.len());
+    let mut keep = options.keep.unwrap_or(prompt.len());
     let mut dropped = 0;
 
     // A prompt too long for the window loses its oldest tokens after the
-    // kept start, leaving a quarter of the window for the answer.
+    // kept start, leaving a quarter of the window for the answer. One that an
+    // encoder reads does not share the window with the answer.
     let n_ctx = session.n_ctx();
+    let decoder_start = model.decoder_start();
+    let reserve = match decoder_start {
+        Some(_) => 0,
+        None => n_ctx / 4,
+    };
     let cut: Vec<u32>;
-    let prompt = if prompt.len() + n_ctx / 4 > n_ctx && options.overflow != Overflow::Stop {
+    let prompt = if prompt.len() + reserve > n_ctx && options.overflow != Overflow::Stop {
         let head = match options.overflow {
             Overflow::Middle => keep.min(n_ctx / 2),
             _ => {
                 usize::from(tokenizer.bos().is_some() && prompt.first().copied() == tokenizer.bos())
             }
         };
-        let tail = (n_ctx - n_ctx / 4).saturating_sub(head).max(1);
+        let tail = (n_ctx - reserve).saturating_sub(head).max(1);
         dropped = prompt.len() - head - tail;
         cut = [&prompt[..head], &prompt[prompt.len() - tail..]].concat();
         &cut[..]
@@ -468,17 +467,37 @@ fn run_drafted(
         prompt
     };
 
+    // An encoder reads the prompt, unless it was the last one it read. The
+    // answer starts from a token that stands for none of it.
+    let start = Instant::now();
+    let prompt_tokens = prompt.len();
+    let mut encoded = None;
+    let first;
+    let prompt = match decoder_start {
+        None => prompt,
+        Some(token) => {
+            let same = session.encoded() == prompt;
+            if !same {
+                session.encode(prompt)?;
+            }
+            encoded = Some(if same { prompt.len() } else { 0 });
+            keep = options.keep.unwrap_or(1);
+            first = [token];
+            &first[..]
+        }
+    };
+
     // Keep the part of the context the prompt shares with it. The last
     // prompt token is always evaluated, to get fresh logits.
-    let start = Instant::now();
     let shared = session
         .tokens()
         .iter()
         .zip(prompt)
         .take_while(|(have, want)| have == want)
         .count();
-    let reused = shared.min(prompt.len() - 1);
-    session.truncate(reused);
+    session.truncate(shared.min(prompt.len() - 1));
+    // Where embeddings cannot be read again, less of it is left.
+    let reused = session.tokens().len();
     session.start_prompt();
     session.eval(&prompt[reused..])?;
     session.start_answer();
@@ -567,17 +586,13 @@ fn run_drafted(
                 source = Source::Forced;
             }
             if guesses.is_empty() && room > 0 {
-                let context = session.tokens();
-                match &mut drafter {
-                    Some(drafter) => {
-                        let limit = guesser.worth(Source::Draft, room);
-                        guess::draft(drafter, context, token, limit, &mut guesses);
-                        source = Source::Draft;
-                    }
-                    None => {
-                        let found = guess::look_up(context, token, room, &mut guesses);
-                        source = found.unwrap_or(source);
-                    }
+                if session.has_drafter() {
+                    let limit = guesser.worth(Source::Draft, room);
+                    guess::draft(session, token, limit, &mut guesses);
+                    source = Source::Draft;
+                } else {
+                    let found = guess::look_up(session.tokens(), token, room, &mut guesses);
+                    source = found.unwrap_or(source);
                 }
             }
             if source != Source::Draft {
@@ -742,8 +757,8 @@ fn run_drafted(
     }
 
     Ok(Stats {
-        prompt_tokens: prompt.len(),
-        reused_tokens: reused,
+        prompt_tokens,
+        reused_tokens: encoded.unwrap_or(reused),
         prompt_time,
         generated_tokens: generated,
         generate_time: start.elapsed(),

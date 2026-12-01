@@ -28,7 +28,7 @@
 
 use std::time::Duration;
 
-use crate::model::Session;
+use crate::model::{NO_TOKEN, Session};
 use crate::sampler::argmax;
 
 /// Tokens at the end of the context that must have occurred before, in the
@@ -213,50 +213,26 @@ pub(super) fn look_up(
             Some(guessed) => out[first + guessed],
             None => at(position),
         };
+        // What is no token cannot be evaluated again.
+        if token == NO_TOKEN {
+            break;
+        }
         out.push(token);
     }
     Some(Source::of_match(best.0))
 }
 
-/// Guesses up to `limit` tokens after `context` and `next` with a draft
-/// model, as long as it finds them likely.
-pub(super) fn draft(
-    drafter: &mut Session,
-    context: &[u32],
-    next: u32,
-    limit: usize,
-    out: &mut Vec<u32>,
-) {
-    // Bring the draft model's context in line.
-    let shared = drafter
-        .tokens()
-        .iter()
-        .zip(context)
-        .take_while(|(a, b)| a == b)
-        .count();
-    drafter.truncate(shared);
-    let mut missing = context[shared..].to_vec();
-    missing.push(next);
-    if drafter.tokens().len() + missing.len() + limit > drafter.n_ctx() {
+/// Guesses up to `limit` tokens after the context of `session` and `next`
+/// with its draft model, as long as that finds them likely.
+pub(super) fn draft(session: &mut Session, next: u32, limit: usize, out: &mut Vec<u32>) {
+    if limit == 0 {
         return;
     }
-    for index in 0..limit {
-        if drafter.eval(&missing).is_err() {
-            return;
-        }
-        let token = argmax(drafter.logits());
-        let likely = crate::generate::Choice::new(drafter.logits(), token, 0);
-        if likely.log_probability < MIN_DRAFT_PROBABILITY.ln() {
-            return;
-        }
-        out.push(token);
-        missing.clear();
-        missing.push(token);
-        // The last guess is not evaluated by the draft model.
-        if index + 1 == limit {
-            return;
-        }
-    }
+    session.draft(next, limit, out, &mut |scores, _| {
+        let best = argmax(scores);
+        let likely = crate::generate::Choice::new(scores, best, 0);
+        (likely.log_probability >= MIN_DRAFT_PROBABILITY.ln()).then_some(best as usize)
+    });
 }
 
 #[cfg(test)]

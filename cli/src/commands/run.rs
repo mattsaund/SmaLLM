@@ -2,7 +2,8 @@
 //!
 //! With a prompt on the command line, in a file or piped in, the model
 //! answers once and the program exits. Without one, it opens a chat that
-//! keeps the conversation in context from turn to turn.
+//! keeps the conversation in context from turn to turn. Diffusion models
+//! only answer once, see `diffuse.rs`.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -13,6 +14,7 @@ use smallm::generate::{self, Options, Stats};
 use smallm::json::Json;
 use smallm::{Model, Session};
 
+use super::diffuse::{self, DIFFUSION_SPECS};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS,
     chat_template, describe, load_model, sampler_config, stats_line,
@@ -64,6 +66,7 @@ fn specs() -> Vec<Spec> {
         .chain(GRAMMAR_SPECS)
         .chain(DRAFT_SPECS)
         .chain(TEMPLATE_SPECS)
+        .chain(DIFFUSION_SPECS)
         .collect()
 }
 
@@ -92,7 +95,17 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let grammar = super::grammar_option(&args)?;
     let loaded = load_model(name, &args)?;
     let model = &loaded.model;
+    super::refuse_speech(model)?;
     let template = chat_template(&args, model)?;
+    if model.is_diffusion() {
+        if verbose {
+            let ms = loaded.load_time.as_secs_f64() * 1e3;
+            eprintln!("{}\nloaded in {ms:.1} ms", describe(model));
+        }
+        term::install_interrupt_handler();
+        let prompt = one_shot_prompt(&args)?;
+        return diffuse::answer(&args, model, template.as_ref(), prompt, report.stats);
+    }
     let mut session =
         Session::new(model.clone(), super::session_config(&args)?).map_err(|e| e.to_string())?;
     super::add_drafter(&mut session, &args)?;
@@ -111,11 +124,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     };
     if verbose {
         eprintln!(
-            "{}\nloaded in {:.1} ms, {}, {} kernels, context {}",
+            "{}\nloaded in {:.1} ms, {}, context {}",
             describe(model),
             loaded.load_time.as_secs_f64() * 1e3,
-            super::thread_counts(&session),
-            session.kernels(),
+            super::engine(&session),
             session.n_ctx()
         );
     }

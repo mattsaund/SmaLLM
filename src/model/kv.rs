@@ -13,7 +13,9 @@
 //! Layers can differ in their number of heads and head width, and a layer
 //! without a cache of its own, such as a convolution block, takes no space.
 //! Values may be narrower than keys, or absent: latent attention reads its
-//! values out of its keys.
+//! values out of its keys. A layer may also keep one row for every few
+//! positions, which is stored once the last of them was read (DeepSeek V4).
+//! What is said of positions here then holds for its rows.
 //!
 //! Keys and values are stored as 16-bit floats by default, which halves the
 //! memory and the reading of a long context. That is the precision
@@ -24,6 +26,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::device::DeviceCache;
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
 use crate::kernels::{Kernels, Q8_GROUP, Rows, from_q8, to_q8};
@@ -270,6 +273,23 @@ struct LayerShape {
     /// Width of one head's value vector. Zero when the layer keeps keys
     /// only.
     value_dim: usize,
+    /// Positions that a row stands for, one in most layers.
+    ratio: usize,
+    /// Keys are rotated before they are rounded to 8-bit integers. Those that
+    /// values are read out of are not.
+    rotated: bool,
+}
+
+impl LayerShape {
+    /// Where the layer's heads are in the list of all.
+    fn heads(&self) -> Range<usize> {
+        self.first..self.first + self.n_heads
+    }
+
+    /// The chunks that hold the rows of `positions` positions.
+    fn chunks(&self, positions: usize) -> usize {
+        (positions / self.ratio).div_ceil(CHUNK_POSITIONS)
+    }
 }
 
 /// Keys and values for every layer, head and position.
@@ -277,9 +297,6 @@ pub struct KvCache {
     layers: Vec<LayerShape>,
     /// One cache per layer and head, layer by layer.
     heads: Vec<HeadCache>,
-    /// Width of each head in `heads`: its keys, then its values.
-    head_dims: Vec<usize>,
-    value_dims: Vec<usize>,
     /// Positions that hold valid data.
     len: usize,
     /// How far back each layer's attention reaches, the current position
@@ -292,6 +309,8 @@ pub struct KvCache {
     ty: CacheType,
     /// Rounds keys and values to 16-bit floats.
     kernels: &'static Kernels,
+    /// What layers that run on a GPU keep. They have no heads here.
+    pub devices: Vec<DeviceCache>,
 }
 
 impl KvCache {
@@ -306,29 +325,51 @@ impl KvCache {
         kernels: &'static Kernels,
     ) -> KvCache {
         let mut layers = Vec::with_capacity(shapes.len());
-        let mut head_dims = Vec::new();
-        let mut value_dims = Vec::new();
+        let mut first = 0;
         for &(n_heads, head_dim, value_dim) in shapes {
             layers.push(LayerShape {
-                first: head_dims.len(),
+                first,
                 n_heads,
                 head_dim,
                 value_dim,
+                ratio: 1,
+                rotated: value_dim > 0,
             });
-            head_dims.extend(std::iter::repeat_n(head_dim, n_heads));
-            value_dims.extend(std::iter::repeat_n(value_dim, n_heads));
+            first += n_heads;
         }
         KvCache {
             layers,
-            heads: head_dims.iter().map(|_| HeadCache::default()).collect(),
-            head_dims,
-            value_dims,
+            heads: (0..first).map(|_| HeadCache::default()).collect(),
             len: 0,
             windows: vec![0; shapes.len()],
             valid: vec![Vec::new(); shapes.len()],
             ty,
             kernels,
+            devices: Vec::new(),
         }
+    }
+
+    /// A cache for a model that reads its whole input as one batch. A layer
+    /// has done with its keys and values before the next one starts, so that
+    /// layers of one shape take turns with the same memory.
+    pub fn for_one_batch(
+        shapes: &[(usize, usize, usize)],
+        ty: CacheType,
+        kernels: &'static Kernels,
+    ) -> KvCache {
+        let mut distinct = Vec::new();
+        let mut places = Vec::with_capacity(shapes.len());
+        for shape in shapes {
+            let place = distinct.iter().position(|other| other == shape);
+            places.push(place.unwrap_or(distinct.len()));
+            if place.is_none() {
+                distinct.push(*shape);
+            }
+        }
+        let mut cache = KvCache::new(&distinct, ty, kernels);
+        cache.layers = places.iter().map(|&place| cache.layers[place]).collect();
+        cache.valid = vec![Vec::new(); shapes.len()];
+        cache.with_windows(vec![0; shapes.len()])
     }
 
     /// Limits how far back each layer's attention reaches: `windows[i]`
@@ -341,6 +382,23 @@ impl KvCache {
         self
     }
 
+    /// Makes each row of layer `i` stand for `ratios[i]` positions.
+    pub fn with_ratios(mut self, ratios: impl IntoIterator<Item = usize>) -> KvCache {
+        for (shape, ratio) in self.layers.iter_mut().zip(ratios) {
+            shape.ratio = ratio.max(1);
+        }
+        self
+    }
+
+    /// Says that these layers keep the keys of indexers. They have no values,
+    /// but none are read out of them either.
+    pub fn with_indexers(mut self, layers: impl IntoIterator<Item = usize>) -> KvCache {
+        for layer in layers {
+            self.layers[layer].rotated = true;
+        }
+        self
+    }
+
     /// Positions that hold valid data.
     pub fn len(&self) -> usize {
         self.len
@@ -348,34 +406,46 @@ impl KvCache {
 
     /// Bytes of memory currently allocated.
     pub fn allocated_bytes(&self) -> usize {
-        self.heads
+        let chunks = self
+            .heads
             .iter()
-            .flat_map(|head| head.keys.iter().chain(&head.values))
-            .map(|chunk| chunk.bytes())
-            .sum()
+            .flat_map(|head| head.keys.iter().chain(&head.values));
+        chunks.map(|chunk| chunk.bytes()).sum()
+    }
+
+    /// Bytes of device memory held.
+    pub fn device_bytes(&self) -> u64 {
+        self.devices.iter().map(DeviceCache::bytes).sum()
+    }
+
+    /// Makes room for positions up to `end` on the GPUs, of which those that
+    /// the cache does not hold yet are about to be written.
+    pub fn reserve_devices(&mut self, end: usize) -> Result<()> {
+        let start = self.len;
+        let mut devices = self.devices.iter_mut();
+        devices.try_for_each(|device| device.reserve(start, end))
     }
 
     /// Makes room for positions `0..positions` in every layer.
     pub fn reserve(&mut self, positions: usize) {
-        let chunks = positions.div_ceil(CHUNK_POSITIONS);
-        let dims = self.head_dims.iter().zip(&self.value_dims);
-        for (head, (&dim, &value_dim)) in self.heads.iter_mut().zip(dims) {
-            while head.keys.len() < chunks {
-                let keys = Chunk::new(self.ty, CHUNK_POSITIONS, dim, rotates(value_dim));
-                head.keys.push(Arc::new(keys));
-                let values = Chunk::new(self.ty, CHUNK_POSITIONS, value_dim, false);
-                head.values.push(Arc::new(values));
+        for shape in &self.layers {
+            for head in &mut self.heads[shape.heads()] {
+                while head.keys.len() < shape.chunks(positions) {
+                    let keys = Chunk::new(self.ty, CHUNK_POSITIONS, shape.head_dim, shape.rotated);
+                    head.keys.push(Arc::new(keys));
+                    let values = Chunk::new(self.ty, CHUNK_POSITIONS, shape.value_dim, false);
+                    head.values.push(Arc::new(values));
+                }
             }
         }
     }
 
     /// Marks positions `0..len` as valid. They must have been written.
     pub fn set_len(&mut self, len: usize) {
-        debug_assert!(
-            self.heads
-                .iter()
-                .all(|head| head.keys.len() * CHUNK_POSITIONS >= len)
-        );
+        debug_assert!(self.layers.iter().all(|shape| {
+            let mut heads = self.heads[shape.heads()].iter();
+            heads.all(|head| head.keys.len() >= shape.chunks(len))
+        }));
         // The new positions follow the last range that is held, or start a
         // range of their own behind a gap.
         for (valid, &window) in self.valid.iter_mut().zip(&self.windows) {
@@ -396,10 +466,14 @@ impl KvCache {
             return;
         }
         self.len = len;
-        let chunks = len.div_ceil(CHUNK_POSITIONS);
-        for head in &mut self.heads {
-            head.keys.truncate(chunks);
-            head.values.truncate(chunks);
+        for shape in &self.layers {
+            for head in &mut self.heads[shape.heads()] {
+                head.keys.truncate(shape.chunks(len));
+                head.values.truncate(shape.chunks(len));
+            }
+        }
+        for device in &mut self.devices {
+            device.truncate(len);
         }
         for (valid, &window) in self.valid.iter_mut().zip(&self.windows) {
             if window > 0 {
@@ -415,22 +489,41 @@ impl KvCache {
         if len > self.len || self.windows.iter().any(|&window| window > 0) {
             return None;
         }
-        let chunks = len.div_ceil(CHUNK_POSITIONS);
-        let heads = self.heads.iter().map(|head| HeadCache {
-            keys: head.keys[..chunks].to_vec(),
-            values: head.values[..chunks].to_vec(),
-        });
-        Some(KvCache {
-            layers: self.layers.clone(),
-            heads: heads.collect(),
-            head_dims: self.head_dims.clone(),
-            value_dims: self.value_dims.clone(),
-            len,
-            windows: self.windows.clone(),
-            valid: self.valid.clone(),
+        let mut start = self.some(&(0..self.layers.len()).collect::<Vec<_>>());
+        start.truncate(len);
+        Some(start)
+    }
+
+    /// Some of the layers as a cache of their own, whose memory the two share
+    /// until one of them writes to it.
+    pub fn some(&self, layers: &[usize]) -> KvCache {
+        let mut heads = Vec::new();
+        let shape = |&layer: &usize| {
+            let shape = self.layers[layer];
+            let first = heads.len();
+            heads.extend(self.heads[shape.heads()].iter().map(|head| HeadCache {
+                keys: head.keys.clone(),
+                values: head.values.clone(),
+            }));
+            LayerShape { first, ..shape }
+        };
+        KvCache {
+            layers: layers.iter().map(shape).collect(),
+            heads,
+            len: self.len,
+            windows: layers.iter().map(|&layer| self.windows[layer]).collect(),
+            valid: layers
+                .iter()
+                .map(|&layer| self.valid[layer].clone())
+                .collect(),
             ty: self.ty,
             kernels: self.kernels,
-        })
+            devices: self
+                .devices
+                .iter()
+                .map(|device| device.start(self.len))
+                .collect(),
+        }
     }
 
     /// Forgets everything, and frees every chunk.
@@ -438,6 +531,9 @@ impl KvCache {
         self.len = 0;
         self.heads.fill_with(HeadCache::default);
         self.valid.fill_with(Vec::new);
+        for device in &mut self.devices {
+            device.truncate(0);
+        }
     }
 
     /// Frees what layers with a window will not read again, for a context
@@ -457,7 +553,7 @@ impl KvCache {
             let needed = (anchor + 1).saturating_sub(window);
             let limit = needed / CHUNK_POSITIONS;
             let shape = self.layers[layer];
-            for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
+            for head in &mut self.heads[shape.heads()] {
                 for chunk in first..limit.min(head.keys.len()) {
                     Chunk::free(&mut head.keys[chunk]);
                     Chunk::free(&mut head.values[chunk]);
@@ -469,6 +565,9 @@ impl KvCache {
                     HEAD_POSITIONS..limit * CHUNK_POSITIONS,
                 );
             }
+        }
+        for device in &mut self.devices {
+            device.release(anchor);
         }
     }
 
@@ -492,7 +591,7 @@ impl KvCache {
     /// The positions a layer holds, in order.
     fn held(&self, layer: usize) -> Vec<Range<usize>> {
         match self.windows[layer] {
-            0 => std::iter::once(0..self.len).collect(),
+            0 => std::iter::once(0..self.len / self.layers[layer].ratio).collect(),
             _ => self.valid[layer].clone(),
         }
     }
@@ -501,7 +600,8 @@ impl KvCache {
     pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
         out.u64(self.len as u64)?;
         for (layer, shape) in self.layers.iter().enumerate() {
-            if shape.n_heads == 0 {
+            let device = self.devices.iter().find(|device| device.keeps(layer));
+            if shape.n_heads == 0 && device.is_none() {
                 continue;
             }
             let held = self.held(layer);
@@ -510,7 +610,12 @@ impl KvCache {
                 out.u64(range.start as u64)?;
                 out.u64(range.end as u64)?;
             }
-            for head in &self.heads[shape.first..shape.first + shape.n_heads] {
+            if let Some(device) = device {
+                // As the heads below would be saved.
+                let pieces: Vec<_> = held.iter().cloned().flat_map(chunk_rows).collect();
+                device.save(layer, &pieces, out)?;
+            }
+            for head in &self.heads[shape.heads()] {
                 for range in &held {
                     for (chunk, rows) in chunk_rows(range.clone()) {
                         let scaled = |dim: usize| rows.start * dim..rows.end * dim;
@@ -531,7 +636,9 @@ impl KvCache {
         }
         for layer in 0..self.layers.len() {
             let shape = self.layers[layer];
-            if shape.n_heads == 0 {
+            let mut devices = self.devices.iter_mut();
+            let device = devices.find(|device| device.keeps(layer));
+            if shape.n_heads == 0 && device.is_none() {
                 continue;
             }
             // The ranges a layer holds are in order and do not touch.
@@ -544,17 +651,21 @@ impl KvCache {
                 }
                 held.push(range);
             }
-            let whole = 0..len;
+            let whole = 0..len / shape.ratio;
             if self.windows[layer] == 0 && held != std::slice::from_ref(&whole) {
                 return Err(damaged());
             }
-            for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
-                let chunks = len.div_ceil(CHUNK_POSITIONS);
+            if let Some(device) = device {
+                device.reserve(0, len)?;
+                let pieces: Vec<_> = held.iter().cloned().flat_map(chunk_rows).collect();
+                device.restore(layer, &pieces, input)?;
+            }
+            for head in &mut self.heads[shape.heads()] {
+                let chunks = shape.chunks(len);
                 let (dim, value_dim) = (shape.head_dim, shape.value_dim);
                 let ty = self.ty;
                 let empty = |dim, rotated| Arc::new(Chunk::new(ty, 0, dim, rotated));
-                head.keys
-                    .resize_with(chunks, || empty(dim, rotates(value_dim)));
+                head.keys.resize_with(chunks, || empty(dim, shape.rotated));
                 head.values.resize_with(chunks, || empty(value_dim, false));
                 for range in &held {
                     for (chunk, rows) in chunk_rows(range.clone()) {
@@ -574,14 +685,12 @@ impl KvCache {
         }
         self.len = len;
         // The last chunk of every head has room for what comes next.
-        for (head, (&dim, &value_dim)) in self
-            .heads
-            .iter_mut()
-            .zip(self.head_dims.iter().zip(&self.value_dims))
-        {
-            if let (Some(keys), Some(values)) = (head.keys.last_mut(), head.values.last_mut()) {
-                Arc::make_mut(keys).ensure(CHUNK_POSITIONS, dim);
-                Arc::make_mut(values).ensure(CHUNK_POSITIONS, value_dim);
+        for shape in &self.layers {
+            for head in &mut self.heads[shape.heads()] {
+                if let (Some(keys), Some(values)) = (head.keys.last_mut(), head.values.last_mut()) {
+                    Arc::make_mut(keys).ensure(CHUNK_POSITIONS, shape.head_dim);
+                    Arc::make_mut(values).ensure(CHUNK_POSITIONS, shape.value_dim);
+                }
             }
         }
         Ok(())
@@ -592,8 +701,9 @@ impl KvCache {
     /// head at a time, so the caller can rotate it to its new position.
     ///
     /// Returns false, with nothing changed, when a layer with a window does
-    /// not hold all it would need at the new length. Then the tokens have to
-    /// be read again.
+    /// not hold all it would need at the new length, or when a layer's rows
+    /// stand for several positions, which would not line up any more. Then
+    /// the tokens have to be read again.
     pub fn shift(
         &mut self,
         keep: usize,
@@ -604,6 +714,9 @@ impl KvCache {
         let discard = discard.min(len.saturating_sub(keep));
         if discard == 0 {
             return true;
+        }
+        if !self.devices.is_empty() || self.layers.iter().any(|shape| shape.ratio > 1) {
+            return false;
         }
         let new_len = len - discard;
         let mut moved = Vec::with_capacity(self.layers.len());
@@ -626,7 +739,7 @@ impl KvCache {
             let (dim, value_dim) = (shape.head_dim, shape.value_dim);
             let (mut row, mut value_row) = (vec![0.0; dim], vec![0.0; value_dim]);
             let (window, valid) = (self.windows[layer], &self.valid[layer]);
-            for head in &mut self.heads[shape.first..shape.first + shape.n_heads] {
+            for head in &mut self.heads[shape.heads()] {
                 // Moving down in increasing order never overwrites a row
                 // that is still to be moved. A 16-bit key is widened to be
                 // rotated and rounded again. A value comes back exactly.
@@ -662,7 +775,8 @@ impl KvCache {
 
     /// Stores the key and value of `position` in `layer`. Both hold every
     /// head side by side. The position must have been reserved. A layer
-    /// that keeps keys only takes an empty value.
+    /// that keeps keys only takes an empty value. Where rows stand for
+    /// several positions, `position` is the number of the row.
     pub fn write(&mut self, layer: usize, position: usize, key: &[f32], value: &[f32]) {
         let shape = self.layers[layer];
         let (dim, value_dim) = (shape.head_dim, shape.value_dim);
@@ -672,7 +786,7 @@ impl KvCache {
             (position % CHUNK_POSITIONS) * value_dim,
         );
         let kernels = self.kernels;
-        let heads = &mut self.heads[shape.first..shape.first + shape.n_heads];
+        let heads = &mut self.heads[shape.heads()];
         for (index, head) in heads.iter_mut().enumerate() {
             let keys = Arc::make_mut(&mut head.keys[chunk]);
             keys.put(start, &key[index * dim..][..dim], kernels);
@@ -718,13 +832,26 @@ impl KvCache {
             position = run_end;
         }
     }
-}
 
-/// Whether keys are rotated before they are rounded to 8-bit integers. Those
-/// that values are read out of are not, and those have no values beside
-/// them.
-fn rotates(value_dim: usize) -> bool {
-    value_dim > 0
+    /// [`for_each_run`](Self::for_each_run) for several ranges of positions.
+    /// `visit` gets the place of a stretch among the positions of all of
+    /// them.
+    pub fn for_each_seen(
+        &self,
+        layer: usize,
+        head: usize,
+        ranges: &[Range<u32>],
+        mut visit: impl FnMut(usize, Rows<'_>, Rows<'_>),
+    ) {
+        let mut before = 0;
+        for range in ranges {
+            let (first, end) = (range.start as usize, range.end as usize);
+            self.for_each_run(layer, head, first, end, |position, keys, values| {
+                visit(before + position - first, keys, values);
+            });
+            before += end - first;
+        }
+    }
 }
 
 /// The chunks that hold the positions in `range`, each with the rows of it
@@ -1005,6 +1132,31 @@ mod tests {
     }
 
     #[test]
+    fn layers_take_turns_when_there_is_one_batch() {
+        // Two shapes among five layers.
+        let shapes = [(2, 4, 4), (2, 6, 6), (2, 4, 4), (2, 4, 4), (2, 6, 6)];
+        let mut cache = KvCache::for_one_batch(&shapes, CacheType::F32, kernels::best());
+        cache.reserve(20);
+        let held = 2 * 2 * CHUNK_POSITIONS * (4 + 6) * 4;
+        assert_eq!(cache.allocated_bytes(), held);
+        for (layer, &(heads, dim, _)) in shapes.iter().enumerate() {
+            for position in 0..20 {
+                let key = row(layer, heads, position, dim, 0.0);
+                let value = row(layer, heads, position, dim, 0.5);
+                cache.write(layer, position, &key, &value);
+            }
+            cache.for_each_run(layer, 1, 3, 20, |first, keys, values| {
+                let (keys, values) = (floats(keys), floats(values));
+                assert_eq!(&keys[..dim], pattern(layer, 1, first, dim, 0.0));
+                assert_eq!(&values[..dim], pattern(layer, 1, first, dim, 0.5));
+            });
+        }
+        cache.set_len(20);
+        cache.clear();
+        assert_eq!(cache.allocated_bytes(), 0);
+    }
+
+    #[test]
     fn shifting_closes_the_gap() {
         let mut cache = exact(&[(1, 2, 2), (0, 0, 0)]);
         let positions = CHUNK_POSITIONS + 10;
@@ -1178,6 +1330,40 @@ mod tests {
             cache.allocated_bytes(),
             2 * CHUNK_POSITIONS * (8 + 4 + 4) * 4
         );
+    }
+
+    #[test]
+    fn rows_can_stand_for_several_positions() {
+        // Rows for every position, and for every four of them.
+        let mut cache = exact(&[(1, 2, 0), (1, 3, 0)]).with_ratios([1, 4]);
+        let positions = 4 * CHUNK_POSITIONS + 6;
+        cache.reserve(positions);
+        for position in 0..positions {
+            cache.write(0, position, &[position as f32; 2], &[]);
+            if (position + 1) % 4 == 0 {
+                cache.write(1, position / 4, &[(position / 4) as f32; 3], &[]);
+            }
+        }
+        cache.set_len(positions);
+        // Five chunks of the first, and two for the 257 rows of the second.
+        let bytes = |floats: usize| CHUNK_POSITIONS * floats * 4;
+        assert_eq!(cache.allocated_bytes(), bytes(5 * 2 + 2 * 3));
+        let whole = 0..CHUNK_POSITIONS + 1;
+        assert_eq!(cache.held(1), std::slice::from_ref(&whole));
+        assert!(!cache.shift(4, 8, |_, _| panic!("nothing moves")));
+        // A row goes once any of its positions does.
+        cache.truncate(4 * CHUNK_POSITIONS + 3);
+        assert_eq!(cache.allocated_bytes(), bytes(5 * 2 + 3));
+        let mut seen = Vec::new();
+        cache.for_each_run(1, 0, 254, 256, |first, rows, _| {
+            seen.push((first, floats(rows)));
+        });
+        assert_eq!(
+            seen,
+            [(254, vec![254.0, 254.0, 254.0, 255.0, 255.0, 255.0])]
+        );
+        let start = cache.start(CHUNK_POSITIONS).unwrap();
+        assert_eq!(start.allocated_bytes(), bytes(2 + 3));
     }
 
     #[test]

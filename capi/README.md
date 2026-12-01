@@ -141,7 +141,9 @@ made of. Use them to drive generation yourself.
   Strings and buffers you pass in are only read during the call.
 - **Text.** Strings are UTF-8. The callback's text is not NUL-terminated.
   Use its length.
-- **Devices.** `smallm_session_params.device` selects where to compute.
-  Device 0 is the CPU and the only one so far.
+- **Devices.** `smallm_session_params.device` selects where to compute. 0 is
+  the CPU, 1 and up are the GPUs that `smallm_gpu_count` counts and
+  `smallm_gpu_name` names, and `SMALLM_DEVICE_AUTO` takes the graphics cards as
+  far as they run the model. `n_gpu_layers` limits the layers that run there.
 - **Stability.** Until version 1.0 the functions may change between
   versions. `smallm_version()` says which one is loaded.

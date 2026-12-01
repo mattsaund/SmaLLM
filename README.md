@@ -1,15 +1,17 @@
 # SmaLLM
 
-SmaLLM is a CPU inference engine for language models in GGUF format, the
-format llama.cpp and Ollama use. It targets single-board computers, mini PCs
-and old laptops. One binary of 1.1 to 1.8 MB, no dependencies, no required
-configuration. Anonymous memory beyond the mapped model file is a few MB.
+SmaLLM is an inference engine for language models in GGUF format, the format
+llama.cpp and Ollama use. It targets single-board computers, mini PCs and old
+laptops, and uses GPUs where there are some. One binary of 1.5 to 2.8 MB, no
+dependencies, no required configuration. Anonymous memory beyond the mapped
+model file is a few MB.
 
 **Binary size, release builds:**\
-1.66 MB Linux (x86_64), 1.37 MB Linux (arm64)\
-1.34 MB Linux (armv7), 1.09 MB Linux (riscv64)\
-1.57 MB macOS (Intel), 1.35 MB macOS (Apple silicon)\
-1.82 MB Windows (x86_64), 1.51 MB Windows (arm64)
+2.34 MB Linux (x86_64), 1.86 MB Linux (arm64)\
+2.55 MB and 2.07 MB for the same with GPUs\
+1.85 MB Linux (armv7), 1.51 MB Linux (riscv64)\
+2.39 MB macOS (Intel), 1.96 MB macOS (Apple silicon)\
+2.75 MB Windows (x86_64), 2.24 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.6 MB. llama.cpp b12858: 637 MB. [Memory](#memory) has the method and the
@@ -32,7 +34,10 @@ irm https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.ps1 | iex
 Downloads the newest [release](https://github.com/mattsaund/SmaLLM/releases)
 for the machine and verifies it against the release's SHA-256 checksums.
 Installs one binary to `~/.local/bin`. Linux binaries are static and run on
-any distribution. Missing dependencies are installed after a prompt: curl
+any distribution. A static program cannot open a GPU driver, so a machine with
+a graphics card, Vulkan and glibc 2.35 gets a Linux binary that can.
+`SMALLM_GPU=0` or `1` in front of `sh` decides it by hand. Missing dependencies
+are installed after a prompt: curl
 for model downloads, plus Rust and a C compiler when no release exists for
 the machine and SmaLLM is built from source.
 
@@ -61,6 +66,7 @@ name is enough when it singles one out.
 | `list`, `rm <model>` | Lists downloaded models, deletes one |
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
+| `devices` | Lists the GPUs that models can run on |
 | `perplexity <model> -f <file>` | Measures how well a model predicts a text |
 | `tokenize <model> <text>` | Shows how a model reads a text |
 | `config` | Shows the settings and where they are kept. `--reset` restores the defaults |
@@ -74,6 +80,12 @@ chat, `/clear` starts over, `/system` sets a system message, `/save` and
 `/load` keep the conversation in a file and `/exit` leaves. `--session`
 names such a file on the command line. It holds the model's cache, so a
 conversation goes on without being read again.
+
+**GPUs.** A graphics card or Apple's GPU is used when there is one and the
+model runs on it, and the CPU runs the layers that do not fit. `--device cpu`
+stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
+`smallm devices`, and `--gpu-layers` limits the layers. It goes through Vulkan
+and Metal, without CUDA or another toolkit to install.
 
 **Reasoning output.** For models that emit reasoning before the answer
 (Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss), the chat prints it
@@ -110,29 +122,34 @@ line wins over the file.
 
 ## What it runs
 
-**Models.** Ninety-three architectures:
+**Models.** 181 of the 183 architectures that llama.cpp b12870 names:
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
   OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
   Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
-  Falcon, GPT-NeoX (Pythia), GPT-2, BitNet and more.
+  Falcon, GPT-NeoX (Pythia), GPT-2, BLOOM, MPT, T5, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
   GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
-  MiniMax M2, MiniCPM 5, DeepSeek-MoE, DeepSeek V2 and V3 with their latent attention,
-  and Inkling 2 and Inkling 2 Mini, whose blocks attend over the outputs of
-  earlier blocks and whose middle layers run three times.
+  MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX, MiMo V2, Hunyuan V4,
+  DeepSeek from MoE to V4 with latent and sparse attention and
+  hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend over
+  the outputs of earlier blocks and whose middle layers run three times.
 - Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
   (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
-  attention), Mamba, Mamba 2, RWKV-6 and RWKV-7.
-- Embeddings and reranking: BERT, nomic-bert, ModernBERT, EuroBERT, NeoBERT,
-  EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other decoder makes embeddings
-  with `--pooling`.
+  attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
+  RWKV-7.
+- Diffusion models (Dream, LLaDA), decision models (Clef), draft models
+  (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
+  speech models.
+- Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
+  NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
+  decoder makes embeddings with `--pooling`.
 
 The engine is tested against llama.cpp on 35 models. Tokens match exactly,
 and greedy output matches up to near ties between two candidates. Every
-architecture added since 0.4.0 is also compared with llama.cpp b12858 on a
+architecture added since 0.4.0 is also compared with llama.cpp b12870 on a
 small random model ([tools/reference](tools/reference/README.md)). LFM3 is
 checked against llama.cpp's source.
 
@@ -152,7 +169,9 @@ Loading takes milliseconds and allocates no memory for weights.
 
 **Platforms.** Linux, macOS and Windows. x86-64 with AVX2 and ARM64 with
 NEON get hand-written kernels, selected at startup. Everything else,
-including 32-bit ARM and RISC-V, runs portable code.
+including 32-bit ARM and RISC-V, runs portable code. GPUs run models with plain
+attention and feed-forward networks, the Llama, Qwen, Gemma 1 to 3 and Phi kind.
+Experts, hybrids and the rest run on the CPU.
 
 **Chat formats.** The Jinja template in the model file, run by an interpreter
 built in. Sixteen formats are written out by hand for files without one that
@@ -183,6 +202,17 @@ cores. Release builds of llama.cpp b12858 and Ollama 0.40.18 on the CPU, a
 of five runs (three), the engines taking turns. With its threads tuned,
 llama.cpp reaches 744 and 51.4 on 8 threads.
 [docs/PARITY.md](docs/PARITY.md) has 28 more models and formats.
+
+On GPUs, a 512-token prompt (about 500 for Ollama) and 128 tokens generated:
+
+| GPU | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|---|---|---|
+| RTX 5060 Ti | **27,362** | 19,372 | 18,462 | **359** | 345 | 323 |
+| RTX 3060 | **12,467** | 11,298 | 10,691 | 262 | **272** | 254 |
+| Apple M4 | **1,537** | 1,451 | 1,361 | **121** | 112 | 113 |
+
+Vulkan and Metal, against llama.cpp b12870's CUDA build (its Vulkan build is
+slower) and Metal, and Ollama 0.40.18. The two cards are on PCIe x1 links.
 
 **Guessing ahead.** Where an answer repeats its context, as in edits of code,
 summaries and lists, or where a grammar leaves one way to go on, the next
@@ -247,6 +277,11 @@ the servers hold 66 MB, 9,957 MB and 11,817 MB.
   the page cache, so every process uses the same copy of the weights.
 - **Millisecond loads.** Nothing is copied or repacked at load.
 
+On a graphics card the weights are in its memory. A server with Llama 3.2 1B
+then holds 83 MB of its own and 848 MiB of the card's, llama.cpp's CUDA build
+305 MB and 1,120 MiB. On an Apple GPU the weights stay in the mapped file: 124
+MB against 270.
+
 ### Trade-offs
 
 - **Total memory still includes the model.** The figures above leave out
@@ -273,8 +308,8 @@ llama.cpp b12858 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.09 to 1.82 MB depending on the
-platform. The engine as a shared library is 1.09 to 1.49 MB. llama.cpp
+The program (chat, server, downloader) is 1.51 to 2.75 MB depending on the
+platform. The engine as a shared library is 1.66 to 2.32 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -283,7 +318,7 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-2.3 MB.
+3.3 MB.
 
 ## Context
 
@@ -376,7 +411,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.6.1. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.7.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

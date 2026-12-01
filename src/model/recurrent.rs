@@ -32,9 +32,10 @@ pub fn state_sizes(config: &Config) -> Vec<usize> {
         .iter()
         .map(|layer| match (layer.mixer, layer.beside) {
             (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => ssm.state_floats(),
-            (Mixer::DeltaNet(shape), _) => shape.state_floats(),
+            (Mixer::DeltaNet(shape), _) => shape.state_floats() + layer.pool_floats,
+            (Mixer::Lightning(shape), _) => shape.state_floats(),
             (Mixer::Rwkv6 | Mixer::Rwkv7, _) => rwkv::state_size(config),
-            _ => 0,
+            _ => layer.pool_floats,
         })
         .collect()
 }

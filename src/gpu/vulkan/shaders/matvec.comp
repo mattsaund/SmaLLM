@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Multiplies a matrix by one or a few vectors.
+//
+// A workgroup computes `ROWS` rows. Each invocation takes every `size`th group
+// of 32 columns, loads its inputs once, and multiplies them by that group of
+// each row. The wider a matrix is, the more subgroups a workgroup has, so that
+// few loads wait for each other.
+//
+// Steps that wait for each other cost microseconds, so what can be computed
+// on the way is: the activation of a feed-forward network as the inputs are
+// loaded, and the sum with the hidden state as the outputs are stored, along
+// with what the next norm's gains make of it.
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint FORMAT = 0;
+layout(constant_id = 2) const uint ROWS = 8;
+layout(constant_id = 3) const uint VECTORS = 1;
+// 0: the inputs as they are. 2: the activation of gates and of the up projections in `second`. Then 4 is set
+// if there are any, 8 if they have to be scaled, and the rest is the kind of
+// activation.
+layout(constant_id = 4) const uint INPUT = 0;
+const uint MODE = INPUT & 3;
+// 1: add a bias. 2: add to what is there. 4: cap softly. 8: store it times
+// the gains in `next` as well.
+layout(constant_id = 5) const uint OUTPUT = 0;
+// Subgroups of a workgroup.
+layout(constant_id = 6) const uint SUBGROUPS = 1;
+
+layout(push_constant, scalar) uniform Push {
+    Quads weights;
+    Vecs x;
+    Vecs second;
+    Floats scales;
+    Output y;
+    Floats bias;
+    Output gained;
+    Floats next;
+    vec4 parameters;
+    uint rows;
+    uint groups;
+    uint row_quads;
+    uint x_stride;
+    uint y_stride;
+    float factor;
+    float cap;
+};
+
+#include "formats.glsl"
+#include "activation.glsl"
+
+// What each subgroup has of each row.
+shared float partial[SUBGROUPS * ROWS * VECTORS];
+
+void load(uint v, uint g, float scale, out vec4 values[8]) {
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        vec4 value = x.at[v * x_stride + g * 8 + i];
+        if (MODE == 2) {
+            vec4 up = vec4(1.0);
+            if ((INPUT & 4) != 0) {
+                up = second.at[v * x_stride + g * 8 + i] * scale;
+            }
+            value = activate(INPUT >> 4, value * scale, up, parameters);
+        }
+        values[i] = value;
+    }
+}
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+    float sums[ROWS * VECTORS];
+    [[unroll]] for (uint i = 0; i < ROWS * VECTORS; i++) {
+        sums[i] = 0.0;
+    }
+    float scale[VECTORS];
+    [[unroll]] for (uint v = 0; v < VECTORS; v++) {
+        scale[v] = (INPUT & 8) != 0 ? scales.at[v] : 1.0;
+    }
+    for (uint g = gl_LocalInvocationIndex; g < groups; g += gl_WorkGroupSize.x) {
+        [[unroll]] for (uint v = 0; v < VECTORS; v++) {
+            vec4 values[8];
+            load(v, g, scale[v], values);
+            float sum = total(values);
+            [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                uint row = (row0 + r) * row_quads;
+                sums[r * VECTORS + v] += group(weights, row, groups, g, values, sum);
+            }
+        }
+    }
+    if (SUBGROUPS > 1) {
+        [[unroll]] for (uint i = 0; i < ROWS * VECTORS; i++) {
+            float sum = subgroupAdd(sums[i]);
+            if (gl_SubgroupInvocationID == 0) {
+                partial[gl_SubgroupID * ROWS * VECTORS + i] = sum;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        [[unroll]] for (uint v = 0; v < VECTORS; v++) {
+            uint i = r * VECTORS + v;
+            float result = 0.0;
+            if (SUBGROUPS == 1) {
+                result = subgroupAdd(sums[i]);
+            }
+            if (gl_LocalInvocationIndex == 0 && row0 + r < rows) {
+                if (SUBGROUPS > 1) {
+                    [[unroll]] for (uint s = 0; s < SUBGROUPS; s++) {
+                        result += partial[s * ROWS * VECTORS + i];
+                    }
+                }
+                if ((OUTPUT & 1) != 0) {
+                    result += bias.at[row0 + r];
+                }
+                uint at = v * y_stride + row0 + r;
+                if ((OUTPUT & 2) != 0) {
+                    result = y.at[at] + factor * result;
+                }
+                if ((OUTPUT & 4) != 0) {
+                    result *= factor;
+                    if (cap > 0.0) {
+                        result = cap * tanh(result / cap);
+                    }
+                }
+                y.at[at] = result;
+                if ((OUTPUT & 8) != 0) {
+                    gained.at[at] = result * next.at[row0 + r];
+                }
+            }
+        }
+    }
+}

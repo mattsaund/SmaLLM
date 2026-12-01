@@ -5,13 +5,21 @@
 //! gated SiLU network one after the other, each behind an RMS norm, rotary
 //! positions over whole heads.
 
-use super::meta::Meta;
-use super::{Activation, Config, Gating, LayerSpec, Mixer, Rope, Rwkv, Ssm, Temperature};
+use super::meta::{Meta, latent};
+use super::{
+    Activation, Chunks, Config, Decay, Decision, DeltaNet, Diffusion, Draft, Gating, Hyper,
+    Indexer, LayerSpec, Lightning, MAX_TAPS, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
+    Rwkv, Scored, Ssm, T5, Temperature,
+};
 use crate::error::{Error, Result};
+
+/// The most layers that blocks may make by running several times, as
+/// llama.cpp has it.
+pub const MAX_RUNS: usize = 512;
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 93] = [
+pub const ARCHITECTURES: [&str; 172] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -24,9 +32,23 @@ pub const ARCHITECTURES: [&str; 93] = [
     "qwen3vl", "qwen3vlmoe", "bailingmoe", "bailingmoe2", "dots1", "phimoe",
     "minimax-m2", "mellum", "orion", "xverse", "baichuan", "codeshell",
     "openelm", "plamo", "plamo3", "jais2", "maincoder", "granite_swa", "qwen3next", "qwen35",
-    "qwen35moe", "falcon-h1", "jamba", "nemotron_h", "nemotron_h_moe",
+    "qwen35moe", "qwen4exp", "falcon-h1", "jamba", "nemotron_h", "nemotron_h_moe",
     "gemma-embedding", "llama4", "afmoe", "spark2_5", "bitnet",
     "gemma3n", "eurobert", "neo-bert", "modern-bert", "minicpm5_moe",
+    "deci", "domynedge", "llama-embed", "minicpm3", "muse-glimmer",
+    "pangu-embedded", "plm", "talkie", "chameleon", "cogvlm", "deepseek2-ocr",
+    "hunyuan_vl", "paddleocr", "sensenova_u1", "bloom", "jais", "mpt", "refact",
+    "xing4_0", "hy_v4", "hy_v4_flash", "deepseek4", "deepseek41",
+    "nanbeige", "hrm_text", "ricursive", "k2-horizon", "limite", "graniteswitch",
+    "rwkv6qwen2", "arwkv7", "plamo2", "minimax-01", "zaya1", "metis16",
+    "kimi-linear", "kimi-k3", "kimi-k31", "raon1", "glm5-next", "bailingmoe3", "clover_moe",
+    "deepseek32", "glm-dsa", "mistral-large4", "dots3note", "minimax-m3",
+    "arctic", "beam", "cohere2moe", "dbrx", "exaone-moe", "flint", "grok",
+    "grovemoe", "kolibri1", "laguna", "maion-coder", "maple", "mimo2",
+    "muse-spark", "smallthinker", "step35",
+    "t5", "gemma-embedding2", "dream", "llada", "llada-moe", "rnd1", "clef",
+    "vllm-decision2", "qwen3tts", "moshi", "pockettts", "zonos3", "eagle3",
+    "dflash", "gemma4-assistant",
 ];
 
 /// What the rules choose from: the file's metadata, and the settings every
@@ -38,8 +60,9 @@ pub(super) struct Settings<'a> {
     pub window: usize,
     /// Multiplier on the rotary angles of the layers that are not windowed.
     pub rope_scale: f32,
-    /// Head width and rotary settings of the windowed layers.
+    /// Head widths and rotary settings of the windowed layers.
     pub local_head_dim: usize,
+    pub local_value_dim: usize,
     pub local_rope_dims: usize,
     pub local_rope_base: f32,
     /// Width of an RWKV head.
@@ -49,9 +72,10 @@ pub(super) struct Settings<'a> {
 impl Settings<'_> {
     /// Turns a layer into a sliding-window layer with the widths and rotary
     /// settings those layers use.
-    fn make_local(&self, layer: &mut LayerSpec) {
+    pub(super) fn make_local(&self, layer: &mut LayerSpec) {
         layer.window = self.window;
         layer.head_dim = self.local_head_dim;
+        layer.value_dim = self.local_value_dim;
         layer.rope_dims = self.local_rope_dims;
         layer.rope_base = self.local_rope_base;
         layer.rope_scale = 1.0;
@@ -61,7 +85,7 @@ impl Settings<'_> {
 
     /// Each layer, and whether it looks back over a window. `period` is the
     /// pattern of a file that gives none, see [`Meta::window_pattern`].
-    fn windows<'c>(
+    pub(super) fn windows<'c>(
         &self,
         config: &'c mut Config,
         period: usize,
@@ -85,6 +109,44 @@ impl Settings<'_> {
             }
         }
     }
+
+    /// Checks that a file says how far windowed layers look, and, where no
+    /// `period` stands in for it, which layers they are.
+    fn need_windows(&self, config: &Config, period: usize) -> Result<()> {
+        let pattern = self.meta.key("attention.sliding_window_pattern");
+        if self.window == 0 || (period == 0 && self.meta.file.get(&pattern).is_none()) {
+            return Err(Error::format(format!(
+                "{}: missing attention windows",
+                config.arch
+            )));
+        }
+        Ok(())
+    }
+
+    /// Makes the windowed layers of a model that must have some, and that
+    /// rotates no other layers. They rotate with `base` and the scaling of
+    /// the file. `period` is as in [`windows`](Self::windows).
+    fn rotate_windows_only(&self, config: &mut Config, period: usize, base: f32) -> Result<()> {
+        self.need_windows(config, period)?;
+        for (layer, local) in self.windows(config, period) {
+            if local {
+                self.make_local(layer);
+                layer.rope_base = base;
+                layer.rope_scale = self.rope_scale;
+                layer.rope_factors = true;
+            } else {
+                unrotated(layer);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rotary base of the windowed layers of models in which it is that
+    /// of the others unless the file gives another.
+    fn window_base(&self, config: &Config) -> f32 {
+        let base = config.layers[0].rope_base;
+        self.meta.f32("rope.freq_base_swa").unwrap_or(base)
+    }
 }
 
 /// Leaves a layer without rotary positions.
@@ -101,10 +163,111 @@ fn make_mamba(layer: &mut LayerSpec, ssm: Ssm) {
     unrotated(layer);
 }
 
-/// LayerNorm in place of RMS norm, with the epsilon files give for it.
+/// Rotates by the plain frequencies of the layer's base, whatever stretching
+/// of positions the file describes.
+fn rotate_plainly(layer: &mut LayerSpec) {
+    layer.rope_scale = 1.0;
+    layer.rope_factors = false;
+    layer.stretched = false;
+}
+
+/// A bias by distance (ALiBi) in place of rotation. `steepest` is zero for
+/// models that have neither.
+fn use_alibi(config: &mut Config, steepest: f32) {
+    config.alibi = steepest;
+    config.layers.iter_mut().for_each(unrotated);
+}
+
+/// Turns a layer into a delta net, which has no attention heads.
+fn make_delta(layer: &mut LayerSpec, shape: DeltaNet) {
+    layer.mixer = Mixer::DeltaNet(shape);
+    layer.n_head = 0;
+    layer.n_head_kv = 0;
+    unrotated(layer);
+}
+
+/// Turns the layers that the file says are recurrent into delta nets, three of
+/// four where it does not.
+fn delta_layers(config: &mut Config, meta: &Meta, shape: DeltaNet) {
+    let recurrent = meta.recurrent_layers(config.n_layer, 4);
+    for (layer, recurrent) in config.layers.iter_mut().zip(recurrent) {
+        if recurrent {
+            make_delta(layer, shape);
+        }
+    }
+}
+
+/// Turns a layer into one of latent attention.
+fn make_latent(layer: &mut LayerSpec, mla: Mla) {
+    layer.n_head_kv = 1;
+    layer.head_dim = mla.kv_rank + mla.shared_dims;
+    layer.attention_scale = 1.0 / (mla.key_dims() as f32).sqrt();
+    layer.mla = Some(mla);
+}
+
+/// Kimi's delta attention in the layers without key/value heads, and latent
+/// attention in the others.
+fn kimi_layers(config: &mut Config, meta: &Meta) -> Result<()> {
+    let heads = config.layers[0].n_head;
+    let shape = meta.kimi_delta(heads, Decay::Softplus, config.norm_eps)?;
+    delta_or_latent(config, meta, shape)
+}
+
+/// The same for delta nets of this shape.
+fn delta_or_latent(config: &mut Config, meta: &Meta, shape: DeltaNet) -> Result<()> {
+    let mla = meta.mla(config.layers[0].rope_dims)?;
+    for layer in &mut config.layers {
+        match layer.n_head_kv {
+            0 => make_delta(layer, shape),
+            _ => make_latent(layer, mla),
+        }
+    }
+    Ok(())
+}
+
+/// Latent attention in every layer, without the corrections that DeepSeek V2
+/// makes for stretched positions.
+fn use_latent_attention(config: &mut Config, meta: &Meta) -> Result<Mla> {
+    let mla = meta.mla(config.layers[0].rope_dims)?;
+    for layer in &mut config.layers {
+        make_latent(layer, mla);
+    }
+    Ok(mla)
+}
+
+/// DeepSeek's latent attention in every layer, rotated in pairs, and scaled
+/// as theirs is under YaRN.
+fn deepseek_attention(config: &mut Config, meta: &Meta, rope_scale: f32) -> Result<()> {
+    config.rope = Rope::Pairs;
+    let mla = use_latent_attention(config, meta)?;
+    let (rotary, score_scale) = meta.deepseek2_scales(
+        1.0 / rope_scale,
+        mla.key_dims(),
+        config.rope_attn_factor,
+        config.yarn.is_some(),
+    );
+    if let Some(yarn) = &mut config.yarn {
+        yarn.attn_factor = rotary;
+    }
+    for layer in &mut config.layers {
+        layer.attention_scale = score_scale;
+    }
+    Ok(())
+}
+
+/// LayerNorm in place of RMS norm, with the epsilon files give for it. The
+/// norms of queries and keys are LayerNorms then as well.
 fn use_layer_norm(config: &mut Config, meta: &Meta) {
     config.layer_norm = true;
     config.norm_eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(1e-5);
+    config.qk_norms = QkNorms::Layer(config.norm_eps);
+}
+
+/// Scales token embeddings by the root of their width, and no rows that take
+/// their place.
+fn scale_tokens(config: &mut Config) {
+    config.embedding_scale = (config.n_embd as f32).sqrt();
+    config.scales_tokens = true;
 }
 
 /// A feed-forward network without a gate.
@@ -122,6 +285,21 @@ fn weigh_experts(config: &mut Config, gating: Gating, normalize: bool) {
     }
 }
 
+/// The same, for architectures that leave the weights unscaled as well.
+fn weigh_unscaled(config: &mut Config, gating: Gating, normalize: bool) {
+    weigh_experts(config, gating, normalize);
+    if let Some(routing) = &mut config.routing {
+        routing.scale = 1.0;
+    }
+}
+
+/// Normalizes the weights of the experts only if the file says so.
+fn normalize_if_told(config: &mut Config, meta: &Meta) {
+    if let Some(routing) = &mut config.routing {
+        routing.normalize = meta.bool("expert_weights_norm").unwrap_or(false);
+    }
+}
+
 /// Weighs the experts as the file says, with a sigmoid when it does not.
 fn sigmoid_by_default(config: &mut Config, meta: &Meta) {
     if matches!(meta.usize("expert_gating_func"), None | Some(0)) {
@@ -129,6 +307,26 @@ fn sigmoid_by_default(config: &mut Config, meta: &Meta) {
             routing.gating = Gating::Sigmoid;
         }
     }
+}
+
+/// Limits the activations of the experts in the layers that the file has a
+/// limit for. `after` is as in [`Activation::silu_clamped`].
+fn clamp_experts(config: &mut Config, meta: &Meta, after: bool) -> Result<()> {
+    let limits = meta.layer_floats("swiglu_clamp_exp", config.n_layer)?;
+    for (layer, limit) in config.layers.iter_mut().zip(limits.unwrap_or_default()) {
+        layer.expert_activation = Activation::silu_clamped(limit, after);
+    }
+    Ok(())
+}
+
+/// The same for the other networks, the shared expert among them. The limits
+/// are under `key`.
+fn clamp_networks(config: &mut Config, meta: &Meta, key: &str, after: bool) -> Result<()> {
+    let limits = meta.layer_floats(key, config.n_layer)?;
+    for (layer, limit) in config.layers.iter_mut().zip(limits.unwrap_or_default()) {
+        layer.activation = Activation::silu_clamped(limit, after);
+    }
+    Ok(())
 }
 
 /// Multiplies the rotary base as Hunyuan models do to stretch their context
@@ -141,6 +339,17 @@ fn stretch_base(config: &mut Config, meta: &Meta) {
             layer.rope_base *= alpha.powf(dims / (dims - 2.0));
         }
     }
+}
+
+/// The settings of a head that scores the options of one question.
+fn decision(meta: &Meta) -> Result<Decision> {
+    let eps = meta.f32("attention.layer_norm_epsilon");
+    Ok(Decision {
+        eps: eps.ok_or_else(|| Error::format("a decision head without an epsilon"))?,
+        heads: 0,
+        routing: 0,
+        joint: 0,
+    })
 }
 
 /// The multipliers of Granite models, which MiniCPM shares.
@@ -167,6 +376,51 @@ fn scale_by_nominal_width(config: &mut Config) {
     }
 }
 
+/// Hy 4's hyper-connections (iHC).
+fn independent_streams(meta: &Meta) -> Result<Hyper> {
+    let eps = meta.hyper_eps()?;
+    let write_scale = meta
+        .f32("hyper_connection.magnitude")
+        .filter(|scale| scale.is_finite())
+        .ok_or_else(|| Error::format("missing or invalid hyper-connection magnitude"))?;
+    Ok(Hyper {
+        read_floor: eps,
+        write_scale,
+        write_floor: eps,
+        merge: Merge::Learned,
+        ..meta.hyper()?
+    })
+}
+
+/// What DeepSeek V4 and V4.1 have around their attention: experts weighed by
+/// the root of a softplus, with clamped activations, and hyper-connections
+/// whose streams mix. Returns the latter.
+fn compressed_streams(config: &mut Config, meta: &Meta) -> Result<Hyper> {
+    let gating = config.routing.map(|routing| routing.gating);
+    if gating != Some(Gating::SqrtSoftplus) {
+        return Err(Error::unsupported("DeepSeek V4 with other expert weights"));
+    }
+    mixed_streams(config, meta)
+}
+
+/// Clamped activations, and hyper-connections whose streams mix by Sinkhorn's
+/// matrices (DeepSeek V4, GLM 5 Next). Returns the latter.
+fn mixed_streams(config: &mut Config, meta: &Meta) -> Result<Hyper> {
+    // A file without limits for the networks beside the experts has theirs.
+    clamp_experts(config, meta, false)?;
+    let key = match meta.file.get(&meta.key("swiglu_clamp_shexp")) {
+        Some(_) => "swiglu_clamp_shexp",
+        None => "swiglu_clamp_exp",
+    };
+    clamp_networks(config, meta, key, false)?;
+    let eps = meta.hyper_eps()?;
+    Ok(Hyper {
+        read_floor: eps,
+        mixing: meta.sinkhorn(eps, f32::INFINITY, false)?,
+        ..meta.hyper()?
+    })
+}
+
 /// Sets what makes `config.arch` differ from the plain model.
 pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
     let Settings {
@@ -182,7 +436,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
     match arch.as_str() {
         // Llama weights are stored so that neighbors rotate together.
         // Mixtral is a Llama with experts.
-        "llama" | "internlm2" | "xverse" | "ernie4_5" | "chatglm" => {
+        "llama" | "internlm2" | "xverse" | "ernie4_5" | "chatglm" | "llama-embed" => {
             config.rope = Rope::Pairs;
         }
         "maincoder" => {
@@ -190,34 +444,240 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.norm_after_rotation = true;
         }
         "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "exaone" | "openelm" => {}
+        // Qwen3, with a head that scores the options of a question.
+        "vllm-decision2" => config.decision = Some(decision(meta)?),
         // Qwen3-Next and Qwen3.5: three of four layers are gated delta nets.
-        // The attention of the others has a gate on every output.
-        "qwen3next" | "qwen35" | "qwen35moe" => {
+        // The attention of the others has a gate on every output. Clover is
+        // built like Qwen3.5. Clef is one with a head that decides several
+        // questions together.
+        "qwen3next" | "qwen35" | "qwen35moe" | "clover_moe" | "clef" => {
+            if arch == "clef" {
+                let blocks = |key: &str| {
+                    let blocks = meta.usize(key).filter(|&blocks| blocks <= 512);
+                    blocks.ok_or_else(|| Error::format(format!("missing or invalid {key}")))
+                };
+                config.decision = Some(Decision {
+                    heads: Some(meta.required("decision.head_count")?)
+                        .filter(|heads| (1..=1 << 12).contains(heads))
+                        .ok_or_else(|| Error::format("a decision head without attention heads"))?,
+                    routing: blocks("decision.routing_block_count")?,
+                    joint: blocks("decision.block_count")?,
+                    ..decision(meta)?
+                });
+            }
             config.ffn_norm = "post_attention_norm";
             weigh_experts(config, Gating::Softmax, true);
-            let shape = meta.delta_net()?;
-            let interval = meta.usize("full_attention_interval").unwrap_or(4);
-            let recurrent = match meta.usize_array("attention.recurrent_layers") {
-                Some(flags) => (0..n_layer)
-                    .map(|layer| flags.get(layer).is_some_and(|flag| *flag != 0))
-                    .collect(),
-                None => (0..n_layer)
-                    .map(|layer| interval == 0 || (layer + 1) % interval != 0)
-                    .collect::<Vec<bool>>(),
+            // llama.cpp hard-codes Clover's epsilon.
+            let eps = match arch.as_str() {
+                "clover_moe" => 1e-6,
+                _ => config.norm_eps,
             };
-            for (layer, recurrent) in config.layers.iter_mut().zip(recurrent) {
-                if recurrent {
-                    layer.mixer = Mixer::DeltaNet(shape);
-                    layer.n_head = 0;
-                    layer.n_head_kv = 0;
-                    unrotated(layer);
+            let shape = meta.delta_net(eps)?;
+            delta_layers(config, meta, shape);
+        }
+        // Qwen 4 Exp: these layers with sigmoids for gates, between
+        // hyper-connections that normalize what halves read. The attention
+        // chooses blocks of positions, and one of the delta nets has a table
+        // of n-grams in front of it.
+        "qwen4exp" => {
+            weigh_unscaled(config, Gating::Softmax, true);
+            config.pre_norms = false;
+            config.hyper = Some(Hyper {
+                rank: meta.rank("hyper_connection.low_rank")?,
+                merge: Merge::Learned,
+                ..meta.hyper()?
+            });
+            let shape = DeltaNet {
+                sigmoid: true,
+                ..meta.delta_net(config.norm_eps)?
+            };
+            delta_layers(config, meta, shape);
+            let ratios = meta.usize_array("attention.compress_ratios");
+            let mut ratios = ratios.unwrap_or_default();
+            ratios.resize(n_layer, 0);
+            if let Some(&ratio) = ratios.iter().find(|&&ratio| ratio > 0) {
+                if ratios.iter().any(|&other| other != 0 && other != ratio) {
+                    return Err(Error::unsupported("blocks of several sizes"));
+                }
+                let indexer = Indexer {
+                    weighted: false,
+                    ..meta.indexer(config.rope, None)?
+                };
+                config.indexer = Some(meta.block_indexer(indexer, ratio)?);
+                for (layer, own) in ratios.into_iter().enumerate() {
+                    if own > 0 && config.layers[layer].mixer == Mixer::Attention {
+                        config.add_index(layer, ratio);
+                    }
                 }
             }
+            config.read_engram(meta, false)?;
+            if config
+                .engram
+                .as_ref()
+                .is_some_and(|engram| engram.taps == 0)
+            {
+                return Err(Error::format("Engram without a convolution"));
+            }
+        }
+        // The text side of ZONOS3: the same layers, with attention that has a
+        // gate per head, and experts in a space of their own. Every half of a
+        // block reads the embeddings and what each half before it put out.
+        "zonos3" => {
+            config.rope = Rope::Pairs;
+            config.required = &["attn_gate"];
+            config.unit_embeddings = true;
+            config.residual_group = 1;
+            config.qk_norms = QkNorms::RmsOfBoth;
+            config.inner_eps = Some(1e-6);
+            weigh_experts(config, Gating::SoftmaxChosen, false);
+            if let Some(routing) = &mut config.routing {
+                routing.normed = true;
+            }
+            let shape = meta.delta_net(1e-6)?;
+            delta_layers(config, meta, shape);
+        }
+        // Kimi Linear: Kimi's delta attention in the layers without
+        // key/value heads, and latent attention without positions in the
+        // others.
+        "kimi-linear" => {
+            if let Some(routing) = &mut config.routing {
+                routing.normalize = true;
+            }
+            kimi_layers(config, meta)?;
+            config.layers.iter_mut().for_each(unrotated);
+        }
+        // Kimi K3: the same with a bound on the decays, gates on the latent
+        // attention, SiTU, and experts in a space of their own. Halves of
+        // blocks read the residual streams of earlier groups of them. K3.1
+        // has indexers in its latent attention.
+        "kimi-k3" | "kimi-k31" => {
+            normalize_if_told(config, meta);
+            config.activation = meta.situ()?;
+            let blocks = meta.usize("attn_res.block_size").unwrap_or(0);
+            config.residual_group = blocks.saturating_mul(2);
+            kimi_layers(config, meta)?;
+            config.layers.iter_mut().for_each(unrotated);
+            if arch == "kimi-k31" && meta.usize("attention.indexer.top_k").unwrap_or(0) > 0 {
+                let own = meta.flags("attention.indexer.types", n_layer);
+                let eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(1e-5);
+                let indexer = meta.indexer(config.rope, Some(eps))?;
+                config.index_layers(indexer, 1, &own)?;
+            }
+        }
+        // Ling 3 has the same mix of layers, with a bound on the decays,
+        // rotation and gates in latent attention, and limits on activations.
+        // The files of its image model rotate halves.
+        "bailingmoe3" => {
+            let sections = meta.usize_array("rope.dimension_sections");
+            let sections = sections.unwrap_or_default();
+            if sections.len() < 2 || sections[0] == 0 || sections[1] == 0 {
+                config.rope = Rope::Pairs;
+            }
+            normalize_if_told(config, meta);
+            clamp_experts(config, meta, true)?;
+            clamp_networks(config, meta, "swiglu_clamp_shexp", true)?;
+            if meta.bool("kda.safe_gate") == Some(false) {
+                return Err(Error::unsupported("delta attention with unbounded decays"));
+            }
+            if meta.f32("kda.gate_lower_bound").is_none() {
+                return Err(Error::format("delta attention without a bound on decays"));
+            }
+            kimi_layers(config, meta)?;
+        }
+        // Raon 1: the same mix of layers between hyper-connections. Its delta
+        // attention writes by a gate of its own. llama.cpp divides keys and
+        // queries by their length, and by a millionth where they are shorter,
+        // which is what the epsilon stands for here.
+        "raon1" => {
+            normalize_if_told(config, meta);
+            if let Some(routing) = &mut config.routing {
+                routing.sum_eps = 1e-20;
+            }
+            config.activation = meta.situ()?;
+            config.inner_eps = Some(meta.number("attention.latent_norm_rms_epsilon")?);
+            let heads = config.layers[0].n_head;
+            let shape = DeltaNet {
+                rank: meta.rank("ssm.time_step_rank")?,
+                ..meta.kimi_delta(heads, Decay::Inside, 1e-12)?
+            };
+            delta_or_latent(config, meta, shape)?;
+            config.layers.iter_mut().for_each(unrotated);
+            config.hyper = Some(Hyper {
+                write_scale: meta.number("hyper_connection.magnitude")?,
+                eps: meta.hyper_eps()?,
+                mixing: Mixing::Helmert,
+                ..meta.hyper()?
+            });
+        }
+        // GLM 5 Next: the mix of layers again, between DeepSeek V4's
+        // hyper-connections. The indexers of its latent attention choose
+        // blocks of positions.
+        "glm5-next" => {
+            normalize_if_told(config, meta);
+            sigmoid_by_default(config, meta);
+            let heads = config.layers[0].n_head;
+            let shape = meta.kimi_delta(heads, Decay::Softplus, 1e-6)?;
+            delta_or_latent(config, meta, shape)?;
+            config.layers.iter_mut().for_each(unrotated);
+            config.hyper = Some(mixed_streams(config, meta)?);
+            let eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(0.0);
+            let indexer = meta.indexer(config.rope, Some(eps))?;
+            let ratio = meta.indexer_pool()?;
+            let indexer = meta.block_indexer(indexer, ratio)?;
+            let own = meta.flags("attention.indexer.types", n_layer);
+            config.index_layers(indexer, ratio, &own)?;
         }
         // The language models of image models. A text position is the same
-        // along all their axes, so they rotate like the plain ones.
-        "qwen2vl" | "qwen3vl" => {}
+        // along all their axes, so they rotate like the plain ones. Qwen3-TTS,
+        // which goes from text to codes of speech, is built like Qwen3-VL. Its
+        // output matrix scores the codes alone, which are the last tokens.
+        "qwen2vl" => {}
+        "qwen3vl" | "qwen3tts" => config.scored = Scored::Last,
+        // Hibiki, and other models made like Moshi: a Llama whose layers all
+        // look back over a window. Its output matrix leaves out the last
+        // tokens, which only start a stream.
+        "moshi" => {
+            config.rope = Rope::Pairs;
+            config.scored = Scored::First;
+            let window = meta.required("attention.sliding_window")?;
+            config
+                .layers
+                .iter_mut()
+                .for_each(|layer| layer.window = window);
+        }
         "qwen3vlmoe" => weigh_experts(config, Gating::Softmax, true),
+        "paddleocr" => config.rope_sections = meta.rope_sections()?,
+        // SenseNova U1 rotates the first half of a head by the position, and
+        // the second half by the place in an image, which text has none of.
+        // The halves are normalized on their own.
+        "sensenova_u1" => {
+            config.qk_norms = QkNorms::RmsOfHalves;
+            for layer in &mut config.layers {
+                rotate_plainly(layer);
+                layer.rope_dims = layer.head_dim / 2;
+            }
+        }
+        // CogVLM has matrices of its own for image tokens, which text does
+        // not use.
+        "cogvlm" => {
+            for layer in &mut config.layers {
+                rotate_plainly(layer);
+                layer.rope_base = 10000.0;
+            }
+        }
+        // Chameleon never answers with image tokens, as llama.cpp runs it. Its
+        // larger model normalizes what the halves of its blocks put out. Its
+        // networks read the hidden state, where llama.cpp b12870 gives them
+        // what attention put out alone.
+        "chameleon" => {
+            config.rope = Rope::Pairs;
+            config.qk_norms = QkNorms::Layer(1e-5);
+            config.masked_tokens = 4..8196;
+            if meta.bool("swin_norm").unwrap_or(false) {
+                config.pre_norms = false;
+                config.post_norms = ["attn_norm", "ffn_norm"];
+            }
+        }
         // The first Qwen. Its files count the gate and up projections
         // together.
         "qwen" => {
@@ -227,11 +687,39 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         }
         // The 13B Baichuan adds a bias by distance (ALiBi) in place of
         // rotation.
-        "baichuan" => {
-            if n_layer != 32 {
-                return Err(Error::unsupported("Baichuan models other than the 7B"));
+        "baichuan" => match n_layer {
+            32 => config.rope = Rope::Pairs,
+            40 => use_alibi(config, 8.0),
+            _ => {
+                return Err(Error::unsupported(
+                    "Baichuan models other than the 7B and the 13B",
+                ));
             }
-            config.rope = Rope::Pairs;
+        },
+        // These have a bias by distance in place of rotation. Bloom also
+        // normalizes its embeddings.
+        "refact" => use_alibi(config, 8.0),
+        "bloom" => {
+            use_layer_norm(config, meta);
+            use_ungated(config, Activation::Gelu);
+            use_alibi(config, 8.0);
+            config.embedding_norm = true;
+        }
+        // Jais divides its scores by the width of a head, not its root.
+        "jais" => {
+            use_layer_norm(config, meta);
+            use_alibi(config, meta.alibi()?);
+            for layer in &mut config.layers {
+                layer.attention_scale = 1.0 / layer.head_dim as f32;
+            }
+        }
+        // MPT has the bias, or learned positions, or neither.
+        "mpt" => {
+            use_layer_norm(config, meta);
+            use_ungated(config, Activation::Gelu);
+            use_alibi(config, meta.alibi()?);
+            config.clamp_qkv = meta.f32("attention.clamp_kqv").unwrap_or(0.0);
+            config.learned_positions = meta.file.tensor("position_embd.weight").is_some();
         }
         "ernie4_5-moe" => {
             config.rope = Rope::Pairs;
@@ -255,7 +743,145 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                     floor: meta
                         .usize("rope.scaling.original_context_length")
                         .unwrap_or(config.n_ctx_train) as f32,
+                    power: false,
+                    unrotated: false,
                 });
+            }
+        }
+        // Nanbeige: a Llama whose blocks run several times over. The file
+        // counts each of them once.
+        "nanbeige" => {
+            config.rope = Rope::Pairs;
+            let loops = meta.usize("num_loops").unwrap_or(1);
+            if loops == 0 || n_layer > MAX_RUNS / loops {
+                return Err(Error::format(format!(
+                    "{n_layer} blocks that run {loops} times"
+                )));
+            }
+            if loops > 1 {
+                config.layers = vec![config.layers.clone(); loops].concat();
+                config.n_layer = config.layers.len();
+                config.passes = Some(Passes::Repeated {
+                    blocks: n_layer,
+                    norm: !meta.bool("skip_loop_final_norm").unwrap_or(false),
+                });
+            }
+        }
+        // HRM-Text: a low and a high stack of blocks take turns. Norms have
+        // no gains, and every attention output has a gate. The file counts
+        // every run of a block.
+        "hrm_text" => {
+            config.learned_gains = false;
+            if let Some(scale) = meta.f32("embedding_scale").filter(|&scale| scale != 0.0) {
+                config.embedding_scale = scale;
+            }
+            let blocks = meta.required("hrm.layers_per_stack")?;
+            let cycles = meta.required("hrm.l_cycles")?;
+            let high = meta.required("hrm.h_cycles")?;
+            let runs = cycles
+                .checked_add(1)
+                .and_then(|runs| runs.checked_mul(high)?.checked_mul(blocks));
+            if runs != Some(n_layer) || n_layer > MAX_RUNS {
+                return Err(Error::format(format!(
+                    "stacks of {blocks} layers, run {high} times {cycles} and one times, are not \
+                     {n_layer} layers"
+                )));
+            }
+            config.passes = Some(Passes::Hierarchy { blocks, cycles });
+        }
+        // Ricursive: gates on the attention output, norms around both halves,
+        // and values that may read the embeddings. Windowed layers rotate,
+        // and no others.
+        "ricursive" => {
+            if let Some(scale) = meta.f32("embedding_scale").filter(|&scale| scale != 0.0) {
+                config.embedding_scale = scale;
+            }
+            let pattern = meta
+                .file
+                .get_array(&meta.key("attention.sliding_window_pattern"));
+            if pattern.is_some_and(|pattern| pattern.len() != n_layer) {
+                return Err(Error::format("Ricursive: invalid windows"));
+            }
+            settings.rotate_windows_only(config, 5, settings.local_rope_base)?;
+            let rotates = meta.flags("attention.rope_pattern", n_layer);
+            let given = meta.file.get(&meta.key("attention.rope_pattern")).is_some();
+            let same = |(layer, rotates): (&LayerSpec, &bool)| (layer.window > 0) == *rotates;
+            if given && !config.layers.iter().zip(&rotates).all(same) {
+                return Err(Error::format("Ricursive: windowed layers must rotate"));
+            }
+            let limits = meta.layer_floats("swiglu_clamp", n_layer)?;
+            let wrong = |limit: &&f32| !limit.is_finite() || **limit < 0.0;
+            if let Some(limit) = limits.iter().flatten().find(wrong) {
+                return Err(Error::format(format!("a feed-forward limit of {limit}")));
+            }
+            clamp_networks(config, meta, "swiglu_clamp", false)?;
+        }
+        // K2 Horizon: RMS norms over parts of a row, gains per head on
+        // queries and keys, softplus gates on the attention output, and
+        // experts in the feed-forward network and for the values.
+        "k2-horizon" => {
+            sigmoid_by_default(config, meta);
+            config.qk_norms = QkNorms::RmsOfHeads;
+            config.softplus_gates = std::f32::consts::LN_2;
+            config.norm_groups = meta
+                .usize("attention.group_norm_groups")
+                .filter(|&groups| groups > 0)
+                .unwrap_or(1);
+            if n_embd % config.norm_groups != 0 {
+                return Err(Error::format(format!(
+                    "norms of {} parts for a width of {n_embd}",
+                    config.norm_groups
+                )));
+            }
+            if let Some(routing) = &config.routing {
+                config.value_routing = meta.value_routing(routing)?;
+            }
+        }
+        // Limite: no learned gains, values with an embedding of the token,
+        // gates per head, learned residual scales, and blocks that mix the
+        // inputs of earlier ones. Windowed layers rotate, and no others.
+        "limite" => {
+            config.rope = Rope::Pairs;
+            config.learned_gains = false;
+            config.unit_embeddings = true;
+            config.qk_norms = QkNorms::RmsOfBoth;
+            config.own_value_eps = meta.f32("attention.xsa_epsilon").unwrap_or(0.0);
+            let scale = meta
+                .f32("attention.scale")
+                .ok_or_else(|| Error::format("Limite: missing attention scale"))?;
+            settings.rotate_windows_only(config, 4, settings.local_rope_base)?;
+            let taps = meta.taps(n_layer, MAX_TAPS)?;
+            for (layer, taps) in config.layers.iter_mut().zip(taps) {
+                layer.attention_scale = scale;
+                layer.taps = taps;
+            }
+            let key = meta.key("final_logit_sigmoid_capping");
+            let caps = meta.file.get_array(&key).filter(|caps| caps.len() == 3);
+            if let Some(caps) = caps {
+                let caps = [0, 1, 2].map(|index| caps.number(index).unwrap_or(0.0) as f32);
+                if caps[0] != 0.0 && caps[2] != 0.0 {
+                    config.logit_sigmoid = Some(caps);
+                }
+            }
+        }
+        // ZAYA1: attention over convolved queries and keys, and one expert
+        // or none per token, picked by routers that pass a state on. What
+        // the outputs join is scaled channel by channel.
+        "zaya1" => {
+            config.cca = true;
+            weigh_experts(config, Gating::Softmax, false);
+            let first = &config.layers[0];
+            let same = |layer: &LayerSpec| {
+                (layer.n_head, layer.n_head_kv, layer.head_dim) == (first.n_head, 2, first.head_dim)
+            };
+            let used = config.routing.map_or(0, |routing| routing.used);
+            if meta.usize("ssm.conv_kernel") != Some(2)
+                || used != 1
+                || !config.layers.iter().all(same)
+            {
+                return Err(Error::unsupported(
+                    "ZAYA1 with other convolutions, heads or experts",
+                ));
             }
         }
         // SmolLM3 leaves every fourth layer unrotated.
@@ -271,9 +897,27 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             let residual = 1.4 / (n_layer as f32).sqrt();
             granite_scales(config, meta, [12.0, residual, 256.0 / n_embd as f32]);
         }
-        "granite" | "granitemoe" | "granitehybrid" => {
+        // MiniCPM 3 scales the same way, without factors in its files, and
+        // attends through a latent.
+        "minicpm3" => {
+            config.embedding_scale = 12.0;
+            config.residual_scale = 1.4 / (n_layer as f32).sqrt();
+            config.logit_scale = n_embd as f32 / 256.0;
+            use_latent_attention(config, meta)?;
+        }
+        "plm" => {
+            config.rope = Rope::Pairs;
+            use_ungated(config, Activation::ReluSquared);
+            use_latent_attention(config, meta)?;
+        }
+        "granite" | "granitemoe" | "granitehybrid" | "graniteswitch" => {
             config.rope = Rope::Pairs;
             granite_scales(config, meta, [1.0; 3]);
+            // Granite Switch: control tokens switch adapters on that are
+            // part of the model.
+            if arch == "graniteswitch" {
+                config.switch = Some(meta.switch(config.n_vocab)?);
+            }
             // Attention rotates only when the file says the model was
             // trained with rotation, as llama.cpp reads it.
             let rotates = meta.bool("rope.scaling.finetuned").unwrap_or(true);
@@ -323,6 +967,8 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                     scale: 0.1,
                     offset: 1.0,
                     floor: 8192.0,
+                    power: false,
+                    unrotated: true,
                 });
                 for (index, (layer, local)) in settings.windows(config, 4).enumerate() {
                     if local {
@@ -357,6 +1003,77 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.activation = Activation::Gelu;
             settings.make_windows(config, 0, true);
         }
+        // Muse Glimmer: normalized embeddings, gates on the attention output,
+        // and norms around both halves. Three of four layers are windowed,
+        // and only those rotate.
+        "muse-glimmer" => {
+            meta.required("attention.sliding_window")?;
+            config.rope = Rope::Pairs;
+            config.unit_embeddings = true;
+            config.post_norm_eps = Some(1e-8);
+            config.logit_scale = 1.0 / meta.number("logit_scale")?;
+            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(30.0);
+            for (layer, local) in settings.windows(config, 4) {
+                match local {
+                    true => settings.make_local(layer),
+                    false => unrotated(layer),
+                }
+            }
+        }
+        // Domyn-Edge: windowed layers, whose heads have a width of their own,
+        // and norms around both halves. Its files say which layers rotate.
+        "domynedge" => {
+            meta.required("attention.sliding_window")?;
+            config.qk_norms = QkNorms::RmsOfBoth;
+            let rope_base = config.layers[0].rope_base;
+            settings.make_windows(config, 0, true);
+            let rotates = meta.flags("attention.rope_pattern", n_layer);
+            for (layer, rotates) in config.layers.iter_mut().zip(rotates) {
+                layer.rope_base = rope_base;
+                if !rotates {
+                    unrotated(layer);
+                }
+            }
+        }
+        // Talkie: no norm has gains. The normalized embeddings join the output
+        // of every block, and a file keeps a factor on each half of a block.
+        "talkie" => {
+            config.learned_gains = false;
+            config.unit_embeddings = true;
+            config.embedding_skips = true;
+            config.required = &["layer_output_scale"];
+            config.norm_after_rotation = true;
+            config.qk_norms = QkNorms::RmsOfBoth;
+            config.logit_scale = 1.0 / meta.number("logit_scale")?;
+        }
+        // Huawei's embedded Pangu rotates by plain frequencies.
+        "pangu-embedded" => {
+            for layer in &mut config.layers {
+                layer.rope_factors = false;
+            }
+        }
+        // DeciLM, and the Llamas NVIDIA has cut down the same way: the layers
+        // differ. One with heads but no key/value heads has a linear map in
+        // the place of attention. Others have no attention, or nothing at all.
+        // llama.cpp leaves out a layer without a feed-forward network,
+        // whatever else it has.
+        "deci" => {
+            config.rope = Rope::Pairs;
+            meta.per_layer("feed_forward_length", n_layer)?;
+            for layer in &mut config.layers {
+                layer.bare = layer.n_ff == 0;
+                if layer.bare || layer.n_head == 0 {
+                    layer.mixer = Mixer::None;
+                } else if layer.n_head_kv == 0 {
+                    layer.mixer = Mixer::Linear;
+                } else {
+                    continue;
+                }
+                layer.n_head = 0;
+                layer.n_head_kv = 0;
+                unrotated(layer);
+            }
+        }
         // BitNet normalizes what its output projections read as well.
         "bitnet" => {}
         // Falcon-H1: a Mamba 2 block beside attention in every layer.
@@ -377,6 +1094,55 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                     _ => unrotated(layer),
                 }
             }
+        }
+        // PLaMo 2: Mamba blocks of its own kind, and attention in the layers
+        // with key/value heads, whose queries and keys have gains per head.
+        // Attention rotates, as the models were trained. llama.cpp takes the
+        // width of the rotation from the first layer, which has no heads in
+        // the released models, and cannot run those.
+        "plamo2" => {
+            let ssm = meta.plamo_ssm(n_embd)?;
+            for layer in &mut config.layers {
+                if layer.n_head_kv == 0 {
+                    make_mamba(layer, ssm);
+                }
+            }
+        }
+        // Metis 16: Mamba 2 blocks and attention without positions, whose
+        // passes each count as layers, and experts in a space of their own.
+        "metis16" => {
+            let ssm = meta.ssm(true)?;
+            config.metis = Some(meta.metis()?);
+            weigh_experts(config, Gating::SoftmaxChosen, false);
+            if let Some(routing) = &mut config.routing {
+                routing.scale = 1.0;
+                routing.groups = 0;
+            }
+            for layer in &mut config.layers {
+                match layer.n_head_kv {
+                    0 => make_mamba(layer, ssm),
+                    _ => unrotated(layer),
+                }
+            }
+            let passes = meta.required("metis.pass_count")?;
+            if n_layer % passes != 0 || n_layer > MAX_RUNS {
+                return Err(Error::format(format!(
+                    "{n_layer} layers in {passes} passes"
+                )));
+            }
+            let blocks = n_layer / passes;
+            let (first, later) = config.layers.split_at(blocks);
+            let repeats = later.chunks(blocks).all(|pass| pass == first);
+            let attends = first.iter().any(|layer| layer.mixer == Mixer::Attention);
+            if !repeats || !attends {
+                return Err(Error::format(
+                    "Metis: passes must be alike and have attention blocks",
+                ));
+            }
+            config.passes = Some(Passes::Repeated {
+                blocks,
+                norm: false,
+            });
         }
         // Nemotron-H: each layer is a Mamba 2 block, attention without
         // positions, or a feed-forward network.
@@ -440,11 +1206,26 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         "gemma3" | "gemma-embedding" => {
             config.causal = arch == "gemma3";
             config.activation = Activation::Gelu;
-            config.embedding_scale = (n_embd as f32).sqrt();
+            scale_tokens(config);
             config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
             settings.make_windows(config, 6, false);
             if n_layer == 62 {
                 scale_by_nominal_width(config);
+            }
+        }
+        // EmbeddingGemma 2: the blocks of Gemma 4, which attend both ways.
+        // Their inputs of their own are made of the token embeddings alone.
+        "gemma-embedding2" => {
+            config.causal = false;
+            config.activation = Activation::Gelu;
+            scale_tokens(config);
+            config.value_norm = true;
+            config.output_embeds = true;
+            config.per_layer_embd = meta.required("embedding_length_per_layer_input")?;
+            settings.make_windows(config, 6, false);
+            // Queries and keys are normalized, so scores need no scale.
+            for layer in &mut config.layers {
+                layer.attention_scale = 1.0;
             }
         }
         // Encoders, which are decoders that attend both ways.
@@ -478,18 +1259,72 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
         }
+        // T5: an encoder, and these are the blocks of the decoder. Scores
+        // move by what was learned for the distance, and are not scaled.
+        // Flan-T5 has gates and the first T5 has none.
+        "t5" => {
+            let blocks = meta.usize("decoder_block_count").unwrap_or(n_layer);
+            if blocks == 0 || blocks > 1 << 16 {
+                return Err(Error::format(format!("a decoder of {blocks} blocks")));
+            }
+            unrotated(&mut config.layers[0]);
+            config.layers[0].attention_scale = 1.0;
+            config.layers = vec![config.layers[0].clone(); blocks];
+            config.n_layer = blocks;
+            config.block_prefix = "dec.blk";
+            config.attn_out = "attn_o";
+            match meta.file.tensor("dec.blk.0.ffn_gate.weight") {
+                Some(_) => config.activation = Activation::Gelu,
+                None => use_ungated(config, Activation::Relu),
+            }
+            let start = meta
+                .usize("decoder_start_token_id")
+                .or_else(|| meta.file.get_usize("tokenizer.ggml.bos_token_id"))
+                .filter(|&token| token < config.n_vocab)
+                .ok_or_else(|| Error::format("T5 without a token to start with"))?;
+            config.t5 = Some(T5 {
+                buckets: meta.required("attention.relative_buckets_count")?,
+                start: start as u32,
+            });
+        }
+        // Diffusion models, which fill in a whole answer at once. They are a
+        // Qwen2, a Llama, an OLMoE and a Qwen3 with experts that attend both
+        // ways.
+        "dream" | "llada" | "llada-moe" | "rnd1" => {
+            config.causal = false;
+            weigh_experts(config, Gating::Softmax, arch == "rnd1");
+            if arch == "llada" {
+                config.rope = Rope::Pairs;
+                config
+                    .layers
+                    .iter_mut()
+                    .for_each(|layer| layer.rope_factors = false);
+            }
+            let file = meta.file;
+            let mask = file.get_usize("tokenizer.ggml.mask_token_id");
+            config.diffusion = Some(Diffusion {
+                mask: mask
+                    .filter(|&mask| mask < config.n_vocab)
+                    .map(|mask| mask as u32),
+                shifted: file.get_bool("diffusion.shift_logits").unwrap_or(true),
+                blocks: matches!(arch.as_str(), "llada" | "llada-moe"),
+            });
+        }
         // Gemma 3n: four residual streams, and gates that are sparse in the
         // first ten layers. The layers after the twentieth read the keys and
         // values of the last layer of their kind before it.
         "gemma3n" => {
             config.activation = Activation::Gelu;
-            config.embedding_scale = (n_embd as f32).sqrt();
+            scale_tokens(config);
             config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(30.0);
             config.value_norm = true;
             config.altup = true;
             config.per_layer_embd = meta
                 .usize("embedding_length_per_layer_input")
                 .unwrap_or(256);
+            if config.per_layer_embd == 0 {
+                return Err(Error::format("Gemma 3n: no inputs of its layers"));
+            }
             for (index, (layer, local)) in settings.windows(config, 5).enumerate() {
                 if local {
                     settings.make_local(layer);
@@ -508,9 +1343,16 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             }
         }
         "gemma4" => {
+            // The experts of the 26B model read and put out through norms of
+            // their own, and their router scales what it reads.
+            let router = |index: usize| format!("blk.{index}.ffn_gate_inp.weight");
+            let mut routers = (0..n_layer).map(router);
+            if config.routing.is_some() || routers.any(|name| meta.file.tensor(&name).is_some()) {
+                return Err(Error::unsupported("Gemma 4 with experts"));
+            }
             config.activation = Activation::Gelu;
-            config.embedding_scale = (n_embd as f32).sqrt();
-            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
+            scale_tokens(config);
+            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(30.0);
             config.value_norm = true;
             config.per_layer_embd = meta.usize("embedding_length_per_layer_input").unwrap_or(0);
             for (layer, local) in settings.windows(config, 0) {
@@ -542,9 +1384,16 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         }
         // OLMo 2 normalizes what its blocks put out, not what they read.
         // OLMo 3 adds windowed layers, three of four, and stretches the
-        // positions of the others only.
+        // positions of the others only. Its older files give all of YaRN's
+        // magnitude on rotated values as their attention factor.
         "olmo2" => {
             config.pre_norms = false;
+            if config.rope_attn_factor != 1.0 {
+                if let Some(yarn) = &mut config.yarn {
+                    // What the rotation multiplies by itself.
+                    yarn.attn_factor = 1.0 / (1.0 + 0.1 * (1.0 / rope_scale).ln());
+                }
+            }
             settings.make_windows(config, 4, false);
             for layer in &mut config.layers {
                 if layer.window > 0 {
@@ -581,10 +1430,14 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             sigmoid_by_default(config, meta);
         }
         "seed_oss" => config.ffn_norm = "post_attention_norm",
-        // Hunyuan normalizes queries and keys after they are rotated.
-        "hunyuan-dense" => {
+        // Hunyuan normalizes queries and keys after they are rotated. The text
+        // side of its image models leaves a part of each head as it is.
+        "hunyuan-dense" | "hunyuan_vl" => {
             config.norm_after_rotation = true;
             stretch_base(config, meta);
+            if arch == "hunyuan_vl" {
+                config.rope_sections = meta.rope_sections()?;
+            }
         }
         "hunyuan-moe" => {
             config.norm_after_rotation = true;
@@ -597,6 +1450,314 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             weigh_experts(config, Gating::Softmax, normalize);
         }
         "bailingmoe2" | "dots1" => {}
+        // MiniMax-01: lightning attention in seven of eight layers, and
+        // experts. The outputs join the normalized inputs, scaled.
+        "minimax-01" => {
+            weigh_unscaled(config, Gating::Softmax, true);
+            let scale = meta.f32("residual_scale");
+            let scale = scale.ok_or_else(|| Error::format("MiniMax-01: no residual scale"))?;
+            config.norm_residual = Some(scale);
+            let recurrent = meta.recurrent_layers(n_layer, 8);
+            for (layer, _) in config.layers.iter_mut().zip(recurrent).filter(|(_, r)| *r) {
+                let shape = Lightning {
+                    heads: layer.n_head,
+                    width: layer.head_dim,
+                };
+                if shape.heads > 1 << 12 || shape.width > 1 << 12 || shape.state_floats() > 1 << 26
+                {
+                    return Err(Error::format(format!(
+                        "lightning attention with {} heads of {}",
+                        shape.heads, shape.width
+                    )));
+                }
+                layer.mixer = Mixer::Lightning(shape);
+                layer.n_head = 0;
+                layer.n_head_kv = 0;
+                unrotated(layer);
+            }
+        }
+        // K-EXAONE: experts after the first layers. Only its windowed layers
+        // rotate.
+        "exaone-moe" => {
+            config.required = &["attn_q_norm", "attn_k_norm"];
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            let base = config.layers[0].rope_base;
+            settings.rotate_windows_only(config, 4, base)?;
+        }
+        // Kolibri: experts in every layer, chosen by their biased scores and
+        // weighed by the sigmoid of the plain ones, and norms around both
+        // halves. Only the windowed layers rotate.
+        "kolibri1" => {
+            config.required = &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "post_attention_norm",
+                "post_ffw_norm",
+            ];
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            if let Some(routing) = &mut config.routing {
+                routing.by_scores = true;
+                routing.groups = 0;
+                routing.scale = 1.0;
+            }
+            let base = config.layers[0].rope_base;
+            settings.rotate_windows_only(config, 0, base)?;
+        }
+        // Maple: experts whose gates and up projections are clamped. Only
+        // the windowed layers rotate.
+        "maple" => {
+            config.required = &["attn_q_norm", "attn_k_norm"];
+            weigh_unscaled(config, Gating::Softmax, true);
+            let base = settings.window_base(config);
+            settings.rotate_windows_only(config, 0, base)?;
+            // The file must have the limits.
+            meta.floats(&meta.key("swiglu_clamp_exp"), n_layer)?;
+            clamp_experts(config, meta, false)?;
+        }
+        // Maion Coder: every few layers, experts in a latent space. Norms
+        // around both halves, and only the windowed layers rotate.
+        "maion-coder" => {
+            config.required = &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "post_attention_norm",
+                "post_ffw_norm",
+            ];
+            weigh_unscaled(config, Gating::Softmax, true);
+            let base = config.layers[0].rope_base;
+            settings.rotate_windows_only(config, 0, base)?;
+        }
+        // Flint: attention sinks, experts after the first layers, and
+        // windowed layers. Its files say which layers rotate.
+        "flint" => {
+            config.required = &["attn_q_norm", "attn_k_norm", "attn_sinks"];
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            settings.need_windows(config, 0)?;
+            let base = config.layers[0].rope_base;
+            settings.make_windows(config, 0, true);
+            let rotates = meta.flags("attention.rope_pattern", n_layer);
+            for (layer, rotates) in config.layers.iter_mut().zip(rotates) {
+                layer.rope_base = base;
+                layer.rope_factors = true;
+                if !rotates {
+                    unrotated(layer);
+                }
+            }
+        }
+        // Laguna: gates on the attention output through a softplus, heads
+        // that differ from layer to layer, and experts after the first
+        // layers. In most models three of four layers are windowed, with
+        // rotary settings of their own that YaRN does not touch.
+        "laguna" => {
+            config.required = &["attn_q_norm", "attn_k_norm", "attn_gate"];
+            config.softplus_gates = 1.0;
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            if window > 0 {
+                let base = settings.window_base(config);
+                let pattern = meta.windows_after_first(n_layer, 4);
+                for (layer, local) in config.layers.iter_mut().zip(pattern) {
+                    if local {
+                        settings.make_local(layer);
+                        layer.rope_base = base;
+                        layer.stretched = false;
+                    }
+                }
+            }
+        }
+        // Step 3.5: a gate per head, experts after the first layers, and
+        // windowed layers. The others rotate half as much of each head. The
+        // networks and the experts may be clamped.
+        "step35" => {
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            settings.need_windows(config, 0)?;
+            for (layer, local) in settings.windows(config, 0) {
+                match local {
+                    true => settings.make_local(layer),
+                    false => layer.rope_dims /= 2,
+                }
+            }
+            clamp_experts(config, meta, true)?;
+            clamp_networks(config, meta, "swiglu_clamp_shexp", true)?;
+        }
+        // MiMo V2: values narrower than keys, attention sinks, and windowed
+        // layers. llama.cpp weighs its experts by a normalized sigmoid and
+        // does not scale them, whatever the file says.
+        "mimo2" => {
+            weigh_unscaled(config, Gating::Sigmoid, true);
+            settings.need_windows(config, 0)?;
+            settings.make_windows(config, 0, false);
+            let scale = meta.f32("attention.value_scale").unwrap_or(1.0);
+            if scale != 0.0 {
+                for layer in &mut config.layers {
+                    layer.attn_scales[1] = scale;
+                }
+            }
+        }
+        // Muse Spark: experts in a latent space, gates on the attention
+        // output, and norms in many places, most of them without gains. Each
+        // half of a block joins the hidden state with factors per channel.
+        // Only the windowed layers rotate.
+        "muse-spark" => {
+            config.required = &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "attn_gate",
+                "attn_resid_alpha",
+                "post_ffw_norm",
+                "ffn_resid_alpha",
+                "ffn_latent_down",
+                "ffn_pre_exp_norm",
+                "ffn_post_exp_norm",
+            ];
+            config.rope = Rope::Pairs;
+            config.unit_embeddings = true;
+            config.unit_heads = true;
+            config.unit_post_norm = true;
+            config.post_gain_first = true;
+            config.post_norm_eps = meta.f32("post_norm_epsilon");
+            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
+            config.logit_scale = 1.0 / meta.f32("logit_scale").unwrap_or(1.0);
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            settings.rotate_windows_only(config, 0, settings.local_rope_base)?;
+            for layer in &mut config.layers {
+                layer.rope_scale = 1.0;
+            }
+        }
+        // SmallThinker: a router that reads the block's input before
+        // attention, and experts with ReLU. In the models with windows every
+        // fourth layer sees everything and does not rotate. llama.cpp gives
+        // them a window of 4096 whatever the file says, and rotates every
+        // layer of a model of four.
+        "smallthinker" => {
+            config.activation = Activation::Relu;
+            if let Some(routing) = &mut config.routing {
+                routing.early = true;
+                routing.normalize = true;
+                routing.scale = 1.0;
+            }
+            if window > 0 {
+                let base = settings.window_base(config);
+                let pattern = meta.windows_after_first(n_layer, 4);
+                for (index, layer) in config.layers.iter_mut().enumerate() {
+                    if pattern[index] {
+                        settings.make_local(layer);
+                        layer.window = 4096;
+                        layer.rope_base = base;
+                        layer.rope_scale = rope_scale;
+                    }
+                    if index % 4 == 0 && n_layer != 4 {
+                        unrotated(layer);
+                    }
+                }
+            }
+        }
+        // Beam: gates and norms around attention, experts after the first
+        // layers, and only windowed layers that rotate. The queries of the
+        // others grow with the position. What the halves of the blocks put
+        // out joins the hidden state like a running average. The `i`th, with
+        // the embeddings as the first, takes the `i`th part of its square.
+        "beam" => {
+            config.required = &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "attn_gate",
+                "post_attention_norm",
+                "post_ffw_norm",
+            ];
+            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            let base = settings.window_base(config);
+            settings.rotate_windows_only(config, 0, base)?;
+            let length = meta.usize("attention.temperature_length").unwrap_or(2048);
+            if length == 0 {
+                return Err(Error::format("Beam: a temperature length of zero"));
+            }
+            config.temperature = Some(Temperature {
+                scale: meta.f32("attention.temperature_scale").unwrap_or(0.1),
+                offset: 1.0,
+                floor: length as f32,
+                power: true,
+                unrotated: true,
+            });
+            let scales = |half: usize| {
+                let half = half as f64;
+                [
+                    ((half - 1.0) / half).sqrt() as f32,
+                    (1.0 / half.sqrt()) as f32,
+                ]
+            };
+            for (index, layer) in config.layers.iter_mut().enumerate() {
+                layer.attn_scales = scales(2 * index + 2);
+                layer.ffn_scales = scales(2 * index + 3);
+            }
+        }
+        // Grok: norms around both halves, scores scaled and capped, and GELU
+        // experts. Grok 2 has a network beside them.
+        "grok" => {
+            config.activation = Activation::Gelu;
+            config.post_norms[0] = "attn_output_norm";
+            config.required = &["attn_output_norm", "post_ffw_norm"];
+            if meta.file.tensor("blk.0.layer_output_norm.weight").is_some() {
+                config.post_norms[1] = "layer_output_norm";
+                config.required = &["attn_output_norm", "layer_output_norm"];
+            }
+            // The defaults are those of Grok 1, whose files lack the keys.
+            let number = |key: &str, default: f32| meta.f32(key).unwrap_or(default);
+            config.embedding_scale = number("embedding_scale", 78.383_67);
+            config.logit_scale = 1.0 / number("logit_scale", 0.577_350_26);
+            config.logit_softcap = number("final_logit_softcapping", 0.0);
+            config.attention_softcap = number("attn_logit_softcapping", 30.0);
+            let scale = number("attention.output_scale", 0.088_388_346);
+            for layer in &mut config.layers {
+                layer.attention_scale = scale;
+            }
+            if let Some(yarn) = &mut config.yarn {
+                yarn.beta_fast = number("rope.scaling.yarn_beta_fast", 8.0);
+            }
+            weigh_unscaled(config, Gating::Softmax, true);
+            if let Some(routing) = &mut config.routing {
+                routing.shared_scale = std::f32::consts::FRAC_1_SQRT_2;
+            }
+        }
+        // GroveMoE: a Qwen3 with experts, and chunk experts that groups of
+        // them share.
+        "grovemoe" => {
+            config.required = &["attn_q_norm", "attn_k_norm"];
+            weigh_unscaled(config, Gating::Softmax, true);
+            let size = meta.required("experts_per_group")?;
+            let scale = meta
+                .f32("expert_group_scale")
+                .ok_or_else(|| Error::format("GroveMoE: missing expert group scale"))?;
+            if let Some(routing) = &mut config.routing {
+                routing.by_scores = true;
+                routing.chunks = Some(Chunks { size, scale });
+            }
+        }
+        // DBRX: a LayerNorm before each half, clamped queries, keys and
+        // values, and experts.
+        "dbrx" => {
+            use_layer_norm(config, meta);
+            config.ffn_norm = "attn_output_norm";
+            config.clamp_qkv = meta.f32("attention.clamp_kqv").unwrap_or(0.0);
+            weigh_unscaled(config, Gating::Softmax, true);
+        }
+        // Arctic: a network as wide as the hidden state, and experts beside
+        // it that read the block's input, behind a norm of their own.
+        "arctic" => {
+            config.rope = Rope::Pairs;
+            config.experts_beside = true;
+            weigh_unscaled(config, Gating::Softmax, true);
+            for layer in &mut config.layers {
+                layer.n_ff = n_embd;
+            }
+        }
         "minimax-m2" => {
             if let Some(routing) = &mut config.routing {
                 routing.normalize = true;
@@ -649,6 +1810,40 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
         }
+        // Cohere 2 with experts after the first layers, averaged with a
+        // network that every token goes through. Its windowed layers rotate,
+        // and so do those first layers. The file names the kind of norm by
+        // its epsilon.
+        "cohere2moe" => {
+            config.rope = Rope::Pairs;
+            let rms = meta.f32("attention.layer_norm_rms_epsilon").unwrap_or(0.0);
+            if rms == 0.0 {
+                use_layer_norm(config, meta);
+            }
+            config.parallel = true;
+            if let Some(scale) = meta.f32("logit_scale").filter(|&scale| scale != 0.0) {
+                config.logit_scale = 1.0 / scale;
+            }
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            if let Some(routing) = &mut config.routing {
+                routing.shared_scale = 0.5;
+            }
+            settings.need_windows(config, 4)?;
+            let base = config.layers[0].rope_base;
+            let lead = meta.usize("leading_dense_block_count").unwrap_or(0);
+            let pattern = meta.windows_after_first(n_layer, 4);
+            for (index, layer) in config.layers.iter_mut().enumerate() {
+                if pattern[index] {
+                    settings.make_local(layer);
+                    layer.rope_base = base;
+                    layer.rope_scale = rope_scale;
+                    layer.rope_factors = true;
+                } else if index >= lead {
+                    unrotated(layer);
+                }
+            }
+        }
         // StableLM 2. The 12B runs attention and its network side by side,
         // which its file shows by leaving out the second norm.
         "stablelm" => {
@@ -680,6 +1875,12 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.layers.iter_mut().for_each(unrotated);
         }
         "starcoder2" | "codeshell" => {
+            use_layer_norm(config, meta);
+            use_ungated(config, Activation::Gelu);
+        }
+        // The text side of Pocket TTS.
+        "pockettts" => {
+            config.rope = Rope::Pairs;
             use_layer_norm(config, meta);
             use_ungated(config, Activation::Gelu);
         }
@@ -740,23 +1941,43 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         }
         // Every RWKV block mixes time with a recurrent state and normalizes
         // with layer norms.
-        "rwkv6" | "rwkv7" => {
+        //
+        // RWKV's distillations of Qwen 2 have its norms and networks, and may
+        // share keys and values between heads.
+        "rwkv6" | "rwkv7" | "rwkv6qwen2" | "arwkv7" => {
             let head_size = settings.rwkv_head_size;
             if head_size == 0 || n_embd % head_size != 0 || head_size > 1024 {
                 return Err(Error::format(format!(
                     "RWKV heads of {head_size} do not fit a width of {n_embd}"
                 )));
             }
+            let heads = n_embd / head_size;
+            let kv_heads = match (arch.as_str(), config.layers[0].n_head_kv) {
+                ("rwkv6qwen2", shared) if shared > 0 => shared,
+                _ => heads,
+            };
+            if heads % kv_heads != 0 {
+                return Err(Error::format(format!(
+                    "{heads} heads cannot share {kv_heads} key/value heads"
+                )));
+            }
+            let qwen = matches!(arch.as_str(), "rwkv6qwen2" | "arwkv7");
             config.rwkv = Some(Rwkv {
                 head_size,
-                rescale_every: meta.usize("rescale_every_n_layers").unwrap_or(0),
+                rescale_every: match qwen {
+                    true => 0,
+                    false => meta.usize("rescale_every_n_layers").unwrap_or(0),
+                },
+                qwen,
+                kv_heads,
             });
-            use_layer_norm(config, meta);
-            config.ffn_norm = "attn_norm_2";
-            let mixer = if arch == "rwkv6" {
-                Mixer::Rwkv6
-            } else {
-                Mixer::Rwkv7
+            if !qwen {
+                use_layer_norm(config, meta);
+                config.ffn_norm = "attn_norm_2";
+            }
+            let mixer = match arch.starts_with("rwkv6") {
+                true => Mixer::Rwkv6,
+                false => Mixer::Rwkv7,
             };
             for layer in &mut config.layers {
                 layer.mixer = mixer;
@@ -771,27 +1992,19 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.rope = Rope::Pairs;
             weigh_experts(config, Gating::Softmax, false);
         }
+        // DeepSeek OCR's text side: DeepSeek V2 with ordinary attention. Its
+        // files describe the latent attention it does not have.
+        "deepseek2-ocr" => {
+            for layer in &mut config.layers {
+                rotate_plainly(layer);
+                layer.rope_dims = layer.head_dim;
+                layer.n_head_kv = layer.n_head;
+            }
+        }
         // DeepSeek V2 and V3, and the models converted to their shape:
         // latent attention, rotated in pairs, and experts.
         "deepseek2" | "mistral4" => {
-            config.rope = Rope::Pairs;
-            let rope_dims = config.layers[0].rope_dims;
-            let mla = meta.mla(rope_dims)?;
-            let (rotary, score_scale) = meta.deepseek2_scales(
-                1.0 / rope_scale,
-                mla.nope_dims + rope_dims,
-                config.rope_attn_factor,
-                config.yarn.is_some(),
-            );
-            if let Some(yarn) = &mut config.yarn {
-                yarn.attn_factor = rotary;
-            }
-            for layer in &mut config.layers {
-                layer.n_head_kv = 1;
-                layer.head_dim = rope_dims + mla.kv_rank;
-                layer.attention_scale = score_scale;
-            }
-            config.mla = Some(mla);
+            deepseek_attention(config, meta, rope_scale)?;
             // Files without a gating function weigh experts by a softmax,
             // except GLM 4.7 Lite, which llama.cpp knows by its shape.
             let unnamed = matches!(meta.usize("expert_gating_func"), None | Some(0));
@@ -801,18 +2014,205 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
         }
+        // DeepSeek V3's blocks between hyper-connections (mHC). The map's
+        // outputs are clamped before they become mixing weights, as its own
+        // code does it.
+        "xing4_0" => {
+            deepseek_attention(config, meta, rope_scale)?;
+            let eps = meta.hyper_eps()?;
+            config.hyper = Some(Hyper {
+                mixing: meta.sinkhorn(eps, 30.0, true)?,
+                ..meta.hyper()?
+            });
+        }
+        // Hy 4: latent attention with sinks, and a gate on what it puts out,
+        // between hyper-connections whose streams do not mix.
+        "hy_v4" => {
+            config.rope = Rope::Pairs;
+            use_latent_attention(config, meta)?;
+            sigmoid_by_default(config, meta);
+            clamp_experts(config, meta, false)?;
+            config.hyper = Some(independent_streams(meta)?);
+            if meta.usize("attention.indexer.top_k").unwrap_or(0) > 0 {
+                let own = meta.marks("attention.indexer.types", n_layer);
+                let indexer = Indexer {
+                    rotates_end: true,
+                    ..meta.indexer(config.rope, Some(config.norm_eps))?
+                };
+                config.index_layers(indexer, 1, &own)?;
+            }
+        }
+        // Hy 4 Flash: some layers look back over a window, with bases and
+        // heads of their own, and the others choose blocks of positions.
+        // Norms are around both halves, and experts work in a smaller space.
+        "hy_v4_flash" => {
+            config.rope = Rope::Pairs;
+            use_latent_attention(config, meta)?;
+            sigmoid_by_default(config, meta);
+            clamp_experts(config, meta, false)?;
+            config.hyper = Some(independent_streams(meta)?);
+            config.read_engram(meta, true)?;
+            for (layer, local) in settings.windows(config, 0) {
+                if local && window == 0 {
+                    return Err(Error::format("missing attention window"));
+                }
+                if local {
+                    layer.window = window;
+                    layer.rope_base = settings.local_rope_base;
+                }
+            }
+            if meta.usize("attention.indexer.top_k").unwrap_or(0) > 0 {
+                config.index_blocks(meta)?;
+            }
+        }
+        // DeepSeek V4: attention over a window and over rows that stand for
+        // blocks of positions, between hyper-connections. The first layers
+        // choose their experts by the token.
+        "deepseek4" => {
+            config.compress_layers(meta, window, rope_scale, true)?;
+            config.hash_layers = meta.usize("hash_layer_count").unwrap_or(0);
+            config.hyper = Some(Hyper {
+                merge: Merge::Learned,
+                ..compressed_streams(config, meta)?
+            });
+        }
+        // DeepSeek V4.1: layers share rows and choices of them, and halves
+        // read the streams with the weights of the half before. Some layers
+        // look n-grams up in a table.
+        "deepseek41" => {
+            config.compress_layers(meta, window, rope_scale, false)?;
+            config.hyper = Some(Hyper {
+                merge: Merge::Last,
+                lagged: true,
+                ..compressed_streams(config, meta)?
+            });
+            config.read_engram(meta, false)?;
+            if let Some(routing) = &mut config.routing {
+                routing.normalize &= routing.used > 1;
+                routing.sum_eps = 1e-20;
+            }
+        }
+        // DeepSeek V3.2 and GLM 5: DeepSeek V3 with sparse attention. The
+        // layers of GLM 5.2 share indexers in a pattern that its files may
+        // leave out, and those with a shorter context do not.
+        "deepseek32" | "glm-dsa" => {
+            deepseek_attention(config, meta, rope_scale)?;
+            normalize_if_told(config, meta);
+            let glm = arch == "glm-dsa";
+            if glm {
+                sigmoid_by_default(config, meta);
+            }
+            let rope = if glm { Rope::Pairs } else { Rope::Halves };
+            let listed = meta.usize_array("attention.indexer.types");
+            let mut own = meta.flags("attention.indexer.types", n_layer);
+            let sharing = glm && listed.is_none() && config.n_ctx_train >= 1 << 20;
+            for (layer, own) in own.iter_mut().enumerate() {
+                *own = match sharing {
+                    true => layer < 2 || (layer - 2) % 4 == 0,
+                    false => !glm || *own,
+                };
+            }
+            let indexer = meta.indexer(rope, Some(1e-6))?;
+            config.index_layers(indexer, 1, &own)?;
+        }
+        // dots.note: sparse attention in the layers that attend to all of
+        // the context. The others look back over a window, with latents and
+        // heads of their own sizes. Every head has a gate, and the keys that
+        // heads share a norm.
+        "dots3note" => {
+            config.rope = Rope::Pairs;
+            normalize_if_told(config, meta);
+            config.indexer = Some(meta.indexer(Rope::Halves, Some(1e-6))?);
+            let full = meta.mla(config.layers[0].rope_dims)?;
+            let local = latent(
+                meta.required("attention.kv_lora_rank_swa")?,
+                meta.required("attention.key_length_mla_swa")?,
+                meta.required("attention.value_length_mla_swa")?,
+                full.shared_dims,
+            )?;
+            if window == 0 {
+                return Err(Error::format("dots.note: missing attention window"));
+            }
+            for (layer, windowed) in settings.windows(config, 0) {
+                if windowed {
+                    settings.make_local(layer);
+                    layer.rope_scale = rope_scale;
+                    layer.rope_dims = full.shared_dims;
+                    make_latent(layer, local);
+                } else {
+                    make_latent(layer, full);
+                }
+            }
+            for layer in 0..n_layer {
+                if config.layers[layer].window == 0 {
+                    config.add_index(layer, 1);
+                }
+            }
+        }
+        // Mistral Large 4: sparse latent attention. Some layers do not
+        // rotate, and then their heads take all of their keys from the
+        // latent. Some read the latents of earlier layers, and some the
+        // choice of an earlier indexer. Queries grow with the position, by
+        // factors of each head's own.
+        "mistral-large4" => {
+            config.rope = Rope::Pairs;
+            normalize_if_told(config, meta);
+            config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
+            let log_mul = meta.f32("rope.scaling.yarn_log_multiplier").unwrap_or(0.0);
+            if let Some(yarn) = &mut config.yarn {
+                yarn.attn_factor = meta.yarn_magnitude(1.0 / rope_scale, 1.0, log_mul);
+            }
+            let eps = meta.f32("attention.layer_norm_epsilon").unwrap_or(1e-6);
+            let types = meta.flags("attention.indexer.types", n_layer);
+            let indexer = meta.indexer(Rope::Pairs, Some(eps))?;
+            config.index_layers(indexer, 1, &types)?;
+            let rotated = meta.mla(config.layers[0].rope_dims)?;
+            let still = latent(rotated.kv_rank, rotated.key_dims(), rotated.value_dims, 0)?;
+            let rotates = meta.flags("attention.rope_pattern", n_layer);
+            let sources = match meta.usize_array("attention.kv_source_map") {
+                Some(sources) if sources.len() >= n_layer => sources,
+                Some(_) => return Err(Error::format("too few sources of keys and values")),
+                None => (0..n_layer).collect(),
+            };
+            for (index, layer) in config.layers.iter_mut().enumerate() {
+                if rotates[index] {
+                    make_latent(layer, rotated);
+                } else {
+                    make_latent(layer, still);
+                    unrotated(layer);
+                }
+                layer.kv_source = Some(sources[index]).filter(|&source| source != index);
+            }
+        }
+        // MiniMax M3: OpenAI's clamped SwiGLU, and attention that sees the
+        // best blocks of positions. Each key/value head has an indexer head
+        // of its own, in all layers with experts unless the file lists them.
+        "minimax-m3" => {
+            config.activation = Activation::SwigluOai;
+            normalize_if_told(config, meta);
+            config.indexer = Some(Indexer {
+                block: meta.required("attention.indexer.block_size")?,
+                local: meta.usize("attention.indexer.local_blocks").unwrap_or(0),
+                per_head: true,
+                weighted: false,
+                ..meta.indexer(Rope::Halves, None)?
+            });
+            let listed = meta.usize_array("attention.indexer.types").is_some();
+            let types = meta.flags("attention.indexer.types", n_layer);
+            let dense = meta.usize("leading_dense_block_count").unwrap_or(0);
+            for (layer, own) in types.into_iter().enumerate() {
+                if own && (listed || layer >= dense) {
+                    config.add_index(layer, 1);
+                }
+            }
+        }
         // Inkling 2 and Inkling 2 Mini. Positions come from a learned bias
         // on distances, not rotation. The experts are weighed by sigmoids
         // and normalized, which llama.cpp hard-codes for these models rather
         // than reading it from the file.
         "inkling2" | "inkling2_loop" => {
             let inkling = meta.inkling(config.n_vocab, n_layer, arch == "inkling2_loop")?;
-            let beta = meta.f32("activation.situ_beta").unwrap_or(0.0);
-            let linear = meta.f32("activation.situ_linear_beta").unwrap_or(0.0);
-            if !(beta.is_finite() && beta > 0.0 && linear.is_finite() && linear >= 0.0) {
-                return Err(Error::format("Inkling: invalid SiTU activation settings"));
-            }
-            config.activation = Activation::Situ { beta, linear };
+            config.activation = meta.situ()?;
             config.logit_softcap = meta.f32("final_logit_softcapping").unwrap_or(0.0);
             if window == 0 {
                 return Err(Error::format("Inkling: missing attention window"));
@@ -829,6 +2229,14 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             weigh_experts(config, Gating::Sigmoid, true);
             config.inkling = Some(inkling);
         }
+        // Draft models: a block of a Llama, blocks of a Qwen3, and blocks of a
+        // Gemma 4.
+        "eagle3" => {
+            config.rope = Rope::Pairs;
+            Draft::eagle(config, settings)?;
+        }
+        "dflash" => Draft::block(config, settings)?,
+        "gemma4-assistant" => Draft::assistant(config, settings)?,
         _ => unreachable!("architecture was checked by the caller"),
     }
     Ok(())

@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Finish, Options, Overflow, Piece, Stats};
+use smallm::gpu::DeviceChoice;
 use smallm::model::{CacheType, Embedder, Pooling, normalize};
 use smallm::request::{Job, calls_json};
 use smallm::{Error, Model, Sampler, SamplerConfig, Session, SessionConfig};
@@ -134,14 +135,22 @@ pub struct SmallmSessionParams {
     pub n_threads: u32,
     /// Prompt tokens evaluated together.
     pub n_batch: u32,
-    /// Where to compute. Zero is the CPU, the only device so far.
+    /// Where to compute. Zero is the CPU, and other numbers are those of the
+    /// GPUs, from one on. [`SMALLM_DEVICE_AUTO`] takes the graphics cards, as
+    /// far as they run the model.
     pub device: u32,
     /// Threads to read prompts with.
     pub n_threads_batch: u32,
     /// What the key/value cache keeps: 0 for 16-bit floats, half the
     /// memory, or 1 for 32-bit floats.
     pub cache_type: u32,
+    /// Layers that run on a GPU, counted from the model's end. Zero is for as
+    /// many as fit.
+    pub n_gpu_layers: u32,
 }
+
+/// A [`SmallmSessionParams::device`] that leaves the choice to the library.
+pub const SMALLM_DEVICE_AUTO: u32 = u32::MAX;
 
 /// Options for sampling. See `smallm_sampler_default_params`.
 #[repr(C)]
@@ -216,6 +225,37 @@ pub type SmallmPieceCallback = Option<
 #[unsafe(no_mangle)]
 pub extern "C" fn smallm_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+/// How many GPUs there are that models can run on.
+#[unsafe(no_mangle)]
+pub extern "C" fn smallm_gpu_count() -> usize {
+    smallm::gpu::devices().len()
+}
+
+/// Writes the name of GPU `number`, counted from one, to `buffer`, as much of
+/// it as fits with a zero byte after it. Returns the length of the whole name,
+/// or zero when there is no such GPU.
+///
+/// # Safety
+///
+/// `buffer` must be null or have room for `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_gpu_name(number: u32, buffer: *mut c_char, size: usize) -> usize {
+    let index = (number as usize).wrapping_sub(1);
+    let Some(device) = smallm::gpu::devices().into_iter().nth(index) else {
+        return 0;
+    };
+    let name = device.name.as_bytes();
+    if !buffer.is_null() && size > 0 {
+        let len = name.len().min(size - 1);
+        // SAFETY: guaranteed by the caller, and the length was cut to fit.
+        unsafe {
+            std::ptr::copy_nonoverlapping(name.as_ptr().cast(), buffer, len);
+            buffer.add(len).write(0);
+        }
+    }
+    name.len()
 }
 
 /// The message of the last failure on this thread. Valid until the next
@@ -508,6 +548,7 @@ pub extern "C" fn smallm_session_default_params() -> SmallmSessionParams {
         device: 0,
         n_threads_batch: 0,
         cache_type: 0,
+        n_gpu_layers: 0,
     }
 }
 
@@ -531,10 +572,18 @@ pub unsafe extern "C" fn smallm_session_new(
     let params = unsafe { params.as_ref() }
         .copied()
         .unwrap_or_else(|| smallm_session_default_params());
-    if params.device != 0 {
-        fail(Status::Unsupported, "only device 0, the CPU, is available");
-        return std::ptr::null_mut();
-    }
+    let device = match params.device {
+        0 => DeviceChoice::Cpu,
+        SMALLM_DEVICE_AUTO => DeviceChoice::Auto,
+        number => {
+            let device = smallm::gpu::devices().into_iter().nth(number as usize - 1);
+            let Some(device) = device else {
+                fail(Status::Invalid, "there is no GPU of this number");
+                return std::ptr::null_mut();
+            };
+            DeviceChoice::Devices(vec![device])
+        }
+    };
     let cache = match params.cache_type {
         0 => CacheType::F16,
         1 => CacheType::F32,
@@ -554,6 +603,11 @@ pub unsafe extern "C" fn smallm_session_new(
         batch: params.n_batch as usize,
         kernels: None,
         cache,
+        device,
+        gpu_layers: match params.n_gpu_layers {
+            0 => None,
+            layers => Some(layers as usize),
+        },
     };
     match Session::new(Arc::clone(&model.0), config) {
         Ok(session) => Box::into_raw(Box::new(SmallmSession(session, None))),
@@ -1088,8 +1142,9 @@ pub unsafe extern "C" fn smallm_request(
 
 /// Prepares to make embeddings with a model, or to score documents with a
 /// reranking one. `pooling` is how the output becomes one vector: "mean",
-/// "cls" or "last", or null for what the model's file says. Zero threads
-/// picks one per physical core. Returns null on failure.
+/// "cls" or "last". It is "none" for a vector of every token, and null for
+/// what the model's file says. Zero threads picks one per physical core.
+/// Returns null on failure.
 ///
 /// # Safety
 ///
@@ -1112,7 +1167,7 @@ pub unsafe extern "C" fn smallm_embedder_new(
         None => Embedder::new(model, threads),
         Some(Some(pooling)) => Embedder::with_pooling(model, threads, pooling),
         Some(None) => {
-            fail(Status::Invalid, "pooling is mean, cls or last");
+            fail(Status::Invalid, "pooling is mean, cls, last or none");
             return std::ptr::null_mut();
         }
     };
@@ -1141,7 +1196,8 @@ pub unsafe extern "C" fn smallm_embedder_free(embedder: *mut SmallmEmbedder) {
 
 /// Writes the embedding of `text`, of length one, to `out` and returns its
 /// number of floats, or a negative status. When that is more than `len`,
-/// nothing is written.
+/// nothing is written. The vectors of every token are written one after the
+/// other, as they are.
 ///
 /// # Safety
 ///
@@ -1164,7 +1220,9 @@ pub unsafe extern "C" fn smallm_embed(
     let tokens = embedder.0.tokens(&text);
     match embedder.0.embed(&tokens) {
         Ok(mut vector) => {
-            normalize(&mut vector);
+            if embedder.0.pooling() != Pooling::Each {
+                normalize(&mut vector);
+            }
             if !out.is_null() && vector.len() <= len {
                 // SAFETY: the caller guarantees room for `len` floats.
                 unsafe { std::ptr::copy_nonoverlapping(vector.as_ptr(), out, vector.len()) };
@@ -1472,15 +1530,23 @@ mod tests {
                 device: 0,
                 n_threads_batch: 3,
                 cache_type: 1,
+                n_gpu_layers: 0,
             };
             let session = smallm_session_new(model, &params);
             assert!(!session.is_null(), "{}", last_error());
             let gpu = SmallmSessionParams {
-                device: 1,
+                device: 1000,
                 ..params
             };
             assert!(smallm_session_new(model, &gpu).is_null());
-            assert!(last_error().contains("CPU"), "{}", last_error());
+            assert!(last_error().contains("GPU"), "{}", last_error());
+            let mut name = [1; 4];
+            assert_eq!(smallm_gpu_name(0, name.as_mut_ptr(), name.len()), 0);
+            assert_eq!(smallm_gpu_name(1000, name.as_mut_ptr(), name.len()), 0);
+            if smallm_gpu_count() > 0 {
+                assert!(smallm_gpu_name(1, name.as_mut_ptr(), name.len()) > 0);
+                assert_eq!(name[3], 0);
+            }
             smallm_model_free(model);
             assert_eq!(smallm_session_n_ctx(session), 256);
 

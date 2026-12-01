@@ -252,6 +252,16 @@ fn float_kernels_match_the_definition() {
             }
             let expected: f64 = new.iter().zip(&reader).map(|(x, y)| x * *y as f64).sum();
             assert_close(read, expected, n as f64, kernels.name);
+
+            let mut row = b.clone();
+            let decays = rng.floats(n, 0.0, 1.0);
+            let read = kernels.decay_row(&mut row, &decays, &reader);
+            let new: Vec<f64> = (0..n).map(|i| b[i] as f64 * decays[i] as f64).collect();
+            for i in 0..n {
+                assert_close(row[i], new[i], 1.0, kernels.name);
+            }
+            let expected: f64 = new.iter().zip(&reader).map(|(x, y)| x * *y as f64).sum();
+            assert_close(read, expected, n as f64, kernels.name);
         }
     }
 }

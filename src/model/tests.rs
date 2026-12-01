@@ -5,16 +5,21 @@
 //! reference implementation on real models is checked by the golden tests
 //! in `tests/`.
 
+mod streams;
+mod unusual;
+
 use std::sync::Arc;
 
 use super::*;
+use crate::diffuse::Diffuser;
 use crate::error::Error;
+use crate::gguf::Gguf;
 use crate::kernels::{self, Kernels};
 use crate::tensor::TensorType;
-use crate::testing::{Rng, TinyModel};
+use crate::testing::{MIXTURES, Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 46] = [
+const ARCHS: [&str; 81] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -61,6 +66,41 @@ const ARCHS: [&str; 46] = [
     "spark2_5",
     "bitnet",
     "gemma3n",
+    "refact",
+    "bloom",
+    "jais",
+    "mpt",
+    "deci",
+    "domynedge",
+    "muse-glimmer",
+    "minicpm3",
+    "plm",
+    "talkie",
+    "hunyuan_vl",
+    "sensenova_u1",
+    "kimi-linear",
+    "bailingmoe3",
+    "deepseek32",
+    "glm-dsa",
+    "mistral-large4",
+    "dots3note",
+    "minimax-m3",
+    "arctic",
+    "beam",
+    "cohere2moe",
+    "dbrx",
+    "exaone-moe",
+    "flint",
+    "grok",
+    "grovemoe",
+    "kolibri1",
+    "laguna",
+    "maion-coder",
+    "maple",
+    "mimo2",
+    "muse-spark",
+    "smallthinker",
+    "step35",
 ];
 
 const QUANT_TYPES: [TensorType; 25] = [
@@ -130,14 +170,15 @@ fn logits(model: &Arc<Model>, tokens: &[u32], threads: usize, batch: usize) -> V
 }
 
 /// Largest difference between two logit vectors, relative to their scale.
+/// Tokens that are never an answer are minus infinity in both.
 fn relative_error(got: &[f32], expected: &[f64]) -> f64 {
     assert_eq!(got.len(), expected.len());
-    let scale = expected
-        .iter()
-        .fold(1.0f64, |max, value| max.max(value.abs()));
+    let finite = expected.iter().filter(|value| value.is_finite());
+    let scale = finite.fold(1.0f64, |max, value| max.max(value.abs()));
     let worst = got
         .iter()
         .zip(expected)
+        .filter(|(g, e)| **g as f64 != **e)
         .fold(0.0f64, |max, (g, e)| max.max((*g as f64 - e).abs()));
     worst / scale
 }
@@ -236,7 +277,8 @@ mod oracle {
             scale *= yarn.attn_factor as f64 * (0.1 * factor.ln() + 1.0);
             let low = correction_dim(yarn.beta_fast).floor().max(0.0);
             let high = correction_dim(yarn.beta_slow).ceil().min(n as f64 - 1.0);
-            (low, if low == high { high + 0.001 } else { high })
+            let high = if low == high { high + 0.001 } else { high };
+            (low, high, yarn.share as f64)
         });
         for i in 0..n / 2 {
             let frequency = (spec.rope_base as f64).powf(-2.0 * i as f64 / n as f64);
@@ -244,15 +286,26 @@ mod oracle {
             let extrapolation = frequency / divisor;
             let interpolation = extrapolation * spec.rope_scale as f64;
             let inv_freq = match ramp {
-                Some((low, high)) => {
+                Some((low, high, share)) => {
                     let linear = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
-                    let extrapolation_factor = 1.0 - linear;
+                    let extrapolation_factor = (1.0 - linear) * share;
                     interpolation * (1.0 - extrapolation_factor)
                         + extrapolation * extrapolation_factor
                 }
                 None => interpolation,
             };
-            let angle = position as f64 * inv_freq;
+            // Text positions are zero along the fourth axis of M-RoPE.
+            let moves = config.rope_sections.is_none_or(|[t, h, w, e]| {
+                let axes = [t, h, w, e];
+                let starts = [0, t, t + h, t + h + w];
+                let at = i % axes.iter().sum::<usize>();
+                !(starts[3]..starts[3] + axes[3]).contains(&at)
+            });
+            let angle = if moves {
+                position as f64 * inv_freq
+            } else {
+                0.0
+            };
             let (a, b) = match config.rope {
                 Rope::Pairs => (2 * i, 2 * i + 1),
                 Rope::Halves => (i, i + n / 2),
@@ -299,6 +352,14 @@ mod oracle {
                 let (gate, up) = (gate.min(7.0), up.clamp(-7.0, 7.0));
                 gate / (1.0 + (-1.702 * gate).exp()) * (up + 1.0)
             }
+            Activation::SiluClamped {
+                gate: cap,
+                up: limit,
+            } => {
+                let limit = limit as f64;
+                let (gate, up) = (gate.min(cap as f64), up.clamp(-limit, limit));
+                gate / (1.0 + (-gate).exp()) * up
+            }
             Activation::Situ { beta, linear } => {
                 let (beta, linear) = (beta as f64, linear as f64);
                 let up = if linear > 0.0 {
@@ -308,6 +369,7 @@ mod oracle {
                 };
                 beta * (gate / beta).tanh() / (1.0 + (-gate).exp()) * up
             }
+            Activation::Relu => gate.max(0.0) * up,
             Activation::ReluSquared => gate.max(0.0).powi(2) * up,
             Activation::Xielu {
                 alpha_n,
@@ -325,9 +387,11 @@ mod oracle {
         }
     }
 
-    /// A feed-forward network, gated or not.
-    fn feed_forward(model: &Model, w: &Dense, h: &[f64]) -> Vec<f64> {
-        feed_forward_biased(model, w, h, None, model.config().activation)
+    /// A feed-forward network of layer `index`, gated or not.
+    fn feed_forward(model: &Model, index: usize, w: &Dense, h: &[f64]) -> Vec<f64> {
+        let c = model.config();
+        let activation = c.layers[index].activation.unwrap_or(c.activation);
+        feed_forward_biased(model, w, h, None, activation)
     }
 
     /// The same, with each projection's bias when it has one (gpt-oss
@@ -361,14 +425,27 @@ mod oracle {
             Some(gain) => rms_norm(&mixed, Some(gain), model.config().norm_eps),
             None => mixed,
         };
+        let mixed: Vec<f64> = match &w.divisors {
+            Some(divisors) => mixed
+                .iter()
+                .zip(divisors)
+                .map(|(v, d)| v / *d as f64)
+                .collect(),
+            None => mixed,
+        };
         add(apply(model, &w.down, &mixed), 2)
     }
 
-    /// A mixture of experts, following llama.cpp's routing step by step.
-    fn mixture(model: &Model, w: &Experts, h: &[f64]) -> Vec<f64> {
+    /// The mixture of experts of layer `index`, following llama.cpp's routing
+    /// step by step. The experts read `h`, and an early router reads `raw`,
+    /// the block's input.
+    fn mixture(model: &Model, index: usize, w: &Experts, h: &[f64], raw: &[f64]) -> Vec<f64> {
         let c = model.config();
-        let routing = c.routing.expect("routing");
-        let scores = apply(model, &w.router, h);
+        let spec = &c.layers[index];
+        let mut routing = c.routing.expect("routing");
+        routing.count = w.count();
+        routing.used = spec.experts_used;
+        let scores = apply(model, &w.router, if routing.early { raw } else { h });
         let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
         let softmax = |x: &[f64]| {
             let top = x.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -380,8 +457,16 @@ mod oracle {
             Gating::Softmax => softmax(&scores),
             Gating::Sigmoid => scores.iter().map(|&s| sigmoid(s)).collect(),
             Gating::SoftmaxChosen => scores.clone(),
+            Gating::SqrtSoftplus => unreachable!("this oracle has no such model"),
         };
-        let key = |e: usize| probs[e] + w.choice_bias.as_ref().map_or(0.0, |b| b[e] as f64);
+        let key = |e: usize| {
+            let own = if routing.by_scores {
+                scores[e]
+            } else {
+                probs[e]
+            };
+            own + w.choice_bias.as_ref().map_or(0.0, |b| b[e] as f64)
+        };
         // Group-limited routing: groups are ranked by the sum of their two
         // best keys, and experts come from the best groups only.
         let mut allowed = vec![true; routing.count];
@@ -413,36 +498,91 @@ mod oracle {
         }
         weights.iter_mut().for_each(|w| *w *= routing.scale as f64);
 
-        let mut out = vec![0.0; c.n_embd];
-        for (&expert, weight) in chosen.iter().zip(weights) {
-            let dense = Dense {
-                gate: w.gate.map(|gate| gate.expert(expert)),
-                up: w.up.expert(expert),
-                down: w.down.expert(expert),
-                sub_norm: None,
-            };
-            let biases = w
-                .biases
-                .as_ref()
-                .map(|matrices| matrices.each_ref().map(|m| row_of(model, m, expert)));
-            let (inner, outer) = match routing.weigh_inputs {
-                true => (weight, 1.0),
-                false => (1.0, weight),
-            };
-            let h: Vec<f64> = h.iter().map(|value| value * inner).collect();
-            let result = feed_forward_biased(model, &dense, &h, biases, c.activation);
-            out.iter_mut()
-                .zip(result)
-                .for_each(|(o, r)| *o += outer * r);
-        }
+        // The sum of the outputs of these experts for `h`.
+        let run = |w: &Experts, chosen: &[(usize, f64)], h: &[f64]| {
+            let mut out = vec![0.0; w.up.matrix.cols];
+            for &(expert, weight) in chosen {
+                let gate = w.gate.map(|gate| gate.expert(expert));
+                let dense = Dense::plain(gate, w.up.expert(expert), w.down.expert(expert));
+                let biases = w
+                    .biases
+                    .as_ref()
+                    .map(|matrices| matrices.each_ref().map(|m| row_of(model, m, expert)));
+                let (inner, outer) = match routing.weigh_inputs {
+                    true => (weight, 1.0),
+                    false => (1.0, weight),
+                };
+                let h: Vec<f64> = h.iter().map(|value| value * inner).collect();
+                let activation = spec.expert_activation.unwrap_or(c.activation);
+                let mut result = feed_forward_biased(model, &dense, &h, biases, activation);
+                if let Some(gain) = &w.post_norm {
+                    result = gain_first(&result, gain, c.post_eps());
+                }
+                out.iter_mut()
+                    .zip(result)
+                    .for_each(|(o, r)| *o += outer * r);
+            }
+            out
+        };
+        let picked: Vec<(usize, f64)> = chosen.iter().copied().zip(weights).collect();
+        let mut out = match &w.latent {
+            None => run(w, &picked, h),
+            Some(latent) => {
+                let mut inner = apply(model, &latent.down, h);
+                if let Some(gain) = &latent.norm {
+                    inner = rms_norm(&inner, Some(gain), c.norm_eps);
+                }
+                let mut sum = run(w, &picked, &inner);
+                if let Some(gain) = &latent.sum_norm {
+                    sum = rms_norm(&sum, Some(gain), c.norm_eps);
+                }
+                apply(model, &latent.up, &sum)
+            }
+        };
         if let Some((shared, gate)) = &w.shared {
             let g = gate
                 .as_ref()
                 .map_or(1.0, |gate| sigmoid(apply(model, gate, h)[0]));
-            let result = feed_forward(model, shared, h);
-            out.iter_mut().zip(result).for_each(|(o, r)| *o += g * r);
+            let result = feed_forward(model, index, shared, h);
+            let scale = routing.shared_scale as f64;
+            for (o, r) in out.iter_mut().zip(result) {
+                *o = (*o + g * r) * scale;
+            }
+        }
+        // GroveMoE's chunk experts read that, each with the probability of
+        // the expert that has its number.
+        if let (Some(chunks), Some(shape)) = (&w.chunks, routing.chunks) {
+            let numbers: Vec<usize> = chosen.iter().map(|e| e / shape.size).collect();
+            let total: f64 = numbers.iter().map(|&e| probs[e]).sum();
+            let weight = |e: usize| probs[e] / total * shape.scale as f64;
+            let picked: Vec<_> = numbers.iter().map(|&e| (e, weight(e))).collect();
+            let second = run(chunks, &picked, &out);
+            add(&mut out, &second);
         }
         out
+    }
+
+    /// An RMS norm whose gains multiply what it reads.
+    fn gain_first(x: &[f64], gain: &[f32], eps: f32) -> Vec<f64> {
+        let scaled: Vec<f64> = x.iter().zip(gain).map(|(v, g)| v * *g as f64).collect();
+        rms_norm(&scaled, None, eps)
+    }
+
+    /// Joins the output of half a block to the hidden state `x`.
+    fn join(c: &Config, x: &mut [f64], update: &[f64], join: Option<&Join>) {
+        let factor = |factor: &Factor, i: usize| match factor {
+            Factor::One(value) => *value as f64,
+            Factor::Each(values) => values[i] as f64,
+        };
+        for (i, (value, delta)) in x.iter_mut().zip(update).enumerate() {
+            *value = match join {
+                None => *value + c.residual_scale as f64 * delta,
+                Some(join) => {
+                    let shift = join.shift.get(i).map_or(0.0, |shift| *shift as f64);
+                    factor(&join.stream, i) * *value + shift + factor(&join.branch, i) * delta
+                }
+            };
+        }
     }
 
     fn add(x: &mut [f64], update: &[f64]) {
@@ -451,8 +591,147 @@ mod oracle {
             .for_each(|(value, delta)| *value += delta);
     }
 
-    /// Each layer's keys and values for every position, once computed.
+    /// Each layer's keys and values for every position, once computed. The
+    /// rotated shared keys and the latents in latent attention.
     type Caches = [Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)>];
+
+    /// What an indexer chose last, for every position: the positions it sees
+    /// in each key/value head, or in all of them.
+    type Chosen = Option<Vec<Vec<Vec<usize>>>>;
+
+    /// What a layer's indexer chooses for every position, from scratch. `from`
+    /// has what its queries are made of. Tensors are read by name.
+    fn choose(model: &Model, index: usize, inputs: &[Vec<f64>], from: &[Vec<f64>]) -> Chosen {
+        let c = model.config();
+        let (spec, shape) = (&c.layers[index], c.indexer.expect("an indexer"));
+        let name = |part: &str| format!("blk.{index}.indexer.{part}");
+        let has = |part: &str| model.gguf().tensor(&name(part)).is_some();
+        let gains = |part: &str| -> Vec<f32> {
+            let gains = tensor(model, &name(part));
+            gains.iter().map(|gain| *gain as f32).collect()
+        };
+        let blocks = has("q_proj.weight");
+        let (q_map, k_map) = match blocks {
+            true => ("q_proj.weight", "k_proj.weight"),
+            false => ("attn_q_b.weight", "attn_k.weight"),
+        };
+        let layer_norm = |x: &[f64], part: &str| -> Vec<f64> {
+            let eps = if c.arch == "mistral-large4" {
+                1e-5
+            } else {
+                1e-6
+            };
+            let (gain, bias) = (format!("{part}.weight"), format!("{part}.bias"));
+            let (gain, bias) = (tensor(model, &name(&gain)), tensor(model, &name(&bias)));
+            let normed = standardize(x, eps);
+            let learned = gain.iter().zip(&bias);
+            let each = normed.iter().zip(learned);
+            each.map(|(v, (gain, bias))| v * gain + bias).collect()
+        };
+        // It rotates in its own way, but as far as the attention.
+        let mut turned = c.clone();
+        turned.rope = match c.arch.as_str() {
+            "glm-dsa" | "mistral-large4" => Rope::Pairs,
+            _ => Rope::Halves,
+        };
+        let turn = |x: &mut [f64], position: usize| {
+            rotate(x, position, spec, &turned, factors_of(model, spec));
+        };
+        let keys: Vec<Vec<f64>> = inputs
+            .iter()
+            .enumerate()
+            .map(|(position, h)| {
+                let key = by_name(model, &name(k_map), h);
+                let mut key = match blocks {
+                    true => rms_norm(&key, Some(&gains("k_norm.weight")), c.norm_eps),
+                    false => layer_norm(&key, "k_norm"),
+                };
+                turn(&mut key, position);
+                key
+            })
+            .collect();
+        let each = inputs.iter().zip(from).enumerate();
+        let chosen = each.map(|(position, (h, from))| {
+            let from = match !blocks && has("q_norm.weight") {
+                true => layer_norm(from, "q_norm"),
+                false => from.clone(),
+            };
+            let queries = by_name(model, &name(q_map), &from);
+            let scores: Vec<Vec<f64>> = queries
+                .chunks(shape.width)
+                .enumerate()
+                .map(|(head, query)| {
+                    let mut query = query.to_vec();
+                    if blocks {
+                        query = rms_norm(&query, Some(&gains("q_norm.weight")), c.norm_eps);
+                    }
+                    turn(&mut query, position);
+                    let growth = match has("ssmax.weight") {
+                        true => {
+                            let scale = tensor(model, &name("ssmax.weight"))[head];
+                            let offset = tensor(model, &name("ssmax.bias"))[head];
+                            scale * (position as f64 + 1.0).ln() + offset
+                        }
+                        false => 1.0,
+                    };
+                    let seen = keys[..=position].iter();
+                    seen.map(|key| key.iter().zip(&query).map(|(k, q)| k * q * growth).sum())
+                        .collect()
+                })
+                .collect();
+            // Blocks by their best position, for each head of its own.
+            if blocks {
+                let each = scores.iter().map(|scores| {
+                    let best = scores.chunks(2).map(|block| {
+                        let best = block.iter().copied();
+                        best.fold(f64::NEG_INFINITY, f64::max)
+                    });
+                    let mut best: Vec<f64> = best.collect();
+                    *best.last_mut().expect("a block") = f64::INFINITY;
+                    let best = ranked(&best, shape.top);
+                    let seen = (0..=position).filter(|j| best.contains(&(j / 2)));
+                    seen.collect()
+                });
+                return each.collect();
+            }
+            let weights = by_name(model, &name("proj.weight"), h);
+            let sums: Vec<f64> = (0..=position)
+                .map(|j| {
+                    let heads = scores.iter().zip(&weights);
+                    heads.map(|(s, w)| w * s[j].max(0.0)).sum()
+                })
+                .collect();
+            vec![ranked(&sums, shape.top)]
+        });
+        Some(chosen.collect())
+    }
+
+    /// The places of the `top` best scores, in order. The earlier ones of
+    /// those that are the same.
+    fn ranked(scores: &[f64], top: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        order.truncate(top);
+        order.sort();
+        order
+    }
+
+    /// What a layer sees of the positions `first..end` from `position`, in
+    /// key/value head `head`.
+    fn seen(
+        spec: &LayerSpec,
+        chosen: &Chosen,
+        (position, head): (usize, usize),
+        (first, end): (usize, usize),
+    ) -> Vec<usize> {
+        match (spec.index, chosen) {
+            (None, _) | (_, None) => (first..end).collect(),
+            (_, Some(chosen)) => {
+                let lists = &chosen[position];
+                lists[head.min(lists.len() - 1)].clone()
+            }
+        }
+    }
 
     /// Gemma 3n's blocks, on the embeddings `x`: the merged streams.
     fn streams(
@@ -505,7 +784,7 @@ mod oracle {
             let MixerWeights::Attention(weights) = &layer.mixer else {
                 panic!("an attention block");
             };
-            let attended = attention(model, index, weights, &inputs, caches);
+            let attended = attention(model, index, weights, &inputs, caches, &mut None);
             for position in 0..x.len() {
                 let mut block = predictions[0][position].clone();
                 let update = rms_norm(&attended[position], layer.attn_post_norm.as_deref(), eps);
@@ -580,13 +859,113 @@ mod oracle {
             .collect()
     }
 
-    /// A gated delta net over every position, from scratch: the matrix of
-    /// every head, with keys along its columns.
+    /// Kimi's delta attention over every position, from scratch: the matrix
+    /// of every head as the paper writes it, with keys along its rows.
+    fn kimi_delta(
+        model: &Model,
+        index: usize,
+        shape: DeltaNet,
+        decay: Decay,
+        inputs: &[Vec<f64>],
+    ) -> Vec<Vec<f64>> {
+        let eps = model.config().norm_eps;
+        let name = |part: &str| format!("blk.{index}.{part}");
+        let has = |part: &str| model.gguf().tensor(&name(part)).is_some();
+        let get = |part: &str| tensor(model, &name(part));
+        let map = |part: &str, x: &[f64]| by_name(model, &name(part), x);
+        let (n, heads, taps) = (shape.width, shape.heads, shape.conv_kernel);
+        // The convolved queries, keys or values of every position.
+        let convolved = |part: &str| -> Vec<Vec<f64>> {
+            let projection = format!("attn_{part}.weight");
+            let kernel = get(&format!("ssm_conv1d_{part}.weight"));
+            let projected: Vec<Vec<f64>> = inputs.iter().map(|h| map(&projection, h)).collect();
+            let at = |position: usize, channel: usize| -> f64 {
+                let sum: f64 = (0..taps)
+                    .filter(|tap| position + tap + 1 >= taps)
+                    .map(|tap| {
+                        kernel[channel * taps + tap] * projected[position + tap + 1 - taps][channel]
+                    })
+                    .sum();
+                sum * sigmoid(sum)
+            };
+            (0..inputs.len())
+                .map(|position| {
+                    (0..heads * n)
+                        .map(|channel| at(position, channel))
+                        .collect()
+                })
+                .collect()
+        };
+        let (q, k, v) = (convolved("q"), convolved("k"), convolved("v"));
+        // One map, or two in turn.
+        let factored = |part: &str, h: &[f64]| -> Vec<f64> {
+            let first = map(&format!("{part}_a.weight"), h);
+            let second = format!("{part}_b.weight");
+            if has(&second) {
+                map(&second, &first)
+            } else {
+                first
+            }
+        };
+        let (bias, rates) = (get("ssm_dt.bias"), get("ssm_a"));
+        let gain: Vec<f32> = get("ssm_norm.weight").iter().map(|v| *v as f32).collect();
+        let unit = |part: &[f64]| -> Vec<f64> {
+            let squares = part.iter().map(|v| v * v).sum::<f64>();
+            let length = (squares + shape.unit_eps as f64).sqrt();
+            part.iter().map(|v| v / length).collect()
+        };
+        let mut states = vec![vec![0.0f64; n * n]; heads];
+        (0..inputs.len())
+            .map(|position| {
+                let h = &inputs[position];
+                let (f, g) = (factored("ssm_f", h), factored("ssm_g", h));
+                let betas = map("ssm_beta.weight", h);
+                let mut gated = Vec::new();
+                for (head, state) in states.iter_mut().enumerate() {
+                    let own = head * n..(head + 1) * n;
+                    let (q, k) = (
+                        unit(&q[position][own.clone()]),
+                        unit(&k[position][own.clone()]),
+                    );
+                    let v = &v[position][own.clone()];
+                    for (key, row) in state.chunks_mut(n).enumerate() {
+                        let x = f[head * n + key] + bias[head * n + key];
+                        let log = match decay {
+                            Decay::Softplus => rates[head] * x.exp().ln_1p(),
+                            Decay::Bounded(bound) => bound as f64 * sigmoid(rates[head] * x),
+                            Decay::Inside => unreachable!("tested in tests/streams.rs"),
+                        };
+                        row.iter_mut().for_each(|s| *s *= log.exp());
+                    }
+                    let read = |state: &[f64], with: &[f64], value: usize| -> f64 {
+                        (0..n).map(|key| state[key * n + value] * with[key]).sum()
+                    };
+                    let mut y = vec![0.0; n];
+                    for value in 0..n {
+                        let wrong = v[value] - read(state, &k, value);
+                        for key in 0..n {
+                            state[key * n + value] += sigmoid(betas[head]) * wrong * k[key];
+                        }
+                        y[value] = read(state, &q, value) / (n as f64).sqrt();
+                    }
+                    let y = rms_norm(&y, Some(&gain), eps);
+                    gated.extend(y.iter().zip(&g[own]).map(|(y, g)| y * sigmoid(*g)));
+                }
+                map("attn_output.weight", &gated)
+            })
+            .collect()
+    }
+
+    /// A delta net over every position, from scratch. A gated one has the
+    /// matrix of every head with keys along its columns.
     fn delta_net(model: &Model, index: usize, inputs: &[Vec<f64>]) -> Vec<Vec<f64>> {
         let c = model.config();
         let Mixer::DeltaNet(shape) = c.layers[index].mixer else {
             panic!("a delta net");
         };
+        if let DeltaKind::Kimi { decay } = shape.kind {
+            return kimi_delta(model, index, shape, decay, inputs);
+        }
         let name = |part: &str| format!("blk.{index}.{part}");
         let get = |part: &str| tensor(model, &name(part));
         let each = |part: &str| -> Vec<Vec<f64>> {
@@ -664,6 +1043,34 @@ mod oracle {
             .collect()
     }
 
+    /// A norm of queries or of keys, part by part of all heads' elements.
+    fn qk_norm(row: &[f64], norm: &HeadNorm, eps: f32) -> Vec<f64> {
+        let mut out = Vec::new();
+        for part in row.chunks(norm.width) {
+            let unit = match norm.layer_eps {
+                Some(eps) => standardize(part, eps as f64),
+                None => rms_norm(part, None, eps),
+            };
+            for value in unit {
+                let at = out.len() % norm.gain.len();
+                let bias = norm.bias.get(at).map_or(0.0, |bias| *bias as f64);
+                out.push(value * norm.gain[at] as f64 + bias);
+            }
+        }
+        out
+    }
+
+    /// The slope of a head's bias by distance, as the paper gives them: a
+    /// geometric sequence for a power of two of heads, and for other numbers
+    /// the next smaller one's, then every other one of the next larger one's.
+    fn slope(head: usize, heads: usize, steepest: f64) -> f64 {
+        let smaller = 1 << heads.ilog2();
+        match head < smaller {
+            true => 2f64.powf(-steepest * (head + 1) as f64 / smaller as f64),
+            false => slope(2 * (head - smaller), 2 * smaller, steepest),
+        }
+    }
+
     /// Attention over every position of a layer, from scratch.
     fn attention(
         model: &Model,
@@ -671,10 +1078,14 @@ mod oracle {
         a: &AttentionWeights,
         inputs: &[Vec<f64>],
         caches: &mut Caches,
+        chosen: &mut Chosen,
     ) -> Vec<Vec<f64>> {
         let c = model.config();
         let spec = &c.layers[index];
-        let hd = spec.head_dim;
+        let (hd, vd) = (spec.head_dim, spec.value_width());
+        if spec.own_index(index).is_some() {
+            *chosen = choose(model, index, inputs, inputs);
+        }
         let factors = factors_of(model, spec);
         let clamp = |values: &mut Vec<f64>| {
             if c.clamp_qkv > 0.0 {
@@ -682,21 +1093,16 @@ mod oracle {
                 values.iter_mut().for_each(|v| *v = v.clamp(-limit, limit));
             }
         };
-        // A norm as wide as all heads applies to the whole vector.
-        let prepare = |mut row: Vec<f64>, weight: &Option<Vec<f32>>, position: usize| {
+        let prepare = |mut row: Vec<f64>, norm: &Option<HeadNorm>, position: usize| {
             clamp(&mut row);
-            if let Some(weight) = weight.as_deref().filter(|w| w.len() != hd) {
-                row = rms_norm(&row, Some(weight), c.norm_eps);
+            if let Some(norm) = norm.as_ref().filter(|_| !c.norm_after_rotation) {
+                row = qk_norm(&row, norm, c.norm_eps);
             }
             for head in row.chunks_exact_mut(hd) {
-                let own = weight.as_deref().filter(|w| w.len() == hd);
-                if let Some(weight) = own.filter(|_| !c.norm_after_rotation) {
-                    head.copy_from_slice(&rms_norm(head, Some(weight), c.norm_eps));
-                }
                 rotate(head, position, spec, c, factors);
-                if let Some(weight) = own.filter(|_| c.norm_after_rotation) {
-                    head.copy_from_slice(&rms_norm(head, Some(weight), c.norm_eps));
-                }
+            }
+            if let Some(norm) = norm.as_ref().filter(|_| c.norm_after_rotation) {
+                row = qk_norm(&row, norm, c.norm_eps);
             }
             row
         };
@@ -712,7 +1118,7 @@ mod oracle {
                 let k = prepare(k, &a.k_norm, position);
                 clamp(&mut v);
                 if c.value_norm {
-                    for head in v.chunks_exact_mut(hd) {
+                    for head in v.chunks_exact_mut(vd) {
                         head.copy_from_slice(&rms_norm(head, None, c.norm_eps));
                     }
                 }
@@ -742,11 +1148,15 @@ mod oracle {
                     (both, Vec::new())
                 };
                 let mut q = prepare(queries, &a.q_norm, position);
-                let still = !c.chunked || spec.rope_dims == 0;
-                if let Some(temperature) = c.temperature.filter(|_| still) {
+                let grows = |t: &Temperature| !t.unrotated || spec.rope_dims == 0;
+                if let Some(temperature) = c.temperature.filter(grows) {
                     let steps =
                         (position as f64 + temperature.offset as f64) / temperature.floor as f64;
-                    let scale = 1.0 + temperature.scale as f64 * (1.0 + steps.floor()).ln();
+                    let rate = temperature.scale as f64;
+                    let scale = match temperature.power {
+                        true => (1.0 + steps).powf(rate),
+                        false => 1.0 + rate * (1.0 + steps.floor()).ln(),
+                    };
                     q.iter_mut().for_each(|value| *value *= scale);
                 }
                 let (first, end) = match (c.causal, spec.window) {
@@ -760,19 +1170,31 @@ mod oracle {
                     ),
                 };
                 let gates = a.gate.as_ref().map(|gate| apply(model, gate, h));
-                let mut attended = vec![0.0f64; spec.q_dim()];
+                // Gates go through a sigmoid or a softplus.
+                let open = |gate: f64| match c.softplus_gates as f64 {
+                    0.0 => 1.0 / (1.0 + (-gate).exp()),
+                    sharpness => (1.0 + (sharpness * gate).exp()).ln() / sharpness,
+                };
+                let mut attended = vec![0.0f64; spec.out_dim()];
                 for head in 0..spec.n_head {
-                    let kv_head = head / group * hd;
+                    let (kv_head, value_head) = (head / group * hd, head / group * vd);
                     let q = &q[head * hd..(head + 1) * hd];
-                    let scores: Vec<f64> = (first..end)
-                        .map(|j| {
+                    let slope = match c.alibi > 0.0 {
+                        true => slope(head, spec.n_head, c.alibi as f64),
+                        false => 0.0,
+                    };
+                    let seen = seen(spec, chosen, (position, head / group), (first, end));
+                    let scores: Vec<f64> = seen
+                        .iter()
+                        .map(|&j| {
                             let k = &keys[j][kv_head..kv_head + hd];
                             let score = q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>()
                                 * spec.attention_scale as f64;
-                            match c.attention_softcap as f64 {
+                            let score = match c.attention_softcap as f64 {
                                 0.0 => score,
                                 cap => cap * (score / cap).tanh(),
-                            }
+                            };
+                            score - slope * position.abs_diff(j) as f64
                         })
                         .collect();
                     // A sink counts in the softmax's total as one more
@@ -787,18 +1209,23 @@ mod oracle {
                     let gate = gates
                         .as_ref()
                         .filter(|gates| gates.len() == spec.n_head)
-                        .map_or(1.0, |g| 1.0 / (1.0 + (-g[head]).exp()));
-                    for (offset, score) in scores.iter().enumerate() {
-                        let weight = (score - max).exp() / total * gate;
-                        let v = &values[first + offset][kv_head..kv_head + hd];
-                        for (out, value) in attended[head * hd..(head + 1) * hd].iter_mut().zip(v) {
+                        .map_or(1.0, |g| open(g[head]));
+                    let own = &mut attended[head * vd..(head + 1) * vd];
+                    for (&j, score) in seen.iter().zip(&scores) {
+                        let weight = (score - max).exp() / total;
+                        let v = &values[j][value_head..value_head + vd];
+                        for (out, value) in own.iter_mut().zip(v) {
                             *out += weight * value;
                         }
                     }
+                    if c.unit_heads {
+                        own.copy_from_slice(&rms_norm(own, None, c.norm_eps));
+                    }
+                    own.iter_mut().for_each(|value| *value *= gate);
                 }
-                let each = gates.filter(|gates| gates.len() == spec.q_dim());
+                let each = gates.filter(|gates| gates.len() == spec.out_dim());
                 for (value, gate) in attended.iter_mut().zip(&each.unwrap_or(own_gates)) {
-                    *value /= 1.0 + (-gate).exp();
+                    *value *= open(*gate);
                 }
                 if let Some(gain) = &a.sub_norm {
                     attended = rms_norm(&attended, Some(gain), c.norm_eps);
@@ -821,24 +1248,45 @@ mod oracle {
     /// the way the paper writes it: each head rebuilds its keys and values
     /// from the latent, and the queries stay as projected. The engine does
     /// the opposite. Tensors are read by name, with the file's own layout.
-    fn latent_attention(model: &Model, index: usize, inputs: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    fn latent_attention(
+        model: &Model,
+        index: usize,
+        inputs: &[Vec<f64>],
+        caches: &mut Caches,
+        chosen: &mut Chosen,
+    ) -> Vec<Vec<f64>> {
         let (c, file) = (model.config(), model.gguf());
         let spec = &c.layers[index];
         let (d, eps, n_head) = (c.n_embd, c.norm_eps, spec.n_head);
-        let meta = |key: &str| file.get_usize(&format!("{}.{key}", c.arch)).unwrap();
+        let given = |key: &str| file.get_usize(&format!("{}.{key}", c.arch));
+        let meta = |key: &str| given(key).unwrap();
         let name = |part: &str| format!("blk.{index}.{part}");
         let has = |part: &str| file.tensor(&name(part)).is_some();
         let weights = |part: &str| tensor(model, &name(part));
         let gains = |part: &str| -> Vec<f32> { weights(part).iter().map(|v| *v as f32).collect() };
+        let factors = factors_of(model, spec);
 
-        let (rank, rope) = (meta("attention.kv_lora_rank"), meta("rope.dimension_count"));
+        // Windowed layers may have sizes of their own.
+        let own = |key: &str| match spec.window {
+            0 => meta(key),
+            _ => meta(&format!("{key}_swa")),
+        };
+        let rank = own("attention.kv_lora_rank");
         let (key, value) = if has("attn_k_b.weight") {
             (
-                meta("attention.key_length_mla"),
-                meta("attention.value_length_mla"),
+                own("attention.key_length_mla"),
+                own("attention.value_length_mla"),
             )
         } else {
-            (meta("attention.key_length"), meta("attention.value_length"))
+            (
+                meta("attention.key_length"),
+                given("attention.value_length").unwrap_or(d / n_head),
+            )
+        };
+        // A layer that does not rotate has no shared key in Mistral Large 4.
+        let rope = match c.arch.as_str() {
+            "mistral-large4" => spec.rope_dims,
+            _ => meta("rope.dimension_count"),
         };
         let nope = key - rope;
         // Each head's key half `uk[h]` (nope rows of rank) and value half
@@ -866,73 +1314,109 @@ mod oracle {
             }
         }
 
-        // Every position's keys and values, head by head.
-        let kv_a = weights("attn_kv_a_mqa.weight");
-        let latent_gain = gains("attn_kv_a_norm.weight");
+        // Every position's shared key and latent, of this layer or of the one
+        // whose it reads.
+        if spec.kv_source.is_none() {
+            let kv_a = weights("attn_kv_a_mqa.weight");
+            let latent_gain = gains("attn_kv_a_norm.weight");
+            let mut keys = Vec::new();
+            let mut latents = Vec::new();
+            for (position, h) in inputs.iter().enumerate() {
+                let projected = product(&kv_a, rank + rope, d, h);
+                latents.push(rms_norm(&projected[..rank], Some(&latent_gain), eps));
+                let mut shared = projected[rank..].to_vec();
+                if has("attn_k_norm.weight") {
+                    shared = rms_norm(&shared, Some(&gains("attn_k_norm.weight")), eps);
+                }
+                rotate(&mut shared, position, spec, c, factors);
+                keys.push(shared);
+            }
+            caches[index] = Some((keys, latents));
+        }
+        let (shared, latents) = caches[spec.kv_source.unwrap_or(index)]
+            .as_ref()
+            .expect("the source layer ran first");
+        // And the keys and values that each head makes of them.
         let mut keys = Vec::new();
         let mut values = Vec::new();
-        for (position, h) in inputs.iter().enumerate() {
-            let projected = product(&kv_a, rank + rope, d, h);
-            let latent = rms_norm(&projected[..rank], Some(&latent_gain), eps);
-            let mut shared = projected[rank..].to_vec();
-            rotate(&mut shared, position, spec, c, None);
+        for (shared, latent) in shared.iter().zip(latents) {
             let mut position_keys = Vec::new();
             let mut position_values = Vec::new();
             for h in 0..n_head {
-                let mut head_key = product(&uk[h], nope, rank, &latent);
-                head_key.extend(&shared);
+                let mut head_key = product(&uk[h], nope, rank, latent);
+                head_key.extend(shared);
                 position_keys.push(head_key);
-                position_values.push(product(&uv[h], value, rank, &latent));
+                position_values.push(product(&uv[h], value, rank, latent));
             }
             keys.push(position_keys);
             values.push(position_values);
         }
+        // What queries are made of.
+        let from: Vec<Vec<f64>> = match has("attn_q_a.weight") {
+            true => inputs
+                .iter()
+                .map(|h| {
+                    let compressed = by_name(model, &name("attn_q_a.weight"), h);
+                    rms_norm(&compressed, Some(&gains("attn_q_a_norm.weight")), eps)
+                })
+                .collect(),
+            false => inputs.to_vec(),
+        };
+        if spec.own_index(index).is_some() {
+            *chosen = choose(model, index, inputs, &from);
+        }
 
         let out = weights("attn_output.weight");
-        inputs
-            .iter()
-            .enumerate()
-            .map(|(position, h)| {
-                let q = if has("attn_q_a.weight") {
-                    let q_a = weights("attn_q_a.weight");
-                    let q_rank = q_a.len() / d;
-                    let compressed = product(&q_a, q_rank, d, h);
-                    let compressed =
-                        rms_norm(&compressed, Some(&gains("attn_q_a_norm.weight")), eps);
-                    product(
-                        &weights("attn_q_b.weight"),
-                        n_head * key,
-                        q_rank,
-                        &compressed,
-                    )
-                } else {
-                    product(&weights("attn_q.weight"), n_head * key, d, h)
-                };
-                let mut attended = Vec::new();
-                for (head, query) in q.chunks_exact(key).enumerate() {
-                    let mut query = query.to_vec();
-                    rotate(&mut query[nope..], position, spec, c, None);
-                    let scores: Vec<f64> = (0..=position)
-                        .map(|j| {
-                            let dot: f64 =
-                                query.iter().zip(&keys[j][head]).map(|(a, b)| a * b).sum();
-                            dot * spec.attention_scale as f64
-                        })
-                        .collect();
-                    let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    let total: f64 = scores.iter().map(|s| (s - max).exp()).sum();
-                    let mut mixed = vec![0.0; value];
-                    for (j, score) in scores.iter().enumerate() {
-                        let weight = (score - max).exp() / total;
-                        for (out, v) in mixed.iter_mut().zip(&values[j][head]) {
-                            *out += weight * v;
-                        }
-                    }
-                    attended.extend(mixed);
+        let each = inputs.iter().zip(&from).enumerate();
+        each.map(|(position, (h, from))| {
+            let q = match has("attn_q_a.weight") {
+                true => by_name(model, &name("attn_q_b.weight"), from),
+                false => by_name(model, &name("attn_q.weight"), from),
+            };
+            let first = match spec.window {
+                0 => 0,
+                window => (position + 1).saturating_sub(window),
+            };
+            let seen = seen(spec, chosen, (position, 0), (first, position + 1));
+            let mut attended = Vec::new();
+            for (head, query) in q.chunks_exact(key).enumerate() {
+                let mut query = query.to_vec();
+                rotate(&mut query[nope..], position, spec, c, factors);
+                if has("attn_ssmax.weight") {
+                    let scale = weights("attn_ssmax.weight")[head];
+                    let offset = weights("attn_ssmax.bias")[head];
+                    let growth = scale * (position as f64 + 1.0).ln() + offset;
+                    query.iter_mut().for_each(|value| *value *= growth);
                 }
-                product(&out, d, n_head * value, &attended)
-            })
-            .collect()
+                let scores: Vec<f64> = seen
+                    .iter()
+                    .map(|&j| {
+                        let dot: f64 = query.iter().zip(&keys[j][head]).map(|(a, b)| a * b).sum();
+                        dot * spec.attention_scale as f64
+                    })
+                    .collect();
+                let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let total: f64 = scores.iter().map(|s| (s - max).exp()).sum();
+                let mut mixed = vec![0.0; value];
+                for (&j, score) in seen.iter().zip(&scores) {
+                    let weight = (score - max).exp() / total;
+                    for (out, v) in mixed.iter_mut().zip(&values[j][head]) {
+                        *out += weight * v;
+                    }
+                }
+                attended.extend(mixed);
+            }
+            // A gate for each head or for each element.
+            if has("attn_gate.weight") {
+                let gates = by_name(model, &name("attn_gate.weight"), h);
+                let per_gate = attended.len() / gates.len();
+                for (part, gate) in attended.chunks_mut(per_gate).zip(gates) {
+                    part.iter_mut().for_each(|value| *value *= sigmoid(gate));
+                }
+            }
+            product(&out, d, n_head * value, &attended)
+        })
+        .collect()
     }
 
     /// A short convolution over every position of a layer, from scratch.
@@ -1392,10 +1876,20 @@ mod oracle {
         if model.config().rwkv.is_some() {
             return rwkv_logits(model, tokens);
         }
-        let (c, w) = (model.config(), model.weights());
         let states = states(model, tokens);
-        let last = states.last().expect("at least one token");
-        let mut logits = apply(model, &w.output, last);
+        scores(model, states.last().expect("at least one token"))
+    }
+
+    /// The logits after every one of `tokens`.
+    pub fn logits_of_each(model: &Model, tokens: &[u32]) -> Vec<Vec<f64>> {
+        let states = states(model, tokens);
+        states.iter().map(|state| scores(model, state)).collect()
+    }
+
+    /// The logits of a final hidden state.
+    fn scores(model: &Model, state: &[f64]) -> Vec<f64> {
+        let (c, w) = (model.config(), model.weights());
+        let mut logits = apply(model, &w.output, state);
         logits
             .iter_mut()
             .for_each(|logit| *logit /= c.logit_scale as f64);
@@ -1405,6 +1899,9 @@ mod oracle {
                 .iter_mut()
                 .for_each(|logit| *logit = cap * (*logit / cap).tanh());
         }
+        for token in c.masked_tokens.clone() {
+            logits[token] = f64::NEG_INFINITY;
+        }
         logits
     }
 
@@ -1412,7 +1909,12 @@ mod oracle {
     pub fn embedding(model: &Model, tokens: &[u32], pooling: Pooling) -> Vec<f64> {
         let states = states(model, tokens);
         let n = states.len();
-        let mut pooled = match pooling {
+        let head = &model.weights().head;
+        let project = |state: Vec<f64>| {
+            let maps = head.dense.iter();
+            maps.fold(state, |state, linear| apply(model, linear, &state))
+        };
+        let pooled = match pooling {
             Pooling::Mean => {
                 let mut sum = vec![0.0; model.config().n_embd];
                 states.iter().for_each(|state| add(&mut sum, state));
@@ -1420,8 +1922,8 @@ mod oracle {
             }
             Pooling::Cls => states[0].clone(),
             Pooling::Last | Pooling::Rank => states[n - 1].clone(),
+            Pooling::Each => return states.into_iter().flat_map(project).collect(),
         };
-        let head = &model.weights().head;
         if let (Pooling::Rank, Some(classifier)) = (pooling, &head.classifier) {
             let scores = apply(model, classifier, &pooled);
             let sum: f64 = scores.iter().map(|score| score.exp()).sum();
@@ -1430,10 +1932,7 @@ mod oracle {
                 _ => scores.iter().map(|score| score.exp() / sum).collect(),
             };
         }
-        for linear in &head.dense {
-            pooled = apply(model, linear, &pooled);
-        }
-        pooled
+        project(pooled)
     }
 
     /// The final hidden state of every token, normalized.
@@ -1456,11 +1955,21 @@ mod oracle {
         }
         if c.embedding_norm {
             let gain = tensor(model, "token_embd_norm.weight");
+            let biased = model.gguf().tensor("token_embd_norm.bias").is_some();
             for row in x.iter_mut() {
                 *row = standardize(row, eps as f64);
                 row.iter_mut().zip(&gain).for_each(|(v, gain)| *v *= gain);
+                if biased {
+                    add(row, &tensor(model, "token_embd_norm.bias"));
+                }
             }
         }
+        if c.unit_embeddings {
+            for row in x.iter_mut() {
+                *row = rms_norm(row, None, eps);
+            }
+        }
+        let embedded = x.clone();
 
         // Gemma 4: each token's input to every layer.
         let per = c.per_layer_embd;
@@ -1471,28 +1980,26 @@ mod oracle {
                 .zip(tokens)
                 .map(|(row, &token)| {
                     let projected = apply(model, &inputs.model_proj, row);
-                    let own = row_of(model, &inputs.token_embd, token as usize);
-                    projected
-                        .chunks(per)
-                        .zip(own.chunks(per))
-                        .flat_map(|(projected, own)| {
-                            let scaled: Vec<f64> = projected
-                                .iter()
-                                .map(|v| v / (c.n_embd as f64).sqrt())
-                                .collect();
-                            let normed = rms_norm(&scaled, Some(&inputs.proj_norm), eps);
-                            normed
-                                .into_iter()
-                                .zip(own)
-                                .map(|(n, e)| (n + e * (per as f64).sqrt()) / 2f64.sqrt())
-                                .collect::<Vec<f64>>()
-                        })
+                    let normed = projected.chunks(per).flat_map(|projected| {
+                        let scaled: Vec<f64> = projected
+                            .iter()
+                            .map(|v| v / (c.n_embd as f64).sqrt())
+                            .collect();
+                        rms_norm(&scaled, Some(&inputs.proj_norm), eps)
+                    });
+                    let Some(token_embd) = &inputs.token_embd else {
+                        return normed.collect();
+                    };
+                    normed
+                        .zip(row_of(model, token_embd, token as usize))
+                        .map(|(n, e)| (n + e * (per as f64).sqrt()) / 2f64.sqrt())
                         .collect()
                 })
                 .collect(),
         };
 
         let mut caches = vec![None; c.n_layer];
+        let mut chosen = None;
         if let Some(altup) = &w.altup {
             let x = streams(model, altup, &x, &per_layer, &mut caches);
             return x.iter().map(|row| norm(row, &w.output_norm, c)).collect();
@@ -1507,12 +2014,23 @@ mod oracle {
                 .collect();
             let before = x.clone();
             let mut updates = match &layer.mixer {
-                MixerWeights::Attention(a) => attention(model, index, a, &inputs, &mut caches),
+                MixerWeights::Attention(a) => {
+                    attention(model, index, a, &inputs, &mut caches, &mut chosen)
+                }
+                MixerWeights::Linear(map) => {
+                    inputs.iter().map(|row| apply(model, map, row)).collect()
+                }
                 MixerWeights::ShortConv(cw) => short_conv(model, index, cw, &inputs),
                 MixerWeights::Rwkv(_) => unreachable!("RWKV models have an oracle of their own"),
                 MixerWeights::Mamba(mw) => mamba(model, index, mw, &inputs),
                 MixerWeights::Delta(_) => delta_net(model, index, &inputs),
-                MixerWeights::Mla(_) => latent_attention(model, index, &inputs),
+                MixerWeights::Lightning(_) | MixerWeights::Cca(_) => {
+                    unreachable!("`unusual` tests these")
+                }
+                MixerWeights::Mla(_) => {
+                    latent_attention(model, index, &inputs, &mut caches, &mut chosen)
+                }
+                MixerWeights::Compress(_) => unreachable!("tested in tests/streams.rs"),
                 MixerWeights::None => vec![vec![0.0; c.n_embd]; inputs.len()],
             };
             if let Some(mw) = &layer.beside {
@@ -1521,14 +2039,16 @@ mod oracle {
                     add(update, other);
                 }
             }
+            let post_norm = |update: &[f64], weight: &Vec<f32>| match c.post_gain_first {
+                true => gain_first(update, weight, c.post_eps()),
+                false => rms_norm(update, Some(weight), c.post_eps()),
+            };
+            let joins = layer.joins.as_ref();
             for (position, mut update) in updates.into_iter().enumerate() {
                 if let Some(weight) = &layer.attn_post_norm {
-                    update = rms_norm(&update, Some(weight), eps);
+                    update = post_norm(&update, weight);
                 }
-                update
-                    .iter_mut()
-                    .for_each(|v| *v *= c.residual_scale as f64);
-                add(&mut x[position], &update);
+                join(c, &mut x[position], &update, joins.map(|joins| &joins.attn));
 
                 // Mamba blocks are their mixer alone.
                 if let FeedForward::None = layer.ffn {
@@ -1543,22 +2063,23 @@ mod oracle {
                     (None, false) => x[position].clone(),
                 };
                 let mut update = match &layer.ffn {
-                    FeedForward::Dense(dense) => {
-                        let own = c.layers[index].activation;
-                        let activation = own.unwrap_or(c.activation);
-                        feed_forward_biased(model, dense, &h, None, activation)
+                    FeedForward::Dense(dense) => feed_forward(model, index, dense, &h),
+                    FeedForward::Experts(experts) => {
+                        mixture(model, index, experts, &h, &before[position])
                     }
-                    FeedForward::Experts(experts) => mixture(model, experts, &h),
                     FeedForward::None => unreachable!("skipped above"),
                     FeedForward::ChannelMix(_) => unreachable!("handled with RWKV above"),
                 };
                 if let Some(weight) = &layer.ffn_post_norm {
-                    update = rms_norm(&update, Some(weight), eps);
+                    update = post_norm(&update, weight);
                 }
-                update
-                    .iter_mut()
-                    .for_each(|v| *v *= c.residual_scale as f64);
-                add(&mut x[position], &update);
+                join(c, &mut x[position], &update, joins.map(|joins| &joins.ffn));
+                // Arctic's experts read the block's input.
+                if let Some(beside) = &layer.experts_beside {
+                    let raw = &before[position];
+                    let h = norm(raw, &beside.0, c);
+                    add(&mut x[position], &mixture(model, index, &beside.1, &h, raw));
+                }
 
                 if let Some(plw) = &layer.per_layer {
                     let gate = apply(model, &plw.gate, &x[position]);
@@ -1574,8 +2095,14 @@ mod oracle {
                         &rms_norm(&update, Some(&plw.post_norm), eps),
                     );
                 }
-                if let Some(scale) = layer.output_scale {
-                    x[position].iter_mut().for_each(|v| *v *= scale as f64);
+                match layer.output_scale {
+                    Some(scale) if c.embedding_skips => {
+                        let row = &embedded[position];
+                        let skip: Vec<f64> = row.iter().map(|v| v * scale as f64).collect();
+                        add(&mut x[position], &skip);
+                    }
+                    Some(scale) => x[position].iter_mut().for_each(|v| *v *= scale as f64),
+                    None => {}
                 }
             }
         }
@@ -1850,6 +2377,11 @@ fn windowed_models_free_their_cache_without_changing_anything() {
         ("gpt-oss", 3),
         ("gpt-oss", 64),
         ("lfm3", 3),
+        ("muse-glimmer", 40),
+        ("domynedge", 3),
+        ("dots3note", 5),
+        ("beam", 40),
+        ("mimo2", 3),
     ] {
         let spec = TinyModel {
             window,
@@ -1977,22 +2509,106 @@ fn windowed_models_shift_their_context() {
 
 #[test]
 fn rolling_back_restores_an_earlier_state() {
-    let model = load(&TinyModel::new("qwen2", TensorType::Q8_0));
-    let mut session = session(&model, 2, 4, None);
-    session.eval(&PROMPT).unwrap();
-    session.truncate(4);
-    assert_eq!(session.tokens(), &PROMPT[..4]);
-    session.eval(&[33, 34]).unwrap();
+    for arch in ["qwen2", "mistral-large4", "minimax-m3"] {
+        let model = load(&TinyModel::new(arch, TensorType::Q8_0));
+        let mut session = session(&model, 2, 4, None);
+        session.eval(&PROMPT).unwrap();
+        session.truncate(6);
+        assert_eq!(session.tokens(), &PROMPT[..6]);
+        session.eval(&[33, 34]).unwrap();
 
-    let mut replay = PROMPT[..4].to_vec();
-    replay.extend([33, 34]);
-    assert_eq!(session.logits(), logits(&model, &replay, 2, 4));
+        let mut replay = PROMPT[..6].to_vec();
+        replay.extend([33, 34]);
+        assert_eq!(session.logits(), logits(&model, &replay, 2, 4), "{arch}");
 
-    session.clear();
-    assert!(session.tokens().is_empty());
-    assert_eq!(session.cache_bytes(), 0);
-    session.eval(&PROMPT).unwrap();
-    assert_eq!(session.logits(), logits(&model, &PROMPT, 2, 4));
+        session.clear();
+        assert!(session.tokens().is_empty());
+        assert_eq!(session.cache_bytes(), 0);
+        session.eval(&PROMPT).unwrap();
+        assert_eq!(session.logits(), logits(&model, &PROMPT, 2, 4), "{arch}");
+    }
+}
+
+/// A model with an indexer, in floats and with one layer, or two where the
+/// first has none. It chooses `top` positions, or blocks of two.
+fn indexed(arch: &'static str, top: usize) -> TinyModel {
+    TinyModel {
+        n_layer: if arch == "minimax-m3" { 2 } else { 1 },
+        index_top: top,
+        ..TinyModel::new(arch, TensorType::F32)
+    }
+}
+
+#[test]
+fn an_indexer_hides_what_it_does_not_choose() {
+    for arch in ["deepseek32", "mistral-large4", "minimax-m3"] {
+        // Room for every position, for all but one block, and for few.
+        let room = if arch == "minimax-m3" { 5 } else { 9 };
+        let [all, most, few] = [room, room - 1, 2].map(|top| {
+            let model = load(&indexed(arch, top));
+            assert_eq!(model.config().indexer.unwrap().top, top);
+            let expected = oracle::logits(&model, &PROMPT);
+            let got = logits(&model, &PROMPT, 2, 4);
+            assert!(relative_error(&got, &expected) < 2e-4, "{arch} {top}");
+            got
+        });
+        assert_ne!(all, most, "{arch}");
+        assert_ne!(most, few, "{arch}");
+    }
+}
+
+/// A context that can not get longer than what is always chosen needs no
+/// indexer, and keeps nothing for it.
+#[test]
+fn short_contexts_keep_no_keys_of_an_indexer() {
+    for arch in ["deepseek32", "minimax-m3"] {
+        let spec = indexed(arch, 8);
+        let reach = if arch == "minimax-m3" { 16 } else { 8 };
+        let model = load(&spec);
+        assert_eq!(model.config().indexer.unwrap().reach(), reach);
+        let with = |n_ctx: usize| {
+            let config = SessionConfig {
+                n_ctx,
+                threads: 2,
+                cache: CacheType::F32,
+                ..Default::default()
+            };
+            let mut session = Session::new(Arc::clone(&model), config).unwrap();
+            session.eval(&PROMPT[..8]).unwrap();
+            session
+        };
+        let (mut short, mut long) = (with(reach), with(reach + 1));
+        // The long one has a key of eight floats for each position.
+        let keys = CHUNK_POSITIONS * 8 * std::mem::size_of::<f32>();
+        assert_eq!(long.cache_bytes() - short.cache_bytes(), keys, "{arch}");
+        // It sees all the same, as long as it fits.
+        assert_eq!(short.logits(), long.logits(), "{arch}");
+        let file = saved(&short);
+        for session in [&mut short, &mut long] {
+            session.truncate(4);
+            session.eval(&PROMPT[4..7]).unwrap();
+        }
+        assert_eq!(short.logits(), long.logits(), "{arch}");
+        // But it can not go on from one that has no keys.
+        let error = long.restore(&mut &file[..]).unwrap_err().to_string();
+        assert!(error.contains("another"), "{error}");
+        short.restore(&mut &file[..]).unwrap();
+        assert_eq!(short.tokens(), &PROMPT[..8]);
+    }
+}
+
+#[test]
+fn mixtures_can_be_cut_back() {
+    for arch in MIXTURES {
+        let model = load(&TinyModel::new(arch, TensorType::Q8_0));
+        let mut session = session(&model, 2, 4, None);
+        session.eval(&PROMPT).unwrap();
+        session.truncate(4);
+        session.eval(&[33, 34]).unwrap();
+        let mut replay = PROMPT[..4].to_vec();
+        replay.extend([33, 34]);
+        assert_eq!(session.logits(), logits(&model, &replay, 2, 4), "{arch}");
+    }
 }
 
 #[test]
@@ -2012,6 +2628,18 @@ fn new_layer_kinds_batch_and_thread_exactly() {
         "deepseek2",
         "rwkv6",
         "rwkv7",
+        "kimi-linear",
+        "bailingmoe3",
+        "deepseek32",
+        "glm-dsa",
+        "mistral-large4",
+        "dots3note",
+        "minimax-m3",
+        "arctic",
+        "grovemoe",
+        "mimo2",
+        "muse-spark",
+        "smallthinker",
     ] {
         for ty in [TensorType::F32, TensorType::Q8_0] {
             let model = load(&TinyModel::new(arch, ty));
@@ -2218,6 +2846,7 @@ fn mamba_models(ty: TensorType) -> Vec<TinyModel> {
         jamba,
         beside,
         TinyModel::new("nemotron_h", ty),
+        TinyModel::new("nemotron_h_moe", ty),
     ]
 }
 
@@ -2341,7 +2970,7 @@ fn mamba_models_batch_and_thread_exactly() {
 }
 
 #[test]
-fn mamba_state_survives_rolling_back() {
+fn recurrent_state_survives_rolling_back() {
     // A chat: a prompt, a reply generated one token at a time, then cuts
     // back into the reply, to the end of the prompt, and before it. The
     // session restores the state saved at the end of a prompt, or starts
@@ -2349,7 +2978,10 @@ fn mamba_state_survives_rolling_back() {
     let prompt: Vec<u32> = (0..50u32).map(|i| 3 + (i * 7) % 37).collect();
     let reply = [30, 31, 32, 33];
     let next = [34, 35];
-    for spec in mamba_models(TensorType::F32) {
+    let mut specs = mamba_models(TensorType::F32);
+    let delta_nets = ["qwen35", "kimi-linear", "bailingmoe3"];
+    specs.extend(delta_nets.map(|arch| TinyModel::new(arch, TensorType::F32)));
+    for spec in specs {
         let model = load(&spec);
         let mut session = session(&model, 2, 5, None);
         session.eval(&prompt).unwrap();
@@ -2454,7 +3086,8 @@ fn shifting_the_context_matches_a_fresh_start_in_one_layer() {
     // reading the kept tokens would. Rotating keys back must get there.
     let tokens: Vec<u32> = (0..300u32).map(|i| 3 + (i * 7) % 37).collect();
     // Hunyuan's keys are normalized after they are rotated. GPT-2's carry
-    // their position another way, so its tokens are read again.
+    // their position another way, so its tokens are read again. Bloom's carry
+    // none, so there is nothing to undo.
     for arch in [
         "llama",
         "qwen3",
@@ -2464,10 +3097,26 @@ fn shifting_the_context_matches_a_fresh_start_in_one_layer() {
         "deepseek2",
         "hunyuan-dense",
         "gpt2",
+        "bloom",
+        "refact",
+        "minicpm3",
+        "talkie",
+        "hunyuan_vl",
+        "sensenova_u1",
+        "deepseek32",
+        "mistral-large4",
+        "dots3note",
+        "minimax-m3",
+        "arctic",
+        "beam",
+        "laguna",
+        "mimo2",
     ] {
         let mut spec = TinyModel::new(arch, TensorType::F32);
         spec.n_layer = 1;
-        spec.rope_factors = arch == "llama";
+        spec.rope_factors |= arch == "llama";
+        // So that the layer has an indexer.
+        spec.dense_lead = 0;
         let model = load(&spec);
         let mut session = session(&model, 2, 8, None);
         session.eval(&tokens).unwrap();
@@ -2488,11 +3137,13 @@ fn shifting_the_context_matches_a_fresh_start_in_one_layer() {
 
 #[test]
 fn a_long_context_crosses_cache_chunks() {
-    for arch in ["llama", "deepseek2"] {
+    for arch in ["llama", "deepseek2", "deepseek32", "minimax-m3"] {
         let mut spec = TinyModel::new(arch, TensorType::F32);
         spec.n_layer = if arch == "llama" { 1 } else { 2 };
+        // Blocks of positions do not end where chunks do.
+        spec.index_top *= 10;
         let model = load(&spec);
-        let tokens: Vec<u32> = (0..600u32).map(|i| 3 + (i * 7) % 37).collect();
+        let tokens: Vec<u32> = (0..600u32).map(|i| 3 + (i * 7 + i / 11) % 37).collect();
         let expected = oracle::logits(&model, &tokens);
         let got = logits(&model, &tokens, 4, 32);
         let error = relative_error(&got, &expected);
@@ -2614,11 +3265,58 @@ fn broken_models_fail_to_load() {
 
     // An architecture this engine does not run.
     let mut spec = TinyModel::new("llama", TensorType::F32);
-    spec.arch = "bloom";
+    spec.arch = "gptj";
     assert!(matches!(
         Model::from_bytes(spec.build()),
         Err(Error::Unsupported(_))
     ));
+}
+
+/// Files that lack a part only some architectures have.
+#[test]
+fn the_parts_of_an_architecture_must_be_there() {
+    // Renames a tensor, so that it is not found.
+    let without = |arch: &'static str, name: &str| {
+        let mut bytes = TinyModel::new(arch, TensorType::F32).build();
+        let name = name.as_bytes();
+        let at = bytes.windows(name.len()).position(|window| window == name);
+        let last = at.expect("the model has the tensor") + name.len() - 1;
+        bytes[last] = b'_';
+        Model::from_bytes(bytes)
+            .err()
+            .map(|error| error.to_string())
+    };
+    for (arch, name) in [
+        ("bloom", "token_embd_norm.weight"),
+        ("talkie", "blk.1.layer_output_scale.weight"),
+        ("deci", "blk.1.attn_output.weight"),
+        ("deci", "blk.2.ffn_norm.weight"),
+        ("deci", "blk.2.ffn_down.weight"),
+        ("muse-glimmer", "blk.3.ffn_norm.weight"),
+        ("minicpm3", "blk.0.attn_q_a_norm.weight"),
+        ("plm", "blk.1.attn_kv_b.weight"),
+    ] {
+        let error = without(arch, name).expect("a part is missing");
+        assert!(error.contains(name), "{arch}: {error}");
+    }
+    // What a layer does without it need not have.
+    for name in [
+        "blk.1.attn_k.weight",
+        "blk.2.attn_norm.weight",
+        "blk.3.ffn_norm.weight",
+    ] {
+        assert_eq!(without("deci", name), None, "{name}");
+    }
+}
+
+/// Models with a number changed, a tensor missing or a tensor of another
+/// shape are refused, or run as what they say they are. Nothing panics.
+#[test]
+fn damaged_files_do_no_harm() {
+    let both_ways = ["gemma-embedding2", "modern-bert", "llada-moe", "rnd1"];
+    for arch in ARCHS.into_iter().chain(["nemotron_h_moe"]).chain(both_ways) {
+        plain::damaged(&TinyModel::new(arch, TensorType::F32).build());
+    }
 }
 
 /// A chat goes back into the last reply, and a regenerated answer goes
@@ -2668,8 +3366,14 @@ fn half_caches_stay_close_to_the_oracle() {
         "gpt-oss",
         "deepseek2",
         "granitehybrid",
+        "deepseek32",
+        "minimax-m3",
     ] {
-        let model = load(&TinyModel::new(arch, TensorType::F32));
+        let mut spec = TinyModel::new(arch, TensorType::F32);
+        // With the first seed's weights, two positions score so much alike
+        // for an indexer that rounding decides between them.
+        spec.seed += u64::from(arch == "deepseek32");
+        let model = load(&spec);
         let expected = oracle::logits(&model, &LONG_PROMPT);
         let config = SessionConfig {
             threads: 2,
@@ -2694,7 +3398,17 @@ fn half_caches_stay_close_to_the_oracle() {
 
 #[test]
 fn caches_of_8_bit_integers_stay_close_to_the_oracle() {
-    for arch in ["llama", "qwen3", "gemma3", "gpt-oss", "deepseek2", "qwen35"] {
+    for arch in [
+        "llama",
+        "qwen3",
+        "gemma3",
+        "gpt-oss",
+        "deepseek2",
+        "qwen35",
+        "deepseek32",
+        "minimax-m3",
+        "mimo2",
+    ] {
         let model = load(&TinyModel::new(arch, TensorType::F32));
         let expected = oracle::logits(&model, &LONG_PROMPT);
         let with = |cache: CacheType| {
@@ -2970,7 +3684,16 @@ fn adapters_that_do_not_fit_are_refused() {
 #[test]
 fn conversations_go_on_from_the_start_of_another() {
     let long: Vec<u32> = (0..600u32).map(|i| 3 + (i * 7 + i / 11) % 37).collect();
-    for arch in ["llama", "qwen3", "deepseek2", "gpt2", "phi2", "qwen3moe"] {
+    for arch in [
+        "llama",
+        "qwen3",
+        "deepseek2",
+        "gpt2",
+        "phi2",
+        "qwen3moe",
+        "deepseek32",
+        "minimax-m3",
+    ] {
         let model = load(&TinyModel::new(arch, TensorType::F32));
         let mut first = session(&model, 2, 32, None);
         first.eval(&long[..512]).unwrap();
@@ -3172,9 +3895,11 @@ fn decoders_embed_like_the_oracle() {
         "qwen3",
         "qwen35",
         "gemma-embedding",
+        "gemma-embedding2",
         "eurobert",
         "neo-bert",
         "modern-bert",
+        "llama-embed",
     ] {
         let mut spec = TinyModel::new(arch, TensorType::F32);
         spec.pooling = 3;
@@ -3182,7 +3907,7 @@ fn decoders_embed_like_the_oracle() {
     }
     for spec in specs {
         let model = load(&spec);
-        for pooling in [Pooling::Mean, Pooling::Cls, Pooling::Last] {
+        for pooling in [Pooling::Mean, Pooling::Cls, Pooling::Last, Pooling::Each] {
             let mut embedder = Embedder::with_pooling(Arc::clone(&model), 2, pooling).unwrap();
             // The second input reuses what the first left behind.
             for tokens in [&LONG_PROMPT[..], &PROMPT[..]] {
@@ -3198,6 +3923,45 @@ fn decoders_embed_like_the_oracle() {
                 .embed(&[])
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn diffusion_models_read_a_canvas_like_the_oracle() {
+    for arch in ["dream", "llada", "llada-moe", "rnd1"] {
+        for (ty, limit) in [(TensorType::F32, 2e-4), (TensorType::Q8_0, 0.1)] {
+            let spec = TinyModel::new(arch, ty);
+            // Rounding can make a small router choose other experts.
+            if spec.experts > 0 && ty != TensorType::F32 {
+                continue;
+            }
+            let model = load(&spec);
+            // Only a whole canvas can be read.
+            assert!(model.is_diffusion() && !model.config().causal);
+            assert!(Session::new(Arc::clone(&model), SessionConfig::default()).is_err());
+            let config = SessionConfig {
+                threads: 2,
+                ..Default::default()
+            };
+            let mut diffuser = Diffuser::new(Arc::clone(&model), config).unwrap();
+            for tokens in [&PROMPT[..], &LONG_PROMPT[..], &PROMPT[..1]] {
+                let expected = oracle::logits_of_each(&model, tokens);
+                for every in [1, 3] {
+                    let rows: Vec<usize> = (0..tokens.len()).step_by(every).collect();
+                    let mut seen = Vec::new();
+                    diffuser
+                        .read(tokens, &rows, |row, scores| {
+                            let error = relative_error(scores, &expected[row]);
+                            assert!(error < limit, "{arch} {ty:?} row {row}: error {error}");
+                            seen.push(row);
+                        })
+                        .unwrap();
+                    assert_eq!(seen, rows);
+                }
+            }
+            assert!(diffuser.read(&[], &[], |_, _| {}).is_err());
+            assert!(diffuser.read(&[40], &[0], |_, _| {}).is_err());
+        }
     }
 }
 
@@ -3233,6 +3997,56 @@ fn a_model_that_reads_both_ways_grows_its_batch() {
     assert!(relative_error(&got, &expected) < 5e-4);
     let longer: Vec<u32> = (0..513u32).map(|i| 3 + i % 37).collect();
     assert!(embedder.embed(&longer).is_err());
+}
+
+#[test]
+fn chameleon_never_answers_with_image_tokens() {
+    let bytes = TinyModel::new("chameleon", TensorType::F32).build();
+    let model = Arc::new(Model::from_bytes(bytes.clone()).unwrap());
+    let expected = oracle::logits(&model, &PROMPT);
+    let mut whole = session(&model, 2, 4, None);
+    let mut rows = 0;
+    whole
+        .eval_each(&PROMPT, |_, logits| {
+            rows += 1;
+            let masked = |&token: &usize| logits[token] == f32::NEG_INFINITY;
+            assert_eq!((0..logits.len()).filter(masked).count(), 8192);
+            assert!(masked(&4) && masked(&8195));
+            assert!(logits[3].is_finite() && logits[8196].is_finite());
+        })
+        .unwrap();
+    assert_eq!(rows, PROMPT.len());
+    // The others are as in a model that answers with everything.
+    let mut open = Model::from_bytes(bytes).unwrap();
+    open.config.masked_tokens = 0..0;
+    let open = Arc::new(open);
+    let all = oracle::logits(&open, &PROMPT);
+    for (threads, batch) in [(1, 1), (2, 4), (3, 32)] {
+        let error = relative_error(&logits(&open, &PROMPT, threads, batch), &all);
+        assert!(error < 2e-4, "threads {threads} batch {batch}: {error}");
+    }
+    let picked = |of: &[f64]| [&of[..4], &of[8196..]].concat();
+    let got: Vec<f64> = whole.logits().iter().map(|&logit| logit as f64).collect();
+    assert_eq!(picked(&expected), picked(&all));
+    let got: Vec<f32> = picked(&got).iter().map(|&logit| logit as f32).collect();
+    assert!(relative_error(&got, &picked(&all)) < 2e-4);
+
+    // Its larger model normalizes what its blocks put out, with the same
+    // tensors.
+    let file = Gguf::from_bytes(TinyModel::new("chameleon", TensorType::F32).build()).unwrap();
+    let mut config = Config::from_gguf(&file, 8200).unwrap();
+    assert!(config.pre_norms);
+    config.pre_norms = false;
+    config.post_norms = ["attn_norm", "ffn_norm"];
+    config.masked_tokens = 0..0;
+    let weights = Weights::bind(&file, &mut config).unwrap();
+    let mut swin = Model::from_gguf(file).unwrap();
+    (swin.config, swin.weights) = (config, weights);
+    let swin = Arc::new(swin);
+    let expected = oracle::logits(&swin, &PROMPT);
+    let error = relative_error(&logits(&swin, &PROMPT, 2, 4), &expected);
+    assert!(error < 2e-4, "{error}");
+    assert!(relative_error(&logits(&open, &PROMPT, 2, 4), &expected) > 1e-2);
 }
 
 #[test]

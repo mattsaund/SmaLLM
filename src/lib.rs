@@ -22,6 +22,8 @@
 //! | [`jinja`]     | Runs the chat templates that model files carry.          |
 //! | [`chat`]      | Formats a conversation the way a model was trained on.   |
 //! | [`generate`]  | The generation loop: prompt in, text out.                |
+//! | [`diffuse`]   | Diffusion models: a whole answer at once.                |
+//! | [`decide`]    | Decision models: questions answered without text.        |
 //! | [`request`]   | Requests as JSON, in the form of OpenAI's API.           |
 //!
 //! # Example
@@ -40,8 +42,11 @@
 //! # Ok::<(), smallm::Error>(())
 //! ```
 
+pub mod decide;
+pub mod diffuse;
 pub mod generate;
 pub mod gguf;
+pub mod gpu;
 pub mod kernels;
 pub mod model;
 pub mod request;

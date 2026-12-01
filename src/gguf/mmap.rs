@@ -152,6 +152,28 @@ impl Mapping {
         ))
     }
 
+    /// Lets the system count the pages that were read so far as free again.
+    /// They are read again, mostly from its file cache, when they are needed.
+    /// This is for weights that now are elsewhere.
+    #[cfg(unix)]
+    pub fn forget(&self) {
+        if !self.is_mapped() {
+            return;
+        }
+        for file in &self.files {
+            // SAFETY: the range is this mapping's own, and the pages of a file
+            // that is only read come back unchanged.
+            unsafe {
+                let start = self.ptr.add(file.start).cast_mut().cast();
+                sys::madvise(start, file.len(), sys::MADV_DONTNEED);
+            }
+        }
+    }
+
+    /// The system does this by itself here.
+    #[cfg(not(unix))]
+    pub fn forget(&self) {}
+
     /// Maps `files` at their places. The first one is mapped over the whole
     /// range, which reserves the addresses, and the others over it.
     #[cfg(unix)]
@@ -337,7 +359,10 @@ mod sys {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
         pub fn mlock(addr: *const c_void, len: usize) -> c_int;
+        pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     }
+
+    pub const MADV_DONTNEED: c_int = 4;
 }
 
 /// The few Win32 calls a mapping needs, declared here to avoid a dependency.

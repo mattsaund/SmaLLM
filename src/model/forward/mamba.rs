@@ -22,6 +22,9 @@
 //! group of heads, go through the convolution with the signal. It also
 //! normalizes the gated output in groups before the output projection.
 //!
+//! PLaMo 2 mixes the two. It computes the time step, `B` and `C` as Mamba 1
+//! does, normalized, and its channels form heads that decay as in Mamba 2.
+//!
 //! The scan is sequential over positions but independent between heads, so
 //! the threads split it by heads, and each runs every token of the batch
 //! through its share while that share of the state stays in its cache. The
@@ -72,6 +75,9 @@ pub(super) struct MambaScratch {
     z: Vec<f32>,
     /// The scan's output for each active token.
     y: Vec<f32>,
+    /// PLaMo 2's gates and signals of every token, as the projection yields
+    /// them.
+    mixed: Vec<f32>,
 }
 
 impl MambaScratch {
@@ -92,7 +98,23 @@ impl MambaScratch {
             dt: vec![0.0; batch * ssm.heads()],
             z: vec![0.0; batch * ssm.inner],
             y: vec![0.0; batch * ssm.inner],
+            mixed: match ssm.plamo_heads {
+                0 => Vec::new(),
+                _ => vec![0.0; batch * 2 * ssm.inner],
+            },
         }
+    }
+}
+
+/// Takes apart PLaMo 2's projection of one token: each head's gate, then its
+/// signal, `width` channels both. The gate is left out where it is not needed.
+fn split_heads(mixed: &[f32], width: usize, z: Option<&mut [f32]>, x: &mut [f32]) {
+    let heads = || mixed.chunks_exact(2 * width);
+    for (head, x) in heads().zip(x.chunks_exact_mut(width)) {
+        x.copy_from_slice(&head[width..]);
+    }
+    for (head, z) in heads().zip(z.into_iter().flat_map(|z| z.chunks_exact_mut(width))) {
+        z.copy_from_slice(&head[..width]);
     }
 }
 
@@ -123,11 +145,23 @@ impl Pass<'_, '_> {
         let history = &mut s.history[..(rows + count) * channels];
         let dt = &mut s.dt[..count * heads];
         let z = &mut s.z[..n_active * inner];
-        let mut kept = vec![Target::new(&w.x, &mut history[rows * channels..])];
-        if ssm.mamba2 {
-            kept.push(Target::new(&w.dt, &mut *dt));
+        if ssm.plamo_heads > 0 {
+            let mixed = &mut s.mixed[..count * 2 * inner];
+            self.multiply(&h[..count * d], d, &mut [Target::new(&w.x, &mut *mixed)]);
+            let signals = history[rows * channels..].chunks_exact_mut(inner);
+            for (token, (mixed, x)) in mixed.chunks_exact(2 * inner).zip(signals).enumerate() {
+                let at = token.checked_sub(run.active.start);
+                let at = at.filter(|_| token < run.active.end);
+                let z = at.map(|at| &mut z[at * inner..(at + 1) * inner]);
+                split_heads(mixed, inner / heads, z, x);
+            }
+        } else {
+            let mut kept = vec![Target::new(&w.x, &mut history[rows * channels..])];
+            if ssm.mamba2 {
+                kept.push(Target::new(&w.dt, &mut *dt));
+            }
+            self.project(h, run, kept, vec![Target::new(&w.z, &mut *z)]);
         }
-        self.project(h, run, kept, vec![Target::new(&w.z, &mut *z)]);
         self.lap(Phase::Project);
 
         let signal = &mut s.signal[..count * channels];
@@ -135,7 +169,7 @@ impl Pass<'_, '_> {
             let state = part.context.recurrent.block(run.index);
             let kernel = (&w.conv[..], &w.conv_bias[..]);
             let conv_state = &mut state[..rows * channels];
-            convolve_part(pool, &part.rows, history, kernel, conv_state, signal);
+            convolve_part(pool, &part.rows, history, kernel, 1, conv_state, signal);
         }
         self.lap(Phase::Attention);
 
@@ -200,7 +234,7 @@ impl Pass<'_, '_> {
             };
             let state = &mut part.context.recurrent.block(run.index)[rows * channels..];
             let y = &mut y[outputs.start * inner..outputs.end * inner];
-            if ssm.mamba2 {
+            if ssm.decays_by_head() {
                 scan.mamba2(pool, state, y);
             } else {
                 scan.mamba1(pool, state, y);
@@ -211,7 +245,7 @@ impl Pass<'_, '_> {
         // group's share of it.
         kernels.silu_mul(z, y);
         if let Some(gain) = &w.norm {
-            let width = inner / ssm.groups;
+            let (width, eps) = (inner / ssm.groups, w.norm_eps.unwrap_or(eps));
             for row in z.chunks_exact_mut(inner) {
                 for (group, gain) in row.chunks_exact_mut(width).zip(gain.chunks_exact(width)) {
                     rms_norm_in_place(kernels, group, gain, eps);
@@ -248,16 +282,17 @@ pub(super) fn convolve_part(
     pool: &ThreadPool,
     tokens: &Range<usize>,
     history: &mut [f32],
-    (kernel, bias): (&[f32], &[f32]),
+    kernel: (&[f32], &[f32]),
+    stride: usize,
     state: &mut [f32],
     signal: &mut [f32],
 ) {
-    let (channels, kept) = (bias.len(), state.len());
+    let (channels, kept) = (kernel.1.len(), state.len());
     let from = tokens.start * channels;
     let history = &mut history[from..from + kept + tokens.len() * channels];
     history[..kept].copy_from_slice(state);
     let signal = &mut signal[from..tokens.end * channels];
-    convolve(pool, history, kernel, bias, signal);
+    convolve(pool, history, kernel, stride, signal);
     state.copy_from_slice(&history[tokens.len() * channels..]);
 }
 
@@ -277,11 +312,17 @@ pub(super) fn split(
 }
 
 /// The convolution of every token, through a SiLU. Row `t` of `out` is
-/// `silu(bias + sum over taps k of kernel[k] * history[t + k])`, per
+/// `silu(bias + sum over taps k of kernel[k] * history[t + k * stride])`, per
 /// channel. `history` holds the saved inputs, then one row per token.
 ///
 /// The channels are independent, so threads split them.
-fn convolve(pool: &ThreadPool, history: &[f32], kernel: &[f32], bias: &[f32], out: &mut [f32]) {
+fn convolve(
+    pool: &ThreadPool,
+    history: &[f32],
+    (kernel, bias): (&[f32], &[f32]),
+    stride: usize,
+    out: &mut [f32],
+) {
     let channels = bias.len();
     let (count, taps) = (out.len() / channels, kernel.len() / channels);
     let output = SharedOutput(out.as_mut_ptr());
@@ -292,7 +333,7 @@ fn convolve(pool: &ThreadPool, history: &[f32], kernel: &[f32], bias: &[f32], ou
             let out = unsafe { output.slice(token * channels + range.start, range.len()) };
             out.fill(0.0);
             for (tap, weights) in kernel.chunks_exact(channels).enumerate() {
-                let input = &history[(token + tap) * channels..][range.clone()];
+                let input = &history[(token + tap * stride) * channels..][range.clone()];
                 for ((sum, weight), value) in out.iter_mut().zip(&weights[range.clone()]).zip(input)
                 {
                     *sum += weight * value;
@@ -419,7 +460,8 @@ impl Scan<'_> {
 
     /// Mamba 2's scan. The state of a head decays by one rate per token,
     /// `s = s * exp(dt * a) + dt * x * B`, with the B and C of the head's
-    /// group. Writes `y = s . C + D * x` of the active tokens to `y`.
+    /// group. Writes `y = s . C + D * x` of the active tokens to `y`. PLaMo
+    /// 2's B and C are the same for all heads and not part of the signal.
     ///
     /// Threads split the heads. Each takes its heads one at a time through
     /// every token, so that the head's state stays in the cache.
@@ -441,8 +483,16 @@ impl Scan<'_> {
                     let delta = softplus(self.dt[token * heads + head]);
                     let decay = (delta * self.a[head]).exp();
                     let signal = &self.signal[token * channels..(token + 1) * channels];
-                    let b = &signal[inner + group * width..][..width];
-                    let c = &signal[inner + (ssm.groups + group) * width..][..width];
+                    let (b, c) = match ssm.mamba2 {
+                        true => (
+                            &signal[inner + group * width..][..width],
+                            &signal[inner + (ssm.groups + group) * width..][..width],
+                        ),
+                        false => (
+                            &self.b[token * width..(token + 1) * width],
+                            &self.c[token * width..(token + 1) * width],
+                        ),
+                    };
                     let x = &signal[first..first + head_dim];
                     let active = self.active.contains(&token);
                     for (index, (row, &x)) in rows.chunks_exact_mut(width).zip(x).enumerate() {

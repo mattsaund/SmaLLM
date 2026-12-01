@@ -65,13 +65,21 @@ typedef struct smallm_session_params {
     uint32_t n_threads; /* Threads to generate with. */
     uint32_t n_batch;   /* Prompt tokens evaluated together. 0 picks 64, or
                            128 for models with experts. */
-    uint32_t device;    /* Where to compute. 0 is the CPU, the only device. */
+    uint32_t device;    /* Where to compute. 0 is the CPU, and others are the
+                           GPUs, from 1 on. SMALLM_DEVICE_AUTO takes the
+                           graphics cards, as far as they run the model. */
     uint32_t n_threads_batch; /* Threads to read prompts with. 0 picks every
                                  physical core, or n_threads when that is set. */
     uint32_t cache_type; /* What the key/value cache keeps: 0 for 16-bit
                             floats, 1 for 32-bit floats, twice the memory,
-                            2 for 8-bit integers, about half. */
+                            2 for 8-bit integers, about half. GPUs keep
+                            16-bit floats. */
+    uint32_t n_gpu_layers; /* Layers that run on a GPU, counted from the
+                              model's end. 0 is for as many as fit. */
 } smallm_session_params;
+
+/* A device that leaves the choice to the library. */
+#define SMALLM_DEVICE_AUTO UINT32_MAX
 
 /* Options for choosing tokens. */
 typedef struct smallm_sampler_params {
@@ -135,6 +143,16 @@ typedef bool (*smallm_piece_callback)(int32_t kind, const char *text,
 
 /* The version of the library, such as "0.1.0". */
 const char *smallm_version(void);
+
+/* How many GPUs there are that models can run on. */
+size_t smallm_gpu_count(void);
+
+/*
+ * Writes the name of a GPU, counted from 1, to a buffer, as much of it as fits
+ * with a zero byte after it. Returns the length of the whole name, or 0 when
+ * there is no such GPU.
+ */
+size_t smallm_gpu_name(uint32_t number, char *buffer, size_t size);
 
 /*
  * The message of the last failure on this thread. Valid until the next
@@ -317,8 +335,9 @@ int32_t smallm_request(smallm_session *session, const char *request, smallm_piec
 /*
  * Prepares to make embeddings with a model, or to score documents with a
  * reranking one. pooling is how the output becomes one vector: "mean", "cls"
- * or "last", or NULL for what the model's file says. Zero threads picks one
- * per physical core. NULL on failure.
+ * or "last". It is "none" for a vector of every token, and NULL for what the
+ * model's file says. Zero threads picks one per physical core. NULL on
+ * failure.
  */
 smallm_embedder *smallm_embedder_new(const smallm_model *model, const char *pooling, uint32_t n_threads);
 
@@ -328,7 +347,8 @@ void smallm_embedder_free(smallm_embedder *embedder);
 /*
  * Writes the embedding of text, of length one, to out and returns its number
  * of floats, or a negative status. When that is more than len, nothing is
- * written.
+ * written. The vectors of every token are written one after the other, as
+ * they are.
  */
 int32_t smallm_embed(smallm_embedder *embedder, const char *text, float *out, size_t len);
 

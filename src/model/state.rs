@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 
-use super::session::Session;
+use super::session::{NO_TOKEN, Session};
 use crate::error::{Error, Result};
 
 /// What a file starts with. The last byte is the version of the layout.
@@ -218,7 +218,8 @@ impl Session {
         let mut tokens = vec![0; count as usize];
         reader.u32s(&mut tokens)?;
         let n_vocab = self.model().config().n_vocab;
-        if tokens.iter().any(|&token| token as usize >= n_vocab) {
+        let known = |&token: &u32| (token as usize) < n_vocab || token == NO_TOKEN;
+        if !tokens.iter().all(known) {
             return Err(damaged());
         }
         self.reset();

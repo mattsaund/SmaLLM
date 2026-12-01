@@ -108,6 +108,7 @@ pub struct Kernels {
     dot: unsafe fn(a: *const f32, b: *const f32, n: usize) -> f32,
     axpy: unsafe fn(alpha: f32, x: *const f32, y: *mut f32, n: usize),
     scan_row: ScanRowFn,
+    decay_row: DecayRowFn,
     sum_squares: unsafe fn(x: *const f32, n: usize) -> f32,
     dot_rows: RowsFn,
     mix_rows: RowsFn,
@@ -140,6 +141,9 @@ pub struct Kernels {
 /// See [`Kernels::scan_row`].
 type ScanRowFn =
     unsafe fn(row: *mut f32, x: *const f32, y: *const f32, decay: f32, gain: f32, n: usize) -> f32;
+
+/// See [`Kernels::decay_row`].
+type DecayRowFn = unsafe fn(row: *mut f32, decays: *const f32, x: *const f32, n: usize) -> f32;
 
 /// The shape shared by the two attention kernels: `n_queries` vectors on one
 /// side, `n` rows on the other, all `len` floats long. `stride` is the
@@ -304,6 +308,16 @@ impl Kernels {
         let n = row.len().min(x.len()).min(y.len());
         // SAFETY: `row` is valid for `n` writes, `x` and `y` for `n` reads.
         unsafe { (self.scan_row)(row.as_mut_ptr(), x.as_ptr(), y.as_ptr(), decay, gain, n) }
+    }
+
+    /// Multiplies a row of a recurrent state by `decays`, element by element.
+    /// Returns the new `row . x`.
+    #[inline]
+    pub fn decay_row(&self, row: &mut [f32], decays: &[f32], x: &[f32]) -> f32 {
+        let n = row.len().min(decays.len()).min(x.len());
+        // SAFETY: `row` is valid for `n` writes, `decays` and `x` for `n`
+        // reads.
+        unsafe { (self.decay_row)(row.as_mut_ptr(), decays.as_ptr(), x.as_ptr(), n) }
     }
 
     /// Sum of the squares of `x`.

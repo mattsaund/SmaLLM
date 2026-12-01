@@ -518,6 +518,14 @@ impl Sampler {
         candidates[draw(rng, probabilities)].token
     }
 
+    /// The tokens the last one was drawn from, most likely first, and their
+    /// probabilities. Nothing that means anything when it was not drawn, but
+    /// was the best one.
+    pub fn odds(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        let tokens = self.candidates.iter().map(|candidate| candidate.token);
+        tokens.zip(self.probabilities.iter().copied())
+    }
+
     /// Says that the token picked last was used. A token may be picked again
     /// instead, when a grammar rules the first one out.
     pub fn accept(&mut self) {

@@ -6,7 +6,7 @@
 //! |----------------|-----------|---------------------------------------------|
 //! | SentencePiece  | `llama`   | Llama 2, TinyLlama, Mistral, Gemma 1 to 3   |
 //! | BPE            | `gpt2`    | Llama 3, Qwen, SmolLM, LFM and most others  |
-//! | BPE, raw UTF-8 | `gemma4`  | Gemma 4                                     |
+//! | BPE, raw UTF-8 | `gemma4`, `whitespace` | Gemma 4, jina-embeddings-v2-base-zh |
 //!
 //! Both start from characters and merge adjacent pairs (see `merge.rs`). They
 //! differ in how text is prepared and how a pair is ranked. BPE models also
@@ -14,11 +14,14 @@
 //! `pretok.rs`).
 //!
 //! RWKV World vocabularies (`rwkv`, used by RWKV-6 and RWKV-7) merge
-//! nothing. They take the longest token that matches (see `rwkv.rs`).
+//! nothing. They take the longest token that matches (see `rwkv.rs`). PLaMo's
+//! (`plamo2` and `plamo3`) take the tokens that score highest together (see
+//! `plamo.rs`).
 //!
 //! The vocabulary is never copied out of the model file. See `vocab.rs`.
 
 mod merge;
+mod plamo;
 mod pretok;
 mod pretok_table;
 mod regex;
@@ -52,6 +55,9 @@ pub enum Kind {
     /// The longest token that matches, from the left, over arbitrary
     /// bytes (RWKV World).
     Rwkv,
+    /// The tokens whose scores add up highest cover the text, found from its
+    /// end (PLaMo 2 and 3).
+    Plamo,
 }
 
 /// What a token is for, as bit flags.
@@ -138,10 +144,15 @@ pub struct Tokenizer {
     max_token_len: usize,
     /// How WordPiece cleans text.
     normalizer: wordpiece::Normalizer,
+    /// Whitespace only parts words, and has no tokens (the Chinese
+    /// jina-embeddings-v2).
+    drops_whitespace: bool,
     /// The normalization map and settings of a Unigram tokenizer.
     unigram: Option<unigram::Unigram>,
     /// The tokens an RWKV World vocabulary spells with escapes.
     rwkv: Option<rwkv::Escaped>,
+    /// The settings of a PLaMo tokenizer.
+    plamo: Option<plamo::Plamo>,
 }
 
 impl crate::chat::Vocabulary for Tokenizer {
@@ -168,15 +179,11 @@ impl Tokenizer {
         let model = file.get_str("tokenizer.ggml.model").unwrap_or("llama");
         let kind = match model {
             "llama" => Kind::SentencePiece,
-            "gpt2" | "gemma4" => Kind::Bpe,
+            "gpt2" | "gemma4" | "whitespace" => Kind::Bpe,
             "bert" => Kind::WordPiece,
             "t5" => Kind::Unigram,
             "rwkv" => Kind::Rwkv,
-            "plamo2" | "plamo3" => {
-                return Err(Error::unsupported(format!(
-                    "tokenizer type '{model}', which only models this engine cannot run yet use"
-                )));
-            }
+            "plamo2" | "plamo3" => Kind::Plamo,
             other => return Err(Error::unsupported(format!("tokenizer type '{other}'"))),
         };
         let token_array = file
@@ -220,7 +227,7 @@ impl Tokenizer {
         };
         let mut pre = PreTokenizer::for_name("default")?;
         match kind {
-            Kind::SentencePiece | Kind::Unigram => {
+            Kind::SentencePiece | Kind::Unigram | Kind::Plamo => {
                 if let Some(array) = file.get_array("tokenizer.ggml.scores") {
                     if array.len() < n_tokens {
                         return Err(Error::format(
@@ -255,7 +262,7 @@ impl Tokenizer {
         // SentencePiece models reserve ids 1 and 2 by convention. BPE
         // models have no convention, so a missing key means no such token.
         let (default_bos, default_eos) = match kind {
-            Kind::SentencePiece => (Some(1), Some(2)),
+            Kind::SentencePiece | Kind::Plamo => (Some(1), Some(2)),
             Kind::Bpe => (None, None),
             Kind::WordPiece => (Some(101), None),
             Kind::Unigram => (None, Some(1)),
@@ -281,6 +288,7 @@ impl Tokenizer {
         let default_unk = match kind {
             Kind::WordPiece => Some(100),
             Kind::Unigram => Some(2),
+            Kind::Plamo => Some(0),
             _ => None,
         };
         let unk = read_id("tokenizer.ggml.unknown_token_id", default_unk);
@@ -288,16 +296,20 @@ impl Tokenizer {
             "tokenizer.ggml.seperator_token_id",
             (kind == Kind::WordPiece).then_some(102),
         );
+        let drops_whitespace = model == "whitespace";
         let lowercase = file
             .get_bool("tokenizer.ggml.normalizer.lowercase")
-            .unwrap_or(true);
+            .unwrap_or(!drops_whitespace);
         let normalizer = wordpiece::Normalizer {
             lowercase,
             strip_accents: file
                 .get_bool("tokenizer.ggml.normalizer.strip_accents")
                 .unwrap_or(lowercase),
         };
-        if file.get_bool("tokenizer.ggml.normalizer.nfc") == Some(true) {
+        // llama.cpp composes characters for this kind alone. Files of the other
+        // kinds may ask for it as well, as the converter writes them.
+        let composes = file.get_bool("tokenizer.ggml.normalizer.nfc") == Some(true);
+        if composes && kind == Kind::Unigram {
             return Err(Error::unsupported(
                 "tokenizers that compose characters (NFC)",
             ));
@@ -305,6 +317,8 @@ impl Tokenizer {
         let add_space_prefix = file
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(kind == Kind::SentencePiece);
+        // RoBERTa's vocabularies part a pair of texts.
+        let separates = matches!(&pre_name[..], "jina-v1-en" | "jina-v2-code" | "roberta-bpe");
 
         let mut tokenizer = Tokenizer {
             kind,
@@ -328,11 +342,13 @@ impl Tokenizer {
             sep,
             add_sep: file
                 .get_bool("tokenizer.ggml.add_sep_token")
-                .unwrap_or(kind == Kind::WordPiece),
+                .unwrap_or(kind == Kind::WordPiece || separates),
             max_token_len: 0,
             normalizer,
+            drops_whitespace,
             unigram: None,
             rwkv: None,
+            plamo: None,
         };
         if matches!(kind, Kind::WordPiece | Kind::Unigram) {
             tokenizer.max_token_len = (0..n_tokens)
@@ -361,6 +377,12 @@ impl Tokenizer {
         if kind == Kind::Rwkv {
             let spellings = (0..n_tokens).map(|id| tokenizer.tokens.get(id));
             tokenizer.rwkv = Some(rwkv::Escaped::new(spellings));
+        }
+        if kind == Kind::Plamo {
+            let tokens = (0..n_tokens).map(|id| (tokenizer.tokens.get(id), tokenizer.attrs[id]));
+            let settings = plamo::Plamo::new(tokens, model == "plamo3");
+            let settings = settings.ok_or_else(|| Error::format("a byte has no token"))?;
+            tokenizer.plamo = Some(settings);
         }
 
         // Generation stops at the model's own end tokens and at any token
@@ -557,6 +579,19 @@ impl Tokenizer {
                         Kind::SentencePiece => {
                             self.encode_sentencepiece(&bytes[range], after_special, &mut out);
                         }
+                        Kind::Bpe if self.drops_whitespace => {
+                            let text = String::from_utf8_lossy(&bytes[range]);
+                            for word in text.split(unicode::is_whitespace) {
+                                match self.normalizer.lowercase {
+                                    true => {
+                                        let word: String =
+                                            word.chars().map(unicode::to_lower).collect();
+                                        self.encode_bpe(&word, &mut out);
+                                    }
+                                    false => self.encode_bpe(word, &mut out),
+                                }
+                            }
+                        }
                         Kind::Bpe => {
                             self.encode_bpe(&String::from_utf8_lossy(&bytes[range]), &mut out)
                         }
@@ -573,6 +608,12 @@ impl Tokenizer {
                         Kind::Rwkv => {
                             if let Some(escaped) = &self.rwkv {
                                 self.encode_rwkv(escaped, &bytes[range], &mut out);
+                            }
+                        }
+                        Kind::Plamo => {
+                            if let Some(plamo) = &self.plamo {
+                                let text = String::from_utf8_lossy(&bytes[range]);
+                                self.encode_plamo(plamo, &text, &mut out);
                             }
                         }
                     }
@@ -632,6 +673,11 @@ impl Tokenizer {
             rwkv::unescape(text, out);
         } else if flags & attr::SPECIAL != 0 {
             out.extend_from_slice(text);
+        } else if self.kind == Kind::Plamo {
+            match parse_byte_token(text).filter(|_| flags & attr::BYTE != 0) {
+                Some(byte) => out.push(byte),
+                None => out.extend_from_slice(text),
+            }
         } else if flags & attr::NORMAL != 0 {
             if matches!(
                 self.kind,

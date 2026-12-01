@@ -61,9 +61,13 @@ impl RopeTables {
                         true => config.rope_attn_factor,
                         false => 1.0,
                     };
+                    let mut freqs = frequencies(layer, factors, yarn);
+                    if let Some(sections) = config.rope_sections {
+                        keep_still(&mut freqs, sections);
+                    }
                     kinds.push(RopeKind {
                         dims: layer.rope_dims,
-                        freqs: frequencies(layer, factors, yarn),
+                        freqs,
                         scale: scale * attn_factor,
                         table: Vec::new(),
                     });
@@ -104,6 +108,17 @@ impl RopeTables {
         self.of_layer[layer]
     }
 
+    /// Elements that rotate under each set of rotary settings.
+    pub(super) fn dims(&self) -> impl Iterator<Item = usize> {
+        self.kinds.iter().map(|kind| kind.dims)
+    }
+
+    /// The table of one set of rotary settings: the angles of each token of
+    /// the batch, one token after another.
+    pub(super) fn table(&self, kind: usize) -> &[f32] {
+        &self.kinds[kind].table
+    }
+
     /// What the settings are, for telling contexts apart that were made with
     /// other ones.
     pub(super) fn settings(&self) -> impl Iterator<Item = (f32, &[f64])> {
@@ -123,6 +138,19 @@ impl RopeTables {
                         [cos as f32, sin as f32]
                     })
                     .collect()
+            })
+            .collect()
+    }
+
+    /// The `(cos, sin)` pairs of `layer` at `position`, for a row that
+    /// stands for a block of positions from there on.
+    pub(super) fn at(&self, layer: usize, position: usize) -> Vec<f32> {
+        let kind = &self.kinds[self.of_layer[layer]];
+        let angles = kind.freqs.iter().map(|freq| position as f64 * freq);
+        angles
+            .flat_map(|angle| {
+                let (sin, cos) = angle.sin_cos();
+                [cos as f32 * kind.scale, sin as f32 * kind.scale]
             })
             .collect()
     }
@@ -156,7 +184,7 @@ fn frequencies(layer: &LayerSpec, factors: Option<&[f32]>, yarn: Option<&Yarn>) 
     let dims = layer.rope_dims;
     let base = layer.rope_base as f64;
     let scale = layer.rope_scale as f64;
-    // The pairs at which the ramp starts and ends.
+    // The pairs at which the ramp starts and ends, and how much of it counts.
     let ramp = yarn.map(|yarn| {
         let pair = |turns: f32| {
             let context = yarn.original_context as f64;
@@ -165,7 +193,7 @@ fn frequencies(layer: &LayerSpec, factors: Option<&[f32]>, yarn: Option<&Yarn>) 
         };
         let low = pair(yarn.beta_fast).floor().max(0.0);
         let high = pair(yarn.beta_slow).ceil().min(dims as f64 - 1.0);
-        (low, high)
+        (low, high, yarn.share as f64)
     });
     (0..dims / 2)
         .map(|i| {
@@ -176,15 +204,42 @@ fn frequencies(layer: &LayerSpec, factors: Option<&[f32]>, yarn: Option<&Yarn>) 
             match ramp {
                 // How much of the kept frequency to use: all of it below
                 // the ramp, none above.
-                Some((low, high)) => {
+                Some((low, high, share)) => {
                     let along = (i as f64 - low) / (high - low).max(0.001);
-                    let keep = 1.0 - along.clamp(0.0, 1.0);
+                    let keep = (1.0 - along.clamp(0.0, 1.0)) * share;
                     scaled * (1.0 - keep) + kept * keep
                 }
                 None => scaled,
             }
         })
         .collect()
+}
+
+/// Takes the rotation off the pairs that rotate by the fourth number of a
+/// position (M-RoPE), which is zero for text. The sections of pairs repeat
+/// along a head that is wider than all four.
+fn keep_still(freqs: &mut [f64], sections: [usize; 4]) {
+    let all: usize = sections.iter().sum();
+    let first = all - sections[3];
+    for (pair, frequency) in freqs.iter_mut().enumerate() {
+        if pair % all >= first {
+            *frequency = 0.0;
+        }
+    }
+}
+
+/// Takes back what [`rotate`] did with the same table, which has no scale.
+pub(super) fn rotate_back(vector: &mut [f32], table: &[f32], rope: Rope) {
+    let half = vector.len() / 2;
+    for (index, angle) in table.chunks_exact(2).enumerate() {
+        let (first, second) = match rope {
+            Rope::Pairs => (2 * index, 2 * index + 1),
+            Rope::Halves => (index, index + half),
+        };
+        let (a, b) = (vector[first], vector[second]);
+        vector[first] = a * angle[0] + b * angle[1];
+        vector[second] = b * angle[0] - a * angle[1];
+    }
 }
 
 /// Rotates the rotary part of one head by its position.

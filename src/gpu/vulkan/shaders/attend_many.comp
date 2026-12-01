@@ -1,0 +1,238 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+#include "heads.glsl"
+
+// Attention of the rows of one conversation, with cooperative matrices. A
+// workgroup does one query head of 64 rows, or of fewer when heads are wide.
+// `query.comp` has made the queries.
+//
+// It takes the positions 64 at a time, as `attend.comp` does 256: the matrix
+// units score them for all the rows, each row turns its scores into weights
+// that are right up to a factor, and the matrix units add the weighted values
+// up. What was added up so far is scaled down when a row's largest score
+// rises.
+//
+// The rows share what is loaded of the cache, which is most of the work. So
+// there are as many of them as the registers hold the queries of.
+
+// 64, 32 or 16.
+layout(constant_id = 4) const uint ROWS = 64;
+// Subgroups in a workgroup.
+layout(constant_id = 5) const uint SUBGROUPS = 4;
+
+// Matrices of 16 rows.
+const uint LANES = ROWS / 16;
+// Invocations that work for the same row.
+const uint TEAM = WIDTH / ROWS;
+// Positions at a time.
+const uint BLOCK = 64;
+// Scores that an invocation has.
+const uint EACH = BLOCK / TEAM;
+// Tiles of a block, and of the values, that a subgroup works on.
+const uint OWN_BLOCKS = 4 / SUBGROUPS;
+const uint OWN_COLUMNS = (TILES + SUBGROUPS - 1) / SUBGROUPS;
+const uint PADDED = 16 * TILES;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Halves {
+    f16vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer WordsOut {
+    uint at[];
+};
+
+// Scores and then weights, a row after another. In the end, the sums.
+shared float scores[ROWS * (BLOCK > PADDED ? BLOCK : PADDED)];
+// What the sums of each row are scaled by, for each column of a matrix.
+shared float factors[ROWS * 16];
+
+#define MatrixA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatrixB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatrixC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MatrixW coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+
+// The largest, or the sum, of what the invocations of a team have.
+float team_max(float value) {
+    if (TEAM == 2) {
+        return subgroupClusteredMax(value, 2);
+    }
+    return TEAM == 4 ? subgroupClusteredMax(value, 4) : subgroupClusteredMax(value, 8);
+}
+
+float team_add(float value) {
+    if (TEAM == 2) {
+        return subgroupClusteredAdd(value, 2);
+    }
+    return TEAM == 4 ? subgroupClusteredAdd(value, 4) : subgroupClusteredAdd(value, 8);
+}
+
+// The first position that a row sees, and one past the last.
+uvec2 visible(Row row) {
+    uint first = 0;
+    uint end = has(BOTH_WAYS) ? row.end : row.position + 1;
+    if (window > 0) {
+        if (has(CHUNKED)) {
+            first = row.position / window * window;
+        } else if (has(BOTH_WAYS)) {
+            first = row.position - min(row.position, window / 2);
+            end = min(end, row.position + window / 2 + 1);
+        } else {
+            first = row.position + 1 - min(row.position + 1, window);
+        }
+    }
+    return uvec2(first, end);
+}
+
+void main() {
+    // The invocations of a team are neighbors in a subgroup.
+    uint invocation = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint line = invocation / TEAM;
+    uint member = invocation % TEAM;
+    uint head = gl_WorkGroupID.x;
+    uint group_row = gl_WorkGroupID.y * ROWS;
+    uint kv_head = head / (heads / kv_heads);
+    // Rows past the last one see nothing.
+    uint rows_here = min(rows_in_batch - group_row, ROWS);
+    bool there = line < rows_here;
+    uint batch_row = group_row + min(line, rows_here - 1);
+    Row row = rows.at[first_row + batch_row];
+    uvec2 range = there ? visible(row) : uvec2(0);
+    // The first row of the group looks back the furthest, and the last one
+    // ahead the furthest.
+    uint first_block = visible(rows.at[first_row + group_row]).x / BLOCK;
+    uint last_block = (visible(rows.at[first_row + group_row + rows_here - 1]).y - 1) / BLOCK;
+
+    MatrixA query[LANES * TILES];
+    [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+        [[unroll]] for (uint k = 0; k < TILES; k++) {
+            uint at = query_quads(head, group_row + 16 * lane) + 32 * k;
+            coopMatLoad(query[lane * TILES + k], Halves(q).at, 2 * at, 4,
+                        gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    MatrixC sums[LANES * OWN_COLUMNS];
+    [[unroll]] for (uint i = 0; i < LANES * OWN_COLUMNS; i++) {
+        sums[i] = MatrixC(0.0);
+    }
+    float top = has(SINKS) ? rare.sinks.at[head] : -1e30;
+    float weight_sum = has(SINKS) && member == 0 ? 1.0 : 0.0;
+
+    for (uint b = first_block; b <= last_block; b++) {
+        Halves chunk = Halves(row.table.at[layer * row.stride + b / 4]);
+        uint first_slot = b % 4 * BLOCK;
+        [[unroll]] for (uint own = 0; own < OWN_BLOCKS; own++) {
+            uint t = 16 * (gl_SubgroupID + own * SUBGROUPS);
+            MatrixC scored[LANES];
+            [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+                scored[lane] = MatrixC(0.0);
+            }
+            [[unroll]] for (uint k = 0; k < TILES; k++) {
+                MatrixB keys;
+                coopMatLoad(keys, chunk.at, 2 * key_at(kv_head, first_slot + t, 2 * k), 4,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+                    scored[lane] = coopMatMulAdd(query[lane * TILES + k], keys, scored[lane]);
+                }
+            }
+            [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+                coopMatStore(scored[lane], scores, 16 * lane * BLOCK + t, BLOCK,
+                             gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier();
+
+        // Weights.
+        float own_scores[EACH];
+        float best = -1e30;
+        [[unroll]] for (uint i = 0; i < EACH; i++) {
+            uint slot = member + i * TEAM;
+            float value = scores[line * BLOCK + slot];
+            if (has(SOFTCAP)) {
+                value = soft_capped(value, rare.softcap);
+            }
+            uint position = b * BLOCK + slot;
+            own_scores[i] = position >= range.x && position < range.y ? value : -1e30;
+            best = max(best, own_scores[i]);
+        }
+        best = max(team_max(best), top);
+        float shrink = exp(top - best);
+        top = best;
+        weight_sum *= shrink;
+        [[unroll]] for (uint i = 0; i < EACH; i++) {
+            float weight = own_scores[i] > -1e29 ? exp(own_scores[i] - best) : 0.0;
+            scores[line * BLOCK + member + i * TEAM] = weight;
+            weight_sum += weight;
+        }
+        [[unroll]] for (uint i = member; i < 16; i += TEAM) {
+            factors[line * 16 + i] = shrink;
+        }
+        barrier();
+
+        // Values. Each subgroup adds up some of the columns.
+        [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+            MatrixC factor;
+            coopMatLoad(factor, factors, 256 * lane, 16, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint own = 0; own < OWN_COLUMNS; own++) {
+                sums[lane * OWN_COLUMNS + own] = sums[lane * OWN_COLUMNS + own] * factor;
+            }
+        }
+        [[unroll]] for (uint t = 0; t < 4; t++) {
+            MatrixA weights[LANES];
+            [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+                MatrixW whole;
+                coopMatLoad(whole, scores, 16 * (lane * BLOCK + t), BLOCK,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                weights[lane] = MatrixA(whole);
+            }
+            [[unroll]] for (uint own = 0; own < OWN_COLUMNS; own++) {
+                uint column = gl_SubgroupID + own * SUBGROUPS;
+                if (column < TILES) {
+                    MatrixB values;
+                    coopMatLoad(values, chunk.at,
+                                2 * value_at(kv_head, first_slot + 16 * t, 2 * column), 4,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+                        uint i = lane * OWN_COLUMNS + own;
+                        sums[i] = coopMatMulAdd(weights[lane], values, sums[i]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint own = 0; own < OWN_COLUMNS; own++) {
+        uint column = gl_SubgroupID + own * SUBGROUPS;
+        if (column < TILES) {
+            [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
+                coopMatStore(sums[lane * OWN_COLUMNS + own], scores, 16 * (lane * PADDED + column),
+                             PADDED, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+    }
+    float whole = team_add(weight_sum);
+    barrier();
+    if (!there) {
+        return;
+    }
+    float scale = 1.0 / whole;
+    if (has(HEAD_GATES)) {
+        scale *= head_gate(batch_row, head, 1.0);
+    }
+    for (uint j = 2 * member; j < DIM; j += 2 * TEAM) {
+        vec2 value = vec2(scores[line * PADDED + j], scores[line * PADDED + j + 1]) * scale;
+        uint at = head * DIM + j;
+        if (has(GATES)) {
+            value *= vec2(element_gate(batch_row, at, 1.0), element_gate(batch_row, at + 1, 1.0));
+        }
+        WordsOut(result).at[result_pair(batch_row, at)] = packHalf2x16(value);
+    }
+}

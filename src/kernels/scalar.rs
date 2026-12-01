@@ -19,6 +19,7 @@ pub static KERNELS: Kernels = Kernels {
     dot,
     axpy,
     scan_row,
+    decay_row,
     sum_squares,
     dot_rows,
     mix_rows,
@@ -54,6 +55,7 @@ pub static EXACT: Kernels = Kernels {
     dot,
     axpy,
     scan_row,
+    decay_row,
     sum_squares,
     dot_rows,
     mix_rows,
@@ -141,6 +143,25 @@ pub(super) unsafe fn scan_row_impl(
             *value = *value * decay + gain * x;
         }
         dot_impl(row, y, n)
+    }
+}
+
+/// See [`Kernels::decay_row`]. Two loops, like those of [`scan_row_impl`].
+#[inline(always)]
+pub(super) unsafe fn decay_row_impl(
+    row: *mut f32,
+    decays: *const f32,
+    x: *const f32,
+    n: usize,
+) -> f32 {
+    // SAFETY: the caller guarantees `row` is valid for `n` writes, `decays`
+    // and `x` for `n` reads, and that they do not overlap it.
+    unsafe {
+        let values = slice::from_raw_parts_mut(row, n);
+        for (value, decay) in values.iter_mut().zip(slice::from_raw_parts(decays, n)) {
+            *value *= decay;
+        }
+        dot_impl(row, x, n)
     }
 }
 
@@ -734,6 +755,11 @@ pub(super) unsafe fn scan_row(
 ) -> f32 {
     // SAFETY: the caller upholds the contract of `scan_row_impl`.
     unsafe { scan_row_impl(row, x, y, decay, gain, n) }
+}
+
+pub(super) unsafe fn decay_row(row: *mut f32, decays: *const f32, x: *const f32, n: usize) -> f32 {
+    // SAFETY: the caller upholds the contract of `decay_row_impl`.
+    unsafe { decay_row_impl(row, decays, x, n) }
 }
 
 pub(super) unsafe fn sum_squares(x: *const f32, n: usize) -> f32 {

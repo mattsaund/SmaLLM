@@ -189,6 +189,19 @@ jobs:
         shell: bash
         run: cargo rustc --release --locked --target ${{ matrix.target }} -p smallm-program --bin smallm $SMALL_STD -- $LINK_FLAGS
 
+      # The static program cannot open a driver. So there is one more, linked
+      # against glibc, for machines with a graphics card.
+      - name: Build the Linux program that uses GPUs
+        if: matrix.library && runner.os == 'Linux'
+        run: |
+          cargo rustc --release --locked --target ${{ matrix.library }} -p smallm-program --bin smallm $SMALL_STD
+          got=$("target/${{ matrix.library }}/release/smallm" version)
+          [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
+          "target/${{ matrix.library }}/release/smallm" devices
+          tar -czf "smallm-${{ matrix.library }}.tar.gz" \
+            -C "target/${{ matrix.library }}/release" smallm \
+            -C "$GITHUB_WORKSPACE" README.md LICENSE
+
       - name: Build the library
         if: matrix.library
         shell: bash
@@ -276,7 +289,8 @@ jobs:
         with:
           name: smallm-${{ matrix.target }}
           path: |
-            smallm-${{ matrix.target }}.*
+            smallm-*.tar.gz
+            smallm-*.zip
             libsmallm-*
 
   publish:

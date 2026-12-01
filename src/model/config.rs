@@ -8,15 +8,27 @@
 //! code. The rules of each architecture are in `config/arch.rs`.
 
 mod arch;
+mod blocks;
+mod draft;
+mod engram;
+mod hyper;
+mod indexer;
 mod meta;
+
+use std::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 
 use super::embed::Pooling;
 
-pub use arch::ARCHITECTURES;
 use arch::Settings;
+pub use arch::{ARCHITECTURES, MAX_RUNS};
+pub use blocks::{BlockRows, Candidates, Compress, POOL_FLOATS, RowSlot};
+pub use draft::{Draft, DraftKind};
+pub use engram::{Engram, EngramLayer};
+pub use hyper::{Hyper, MAX_STREAMS, Merge, Mixing};
+pub use indexer::{Index, Indexer};
 use meta::Meta;
 
 /// Which two elements of an attention head a rotary embedding rotates
@@ -41,6 +53,13 @@ pub enum Activation {
     /// `x * sigmoid(1.702 * x)`, and the up projection is clamped to
     /// `[-7, 7]` and has one added.
     SwigluOai,
+    /// SiLU of a gate that is capped at `gate`, times the up projection
+    /// clamped to `up` both ways (DeepSeek V4, Ling 3, Step 3.5). See
+    /// `Activation::silu_clamped`.
+    SiluClamped {
+        gate: f32,
+        up: f32,
+    },
     /// Inkling's SiTU: `beta * tanh(gate / beta) * sigmoid(gate)`, times
     /// the up projection soft-capped the same way at `linear`. A `linear`
     /// of zero leaves the up projection as it is.
@@ -48,6 +67,8 @@ pub enum Activation {
         beta: f32,
         linear: f32,
     },
+    /// The positive part (SmallThinker, T5).
+    Relu,
     /// The square of the positive part.
     ReluSquared,
     /// Apertus's xIELU: a quadratic above zero and an integrated exponential
@@ -60,6 +81,35 @@ pub enum Activation {
     },
 }
 
+impl Activation {
+    /// SwiGLU that a limit keeps from growing large. The up projection is
+    /// clamped to the limit, and the gate is capped at it, before its SiLU or
+    /// `after` it. `None` for a limit that is not above a millionth, which is
+    /// none.
+    ///
+    /// SiLU grows where it is positive, so capping what it puts out is the
+    /// same as capping what it reads, at the point where it reaches the
+    /// limit. That point is found here, by halving.
+    pub(super) fn silu_clamped(limit: f32, after: bool) -> Option<Activation> {
+        if !(limit > 1e-6 && limit.is_finite()) {
+            return None;
+        }
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        let (mut low, mut high) = (0.0, limit as f64 + 1.0);
+        for _ in 0..100 {
+            let middle = (low + high) / 2.0;
+            match silu(middle) < limit as f64 {
+                true => low = middle,
+                false => high = middle,
+            }
+        }
+        Some(Activation::SiluClamped {
+            gate: if after { high as f32 } else { limit },
+            up: limit,
+        })
+    }
+}
+
 /// Queries scaled up with the position (Mistral 3), so that attention stays
 /// sharp over long contexts: `1 + scale * ln(1 + floor((position + offset) /
 /// floor))`.
@@ -69,14 +119,34 @@ pub struct Temperature {
     pub offset: f32,
     /// Positions before the scale changes.
     pub floor: f32,
+    /// The scale is an exponent instead, and the factor changes with every
+    /// position (Beam): `(1 + (position + offset) / floor) ^ scale`.
+    pub power: bool,
+    /// Only layers without rotation scale their queries (Llama 4, Beam).
+    pub unrotated: bool,
 }
 
 impl Temperature {
     /// The factor on the query at `position`.
     pub fn at(&self, position: usize) -> f32 {
+        if self.power {
+            let steps = (position as f64 + self.offset as f64) / self.floor as f64;
+            return (steps.ln_1p() * self.scale as f64).exp() as f32;
+        }
         let steps = ((position as f32 + self.offset) / self.floor).floor();
         ((steps as f64 + 1.0).ln() * self.scale as f64 + 1.0) as f32
     }
+}
+
+/// The tokens that an output matrix has rows for. The others of a vocabulary
+/// are only read, and never an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scored {
+    All,
+    /// As many as the matrix has rows, from the first one on (Moshi).
+    First,
+    /// As many, up to the last one (Qwen3-TTS).
+    Last,
 }
 
 /// How a mixture of experts turns the router's scores into weights.
@@ -88,18 +158,24 @@ pub enum Gating {
     Sigmoid,
     /// A softmax over the scores of the chosen experts only.
     SoftmaxChosen,
+    /// The square root of each score's softplus (DeepSeek V4).
+    SqrtSoftplus,
 }
 
 /// How the mixture-of-experts layers pick and weigh their experts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Routing {
-    /// Experts in each mixture layer.
+    /// Experts in each mixture layer, or in the one with the most.
     pub count: usize,
-    /// Experts each token goes through.
+    /// Experts each token goes through, or the most in any layer. See
+    /// [`LayerSpec::experts_used`].
     pub used: usize,
     pub gating: Gating,
     /// Divide the chosen experts' weights by their sum.
     pub normalize: bool,
+    /// Added to that sum. Zero where a small number is the least that the
+    /// sum may be instead.
+    pub sum_eps: f32,
     /// Multiplier on the weights. One for none.
     pub scale: f32,
     /// The weights multiply what the experts read, not what they put out
@@ -110,6 +186,53 @@ pub struct Routing {
     pub groups: usize,
     /// Groups a token's experts may come from.
     pub groups_used: usize,
+    /// Experts are chosen by the router's scores, with the choice bias, and
+    /// not by the weights made of them (Kolibri, GroveMoE).
+    pub by_scores: bool,
+    /// The router reads the block's input as it was before attention
+    /// (SmallThinker).
+    pub early: bool,
+    /// What the router reads is RMS-normalized once more, without gains
+    /// (ZONOS3).
+    pub normed: bool,
+    /// Multiplier on the sum of the chosen experts and the network that
+    /// every token goes through, where a layer has one (Cohere 2 MoE, Grok
+    /// 2). One for none.
+    pub shared_scale: f32,
+    /// The second mixture of GroveMoE.
+    pub chunks: Option<Chunks>,
+}
+
+impl Routing {
+    /// Experts whose weights are as they come, without anything more to it.
+    pub(super) fn plain(count: usize, used: usize, gating: Gating) -> Routing {
+        Routing {
+            count,
+            used,
+            gating,
+            normalize: false,
+            sum_eps: 0.0,
+            scale: 1.0,
+            weigh_inputs: false,
+            groups: 0,
+            groups_used: 0,
+            by_scores: false,
+            early: false,
+            normed: false,
+            shared_scale: 1.0,
+            chunks: None,
+        }
+    }
+}
+
+/// GroveMoE's chunk experts, a second mixture that reads what the first one
+/// puts out. `size` experts next to each other share one chunk expert, and
+/// a token goes through those of its experts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chunks {
+    pub size: usize,
+    /// Multiplier on their output.
+    pub scale: f32,
 }
 
 /// YaRN, a way to stretch rotary positions over a longer context than the
@@ -124,6 +247,8 @@ pub struct Yarn {
     /// it is. Pairs that turn fewer times than `beta_slow` are scaled.
     pub beta_fast: f32,
     pub beta_slow: f32,
+    /// How much of the kept frequencies the ramp blends in. One for all.
+    pub share: f32,
     /// Multiplier on rotated values, before the part each layer's scaling
     /// adds. One for most models: see `RopeTables::new`.
     pub attn_factor: f32,
@@ -131,37 +256,69 @@ pub struct Yarn {
 
 /// The shape of multi-head latent attention (DeepSeek V2 and V3).
 ///
-/// Each position stores one small latent vector and one rotary key that
-/// every head shares. A head's own key and value are projections of that
-/// latent. The engine never computes them: it moves each query into the
-/// latent space instead (see `forward/mla.rs`). So the cache holds
-/// `kv_rank + rope_dims` floats per position and layer, which is that
-/// layer's `head_dim`, and the layer has one key/value head.
+/// Each position stores one small latent vector and one key that every head
+/// shares. A head's own key and value are projections of that latent. The
+/// engine never computes them: it moves each query into the latent space
+/// instead (see `forward/mla.rs`). So the cache holds `kv_rank +
+/// shared_dims` floats per position and layer, which is that layer's
+/// `head_dim`, and the layer has one key/value head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mla {
     /// Width of the latent vector.
     pub kv_rank: usize,
-    /// Elements at the start of each query and key head that do not
-    /// rotate. The rotary part follows, `rope_dims` wide.
+    /// Elements at the start of each query and key head that come from the
+    /// latent, and never rotate.
     pub nope_dims: usize,
+    /// Elements after them, whose key all heads share. They rotate, unless
+    /// the layer's `rope_dims` is zero (Kimi Linear).
+    pub shared_dims: usize,
     /// Width of each value head.
     pub value_dims: usize,
 }
 
+impl Mla {
+    /// Width of a query or key head.
+    pub fn key_dims(&self) -> usize {
+        self.nope_dims + self.shared_dims
+    }
+}
+
+/// What the norms of queries and keys are, in models that have them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QkNorms {
+    /// RMS norms, of those the file has gains for.
+    Rms,
+    /// RMS norms of both, and the one the file has no gains for has none
+    /// (Domyn-Edge, Talkie, Limite).
+    RmsOfBoth,
+    /// RMS norms of each head, whose gains are its own and lie one head after
+    /// another in the file (K2 Horizon).
+    RmsOfHeads,
+    /// RMS norms of each half of a head (SenseNova U1).
+    RmsOfHalves,
+    /// LayerNorms with this epsilon.
+    Layer(f32),
+}
+
 /// How a block mixes information across positions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mixer {
     /// Attention over earlier positions, with a key/value cache.
     Attention,
+    /// A linear map in the place of attention, which mixes nothing (DeciLM).
+    Linear,
     /// A short causal convolution over the last few positions, gated, as in
     /// Liquid AI's LFM models. It keeps a small state instead of a cache.
     ShortConv,
     /// A Mamba block: a short convolution, then a scan that folds every
     /// position into a recurrent state of fixed size (see `forward/mamba.rs`).
     Mamba(Ssm),
-    /// A gated delta net: linear attention through a matrix per head that
-    /// every token decays and corrects (see `forward/delta.rs`).
+    /// A delta net: linear attention through a matrix per head that every
+    /// token decays and corrects (see `forward/delta.rs`).
     DeltaNet(DeltaNet),
+    /// Lightning attention: the same with a fixed decay and no correction
+    /// (see `forward/lightning.rs`).
+    Lightning(Lightning),
     /// Nothing: the block is its feed-forward network alone (Nemotron-H).
     None,
     /// RWKV-6's time mixing ("Finch"): a recurrent state per head that
@@ -200,16 +357,25 @@ pub struct Ssm {
     /// The time step, B and C are RMS-normalized, without gains, before
     /// they are used (Falcon Mamba).
     pub dt_b_c_norm: bool,
+    /// Heads of a PLaMo 2 block. It makes the time step, B and C as Mamba 1
+    /// does, and the state of a head decays by one rate per token as in Mamba
+    /// 2. Zero in other blocks.
+    pub plamo_heads: usize,
 }
 
 impl Ssm {
     /// Heads, each with one time step per token.
     pub fn heads(&self) -> usize {
-        if self.mamba2 {
-            self.dt_rank
-        } else {
-            self.inner
+        match (self.mamba2, self.plamo_heads) {
+            (true, _) => self.dt_rank,
+            (false, 0) => self.inner,
+            (false, heads) => heads,
         }
+    }
+
+    /// Whether a head's state decays by one rate per token.
+    pub fn decays_by_head(&self) -> bool {
+        self.mamba2 || self.plamo_heads > 0
     }
 
     /// Channels the convolution mixes: the signal, and in Mamba 2 also the
@@ -229,8 +395,9 @@ impl Ssm {
     }
 }
 
-/// The shape of a gated delta net (Qwen3-Next, Qwen3.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The shape of a delta net: a gated one (Qwen3-Next, Qwen3.5), or Kimi's
+/// delta attention (Kimi Linear, Ling 3).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaNet {
     /// Heads, each with a matrix of its own.
     pub heads: usize,
@@ -243,12 +410,52 @@ pub struct DeltaNet {
     pub width: usize,
     /// Positions the convolution sums, the current one included.
     pub conv_kernel: usize,
+    /// The narrow side of maps that come as two (Kimi's).
+    pub rank: usize,
+    /// Added to the squared length of queries and keys when they are scaled
+    /// to unit length.
+    pub unit_eps: f32,
+    /// A sigmoid gates the output (Kimi's, Qwen 4 Exp), not a SiLU.
+    pub sigmoid: bool,
+    pub kind: DeltaKind,
+}
+
+/// What sets the delta nets of two families apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeltaKind {
+    /// Qwen's. A token decays a head's whole matrix by one factor,
+    /// `exp(rate * softplus(x))`.
+    Gated,
+    /// Kimi's delta attention. Every element of the keys decays by a factor
+    /// of its own.
+    Kimi { decay: Decay },
+}
+
+/// What Kimi's delta attention makes a factor of. The rate of `Softplus` is
+/// below zero, and the others are above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decay {
+    /// `exp(rate * softplus(x))`.
+    Softplus,
+    /// `exp(-softplus(rate * x))` (Raon 1).
+    Inside,
+    /// `exp(bound * sigmoid(rate * x))`, which a bound below zero keeps above
+    /// `exp(bound)` (Ling 3, Kimi K3).
+    Bounded(f32),
 }
 
 impl DeltaNet {
     /// Width of all heads' values.
     pub fn value_dim(&self) -> usize {
         self.heads * self.width
+    }
+
+    /// Factors a token decays the matrices of all heads by.
+    pub fn decays(&self) -> usize {
+        match self.kind {
+            DeltaKind::Gated => self.heads,
+            DeltaKind::Kimi { .. } => self.value_dim(),
+        }
     }
 
     /// The query and key head that head `index` reads.
@@ -268,6 +475,22 @@ impl DeltaNet {
     /// the last `conv_kernel - 1` positions, then each head's matrix.
     pub fn state_floats(&self) -> usize {
         (self.conv_kernel - 1) * self.conv_channels() + self.heads * self.width * self.width
+    }
+}
+
+/// The shape of lightning attention (MiniMax-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lightning {
+    pub heads: usize,
+    /// Width of a query, key and value head. Each head keeps a square matrix
+    /// of this width.
+    pub width: usize,
+}
+
+impl Lightning {
+    /// Floats a block keeps between positions.
+    pub fn state_floats(&self) -> usize {
+        self.heads * self.width * self.width
     }
 }
 
@@ -348,6 +571,140 @@ impl Inkling {
     }
 }
 
+/// The settings of Metis 16, which no other architecture shares. `metis.rs`
+/// binds its weights, and `forward/metis.rs` has the forward pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metis {
+    /// Residual streams of a token.
+    pub streams: usize,
+    /// Width of the keys and the values in the memory across depth.
+    pub memory: usize,
+    /// Width of what routers read beside the experts' input.
+    pub route: usize,
+    /// Width of the space that the experts work in.
+    pub latent: usize,
+    /// Rank of the map beside an attention block's projection.
+    pub rank: usize,
+    /// The largest logit, both ways, of going on after a pass.
+    pub limit: f32,
+    /// The epsilon of the norms in Mamba blocks. Zero for the model's.
+    pub ssm_norm_eps: f32,
+}
+
+/// Adapters that are part of a model and that control tokens switch on
+/// (Granite Switch). See `forward/switch.rs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Switch {
+    /// The control tokens in order, each with the number of its adapter, from
+    /// one, and the token whose embedding takes the place of its own.
+    pub tokens: Vec<(u32, usize, u32)>,
+    /// How many adapters there are.
+    pub adapters: usize,
+    pub rank: usize,
+    /// How far a control token's score is above zero, and any other's below.
+    pub gain: f32,
+}
+
+impl Switch {
+    /// The adapter of a control token, and the token embedded in its place.
+    pub fn find(&self, token: u32) -> Option<(usize, u32)> {
+        let (first, last) = (self.tokens.first()?, self.tokens.last()?);
+        if token < first.0 || token > last.0 {
+            return None;
+        }
+        let at = self.tokens.binary_search_by_key(&token, |entry| entry.0);
+        at.ok().map(|at| (self.tokens[at].1, self.tokens[at].2))
+    }
+}
+
+/// Blocks that run several times over, with a cache of their own each time.
+///
+/// Every run counts as a layer of the model, and the runs of a block share
+/// its weights (see [`Config::block_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passes {
+    /// The model's blocks run one pass after another (Nanbeige).
+    Repeated {
+        blocks: usize,
+        /// The hidden state goes through the output norm between passes.
+        norm: bool,
+    },
+    /// Two stacks of blocks take turns on two states (HRM-Text). The low
+    /// stack runs `cycles` times for every time the high one does. Each
+    /// reads the sum of both states and replaces its own.
+    Hierarchy {
+        /// Blocks of one stack. The low stack's come first in the file.
+        blocks: usize,
+        cycles: usize,
+    },
+}
+
+impl Passes {
+    /// Blocks of one pass.
+    fn blocks(&self) -> usize {
+        match *self {
+            Passes::Repeated { blocks, .. } | Passes::Hierarchy { blocks, .. } => blocks,
+        }
+    }
+
+    /// The block of the file that layer `index` runs.
+    pub fn block_of(&self, index: usize) -> usize {
+        let block = index % self.blocks();
+        match self.is_high(index) {
+            true => self.blocks() + block,
+            false => block,
+        }
+    }
+
+    /// Whether layer `index` is the last one of a pass.
+    pub fn ends_at(&self, index: usize) -> bool {
+        (index + 1) % self.blocks() == 0
+    }
+
+    /// Whether layer `index` is one of a high stack.
+    pub fn is_high(&self, index: usize) -> bool {
+        match *self {
+            Passes::Repeated { .. } => false,
+            Passes::Hierarchy { blocks, cycles } => index / blocks % (cycles + 1) == cycles,
+        }
+    }
+}
+
+/// What sets T5 apart. An encoder reads the prompt, and a decoder attends to
+/// what that makes of it. See `t5.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct T5 {
+    /// Ranges of distances that have a bias of their own.
+    pub buckets: usize,
+    /// The token that the decoder starts with.
+    pub start: u32,
+}
+
+/// How a diffusion model fills in an answer. See `diffuse.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Diffusion {
+    /// The token in the place of one that is still to be filled in.
+    pub mask: Option<u32>,
+    /// What scores a token comes out at the one before it, as in the models
+    /// these were made from.
+    pub shifted: bool,
+    /// The answer is filled in block by block.
+    pub blocks: bool,
+}
+
+/// The settings of a decision model's head. See `decide.rs`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decision {
+    /// What its norms add to the variance.
+    pub eps: f32,
+    /// The attention heads of one that decides all questions of a prompt
+    /// together, and its blocks of either kind. Zero for one that scores each
+    /// option by itself.
+    pub heads: usize,
+    pub routing: usize,
+    pub joint: usize,
+}
+
 /// The settings of RWKV blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rwkv {
@@ -356,7 +713,27 @@ pub struct Rwkv {
     /// The hidden state is halved after every this many blocks (RWKV-6).
     /// Zero for never.
     pub rescale_every: usize,
+    /// The blocks are Qwen's, with the time mixing in the place of attention:
+    /// RMS norms, and a gated network that does not read the previous token
+    /// (RWKV's distillations of Qwen).
+    pub qwen: bool,
+    /// Heads of keys and values, which as many heads share as it takes.
+    pub kv_heads: usize,
 }
+
+impl Rwkv {
+    /// Inputs of the previous token that a block keeps, to the time mixing
+    /// and to the channel mixing.
+    pub fn shifts(&self) -> usize {
+        match self.qwen {
+            true => 1,
+            false => 2,
+        }
+    }
+}
+
+/// The most layers whose inputs one layer may mix.
+pub const MAX_TAPS: usize = 16;
 
 /// The shape of one block.
 #[derive(Clone, Debug, PartialEq)]
@@ -372,6 +749,9 @@ pub struct LayerSpec {
     pub n_head_kv: usize,
     /// Width of one attention head.
     pub head_dim: usize,
+    /// Width of one head's values, when it is not that of its keys (MiMo
+    /// V2). Zero for the same. See [`value_width`](Self::value_width).
+    pub value_dim: usize,
     /// Elements at the start of each head that rotate by position. The rest
     /// pass through.
     pub rope_dims: usize,
@@ -390,14 +770,42 @@ pub struct LayerSpec {
     /// The layer whose keys and values this layer reads, when it computes
     /// none of its own.
     pub kv_source: Option<usize>,
+    /// The layers whose inputs this layer mixes (Limite). Empty for a layer
+    /// that reads its own.
+    pub taps: Vec<usize>,
     /// Multiplier on attention scores before the softmax.
     pub attention_scale: f32,
+    /// The block has no feed-forward network, as its file says (DeciLM).
+    pub bare: bool,
     /// Feed-forward gates below this many standard deviations over a row's
     /// mean are dropped (Gemma 3n). Zero for none.
     pub sparsity: f32,
     /// The layer's own feed-forward activation, when its parameters differ
     /// from layer to layer (Apertus). `None` for the model's.
     pub activation: Option<Activation>,
+    /// The same for a layer's experts, without those that every token goes
+    /// through.
+    pub expert_activation: Option<Activation>,
+    /// Experts each token goes through, in a mixture-of-experts layer.
+    pub experts_used: usize,
+    /// The latent attention shape, for layers whose attention is of that
+    /// kind (DeepSeek V2 and V3).
+    pub mla: Option<Mla>,
+    /// The indexer that chooses what the layer's tokens attend to, when it
+    /// has one or uses that of an earlier layer.
+    pub index: Option<Index>,
+    /// The rows that stand for blocks of positions, where the layer attends
+    /// to them beside those of a window (DeepSeek V4).
+    pub block_rows: Option<BlockRows>,
+    /// Floats that the layer keeps between positions beside what its mixer
+    /// keeps, to pool blocks of them or for a convolution over what Engram
+    /// looks up.
+    pub pool_floats: usize,
+    /// Multipliers on the hidden state and on what attention adds to it
+    /// (Beam). Ones for none.
+    pub attn_scales: [f32; 2],
+    /// The same for the feed-forward network.
+    pub ffn_scales: [f32; 2],
     /// Width of the feed-forward layer. Zero until the weights are bound,
     /// when the file does not state it. In a mixture-of-experts layer it is
     /// the width of the shared expert, or zero when there is none.
@@ -416,6 +824,7 @@ impl LayerSpec {
             n_head,
             n_head_kv,
             head_dim,
+            value_dim: 0,
             rope_dims: head_dim,
             rope_base: 10000.0,
             rope_scale: 1.0,
@@ -423,9 +832,19 @@ impl LayerSpec {
             stretched: true,
             window: 0,
             kv_source: None,
+            taps: Vec::new(),
             attention_scale: 1.0 / (head_dim as f32).sqrt(),
+            bare: false,
             sparsity: 0.0,
             activation: None,
+            expert_activation: None,
+            experts_used: 0,
+            mla: None,
+            index: None,
+            block_rows: None,
+            pool_floats: 0,
+            attn_scales: [1.0; 2],
+            ffn_scales: [1.0; 2],
             n_ff: 0,
             n_ff_expert: 0,
         }
@@ -436,14 +855,39 @@ impl LayerSpec {
         self.n_head * self.head_dim
     }
 
-    /// Width of the key and value projections.
+    /// Width of the key projection, and of the value projection where values
+    /// are as wide as keys.
     pub fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim
+    }
+
+    /// Width of one head's values.
+    pub fn value_width(&self) -> usize {
+        match self.value_dim {
+            0 => self.head_dim,
+            width => width,
+        }
+    }
+
+    /// Width of the value projection.
+    pub fn v_dim(&self) -> usize {
+        self.n_head_kv * self.value_width()
+    }
+
+    /// Width of the attention output before its projection: the values of
+    /// all heads side by side.
+    pub fn out_dim(&self) -> usize {
+        self.n_head * self.value_width()
     }
 
     /// True when the layer computes and stores keys and values.
     pub fn owns_kv(&self) -> bool {
         self.mixer == Mixer::Attention && self.kv_source.is_none()
+    }
+
+    /// The indexer of the layer's own, if it has one. `layer` is its number.
+    pub fn own_index(&self, layer: usize) -> Option<Index> {
+        self.index.filter(|index| index.source == layer)
     }
 }
 
@@ -466,17 +910,37 @@ pub struct Config {
     pub layers: Vec<LayerSpec>,
     /// Epsilon inside every RMS normalization.
     pub norm_eps: f32,
+    /// That of the norms inside attention, where it is another one: of
+    /// latents (Raon 1), or of queries and keys (ZONOS3).
+    pub inner_eps: Option<f32>,
     /// How rotary embeddings pair up elements.
     pub rope: Rope,
     /// The feed-forward activation.
     pub activation: Activation,
     /// Multiplier on token embeddings.
     pub embedding_scale: f32,
+    /// It is not for rows that take their place (Gemma 3 and later).
+    pub scales_tokens: bool,
     /// Token embeddings are normalized before the first block, which then
     /// may have no norm before its attention (ModernBERT).
     pub embedding_norm: bool,
+    /// Token embeddings are RMS-normalized, without gains (Muse Glimmer,
+    /// Limite, Muse Spark).
+    pub unit_embeddings: bool,
+    /// The embeddings join the output of every block, scaled by the block's
+    /// `output_scale` (Talkie).
+    pub embedding_skips: bool,
+    /// Each head's output is RMS-normalized, without gains, before it is
+    /// gated and projected (Muse Spark).
+    pub unit_heads: bool,
     /// Soft cap applied to the output logits. Zero for none.
     pub logit_softcap: f32,
+    /// The tokens that the output matrix scores.
+    pub scored: Scored,
+    /// Tokens that are never an answer, whose logits are minus infinity: the
+    /// image tokens of Chameleon, and those that the output matrix has no row
+    /// for. Empty for most models.
+    pub masked_tokens: Range<usize>,
     /// Value vectors are RMS-normalized, without a learned gain, before
     /// they are stored. Gemma 4 does this.
     pub value_norm: bool,
@@ -489,11 +953,21 @@ pub struct Config {
     /// Multiplier on each block's output before it joins the hidden state
     /// (Granite). One for none.
     pub residual_scale: f32,
+    /// What the outputs of a block's halves join is their normalized input,
+    /// times this (MiniMax-01). `None` for the input itself.
+    pub norm_residual: Option<f32>,
     /// The logits are divided by this (Granite). One for none.
     pub logit_scale: f32,
     /// Soft cap on attention scores, `cap * tanh(score / cap)` (Gemma 2).
     /// Zero for none.
     pub attention_softcap: f32,
+    /// The steepest bias by distance on attention scores (ALiBi), which some
+    /// models have in place of rotation. Zero for none. See `distance.rs`.
+    pub alibi: f32,
+    /// Pairs of each head that rotate by the time, the row, the column and
+    /// the fourth number of a position, for image models that rotate that
+    /// way (M-RoPE). The fourth number of a text position is zero.
+    pub rope_sections: Option<[usize; 4]>,
     /// Multiplier on rotated queries and keys, which LongRoPE models such as
     /// Phi-3 use to keep attention sharp at long context. One for none.
     pub rope_attn_factor: f32,
@@ -514,6 +988,22 @@ pub struct Config {
     /// network, which some models name after their place.
     pub attn_norm: &'static str,
     pub ffn_norm: &'static str,
+    /// The tensors of the norms of what attention and the feed-forward
+    /// network put out, for models that have them.
+    pub post_norms: [&'static str; 2],
+    /// Epsilon of those norms, when they have one of their own (Muse Glimmer,
+    /// Muse Spark). See [`post_eps`](Self::post_eps).
+    pub post_norm_eps: Option<f32>,
+    /// The gains of those norms multiply what they read (Muse Spark).
+    pub post_gain_first: bool,
+    /// Attention outputs are RMS-normalized, without gains, before they join
+    /// the hidden state (Muse Spark).
+    pub unit_post_norm: bool,
+    /// Tensors that every block must have, though other models may leave
+    /// them out.
+    pub required: &'static [&'static str],
+    /// What the norms of queries and keys are.
+    pub qk_norms: QkNorms,
     /// Query and key norms come after rotation (Hunyuan).
     pub norm_after_rotation: bool,
     /// Queries, keys and values are clamped to this (OLMo 1). Zero for
@@ -529,11 +1019,29 @@ pub struct Config {
     /// Queries and keys of rotated layers are normalized, without learned
     /// gains, after their rotation (Llama 4 Scout).
     pub unit_qk: bool,
+    /// RMS norms run over this many equal parts of a row on their own (K2
+    /// Horizon).
+    pub norm_groups: usize,
+    /// Gates on the attention output go through a softplus of this sharpness
+    /// `s`, `ln(1 + e^(s * gate)) / s` (Laguna, K2 Horizon). Zero for a
+    /// sigmoid, as most models have it.
+    pub softplus_gates: f32,
+    /// The shortest length that a value is normalized by when a head's part
+    /// along its own is taken out (Limite).
+    pub own_value_eps: f32,
+    /// How values are routed to experts, in models that do (K2 Horizon).
+    pub value_routing: Option<Routing>,
+    /// The logits become `scale * sigmoid((logit + shift) / temperature)`
+    /// with these three (Limite).
+    pub logit_sigmoid: Option<[f32; 3]>,
     /// The model carries several residual streams (Gemma 3n). See
     /// `forward/altup.rs`.
     pub altup: bool,
     /// A learned vector per position joins the embeddings (GPT-2).
     pub learned_positions: bool,
+    /// The output matrix makes embeddings of what comes out, not logits
+    /// (EmbeddingGemma 2).
+    pub output_embeds: bool,
     /// Tokens only attend to earlier ones. Not so in some embedding models,
     /// which read their whole input at once.
     pub causal: bool,
@@ -551,13 +1059,56 @@ pub struct Config {
     pub halves: bool,
     /// The expert settings, for models with mixture-of-experts layers.
     pub routing: Option<Routing>,
+    /// Every block has experts beside its feed-forward network, which read
+    /// the block's input (Arctic).
+    pub experts_beside: bool,
     /// The settings of RWKV blocks, for RWKV models.
     pub rwkv: Option<Rwkv>,
-    /// The latent attention shape, for models whose attention layers use
-    /// it (DeepSeek V2 and V3).
-    pub mla: Option<Mla>,
     /// Inkling 2's settings, for Inkling models.
     pub inkling: Option<Inkling>,
+    /// Hyper-connections, for models with several residual streams.
+    pub hyper: Option<Hyper>,
+    /// What the indexers of models with sparse attention have in common.
+    pub indexer: Option<Indexer>,
+    /// Attention over rows that stand for blocks of positions (DeepSeek V4).
+    pub compress: Option<Compress>,
+    /// The first layers whose experts are chosen by the token and not by its
+    /// scores (DeepSeek V4).
+    pub hash_layers: usize,
+    /// Cache slots that follow those of the layers, for rows that are no
+    /// layer's keys and values: the keys of indexers, and rows that stand for
+    /// blocks of positions. Blocks that run several times have none of them,
+    /// since each run is a layer (see `passes`).
+    pub slots: Vec<RowSlot>,
+    /// The table that some models look n-grams up in.
+    pub engram: Option<Engram>,
+    /// Metis 16's settings, for Metis models.
+    pub metis: Option<Metis>,
+    /// Halves of blocks in a group, where the first one of each keeps the
+    /// residual stream aside and starts a new one (Kimi K3, ZONOS3). Halves
+    /// then read the kept ones as well, see `forward/residuals.rs`. Zero for
+    /// models with one stream.
+    pub residual_group: usize,
+    /// How the blocks run several times, in models where they do. Every run
+    /// is a layer, with the cache slot of one.
+    pub passes: Option<Passes>,
+    /// The adapters that are part of the model, when there are some.
+    pub switch: Option<Switch>,
+    /// Queries and keys are convolved over the last positions, and values
+    /// come from two of them (ZAYA1). See `forward/cca.rs`.
+    pub cca: bool,
+    /// T5's settings. The layers are then those of its decoder.
+    pub t5: Option<T5>,
+    /// The settings of a diffusion model.
+    pub diffusion: Option<Diffusion>,
+    /// The settings of a decision model's head.
+    pub decision: Option<Decision>,
+    /// How a draft model guesses for another model.
+    pub draft: Option<Draft>,
+    /// What the tensors of a block are called before its number, and what its
+    /// attention calls its output projection.
+    pub block_prefix: &'static str,
+    pub attn_out: &'static str,
 }
 
 impl Config {
@@ -579,16 +1130,23 @@ impl Config {
             n_layer: layers.len(),
             layers,
             norm_eps: 1e-5,
+            inner_eps: None,
             rope: Rope::Halves,
             activation: Activation::Silu,
             embedding_scale: 1.0,
+            scales_tokens: false,
             logit_softcap: 0.0,
+            scored: Scored::All,
+            masked_tokens: 0..0,
             value_norm: false,
             conv_kernel: 0,
             per_layer_embd: 0,
             residual_scale: 1.0,
+            norm_residual: None,
             logit_scale: 1.0,
             attention_softcap: 0.0,
+            alibi: 0.0,
+            rope_sections: None,
             rope_attn_factor: 1.0,
             long_context_after: 0,
             yarn: None,
@@ -597,24 +1155,66 @@ impl Config {
             pre_norms: true,
             attn_norm: "attn_norm",
             ffn_norm: "ffn_norm",
+            post_norms: ["post_attention_norm", "post_ffw_norm"],
+            post_norm_eps: None,
+            post_gain_first: false,
+            unit_post_norm: false,
+            required: &[],
+            qk_norms: QkNorms::Rms,
             norm_after_rotation: false,
             clamp_qkv: 0.0,
             temperature: None,
             chunked: false,
             unit_qk: false,
+            norm_groups: 1,
+            softplus_gates: 0.0,
+            own_value_eps: 0.0,
+            value_routing: None,
+            logit_sigmoid: None,
             altup: false,
             learned_positions: false,
+            output_embeds: false,
             embedding_norm: false,
+            unit_embeddings: false,
+            embedding_skips: false,
+            unit_heads: false,
             causal: true,
             pooling: None,
             parallel: false,
             ungated: false,
             halves: false,
             routing: None,
+            experts_beside: false,
             rwkv: None,
-            mla: None,
             inkling: None,
+            hyper: None,
+            indexer: None,
+            compress: None,
+            hash_layers: 0,
+            slots: Vec::new(),
+            engram: None,
+            metis: None,
+            residual_group: 0,
+            passes: None,
+            switch: None,
+            cca: false,
+            t5: None,
+            diffusion: None,
+            decision: None,
+            draft: None,
+            block_prefix: "blk",
+            attn_out: "attn_output",
         }
+    }
+
+    /// Blocks of one pass, which is all of them in most models.
+    pub fn blocks(&self) -> usize {
+        self.passes.map_or(self.n_layer, |passes| passes.blocks())
+    }
+
+    /// The block of the file whose weights layer `index` uses.
+    pub fn block_of(&self, index: usize) -> usize {
+        self.passes.map_or(index, |passes| passes.block_of(index))
     }
 
     /// Reads the configuration of a model file. `n_vocab` comes from the
@@ -636,17 +1236,23 @@ impl Config {
         let n_embd = meta.required("embedding_length")?;
         // A file with multi-token prediction counts its extra blocks as
         // layers. They come last, and this engine does not run them.
-        let n_layer = meta
-            .required("block_count")?
-            .checked_sub(meta.usize("nextn_predict_layers").unwrap_or(0))
+        let blocks = meta.required("block_count")?;
+        let n_layer = blocks
+            .checked_sub(meta.prediction_blocks(blocks))
             .filter(|&layers| layers > 0)
             .ok_or_else(|| Error::format("more prediction blocks than blocks"))?;
-        // Guard the sizes that later multiply into buffer lengths.
-        for (what, value) in [("layers", n_layer), ("embedding width", n_embd)] {
-            if value > 1 << 20 {
-                return Err(Error::format(format!(
-                    "implausible number of {what}: {value}"
-                )));
+        // Guard the sizes that later multiply into buffer lengths. Two of them
+        // do in 32 bits.
+        let plausible = |what: &str, value: usize, most: usize| match value > most {
+            true => Err(Error::format(format!("implausible {what}: {value}"))),
+            false => Ok(()),
+        };
+        plausible("number of layers", n_layer, 1 << 20)?;
+        plausible("embedding width", n_embd, 1 << 20)?;
+        for part in ["key_length", "value_length"] {
+            for key in [part.to_string(), format!("{part}_swa")] {
+                let width = meta.usize(&format!("attention.{key}")).unwrap_or(0);
+                plausible("width of a head", width, 1 << 14)?;
             }
         }
         let mut n_head = meta.per_layer("attention.head_count", n_layer)?;
@@ -661,11 +1267,17 @@ impl Config {
         let n_ff = meta
             .per_layer("feed_forward_length", n_layer)
             .unwrap_or_else(|_| vec![0; n_layer]);
+        for &width in &n_ff {
+            plausible("feed-forward width", width, 1 << 20)?;
+        }
+        for &heads in &n_head_kv {
+            plausible("number of key/value heads", heads, 1 << 16)?;
+        }
         // Mamba models have no attention, and some hybrids none in some
         // blocks, which their files say with zero heads.
         let some_free = matches!(
             arch.as_str(),
-            "mamba" | "mamba2" | "nemotron_h" | "nemotron_h_moe" | "jamba"
+            "mamba" | "mamba2" | "nemotron_h" | "nemotron_h_moe" | "jamba" | "deci" | "plamo2"
         );
         if n_head
             .iter()
@@ -675,7 +1287,8 @@ impl Config {
                 "missing or invalid metadata: {arch}.attention.head_count"
             )));
         }
-        let routing = meta.routing()?;
+        let experts_used = meta.experts_used(n_layer)?;
+        let routing = meta.routing(&experts_used)?;
 
         // Head widths: one for full attention, and maybe another for the
         // sliding-window layers.
@@ -684,18 +1297,16 @@ impl Config {
             .filter(|&width| width > 0)
             .unwrap_or_else(|| n_embd / n_head.iter().copied().max().unwrap_or(0).max(1));
         let head_dim_local = meta.usize("attention.key_length_swa").unwrap_or(head_dim);
-        for (key, width) in [
-            ("attention.value_length", head_dim),
-            ("attention.value_length_swa", head_dim_local),
-        ] {
-            // Latent attention has values of their own width, see `Mla`.
-            let latent = matches!(arch.as_str(), "deepseek2" | "mistral4");
-            if !latent && meta.usize(key).is_some_and(|value| value != width) {
-                return Err(Error::unsupported(
-                    "attention with different key and value widths",
-                ));
-            }
-        }
+        // Values are as wide as keys unless the file says otherwise. Latent
+        // attention says it in other ways, see `Mla`.
+        let latent = meta.usize("attention.kv_lora_rank").is_some();
+        let own_width = |key: &str, width: usize| {
+            let value = meta.usize(key).filter(|_| !latent);
+            value.map(|value| if value == width { 0 } else { value })
+        };
+        let value_dim = own_width("attention.value_length", head_dim).unwrap_or(0);
+        let value_dim_local =
+            own_width("attention.value_length_swa", head_dim_local).unwrap_or(value_dim);
         let rope_dims = meta.usize("rope.dimension_count").unwrap_or(head_dim);
         let rope_dims_local = meta
             .usize("rope.dimension_count_swa")
@@ -705,7 +1316,7 @@ impl Config {
         // file says otherwise. Elsewhere they default to a base of 10000.
         let default_local_base = match arch.as_str() {
             "gemma2" | "gpt-oss" | "olmo2" | "exaone4" | "cohere2" | "mellum" | "llama4"
-            | "afmoe" | "spark2_5" => rope_base,
+            | "afmoe" | "spark2_5" | "muse-glimmer" | "ricursive" | "limite" => rope_base,
             _ => 10000.0,
         };
         let rope_base_local = meta.f32("rope.freq_base_swa").unwrap_or(default_local_base);
@@ -714,6 +1325,8 @@ impl Config {
 
         let layers = (0..n_layer)
             .map(|layer| LayerSpec {
+                value_dim,
+                experts_used: experts_used[layer],
                 rope_dims,
                 rope_base,
                 rope_scale,
@@ -723,7 +1336,7 @@ impl Config {
             .collect();
         let mut config = Config {
             norm_eps: meta.f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
-            rope_attn_factor: meta.f32("rope.scaling.attn_factor").unwrap_or(1.0),
+            rope_attn_factor: meta.rope_attn_factor(),
             long_context_after: meta
                 .usize("rope.scaling.original_context_length")
                 .unwrap_or(n_ctx_train),
@@ -738,6 +1351,7 @@ impl Config {
             window,
             rope_scale,
             local_head_dim: head_dim_local,
+            local_value_dim: value_dim_local,
             local_rope_dims: rope_dims_local,
             local_rope_base: rope_base_local,
             rwkv_head_size,
@@ -759,6 +1373,12 @@ impl Config {
                     layer.head_dim
                 )));
             }
+            if layer.value_dim > 1 << 14 {
+                return Err(Error::format(format!(
+                    "layer {index}: implausible value head width {}",
+                    layer.value_dim
+                )));
+            }
             if layer.n_head_kv == 0 || layer.n_head % layer.n_head_kv != 0 {
                 return Err(Error::format(format!(
                     "layer {index}: {} heads cannot share {} key/value heads",
@@ -771,12 +1391,23 @@ impl Config {
                     layer.rope_dims, layer.head_dim
                 )));
             }
-            if let Some(source) = layer.kv_source {
-                let owner = &self.layers[source];
-                let same = owner.owns_kv()
-                    && owner.n_head_kv == layer.n_head_kv
-                    && owner.head_dim == layer.head_dim;
-                if source >= index || !same {
+            if let Some(indexer) = self.indexer.filter(|_| layer.index.is_some()) {
+                let heads = !indexer.per_head || indexer.heads == layer.n_head_kv;
+                if !heads || layer.rope_dims > indexer.width {
+                    return Err(Error::format(format!(
+                        "layer {index}: an indexer of {} heads of {} does not fit its attention",
+                        indexer.heads, indexer.width
+                    )));
+                }
+            }
+            if let Some(source) = layer.kv_source.filter(|_| !self.borrows_cache()) {
+                let same = self.layers[..index].get(source).is_some_and(|owner| {
+                    owner.owns_kv()
+                        && owner.n_head_kv == layer.n_head_kv
+                        && owner.head_dim == layer.head_dim
+                        && owner.value_width() == layer.value_width()
+                });
+                if !same {
                     return Err(Error::format(format!(
                         "layer {index} cannot read the keys and values of layer {source}"
                     )));
@@ -804,6 +1435,25 @@ impl Config {
                 )));
             }
         }
+        // Only plain attention has values of another width than its keys.
+        let other = self.layers.iter().any(|layer| layer.value_dim != 0);
+        if other
+            && (self.inkling.is_some()
+                || self.metis.is_some()
+                || self.compress.is_some()
+                || self.switch.is_some()
+                || self.cca)
+        {
+            return Err(Error::unsupported(
+                "such attention with different key and value widths",
+            ));
+        }
+        if self.masked_tokens.end > self.n_vocab {
+            return Err(Error::format(format!(
+                "a vocabulary of {} without the tokens the model never answers with",
+                self.n_vocab
+            )));
+        }
         if self.conv_kernel == 1 || self.conv_kernel > 64 {
             return Err(Error::format(format!(
                 "a short convolution of {} positions",
@@ -813,6 +1463,11 @@ impl Config {
         Ok(())
     }
 
+    /// Epsilon of the norms of what the halves of a block put out.
+    pub fn post_eps(&self) -> f32 {
+        self.post_norm_eps.unwrap_or(self.norm_eps)
+    }
+
     /// The widest of each per-layer size, for sizing buffers.
     pub fn max_q_dim(&self) -> usize {
         self.layers.iter().map(LayerSpec::q_dim).max().unwrap_or(0)
@@ -820,6 +1475,18 @@ impl Config {
 
     pub fn max_kv_dim(&self) -> usize {
         self.layers.iter().map(LayerSpec::kv_dim).max().unwrap_or(0)
+    }
+
+    pub fn max_v_dim(&self) -> usize {
+        self.layers.iter().map(LayerSpec::v_dim).max().unwrap_or(0)
+    }
+
+    pub fn max_out_dim(&self) -> usize {
+        self.layers
+            .iter()
+            .map(LayerSpec::out_dim)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn max_n_ff(&self) -> usize {

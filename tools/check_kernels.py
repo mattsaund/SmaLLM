@@ -22,7 +22,7 @@ MODULE = re.compile(r"smallm::kernels::(?:x86|arm)::(\w+)")
 # Functions of those modules that run over weights and activations. The
 # others choose a kernel or fall back to the portable code.
 KERNEL = re.compile(
-    r"(?:tile_dot|row_|dot|mix_rows|axpy|scan_row|sum_squares|quantize|softmax"
+    r"(?:tile_dot|row_|dot|mix_rows|axpy|scan_row|decay_row|sum_squares|quantize|softmax"
     r"|silu_mul|gelu_mul|to_half|fill_)\w*$"
 )
 

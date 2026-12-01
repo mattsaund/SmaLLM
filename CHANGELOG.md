@@ -3,6 +3,43 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.7.0 - 2026-12-01
+
+- **GPUs.** Models run on graphics cards through Vulkan and on Apple's GPUs
+  through Metal, several at once if there are several, and layers that do not
+  fit stay on the CPU. `smallm devices` lists the GPUs, and `--device` and
+  `--gpu-layers` choose. Nothing else has to be installed. On an RTX 5060 Ti,
+  Llama 3.2 1B reads prompts at 27,362 tokens per second and generates 359
+  (llama.cpp b12870's CUDA build 19,372 and 345, Ollama 18,462 and 323), and on
+  an M4 1,537 and 121 (llama.cpp 1,451 and 112). Its server holds 83 MB of its
+  own and 848 MiB of the card's memory, llama.cpp's 305 and 1,120.
+- What runs on GPUs are models with plain attention and feed-forward networks,
+  such as Llama, Qwen, Gemma 1 to 3 and Phi. Mixtures of experts, hybrids,
+  encoders, LoRA adapters and the rest run on the CPU, as before. Vulkan was
+  tried on NVIDIA's cards, AMD's and Intel's were not.
+- **A second Linux program.** The static one cannot open a GPU driver. The
+  installer picks the other where there is a graphics card, Vulkan and glibc
+  2.35. `SMALLM_GPU=0` or `1` decides it by hand.
+- **181 of the 183 architectures that llama.cpp b12870 names, 95 before.** New
+  are DeepSeek V3.2 and V4, Kimi Linear and K3, MiniMax-01 and M3, GLM-5,
+  Hunyuan V4, Grok, DBRX, MiMo V2, Step 3.5, SmallThinker, ZAYA1, BLOOM, MPT, T5,
+  Jina's encoders, the diffusion models Dream and LLaDA (`smallm run`), the
+  decision models (Clef), the EAGLE-3, DFlash and Gemma 4 draft models, the
+  WavTokenizer vocoder, the text sides of speech models and more. Each was
+  compared with llama.cpp on a small random model. No real file was tried for
+  most of them.
+- Files that are refused: Gemma 4 with experts, and the DFlash 2, DSpark and
+  LiLiCorr kinds of draft models.
+- **Mixtures of experts read prompts faster.** The experts' outputs are added on
+  every thread: Granite 3.1 1B A400M reads 4 percent faster on an i7-14700K.
+- The C API's parameters have GPU devices and `n_gpu_layers`, so programs must
+  be compiled again. `smallm_gpu_count` and `smallm_gpu_name` are new.
+- Programs are larger, 1.51 to 2.75 MB (1.09 to 1.82 in 0.6.1), mostly for the
+  added architectures. On Linux, x86-64 is 2.34 MB (1.66), 2.55 MB with GPUs, and
+  ARM64 1.86 MB (1.37). CPU speed is
+  0.6.1's on a desktop and a board. Only Qwen3 0.6B's prompts are about 2
+  percent slower on the desktop.
+
 ## 0.6.1 - 2026-11-30
 
 - **Prompts are fast again on ARM64.** The ready-made 0.5.0 programs and

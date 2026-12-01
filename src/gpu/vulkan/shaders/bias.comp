@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "tiles.glsl"
+
+// Adds a bias to the products of a batch, which are tiles.
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    PairsOut rows;
+    Vecs bias;
+    // Groups of four elements: in a row, and in a row with its padding.
+    uint count;
+    uint stride;
+};
+
+void main() {
+    uint i = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
+    if (i < count) {
+        uint at = tile_of_four(gl_WorkGroupID.y, i, 4 * stride);
+        rows.at[at] = packed4(halves4(rows.at[at]) + bias.at[i] / 16.0);
+    }
+}

@@ -1,0 +1,84 @@
+//! What a decoder with an encoder does besides: reading a prompt with the
+//! encoder, and attending to what that made of it (T5, see `t5.rs`).
+
+use super::*;
+use crate::model::encoder;
+use crate::model::session::Input;
+use crate::model::t5::CrossWeights;
+
+/// Why a T5's context must have room for what the encoder reads.
+const ROOM: &str = "the context of a model with an encoder has room for it";
+
+impl Worker {
+    /// Reads `tokens`, which the encoder was checked to take, and keeps in
+    /// `context` what each block of the decoder attends to.
+    pub fn encode(&mut self, context: &mut Context, tokens: &[u32]) {
+        let model: &Model = &self.model;
+        let t5 = model
+            .weights()
+            .extras
+            .t5
+            .as_ref()
+            .expect("a model with one");
+        let config = model.config();
+        let engine = Engine {
+            kernels: self.kernels,
+            pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
+            map: model.gguf().mapping(),
+            adapters: model.adapters(),
+        };
+        let acts = &mut self.scratch.acts;
+        let input = Input::Tokens(tokens);
+        let read = encoder::read(&engine, acts, config, &t5.encoder, input);
+        let encoded = context.encoded.as_mut().expect(ROOM);
+        encoded.clear();
+        encoded.kv.reserve(tokens.len());
+        let kv_dim = config.max_kv_dim();
+        let mut keys = vec![0.0; tokens.len() * kv_dim];
+        let mut values = vec![0.0; tokens.len() * kv_dim];
+        for (layer, w) in t5.cross.iter().enumerate() {
+            let mut targets = [Target::new(&w.k, &mut keys), Target::new(&w.v, &mut values)];
+            engine.multiply(acts, &read, config.n_embd, &mut targets);
+            let rows = keys.chunks_exact(kv_dim).zip(values.chunks_exact(kv_dim));
+            for (position, (key, value)) in rows.enumerate() {
+                encoded.kv.write(layer, position, key, value);
+            }
+        }
+        encoded.kv.set_len(tokens.len());
+        encoded.tokens.extend_from_slice(tokens);
+    }
+}
+
+impl Pass<'_, '_> {
+    /// Attends to what the encoder read. Adds the result to the active rows
+    /// `x`. `h` is scratch of the same size.
+    pub(super) fn cross_attention(
+        &mut self,
+        run: &LayerRun,
+        w: &CrossWeights,
+        x: &mut [f32],
+        h: &mut [f32],
+        s: &mut AttentionScratch,
+    ) {
+        let (config, spec) = (self.config, run.spec);
+        let (kernels, pool) = (self.engine.kernels, self.engine.pool);
+        let (d, q_dim) = (config.n_embd, spec.q_dim());
+        let rows = x.len() / d;
+        normalize_rows(kernels, pool, config, x, &w.norm, h);
+        self.lap(Phase::Norm);
+        let q = &mut s.q[..rows * q_dim];
+        self.multiply(h, d, &mut [Target::new(&w.q, &mut *q)]);
+        self.lap(Phase::Project);
+        let out = &mut s.attended[..rows * q_dim];
+        let query = Query {
+            encoded: true,
+            ..Query::plain(q, run.active.start)
+        };
+        let parts: &[Part<'_>] = self.parts;
+        attend(&self.engine, parts, run.index, spec, &query, &s.slots, out);
+        self.lap(Phase::Attention);
+        self.multiply(out, q_dim, &mut [Target::new(&w.out, &mut *h)]);
+        self.lap(Phase::AttentionOut);
+        add_residual((kernels, pool), x, h, None, d, config.norm_eps, 1.0);
+    }
+}

@@ -1,8 +1,9 @@
 //! Multi-head latent attention, the attention of DeepSeek V2 and V3.
 //!
-//! Each position contributes one latent vector `c` and one rotary key
-//! `k_r` that every head shares. In the model as trained, head `i` rebuilds
-//! its key and value from the latent through its own up-projection:
+//! Each position contributes one latent vector `c` and one key `k_r` that
+//! every head shares, and that rotates in most models. In the model as
+//! trained, head `i` rebuilds its key and value from the latent through its
+//! own up-projection:
 //!
 //! ```text
 //! c k_r  = norm(h * Wkv_a), h * Wkv_a    the latent, normalized, and the key
@@ -22,40 +23,46 @@
 //! out_i  = a_i[latent part] * Wv_i
 //! ```
 //!
-//! The cache then holds `rope_dims + kv_rank` floats per position and
-//! layer, the rotary key first and the latent after it, and the latent
+//! The cache then holds `shared_dims + kv_rank` floats per position and
+//! layer, the shared key first and the latent after it, and the latent
 //! serves as the value too. Attention over it is attention with a single
-//! key/value head, `head_dim` wide, that all query heads share. The rotary
+//! key/value head, `head_dim` wide, that all query heads share. The shared
 //! key comes first so that shifting the context rotates it where every
 //! other layer's rotary part sits.
+//!
+//! A gate on the values, one per head or one per element, may scale them
+//! before the output projection (Ling 3, Hy 4). A layer may read the rows of
+//! an earlier one in place of its own, see a window of them, or those that an
+//! indexer chooses (`forward/indexer.rs`).
 //!
 //! This is a part of the forward pass in its own file. As a child module of
 //! `forward.rs` it extends [`Pass`] with what that file's attention blocks
 //! use.
 
-use std::ops::Range;
-
+use super::rows::{Seen, SharedQuery, attend_rows};
 use super::{
-    AttentionScratch, INLINE_ATTENTION_WORK, LayerRun, Part, Pass, Phase, SharedOutput, Slots,
-    part_of, read_row, rms_norm_in_place, rotate,
+    AttentionScratch, INLINE_ATTENTION_WORK, LayerRun, Pass, Phase, SharedOutput, Slots, part_of,
+    read_row, rms_norm_in_place, rotate,
 };
+use crate::kernels::exp_approx;
 use crate::model::Model;
-use crate::model::matmul::{Engine, Target};
+use crate::model::matmul::Target;
 use crate::model::weights::{Absorb, HeadMatrix, Linear, MixerWeights, MlaWeights};
 
 /// Buffers of the latent attention blocks, beyond those every attention
 /// block has. Empty for other models.
 ///
 /// The attention buffers serve here too, each sized for a full batch: the
-/// key buffer holds each token's latent and rotary key, the query buffer
-/// the queries in the latent space, and the output buffer the attended
-/// latents. A latent attention layer's `head_dim` makes them wide enough.
+/// key buffer holds each token's latent and shared key, the query buffer
+/// the queries in the latent space, the output buffer the attended latents,
+/// and the gate buffer the gates. A latent attention layer's `head_dim`
+/// makes them wide enough.
 #[derive(Default)]
 pub(super) struct MlaScratch {
     /// The compressed queries, for models that compress them.
     compressed: Vec<f32>,
-    /// Each active token's query heads as projected: the unrotated part,
-    /// then the rotary part.
+    /// Each active token's query heads as projected: the part that meets the
+    /// latent, then the part that meets the shared key.
     q: Vec<f32>,
     heads: HeadBuffers,
     /// Each active token's values, all heads side by side.
@@ -65,11 +72,11 @@ pub(super) struct MlaScratch {
 /// Buffers of a multiply that applies each head's own matrix to that head's
 /// inputs.
 #[derive(Default)]
-struct HeadBuffers {
+pub(super) struct HeadBuffers {
     /// The inputs, all of one head's tokens before the next head's, and
     /// the outputs in the same order.
-    inputs: Vec<f32>,
-    outputs: Vec<f32>,
+    pub inputs: Vec<f32>,
+    pub outputs: Vec<f32>,
     /// One linear map per head.
     linears: Vec<Linear>,
 }
@@ -77,42 +84,28 @@ struct HeadBuffers {
 impl MlaScratch {
     /// Buffers for batches of up to `batch` tokens of `model`.
     pub(super) fn new(model: &Model, batch: usize) -> MlaScratch {
-        let config = model.config();
-        let Some(shape) = config.mla else {
-            return MlaScratch::default();
-        };
-        let n_head = config
-            .layers
-            .iter()
-            .map(|layer| layer.n_head)
-            .max()
-            .unwrap_or(0);
-        let rotary = config
-            .layers
-            .iter()
-            .map(|layer| layer.rope_dims)
-            .max()
-            .unwrap_or(0);
-        let q_rank = model
-            .weights()
-            .layers
-            .iter()
-            .filter_map(|layer| match &layer.mixer {
-                MixerWeights::Mla(weights) => weights.q_a.as_ref().map(|(q_a, _)| q_a.rows),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let widest = shape.kv_rank.max(shape.nope_dims).max(shape.value_dims);
+        // The widest of each, per token.
+        let (mut q_rank, mut q, mut heads, mut values) = (0, 0, 0, 0);
+        let layers = model.config().layers.iter().zip(&model.weights().layers);
+        for (layer, weights) in layers {
+            let (Some(shape), MixerWeights::Mla(weights)) = (layer.mla, &weights.mixer) else {
+                continue;
+            };
+            let widest = shape.kv_rank.max(shape.nope_dims).max(shape.value_dims);
+            q_rank = q_rank.max(weights.q_a.as_ref().map_or(0, |(q_a, _)| q_a.rows));
+            q = q.max(layer.n_head * shape.key_dims());
+            heads = heads.max(layer.n_head * widest);
+            values = values.max(layer.n_head * shape.value_dims);
+        }
         MlaScratch {
             compressed: vec![0.0; batch * q_rank],
-            q: vec![0.0; batch * n_head * (shape.nope_dims + rotary)],
+            q: vec![0.0; batch * q],
             heads: HeadBuffers {
-                inputs: vec![0.0; batch * n_head * widest],
-                outputs: vec![0.0; batch * n_head * widest],
-                linears: Vec::with_capacity(n_head),
+                inputs: vec![0.0; batch * heads],
+                outputs: vec![0.0; batch * heads],
+                linears: Vec::new(),
             },
-            values: vec![0.0; batch * n_head * shape.value_dims],
+            values: vec![0.0; batch * values],
         }
     }
 }
@@ -121,21 +114,22 @@ impl MlaScratch {
 #[derive(Clone, Copy)]
 struct Widths {
     n_head: usize,
-    /// The unrotated part of a query or key head, and the rotary part.
+    /// The part of a query head that meets the latent, and the part that
+    /// meets the shared key.
     nope: usize,
-    rotary: usize,
+    shared: usize,
     /// The latent.
     rank: usize,
     /// A value head.
     value: usize,
-    /// A cache row, and a query head in the latent space: `rotary + rank`.
+    /// A cache row, and a query head in the latent space: `shared + rank`.
     row: usize,
 }
 
 impl Widths {
     /// A projected query head.
     fn q_head(&self) -> usize {
-        self.nope + self.rotary
+        self.nope + self.shared
     }
 }
 
@@ -151,55 +145,88 @@ impl Pass<'_, '_> {
         s: &mut MlaScratch,
     ) {
         let (config, rope, spec) = (self.config, self.rope, run.spec);
-        let shape = config.mla.expect("a latent attention block has its shape");
+        let shape = spec.mla.expect("a latent attention block has its shape");
         let kernels = self.engine.kernels;
-        let (d, eps) = (config.n_embd, config.norm_eps);
+        let (d, eps) = (config.n_embd, config.inner_eps.unwrap_or(config.norm_eps));
         let (count, n_active) = (self.count, run.active.len());
         let at = Widths {
             n_head: spec.n_head,
             nope: shape.nope_dims,
-            rotary: spec.rope_dims,
+            shared: shape.shared_dims,
             rank: shape.kv_rank,
             value: shape.value_dims,
             row: spec.head_dim,
         };
         let q_width = at.n_head * at.q_head();
 
-        // The latent and rotary key of every row the cache needs, the
-        // queries of the active rows only.
+        // The latent and shared key of every row the cache needs, the
+        // queries and gates of the active rows only.
         let projected = &mut a.k[..count * at.row];
         let q = &mut s.q[..n_active * q_width];
-        let kept = vec![Target::new(&w.kv_a, &mut *projected)];
+        let n_gates = w.gate.as_ref().map_or(0, |gate| gate.rows);
+        let gates = &mut a.gates[..n_active * n_gates];
+        let mut kept = Vec::with_capacity(2);
+        let mut queried = Vec::with_capacity(4);
+        if let Some((kv_a, _)) = &w.kv_a {
+            kept.push(Target::new(kv_a, &mut *projected));
+        }
+        if let Some(gate) = &w.gate {
+            queried.push(Target::new(gate, &mut *gates));
+        }
+        let indexer = a.index.of(&w.indexer);
+        if let Some(indexer) = indexer {
+            let (rows, parts) = ((count, n_active), (Some(&indexer.keys), &indexer.queries));
+            a.index.add_targets(parts, rows, &mut kept, &mut queried);
+        }
         match &w.q_a {
-            None => self.project(h, run, kept, vec![Target::new(&w.q, &mut *q)]),
+            None => {
+                queried.push(Target::new(&w.q, &mut *q));
+                self.project(h, run, kept, queried);
+            }
             Some((q_a, norm)) => {
                 let compressed = &mut s.compressed[..n_active * q_a.rows];
-                self.project(h, run, kept, vec![Target::new(q_a, &mut *compressed)]);
+                queried.push(Target::new(q_a, &mut *compressed));
+                self.project(h, run, kept, queried);
                 for row in compressed.chunks_exact_mut(q_a.rows) {
                     rms_norm_in_place(kernels, row, norm, eps);
                 }
-                self.multiply(compressed, q_a.rows, &mut [Target::new(&w.q, &mut *q)]);
+                let mut targets = Vec::with_capacity(2);
+                targets.push(Target::new(&w.q, &mut *q));
+                if let Some(indexer) = indexer {
+                    let queries = &indexer.queries;
+                    a.index.add_compressed(queries, n_active, &mut targets);
+                }
+                self.multiply(compressed, q_a.rows, &mut targets);
             }
         }
         self.lap(Phase::Project);
 
-        // Cache rows: the rotated key first, then the normalized latent.
-        for part in self.parts.iter_mut() {
-            for token in part.rows.clone() {
-                let row = &mut projected[token * at.row..(token + 1) * at.row];
-                row.rotate_right(at.rotary);
-                let (key, latent) = row.split_at_mut(at.rotary);
-                rotate(key, rope.row(run.index, token), config.rope);
-                rms_norm_in_place(kernels, latent, &w.kv_a_norm, eps);
-                let position = part.position(token);
-                part.context.kv.write(run.index, position, row, &[]);
+        // Cache rows: the shared key first, then the normalized latent.
+        if let Some((_, norm)) = &w.kv_a {
+            for part in self.parts.iter_mut() {
+                for token in part.rows.clone() {
+                    let row = &mut projected[token * at.row..(token + 1) * at.row];
+                    row.rotate_right(at.shared);
+                    let (key, latent) = row.split_at_mut(at.shared);
+                    if let Some(gain) = &w.k_norm {
+                        rms_norm_in_place(kernels, key, gain, eps);
+                    }
+                    let rotated = &mut key[..spec.rope_dims];
+                    rotate(rotated, rope.row(run.index, token), config.rope);
+                    rms_norm_in_place(kernels, latent, norm, eps);
+                    let position = part.position(token);
+                    part.context.kv.write(run.index, position, row, &[]);
+                }
             }
+        }
+        if let Some(indexer) = indexer {
+            self.select(run, indexer, h, &mut a.index, &a.slots);
         }
         if n_active == 0 {
             self.lap(Phase::Rotate);
             return;
         }
-        // Each query head starts with its rotated part.
+        // Each query head starts with the part that meets the shared key.
         let queries = &mut a.q[..n_active * at.n_head * at.row];
         let rows = queries
             .chunks_exact_mut(at.n_head * at.row)
@@ -210,36 +237,72 @@ impl Pass<'_, '_> {
                 .chunks_exact_mut(at.row)
                 .zip(q_row.chunks_exact_mut(at.q_head()));
             for (query, head) in heads {
-                let rotated = &mut head[at.nope..];
-                rotate(rotated, angles, config.rope);
-                query[..at.rotary].copy_from_slice(rotated);
+                let shared = &mut head[at.nope..];
+                rotate(&mut shared[..spec.rope_dims], angles, config.rope);
+                query[..at.shared].copy_from_slice(shared);
             }
         }
         self.lap(Phase::Rotate);
 
-        // Then comes its unrotated part, moved into the latent space.
+        // Then comes the other part, moved into the latent space.
         match &w.absorb {
             Absorb::Rows(matrices) => self.absorb_rows(matrices, at, q, queries, &mut s.heads),
             Absorb::Columns(matrices) => self.absorb_columns(matrices, at, q, queries, &a.slots),
         }
+        if let Some(growth) = &w.growth {
+            let rows = queries.chunks_exact_mut(at.n_head * at.row);
+            for (row, token) in rows.zip(run.active.clone()) {
+                let position = part_of(self.parts, token).position(token);
+                for (query, factor) in row.chunks_exact_mut(at.row).zip(growth.at(position)) {
+                    query.iter_mut().for_each(|value| *value *= factor);
+                }
+            }
+        }
         self.lap(Phase::Project);
 
         let attended = &mut a.attended[..n_active * at.n_head * at.row];
-        attend_latent(&self.engine, self.parts, run, queries, &a.slots, attended);
+        let seen = match (a.index.selection_of(spec), spec.window) {
+            (Some(selection), _) => Seen::Chosen(selection),
+            (None, 0) => Seen::All(1),
+            (None, window) => Seen::Window(window),
+        };
+        // A layer without a cache of its own reads an earlier layer's.
+        let source = spec.kv_source.unwrap_or(run.index);
+        let query = SharedQuery {
+            q: queries,
+            first_row: run.active.start,
+            n_head: at.n_head,
+            width: at.row,
+            scale: spec.attention_scale,
+            sinks: w.sinks.as_deref(),
+            sources: &[(source, seen)],
+        };
+        attend_rows(&self.engine, self.parts, &query, &a.slots, attended);
         self.lap(Phase::Attention);
 
         // Each head's value is its attended latent through the value half of
-        // its up-projection. The latent follows the rotary part.
+        // its up-projection. The latent follows the shared key.
         let heads = &mut s.heads;
         for (token, row) in attended.chunks_exact(at.n_head * at.row).enumerate() {
             for (head, attended) in row.chunks_exact(at.row).enumerate() {
                 let place = (head * n_active + token) * at.rank;
-                heads.inputs[place..place + at.rank].copy_from_slice(&attended[at.rotary..]);
+                heads.inputs[place..place + at.rank].copy_from_slice(&attended[at.shared..]);
             }
         }
         let outputs = per_head_multiply(self, &w.values, at.n_head, n_active, at.rank, heads);
         let values = &mut s.values[..n_active * at.n_head * at.value];
         gather_by_token(outputs, values, at.n_head, n_active, at.value, at.value, 0);
+        // A gate scales one element or all of a head's.
+        if n_gates == at.n_head * at.value {
+            for (value, &gate) in values.iter_mut().zip(gates.iter()) {
+                *value /= 1.0 + exp_approx(-gate);
+            }
+        } else if n_gates > 0 {
+            for (part, &gate) in values.chunks_exact_mut(at.value).zip(gates.iter()) {
+                let scale = 1.0 / (1.0 + exp_approx(-gate));
+                part.iter_mut().for_each(|value| *value *= scale);
+            }
+        }
         self.multiply(
             values,
             at.n_head * at.value,
@@ -248,9 +311,9 @@ impl Pass<'_, '_> {
         self.lap(Phase::AttentionOut);
     }
 
-    /// Moves the unrotated part of every query head into the latent space
-    /// with `attn_k_b`, one multiply for all heads. Writes the results after
-    /// the rotated parts in `queries`.
+    /// Moves the part of every query head that meets the latent into the
+    /// latent space with `attn_k_b`, one multiply for all heads. Writes the
+    /// results after the shared parts in `queries`.
     fn absorb_rows(
         &mut self,
         matrices: &HeadMatrix,
@@ -268,15 +331,14 @@ impl Pass<'_, '_> {
         }
         let outputs = per_head_multiply(self, matrices, at.n_head, n_active, at.nope, heads);
         gather_by_token(
-            outputs, queries, at.n_head, n_active, at.rank, at.row, at.rotary,
+            outputs, queries, at.n_head, n_active, at.rank, at.row, at.shared,
         );
     }
 
-    /// Moves the unrotated part of every query head into the latent space
-    /// with the key half of an older file's `attn_kv_b`. Its rows are the
-    /// columns of the map, so each row is decoded and added to the result,
-    /// scaled by the query element it stands for. A row is decoded once for
-    /// all the batch's tokens. Heads are spread over the threads.
+    /// The same with the key half of an older file's `attn_kv_b`. Its rows
+    /// are the columns of the map, so each row is decoded and added to the
+    /// result, scaled by the query element it stands for. A row is decoded
+    /// once for all the batch's tokens. Heads are spread over the threads.
     fn absorb_columns(
         &self,
         matrices: &HeadMatrix,
@@ -296,7 +358,7 @@ impl Pass<'_, '_> {
             // SAFETY: each head writes only its own latent parts, which no
             // other head's slices overlap.
             let latent = |token: usize| unsafe {
-                output.slice((token * at.n_head + head) * at.row + at.rotary, at.rank)
+                output.slice((token * at.n_head + head) * at.row + at.shared, at.rank)
             };
             (0..n_active).for_each(|token| latent(token).fill(0.0));
             let linear = matrices.head(head);
@@ -326,7 +388,7 @@ impl Pass<'_, '_> {
 /// multiply for all heads. The inputs are `n_active` vectors of `cols` per
 /// head, head after head, at the start of `heads.inputs`. Returns the
 /// outputs, in the same order.
-fn per_head_multiply<'h>(
+pub(super) fn per_head_multiply<'h>(
     pass: &mut Pass<'_, '_>,
     matrices: &HeadMatrix,
     n_head: usize,
@@ -361,7 +423,7 @@ fn per_head_multiply<'h>(
 /// Copies head-major results, `width` floats per head and token, into
 /// token-major rows of `n_head` blocks of `stride` floats, `skip` floats
 /// into each block.
-fn gather_by_token(
+pub(super) fn gather_by_token(
     head_major: &[f32],
     rows: &mut [f32],
     n_head: usize,
@@ -376,77 +438,5 @@ fn gather_by_token(
             let to = (token * n_head + head) * stride + skip;
             rows[to..to + width].copy_from_slice(&head_major[from..from + width]);
         }
-    }
-}
-
-/// Attention over the latent cache of `layer` for every token and head of
-/// `queries`, which hold one query per head and token in the latent space.
-/// Writes the attended rows to `out` in the same layout.
-///
-/// Every head reads the same cache rows, so a unit of work takes a token
-/// and a few heads: the score kernel takes up to four queries in one pass
-/// over the rows. When there are few tokens, as in generation, units get
-/// fewer heads so that every thread has work. The models with latent
-/// attention have no window and no cap on scores.
-fn attend_latent(
-    engine: &Engine<'_>,
-    parts: &[Part<'_>],
-    run: &LayerRun<'_>,
-    queries: &[f32],
-    slots: &Slots,
-    out: &mut [f32],
-) {
-    let (kernels, layer, spec) = (engine.kernels, run.index, run.spec);
-    let (n_head, width) = (spec.n_head, spec.head_dim);
-    let tokens = queries.len() / (n_head * width);
-    let per_unit = (tokens * n_head / engine.pool.threads()).clamp(1, 4);
-    let chunks = n_head.div_ceil(per_unit);
-    let output = SharedOutput(out.as_mut_ptr());
-
-    let unit = |index: usize, slot: usize| {
-        let (token, chunk) = (index / chunks, index % chunks);
-        let heads: Range<usize> = chunk * per_unit..((chunk + 1) * per_unit).min(n_head);
-        let row = run.active.start + token;
-        let part = part_of(parts, row);
-        let (kv, visible) = (&part.context.kv, part.position(row) + 1);
-        let start = (token * n_head + heads.start) * width;
-        let len = heads.len() * width;
-
-        // SAFETY: this thread is the only user of its slot, and this unit
-        // the only writer of its slice of the output.
-        let (scores, scaled) = unsafe { &mut *slots.0[slot].get() };
-        let out = unsafe { output.slice(start, len) };
-
-        scaled.clear();
-        scaled.extend(
-            queries[start..start + len]
-                .iter()
-                .map(|value| value * spec.attention_scale),
-        );
-        scores.clear();
-        scores.resize(heads.len() * visible, 0.0);
-        kv.for_each_run(layer, 0, 0, visible, |run_first, rows, _| {
-            kernels.dot_rows_any(scaled, rows, width, &mut scores[run_first..], visible);
-        });
-        for head_scores in scores.chunks_exact_mut(visible) {
-            kernels.softmax(head_scores);
-        }
-        // The rows serve as values. Their rotary part is mixed as well and
-        // left unused.
-        out.fill(0.0);
-        kv.for_each_run(layer, 0, 0, visible, |run_first, rows, _| {
-            kernels.mix_rows_any(&scores[run_first..], rows, width, out, visible);
-        });
-    };
-
-    let units = tokens * chunks;
-    let longest = parts
-        .iter()
-        .map(|part| part.first_position + part.rows.len());
-    let work_per_unit = 2 * longest.max().unwrap_or(0) * per_unit * width;
-    if units * work_per_unit <= INLINE_ATTENTION_WORK {
-        (0..units).for_each(|index| unit(index, 0));
-    } else {
-        engine.pool.run_slotted(units, &unit);
     }
 }

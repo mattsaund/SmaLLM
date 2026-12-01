@@ -5,7 +5,8 @@
 #
 # Downloads the ready-made binary from the latest GitHub release and checks
 # it against the release's SHA-256 list. Linux binaries are static, so they
-# run on any distribution. When there is no binary for this machine, or this
+# run on any distribution, unless the machine has a graphics card and Vulkan:
+# then it is the one that uses them. When there is no binary for this machine, or this
 # is run from inside a checkout, it builds from source with cargo.
 #
 # Every step prints a line, and one progress bar for the whole installation
@@ -28,6 +29,7 @@
 #                           v0.1.0 installs that release
 #   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin)
 #   SMALLM_FROM_SOURCE=1    build even where a download is available
+#   SMALLM_GPU=1 or 0       whether the Linux program should use GPUs
 
 set -eu
 
@@ -396,6 +398,25 @@ sha256_of() {
     fi
 }
 
+# True when the machine has a graphics card, a Vulkan loader, and a C library
+# that is new enough for the program that uses them. A static program, which
+# runs everywhere, cannot open a driver.
+wants_gpu() {
+    case "${SMALLM_GPU:-}" in
+        0) return 1 ;;
+        1) return 0 ;;
+    esac
+    card=
+    for vendor in /sys/class/drm/card*/device/vendor; do
+        # NVIDIA, AMD and Intel, on the bus.
+        case "$(cat "$vendor" 2>/dev/null)" in 0x10de | 0x1002 | 0x8086) card=1 ;; esac
+    done
+    [ -n "$card" ] || return 1
+    { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q 'libvulkan\.so\.1' || return 1
+    libc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')
+    echo "${libc:-0}" | awk -F. '{ exit !($1 > 2 || ($1 == 2 && $2 >= 35)) }'
+}
+
 prebuilt() {
     [ -z "${SMALLM_FROM_SOURCE:-}" ] || return 1
     case "$REF" in
@@ -416,7 +437,11 @@ prebuilt() {
         Linux)
             case "$arch" in
                 armv7) target="armv7-unknown-linux-musleabihf" ;;
-                *) target="$arch-unknown-linux-musl" ;;
+                riscv64gc) target="$arch-unknown-linux-musl" ;;
+                *)
+                    target="$arch-unknown-linux-musl"
+                    if wants_gpu; then target="$arch-unknown-linux-gnu"; fi
+                    ;;
             esac
             ;;
         *) return 1 ;;
@@ -430,6 +455,15 @@ prebuilt() {
     log "Looking" "for a ready-made smallm for $target"
     progress 5 "looking for a release"
     WORK="$(temp_dir)" || return 1
+    case "$target" in
+        *-linux-gnu)
+            # Releases before 0.7.0 have none that uses GPUs.
+            if ! curl -fsIL "$base/$archive" >/dev/null 2>&1; then
+                target="$arch-unknown-linux-musl"
+                archive="smallm-$target.tar.gz"
+            fi
+            ;;
+    esac
     if ! curl -fsIL "$base/$archive" >/dev/null 2>&1; then
         warn "Missing" "no release has one for this machine, so it will be built from source"
         return 1

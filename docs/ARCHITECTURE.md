@@ -696,6 +696,37 @@ made of the tools' schemas, so it always names a tool there is, with
 arguments that tool takes. A model that has to call a tool finds its call
 begun at the end of the prompt.
 
+## GPUs
+
+`src/gpu/` knows devices and `src/model/device/` knows models. A model's last
+layers, all of them when they fit, are recorded as a program: a list of steps
+that name the memory they read and write, from which the barriers follow. A
+backend translates it. It is recorded once for each number of rows and run
+again for every token. What changes is in memory that the CPU writes first:
+where the rows stand, the rotary tables and the tokens.
+
+- **Support is a closed list.** `support.rs` names every field of the
+  configuration and the weights, so a new one does not compile until someone
+  decides whether the GPU knows it. What it does not know runs on the CPU.
+- **A token is a few steps.** Steps that wait for each other cost microseconds,
+  so a layer is five of them for a few rows: norms are taken apart, the
+  activation is computed as inputs are loaded, and attention writes the cache.
+  One row and several take the same shaders and agree to the last bit.
+- **A prompt is arithmetic.** Matrix units multiply tiles of 16 by 16 half
+  floats, whose layout all the shaders of a prompt share. Of the last layer,
+  only the wanted rows are computed, as a few rows are.
+- **The cache** is pages of 256 positions, which shaders find through a table
+  of addresses. So it grows without moving, and conversations share pages. A
+  page that does not fit into the device's memory is in the system's.
+- **Vulkan** packs weights into 16-byte units, exactly. Its shaders are checked
+  in compiled (`tools/shaders.py`). **Metal** reads the weights where the file
+  is mapped, in the file's layouts, and compiles its shaders when they are used.
+- **Several GPUs** run the layers one after another. The hidden state goes
+  through the system's memory between them.
+
+The drivers are opened at run time. A static Linux program cannot do that, so
+those have no GPUs, and releases have a second Linux program that does.
+
 ## Accuracy
 
 Float models are computed exactly: the engine's logits equal a slow 64-bit
@@ -733,10 +764,8 @@ are nearly tied.
 
 ## What the engine does not do
 
-- It computes on the CPU. GPUs and NPUs are planned as further backends.
+- NPUs, and some kinds of models on GPUs.
 - It runs text only: no image or audio input.
-- It reads one GGUF file per model. Models split across several files are
-  not loaded.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

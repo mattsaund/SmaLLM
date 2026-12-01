@@ -24,12 +24,12 @@
 //! (`loop_gate`). Every pass has cache slots of its own, numbered as
 //! llama.cpp numbers them.
 
-use std::cell::RefCell;
 use std::ops::Range;
 
 use super::super::config::Config;
 use super::super::inkling::{InklingWeights, InputNorms, LoopGate, LoopLayer};
 use super::super::matmul::SharedOutput;
+use super::residuals::{Mix, Streams};
 use super::{
     AttentionScratch, ExpertScratch, Kernels, Pass, Phase, Query, RelBias, Target, ThreadPool,
     attend, exp_approx, rms_norm_in_place, rms_norm_unit, tanh_approx,
@@ -39,41 +39,9 @@ use super::{
 /// token is a few thousand floats.
 const TOKENS: usize = 4;
 
-thread_local! {
-    /// The streams of the token this thread mixes.
-    static MIX: RefCell<MixScratch> = RefCell::default();
-}
-
 /// The epsilon of the RMS norms inside the depth attention and the loop
 /// gates. llama.cpp fixes it rather than reading it from the file.
 const MIX_EPS: f32 = 1e-6;
-
-/// Saved residual streams, with their buffers reused from one batch to the
-/// next.
-#[derive(Default)]
-struct Streams {
-    kept: Vec<Vec<f32>>,
-    spare: Vec<Vec<f32>>,
-}
-
-impl Streams {
-    /// Keeps a copy of `rows`.
-    fn push(&mut self, rows: &[f32]) {
-        let mut stream = self.spare.pop().unwrap_or_default();
-        stream.clear();
-        stream.extend_from_slice(rows);
-        self.kept.push(stream);
-    }
-
-    /// Lets go of every stream after the first `len`.
-    fn truncate(&mut self, len: usize) {
-        while self.kept.len() > len {
-            if let Some(stream) = self.kept.pop() {
-                self.spare.push(stream);
-            }
-        }
-    }
-}
 
 /// Buffers of the loop gates.
 #[derive(Default)]
@@ -83,14 +51,6 @@ struct GateScratch {
     bottleneck: Vec<f32>,
     gain: Vec<f32>,
     forget: Vec<f32>,
-}
-
-/// Buffers of one depth attention.
-#[derive(Default)]
-struct MixScratch {
-    /// One token's streams, normalized.
-    states: Vec<f32>,
-    scores: Vec<f32>,
 }
 
 /// Buffers of an Inkling forward pass, sized for a full batch. Empty for
@@ -257,13 +217,10 @@ impl Pass<'_, '_> {
                     } else {
                         let lp = &w.loop_layers[index - start];
                         let s = &mut *b.inkling;
-                        mix(
-                            kernels,
+                        mix(kernels, self.engine.pool, d).run(
                             (&s.bank.kept, &s.bank_out[..rows]),
                             &lp.message_query,
-                            d,
                             0..count,
-                            self.engine.pool,
                             &mut s.messages[..4 * rows],
                         );
                         Some(lp)
@@ -279,13 +236,10 @@ impl Pass<'_, '_> {
         if !wanted.is_empty() {
             let s = &mut *b.inkling;
             let out = &mut s.out[..wanted.len() * d];
-            mix(
-                kernels,
-                (&s.streams.kept, &*x),
+            mix(kernels, self.engine.pool, d).run(
+                (&s.streams.kept, &x[wanted.start * d..]),
                 &w.output_res_query,
-                d,
                 wanted.clone(),
-                self.engine.pool,
                 out,
             );
             x[wanted.start * d..wanted.end * d].copy_from_slice(out);
@@ -329,13 +283,10 @@ impl Pass<'_, '_> {
         match &layer.attn_res_query {
             Some(queries) => {
                 let n_queries = queries.len() / d;
-                mix(
-                    kernels,
+                mix(kernels, self.engine.pool, d).run(
                     (&s.streams.kept, &*x),
                     queries,
-                    d,
                     0..count,
-                    self.engine.pool,
                     &mut s.inputs[..n_queries * rows],
                 );
                 if distinct && n_queries == 1 {
@@ -477,12 +428,7 @@ impl Pass<'_, '_> {
 
         let out = &mut a.attended[..count * q_dim];
         let query = Query {
-            q: &a.q[..count * q_dim],
-            first_row: 0,
-            causal: true,
             window: spec.window,
-            chunked: false,
-            softcap: 0.0,
             sinks: Some(&s.zero_sinks[..n_head]),
             bias: Some(RelBias {
                 queries: &s.rel[..count * n_head * rel_len],
@@ -490,6 +436,7 @@ impl Pass<'_, '_> {
                 table: &layer.rel_bias,
                 len: rel_len,
             }),
+            ..Query::plain(&a.q[..count * q_dim], 0)
         };
         attend(&self.engine, self.parts, slot, spec, &query, &a.slots, out);
         self.lap(Phase::Attention);
@@ -534,13 +481,10 @@ impl Pass<'_, '_> {
         // The feed-forward input attends over depth too, then the experts,
         // then a convolution of their output.
         s.input[..rows].copy_from_slice(x);
-        mix(
-            kernels,
+        mix(kernels, self.engine.pool, d).run(
             (&s.streams.kept, &*x),
             &layer.ffn_res_query,
-            d,
             0..count,
-            self.engine.pool,
             &mut s.inputs[..rows],
         );
         if let Some(lp) = looped {
@@ -660,60 +604,17 @@ fn norm_rows(kernels: &Kernels, pool: &ThreadPool, x: &mut [f32], gain: &[f32], 
     });
 }
 
-/// Attention over depth, llama.cpp's `mix`. For each token in `rows`, the
-/// kept streams and the current one in `sources` are RMS-normalized, each
-/// is scored against every query of width `d`, and the softmax of the
-/// scores weighs their sum. `out` receives one block of `rows.len()` rows
-/// per query. The tokens are split between the threads of `pool`.
-fn mix(
-    kernels: &Kernels,
-    sources: (&[Vec<f32>], &[f32]),
-    queries: &[f32],
-    d: usize,
-    rows: Range<usize>,
-    pool: &ThreadPool,
-    out: &mut [f32],
-) {
-    let (streams, current) = sources;
-    let n_states = streams.len() + 1;
-    let n_rows = rows.len();
-    let scale = 1.0 / (d as f32).sqrt();
-    assert_eq!(out.len(), queries.len() / d * n_rows * d);
-    let out = SharedOutput(out.as_mut_ptr());
-    pool.ranges(n_rows, TOKENS, &|range| {
-        MIX.with_borrow_mut(|s| {
-            s.states.resize(n_states * d, 0.0);
-            s.scores.resize(n_states, 0.0);
-            for index in range {
-                // The newest stream first, as llama.cpp stacks them, and the
-                // current one last.
-                let token = rows.start + index;
-                let row = token * d..(token + 1) * d;
-                let sources = streams
-                    .iter()
-                    .rev()
-                    .map(|stream| &stream[row.clone()])
-                    .chain(std::iter::once(&current[row.clone()]));
-                for (state, source) in s.states.chunks_exact_mut(d).zip(sources) {
-                    state.copy_from_slice(source);
-                    rms_norm_unit(kernels, state, MIX_EPS);
-                }
-                for (q, query) in queries.chunks_exact(d).enumerate() {
-                    for (score, state) in s.scores.iter_mut().zip(s.states.chunks_exact(d)) {
-                        *score = kernels.dot(state, query) * scale;
-                    }
-                    kernels.softmax(&mut s.scores);
-                    // SAFETY: each token has a row of its own for every
-                    // query, inside `out` by the assertion above.
-                    let target = unsafe { out.slice((q * n_rows + index) * d, d) };
-                    target.fill(0.0);
-                    for (&weight, state) in s.scores.iter().zip(s.states.chunks_exact(d)) {
-                        kernels.axpy(weight, state, target);
-                    }
-                }
-            }
-        });
-    });
+/// How Inkling's attention over depth mixes streams of width `d`, as llama.cpp
+/// computes it.
+fn mix<'a>(kernels: &'a Kernels, pool: &'a ThreadPool, d: usize) -> Mix<'a> {
+    Mix {
+        kernels,
+        pool,
+        d,
+        eps: MIX_EPS,
+        scale: 1.0 / (d as f32).sqrt(),
+        raw: false,
+    }
 }
 
 /// Scales a head element by element when `scale` is given, then shortens
@@ -837,31 +738,5 @@ mod tests {
         );
         let scale = 1.0 / 7f32.sqrt();
         assert!((with_extra[0] - (3.0 + 4.0 + 3.0) * scale).abs() < 1e-5);
-    }
-
-    #[test]
-    fn depth_attention_weighs_normalized_streams() {
-        let kernels = crate::kernels::best();
-        // One kept stream and the current one, width 2, one token.
-        let streams = vec![vec![2.0, 0.0]];
-        let current = [0.0, 3.0];
-        // A query that prefers the first element.
-        let query = [10.0, 0.0];
-        let mut out = [0.0; 2];
-        mix(
-            kernels,
-            (&streams, &current),
-            &query,
-            2,
-            0..1,
-            &ThreadPool::new(2),
-            &mut out,
-        );
-        // Normalized, the streams are (sqrt 2, 0) and (0, sqrt 2).
-        let root = 2f32.sqrt();
-        let (a, b) = ((10.0 * root / root).exp(), 1.0);
-        let first = a / (a + b);
-        assert!((out[0] - first * root).abs() < 1e-4, "{out:?}");
-        assert!((out[1] - (1.0 - first) * root).abs() < 1e-4, "{out:?}");
     }
 }

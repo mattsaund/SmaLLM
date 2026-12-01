@@ -16,7 +16,7 @@ pub(super) const DEFAULT_PATTERNS: &[&str] = &[
 /// Each family: its names, the expressions that split text into words,
 /// and its switches.
 #[rustfmt::skip]
-pub(super) static FAMILIES: [Family; 71] = [
+pub(super) static FAMILIES: [Family; 72] = [
     Family {
         names: &["flint"],
         patterns: &[
@@ -289,6 +289,17 @@ pub(super) static FAMILIES: [Family; 71] = [
         names: &["qwen2", "deepseek-r1-qwen", "kormo", "f2llmv2", "domyn-edge"],
         patterns: &[
             r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ],
+        ignore_merges: false,
+        add_bos: false,
+        escape_spaces: false,
+        no_bos: false,
+        raw_bytes: false,
+    },
+    Family {
+        names: &["raon"],
+        patterns: &[
+            r" ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+| ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+)*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         ],
         ignore_merges: false,
         add_bos: false,

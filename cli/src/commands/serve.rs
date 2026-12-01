@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use smallm::Session;
+use smallm::decide::Decider;
 use smallm::gguf::Part;
 use smallm::model::{Embedder, Pooling};
 
@@ -71,8 +72,9 @@ pub fn help() -> String {
          'model' says which. They are loaded when one is wanted.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
-         model is served at /v1/rerank. The sampling options set the\n\
-         defaults for requests that do not give their own.\n\n\
+         model is served at /v1/rerank, and a decision model at\n\
+         /v1/systemone. The sampling options set the defaults for requests\n\
+         that do not give their own.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -146,10 +148,24 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
 fn open(name: &str, args: &Args) -> Result<Server, String> {
     let loaded = load_model(name, args)?;
     let model = &loaded.model;
+    super::refuse_speech(model)?;
     eprintln!("{}", describe(model));
 
+    // A decision model answers questions without generating anything.
+    if model.is_decision() {
+        let decider = Decider::new(model.clone(), session_config(args)?)
+            .map_err(|error| error.to_string())?;
+        eprintln!(
+            "a decision model, served at /v1/systemone, context {}",
+            decider.session().n_ctx()
+        );
+        return Ok(Server::for_decider(decider));
+    }
     // An embedding model serves embeddings or scores. Others generate.
     if let Some(pooling) = pooling(args, model)? {
+        if pooling == Pooling::Each {
+            return Err("the server makes one vector of a text: choose a --pooling".into());
+        }
         let threads = args
             .number("threads-batch")?
             .or(args.number("threads")?)
@@ -162,14 +178,20 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
         }
         return Ok(Server::for_embedder(embedder));
     }
+    if model.is_diffusion() {
+        return Err(
+            "a diffusion model fills in a whole answer at once, which the server does not do. \
+             Use smallm run."
+                .into(),
+        );
+    }
     let template = chat_template(args, model)?;
     let mut session =
         Session::new(model.clone(), session_config(args)?).map_err(|error| error.to_string())?;
     super::add_drafter(&mut session, args)?;
     eprintln!(
-        "{}, {} kernels, context {}, chat format {}",
-        super::thread_counts(&session),
-        session.kernels(),
+        "{}, context {}, chat format {}",
+        super::engine(&session),
         session.n_ctx(),
         template.as_ref().map_or("none", |format| format.name())
     );

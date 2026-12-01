@@ -11,6 +11,7 @@
 //! | POST   | `/apply-template`      | A conversation as the model's prompt. |
 //! | POST   | `/v1/embeddings`       | Embeds texts.                     |
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
+//! | POST   | `/v1/systemone`        | Answers questions about a state.  |
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
@@ -25,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::Format;
+use smallm::decide::Decider;
 use smallm::generate::{self, Choice, Finish, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::model::{Embedder, Pooling, normalize};
@@ -55,7 +57,9 @@ pub struct Server {
     pub pool: Option<Pool>,
     /// The embedder of an embedding or reranking model.
     pub embedder: Option<Mutex<Embedder>>,
-    /// The model either of them runs.
+    /// What runs a decision model.
+    decider: Option<Mutex<Decider>>,
+    /// The model any of them runs.
     pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
     /// request can change.
@@ -94,6 +98,7 @@ impl Server {
             slot_folder: None,
             pool: Some(pool),
             embedder: None,
+            decider: None,
             template,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -122,6 +127,7 @@ impl Server {
             ("POST", path) if path.starts_with("/slots/") => self.slot(request, out),
             ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
+            ("POST", "/v1/systemone") => self.decide(request, out),
             (
                 _,
                 "/v1/chat/completions"
@@ -141,7 +147,8 @@ impl Server {
                 | "/embeddings"
                 | "/v1/rerank"
                 | "/rerank"
-                | "/v1/reranking",
+                | "/v1/reranking"
+                | "/v1/systemone",
             ) => send_error(out, 405, "method not allowed"),
             _ => send_error(out, 404, "no such endpoint"),
         }
@@ -149,10 +156,29 @@ impl Server {
 
     /// A server for an embedding or reranking model.
     pub fn for_embedder(embedder: Embedder) -> Server {
+        let model = Arc::clone(embedder.model());
         Server {
-            model: Arc::clone(embedder.model()),
-            pool: None,
             embedder: Some(Mutex::new(embedder)),
+            ..Server::without_text(model)
+        }
+    }
+
+    /// A server for a decision model.
+    pub fn for_decider(decider: Decider) -> Server {
+        let model = Arc::clone(decider.model());
+        Server {
+            decider: Some(Mutex::new(decider)),
+            ..Server::without_text(model)
+        }
+    }
+
+    /// A server for a model that does not generate text.
+    fn without_text(model: Arc<Model>) -> Server {
+        Server {
+            model,
+            pool: None,
+            embedder: None,
+            decider: None,
             template: None,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -255,6 +281,43 @@ impl Server {
                 ("object", Json::string("list")),
                 ("data", Json::Array(data)),
                 ("model", Json::string(&self.model_id)),
+                ("usage", usage),
+            ]),
+        )
+    }
+
+    /// Handles `/v1/systemone`, as llama.cpp's server does: questions about a
+    /// state, answered by a decision model. See [`smallm::decide`].
+    fn decide(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
+        let Some(decider) = &self.decider else {
+            return send_error(out, 501, "this is not a decision model");
+        };
+        let body = match parse_body(request) {
+            Ok(body) => body,
+            Err(message) => return send_error(out, 400, &message),
+        };
+        let mut decider = decider.lock().unwrap_or_else(|poison| poison.into_inner());
+        let decisions = match decider.answer(&body) {
+            Ok(decisions) => decisions,
+            Err(error) => {
+                let status = match error {
+                    smallm::Error::Unsupported(_) => 501,
+                    smallm::Error::Format(_) => 500,
+                    _ => 400,
+                };
+                return send_error(out, status, &error.to_string());
+            }
+        };
+        let usage = Json::object([
+            ("input_tokens", Json::Number(decisions.input_tokens as f64)),
+            ("output_tokens", Json::Number(0.0)),
+        ]);
+        send_json(
+            out,
+            200,
+            &Json::object([
+                ("model", Json::string(&self.model_id)),
+                ("answers", decisions.answers),
                 ("usage", usage),
             ]),
         )
@@ -641,7 +704,8 @@ fn others<'p>(
     count: usize,
 ) -> smallm::Result<Vec<Taken<'p>>> {
     let mut others = Vec::new();
-    if count > 1 {
+    let encodes = session.model().decoder_start().is_some();
+    if count > 1 && !encodes {
         let held = session.tokens().iter().zip(tokens);
         let held = held.take_while(|(a, b)| a == b).count();
         let last = tokens.len() - 1;
@@ -700,6 +764,11 @@ pub(super) fn run(
 /// Reads a prompt, and finds how likely each of its tokens was after the
 /// ones before it, with the `top` most likely ones in its place.
 fn score_prompt(session: &mut Session, tokens: &[u32], top: usize) -> smallm::Result<Vec<Scored>> {
+    if session.model().decoder_start().is_some() {
+        return Err(smallm::Error::unsupported(
+            "the probabilities of a prompt that an encoder reads",
+        ));
+    }
     let mut scored = vec![Scored {
         token: tokens[0],
         choice: None,
