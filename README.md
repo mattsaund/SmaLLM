@@ -6,6 +6,8 @@ laptops, and uses GPUs where there are some. One binary of 1.5 to 2.8 MB, no
 dependencies, no required configuration. Anonymous memory beyond the mapped
 model file is a few MB.
 
+Website: https://msaunders.dev/smallm/
+
 **Binary size, release builds:**\
 2.34 MB Linux (x86_64), 1.86 MB Linux (arm64)\
 2.55 MB and 2.07 MB for the same with GPUs\
