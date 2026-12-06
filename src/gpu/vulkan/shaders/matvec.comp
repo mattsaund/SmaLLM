@@ -13,19 +13,27 @@
 // on the way is: the activation of a feed-forward network as the inputs are
 // loaded, and the sum with the hidden state as the outputs are stored, along
 // with what the next norm's gains make of it.
+//
+// For a mixture of experts, the matrix holds the same projection of every
+// expert, and each workgroup row of the grid is one pair of a vector and an
+// expert it chose. The expert's rows start where `ids` says.
 
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint FORMAT = 0;
 layout(constant_id = 2) const uint ROWS = 8;
 layout(constant_id = 3) const uint VECTORS = 1;
-// 0: the inputs as they are. 2: the activation of gates and of the up projections in `second`. Then 4 is set
-// if there are any, 8 if they have to be scaled, and the rest is the kind of
-// activation.
+// 0: the inputs as they are, or times `scales` if 8 is set. 2: the activation
+// of gates and of the up projections in `second`. Then 4 is set if there are
+// any, 8 if they have to be scaled, and the rest is the kind of activation.
 layout(constant_id = 4) const uint INPUT = 0;
 const uint MODE = INPUT & 3;
 // 1: add a bias. 2: add to what is there. 4: cap softly. 8: store it times
-// the gains in `next` as well.
+// the gains in `next` as well. 16: experts, one pair of a vector and an expert
+// per workgroup row of the grid. 32: with experts, the inputs are those of
+// the pairs, not of the vectors. 64: with experts, `scales` has one for each
+// vector, which its pairs share, and not one for each pair.
 layout(constant_id = 5) const uint OUTPUT = 0;
+const bool EXPERTS = (OUTPUT & 16) != 0;
 // Subgroups of a workgroup.
 layout(constant_id = 6) const uint SUBGROUPS = 1;
 
@@ -38,6 +46,8 @@ layout(push_constant, scalar) uniform Push {
     Floats bias;
     Output gained;
     Floats next;
+    // The expert of each pair.
+    Words ids;
     vec4 parameters;
     uint rows;
     uint groups;
@@ -46,10 +56,16 @@ layout(push_constant, scalar) uniform Push {
     uint y_stride;
     float factor;
     float cap;
+    // Rows from one expert's projection to the next, where expert zero's
+    // start, and experts that each vector chose.
+    uint expert_stride;
+    uint expert_offset;
+    uint used;
 };
 
 #include "formats.glsl"
 #include "activation.glsl"
+
 
 // What each subgroup has of each row.
 shared float partial[SUBGROUPS * ROWS * VECTORS];
@@ -57,6 +73,9 @@ shared float partial[SUBGROUPS * ROWS * VECTORS];
 void load(uint v, uint g, float scale, out vec4 values[8]) {
     [[unroll]] for (uint i = 0; i < 8; i++) {
         vec4 value = x.at[v * x_stride + g * 8 + i];
+        if (MODE == 0 && (INPUT & 8) != 0) {
+            value *= scale;
+        }
         if (MODE == 2) {
             vec4 up = vec4(1.0);
             if ((INPUT & 4) != 0) {
@@ -69,22 +88,36 @@ void load(uint v, uint g, float scale, out vec4 values[8]) {
 }
 
 void main() {
+    start_formats();
     uint row0 = gl_WorkGroupID.x * ROWS;
+    // With experts: the pair, the vector it reads, and the expert's first row.
+    uint pair = gl_WorkGroupID.y;
+    uint input0 = 0;
+    uint first = 0;
+    uint expert = 0;
+    if (EXPERTS) {
+        expert = ids.at[pair];
+    }
+    if (EXPERTS) {
+        input0 = (OUTPUT & 32) != 0 ? pair : pair / used;
+        first = expert * expert_stride + expert_offset;
+    }
     float sums[ROWS * VECTORS];
     [[unroll]] for (uint i = 0; i < ROWS * VECTORS; i++) {
         sums[i] = 0.0;
     }
     float scale[VECTORS];
     [[unroll]] for (uint v = 0; v < VECTORS; v++) {
-        scale[v] = (INPUT & 8) != 0 ? scales.at[v] : 1.0;
+        uint which = EXPERTS ? ((OUTPUT & 64) != 0 ? pair / used : pair) : v;
+        scale[v] = (INPUT & 8) != 0 ? scales.at[which] : 1.0;
     }
     for (uint g = gl_LocalInvocationIndex; g < groups; g += gl_WorkGroupSize.x) {
         [[unroll]] for (uint v = 0; v < VECTORS; v++) {
             vec4 values[8];
-            load(v, g, scale[v], values);
+            load(input0 + v, g, scale[v], values);
             float sum = total(values);
             [[unroll]] for (uint r = 0; r < ROWS; r++) {
-                uint row = (row0 + r) * row_quads;
+                uint row = (first + row0 + r) * row_quads;
                 sums[r * VECTORS + v] += group(weights, row, groups, g, values, sum);
             }
         }
@@ -112,9 +145,12 @@ void main() {
                     }
                 }
                 if ((OUTPUT & 1) != 0) {
-                    result += bias.at[row0 + r];
+                    // Each expert's biases are a row of their own, padded to
+                    // whole groups of 32.
+                    uint padded = (rows + 31) / 32 * 32;
+                    result += bias.at[expert * padded + row0 + r];
                 }
-                uint at = v * y_stride + row0 + r;
+                uint at = (EXPERTS ? pair : v) * y_stride + row0 + r;
                 if ((OUTPUT & 2) != 0) {
                     result = y.at[at] + factor * result;
                 }

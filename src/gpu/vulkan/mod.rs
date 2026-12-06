@@ -671,6 +671,17 @@ impl Vulkan {
             Kernel::AttendMany => include_bytes!("spirv/attend_many.bin"),
             Kernel::Bias => include_bytes!("spirv/bias.bin"),
             Kernel::Embed => include_bytes!("spirv/embed.bin"),
+            Kernel::Choose => include_bytes!("spirv/choose.bin"),
+            Kernel::Sort => include_bytes!("spirv/sort.bin"),
+            Kernel::Gather => include_bytes!("spirv/gather.bin"),
+            Kernel::Mix => include_bytes!("spirv/mix.bin"),
+            Kernel::Conv => include_bytes!("spirv/conv.bin"),
+            Kernel::LowRank => include_bytes!("spirv/low_rank.bin"),
+            Kernel::Scan => include_bytes!("spirv/scan.bin"),
+            Kernel::ScanMany => include_bytes!("spirv/scan_many.bin"),
+            Kernel::Delta => include_bytes!("spirv/delta.bin"),
+            Kernel::DeltaMany => include_bytes!("spirv/delta_many.bin"),
+            Kernel::Gated => include_bytes!("spirv/gated.bin"),
         };
         let words = words(bytes);
         let info = ffi::ShaderModuleCreateInfo {
@@ -905,6 +916,14 @@ impl Backend for Vulkan {
     fn at_once(&self) -> usize {
         // Two or three workgroups of two subgroups on each core.
         (9 * self.description.cores as usize) / 4
+    }
+
+    fn shared_memory(&self) -> usize {
+        self.description.properties.limits.compute_shared_memory as usize
+    }
+
+    fn cores(&self) -> usize {
+        self.description.cores as usize
     }
 
     fn max_allocation(&self) -> u64 {

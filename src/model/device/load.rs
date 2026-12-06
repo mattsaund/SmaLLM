@@ -8,8 +8,9 @@ use crate::gguf::Mapping;
 use crate::gpu::Backend;
 use crate::gpu::pack::{Format, pack_row};
 use crate::gpu::program::{Place, Span};
-use crate::model::weights::Linear;
-use crate::tensor::quant::DecodedRow;
+use crate::model::weights::{Linear, Matrix};
+use crate::tensor::TensorType;
+use crate::tensor::quant::{DecodedRow, dequantize_row};
 
 /// Every tensor starts at a multiple of this, which covers what devices ask
 /// of the buffers of shaders.
@@ -31,8 +32,9 @@ pub struct DeviceMatrix {
     pub rows: usize,
     pub cols: usize,
     row_bytes: usize,
-    /// Whether it is in the file's own layout.
-    native: bool,
+    /// Whether shaders count its rows in bytes, as Metal's do for every
+    /// layout, or in quads, as Vulkan's do.
+    in_bytes: bool,
     pub bias: Option<Span>,
 }
 
@@ -51,10 +53,9 @@ impl DeviceMatrix {
 }
 
 impl DeviceMatrix {
-    /// From one row to the next, as shaders count it: in bytes of the file's
-    /// layout, or in quads.
+    /// From one row to the next, as shaders count it: in bytes, or in quads.
     pub fn stride(&self) -> usize {
-        match self.native {
+        match self.in_bytes {
             true => self.row_bytes,
             false => self.row_bytes / 16,
         }
@@ -63,8 +64,22 @@ impl DeviceMatrix {
 
 /// Something to load: its number is where it ends up in the list.
 enum Item {
-    Matrix(Linear),
+    /// A linear map, or the rows of it that are listed, in that order.
+    Matrix(Linear, Option<Vec<usize>>),
     Floats(Vec<f32>),
+    /// Every row of a matrix as floats, each padded to whole groups of 32.
+    /// The rows are read from the file when they are loaded.
+    Rows(Matrix),
+}
+
+/// Rows of a matrix that is loaded.
+fn row_count(linear: &Linear, picked: &Option<Vec<usize>>) -> usize {
+    picked.as_ref().map_or(linear.rows, Vec::len)
+}
+
+/// The row of the file that row `index` of a loaded matrix is.
+fn file_row(linear: &Linear, picked: &Option<Vec<usize>>, index: usize) -> usize {
+    linear.first_row + picked.as_ref().map_or(index, |picked| picked[index])
 }
 
 /// What is to be loaded.
@@ -84,10 +99,20 @@ pub struct Weights {
     matrices: Vec<Option<DeviceMatrix>>,
 }
 
+/// The format that a device reads a matrix of type `ty` in. Metal, the device
+/// that reads files, reads most formats as they are there. It has no shaders
+/// for MXFP4 yet, so it reads those weights widened.
+fn format_on(ty: TensorType, native: bool) -> Format {
+    match Format::of(ty) {
+        Format::Mxfp4 if native => Format::Wide,
+        format => format,
+    }
+}
+
 /// Bytes of a row as a device reads it: in the file's own layout, if the
 /// device reads that, or packed.
 fn row_bytes(linear: &Linear, native: bool) -> usize {
-    let format = Format::of(linear.matrix.ty);
+    let format = format_on(linear.matrix.ty, native);
     match native && format != Format::Wide {
         true => linear.matrix.row_bytes,
         false => 16 * format.row_quads(linear.matrix.cols),
@@ -95,13 +120,44 @@ fn row_bytes(linear: &Linear, native: bool) -> usize {
 }
 
 impl Loader {
-    /// Adds a linear map: its matrix, and its bias when it has one.
+    /// Adds a linear map: its matrix, and its bias when it has one. A map
+    /// without a bias that is already there is not loaded twice, as when
+    /// the gates and up projections of experts are one tensor.
     pub fn matrix(&mut self, linear: &Linear) -> Loaded {
-        self.items.push(Item::Matrix(linear.clone()));
+        if linear.bias.is_none() {
+            let same = |item: &Item| match item {
+                Item::Matrix(other, None) => {
+                    other.bias.is_none()
+                        && other.matrix.offset == linear.matrix.offset
+                        && other.first_row == linear.first_row
+                        && other.rows == linear.rows
+                }
+                _ => false,
+            };
+            if let Some(number) = self.items.iter().position(same) {
+                return Loaded(number);
+            }
+        }
+        self.items.push(Item::Matrix(linear.clone(), None));
         let number = self.items.len() - 1;
         // The bias is the next item, so that it is found from the matrix.
         if let Some(bias) = &linear.bias {
             self.items.push(Item::Floats(bias.clone()));
+        }
+        Loaded(number)
+    }
+
+    /// Adds rows `picked` of a linear map, in that order, as a map of its
+    /// own, with their part of its bias.
+    pub fn gathered(&mut self, linear: &Linear, picked: Vec<usize>) -> Loaded {
+        let bias = linear.bias.as_ref().map(|bias| {
+            let values = picked.iter().map(|&row| bias[row]);
+            values.collect::<Vec<f32>>()
+        });
+        self.items.push(Item::Matrix(linear.clone(), Some(picked)));
+        let number = self.items.len() - 1;
+        if let Some(bias) = bias {
+            self.items.push(Item::Floats(bias));
         }
         Loaded(number)
     }
@@ -112,21 +168,33 @@ impl Loader {
         Loaded(self.items.len() - 1)
     }
 
+    /// Adds every row of a matrix as floats, each padded to whole groups of
+    /// 32: the biases of experts, one row for each.
+    pub fn rows(&mut self, matrix: &Matrix) -> Loaded {
+        self.items.push(Item::Rows(*matrix));
+        Loaded(self.items.len() - 1)
+    }
+
     /// Bytes of each item, and of what shaders read past its end.
     fn bytes(item: &Item, native: bool) -> (u64, u64) {
         match item {
-            Item::Matrix(linear) => {
+            Item::Matrix(linear, picked) => {
                 let row = row_bytes(linear, native) as u64;
-                (row * linear.rows as u64, row * PADDING_ROWS)
+                (row * row_count(linear, picked) as u64, row * PADDING_ROWS)
             }
             Item::Floats(values) => (4 * values.len().next_multiple_of(32) as u64, 0),
+            Item::Rows(matrix) => (
+                4 * (matrix.rows * matrix.cols.next_multiple_of(32)) as u64,
+                0,
+            ),
         }
     }
 
     /// Where the device reads the items that stay in the file.
     fn in_file(&self, device: &mut dyn Backend, map: &Mapping) -> Vec<Option<Span>> {
+        let native = device.reads_files();
         let span = |item: &Item| match item {
-            Item::Matrix(linear) if Format::of(linear.matrix.ty) != Format::Wide => {
+            Item::Matrix(linear, None) if format_on(linear.matrix.ty, native) != Format::Wide => {
                 let matrix = &linear.matrix;
                 let start = matrix.offset + linear.first_row * matrix.row_bytes;
                 device.file_span(map, start, linear.rows * matrix.row_bytes)
@@ -170,9 +238,10 @@ impl Loader {
         (places, blocks)
     }
 
-    /// Bytes that all of it takes.
-    pub fn total(&self, limit: u64) -> u64 {
-        self.places(limit, false, &[]).1.iter().sum()
+    /// Bytes that all of it takes, on a device that reads files (`native`)
+    /// or on one that reads every matrix packed.
+    pub fn total(&self, limit: u64, native: bool) -> u64 {
+        self.places(limit, native, &[]).1.iter().sum()
     }
 
     /// Loads everything.
@@ -202,22 +271,22 @@ impl Loader {
             };
             weights.spans.push(span);
             weights.matrices.push(match item {
-                Item::Matrix(linear) => {
-                    let format = Format::of(linear.matrix.ty);
+                Item::Matrix(linear, picked) => {
+                    let format = format_on(linear.matrix.ty, native);
                     let own = native && format != Format::Wide;
                     if in_file.is_none() {
                         match own {
-                            true => copy(device, map, linear, &span)?,
-                            false => upload(device, map, linear, &span)?,
+                            true => copy(device, map, (linear, picked), &span)?,
+                            false => upload(device, map, (linear, picked), format, &span)?,
                         }
                     }
                     Some(DeviceMatrix {
                         span,
                         format,
-                        rows: linear.rows,
+                        rows: row_count(linear, picked),
                         cols: linear.matrix.cols,
                         row_bytes: row_bytes(linear, native),
-                        native: own,
+                        in_bytes: native,
                         bias: None,
                     })
                 }
@@ -227,12 +296,24 @@ impl Loader {
                     device.write(&span, &data)?;
                     None
                 }
+                Item::Rows(matrix) => {
+                    let width = matrix.cols.next_multiple_of(32);
+                    let mut floats = vec![0.0; matrix.rows * width];
+                    for (row, out) in floats.chunks_exact_mut(width).enumerate() {
+                        let start = matrix.offset + row * matrix.row_bytes;
+                        let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+                        dequantize_row(matrix.ty, bytes, &mut out[..matrix.cols]);
+                    }
+                    let data: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    device.write(&span, &data)?;
+                    None
+                }
             });
         }
         device.end_writes();
         // A bias follows its matrix in the list.
         for (number, item) in self.items.iter().enumerate() {
-            if let Item::Matrix(Linear { bias: Some(_), .. }) = item {
+            if let Item::Matrix(Linear { bias: Some(_), .. }, _) = item {
                 let bias = weights.spans[number + 1];
                 if let Some(matrix) = &mut weights.matrices[number] {
                     matrix.bias = Some(bias);
@@ -264,30 +345,54 @@ impl Weights {
     }
 }
 
+/// The rows of a matrix that are loaded: a linear map, and the rows of it
+/// that are listed, or all.
+type Picked<'a> = (&'a Linear, &'a Option<Vec<usize>>);
+
 /// Writes a matrix to device memory as it is in the file.
-fn copy(device: &mut dyn Backend, map: &Mapping, linear: &Linear, span: &Span) -> Result<()> {
+fn copy(
+    device: &mut dyn Backend,
+    map: &Mapping,
+    (linear, picked): Picked,
+    span: &Span,
+) -> Result<()> {
     let matrix = &linear.matrix;
-    let start = matrix.offset + linear.first_row * matrix.row_bytes;
-    let bytes = &map.as_slice()[start..start + linear.rows * matrix.row_bytes];
-    device.write(span, bytes)
+    let file = map.as_slice();
+    let Some(picked) = picked else {
+        let start = matrix.offset + linear.first_row * matrix.row_bytes;
+        return device.write(span, &file[start..start + linear.rows * matrix.row_bytes]);
+    };
+    let mut bytes = Vec::with_capacity(picked.len() * matrix.row_bytes);
+    for &row in picked {
+        let start = matrix.offset + (linear.first_row + row) * matrix.row_bytes;
+        bytes.extend_from_slice(&file[start..start + matrix.row_bytes]);
+    }
+    device.write(span, &bytes)
 }
 
-/// Packs the rows of a matrix and writes them to device memory, a few
-/// megabytes at a time.
-fn upload(device: &mut dyn Backend, map: &Mapping, linear: &Linear, span: &Span) -> Result<()> {
+/// Packs the rows of a matrix in `format` and writes them to device memory, a
+/// few megabytes at a time.
+fn upload(
+    device: &mut dyn Backend,
+    map: &Mapping,
+    picked: Picked,
+    format: Format,
+    span: &Span,
+) -> Result<()> {
     const AT_ONCE: usize = 8 << 20;
-    let matrix = &linear.matrix;
-    let words = 4 * Format::of(matrix.ty).row_quads(matrix.cols);
+    let matrix = &picked.0.matrix;
+    let count = row_count(picked.0, picked.1);
+    let words = 4 * format.row_quads(matrix.cols);
     let rows_at_once = (AT_ONCE / (4 * words)).max(1);
     let threads = thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(8);
     let mut packed: Vec<u32> = Vec::new();
     let mut first = 0;
-    while first < linear.rows {
-        let rows = first..(first + rows_at_once).min(linear.rows);
+    while first < count {
+        let rows = first..(first + rows_at_once).min(count);
         packed.resize(rows.len() * words, 0);
-        pack(map, linear, rows.clone(), &mut packed, threads);
+        pack(map, (picked, format), rows.clone(), &mut packed, threads);
         let bytes: Vec<u8> = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
         let at = 4 * (first * words) as u64;
         device.write(&span.slice(at, bytes.len() as u64), &bytes)?;
@@ -296,8 +401,15 @@ fn upload(device: &mut dyn Backend, map: &Mapping, linear: &Linear, span: &Span)
     Ok(())
 }
 
-/// Packs `rows` of a linear map into `out`, on a few threads.
-fn pack(map: &Mapping, linear: &Linear, rows: Range<usize>, out: &mut [u32], threads: usize) {
+/// Packs `rows` of a loaded matrix into `out` in a format, on a few threads.
+fn pack(
+    map: &Mapping,
+    (picked, format): (Picked, Format),
+    rows: Range<usize>,
+    out: &mut [u32],
+    threads: usize,
+) {
+    let (linear, picked) = picked;
     let matrix = &linear.matrix;
     let words = out.len() / rows.len();
     let share = rows.len().div_ceil(threads);
@@ -307,10 +419,10 @@ fn pack(map: &Mapping, linear: &Linear, rows: Range<usize>, out: &mut [u32], thr
             scope.spawn(move || {
                 let mut decoded = DecodedRow::default();
                 for (row, out) in out.chunks_exact_mut(words).enumerate() {
-                    let row = linear.first_row + first + row;
+                    let row = file_row(linear, picked, first + row);
                     let start = matrix.offset + row * matrix.row_bytes;
                     let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-                    pack_row(matrix.ty, matrix.cols, bytes, &mut decoded, out);
+                    pack_row(format, matrix.ty, matrix.cols, bytes, &mut decoded, out);
                 }
             });
         }

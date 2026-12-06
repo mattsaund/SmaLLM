@@ -23,6 +23,11 @@
 // A device has room for many more workgroups than a small matrix has. So its
 // columns can be split into ranges, whose results are added up by what reads
 // them.
+//
+// For a mixture of experts, the matrix holds the same projection of every
+// expert, and the vectors are sorted by expert, each expert's padded to whole
+// tiles. A table says which expert each tile of vectors is for, and a tile of
+// none is skipped.
 
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -35,6 +40,8 @@ layout(constant_id = 1) const uint FORMAT = 0;
 // Rows, and vectors, of a tile.
 layout(constant_id = 2) const uint TILE_ROWS = 96;
 layout(constant_id = 3) const uint TILE_VECTORS = 128;
+// Whether the matrix is every expert's.
+layout(constant_id = 4) const uint EXPERTS = 0;
 // Matrices of 16 rows, and of 16 vectors, that a subgroup's part has.
 layout(constant_id = 5) const uint PART_ROWS = 2;
 layout(constant_id = 6) const uint PART_VECTORS = 4;
@@ -61,6 +68,11 @@ layout(push_constant, scalar) uniform Push {
     // range's results to the next one's.
     uint range_groups;
     uint region;
+    // The expert of each tile of vectors, rows from one expert's projection
+    // to the next, and where expert zero's start.
+    Words tile_expert;
+    uint expert_stride;
+    uint expert_offset;
 };
 
 #include "formats.glsl"
@@ -77,10 +89,22 @@ shared f16vec4 left[TILE_ROWS * 8];
 #define MatrixB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatrixC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
+const uint NONE = 0xFFFFFFFFu;
+
 void main() {
     uint invocation = gl_LocalInvocationIndex;
     uint row0 = gl_WorkGroupID.x * TILE_ROWS;
     uint vector0 = gl_WorkGroupID.y * TILE_VECTORS;
+    // The expert's first row. A whole workgroup leaves together.
+    uint first = 0;
+    if (EXPERTS != 0) {
+        uint expert = tile_expert.at[gl_WorkGroupID.y];
+        if (expert == NONE) {
+            return;
+        }
+        first = expert * expert_stride + expert_offset;
+    }
+    start_formats();
     const uint side = TILE_ROWS / (16 * PART_ROWS);
     uint part_row = (gl_SubgroupID % side) * 16 * PART_ROWS;
     uint part_vector = (gl_SubgroupID / side) * 16 * PART_VECTORS;
@@ -90,7 +114,7 @@ void main() {
     uvec4 raw[LINES][8];
     uint starts[LINES];
     [[unroll]] for (uint n = 0; n < LINES; n++) {
-        starts[n] = min(row0 + invocation + n * WIDTH, rows - 1) * row_quads;
+        starts[n] = (first + min(row0 + invocation + n * WIDTH, rows - 1)) * row_quads;
         fetch32(weights, starts[n], groups, first_group, raw[n]);
     }
     MatrixC total[PART_ROWS * PART_VECTORS];

@@ -19,12 +19,15 @@
 //! the parts are steps of their own. On a device with matrix units, all that
 //! those read and write is tiles of half floats (`tiles.glsl`). Of the last
 //! layer, only the rows that are wanted are computed, as a few rows are.
+//!
+//! Blocks whose mixer is not attention are recorded in `mixers.rs`.
 
 use std::ops::Range;
 
 use super::load::{DeviceMatrix, Loaded, Weights};
+use super::mixers::{DeviceConv, DeviceDelta, DeviceLightning, DeviceMamba, MixerOut, Source};
 use crate::gpu::program::{CONSTANTS, Dispatch, Groups, Kernel, Program, Push, Span};
-use crate::model::config::{Activation, Config, LayerSpec, Rope, Temperature};
+use crate::model::config::{Activation, Config, Gating, LayerSpec, Rope, Temperature};
 
 /// The most rows that the kernel for few vectors takes.
 pub const FEW: usize = 8;
@@ -69,6 +72,68 @@ pub struct DeviceDense {
     pub down: Loaded,
 }
 
+/// The same projection of every expert, in one matrix.
+#[derive(Clone, Copy)]
+pub struct ExpertMap {
+    pub matrix: Loaded,
+    /// Rows of one expert's projection, rows from one expert's to the next,
+    /// and the row where expert zero's starts.
+    pub rows: usize,
+    pub stride: usize,
+    pub offset: usize,
+}
+
+/// A mixture of experts.
+pub struct DeviceExperts {
+    /// Scores every expert for a row.
+    pub router: Loaded,
+    /// Added to the scores when experts are chosen, but not to the weights.
+    pub choice_bias: Option<Loaded>,
+    pub gate: Option<ExpertMap>,
+    pub up: ExpertMap,
+    pub down: ExpertMap,
+    /// The biases of each expert's gate, up and down projections, a row for
+    /// each expert (gpt-oss).
+    pub biases: Option<[Loaded; 3]>,
+    /// A network that every row goes through as well, and its gate.
+    pub shared: Option<(DeviceDense, Option<Loaded>)>,
+    /// Experts there are, and experts that each row goes through.
+    pub count: usize,
+    pub used: usize,
+}
+
+/// A block's feed-forward network.
+pub enum DeviceFfn {
+    Dense(DeviceDense),
+    Experts(Box<DeviceExperts>),
+}
+
+impl DeviceFfn {
+    /// Floats of the widest row that the network's projections make.
+    pub fn width(&self, weights: &Weights) -> usize {
+        let rows = |map: Loaded| padded(weights.matrix(map).rows);
+        match self {
+            DeviceFfn::Dense(dense) => rows(dense.up),
+            DeviceFfn::Experts(experts) => {
+                let shared = experts.shared.as_ref();
+                let shared = shared.map_or(0, |(dense, _)| rows(dense.up));
+                padded(experts.up.rows).max(shared)
+            }
+        }
+    }
+}
+
+/// What a block mixes positions with.
+pub enum DeviceMixer {
+    Attention(DeviceAttention),
+    ShortConv(DeviceConv),
+    Mamba(DeviceMamba),
+    Delta(DeviceDelta),
+    Lightning(DeviceLightning),
+    /// Nothing: the block is its network alone (Nemotron-H).
+    None,
+}
+
 /// A block.
 pub struct DeviceLayer {
     /// Its number in the model.
@@ -77,14 +142,45 @@ pub struct DeviceLayer {
     /// Which of the batch's rotary tables it reads.
     pub rope_kind: usize,
     pub attn_norm: Option<DeviceNorm>,
-    pub attention: DeviceAttention,
+    pub mixer: DeviceMixer,
+    /// A Mamba block beside attention, which reads the same (Falcon-H1).
+    pub beside: Option<DeviceMamba>,
     pub attn_post_norm: Option<Loaded>,
     pub ffn_norm: Option<DeviceNorm>,
-    pub ffn: DeviceDense,
+    /// `None` for blocks that are their mixer alone (Mamba).
+    pub ffn: Option<DeviceFfn>,
     pub ffn_post_norm: Option<Loaded>,
     /// The gains of the two norms, where a few rows take them apart.
     pub attn_apart: Option<Loaded>,
     pub ffn_apart: Option<Loaded>,
+    /// Where its state starts among a conversation's, in floats.
+    pub state: usize,
+}
+
+impl DeviceLayer {
+    /// Its attention, in a block that has it.
+    pub fn attention(&self) -> &DeviceAttention {
+        match &self.mixer {
+            DeviceMixer::Attention(w) => w,
+            _ => unreachable!("only attention blocks attend"),
+        }
+    }
+
+    /// Whether it keeps something of every row for the rows that follow:
+    /// keys and values, or a state.
+    pub fn keeps(&self) -> bool {
+        let recurrent = !matches!(self.mixer, DeviceMixer::Attention(_) | DeviceMixer::None);
+        self.spec.owns_kv() || recurrent || self.beside.is_some()
+    }
+
+    /// The gains of its first norm, where a few rows take it apart. That of
+    /// its network in a block without a mixer.
+    pub fn first_apart(&self) -> Option<Loaded> {
+        match self.mixer {
+            DeviceMixer::None => self.ffn_apart,
+            _ => self.attn_apart,
+        }
+    }
 }
 
 /// The end of the model.
@@ -137,14 +233,42 @@ pub struct Scratch {
     pub gate: Span,
     pub up: Span,
     pub act: Span,
+    /// The projections of the convolutions and recurrent blocks, what the
+    /// convolutions give, what the scans give, and what their output
+    /// projections read.
+    pub projections: [Span; 4],
+    pub signal: Span,
+    pub scanned: Span,
+    pub gated: Span,
     /// What the CPU writes for a batch: where rows stand, their tokens, and
-    /// the rotary tables, one after another.
+    /// the rotary tables, one after another. Then where each row's
+    /// conversation keeps its states.
     pub rows: Span,
     pub tokens: Span,
     pub rope: Span,
+    pub parts: Span,
     /// What comes out, and where it is copied for the CPU to read.
     pub output: Span,
     pub seen: Span,
+    /// The router's scores of a batch's rows, the experts that each row
+    /// chose, and their weights.
+    pub scores: Span,
+    pub chosen: Span,
+    pub chosen_weights: Span,
+    /// The pairs of a row and an expert sorted by expert: the pair in each
+    /// slot, the slot of each pair, and the expert of each tile of slots.
+    pub order: Span,
+    pub slot_of: Span,
+    pub tile_expert: Span,
+    /// What the routers of many rows read, as rows of floats.
+    pub routed: Span,
+    /// The rows of pairs in their slots, and what the experts put out.
+    pub sorted: Span,
+    pub expert_out: Span,
+    /// What a network that every row goes through puts out beside the
+    /// experts, and the logits of its gate.
+    pub shared_out: Span,
+    pub shared_gates: Span,
 }
 
 /// Width of a row of `width` floats with its padding.
@@ -153,7 +277,7 @@ pub fn padded(width: usize) -> usize {
 }
 
 /// How many vectors a workgroup with matrix units takes, of `count` ones.
-fn across(count: usize) -> usize {
+pub(super) fn across(count: usize) -> usize {
     match count {
         ..=64 => 64,
         65..=128 => 128,
@@ -163,8 +287,25 @@ fn across(count: usize) -> usize {
 
 /// Floats that tiles of `count` rows take, with room for the rows of whole
 /// workgroups.
-fn tiles(count: usize, width: usize) -> usize {
+pub(super) fn tiles(count: usize, width: usize) -> usize {
     count.next_multiple_of(across(count)) * width / 2
+}
+
+/// Vectors in a tile of the rows of one expert, for `pairs` pairs of a row
+/// and one of `count` experts. Each expert's rows are padded to whole tiles,
+/// so small tiles waste less when experts have few rows, and large ones
+/// unpack each weight for more of them.
+pub fn expert_tile(pairs: usize, count: usize) -> usize {
+    pairs
+        .div_ceil(count.max(1))
+        .next_power_of_two()
+        .clamp(16, 64)
+}
+
+/// Slots that the pairs take when they are sorted by expert, with each
+/// expert's padded to whole tiles: at most one partial tile per expert.
+pub fn expert_slots(pairs: usize, count: usize, tile: usize) -> usize {
+    (pairs.div_ceil(tile) + count.min(pairs)) * tile
 }
 
 /// What a program gives.
@@ -220,6 +361,10 @@ pub struct Recorder<'a> {
     pub at_once: usize,
     pub most_across: usize,
     pub rows_at_once: u32,
+    /// Bytes of shared memory that a workgroup may have, and the device's
+    /// cores.
+    pub shared_memory: usize,
+    pub cores: usize,
     pub fused_activation: usize,
     /// Whether the CPU reads results where the shaders write them.
     pub unified: bool,
@@ -233,19 +378,23 @@ pub struct Recorder<'a> {
     pub program: Program,
     /// What the hidden state still has to be added.
     pub pending: Option<Pending>,
+    /// Whether no two rows of the batch are of one conversation, and
+    /// whether all are, as the shape of the program says.
+    pub single: bool,
+    pub whole: bool,
 }
 
 /// A block's output that has not joined the hidden state. The next norm adds
 /// it on the way.
 pub struct Pending {
-    rows: Range<usize>,
-    post_norm: Option<Loaded>,
-    parts: Parts,
+    pub(super) rows: Range<usize>,
+    pub(super) post_norm: Option<Loaded>,
+    pub(super) parts: Parts,
 }
 
 /// The results of a matrix whose columns were split into ranges.
 #[derive(Clone, Copy)]
-struct Parts {
+pub(super) struct Parts {
     ranges: usize,
     /// Groups of four elements from one range's results to the next one's.
     region: usize,
@@ -253,7 +402,7 @@ struct Parts {
 
 /// What a matrix is multiplied by.
 #[derive(Clone, Copy)]
-enum Input {
+pub(super) enum Input {
     Plain(Span),
     /// The activation of gates and up projections, both scaled by what is in
     /// the last span, if there is one.
@@ -278,13 +427,23 @@ impl Input {
 
 /// Where a product goes.
 #[derive(Clone, Copy)]
-enum Output {
+pub(super) enum Output {
     Write(Span),
     /// Added to what is there, times a factor. The result is stored again
     /// times the gains of the next norm, where that norm is taken apart.
     Add(Span, f32, Option<Span>),
     /// Multiplied by a factor and softly capped.
     Logits(Span, f32, f32),
+}
+
+/// The number of a gating in the shaders that choose experts.
+fn gating_code(gating: Gating) -> u32 {
+    match gating {
+        Gating::Softmax => 0,
+        Gating::Sigmoid => 1,
+        Gating::SoftmaxChosen => 2,
+        Gating::SqrtSoftplus => 3,
+    }
 }
 
 /// The number of an activation in the shaders, and its parameters.
@@ -344,6 +503,7 @@ mod flag {
 impl Recorder<'_> {
     /// Records a whole pass.
     pub fn pass(&mut self, shape: &Shape) {
+        (self.single, self.whole) = (shape.single, shape.whole);
         if shape.layers {
             self.layers(shape);
         }
@@ -387,6 +547,10 @@ impl Recorder<'_> {
         let many = shape.rows > FEW && self.matrices;
         for layer in &self.model.layers {
             let (inputs, active) = self.rows_of(layer, shape);
+            if !matches!(layer.mixer, DeviceMixer::Attention(_)) {
+                self.hybrid(layer, inputs, active, shape);
+                continue;
+            }
             // The wanted rows are all of them, or a few.
             match many && inputs.len() > FEW && (active.is_empty() || active.len() > FEW) {
                 true if active.is_empty() => self.layer_of_many(layer, inputs, active, shape),
@@ -473,7 +637,7 @@ impl Recorder<'_> {
             true => 0..shape.rows,
             false => shape.wanted.rows(shape.rows),
         };
-        match layer.spec.owns_kv() {
+        match layer.keeps() {
             true => (0..shape.rows, active),
             false => (active.clone(), active),
         }
@@ -522,9 +686,9 @@ impl Recorder<'_> {
             _ => None,
         };
         let read = self.attention(layer, &inputs, &active, few, route);
-        if active.is_empty() {
+        let Some(ffn) = layer.ffn.as_ref().filter(|_| !active.is_empty()) else {
             return;
-        }
+        };
 
         // The feed-forward network.
         let (input, scales) = match (&layer.ffn_norm, beside) {
@@ -540,12 +704,12 @@ impl Recorder<'_> {
                 (Input::Plain(x), None)
             }
         };
-        self.dense(layer, input, scales, few, active);
+        self.network(layer, ffn, input, scales, few, active);
     }
 
     /// The input of a projection behind a norm. Where the norm is taken apart,
     /// what it scales by is the second result.
-    fn normalized(
+    pub(super) fn normalized(
         &mut self,
         norm: &DeviceNorm,
         rows: Range<usize>,
@@ -582,7 +746,7 @@ impl Recorder<'_> {
         let (model, scratch) = (self.model, *self.scratch);
         let config = &model.config;
         let d = padded(config.n_embd);
-        let w = &layer.attention;
+        let w = layer.attention();
         let spec = &layer.spec;
         let (q_dim, kv_dim) = (padded(spec.q_dim()), padded(spec.kv_dim()));
         let tiled = matches!(route, Route::Few { tiled: true });
@@ -599,6 +763,7 @@ impl Recorder<'_> {
                 (Input::Plain(x), None)
             }
         };
+        self.keep_normalized(layer.attn_norm.as_ref(), active.clone());
         let q = scratch.q.floats(0, active.len() * q_dim);
         let (k, v) = self.keys_and_values(inputs.len(), kv_dim, tiled);
         let mut values = v;
@@ -620,6 +785,20 @@ impl Recorder<'_> {
                 // The keys, before their norm and rotation, serve as values.
                 None => values = k,
             }
+        }
+        // A Mamba block beside attention reads what its projections read.
+        if let Some(mamba) = &layer.beside {
+            let source = match (tiled, input) {
+                (true, _) => Source::Tiles(scratch.h.floats(0, tiles(inputs.len(), d))),
+                (false, Input::Plain(rows)) => Source::Plain(rows),
+                (false, Input::Gated { .. }) => unreachable!("a norm makes the input"),
+            };
+            let out = MixerOut {
+                rows: active.clone(),
+                tiles: false,
+                next: None,
+            };
+            self.mamba(layer, mamba, source, inputs, out);
         }
         let count = active.len();
         let input = input.rows(active.start - own.start..active.end - own.start, d);
@@ -646,7 +825,7 @@ impl Recorder<'_> {
             // The output projection.
             let x = scratch.x.floats(active.start * d, count * d);
             let matrix = model.weights.matrix(w.out);
-            let next = layer.ffn_apart.filter(|_| few);
+            let next = self.after_mixer(layer).filter(|_| few);
             let output = Input::Plain(attended);
             self.add_block(
                 matrix,
@@ -686,7 +865,7 @@ impl Recorder<'_> {
         let (model, scratch) = (self.model, *self.scratch);
         let config = &model.config;
         let spec = &layer.spec;
-        let w = &layer.attention;
+        let w = layer.attention();
         let (q_dim, kv_dim) = (padded(spec.q_dim()), padded(spec.kv_dim()));
         let fused = matches!(route, Route::Fused { .. });
         let tiled = matches!(route, Route::Many { .. } | Route::Few { tiled: true });
@@ -838,23 +1017,26 @@ impl Recorder<'_> {
         });
     }
 
-    /// A feed-forward network on some rows, which adds to those rows of the
-    /// hidden state.
+    /// A feed-forward network on some rows. It adds to those rows of the
+    /// hidden state, or writes what it puts out to `to`, as rows of floats.
+    #[allow(clippy::too_many_arguments)]
     fn dense(
         &mut self,
         layer: &DeviceLayer,
+        w: &DeviceDense,
         input: Input,
         scales: Option<Span>,
         few: bool,
         rows: Range<usize>,
+        to: Option<Span>,
     ) {
         let (model, scratch) = (self.model, *self.scratch);
         let config = &model.config;
-        let (d, n_ff) = (padded(config.n_embd), padded(layer.spec.n_ff));
+        let d = padded(config.n_embd);
+        let n_ff = padded(model.weights.matrix(w.up).rows);
         let count = rows.len();
         let x = scratch.x.floats(rows.start * d, count * d);
         let activation = layer.spec.activation.unwrap_or(config.activation);
-        let w = &layer.ffn;
         let (gate, up) = (
             scratch.gate.floats(0, count * n_ff),
             scratch.up.floats(0, count * n_ff),
@@ -889,19 +1071,59 @@ impl Recorder<'_> {
                 Input::Plain(act)
             }
         };
-        // The norm of the next block's attention, or none after the last.
-        let following = model
-            .layers
-            .iter()
-            .find(|next| next.index == layer.index + 1);
-        let next = following.and_then(|next| next.attn_apart).filter(|_| few);
+        if let Some(to) = to {
+            return self.multiply(down, input, Output::Write(to), count, d);
+        }
+        let next = self.next_gains(layer, few);
         self.add_block(down, input, layer.ffn_post_norm, next, x, rows);
+    }
+
+    /// A block's network on a few rows, or on rows that are not tiles. It adds
+    /// to those rows of the hidden state.
+    pub(super) fn network(
+        &mut self,
+        layer: &DeviceLayer,
+        ffn: &DeviceFfn,
+        input: Input,
+        scales: Option<Span>,
+        few: bool,
+        rows: Range<usize>,
+    ) {
+        self.keep_normalized(layer.ffn_norm.as_ref(), rows.clone());
+        match ffn {
+            DeviceFfn::Dense(dense) => self.dense(layer, dense, input, scales, few, rows, None),
+            DeviceFfn::Experts(experts) => {
+                self.experts_few(layer, experts, (input, scales), rows, few)
+            }
+        }
+    }
+
+    /// The gains of the norm that comes after the block, where a few rows
+    /// take it apart. None after the last block.
+    fn next_gains(&self, layer: &DeviceLayer, few: bool) -> Option<Loaded> {
+        self.after_layer(layer).filter(|_| few)
+    }
+
+    /// The gains of the norm after a block's mixer, where a few rows take
+    /// it apart: of its network, or of the next block.
+    pub(super) fn after_mixer(&self, layer: &DeviceLayer) -> Option<Loaded> {
+        match &layer.ffn {
+            Some(_) => layer.ffn_apart,
+            None => self.after_layer(layer),
+        }
+    }
+
+    /// The same after the whole block: the first norm of the next one.
+    pub(super) fn after_layer(&self, layer: &DeviceLayer) -> Option<Loaded> {
+        let layers = &self.model.layers;
+        let following = layers.iter().find(|next| next.index == layer.index + 1);
+        following.and_then(DeviceLayer::first_apart)
     }
 
     /// Multiplies the last matrix of a block by its input, and adds the
     /// result to the rows of the hidden state at `x`, behind a norm if the
     /// model has one there.
-    fn add_block(
+    pub(super) fn add_block(
         &mut self,
         matrix: &DeviceMatrix,
         input: Input,
@@ -952,7 +1174,7 @@ impl Recorder<'_> {
     }
 
     /// Normalizes rows of the hidden state into `out`.
-    fn norm(&mut self, norm: &DeviceNorm, rows: Range<usize>, out: Span, stride: usize) {
+    pub(super) fn norm(&mut self, norm: &DeviceNorm, rows: Range<usize>, out: Span, stride: usize) {
         let (model, config) = (self.model, &self.model.config);
         let d = padded(config.n_embd);
         let x = self.scratch.x.floats(rows.start * d, rows.len() * d);
@@ -991,6 +1213,58 @@ impl Recorder<'_> {
         });
     }
 
+    /// Makes rows of the hidden state what the output of a block's half joins
+    /// in MiniMax-01: the half's normalized input, times a factor, in place.
+    /// It comes after every step that reads the rows as they were, and before
+    /// the half adds to them. Nothing where the model has no such factor.
+    pub(super) fn keep_normalized(&mut self, norm: Option<&DeviceNorm>, rows: Range<usize>) {
+        let (model, config) = (self.model, &self.model.config);
+        let Some(factor) = config.norm_residual.filter(|_| !rows.is_empty()) else {
+            return;
+        };
+        let d = padded(config.n_embd);
+        let x = self.scratch.x.floats(rows.start * d, rows.len() * d);
+        let weights = &model.weights;
+        let gain = norm
+            .and_then(|norm| norm.gain)
+            .map(|gain| weights.span(gain));
+        let bias = norm
+            .and_then(|norm| norm.bias)
+            .map(|bias| weights.span(bias));
+        let mut constants = [0; CONSTANTS];
+        constants[1] = 4
+            | 256
+            | match norm {
+                None => 64,
+                Some(_) if config.layer_norm => 8,
+                Some(_) => 0,
+            }
+            | if bias.is_some() { 16 } else { 0 }
+            | if gain.is_some() { 32 } else { 0 };
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Norm,
+            constants,
+            push: Push::new()
+                .span(&x)
+                .span(&x)
+                .span(&x)
+                .span(&x)
+                .span(&gain.unwrap_or(x))
+                .span(&bias.unwrap_or(x))
+                .u32(config.n_embd)
+                .u32(d / 4)
+                .u32(d / 4)
+                .u32(d / 4)
+                .u32(0)
+                .f32(factor)
+                .f32(config.norm_eps)
+                .f32(config.norm_eps),
+            groups: Groups([rows.len() as u32, 1, 1]),
+            reads: vec![x],
+            writes: vec![x],
+        });
+    }
+
     /// What an RMS norm scales `count` rows of `x` by. They may be tiles.
     fn reduce(
         &mut self,
@@ -1020,7 +1294,7 @@ impl Recorder<'_> {
 
     /// The activation as a step of its own, on `count` rows of `width`.
     /// Everything may be tiles.
-    fn gate(
+    pub(super) fn gate(
         &mut self,
         gate: Span,
         up: Option<Span>,
@@ -1028,6 +1302,20 @@ impl Recorder<'_> {
         out: Span,
         activation: Activation,
         (count, width, tiled): (usize, usize, bool),
+    ) {
+        self.gate_shared(gate, up, scales, out, activation, (count, width, tiled, 1));
+    }
+
+    /// The same, where `per_scale` rows in a row share a scale: the pairs of
+    /// a row and its experts.
+    fn gate_shared(
+        &mut self,
+        gate: Span,
+        up: Option<Span>,
+        scales: Option<Span>,
+        out: Span,
+        activation: Activation,
+        (count, width, tiled, per_scale): (usize, usize, bool, usize),
     ) {
         let (kind, parameters) = activation_code(activation);
         let mut constants = [0; CONSTANTS];
@@ -1049,7 +1337,7 @@ impl Recorder<'_> {
         self.program.dispatch(Dispatch {
             kernel: Kernel::Gate,
             constants,
-            push: push.u32(width / 4),
+            push: push.u32(width / 4).u32(per_scale),
             groups: Groups([(width / 4).div_ceil(128) as u32, count as u32, 1]),
             reads,
             writes: vec![out],
@@ -1058,7 +1346,7 @@ impl Recorder<'_> {
 
     /// Multiplies a matrix by the rows of `input`. Rows of the result are
     /// `stride` floats apart.
-    fn multiply(
+    pub(super) fn multiply(
         &mut self,
         matrix: &DeviceMatrix,
         input: Input,
@@ -1081,13 +1369,20 @@ impl Recorder<'_> {
 
     /// The product with many rows, which are tiles. So is the result, whose
     /// rows are `stride` wide.
-    fn many(&mut self, matrix: &DeviceMatrix, x: Span, y: Span, count: usize, stride: usize) {
+    pub(super) fn many(
+        &mut self,
+        matrix: &DeviceMatrix,
+        x: Span,
+        y: Span,
+        count: usize,
+        stride: usize,
+    ) {
         self.many_parts(matrix, x, y, count, stride, 1);
     }
 
     /// The same, where the columns may be split into ranges if that keeps the
     /// device busier. What reads the results adds them up.
-    fn many_parts(
+    pub(super) fn many_parts(
         &mut self,
         matrix: &DeviceMatrix,
         x: Span,
@@ -1134,7 +1429,10 @@ impl Recorder<'_> {
                 .u32(width)
                 .u32(stride)
                 .u32(groups.div_ceil(ranges))
-                .u32(region),
+                .u32(region)
+                .span(&x)
+                .u32(0)
+                .u32(0),
             groups: Groups([down as u32, over as u32, ranges as u32]),
             reads: vec![x],
             writes: vec![y],
@@ -1147,7 +1445,9 @@ impl Recorder<'_> {
                     .span(&y)
                     .span(&bias)
                     .u32(matrix.rows.div_ceil(4))
-                    .u32(stride / 4),
+                    .u32(stride / 4)
+                    .span(&y)
+                    .u32(1),
                 groups: Groups([(matrix.rows as u32).div_ceil(4 * 128), count as u32, 1]),
                 reads: vec![],
                 writes: vec![y.floats(0, 2 * region)],
@@ -1167,7 +1467,7 @@ impl Recorder<'_> {
         let (model, scratch) = (self.model, *self.scratch);
         let config = &model.config;
         let spec = &layer.spec;
-        let w = &layer.attention;
+        let w = layer.attention();
         let d = padded(config.n_embd);
         let (q_dim, kv_dim) = (padded(spec.q_dim()), padded(spec.kv_dim()));
         let (count, kept) = (active.len(), inputs.len());
@@ -1204,6 +1504,18 @@ impl Recorder<'_> {
         if config.parallel && layer.ffn_norm.is_some() && count > 0 {
             self.normalize_many(layer.ffn_norm.as_ref(), active.clone(), beside);
         }
+        self.keep_normalized(layer.attn_norm.as_ref(), active.clone());
+        // A Mamba block beside attention reads what its projections read. Its
+        // output joins the hidden state before that of attention is made.
+        if let Some(mamba) = &layer.beside {
+            let out = MixerOut {
+                rows: active.clone(),
+                tiles: count > FEW,
+                next: None,
+            };
+            self.mamba(layer, mamba, Source::Tiles(h), &inputs, out);
+            self.add_pending();
+        }
         let attended = scratch.attended.floats(0, tiles(count, q_dim));
         let route = Route::Many { whole: shape.whole };
         self.attend(
@@ -1224,6 +1536,9 @@ impl Recorder<'_> {
             post_norm: layer.attn_post_norm,
             parts,
         });
+        let Some(ffn) = &layer.ffn else {
+            return;
+        };
 
         // The feed-forward network.
         let input = match (&layer.ffn_norm, config.parallel) {
@@ -1236,35 +1551,78 @@ impl Recorder<'_> {
             }
         };
         self.add_pending();
-        let n_ff = padded(spec.n_ff);
+        self.network_of_many(layer, ffn, input, active);
+    }
+
+    /// A block's network on many rows, whose normalized input is `input` as
+    /// tiles. What it puts out is pending, or added to the hidden state.
+    pub(super) fn network_of_many(
+        &mut self,
+        layer: &DeviceLayer,
+        ffn: &DeviceFfn,
+        input: Span,
+        rows: Range<usize>,
+    ) {
+        let config = &self.model.config;
+        let activation = layer.spec.activation.unwrap_or(config.activation);
+        match ffn {
+            DeviceFfn::Dense(w) => {
+                self.keep_normalized(layer.ffn_norm.as_ref(), rows.clone());
+                let parts = self.dense_many(w, activation, input, rows.len(), None);
+                self.pending = Some(Pending {
+                    rows,
+                    post_norm: layer.ffn_post_norm,
+                    parts,
+                });
+            }
+            DeviceFfn::Experts(w) => self.experts_many(layer, w, input, rows),
+        }
+    }
+
+    /// A feed-forward network on `count` rows of tiles. What it puts out
+    /// goes to the hidden state's update, in ranges for what adds it, or as
+    /// tiles to `to`.
+    fn dense_many(
+        &mut self,
+        w: &DeviceDense,
+        activation: Activation,
+        input: Span,
+        count: usize,
+        to: Option<Span>,
+    ) -> Parts {
+        let (model, scratch) = (self.model, *self.scratch);
+        let d = padded(model.config.n_embd);
+        let n_ff = padded(model.weights.matrix(w.up).rows);
         let gate = scratch.gate.floats(0, tiles(count, n_ff));
         let up = scratch.up.floats(0, tiles(count, n_ff));
-        let up = match layer.ffn.gate {
+        let up = match w.gate {
             Some(wg) => {
                 self.many(model.weights.matrix(wg), input, gate, count, n_ff);
-                self.many(model.weights.matrix(layer.ffn.up), input, up, count, n_ff);
+                self.many(model.weights.matrix(w.up), input, up, count, n_ff);
                 Some(up)
             }
             None => {
-                self.many(model.weights.matrix(layer.ffn.up), input, gate, count, n_ff);
+                self.many(model.weights.matrix(w.up), input, gate, count, n_ff);
                 None
             }
         };
-        let activation = spec.activation.unwrap_or(config.activation);
         let act = scratch.act.floats(0, tiles(count, n_ff));
         self.gate(gate, up, None, act, activation, (count, n_ff, true));
-        let matrix = model.weights.matrix(layer.ffn.down);
-        let parts = self.many_parts(matrix, act, scratch.update, count, d, RANGES);
-        self.pending = Some(Pending {
-            rows: active,
-            post_norm: layer.ffn_post_norm,
-            parts,
-        });
+        let matrix = model.weights.matrix(w.down);
+        match to {
+            Some(to) => self.many_parts(matrix, act, to, count, d, 1),
+            None => self.many_parts(matrix, act, scratch.update, count, d, RANGES),
+        }
     }
 
     /// Normalizes rows of the hidden state into tiles. What the hidden state
     /// still has to be added joins it on the way.
-    fn normalize_many(&mut self, norm: Option<&DeviceNorm>, rows: Range<usize>, out: Span) {
+    pub(super) fn normalize_many(
+        &mut self,
+        norm: Option<&DeviceNorm>,
+        rows: Range<usize>,
+        out: Span,
+    ) {
         let pending = match &self.pending {
             Some(pending) if pending.rows == rows => self.pending.take(),
             Some(_) => {
@@ -1278,7 +1636,7 @@ impl Recorder<'_> {
     }
 
     /// Adds what is pending to the hidden state.
-    fn add_pending(&mut self) {
+    pub(super) fn add_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             let rows = pending.rows.clone();
             self.combine(Some(pending), (None, None, false), rows, None);
@@ -1422,7 +1780,8 @@ impl Recorder<'_> {
             .span(&y)
             .span(&matrix.bias.unwrap_or(x))
             .span(&gained.0)
-            .span(&gained.1);
+            .span(&gained.1)
+            .span(&x);
         for parameter in parameters {
             push = push.f32(parameter);
         }
@@ -1436,8 +1795,532 @@ impl Recorder<'_> {
                 .u32(width / 4)
                 .u32(stride)
                 .f32(factor)
-                .f32(cap),
+                .f32(cap)
+                .u32(0)
+                .u32(0)
+                .u32(0),
             groups: Groups([(matrix.rows as u32).div_ceil(per_group), 1, 1]),
+            reads,
+            writes,
+        });
+    }
+
+    /// Scores every expert for `count` rows of `input`, which are rows of
+    /// floats, and chooses each row's experts. Returns where the chosen
+    /// experts and their weights are, `used` of each for each row. `norms`,
+    /// if any, are what each row's norm scales it by, which the scores are
+    /// still to be multiplied by.
+    fn route(
+        &mut self,
+        w: &DeviceExperts,
+        input: Span,
+        count: usize,
+        norms: Option<Span>,
+    ) -> (Span, Span) {
+        let scores = self.scores(w, input, count);
+        self.choose(w, scores, count, norms)
+    }
+
+    /// The router's scores of `count` rows of `input`. They are a step of
+    /// their own: the router is small, but one workgroup per row does not
+    /// keep enough loads going to read it fast.
+    fn scores(&mut self, w: &DeviceExperts, input: Span, count: usize) -> Span {
+        let (model, scratch) = (self.model, *self.scratch);
+        let stride = padded(w.count);
+        let scores = scratch.scores.floats(0, count * stride);
+        let router = model.weights.matrix(w.router);
+        self.multiply(
+            router,
+            Input::Plain(input),
+            Output::Write(scores),
+            count,
+            stride,
+        );
+        scores
+    }
+
+    /// Chooses each row's experts from the router's scores, in one subgroup
+    /// per row. Returns where the chosen experts and their weights are.
+    fn choose(
+        &mut self,
+        w: &DeviceExperts,
+        scores: Span,
+        count: usize,
+        norms: Option<Span>,
+    ) -> (Span, Span) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let routing = model
+            .config
+            .routing
+            .expect("a model with experts has routing");
+        let stride = padded(w.count);
+        let pairs = count * w.used;
+        let ids = scratch.chosen.floats(0, pairs);
+        let weights = scratch.chosen_weights.floats(0, pairs);
+        let bias = w.choice_bias.map(|bias| model.weights.span(bias));
+        let mut constants = [0; CONSTANTS];
+        constants[0] = self.subgroup;
+        constants[1] = gating_code(routing.gating);
+        constants[2] = u32::from(routing.normalize)
+            | if bias.is_some() { 2 } else { 0 }
+            | if norms.is_some() { 4 } else { 0 };
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Choose,
+            constants,
+            push: Push::new()
+                .span(&scores)
+                .span(&bias.unwrap_or(scores))
+                .span(&ids)
+                .span(&weights)
+                .span(&norms.unwrap_or(scores))
+                .u32(w.count)
+                .u32(w.used)
+                .u32(stride)
+                .f32(routing.sum_eps)
+                .f32(routing.scale),
+            groups: Groups([count as u32, 1, 1]),
+            reads: [Some(scores), norms].into_iter().flatten().collect(),
+            writes: vec![ids, weights],
+        });
+        (ids, weights)
+    }
+
+    /// A mixture of experts on a few rows, or on rows that are not tiles. It
+    /// adds to those rows of the hidden state. Each pair of a row and an
+    /// expert it chose is a row of the products.
+    ///
+    /// Where a few rows take the norm before it apart, `scales` are what the
+    /// norm scales each row by: the router's scores and the activation apply
+    /// them, so that the norm is no step of its own.
+    fn experts_few(
+        &mut self,
+        layer: &DeviceLayer,
+        w: &DeviceExperts,
+        (input, scales): (Input, Option<Span>),
+        rows: Range<usize>,
+        few: bool,
+    ) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let config = &model.config;
+        let routing = config.routing.expect("a model with experts has routing");
+        let d = padded(config.n_embd);
+        let count = rows.len();
+        let Input::Plain(h) = input else {
+            unreachable!("experts read rows of floats");
+        };
+        // A network that every row goes through comes first, since the
+        // experts use the same buffers after it.
+        let mut shared = None;
+        if let Some((dense, gate)) = &w.shared {
+            let out = scratch.shared_out.floats(0, count * d);
+            self.dense(layer, dense, input, scales, few, rows.clone(), Some(out));
+            let gates = gate.map(|gate| {
+                let gates = scratch.shared_gates.floats(0, count);
+                let matrix = model.weights.matrix(gate);
+                self.multiply(matrix, input, Output::Write(gates), count, 1);
+                gates
+            });
+            shared = Some((out, false, gates));
+        }
+        let (ids, weights) = self.route(w, h, count, scales);
+        let pairs = count * w.used;
+        let n_ff = padded(w.up.rows);
+        let (gate, up) = (
+            scratch.gate.floats(0, pairs * n_ff),
+            scratch.up.floats(0, pairs * n_ff),
+        );
+        // Llama 4's weights multiply what the experts read.
+        let weigh = routing.weigh_inputs.then_some(weights);
+        let bias = |which: usize| w.biases.map(|biases| biases[which]);
+        let input = (Input::Plain(h), false, weigh);
+        let chosen = (ids, w.used, pairs);
+        let up = match w.gate {
+            Some(map) => {
+                self.expert_vectors(&map, bias(0), input, chosen, gate);
+                self.expert_vectors(&w.up, bias(1), input, chosen, up);
+                Some(up)
+            }
+            None => {
+                self.expert_vectors(&w.up, bias(1), input, chosen, gate);
+                None
+            }
+        };
+        let activation = layer.spec.expert_activation.unwrap_or(config.activation);
+        let down = model.weights.matrix(w.down.matrix);
+        // Applied on the way, as in a plain network.
+        let input = match count <= FEW && w.down.rows * down.cols <= self.fused_activation {
+            true => Input::Gated {
+                gate,
+                up,
+                scales,
+                activation,
+            },
+            false => {
+                let act = scratch.act.floats(0, pairs * n_ff);
+                let shape = (pairs, n_ff, false, w.used);
+                self.gate_shared(gate, up, scales, act, activation, shape);
+                Input::Plain(act)
+            }
+        };
+        let out = scratch.expert_out.floats(0, pairs * d);
+        self.expert_vectors(&w.down, bias(2), (input, true, None), chosen, out);
+        let slot_of = scratch.slot_of;
+        let rows = (rows, few);
+        self.mix(layer, w, (out, false), (slot_of, weights), shared, rows);
+    }
+
+    /// One projection of each pair's expert: a row of the input times the
+    /// expert's matrix, into a row of results for each of the `pairs` pairs
+    /// of a row and an expert. The input is that of each row, or with
+    /// `of_pairs`, that of each pair. `scales`, if any, multiply a plain
+    /// input first, one for each pair.
+    fn expert_vectors(
+        &mut self,
+        map: &ExpertMap,
+        bias: Option<Loaded>,
+        (input, of_pairs, scales): (Input, bool, Option<Span>),
+        (ids, used, pairs): (Span, usize, usize),
+        out: Span,
+    ) {
+        let model = self.model;
+        let matrix = model.weights.matrix(map.matrix);
+        let width = padded(matrix.cols);
+        let stride = padded(map.rows);
+        let mut parameters = [0.0; 4];
+        // The scales of a plain input are each pair's, those of a gated one
+        // are the norm's of each row, which its pairs share.
+        let (x, second, scales, code, per_row) = match input {
+            Input::Plain(x) => (x, None, scales, if scales.is_some() { 8 } else { 0 }, false),
+            Input::Gated {
+                gate,
+                up,
+                scales,
+                activation,
+            } => {
+                let (kind, values) = activation_code(activation);
+                parameters = values;
+                let gated = if up.is_some() { 4 } else { 0 };
+                let scaled = if scales.is_some() { 8 } else { 0 };
+                (gate, up, scales, 2 | gated | scaled | kind << 4, true)
+            }
+        };
+        let mut reads = vec![ids, x];
+        reads.extend(second);
+        reads.extend(scales);
+        let bias = bias.map(|bias| model.weights.span(bias));
+        let output = 16
+            | if of_pairs { 32 } else { 0 }
+            | if per_row { 64 } else { 0 }
+            | u32::from(bias.is_some());
+        let per_group = self.rows_at_once;
+        let constants = [
+            self.subgroup,
+            matrix.format as u32,
+            per_group,
+            1,
+            code,
+            output,
+            1,
+        ];
+        let mut push = Push::new()
+            .span(&matrix.span)
+            .span(&x)
+            .span(&second.unwrap_or(x))
+            .span(&scales.unwrap_or(x))
+            .span(&out)
+            .span(&bias.unwrap_or(x))
+            .span(&out)
+            .span(&x)
+            .span(&ids);
+        for parameter in parameters {
+            push = push.f32(parameter);
+        }
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::MatVec,
+            constants,
+            push: push
+                .u32(map.rows)
+                .u32(matrix.cols.div_ceil(32))
+                .u32(matrix.stride())
+                .u32(width / 4)
+                .u32(stride)
+                .f32(1.0)
+                .f32(0.0)
+                .u32(map.stride)
+                .u32(map.offset)
+                .u32(used),
+            groups: Groups([(map.rows as u32).div_ceil(per_group), pairs as u32, 1]),
+            reads,
+            writes: vec![out.floats(0, pairs * stride)],
+        });
+    }
+
+    /// A mixture of experts on many rows of tiles, with matrix units. The
+    /// pairs of a row and an expert are sorted by expert, so that each
+    /// expert's weights are unpacked once for all of its rows. It adds to the
+    /// rows of the hidden state.
+    fn experts_many(
+        &mut self,
+        layer: &DeviceLayer,
+        w: &DeviceExperts,
+        input: Span,
+        rows: Range<usize>,
+    ) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let config = &model.config;
+        let routing = config.routing.expect("a model with experts has routing");
+        let d = padded(config.n_embd);
+        let count = rows.len();
+        // The router reads the rows as floats, which choose the experts as
+        // the CPU's do.
+        let routed = match &layer.ffn_norm {
+            Some(norm) => {
+                let routed = scratch.routed.floats(0, count * d);
+                self.norm(norm, rows.clone(), routed, d);
+                routed
+            }
+            None => scratch.x.floats(rows.start * d, count * d),
+        };
+        // A network that every row goes through comes first, since the
+        // experts use the same buffers after it.
+        let mut shared = None;
+        if let Some((dense, gate)) = &w.shared {
+            let out = scratch.shared_out.floats(0, tiles(count, d));
+            let activation = layer.spec.activation.unwrap_or(config.activation);
+            self.dense_many(dense, activation, input, count, Some(out));
+            let gates = gate.map(|gate| {
+                let gates = scratch.shared_gates.floats(0, count);
+                let matrix = model.weights.matrix(gate);
+                self.multiply(matrix, Input::Plain(routed), Output::Write(gates), count, 1);
+                gates
+            });
+            shared = Some((out, true, gates));
+        }
+        let (ids, weights) = self.route(w, routed, count, None);
+        // Nothing reads the rows as they were after the router.
+        self.keep_normalized(layer.ffn_norm.as_ref(), rows.clone());
+
+        // The pairs, sorted by expert, and their rows in that order.
+        let pairs = count * w.used;
+        let tile = expert_tile(pairs, w.count);
+        let slots = expert_slots(pairs, w.count, tile);
+        let order = scratch.order.floats(0, slots);
+        let slot_of = scratch.slot_of.floats(0, pairs);
+        let tile_expert = scratch.tile_expert.floats(0, slots / tile);
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Sort,
+            constants: [0; CONSTANTS],
+            push: Push::new()
+                .span(&ids)
+                .span(&order)
+                .span(&slot_of)
+                .span(&tile_expert)
+                .u32(pairs)
+                .u32(w.count)
+                .u32(tile)
+                .u32(slots / tile),
+            groups: Groups([1, 1, 1]),
+            reads: vec![ids],
+            writes: vec![order, slot_of, tile_expert],
+        });
+        let sorted = scratch.sorted.floats(0, slots * d / 2);
+        let mut constants = [0; CONSTANTS];
+        constants[1] = routing.weigh_inputs.into();
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Gather,
+            constants,
+            push: Push::new()
+                .span(&input)
+                .span(&sorted)
+                .span(&order)
+                .span(&weights)
+                .u32(d / 4)
+                .u32(d)
+                .u32(w.used),
+            groups: Groups([(d as u32 / 4).div_ceil(128), slots as u32, 1]),
+            reads: vec![input, order, weights],
+            writes: vec![sorted],
+        });
+
+        // The experts.
+        let n_ff = padded(w.up.rows);
+        let (gate, up) = (
+            scratch.gate.floats(0, slots * n_ff / 2),
+            scratch.up.floats(0, slots * n_ff / 2),
+        );
+        let bias = |which: usize| w.biases.map(|biases| biases[which]);
+        let sorting = (slots, tile);
+        let up = match w.gate {
+            Some(map) => {
+                self.expert_tiles(&map, bias(0), (sorted, gate), sorting, n_ff);
+                self.expert_tiles(&w.up, bias(1), (sorted, up), sorting, n_ff);
+                Some(up)
+            }
+            None => {
+                self.expert_tiles(&w.up, bias(1), (sorted, gate), sorting, n_ff);
+                None
+            }
+        };
+        let activation = layer.spec.expert_activation.unwrap_or(config.activation);
+        let act = scratch.act.floats(0, slots * n_ff / 2);
+        self.gate(gate, up, None, act, activation, (slots, n_ff, true));
+        let out = scratch.expert_out.floats(0, slots * d / 2);
+        self.expert_tiles(&w.down, bias(2), (act, out), sorting, d);
+        self.mix(
+            layer,
+            w,
+            (out, true),
+            (slot_of, weights),
+            shared,
+            (rows, false),
+        );
+    }
+
+    /// One projection of the expert of each slot, for `slots` slots of
+    /// sorted pairs as tiles, `tile` to a tile, with matrix units. The
+    /// results are tiles of rows `width` wide.
+    fn expert_tiles(
+        &mut self,
+        map: &ExpertMap,
+        bias: Option<Loaded>,
+        (x, y): (Span, Span),
+        (slots, tile): (usize, usize),
+        width: usize,
+    ) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let matrix = model.weights.matrix(map.matrix);
+        let x_width = padded(matrix.cols);
+        let groups = matrix.cols.div_ceil(32);
+        let tile_expert = scratch.tile_expert.floats(0, slots / tile);
+        // One subgroup takes all of a tile's 64 rows, for all of its vectors.
+        let constants = [
+            self.subgroup,
+            matrix.format as u32,
+            64,
+            tile as u32,
+            1,
+            4,
+            (tile / 16) as u32,
+        ];
+        let y = y.floats(0, slots * width / 2);
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::MatMul,
+            constants,
+            push: Push::new()
+                .span(&matrix.span)
+                .span(&x)
+                .span(&y)
+                .u32(map.rows)
+                .u32(groups)
+                .u32(matrix.stride())
+                .u32(slots)
+                .u32(x_width)
+                .u32(width)
+                .u32(groups)
+                .u32(0)
+                .span(&tile_expert)
+                .u32(map.stride)
+                .u32(map.offset),
+            groups: Groups([map.rows.div_ceil(64) as u32, (slots / tile) as u32, 1]),
+            reads: vec![x.floats(0, slots * x_width / 2), tile_expert],
+            writes: vec![y],
+        });
+        if let Some(bias) = bias {
+            let bias = model.weights.span(bias);
+            let mut constants = [0; CONSTANTS];
+            constants[1] = 1;
+            self.program.dispatch(Dispatch {
+                kernel: Kernel::Bias,
+                constants,
+                push: Push::new()
+                    .span(&y)
+                    .span(&bias)
+                    .u32(map.rows.div_ceil(4))
+                    .u32(width / 4)
+                    .span(&tile_expert)
+                    .u32(tile),
+                groups: Groups([(map.rows as u32).div_ceil(4 * 128), slots as u32, 1]),
+                reads: vec![tile_expert],
+                writes: vec![y],
+            });
+        }
+    }
+
+    /// Adds what the experts of each row put out to the rows of the hidden
+    /// state, with what a network that every row goes through puts out.
+    /// The experts' outputs are rows of floats for each pair, or tiles in the
+    /// pairs' slots, which `slot_of` finds. The shared network's are rows or
+    /// tiles as well, with the logits of its gate if it has one.
+    fn mix(
+        &mut self,
+        layer: &DeviceLayer,
+        w: &DeviceExperts,
+        (outputs, tiled): (Span, bool),
+        (slot_of, weights): (Span, Span),
+        shared: Option<(Span, bool, Option<Span>)>,
+        (rows, few): (Range<usize>, bool),
+    ) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let config = &model.config;
+        let routing = config.routing.expect("a model with experts has routing");
+        let d = padded(config.n_embd);
+        let count = rows.len();
+        let x = scratch.x.floats(rows.start * d, count * d);
+        let next = self
+            .next_gains(layer, few)
+            .map(|gain| model.weights.span(gain));
+        // Only a few rows have a place for that.
+        let gained = match next {
+            Some(_) => scratch.gained.floats(rows.start * d, count * d),
+            None => x,
+        };
+        let post = layer.ffn_post_norm.map(|gain| model.weights.span(gain));
+        let mut parts = 0;
+        let mut set = |on: bool, part: u32| parts |= if on { part } else { 0 };
+        set(tiled, 1);
+        set(shared.is_some(), 2);
+        set(shared.is_some_and(|(_, _, gates)| gates.is_some()), 4);
+        set(shared.is_some_and(|(_, tiles, _)| tiles), 8);
+        set(post.is_some(), 16);
+        set(next.is_some(), 32);
+        set(routing.weigh_inputs, 64);
+        let mut constants = [0; CONSTANTS];
+        constants[1] = parts;
+        let (shared_out, shared_gates) = match shared {
+            Some((out, _, gates)) => (out, gates.unwrap_or(out)),
+            None => (x, x),
+        };
+        let mut reads = vec![x, outputs, weights];
+        if tiled {
+            reads.push(slot_of);
+        }
+        if shared.is_some() {
+            reads.extend([shared_out, shared_gates]);
+        }
+        let mut writes = vec![x];
+        if next.is_some() {
+            writes.push(gained);
+        }
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Mix,
+            constants,
+            push: Push::new()
+                .span(&x)
+                .span(&outputs)
+                .span(&slot_of)
+                .span(&weights)
+                .span(&shared_out)
+                .span(&shared_gates)
+                .span(&post.unwrap_or(x))
+                .span(&gained)
+                .span(&next.unwrap_or(x))
+                .u32(config.n_embd)
+                .u32(d / 4)
+                .u32(w.used)
+                .f32(config.residual_scale)
+                .f32(routing.shared_scale)
+                .f32(config.post_eps()),
+            groups: Groups([count as u32, 1, 1]),
             reads,
             writes,
         });
@@ -1456,7 +2339,7 @@ impl Recorder<'_> {
         let (model, scratch) = (self.model, *self.scratch);
         let config = &model.config;
         let spec = &layer.spec;
-        let w = &layer.attention;
+        let w = layer.attention();
         let weights = &model.weights;
         let gain =
             |norm: &Option<(Loaded, NormKind)>| norm.map_or(q, |(gain, _)| weights.span(gain));
@@ -1512,32 +2395,62 @@ impl DeviceModel {
             weights,
             ..
         } = self;
+        // The residuals of MiniMax-01 join the normalized rows, which are
+        // computed whole for that.
+        if config.norm_residual.is_some() {
+            return;
+        }
         let biased = |map: &Loaded| weights.matrix(*map).bias.is_some();
         for layer in layers {
             let apart = |norm: &Option<DeviceNorm>| match norm {
                 Some(DeviceNorm { gain, bias: None }) if !config.layer_norm => *gain,
                 _ => None,
             };
-            let w = &layer.attention;
-            let mut maps = vec![w.q];
-            maps.extend(w.gate);
-            if let Some((k, v)) = w.kv {
-                maps.push(k);
-                maps.extend(v);
+            // The other mixers, and a Mamba block beside attention, read
+            // their input normalized.
+            if let (DeviceMixer::Attention(w), None) = (&layer.mixer, &layer.beside) {
+                let mut maps = vec![w.q];
+                maps.extend(w.gate);
+                if let Some((k, v)) = w.kv {
+                    maps.push(k);
+                    maps.extend(v);
+                }
+                let norms = [w.q_norm, w.k_norm];
+                let wide = norms
+                    .iter()
+                    .flatten()
+                    .any(|(_, kind)| *kind == NormKind::Row);
+                // A network beside attention may read what attention does.
+                let shared = config.parallel && layer.ffn_norm.is_none();
+                if !wide && !shared && !maps.iter().any(biased) {
+                    layer.attn_apart = apart(&layer.attn_norm);
+                }
             }
-            let norms = [w.q_norm, w.k_norm];
-            let wide = norms
-                .iter()
-                .flatten()
-                .any(|(_, kind)| *kind == NormKind::Row);
-            // A network beside attention may read what attention does.
-            let shared = config.parallel && layer.ffn_norm.is_none();
-            if !wide && !shared && !maps.iter().any(biased) {
-                layer.attn_apart = apart(&layer.attn_norm);
-            }
-            let mut maps = vec![layer.ffn.up];
-            maps.extend(layer.ffn.gate);
-            if !config.parallel && !maps.iter().any(biased) {
+            let Some(ffn) = &layer.ffn else {
+                continue;
+            };
+            let mut maps = Vec::new();
+            let plain = |dense: &DeviceDense| [Some(dense.up), dense.gate];
+            let fits = match ffn {
+                DeviceFfn::Dense(dense) => {
+                    maps.extend(plain(dense).into_iter().flatten());
+                    true
+                }
+                // The scales go to the router's scores and to the activation
+                // of each expert, and of a shared network. Biases, weights
+                // that multiply what the experts read, and a shared gate would
+                // need them elsewhere.
+                DeviceFfn::Experts(w) => {
+                    maps.push(w.router);
+                    if let Some((dense, _)) = &w.shared {
+                        maps.extend(plain(dense).into_iter().flatten());
+                    }
+                    let routing = config.routing.is_some_and(|routing| !routing.weigh_inputs);
+                    let gated = w.shared.as_ref().is_some_and(|(_, gate)| gate.is_some());
+                    routing && w.biases.is_none() && !gated
+                }
+            };
+            if fits && !config.parallel && !maps.iter().any(biased) {
                 layer.ffn_apart = apart(&layer.ffn_norm);
             }
         }
@@ -1546,7 +2459,7 @@ impl DeviceModel {
     /// The gains that the hidden state of a few rows is multiplied by before
     /// the first layer.
     pub fn first_gain(&self) -> Option<Loaded> {
-        self.layers.first()?.attn_apart
+        self.layers.first()?.first_apart()
     }
 }
 

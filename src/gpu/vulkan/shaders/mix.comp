@@ -1,0 +1,108 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// Adds what the experts of each row put out to the row's hidden state, as
+// `experts` in `forward.rs` does:
+//
+//     h = shared gate * shared expert + sum of weight * expert
+//     h *= shared scale, where there is a shared expert
+//     x += factor * [rms norm] h
+//
+// A workgroup takes one row. What the experts put out is a row of floats for
+// each pair, or tiles in the pairs' slots. Where the next norm's gains apply
+// on the way, the hidden state is stored times those as well.
+
+layout(local_size_x = 128) in;
+// 1: the experts' outputs are tiles. 2: there is a shared expert. 4: it has a
+// gate. 8: its output is tiles. 16: the sum is normalized first. 32: the
+// result is stored times the next norm's gains as well. 64: the weights
+// multiplied what the experts read, so their outputs are added as they are.
+layout(constant_id = 1) const uint PARTS = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict buffer VecsOut {
+    vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    VecsOut x;
+    Vecs outputs;
+    Words slot_of;
+    Floats weights;
+    Vecs shared_out;
+    Floats shared_gates;
+    Vecs post;
+    VecsOut gained;
+    Vecs next;
+    uint width;
+    // Groups of four elements from one row to the next.
+    uint stride;
+    uint used;
+    float factor;
+    float shared_scale;
+    float eps;
+};
+
+// Group `i` of four elements of what pair `p` put out.
+vec4 put_out(uint p, uint i) {
+    if ((PARTS & 1) != 0) {
+        uint slot = slot_of.at[p];
+        return 16.0 * halves4(Pairs(outputs).at[tile_of_four(slot, i, 4 * stride)]);
+    }
+    return outputs.at[p * stride + i];
+}
+
+// Group `i` of the row's sum.
+vec4 mixed(uint row, float gate, uint i) {
+    vec4 sum = vec4(0.0);
+    if ((PARTS & 2) != 0) {
+        vec4 shared_value = (PARTS & 8) != 0
+            ? 16.0 * halves4(Pairs(shared_out).at[tile_of_four(row, i, 4 * stride)])
+            : shared_out.at[row * stride + i];
+        sum = gate * shared_value;
+    }
+    for (uint j = 0; j < used; j++) {
+        uint p = row * used + j;
+        float weight = (PARTS & 64) != 0 ? 1.0 : weights.at[p];
+        sum += weight * put_out(p, i);
+    }
+    if ((PARTS & 2) != 0) {
+        sum *= shared_scale;
+    }
+    return sum;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint count = (width + 3) / 4;
+    float gate = 1.0;
+    if ((PARTS & 4) != 0) {
+        gate = 1.0 / (1.0 + exp(-shared_gates.at[row]));
+    }
+    float scale = 1.0;
+    if ((PARTS & 16) != 0) {
+        float sum = 0.0;
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 value = mixed(row, gate, i);
+            sum += dot(value, value);
+        }
+        scale = inversesqrt(workgroup_add(sum) / float(width) + eps);
+    }
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 value = mixed(row, gate, i);
+        if ((PARTS & 16) != 0) {
+            value *= scale * post.at[i];
+        }
+        uint at = row * stride + i;
+        vec4 sum = x.at[at] + factor * value;
+        x.at[at] = sum;
+        if ((PARTS & 32) != 0) {
+            gained.at[at] = sum * next.at[i];
+        }
+    }
+}

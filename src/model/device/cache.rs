@@ -5,10 +5,14 @@
 //! back equally far. Shaders find the pages through a table of addresses, so
 //! a page stays where it is when the cache grows, and conversations that
 //! begin with the same tokens can share pages.
+//!
+//! The states of the convolutions and recurrent blocks are kept beside it
+//! (`states.rs`).
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::states::{StateLayout, States};
 use crate::error::Result;
 use crate::gpu::Backend;
 use crate::gpu::program::{Place, Program, Span};
@@ -88,10 +92,17 @@ pub struct DeviceCache {
     table: Option<Span>,
     /// Pages the table has room for.
     stride: usize,
+    /// What the convolutions and recurrent blocks keep.
+    states: States,
 }
 
 impl DeviceCache {
-    pub fn new(device: &SharedDevice, n_layer: usize, shapes: &[LayerShape]) -> DeviceCache {
+    pub fn new(
+        device: &SharedDevice,
+        n_layer: usize,
+        shapes: &[LayerShape],
+        layout: &Arc<StateLayout>,
+    ) -> DeviceCache {
         let mut groups: Vec<Group> = Vec::new();
         for shape in shapes {
             let index = match groups.iter().position(|group| group.window == shape.window) {
@@ -116,13 +127,51 @@ impl DeviceCache {
             n_layer,
             table: None,
             stride: 0,
+            states: States::new(device, layout),
         }
     }
 
     /// Bytes of device memory held.
     pub fn bytes(&self) -> u64 {
         let pages = |group: &Group| group.page_bytes * group.pages.iter().flatten().count() as u64;
-        self.groups.iter().map(pages).sum()
+        self.groups.iter().map(pages).sum::<u64>() + self.states.bytes()
+    }
+
+    /// Where the states of the convolutions and recurrent blocks start.
+    pub fn states(&self) -> u64 {
+        self.states.address()
+    }
+
+    /// Saves a copy of the recurrent states, as the CPU has just done.
+    pub fn save_states(&mut self) -> Result<()> {
+        self.states.save()
+    }
+
+    /// Keeps the first `kept` saved copies of the recurrent states, and
+    /// restores the last of them, or empties the states without any.
+    pub fn rewind_states(&mut self, kept: usize) -> Result<()> {
+        self.states.rewind(kept)
+    }
+
+    /// Writes the recurrent states, or saved copy `copy`, as the CPU's are
+    /// written.
+    pub fn save_recurrent(&self, copy: Option<usize>, out: &mut Writer<'_>) -> Result<()> {
+        self.states.write_recurrent(copy, out)
+    }
+
+    /// Reads what [`save_recurrent`](Self::save_recurrent) wrote.
+    pub fn restore_recurrent(&mut self, copy: Option<usize>, input: &mut Reader<'_>) -> Result<()> {
+        self.states.read_recurrent(copy, input)
+    }
+
+    /// Writes the rings of the short convolutions.
+    pub fn save_rings(&self, out: &mut Writer<'_>) -> Result<()> {
+        self.states.write_rings(out)
+    }
+
+    /// Reads what [`save_rings`](Self::save_rings) wrote.
+    pub fn restore_rings(&mut self, input: &mut Reader<'_>) -> Result<()> {
+        self.states.read_rings(input)
     }
 
     /// Where the table is, and the pages it has room for.
@@ -133,6 +182,7 @@ impl DeviceCache {
     /// Makes room for positions `0..end`, of which those from `start` on are
     /// about to be written.
     pub fn reserve(&mut self, start: usize, end: usize) -> Result<()> {
+        self.states.reserve()?;
         let pages = end.div_ceil(CHUNK_POSITIONS);
         let mut changed = self.grow_table(pages)?;
         let first = start / CHUNK_POSITIONS;
@@ -334,12 +384,15 @@ impl DeviceCache {
             page_bytes: group.page_bytes,
             pages: group.pages[..pages.min(group.pages.len())].to_vec(),
         });
+        // Models with states do not share the start of a context.
+        let layout = Arc::new(StateLayout::default());
         DeviceCache {
             device: Arc::clone(&self.device),
             groups: groups.collect(),
             n_layer: self.n_layer,
             table: None,
             stride: 0,
+            states: States::new(&self.device, &layout),
         }
     }
 }

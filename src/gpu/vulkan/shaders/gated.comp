@@ -1,0 +1,110 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "states.glsl"
+
+// What comes between a recurrent block's scan and its output projection: a
+// gate on every element, and RMS norms of groups of elements.
+//
+//     Mamba:      out = norm(y * silu(z))      Mamba 2 normalizes groups of channels
+//     delta nets: out = norm(y) * silu(z)      norms of each head, or a sigmoid gate
+//
+// A workgroup makes one row, a group of four elements in each invocation.
+
+layout(local_size_x = 128) in;
+// 1: the gate comes before the norm, as in Mamba. 2: after it.
+layout(constant_id = 1) const uint ORDER = 1;
+// There is a norm.
+layout(constant_id = 2) const uint NORMED = 1;
+// The gate is a sigmoid, not a SiLU.
+layout(constant_id = 3) const uint SIGMOID = 0;
+// 1: the gates are tiles. 2: the result is tiles.
+layout(constant_id = 4) const uint TILED = 0;
+
+const bool TILED_IN = (TILED & 1) != 0;
+const bool TILED_OUT = (TILED & 2) != 0;
+
+layout(push_constant, scalar) uniform Push {
+    // The scan's output, rows of `width`.
+    Vecs y;
+    // The gates, in rows of projections.
+    Floats z;
+    // The norm's gains: `group` of them, the same for every group, or one
+    // for each element when `own_gains` is set.
+    Floats gain;
+    Output result;
+    uint width;
+    uint group;
+    uint own_gains;
+    uint z_stride;
+    uint z_column;
+    // Channels of a head of PLaMo 2's Mamba blocks, whose projection has a
+    // gate and a signal for each head in turn. Zero for others.
+    uint takes_turns;
+    uint out_stride;
+    // The first row of the scan's output that is wanted.
+    uint first_row;
+    float eps;
+};
+
+// The gate of element `c` of row `row`.
+float gate(uint row, uint c) {
+    uint column = z_column + c;
+    if (takes_turns > 0) {
+        column = z_column + (c / takes_turns) * 2 * takes_turns + c % takes_turns;
+    }
+    float value = projected(z, TILED_IN, row, column, z_stride);
+    return SIGMOID != 0 ? sigmoid(value) : silu(value);
+}
+
+vec4 gates(uint row, uint i) {
+    vec4 values;
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        values[e] = gate(row, 4 * i + e);
+    }
+    return values;
+}
+
+void main() {
+    uint row = first_row + gl_WorkGroupID.x;
+    uint out_row = gl_WorkGroupID.x;
+    uint quads = group / 4;
+    for (uint first = 0; first < width; first += group) {
+        // What the norm scales the group by.
+        float scale = 1.0;
+        if (NORMED != 0) {
+            float sum = 0.0;
+            for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
+                uint quad = first / 4 + i;
+                vec4 value = y.at[row * (width / 4) + quad];
+                if (ORDER == 1) {
+                    value *= gates(row, quad);
+                }
+                sum += dot(value, value);
+            }
+            scale = inversesqrt(workgroup_add(sum) / float(group) + eps);
+        }
+        for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
+            uint quad = first / 4 + i;
+            vec4 value = y.at[row * (width / 4) + quad];
+            if (ORDER == 1) {
+                value *= gates(row, quad);
+            }
+            if (NORMED != 0) {
+                uint at = own_gains != 0 ? quad : i;
+                vec4 g = vec4(gain.at[4 * at], gain.at[4 * at + 1], gain.at[4 * at + 2],
+                              gain.at[4 * at + 3]);
+                value *= scale * g;
+            }
+            if (ORDER == 2) {
+                value *= gates(row, quad);
+            }
+            put4(result, TILED_OUT, out_row, quad, out_stride, value);
+        }
+    }
+    // The padding of the row, which a product reads.
+    for (uint quad = width / 4 + gl_LocalInvocationIndex; quad < out_stride / 4; quad += 128) {
+        put4(result, TILED_OUT, out_row, quad, out_stride, vec4(0.0));
+    }
+}

@@ -7,7 +7,9 @@
 //! | `device/load.rs`    | Weights in device memory.                       |
 //! | `device/bind.rs`    | The weights of layers, by what they are for.    |
 //! | `device/cache.rs`   | The key/value cache there.                      |
+//! | `device/states.rs`  | The states of recurrent blocks there.           |
 //! | `device/record.rs`  | The layers as programs.                         |
+//! | `device/mixers.rs`  | Convolutions and recurrent blocks as programs.  |
 //! | `device/runner.rs`  | Some layers on one GPU, and how they are run.   |
 //!
 //! The last layers of a model can run on one GPU or on several, one after
@@ -17,9 +19,11 @@
 mod bind;
 mod cache;
 mod load;
+mod mixers;
 mod plan;
 mod record;
 mod runner;
+mod states;
 mod support;
 
 use std::ops::Range;

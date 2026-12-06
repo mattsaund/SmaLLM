@@ -1,0 +1,88 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Sorts the pairs of a row and an expert by expert, for the matrix units.
+// One workgroup sorts them all.
+//
+// Each expert's pairs get slots one after another, padded to whole tiles of
+// vectors, so that a tile is the rows of one expert. The results say which
+// pair is in each slot, which slot each pair is in, and which expert each
+// tile is for. Slots and tiles that hold nothing say so.
+//
+// Within an expert, pairs take slots in whatever order they come. That
+// changes nothing: each slot's products are computed on their own, and what
+// mixes them finds them by pair.
+
+layout(local_size_x = 256) in;
+
+// The most experts a layer has.
+const uint MOST = 1024;
+const uint NONE = 0xFFFFFFFFu;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer WordsOut {
+    uint at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Words ids;
+    WordsOut order;
+    WordsOut slot_of;
+    WordsOut tile_expert;
+    uint pairs;
+    uint count;
+    // Vectors in a tile, and tiles that the table has room for.
+    uint tile;
+    uint tiles;
+};
+
+shared uint counts[MOST];
+shared uint starts[MOST];
+shared uint used_tiles;
+
+void main() {
+    uint invocation = gl_LocalInvocationIndex;
+    uint size = gl_WorkGroupSize.x;
+    for (uint e = invocation; e < count; e += size) {
+        counts[e] = 0;
+    }
+    barrier();
+    for (uint p = invocation; p < pairs; p += size) {
+        atomicAdd(counts[ids.at[p]], 1);
+    }
+    barrier();
+    if (invocation == 0) {
+        uint running = 0;
+        for (uint e = 0; e < count; e++) {
+            starts[e] = running;
+            running += (counts[e] + tile - 1) / tile * tile;
+        }
+        used_tiles = running / tile;
+    }
+    barrier();
+    for (uint e = invocation; e < count; e += size) {
+        uint first = starts[e] / tile;
+        uint tiles_of = (counts[e] + tile - 1) / tile;
+        for (uint k = 0; k < tiles_of; k++) {
+            tile_expert.at[first + k] = e;
+        }
+    }
+    for (uint k = used_tiles + invocation; k < tiles; k += size) {
+        tile_expert.at[k] = NONE;
+    }
+    for (uint s = invocation; s < tiles * tile; s += size) {
+        order.at[s] = NONE;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint e = invocation; e < count; e += size) {
+        counts[e] = 0;
+    }
+    barrier();
+    for (uint p = invocation; p < pairs; p += size) {
+        uint expert = ids.at[p];
+        uint slot = starts[expert] + atomicAdd(counts[expert], 1);
+        order.at[slot] = p;
+        slot_of.at[p] = slot;
+    }
+}

@@ -2,10 +2,13 @@
 //!
 //! They run on the device that `SMALLM_TEST_GPU` numbers.
 
+mod hybrids;
+
 use std::sync::Arc;
 
 use crate::gpu::{self, DeviceChoice, DeviceInfo};
 use crate::kernels;
+use crate::model::tests::unusual;
 use crate::model::{CacheType, Input, Model, Session, SessionConfig};
 use crate::tensor::TensorType;
 use crate::testing::{Rng, TinyModel};
@@ -34,8 +37,27 @@ fn session(model: &Arc<Model>, batch: usize, device: Option<DeviceInfo>) -> Sess
     Session::new(Arc::clone(model), config).expect("a session")
 }
 
+/// A small model to test: one that `testing.rs` writes, or one of the
+/// models with parts of their own that `model/tests/unusual.rs` writes.
+enum Tiny {
+    Model(Box<TinyModel>),
+    Unusual(&'static str, TensorType),
+}
+
+impl Tiny {
+    fn build(&self) -> Vec<u8> {
+        match self {
+            Tiny::Model(tiny) => tiny.build(),
+            Tiny::Unusual(name, ty) => unusual::file(name, *ty).expect("a model of unusual.rs"),
+        }
+    }
+}
+
+/// The models with parts of their own that run on GPUs.
+const UNUSUAL: [&str; 2] = ["plamo2", "minimax-01"];
+
 /// Small models of every architecture, in variants.
-fn models() -> Vec<(String, TinyModel)> {
+fn models() -> Vec<(String, Tiny)> {
     let mut models = Vec::new();
     let archs = [
         "llama",
@@ -77,25 +99,75 @@ fn models() -> Vec<(String, TinyModel)> {
         "lfm2moe",
         "bitnet",
         "qwen35",
+        "qwen35moe",
+        "qwen3next",
+        "granitehybrid",
+        "falcon-h1",
+        "nemotron_h",
+        "mamba2",
+        "mamba",
+        "jamba",
     ];
     for arch in archs {
         let plain = TinyModel::new(arch, TensorType::F32);
         let mut windowed = plain.clone();
         windowed.window = 20;
-        models.push((arch.to_string(), plain.clone()));
-        models.push((format!("{arch} with windows"), windowed));
-        for ty in [TensorType::Q8_0, TensorType::Q4K] {
+        models.push((arch.to_string(), Tiny::Model(Box::new(plain.clone()))));
+        models.push((
+            format!("{arch} with windows"),
+            Tiny::Model(Box::new(windowed)),
+        ));
+        for ty in [TensorType::Q8_0, TensorType::Q4K, TensorType::Mxfp4] {
             // Random weights of this format are so large that projections of
             // a hidden state without a norm leave what half floats can hold.
-            if ty == TensorType::Q4K && matches!(arch, "olmo2" | "exaone4") {
+            // So do the products of three projections in LFM's convolutions,
+            // which stay below a thousand in the released models, and the
+            // gated outputs of Mamba 1's scans, which reach 4e7 here and stay
+            // below 250 in Mamba 370M.
+            let large = matches!(
+                arch,
+                "olmo2" | "exaone4" | "lfm2" | "lfm3" | "lfm2moe" | "mamba" | "jamba"
+            );
+            if ty == TensorType::Q4K && large {
                 continue;
             }
-            models.push((format!("{arch} {ty:?}"), TinyModel::new(arch, ty)));
+            // MXFP4 is found in experts, and in a few plain models.
+            let experts = [
+                "llama4",
+                "qwen2moe",
+                "qwen3moe",
+                "granitemoe",
+                "olmoe",
+                "gpt-oss",
+            ];
+            if ty == TensorType::Mxfp4 && arch != "llama" && !experts.contains(&arch) {
+                continue;
+            }
+            let tiny = TinyModel::new(arch, ty);
+            models.push((format!("{arch} {ty:?}"), Tiny::Model(Box::new(tiny))));
         }
         for head in [16, 32, 48, 64, 96, 128, 256] {
             let mut heads = plain.clone();
             heads.key_length = head;
-            models.push((format!("{arch} with heads of {head}"), heads));
+            models.push((
+                format!("{arch} with heads of {head}"),
+                Tiny::Model(Box::new(heads)),
+            ));
+        }
+    }
+    // Falcon Mamba: Mamba 1 blocks whose time steps, B and C have norms
+    // without gains.
+    for ty in [TensorType::F32, TensorType::Q8_0] {
+        let mut falcon = TinyModel::new("mamba", ty);
+        falcon.ssm_norms = true;
+        models.push((
+            format!("falcon mamba {ty:?}"),
+            Tiny::Model(Box::new(falcon)),
+        ));
+    }
+    for name in UNUSUAL {
+        for ty in [TensorType::F32, TensorType::Q8_0] {
+            models.push((format!("{name} {ty:?}"), Tiny::Unusual(name, ty)));
         }
     }
     models
@@ -415,10 +487,21 @@ fn the_gpu_computes_what_the_cpu_does() {
             device: DeviceChoice::Devices(vec![info.clone()]),
             ..Default::default()
         };
-        if let Err(error) = Session::new(Arc::clone(&model), config) {
-            println!("{name:32} {error}");
-            continue;
-        }
+        // Layers that the GPU does not know stay on the CPU, which is said.
+        let first = match Session::new(Arc::clone(&model), config) {
+            Ok(session) => session
+                .places()
+                .first()
+                .map_or(0, |(_, layers)| layers.start),
+            Err(error) => {
+                println!("{name:32} {error}");
+                continue;
+            }
+        };
+        let some = match first {
+            0 => String::new(),
+            first => format!(" from layer {first} on"),
+        };
         let mut cpu = session(&model, 64, None);
         let mut errors = Vec::new();
         // One token at a time, a few, and many.
@@ -434,7 +517,7 @@ fn the_gpu_computes_what_the_cpu_does() {
             }
             errors.push(difference(cpu.logits(), on_gpu.logits()));
         }
-        println!("{name:32} {errors:.5?}");
+        println!("{name:32} {errors:.5?}{some}");
         if errors.iter().any(|error| *error > 0.02) {
             bad.push(name);
         }

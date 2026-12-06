@@ -1,0 +1,152 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Chooses the experts of each row from its router's scores, as `choose` in
+// `forward.rs` does. A workgroup takes one row, and it is one subgroup.
+//
+// The scores become weights, the best `used` of them are chosen (after the
+// choice bias, which does not change the weights), and the weights of those
+// are softmaxed, normalized or scaled as the model says. Of equal scores,
+// the expert with the lower number wins, as on the CPU.
+//
+// A token waits for this step, so it is kept short: each invocation keeps
+// the experts whose number is its own modulo the subgroup's size, and every
+// sum and maximum is the subgroup's, without a barrier.
+
+layout(local_size_x_id = 0) in;
+// 0: a softmax over every score. 1: a sigmoid of each. 2: a softmax over the
+// chosen scores only. 3: the square root of each score's softplus.
+layout(constant_id = 1) const uint GATING = 0;
+// 1: the weights are divided by their sum. 2: there is a choice bias. 4: the
+// router read rows that are still to be scaled by their norm, which multiplies
+// the scores.
+layout(constant_id = 2) const uint FLAGS = 0;
+
+// The most experts a layer has, and the most that a row goes through.
+const uint MOST = 1024;
+const uint MOST_USED = 16;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer WordsOut {
+    uint at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Floats scores;
+    Floats bias;
+    WordsOut ids;
+    Output weights;
+    // What each row's norm scales it by.
+    Floats norms;
+    uint count;
+    uint used;
+    // Floats from one row's scores to the next.
+    uint stride;
+    // Added to the sum of the weights, or zero for a floor under it.
+    float sum_eps;
+    float scale;
+};
+
+// Each expert's weight, and what it is chosen by. An invocation only reads
+// and writes its own experts', until all of them are written.
+shared float weighed[MOST];
+shared float keys[MOST];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint size = gl_SubgroupSize;
+    float norm = (FLAGS & 4) != 0 ? norms.at[row] : 1.0;
+    float top = -1.0 / 0.0;
+    for (uint e = lane; e < count; e += size) {
+        float score = scores.at[row * stride + e] * norm;
+        weighed[e] = score;
+        top = max(top, score);
+    }
+    if (GATING == 0) {
+        top = subgroupMax(top);
+        float sum = 0.0;
+        for (uint e = lane; e < count; e += size) {
+            float odds = exp(weighed[e] - top);
+            weighed[e] = odds;
+            sum += odds;
+        }
+        sum = subgroupAdd(sum);
+        for (uint e = lane; e < count; e += size) {
+            weighed[e] /= sum;
+        }
+    } else if (GATING == 1) {
+        for (uint e = lane; e < count; e += size) {
+            weighed[e] = 1.0 / (1.0 + exp(-weighed[e]));
+        }
+    } else if (GATING == 3) {
+        for (uint e = lane; e < count; e += size) {
+            float score = weighed[e];
+            float softplus = score > 20.0 ? score : log(1.0 + exp(score));
+            weighed[e] = sqrt(softplus);
+        }
+    }
+    for (uint e = lane; e < count; e += size) {
+        keys[e] = weighed[e] + ((FLAGS & 2) != 0 ? bias.at[e] : 0.0);
+    }
+
+    // The best key that is left, then the lowest expert that has it. Each
+    // invocation looks at its experts in order, so a later equal one does not
+    // replace an earlier one. The invocation of the chosen expert takes it
+    // out of the running.
+    float chosen[MOST_USED];
+    uint experts[MOST_USED];
+    for (uint j = 0; j < used; j++) {
+        float best = -1.0 / 0.0;
+        uint which = MOST;
+        for (uint e = lane; e < count; e += size) {
+            if (keys[e] > best) {
+                best = keys[e];
+                which = e;
+            }
+        }
+        float most = subgroupMax(best);
+        uint expert = subgroupMin(which < MOST && best == most ? which : MOST);
+        bool none = expert >= MOST;
+        expert = none ? 0 : expert;
+        bool mine = expert % size == lane;
+        // Fewer experts than are used: the rest weigh nothing.
+        chosen[j] = none ? 0.0 : subgroupMax(mine ? weighed[expert] : -1.0 / 0.0);
+        experts[j] = expert;
+        if (mine && !none) {
+            keys[expert] = -1.0 / 0.0;
+        }
+    }
+    if (lane != 0) {
+        return;
+    }
+    if (GATING == 2) {
+        float most = -1.0 / 0.0;
+        for (uint j = 0; j < used; j++) {
+            most = max(most, chosen[j]);
+        }
+        float sum = 0.0;
+        for (uint j = 0; j < used; j++) {
+            chosen[j] = exp(chosen[j] - most);
+            sum += chosen[j];
+        }
+        for (uint j = 0; j < used; j++) {
+            chosen[j] /= sum;
+        }
+    }
+    if ((FLAGS & 1) != 0) {
+        float sum = 0.0;
+        for (uint j = 0; j < used; j++) {
+            sum += chosen[j];
+        }
+        // The floor is llama.cpp's, so a row of tiny weights stays finite.
+        sum = sum_eps == 0.0 ? max(sum, 6.1035156e-5) : sum + sum_eps;
+        for (uint j = 0; j < used; j++) {
+            chosen[j] /= sum;
+        }
+    }
+    for (uint j = 0; j < used; j++) {
+        ids.at[row * used + j] = experts[j];
+        weights.at[row * used + j] = chosen[j] * scale;
+    }
+}

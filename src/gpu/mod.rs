@@ -122,6 +122,12 @@ pub(crate) trait Backend: Send {
     /// How many workgroups keep the device busy.
     fn at_once(&self) -> usize;
 
+    /// Bytes of shared memory that a workgroup may have.
+    fn shared_memory(&self) -> usize;
+
+    /// The device's cores, each of which runs a few workgroups at a time.
+    fn cores(&self) -> usize;
+
     /// Bytes that one allocation may have.
     fn max_allocation(&self) -> u64;
 

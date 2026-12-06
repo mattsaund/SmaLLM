@@ -1,0 +1,131 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "states.glsl"
+
+// The scan of Mamba blocks. The channels of Mamba 2's and PLaMo 2's form
+// heads, and the state of a head decays by one rate per token:
+//
+//     dt = softplus(time step + bias)          one per head
+//     s  = s * exp(dt * a) + dt * x * B        a row of `STATE` floats per channel
+//     y  = s . C + d * x
+//
+// In Mamba 1 every channel is a head of its own, and each element of its
+// state decays at a rate of its own, `exp(dt * a[element])`. Its state is
+// kept element by element, as `forward/mamba.rs` keeps it.
+//
+// Mamba 2's B and C are in the convolved signal, a pair for each group of
+// heads. Those of Mamba 1 and PLaMo 2 come from a projection of their own,
+// the same for all heads.
+//
+// The scan is sequential over a conversation's rows and parallel over its
+// channels. A subgroup takes one channel, whose row of the state stays in
+// its registers through the rows, a few floats in each invocation. The sums
+// of a row are a subgroup's, so no step waits for another subgroup.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint SUBGROUP = 32;
+// Floats of state per channel, and channels of a head.
+layout(constant_id = 1) const uint STATE = 128;
+layout(constant_id = 2) const uint HEAD_DIM = 64;
+// 1: the time steps are tiles. 2: so are B and C. 4: each element of the
+// state decays at its own rate (Mamba 1).
+layout(constant_id = 3) const uint LAYOUT = 0;
+// The time steps still need their bias.
+layout(constant_id = 4) const uint BIASED = 1;
+
+const bool TILED_STEPS = (LAYOUT & 1) != 0;
+const bool TILED_BC = (LAYOUT & 2) != 0;
+const bool PER_ELEMENT = (LAYOUT & 4) != 0;
+const uint PER_LANE = (STATE + SUBGROUP - 1) / SUBGROUP;
+
+layout(push_constant, scalar) uniform Push {
+    // The convolved signal of every row: `inner` channels of x first.
+    Floats signal;
+    // Each head's time steps, and their biases.
+    Floats steps;
+    Floats step_bias;
+    // B and C of every row: the first group's B at `b_column`, its C at
+    // `c_column`, and the next group's `group_stride` further.
+    Floats bc;
+    // The decay rates: one for each head, or in Mamba 1 one for each element
+    // of each channel's state, element by element.
+    Floats a;
+    Floats d;
+    Output y;
+    Parts parts;
+    uint signal_stride;
+    uint step_stride;
+    uint step_column;
+    uint bc_stride;
+    uint b_column;
+    uint c_column;
+    uint group_stride;
+    uint inner;
+    uint heads_per_group;
+    // Where the scan's part of the block's state starts among the
+    // conversation's, in floats.
+    uint state;
+};
+
+// Where element `n` of channel `channel`'s state is.
+uint element_at(uint channel, uint n) {
+    if (PER_ELEMENT) {
+        return state + n * inner + channel;
+    }
+    return state + channel * STATE + n;
+}
+
+void main() {
+    uint channel = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    Part part = parts.at[gl_WorkGroupID.y];
+    // A conversation's rows are scanned by the workgroups of its first row.
+    if (gl_WorkGroupID.y != part.first || channel >= inner) {
+        return;
+    }
+    uint head = channel / HEAD_DIM;
+    uint group = head / heads_per_group;
+    uint b_at = b_column + group * group_stride;
+    uint c_at = c_column + group * group_stride;
+    float s[PER_LANE];
+    // Mamba 1's rates of the elements in this invocation.
+    float rates[PER_LANE];
+    [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+        uint n = lane + j * SUBGROUP;
+        s[j] = n < STATE ? part.state.at[element_at(channel, n)] : 0.0;
+        rates[j] = PER_ELEMENT && n < STATE ? a.at[n * inner + channel] : 0.0;
+    }
+    float rate = PER_ELEMENT ? 0.0 : a.at[head];
+    float skip = d.at[head];
+    float bias = BIASED != 0 ? step_bias.at[head] : 0.0;
+    for (uint t = 0; t < part.count; t++) {
+        uint row = part.first + t;
+        float step = projected(steps, TILED_STEPS, row, step_column + head, step_stride);
+        float delta = softplus(step + bias);
+        float decay = exp(delta * rate);
+        float x = signal.at[row * signal_stride + channel];
+        float gain = x * delta;
+        float sum = 0.0;
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            uint n = lane + j * SUBGROUP;
+            if (n < STATE) {
+                float factor = PER_ELEMENT ? exp(delta * rates[j]) : decay;
+                float b = projected(bc, TILED_BC, row, b_at + n, bc_stride);
+                float c = projected(bc, TILED_BC, row, c_at + n, bc_stride);
+                s[j] = s[j] * factor + gain * b;
+                sum += s[j] * c;
+            }
+        }
+        sum = subgroupAdd(sum);
+        if (subgroupElect()) {
+            y.at[row * inner + channel] = sum + skip * x;
+        }
+    }
+    [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+        uint n = lane + j * SUBGROUP;
+        if (n < STATE) {
+            part.state.at[element_at(channel, n)] = s[j];
+        }
+    }
+}

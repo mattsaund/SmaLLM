@@ -32,8 +32,10 @@ layout(push_constant, scalar) uniform Push {
     VecsOut result;
     Floats scales;
     vec4 parameters;
-    // Groups of four elements in a row.
+    // Groups of four elements in a row, and rows that share a scale: the
+    // pairs of a row and its experts.
     uint count;
+    uint per_scale;
 };
 
 void main() {
@@ -41,7 +43,7 @@ void main() {
     if (at >= count) {
         return;
     }
-    float scale = SCALED != 0 ? scales.at[gl_WorkGroupID.y] : 1.0;
+    float scale = SCALED != 0 ? scales.at[gl_WorkGroupID.y / per_scale] : 1.0;
     if (TILED != 0) {
         at = tile_of_four(gl_WorkGroupID.y, at, 4 * count);
         vec4 g = 16.0 * halves4(Pairs(gate).at[at]);

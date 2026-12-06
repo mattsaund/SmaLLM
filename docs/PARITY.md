@@ -5,8 +5,10 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.7.0 (2026-12-01), against llama.cpp b12870 and Ollama
-0.40.18. The CPU tables below are 0.6.1's, against llama.cpp b12858. 0.7.0's CPU
+State as of SmaLLM 0.7.1 (2026-12-06), against llama.cpp b12870 and Ollama
+0.40.18. The GPU tables of mixtures of experts and hybrids are 0.7.1's, the
+other GPU tables 0.7.0's. The CPU tables below are 0.6.1's, against llama.cpp
+b12858. 0.7.0's CPU
 speed was compared with 0.6.1's on twelve models on the desktop and four on the
 board. It is the same within noise, except that Qwen3 0.6B's prompts are about 2
 percent slower on the desktop and Granite 3.1's 4 percent faster. Features of llama.cpp are counted from its source (see "Keeping this
@@ -24,7 +26,7 @@ generated after it. "Tuned" is llama.cpp with `OMP_WAIT_POLICY=active`,
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 1.51 to 2.75 MB (Linux x86-64 2.34, with GPUs 2.55, ARM64 1.86), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
+| Binary size | 1.54 to 2.90 MB (Linux x86-64 2.39, with GPUs 2.70, ARM64 1.89), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
 | A server's own memory, Llama 3.2 1B | 32 MB | 695 MB | 1,038 MB |
 | A server's own memory, gpt-oss-20b | 66 MB | 9,957 MB | 11,817 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.48 times as fast on average, 1.44 times tuned | SmaLLM is 1.52 times as fast |
@@ -159,6 +161,33 @@ slows loading.
 | Gemma 2 2B | **6,278** | 5,686 | 5,145 | 3,294 | 117 | **119** | 110 | 110 |
 | Phi-4-mini 3.8B | **4,272** | 3,623 | 3,448 | Not measured | **94.0** | 88.1 | 82.9 | Not measured |
 
+Mixtures of experts and hybrids on the RTX 5060 Ti, new in 0.7.1. Every engine
+generates after the 512-token prompt here, llama.cpp with `-d 512`, so its
+cache is as full as SmaLLM's. llama.cpp's Vulkan build runs Mamba 1 on the CPU.
+Ollama was not measured.
+
+| NVIDIA RTX 5060 Ti | Prompt: SmaLLM | CUDA | Vulkan | Generation: SmaLLM | CUDA | Vulkan |
+|---|---|---|---|---|---|---|
+| LFM2.5 350M | **73,442** | 46,470 | 38,442 | 720 | **757** | 599 |
+| LFM3 1.7B | **17,199** | 13,602 | 11,871 | 238 | **260** | 222 |
+| Granite 4.0 H 350M | **32,625** | 24,571 | 19,495 | 468 | **487** | 348 |
+| Granite 4.0 H 1B | **11,734** | 10,436 | 7,576 | 226 | **254** | 197 |
+| Falcon-H1 0.5B | **19,477** | 18,946 | 13,717 | 370 | **394** | 308 |
+| Mamba 2 130M (Q8_0) | 43,947 | **49,473** | 30,847 | **1,020** | 922 | 640 |
+| Mamba 370M (Q8_0) | **26,707** | 19,095 | 401 | **456** | 426 | 28.4 |
+| Qwen3.5 0.8B | **23,039** | 20,695 | 17,734 | 276 | **308** | 240 |
+| Granite 3.1 1B A400M (MoE) | **26,263** | 26,052 | 19,219 | 517 | **554** | 409 |
+| LFM2 8B A1B (MoE) | 8,718 | **10,183** | 7,227 | 276 | **311** | 253 |
+| gpt-oss-20b (MoE, MXFP4) | 3,586 | **5,704** | 2,954 | **122** | 120 | 110 |
+
+Prompts are ahead of CUDA on 8 of these 11 models and of the Vulkan build on
+all. Generation is 4 to 11 percent behind CUDA's on the hybrids with attention
+or convolutions and on two of the mixtures, since a recurrent block is more
+steps that wait for each other than attention is, and their norms are not taken
+apart yet. gpt-oss's prompts are behind because the experts' tiles are about 70
+percent full and CUDA multiplies 8-bit integers where the matrix units here
+multiply half floats ([DEVELOPMENT.md](DEVELOPMENT.md)).
+
 Apple M4 (MacBook Air, 24 GB), Metal in all three, Ollama's prompts 510 to 600
 tokens:
 
@@ -190,7 +219,7 @@ answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
 | ARM64 CPU | NEON, dot product | NEON, dot product, i8mm, SVE, KleidiAI | Yes (llama.cpp) |
 | ARMv7, RISC-V | Portable code | Vector kernels for RISC-V | No builds |
 | Low-bit formats (Q2_K, Q3_K, IQ1 to IQ3) | SIMD on x86 and ARM64 | SIMD on x86 and ARM64 | llama.cpp's |
-| GPU | Vulkan (tried on NVIDIA's cards only), Metal. Plain attention and feed-forward models, the rest on the CPU | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
+| GPU | Vulkan (tried on NVIDIA's cards only): plain models, mixtures of experts and hybrids. Metal: plain models. The rest on the CPU | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
 | NPU | None | Hexagon, OpenVINO, CANN | None |
 | Split across machines | No | Yes (RPC) | No |
 | CPU affinity option | Yes (`--cpus`, Linux and Android) | Yes | No |
@@ -250,7 +279,8 @@ answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
 on GPUs), size (a quarter of llama.cpp's CPU libraries, a tenth with its
 server), and prompts. Those are 1.4 to 1.5 times as fast on average on x86, and
 1.2 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead of the
-best llama.cpp build on 14 of 16 measurements, and of Ollama on all 12.
+best llama.cpp build on 14 of 16 measurements of plain models and on 8 of 11
+mixtures of experts and hybrids, and of Ollama on all 12 it was measured on.
 Generation is ahead of llama.cpp's release on 28 of 29 models and formats on x86
 and on 13 of 14 on ARM, and with four clients. On the M4 it is ahead on all
 four models, by 1 to 37 percent.
@@ -268,9 +298,10 @@ full-context handling.
 **Behind, ordered by how much each blocks users:**
 
 1. No image or audio input.
-2. Mixtures of experts, hybrids and other unusual models run on the CPU, also
-   where there is a GPU. Low-bit formats take more of a GPU's memory than their
-   files.
+2. Models that run on the CPU, also where there is a GPU: mixtures of experts
+   and hybrids with Apple's GPUs, and Gemma 3n and 4, RWKV, latent and sparse
+   attention, and encoders with any. Low-bit formats other than MXFP4 take more
+   of a GPU's memory than their files.
 3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried.
 4. Converting and quantizing models.
 5. Generation against the faster of Ollama and a tuned llama.cpp on x86, on
@@ -278,6 +309,9 @@ full-context handling.
    (7), Gemma 3 270M (5), gpt-oss (4), and Q3_K_M, IQ2_M and Gemma 4 (1 to 3).
 6. Q4_0 prompts on ARM (7 percent on two cores).
 7. The first answer after a start on a GPU (2.6 seconds against CUDA's 1.8).
+8. Generation with hybrids and mixtures of experts on NVIDIA's cards, 4 to 11
+   percent behind CUDA on 8 of 11 models, and the prompts of gpt-oss (37
+   percent), LFM2 8B A1B (14) and Mamba 2 130M (11).
 
 Images, audio, speech, NPUs, splitting models across machines, and the models
 that do not run on GPUs yet are next ([TODO.md](TODO.md)).

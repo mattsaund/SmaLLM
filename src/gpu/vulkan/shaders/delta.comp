@@ -1,0 +1,184 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "states.glsl"
+
+// Linear attention through a square matrix per head, which every token
+// decays and writes to: the gated delta nets of Qwen3-Next and Qwen3.5. A
+// token's query and key are scaled to unit length per head first:
+//
+//     decay = exp(rate * softplus(alpha + bias))
+//     S     = S * decay
+//     S     = S + beta * (v - S k) k^T           beta = sigmoid(its projection)
+//     y     = S q / sqrt(WIDTH)
+//
+// Lightning attention (MiniMax-01) is the same without the norms, beta and
+// the correction, with a fixed decay per head, and with no scale:
+//
+//     S     = S * decay + v k^T
+//     y     = S q
+//
+// Its queries, keys and values are the SiLU of a projection, each head's
+// side by side, which may be tiles.
+//
+// Row `i` of `S` is what the head answers for element `i` of the value. The
+// rows are independent of each other, so subgroups take them apart: a few
+// rows each, the columns spread over the invocations, through every token.
+// Both products of a row with the token come from the matrix before the
+// token, since `S_new q = decay (S q) + gain (k . q)`.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint SUBGROUP = 32;
+// Elements of a head's queries, keys and values.
+layout(constant_id = 1) const uint WIDTH = 128;
+// Rows of a head's matrix that a subgroup takes.
+layout(constant_id = 2) const uint ROWS = 4;
+// The betas and alphas are tiles, or in lightning attention the queries,
+// keys and values.
+layout(constant_id = 3) const uint TILED = 0;
+// Heads that read the same key lie next to each other (Qwen3-Next), and so
+// do their betas and alphas, in one projection.
+layout(constant_id = 4) const uint GROUPED = 0;
+// Lightning attention.
+layout(constant_id = 5) const uint LIGHTNING = 0;
+
+const uint PER_LANE = (WIDTH + SUBGROUP - 1) / SUBGROUP;
+// From one head's queries to the next one's.
+const uint HEAD_STRIDE = LIGHTNING != 0 ? 3 * WIDTH : WIDTH;
+
+layout(push_constant, scalar) uniform Push {
+    // The convolved queries, keys and values of every row, side by side, or
+    // the projection that lightning attention makes them of.
+    Floats signal;
+    // What the betas and the alphas are made of.
+    Floats betas;
+    Floats alphas;
+    // The rates of the decays, or in lightning attention the decays.
+    Floats rates;
+    Floats alpha_bias;
+    Output y;
+    Parts parts;
+    uint signal_stride;
+    // Where the keys and the values start in a row of the signal.
+    uint key_column;
+    uint value_column;
+    uint gate_stride;
+    uint heads;
+    uint key_heads;
+    // Where the scan's part of the block's state starts, in floats.
+    uint state;
+    float unit_eps;
+};
+
+// The query and key head that head `head` reads.
+uint key_head(uint head) {
+    if (GROUPED != 0) {
+        return head / (heads / key_heads);
+    }
+    return head % key_heads;
+}
+
+// Where head `head`'s beta is in a row of the betas, and its alpha in a row
+// of the alphas.
+uvec2 gate_columns(uint head) {
+    if (GROUPED != 0) {
+        uint per_key = heads / key_heads;
+        uint first = (head / per_key) * 2 * per_key + head % per_key;
+        return uvec2(first, first + per_key);
+    }
+    return uvec2(head, head);
+}
+
+// Element `column` of row `row` of the queries, keys and values.
+float signal_at(uint row, uint column) {
+    if (LIGHTNING != 0) {
+        return silu(projected(signal, TILED != 0, row, column, signal_stride));
+    }
+    return signal.at[row * signal_stride + column];
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint rows_per_group = gl_NumSubgroups * ROWS;
+    uint groups_per_head = (WIDTH + rows_per_group - 1) / rows_per_group;
+    uint head = gl_WorkGroupID.x / groups_per_head;
+    uint first_row = (gl_WorkGroupID.x % groups_per_head) * rows_per_group + gl_SubgroupID * ROWS;
+    Part part = parts.at[gl_WorkGroupID.y];
+    if (gl_WorkGroupID.y != part.first || head >= heads || first_row >= WIDTH) {
+        return;
+    }
+    uint matrix = state + head * WIDTH * WIDTH;
+    float s[ROWS][PER_LANE];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            uint column = lane + j * SUBGROUP;
+            bool inside = first_row + r < WIDTH && column < WIDTH;
+            s[r][j] = inside ? part.state.at[matrix + (first_row + r) * WIDTH + column] : 0.0;
+        }
+    }
+    uint query_at = key_head(head) * HEAD_STRIDE;
+    uint value_at = value_column + head * HEAD_STRIDE;
+    uvec2 gate_at = gate_columns(head);
+    float rate = rates.at[head];
+    float bias = LIGHTNING != 0 ? 0.0 : alpha_bias.at[head];
+    float scale = LIGHTNING != 0 ? 1.0 : inversesqrt(float(WIDTH));
+    for (uint t = 0; t < part.count; t++) {
+        uint row = part.first + t;
+        float q[PER_LANE];
+        float k[PER_LANE];
+        vec2 squares = vec2(0.0);
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            uint column = lane + j * SUBGROUP;
+            bool inside = column < WIDTH;
+            q[j] = inside ? signal_at(row, query_at + column) : 0.0;
+            k[j] = inside ? signal_at(row, key_column + query_at + column) : 0.0;
+            squares += vec2(q[j] * q[j], k[j] * k[j]);
+        }
+        // Queries and keys of unit length.
+        vec2 norms = vec2(1.0);
+        if (LIGHTNING == 0) {
+            norms = inversesqrt(subgroupAdd(squares) + unit_eps);
+        }
+        float both = 0.0;
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            q[j] *= norms.x;
+            k[j] *= norms.y;
+            both += k[j] * q[j];
+        }
+        both = subgroupAdd(both);
+        float beta = 1.0;
+        float decay = rate;
+        if (LIGHTNING == 0) {
+            beta = sigmoid(projected(betas, TILED != 0, row, gate_at.x, gate_stride));
+            float alpha = projected(alphas, TILED != 0, row, gate_at.y, gate_stride);
+            decay = exp(rate * softplus(alpha + bias));
+        }
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            vec2 products = vec2(0.0);
+            [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                products += s[r][j] * vec2(k[j], q[j]);
+            }
+            products = subgroupAdd(products);
+            if (first_row + r >= WIDTH) {
+                continue;
+            }
+            float v = signal_at(row, value_at + first_row + r);
+            float gain = LIGHTNING != 0 ? v : beta * (v - decay * products.x);
+            [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                s[r][j] = s[r][j] * decay + gain * k[j];
+            }
+            if (subgroupElect()) {
+                float read = decay * products.y + gain * both;
+                y.at[row * heads * WIDTH + head * WIDTH + first_row + r] = read * scale;
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+            uint column = lane + j * SUBGROUP;
+            if (first_row + r < WIDTH && column < WIDTH) {
+                part.state.at[matrix + (first_row + r) * WIDTH + column] = s[r][j];
+            }
+        }
+    }
+}

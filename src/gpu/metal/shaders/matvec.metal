@@ -26,6 +26,8 @@ struct Push {
     device const float* bias;
     device float* gained;
     device const float* next;
+    // The expert of each pair, for experts (not on Metal yet).
+    device const uint* ids;
     packed_float4 parameters;
     uint rows;
     uint groups;
@@ -35,6 +37,9 @@ struct Push {
     uint y_stride;
     float factor;
     float cap;
+    uint expert_stride;
+    uint expert_offset;
+    uint used;
 };
 
 kernel void run(constant Push& p [[buffer(0)]],

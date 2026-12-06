@@ -5,7 +5,10 @@ use std::ops::Range;
 use super::bind::{bind_layer, bind_norm};
 use super::cache::LayerShape;
 use super::load::Loader;
+use super::mixers::mixer_width;
+use super::record::{expert_slots, expert_tile};
 use super::runner::widest_window;
+use super::states::StateLayout;
 use super::support::{layer_lacks, model_lacks};
 use crate::error::{Error, Result};
 use crate::gpu::DeviceInfo;
@@ -13,6 +16,7 @@ use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::kv::CHUNK_POSITIONS;
 use crate::model::rope::RopeTables;
+use crate::model::weights::FeedForward;
 
 /// The most bytes of one block of weights that this reckons with.
 const BLOCK: u64 = 1 << 30;
@@ -69,10 +73,12 @@ pub fn plan(
         return Err(unsupported("adapters"));
     }
     // The last layers, as far as the GPU knows them and a cut is possible.
+    // Metal has no shaders for experts and recurrent blocks yet.
+    let ported = devices.iter().all(|info| info.backend != "Metal");
     let mut first = c.n_layer;
     let mut lacks = None;
     for (index, layer) in weights.layers.iter().enumerate().rev() {
-        lacks = layer_lacks(c, layer, &c.layers[index]);
+        lacks = layer_lacks(c, layer, &c.layers[index], ported);
         if lacks.is_some() {
             break;
         }
@@ -84,7 +90,7 @@ pub fn plan(
     if let (Some(what), true) = (lacks, first == c.n_layer) {
         return Err(unsupported(what));
     }
-    let needs = needs(model, n_ctx, batch, rope);
+    let needs = needs(model, n_ctx, batch, rope, ported);
     if let Some(wanted) = wanted {
         // The caller knows better than what is reckoned here.
         let cut = c.n_layer - wanted.min(c.n_layer - first);
@@ -168,13 +174,26 @@ fn split(
 }
 
 /// What the parts of a model take.
-fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables) -> Needs {
+fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, ported: bool) -> Needs {
     let (config, weights) = (model.config(), model.weights());
+    // Metal is the device whose kernels are not all ported, and the one that
+    // reads weights in the file's own formats.
+    let native = !ported;
     let chunks = n_ctx.div_ceil(CHUNK_POSITIONS).max(1) as u64;
+    let rows = batch.next_multiple_of(256);
+    // What experts sort their rows into, at most.
+    let mut experts = 0;
+    let states = StateLayout::new(config, 0..config.n_layer);
     let layers = weights.layers.iter().enumerate().map(|(index, layer)| {
         let spec = &config.layers[index];
-        if layer_lacks(config, layer, spec).is_some() {
+        if layer_lacks(config, layer, spec, ported).is_some() {
             return 0;
+        }
+        if let FeedForward::Experts(w) = &layer.ffn {
+            let pairs = rows * spec.experts_used;
+            let slots = expert_slots(pairs, w.count(), expert_tile(pairs, w.count()));
+            let floats = slots * (config.n_embd + 3 * w.up.rows / 2) + pairs * 8;
+            experts = experts.max(floats);
         }
         let mut loader = Loader::default();
         bind_layer(&mut loader, index, layer, spec, rope);
@@ -188,25 +207,28 @@ fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables) -> Needs 
             true => shape.bytes() * chunks,
             false => 0,
         };
-        loader.total(BLOCK) + cache
+        // A conversation's states, with the copies that are saved of them.
+        loader.total(BLOCK, native) + cache + states.layer_bytes(index)
     });
     let layers = layers.collect();
     let mut loader = Loader::default();
     bind_norm(&mut loader, &weights.output_norm);
     loader.matrix(&weights.output);
     // The buffers of a batch, reckoned from the widest rows.
-    let width = config.n_embd.max(config.max_q_dim());
+    let width = config
+        .n_embd
+        .max(config.max_q_dim())
+        .max(mixer_width(config));
     let wide = config
         .layers
         .iter()
         .map(|layer| layer.n_ff)
         .max()
         .unwrap_or(0);
-    let rows = batch.next_multiple_of(256);
-    let floats = rows * (10 * width + 3 * wide / 2) + 16 * config.n_vocab;
+    let floats = rows * (10 * width + 3 * wide / 2) + 16 * config.n_vocab + experts;
     Needs {
         layers,
-        output: loader.total(BLOCK),
+        output: loader.total(BLOCK, native),
         buffers: 4 * floats as u64 + (16 << 20),
     }
 }

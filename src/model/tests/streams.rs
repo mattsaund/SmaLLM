@@ -1460,11 +1460,11 @@ impl Oracle<'_> {
         for (t, streams) in x.iter_mut().enumerate() {
             let mut hash = u64::from(self.tokens[t]).wrapping_mul(factors[0]);
             let (mut rows, mut over) = (Vec::new(), false);
-            for back in 1..3 {
+            for (back, &factor) in factors.iter().enumerate().take(3).skip(1) {
                 // Nothing is read across the end of a text.
                 over = over || back > t || self.tokens[t - back] == end;
                 let token = if over { end } else { self.tokens[t - back] };
-                hash ^= u64::from(token).wrapping_mul(factors[back]);
+                hash ^= u64::from(token).wrapping_mul(factor);
                 for column in 2 * (back - 1)..2 * back {
                     let row = (hash % sizes[column] + offsets[column]) as usize;
                     rows.extend(table[row * width..][..width].iter().map(|x| x * scale));

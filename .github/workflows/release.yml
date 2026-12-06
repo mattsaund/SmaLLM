@@ -200,7 +200,8 @@ jobs:
           "target/${{ matrix.library }}/release/smallm" devices
           tar -czf "smallm-${{ matrix.library }}.tar.gz" \
             -C "target/${{ matrix.library }}/release" smallm \
-            -C "$GITHUB_WORKSPACE" README.md LICENSE
+            -C "$GITHUB_WORKSPACE" README.md LICENSE \
+            -C "$GITHUB_WORKSPACE/docs" smallm.1
 
       - name: Build the library
         if: matrix.library
@@ -252,7 +253,8 @@ jobs:
         run: |
           tar -czf "smallm-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" smallm \
-            -C "$GITHUB_WORKSPACE" README.md LICENSE
+            -C "$GITHUB_WORKSPACE" README.md LICENSE \
+            -C "$GITHUB_WORKSPACE/docs" smallm.1
 
       # The library package: the shared and the static library, the C
       # header, and the Python binding that loads the shared one.

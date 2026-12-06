@@ -29,13 +29,17 @@ The leads in speed, memory and size have to hold. These come first:
 Also for the next release. These run on the CPU today, even where there is a GPU. Each one is for both Vulkan and Metal.
 Most of the list is from `src/model/device/support.rs`, which decides what a GPU runs.
 
-- [ ] Mixtures of experts (gpt-oss, Mixtral, Qwen3-MoE, GLM-4.5, DeepSeek-MoE, Granite MoE and the others).
+- [x] Mixtures of experts on Vulkan (gpt-oss, Mixtral, Qwen3-MoE, Granite MoE, OLMoE, LFM2-MoE, Llama 4 and the
+      others whose experts are chosen by a softmax, a sigmoid or a softplus).
+- [ ] Mixtures of experts on Metal, and the rarer kinds on GPUs: experts chosen in groups or by their scores (DeepSeek
+      V3), routers that pass a state on or read the block's input, experts in a latent space, and a second mixture.
 - [ ] Gemma 4, which needs inputs per layer and scales of blocks. Gemma 4 with experts as well, which the CPU refuses
       too.
 - [ ] Gemma 3n, which needs inputs per layer, several residual streams and sparse gates.
-- [ ] Hybrids: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and beside
-      attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next, Kimi Linear) and lightning attention (MiniMax-01).
-- [ ] Models without attention: Mamba, Mamba 2, RWKV-6, RWKV-7 and RWKV's distillations.
+- [x] Hybrids on Vulkan: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and
+      beside attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next) and lightning attention (MiniMax-01).
+- [x] Models without attention on Vulkan: Mamba and Mamba 2.
+- [ ] Hybrids and Mamba on Metal, Kimi Linear's delta attention, and RWKV-6, RWKV-7 and RWKV's distillations.
 - [ ] Latent attention (DeepSeek V2 and V3), and sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
 - [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
       K3). The blocks of Inkling 2 and Metis 16.
@@ -50,14 +54,21 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 ### Later, for GPUs
 
-- [ ] Compact formats in their own layouts on GPUs: IQ1 to IQ4, MXFP4, NVFP4 and the ternary ones. They are kept as
-      8-bit integers there today, which takes more memory.
+- [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card.
+- [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones, and MXFP4 on
+      Metal. They are kept as 8-bit integers there today, which takes more memory.
+- [ ] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
+      and a single row convolved inside the scan ([DEVELOPMENT.md](DEVELOPMENT.md)).
+- [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts, and their biases added on
+      the way.
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
 - [ ] Vulkan tried on AMD's and Intel's cards and on board GPUs. It was tested on two drivers: NVIDIA's, on two
       cards, and Mesa's for CPUs.
 - [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
 - [ ] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76.
+- [ ] LFM2's accuracy with the CPU's default kernels, whose 8-bit activations move its logits far more than other
+      models' ([DEVELOPMENT.md](DEVELOPMENT.md)).
 
 ### Later, for models
 
@@ -93,7 +104,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.7.0
+- [x] Tagged releases, the latest 0.7.1
 
 ## Fixes from board testing
 

@@ -59,7 +59,7 @@ fn matvec_multiplies_every_format() {
         for out in packed.chunks_exact_mut(4 * quads) {
             let row = random_weights(&mut rng, ty, cols, 1.0);
             assert_eq!(row.len(), row_bytes);
-            pack_row(ty, cols, &row, &mut decoded, out);
+            pack_row(format, ty, cols, &row, &mut decoded, out);
             let mut values = vec![0.0; cols];
             dequantize_row(ty, &row, &mut values);
             weights.push(values);
@@ -96,6 +96,7 @@ fn matvec_multiplies_every_format() {
                     .span(&x_span)
                     .span(&x_span)
                     .span(&x_span)
+                    .span(&x_span)
                     .f32(0.0)
                     .f32(0.0)
                     .f32(0.0)
@@ -106,7 +107,10 @@ fn matvec_multiplies_every_format() {
                     .u32(cols / 4)
                     .u32(rows)
                     .f32(0.5)
-                    .f32(0.0),
+                    .f32(0.0)
+                    .u32(0)
+                    .u32(0)
+                    .u32(1),
                 groups: Groups([rows.div_ceil(per_group.max(1)) as u32, 1, 1]),
                 reads: vec![x_span],
                 writes: vec![y],
@@ -273,6 +277,7 @@ fn matmul_speed() {
         Format::Q8_0,
         Format::Q4K,
         Format::Q6K,
+        Format::Mxfp4,
     ][number("FORMAT", 4)];
     let (tile, across) = (number("TILE", 128), number("ACROSS", 128));
     let ranges = number("RANGES", 1);
@@ -354,6 +359,161 @@ fn matmul_speed() {
     );
 }
 
+/// How long the scans of recurrent blocks take for many rows of one
+/// conversation: `KERNEL` is `mamba` (Mamba 2's, as Granite 4.0 H 1B has it),
+/// `mamba1` (Mamba 1's, as Mamba 370M has it) or `delta` (a gated delta net,
+/// as Qwen3.5 0.8B has it). The numbers are what the work is.
+#[test]
+#[ignore = "a measurement"]
+fn scan_speed() {
+    let Some(mut vulkan) = device() else { return };
+    let number = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    };
+    let rows = number("ROWS", 512);
+    let kernel = std::env::var("KERNEL").unwrap_or_default();
+    let (delta, mamba1) = (kernel == "delta", kernel == "mamba1");
+    // Mamba 1's channels are heads of one channel each.
+    let (heads, width, state) = match (delta, mamba1) {
+        (true, _) => (number("HEADS", 16), number("WIDTH", 128), 0),
+        (_, true) => (number("HEADS", 2048), 1, number("STATE", 16)),
+        _ => (
+            number("HEADS", 48),
+            number("WIDTH", 64),
+            number("STATE", 128),
+        ),
+    };
+    let chunk = number("CHUNK", 16) as u32;
+    let mut rng = Rng(5);
+    let inner = heads * width;
+    let channels = match (delta, mamba1) {
+        (true, _) => 3 * inner,
+        (_, true) => inner,
+        _ => inner + 2 * state,
+    };
+    let signal = floats(&mut vulkan, &rng.floats(rows * channels, -1.0, 1.0));
+    // The gates, or Mamba 1's time steps and its B and C.
+    let gate_width = if mamba1 { inner.max(2 * state) } else { 64 };
+    let gates = floats(&mut vulkan, &rng.floats(rows * gate_width, -1.0, 1.0));
+    let per_head = floats(&mut vulkan, &rng.floats(heads, -1.0, -0.1));
+    let rates = match mamba1 {
+        true => floats(&mut vulkan, &rng.floats(inner * state, -1.0, -0.1)),
+        false => per_head,
+    };
+    let floats_of_state = match delta {
+        true => heads * width * width,
+        false => inner * state,
+    };
+    let states = floats(&mut vulkan, &vec![0.0; floats_of_state]);
+    let y = floats(&mut vulkan, &vec![0.0; rows * inner]);
+    // One conversation, all of whose rows are in the batch.
+    let parts = vulkan.allocate(24 * rows as u64, Place::Upload).unwrap();
+    for row in 0..rows {
+        let mut entry = Vec::with_capacity(24);
+        entry.extend_from_slice(&states.address.to_le_bytes());
+        for value in [0, rows as u32, row as u32, 0] {
+            entry.extend_from_slice(&value.to_le_bytes());
+        }
+        // SAFETY: the memory is mapped and has room for every row.
+        unsafe {
+            let to = vulkan.mapped(&parts).add(24 * row);
+            std::ptr::copy_nonoverlapping(entry.as_ptr(), to, 24);
+        }
+    }
+    let mut constants = [0; CONSTANTS];
+    constants[0] = chunk;
+    let (kernel, push, groups) = match delta {
+        true => {
+            constants[1] = width as u32;
+            let push = Push::new()
+                .span(&signal)
+                .span(&gates)
+                .span(&gates)
+                .span(&per_head)
+                .span(&per_head)
+                .span(&y)
+                .span(&parts)
+                .u32(channels)
+                .u32(inner)
+                .u32(2 * inner)
+                .u32(64)
+                .u32(heads)
+                .u32(heads)
+                .u32(0)
+                .f32(1e-6);
+            let groups = Groups([(heads * width.div_ceil(32)) as u32, 1, 1]);
+            (Kernel::DeltaMany, push, groups)
+        }
+        false => {
+            constants[1] = state as u32;
+            constants[2] = width as u32;
+            constants[4] = 1;
+            constants[5] = number("SPLIT", if mamba1 { 4 } else { 16 }) as u32;
+            constants[6] = number("OWN", if mamba1 { 1 } else { 2 }) as u32;
+            let per_group = 128 / constants[5] * constants[6];
+            // Mamba 2's time steps and B and C are where its projection and
+            // its signal have them, Mamba 1's in a buffer of their own.
+            let (bc, layout) = match mamba1 {
+                true => (gates, [0, inner, 0, 2 * state, 0, state, 0]),
+                false => (
+                    signal,
+                    [channels, 64, 0, channels, inner, inner + state, state],
+                ),
+            };
+            constants[3] = if mamba1 { 4 } else { 0 };
+            let push = Push::new()
+                .span(&signal)
+                .span(&gates)
+                .span(&per_head)
+                .span(&bc)
+                .span(&rates)
+                .span(&per_head)
+                .span(&y)
+                .span(&parts)
+                .u32(channels)
+                .u32(layout[1])
+                .u32(layout[2])
+                .u32(layout[3])
+                .u32(layout[4])
+                .u32(layout[5])
+                .u32(layout[6])
+                .u32(inner)
+                .u32(heads)
+                .u32(0);
+            let groups = Groups([(inner as u32).div_ceil(per_group), 1, 1]);
+            (Kernel::ScanMany, push, groups)
+        }
+    };
+    let mut program = Program::new();
+    let repeats = number("REPEATS", 8);
+    for _ in 0..repeats {
+        program.dispatch(Dispatch {
+            kernel,
+            constants,
+            push: push.clone(),
+            groups,
+            reads: vec![signal, gates, states],
+            writes: vec![y, states],
+        });
+    }
+    let compiled = vulkan.compile(&program).unwrap();
+    let mut best = f64::INFINITY;
+    let begin = Instant::now();
+    while begin.elapsed().as_secs_f64() < 1.5 {
+        let start = Instant::now();
+        vulkan.submit(compiled).unwrap();
+        vulkan.wait().unwrap();
+        best = best.min(start.elapsed().as_nanos() as f64);
+    }
+    println!(
+        "{kernel:?}, {heads} heads of {width}, {rows} rows, chunks of {chunk}: {:.1} us",
+        best / 1e3 / repeats as f64,
+    );
+}
+
 /// Speculative tokens and conversations that run together give what single
 /// tokens do, to the last bit.
 #[test]
@@ -375,6 +535,7 @@ fn rows_do_not_depend_on_how_many_there_are() {
         TensorType::Q5_0,
         TensorType::Q5_1,
         TensorType::Iq4Xs,
+        TensorType::Mxfp4,
     ];
     for ty in types {
         let (rows, cols) = (64, 1024);
@@ -384,7 +545,7 @@ fn rows_do_not_depend_on_how_many_there_are() {
         let mut decoded = DecodedRow::default();
         for out in packed.chunks_exact_mut(4 * quads) {
             let row = random_weights(&mut rng, ty, cols, 1.0);
-            pack_row(ty, cols, &row, &mut decoded, out);
+            pack_row(format, ty, cols, &row, &mut decoded, out);
         }
         let bytes: Vec<u8> = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
         let padded = vulkan
@@ -428,6 +589,7 @@ fn rows_do_not_depend_on_how_many_there_are() {
                                 .span(&x)
                                 .span(&part(&gained, rows))
                                 .span(&next)
+                                .span(&x)
                                 .f32(0.0)
                                 .f32(0.0)
                                 .f32(0.0)
@@ -438,7 +600,10 @@ fn rows_do_not_depend_on_how_many_there_are() {
                                 .u32(cols / 4)
                                 .u32(rows)
                                 .f32(0.5)
-                                .f32(0.0),
+                                .f32(0.0)
+                                .u32(0)
+                                .u32(0)
+                                .u32(1),
                             groups: Groups([rows.div_ceil(per_group as usize) as u32, 1, 1]),
                             reads: vec![x],
                             writes: vec![part(&y, rows)],

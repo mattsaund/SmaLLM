@@ -114,6 +114,8 @@ impl Context {
         let slots = config.slots.iter().zip(config.n_layer..);
         let index_slots = slots.filter(|(slot, _)| slot.index_of.is_some());
         let index_slots = index_slots.map(|(_, number)| number);
+        // Layers that run on a GPU keep what they keep there.
+        let here = devices.map_or(config.n_layer, Devices::first_layer);
         let conv = match &config.inkling {
             // Inkling keeps the inputs of four convolutions in every slot.
             Some(inkling) => ConvState::new(
@@ -134,13 +136,12 @@ impl Context {
                     .iter()
                     .map(|layer| layer.mixer == Mixer::ShortConv)
                     .collect();
-                ConvState::new(&blocks, config.conv_kernel, config.n_embd)
+                ConvState::split(&blocks, config.conv_kernel, config.n_embd, here)
             }
         };
         let mut shapes = cache_shapes(config, n_ctx);
-        // Layers that run on a GPU keep their part there.
-        if let Some(devices) = devices {
-            shapes[devices.first_layer()..].fill((0, 0, 0));
+        if devices.is_some() {
+            shapes[here..].fill((0, 0, 0));
         }
         // A layer that reads another one's keys needs them to stay.
         let shared = config.layers.iter().any(|layer| layer.kv_source.is_some());
@@ -156,7 +157,7 @@ impl Context {
         Context {
             kv,
             conv,
-            recurrent: RecurrentState::new(&recurrent::state_sizes(config)),
+            recurrent: RecurrentState::new(&recurrent::state_sizes(config), here),
             encoded: config.t5.map(|_| {
                 Box::new(Encoded {
                     tokens: Vec::new(),
@@ -258,7 +259,8 @@ impl Context {
         let mut resume = len;
         loop {
             let held = self.kv.rewind(resume);
-            let next = self.recurrent.rewind(self.conv.rewind(held));
+            let held = self.conv.rewind(held);
+            let next = self.rewind_recurrent(held);
             if next == resume {
                 break;
             }
@@ -274,6 +276,38 @@ impl Context {
         let again = self.tokens[resume..len].to_vec();
         self.tokens.truncate(resume);
         again
+    }
+
+    /// Cuts the recurrent states back to `len` positions, or fewer, here and
+    /// on the GPUs alike. Returns where they stand now.
+    fn rewind_recurrent(&mut self, len: usize) -> usize {
+        let before = self.recurrent.len();
+        let at = self.recurrent.rewind(len);
+        if at != before && !self.recurrent.is_empty() {
+            // The saved states that are left are those the GPUs keep, and
+            // the last one is the state now, or there is none and it is
+            // empty.
+            let kept = self.recurrent.saved_count();
+            for device in &mut self.kv.devices {
+                // A GPU that stopped working fails the next pass as well.
+                if let Err(error) = device.rewind_states(kept) {
+                    panic!("{error}");
+                }
+            }
+        }
+        at
+    }
+
+    /// Keeps a copy of the recurrent states, for a later cut back to here.
+    /// The session calls this before the last token of each prompt.
+    pub fn save_recurrent(&mut self) {
+        if self.recurrent.save() {
+            for device in &mut self.kv.devices {
+                if let Err(error) = device.save_states() {
+                    panic!("{error}");
+                }
+            }
+        }
     }
 
     /// Removes tokens `keep..keep + discard` and moves the later ones down,
@@ -357,7 +391,7 @@ impl Context {
     pub fn reset(&mut self) {
         self.kv.clear();
         self.conv.rewind(0);
-        self.recurrent.rewind(0);
+        self.rewind_recurrent(0);
         if let Some(encoded) = &mut self.encoded {
             encoded.clear();
         }
@@ -369,11 +403,18 @@ impl Context {
         self.prompting = false;
     }
 
-    /// Writes the states.
+    /// Writes the states. Those of the layers on GPUs come from there, in
+    /// the places a session without GPUs writes them.
     pub fn save_states(&self, out: &mut Writer<'_>) -> Result<()> {
         self.kv.save_to(out)?;
-        self.conv.save_to(out)?;
-        self.recurrent.save_to(out)?;
+        let devices = &self.kv.devices;
+        self.conv.save_to(out, &mut |_, out| {
+            devices.iter().try_for_each(|device| device.save_rings(out))
+        })?;
+        self.recurrent.save_to(out, &mut |copy, out| {
+            let mut devices = devices.iter();
+            devices.try_for_each(|device| device.save_recurrent(copy, out))
+        })?;
         match &self.encoded {
             Some(encoded) => encoded.save_to(out),
             None => Ok(()),
@@ -388,9 +429,22 @@ impl Context {
         (n_ctx, n_vocab): (usize, usize),
         input: &mut Reader<'_>,
     ) -> Result<()> {
-        self.kv.restore_from(tokens.len(), input)?;
-        self.conv.restore_from(tokens.len(), input)?;
-        self.recurrent.restore_from(tokens.len(), input)?;
+        let len = tokens.len();
+        let Context {
+            kv,
+            conv,
+            recurrent,
+            ..
+        } = self;
+        kv.restore_from(len, input)?;
+        conv.restore_from(len, input, &mut |_, input| {
+            let mut devices = kv.devices.iter_mut();
+            devices.try_for_each(|device| device.restore_rings(input))
+        })?;
+        recurrent.restore_from(len, input, &mut |copy, input| {
+            let mut devices = kv.devices.iter_mut();
+            devices.try_for_each(|device| device.restore_recurrent(copy, input))
+        })?;
         if let Some(encoded) = &mut self.encoded {
             encoded.restore_from(n_ctx, n_vocab, input)?;
         }

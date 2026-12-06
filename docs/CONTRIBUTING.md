@@ -158,9 +158,12 @@ SmaLLM/
 │   │   ├── device/load.rs   weights in device memory
 │   │   ├── device/bind.rs   the weights of layers, by what they are for
 │   │   ├── device/cache.rs  the key/value cache there
+│   │   ├── device/states.rs what convolutions and recurrent blocks keep there
 │   │   ├── device/record.rs the layers as programs
+│   │   ├── device/mixers.rs convolutions and recurrent blocks as programs
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
+│   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── rope.rs          rotary positions
 │   │   ├── profile.rs       where the time of the passes goes
@@ -297,6 +300,8 @@ SmaLLM/
 │   ├── gen_unicode_maps.py  writes the WordPiece lowercase and accent tables
 │   ├── gen_iq_tables.py     writes the IQ grids from ggml's source
 │   ├── check_kernels.py     checks that a build's kernels call no other functions
+│   ├── man.py               writes the manual page from the program's help
+│   ├── shaders.py           compiles the Vulkan shaders
 │   └── reference/           makes the golden files from llama.cpp
 │       ├── ref.c            the llama.cpp side of the golden tests
 │       ├── golden.sh        runs ref over the models
@@ -309,7 +314,8 @@ SmaLLM/
 │   ├── CONTRIBUTING.md      this page
 │   ├── DEVELOPMENT.md       running and measuring on single-board computers
 │   ├── PARITY.md            where SmaLLM stands against llama.cpp and Ollama
-│   └── TODO.md              what is done and what is left
+│   ├── TODO.md              what is done and what is left
+│   └── smallm.1             the manual page, from tools/man.py
 ├── install.sh, install.ps1  the one-line installers
 ├── .cargo/config.toml       static C runtime for Windows builds
 └── .github/workflows/       CI and releases
@@ -331,7 +337,8 @@ engine and explains the design choices.
 | add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`cli/src/commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`request.rs`) |
 | follow another JSON schema keyword | `Converter` in `text/src/grammar/schema.rs`, with a case in its `tests.rs` |
 | add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
-| add a command | a file in `cli/src/commands/` and a line in `lib.rs` |
+| add a command | a file in `cli/src/commands/` and a line in `lib.rs`. Then run `tools/man.py`, which writes the manual page |
+| add or change an option | its `Spec` in the command's file. Then run `tools/man.py`: a test fails while the manual page lacks it |
 | add an API endpoint | `route` in `cli/src/server/api.rs` |
 | add a C function | `capi/src/lib.rs` and `capi/include/smallm.h`, together |
 

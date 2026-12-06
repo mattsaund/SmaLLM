@@ -6,7 +6,7 @@
 //! in `tests/`.
 
 mod streams;
-mod unusual;
+pub(in crate::model) mod unusual;
 
 use std::sync::Arc;
 

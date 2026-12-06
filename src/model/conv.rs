@@ -21,7 +21,13 @@
 //!
 //! Keeping every position instead would cost a vector per block and
 //! position, more than the attention cache of these models.
+//!
+//! Blocks that run on a GPU keep their rings there (`device/cache.rs`), and
+//! this follows their positions. Their states are not saved every 256
+//! positions, so neither are those of the blocks here: a cut back further
+//! than the rings reach reads the context again from its start.
 
+use super::recurrent::Elsewhere;
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
 
@@ -43,8 +49,11 @@ const MIN_CHECKPOINTS: usize = 2;
 
 /// The inputs that the convolution blocks still need.
 pub struct ConvState {
-    /// For each block, its index in `rings`, or `None` for other blocks.
+    /// For each block, its index in `rings`, or `None` for other blocks and
+    /// for those on a GPU.
     slots: Vec<Option<usize>>,
+    /// Convolution blocks, here and on GPUs.
+    blocks: usize,
     /// Earlier positions each output reads: `taps - 1`.
     rows: usize,
     /// Floats in one input.
@@ -61,27 +70,39 @@ pub struct ConvState {
     /// Saved states: a position `p`, then each block's inputs at the `rows`
     /// positions before `p`, block after block.
     checkpoints: Vec<(usize, Vec<f32>)>,
-    /// The most saved states kept, from [`CHECKPOINT_BYTES`].
+    /// The most saved states kept, from [`CHECKPOINT_BYTES`]. Zero when
+    /// blocks are on GPUs.
     max_checkpoints: usize,
+    /// The most that a file may have, which a session without GPUs keeps.
+    file_checkpoints: usize,
 }
 
 impl ConvState {
     /// An empty state. `is_conv` marks the convolution blocks, which sum
     /// `taps` positions of `n_embd` floats.
     pub fn new(is_conv: &[bool], taps: usize, n_embd: usize) -> ConvState {
+        ConvState::split(is_conv, taps, n_embd, is_conv.len())
+    }
+
+    /// The same, where the blocks from `here` on are on GPUs, which keep
+    /// their inputs themselves.
+    pub fn split(is_conv: &[bool], taps: usize, n_embd: usize, here: usize) -> ConvState {
         let mut slots = Vec::with_capacity(is_conv.len());
         let mut count = 0;
-        for &conv in is_conv {
-            slots.push(conv.then(|| {
+        for (index, &conv) in is_conv.iter().enumerate() {
+            slots.push((conv && index < here).then(|| {
                 count += 1;
                 count - 1
             }));
         }
+        let blocks = is_conv.iter().filter(|&&conv| conv).count();
         let rows = taps.saturating_sub(1);
         let capacity = rows + RECENT;
-        let checkpoint_bytes = (count * rows * n_embd * std::mem::size_of::<f32>()).max(1);
+        let checkpoint_bytes = (blocks * rows * n_embd * std::mem::size_of::<f32>()).max(1);
+        let file_checkpoints = (CHECKPOINT_BYTES / checkpoint_bytes).max(MIN_CHECKPOINTS);
         ConvState {
             slots,
+            blocks,
             rows,
             n_embd,
             capacity,
@@ -89,7 +110,11 @@ impl ConvState {
             len: 0,
             valid_from: 0,
             checkpoints: Vec::new(),
-            max_checkpoints: (CHECKPOINT_BYTES / checkpoint_bytes).max(MIN_CHECKPOINTS),
+            max_checkpoints: match count == blocks {
+                true => file_checkpoints,
+                false => 0,
+            },
+            file_checkpoints,
         }
     }
 
@@ -130,7 +155,7 @@ impl ConvState {
         let slot = self.slot(layer);
         let (d, rows) = (self.n_embd, self.rows);
         let mut position = (first / CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY;
-        while position <= first + count {
+        while position <= first + count && self.max_checkpoints > 0 {
             // The state at `position` is the `rows` inputs before it.
             let start = (position - first) * d;
             self.save(slot, position, &history[start..start + rows * d]);
@@ -184,7 +209,7 @@ impl ConvState {
     /// again.
     pub fn rewind(&mut self, len: usize) -> usize {
         self.checkpoints.retain(|(saved, _)| *saved <= len);
-        if self.rings.is_empty() || len.saturating_sub(self.rows) >= self.valid_from {
+        if self.blocks == 0 || len.saturating_sub(self.rows) >= self.valid_from {
             self.len = len;
             return len;
         }
@@ -237,14 +262,20 @@ impl ConvState {
         self.valid_from = first - discard;
     }
 
-    /// Writes the rings and checkpoints.
-    pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
+    /// Writes the rings and checkpoints. `elsewhere` writes the rings that
+    /// GPUs keep, which follow these.
+    pub fn save_to<'w>(
+        &self,
+        out: &mut Writer<'w>,
+        elsewhere: Elsewhere<'_, Writer<'w>>,
+    ) -> Result<()> {
         out.u64(self.len as u64)?;
         // Without any convolution block, nothing keeps this up to date.
         out.u64(self.valid_from.min(self.len) as u64)?;
         for ring in &self.rings {
             out.f32s(ring)?;
         }
+        elsewhere(None, out)?;
         out.u64(self.checkpoints.len() as u64)?;
         for (position, saved) in &self.checkpoints {
             out.u64(*position as u64)?;
@@ -254,8 +285,14 @@ impl ConvState {
     }
 
     /// Reads what [`save_to`](Self::save_to) wrote. It must come out at `len`
-    /// positions.
-    pub fn restore_from(&mut self, len: usize, input: &mut Reader<'_>) -> Result<()> {
+    /// positions. `elsewhere` reads the rings that GPUs keep. With blocks on
+    /// GPUs, the checkpoints of the file are read and left out.
+    pub fn restore_from<'r>(
+        &mut self,
+        len: usize,
+        input: &mut Reader<'r>,
+        elsewhere: Elsewhere<'_, Reader<'r>>,
+    ) -> Result<()> {
         if input.count(len)? != len {
             return Err(damaged());
         }
@@ -264,17 +301,21 @@ impl ConvState {
         for ring in &mut self.rings {
             input.f32s(ring)?;
         }
-        let size = self.rings.len() * self.rows * self.n_embd;
+        elsewhere(None, input)?;
+        let size = self.blocks * self.rows * self.n_embd;
         self.checkpoints.clear();
-        for _ in 0..input.count(self.max_checkpoints)? {
+        let mut before = self.rows;
+        for _ in 0..input.count(self.file_checkpoints)? {
             let position = input.count(len)?;
-            let before = self.checkpoints.last().map_or(self.rows, |last| last.0);
             if position < before {
                 return Err(damaged());
             }
+            before = position;
             let mut saved = vec![0.0; size];
             input.f32s(&mut saved)?;
-            self.checkpoints.push((position, saved));
+            if self.max_checkpoints > 0 {
+                self.checkpoints.push((position, saved));
+            }
         }
         Ok(())
     }

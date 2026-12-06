@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "states.glsl"
+
+// Short convolutions over positions, each channel on its own: the gated ones
+// of LFM's blocks, and those of the signals of Mamba blocks and delta nets.
+// A row's output sums the inputs at its position and at the `TAPS - 1`
+// before it, each times the kernel's weight for that distance and channel:
+//
+//     LFM:     out = c * sum(kernel * b * x)
+//     others:  out = silu(sum(kernel * x) + bias)
+//
+// What came before a batch is in the conversation's state: a ring of the last
+// inputs in LFM's blocks (as `conv.rs` keeps it), the inputs at the last
+// `TAPS - 1` positions, oldest first, in the others (as `forward/mamba.rs`
+// keeps them). The first pass makes the outputs of every row, which only
+// read the state. The second stores what later rows read. Where every
+// conversation has one row in the batch, one pass does both.
+//
+// An invocation takes four channels, and a workgroup one row of the batch,
+// or, in the second pass, one conversation.
+
+layout(local_size_x = 128) in;
+// Positions that an output sums, its own included.
+layout(constant_id = 1) const uint TAPS = 4;
+// 1: LFM's gated convolution, whose ring holds `RING` inputs. 2: the signal
+// of a Mamba block or of a delta net.
+layout(constant_id = 2) const uint KIND = 1;
+layout(constant_id = 3) const uint RING = 10;
+// 1: the outputs. 2: the state. 3: both.
+layout(constant_id = 4) const uint PASS = 1;
+// 1: the projections are tiles. 2: the outputs are tiles. 4: the outputs
+// also go to `copy` as tiles, for a product of many rows (Mamba 1).
+layout(constant_id = 5) const uint TILED = 0;
+// Channels of a head of PLaMo 2's Mamba blocks, whose projection has a gate
+// and a signal for each head in turn. Zero for others.
+layout(constant_id = 6) const uint TAKES_TURNS = 0;
+
+const uint GATED = 1;
+const uint SIGNAL = 2;
+const uint OUTPUTS = 1;
+const uint STATE = 2;
+const bool TILED_IN = (TILED & 1) != 0;
+const bool TILED_OUT = (TILED & 2) != 0;
+const bool COPIED = (TILED & 4) != 0;
+
+layout(push_constant, scalar) uniform Push {
+    Floats projections;
+    Output result;
+    Floats kernel;
+    Floats bias;
+    Parts parts;
+    // Where the outputs are copied as tiles, `out_stride` wide.
+    Output copy;
+    uint channels;
+    // Elements from one row of the projections to the next, and where the
+    // first input is in a row: the signal, or LFM's b, followed by c and x.
+    uint stride;
+    uint first_column;
+    // Elements from one row of the outputs to the next, and the first row of
+    // the batch that has one.
+    uint out_stride;
+    uint out_first;
+    // Where the block's state starts among its conversation's, in floats.
+    uint state;
+};
+
+// Where channel `c`'s part of a projection is in a row.
+uint column(uint c) {
+    if (TAKES_TURNS > 0) {
+        return first_column + (c / TAKES_TURNS) * 2 * TAKES_TURNS + TAKES_TURNS + c % TAKES_TURNS;
+    }
+    return first_column + c;
+}
+
+// The input of channel `c` at row `row` of the batch.
+float input_at(uint row, uint c) {
+    if (KIND == GATED) {
+        float b = projected(projections, TILED_IN, row, first_column + c, stride);
+        float x = projected(projections, TILED_IN, row, first_column + 2 * channels + c, stride);
+        return b * x;
+    }
+    return projected(projections, TILED_IN, row, column(c), stride);
+}
+
+// The input of channel `c` at a position before the batch: `back` positions
+// before the conversation's first row in it, which is at `first_position`.
+float kept(Part part, uint first_position, int back, uint c) {
+    if (KIND == GATED) {
+        int position = int(first_position) - back;
+        if (position < 0) {
+            return 0.0;
+        }
+        return part.state.at[state + (uint(position) % RING) * channels + c];
+    }
+    return part.state.at[state + (TAPS - 1 - back) * channels + c];
+}
+
+// The output of channel `c` at row `row`, which is row `t` of its
+// conversation's.
+float convolved(Part part, uint row, uint t, uint c) {
+    uint first_position = part.position - t;
+    float sum = 0.0;
+    [[unroll]] for (uint k = 0; k < TAPS; k++) {
+        // The input's row among the conversation's.
+        int s = int(t) - int(TAPS - 1) + int(k);
+        float value = s >= 0 ? input_at(part.first + uint(s), c)
+                             : kept(part, first_position, -s, c);
+        sum += kernel.at[k * channels + c] * value;
+    }
+    if (KIND == GATED) {
+        return projected(projections, TILED_IN, row, first_column + channels + c, stride) * sum;
+    }
+    return silu(sum + bias.at[c]);
+}
+
+// Stores the inputs that later rows read, for the conversation whose rows
+// begin at `row`.
+void keep(Part part, uint row, uint c) {
+    uint count = part.count;
+    if (KIND == GATED) {
+        uint from = count > RING ? count - RING : 0;
+        for (uint t = from; t < count; t++) {
+            uint slot = (part.position + t) % RING;
+            part.state.at[state + slot * channels + c] = input_at(row + t, c);
+        }
+        return;
+    }
+    // The newest inputs go last. Earlier ones move down, and are read before
+    // their place is written.
+    [[unroll]] for (uint i = 0; i < TAPS - 1; i++) {
+        uint from = i + count;
+        float value = from < TAPS - 1 ? part.state.at[state + from * channels + c]
+                                      : input_at(row + from - (TAPS - 1), c);
+        part.state.at[state + i * channels + c] = value;
+    }
+}
+
+void main() {
+    uint i = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
+    uint row = gl_WorkGroupID.y;
+    Part part = parts.at[row];
+    uint t = row - part.first;
+    if ((PASS & OUTPUTS) != 0 && row >= out_first) {
+        vec4 values = vec4(0.0);
+        [[unroll]] for (uint e = 0; e < 4; e++) {
+            uint c = 4 * i + e;
+            if (c < channels) {
+                values[e] = convolved(part, row, t, c);
+            }
+        }
+        if (4 * i < out_stride) {
+            put4(result, TILED_OUT, row - out_first, i, out_stride, values);
+            if (COPIED) {
+                put4(copy, true, row - out_first, i, out_stride, values);
+            }
+        }
+    }
+    // Where both passes are one, this invocation alone reads these channels
+    // of the state, and it has done so.
+    if ((PASS & STATE) == 0 || t != 0) {
+        return;
+    }
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        uint c = 4 * i + e;
+        if (c < channels) {
+            keep(part, row, c);
+        }
+    }
+}

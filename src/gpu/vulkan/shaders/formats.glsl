@@ -25,6 +25,42 @@ const uint Q5_1 = 11;
 const uint BF16 = 12;
 // Any other format, with its weights as 8-bit integers.
 const uint WIDE = 13;
+// 4-bit codes laid out as those of Q4_0, then a byte for each group: the
+// exponent of the power of two that scales it. A code is not a number but
+// stands for one of sixteen levels.
+const uint MXFP4 = 14;
+
+// The levels of MXFP4, doubled as in `quant.rs`. They are looked up in shared
+// memory: an array of constants that a variable indexes is slow on some GPUs,
+// and reading the codes as half floats would need subnormal numbers.
+shared float mxfp4_levels[16];
+
+// Every shader that reads weights calls this first, from every invocation of
+// the workgroup.
+void start_formats() {
+    if (FORMAT == MXFP4) {
+        const float LEVELS[16] = float[](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                                         -0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+        for (uint i = gl_LocalInvocationIndex; i < 16; i += gl_WorkGroupSize.x) {
+            mxfp4_levels[i] = LEVELS[i];
+        }
+        barrier();
+    }
+}
+
+// 2 to the power `e - 128`: half the power of two that an exponent of MXFP4
+// stands for, as `e8m0_half` in `quant.rs` reads it.
+float e8m0_half(uint e) {
+    return uintBitsToFloat(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+}
+
+// The levels of the MXFP4 codes in the low halves of the bytes of `word`.
+vec4 levels(uint word) {
+    return vec4(mxfp4_levels[bitfieldExtract(word, 0, 4)],
+                mxfp4_levels[bitfieldExtract(word, 8, 4)],
+                mxfp4_levels[bitfieldExtract(word, 16, 4)],
+                mxfp4_levels[bitfieldExtract(word, 24, 4)]);
+}
 
 vec4 bytes(uint word) {
     return vec4(bitfieldExtract(word, 0, 8), bitfieldExtract(word, 8, 8),
@@ -236,6 +272,15 @@ float group(Quads w, uint row, uint groups, uint g, vec4 x[8], float sum) {
         float high = dot(signed_bytes(b.x), x[4]) + dot(signed_bytes(b.y), x[5])
                    + dot(signed_bytes(b.z), x[6]) + dot(signed_bytes(b.w), x[7]);
         return dot(d.xy, vec2(low, high)) + dot(d.zw, vec2(first_sum, sum - first_sum));
+    }
+    if (FORMAT == MXFP4) {
+        uvec4 codes = w.at[row + g];
+        uint e = bitfieldExtract(w.at[row + groups + g / 16][(g / 4) & 3], int(8 * (g & 3)), 8);
+        float first = dot(levels(codes.x), x[0]) + dot(levels(codes.y), x[1])
+                    + dot(levels(codes.z), x[2]) + dot(levels(codes.w), x[3]);
+        float last = dot(levels(codes.x >> 4), x[4]) + dot(levels(codes.y >> 4), x[5])
+                   + dot(levels(codes.z >> 4), x[6]) + dot(levels(codes.w >> 4), x[7]);
+        return e8m0_half(e) * (first + last);
     }
     if (FORMAT == F32) {
         float result = 0;

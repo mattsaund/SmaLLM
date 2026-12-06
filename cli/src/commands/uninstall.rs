@@ -43,8 +43,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let in_checkout = program
         .components()
         .any(|part| part.as_os_str() == "target");
-    let custom = std::env::var_os("SMALLM_MODELS").is_some_and(|dir| !dir.is_empty());
-    let data = Data::find(models::models_dir(), custom, args.has("keep-models"));
+    let data = Data::find(
+        models::models_dir(),
+        &models::default_models_dir(),
+        args.has("keep-models"),
+    );
 
     println!("This removes:");
     if in_checkout {
@@ -56,6 +59,16 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let settings = crate::config::path();
     if settings.exists() {
         println!("  the settings, {}", settings.display());
+    }
+    // The installer puts the manual page in share/man/man1 beside the folder
+    // the program is in.
+    let manual = program
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("share").join("man").join("man1").join("smallm.1"))
+        .filter(|manual| !in_checkout && manual.exists());
+    if let Some(manual) = &manual {
+        println!("  the manual page, {}", manual.display());
     }
     if cfg!(windows) && !in_checkout {
         println!("  its folder from your PATH, where the installer added it");
@@ -84,6 +97,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         if let Some(folder) = settings.parent() {
             let _ = std::fs::remove_dir(folder);
         }
+    }
+    if let Some(manual) = &manual {
+        std::fs::remove_file(manual)
+            .map_err(|error| format!("could not remove {}: {error}", manual.display()))?;
+        println!("Removed {}", manual.display());
     }
     if !in_checkout {
         if let Some(folder) = program.parent() {
@@ -118,7 +136,8 @@ struct Data {
     /// The folder models are downloaded to.
     models: PathBuf,
     /// SmaLLM's own data folder, removed whole. `None` when the models
-    /// folder was chosen with `SMALLM_MODELS`, which may hold other files.
+    /// folder was chosen, with `SMALLM_MODELS` or the `models` setting:
+    /// that folder and the one around it may hold other files.
     owned: Option<PathBuf>,
     /// The model files and unfinished downloads in the models folder.
     files: Vec<PathBuf>,
@@ -128,9 +147,10 @@ struct Data {
 }
 
 impl Data {
-    /// Looks at `models`, the models folder. `custom` says the user chose
-    /// it, in which case only SmaLLM's files in it are removed.
-    fn find(models: PathBuf, custom: bool, keep: bool) -> Data {
+    /// Looks at `models`, the models folder. Unless it is `default`, the
+    /// folder SmaLLM uses when nothing chooses another, the user chose it,
+    /// and only SmaLLM's files in it are removed.
+    fn find(models: PathBuf, default: &Path, keep: bool) -> Data {
         let mut files = Vec::new();
         let mut bytes = 0;
         if let Ok(entries) = std::fs::read_dir(&models) {
@@ -145,13 +165,15 @@ impl Data {
         }
         files.sort();
         // The default folder is `<data>/smallm/models`. Its parent is ours.
-        let owned = if custom {
-            None
-        } else {
+        // A chosen folder may sit in another folder named `smallm`, which is
+        // not.
+        let owned = if models == default {
             models
                 .parent()
                 .filter(|parent| parent.file_name().is_some_and(|name| name == "smallm"))
                 .map(Path::to_path_buf)
+        } else {
+            None
         };
         Data {
             models,
@@ -302,7 +324,7 @@ mod tests {
         std::fs::write(models.join("a.gguf"), [0u8; 10]).unwrap();
         std::fs::write(models.join("b.gguf.part"), [0u8; 5]).unwrap();
 
-        let data = Data::find(models.clone(), false, false);
+        let data = Data::find(models.clone(), &models, false);
         assert_eq!((data.files.len(), data.bytes), (2, 15));
         assert_eq!(data.owned.as_deref(), Some(root.join("smallm").as_path()));
         data.remove().unwrap();
@@ -328,7 +350,7 @@ mod tests {
         std::fs::write(models.join("a.gguf"), [0u8; 10]).unwrap();
         std::fs::write(models.join("notes.txt"), "mine").unwrap();
 
-        let data = Data::find(models.clone(), true, false);
+        let data = Data::find(models.clone(), &models.join("default"), false);
         assert!(data.owned.is_none());
         data.remove().unwrap();
         assert!(!models.join("a.gguf").exists());
@@ -336,8 +358,29 @@ mod tests {
 
         // Keeping the models removes nothing.
         std::fs::write(models.join("b.gguf"), [0u8; 3]).unwrap();
-        Data::find(models.clone(), true, true).remove().unwrap();
+        Data::find(models.clone(), &models.join("default"), true)
+            .remove()
+            .unwrap();
         assert!(models.join("b.gguf").exists());
         std::fs::remove_dir_all(&models).unwrap();
+    }
+
+    /// A folder chosen in the settings, such as `/data/smallm/models`, can
+    /// sit in a folder named `smallm` that holds other files. Only the
+    /// model files go.
+    #[test]
+    fn a_chosen_folder_named_like_the_default_keeps_its_parent() {
+        let root = scratch("named");
+        let models = root.join("smallm").join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("a.gguf"), [0u8; 4]).unwrap();
+        std::fs::write(root.join("smallm").join("photos.txt"), "mine").unwrap();
+
+        let data = Data::find(models.clone(), &root.join("elsewhere"), false);
+        assert!(data.owned.is_none());
+        data.remove().unwrap();
+        assert!(!models.exists());
+        assert!(root.join("smallm").join("photos.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

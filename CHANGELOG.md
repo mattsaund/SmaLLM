@@ -3,6 +3,39 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.7.1 - 2026-12-06
+
+- **Mixtures of experts run on GPUs**, through Vulkan: gpt-oss, Mixtral, the
+  MoE models of Qwen, Granite, OLMo, LFM2, Llama 4 and the others whose experts
+  are chosen the usual ways. Each expert's rows of a prompt are sorted together
+  for the matrix units. On an RTX 5060 Ti, Granite 3.1 1B A400M reads prompts
+  at 26,263 tokens per second and generates 517 (llama.cpp b12870's CUDA build
+  26,052 and 554).
+- **Hybrids run on GPUs**, through Vulkan: short convolutions (LFM2, LFM2.5,
+  LFM3), Mamba and Mamba 2 (Granite 4.0 H, Falcon-H1, Nemotron-H, Jamba,
+  Falcon Mamba, PLaMo 2), gated delta nets (Qwen3.5, Qwen3-Next) and lightning
+  attention (MiniMax-01). Their states stay on the card and are saved, cut
+  back and shared as the CPU's are, in the same session files. On an RTX 5060
+  Ti their prompts are faster than llama.cpp's CUDA build on 7 of 8 such
+  models, up to 1.6 times. Generation is ahead on Mamba and 4 to 11 percent
+  behind on the others.
+- **MXFP4 stays 4-bit on Vulkan GPUs.** It was widened to 8 bits there, so
+  gpt-oss-20b needed 25 GB and two cards. It takes 11.7 GB now and runs on an
+  RTX 5060 Ti alone: 3,586 tokens per second for prompts and 122 generated,
+  where llama.cpp's CUDA build reads 5,704 and generates 120.
+- Experts and hybrids still run on the CPU with Apple's GPUs. Metal comes
+  later.
+- **Low-bit formats on Apple's GPUs are right again.** Metal read the rows of
+  weights it keeps widened to 8 bits (IQ1 to IQ4, NVFP4, the ternary formats
+  and MXFP4) at the wrong places, since 0.7.0. The test models of that release
+  were all in formats Metal reads as they are.
+- **A manual page.** `man smallm` lists every command, option and chat
+  command. The installer puts it beside the program, and `smallm uninstall`
+  removes it.
+- **`smallm uninstall` keeps folders that are not its own.** A models folder
+  chosen in `smallm.conf` inside another folder named `smallm` had that whole
+  folder removed. Only the default folder is SmaLLM's now.
+
 ## 0.7.0 - 2026-12-01
 
 - **GPUs.** Models run on graphics cards through Vulkan and on Apple's GPUs

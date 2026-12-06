@@ -677,6 +677,12 @@ fn open(case: &Case, ty: TensorType) -> Arc<Model> {
     Arc::new(Model::from_bytes(bytes).unwrap_or_else(|error| panic!("{}: {error}", case.0)))
 }
 
+/// The file of the model called `name` here, for the tests of GPUs.
+pub(in crate::model) fn file(name: &str, ty: TensorType) -> Option<Vec<u8>> {
+    let case = CASES.iter().find(|case| case.0 == name)?;
+    Some(write(case, ty, Change::Nothing).out.build())
+}
+
 /// The models' math, as plainly as it goes.
 mod slow {
     use super::*;

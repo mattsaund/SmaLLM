@@ -2,18 +2,18 @@
 
 SmaLLM is an inference engine for language models in GGUF format, the format
 llama.cpp and Ollama use. It targets single-board computers, mini PCs and old
-laptops, and uses GPUs where there are some. One binary of 1.5 to 2.8 MB, no
+laptops, and uses GPUs where there are some. One binary of 1.5 to 2.9 MB, no
 dependencies, no required configuration. Anonymous memory beyond the mapped
 model file is a few MB.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-2.34 MB Linux (x86_64), 1.86 MB Linux (arm64)\
-2.55 MB and 2.07 MB for the same with GPUs\
-1.85 MB Linux (armv7), 1.51 MB Linux (riscv64)\
-2.39 MB macOS (Intel), 1.96 MB macOS (Apple silicon)\
-2.75 MB Windows (x86_64), 2.24 MB Windows (arm64)
+2.39 MB Linux (x86_64), 1.89 MB Linux (arm64)\
+2.70 MB and 2.20 MB for the same with GPUs\
+1.90 MB Linux (armv7), 1.54 MB Linux (riscv64)\
+2.46 MB macOS (Intel), 2.01 MB macOS (Apple silicon)\
+2.90 MB Windows (x86_64), 2.37 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.6 MB. llama.cpp b12858: 637 MB. [Memory](#memory) has the method and the
@@ -81,7 +81,8 @@ Sampling settings that the model file recommends are the defaults. In a
 chat, `/clear` starts over, `/system` sets a system message, `/save` and
 `/load` keep the conversation in a file and `/exit` leaves. `--session`
 names such a file on the command line. It holds the model's cache, so a
-conversation goes on without being read again.
+conversation goes on without being read again. `man smallm` has every
+command, option and chat command in one place.
 
 **GPUs.** A graphics card or Apple's GPU is used when there is one and the
 model runs on it, and the CPU runs the layers that do not fit. `--device cpu`
@@ -173,7 +174,11 @@ Loading takes milliseconds and allocates no memory for weights.
 NEON get hand-written kernels, selected at startup. Everything else,
 including 32-bit ARM and RISC-V, runs portable code. GPUs run models with plain
 attention and feed-forward networks, the Llama, Qwen, Gemma 1 to 3 and Phi kind.
-Experts, hybrids and the rest run on the CPU.
+Through Vulkan they also run mixtures of experts (gpt-oss, Qwen3-MoE, Granite
+MoE, LFM2-MoE and others) and hybrids: LFM2 and LFM3, Granite 4.0 H, Falcon-H1,
+Nemotron-H, Mamba, Jamba, PLaMo 2, Qwen3.5, Qwen3-Next and MiniMax-01. On Apple's
+GPUs those, and on every GPU Gemma 3n and 4, RWKV and a few others, run on the
+CPU.
 
 **Chat formats.** The Jinja template in the model file, run by an interpreter
 built in. Sixteen formats are written out by hand for files without one that
@@ -310,8 +315,8 @@ llama.cpp b12858 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.51 to 2.75 MB depending on the
-platform. The engine as a shared library is 1.66 to 2.32 MB. llama.cpp
+The program (chat, server, downloader) is 1.54 to 2.90 MB depending on the
+platform. The engine as a shared library is 1.71 to 2.46 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -320,7 +325,7 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-3.3 MB.
+3.5 MB.
 
 ## Context
 

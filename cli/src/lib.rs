@@ -114,3 +114,55 @@ fn show(text: String) -> Result<(), String> {
     print!("{text}");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::commands;
+
+    /// The manual page, which `tools/man.py` writes from the help below.
+    const MANUAL: &str = include_str!("../../docs/smallm.1");
+
+    /// Every command, and every option that the help of a command names, is
+    /// in the manual page, which is of this version. Run `tools/man.py`
+    /// after changing one.
+    #[test]
+    fn the_manual_names_every_command_and_option() {
+        let manual = MANUAL.replace("\\-", "-");
+        let stale = "is not in docs/smallm.1: run tools/man.py";
+        assert!(
+            manual.contains(&format!("\"smallm {}\"", smallm::VERSION)),
+            "this version {stale}"
+        );
+        let helps = [
+            super::HELP.to_string(),
+            commands::run::help(),
+            commands::serve::help(),
+            commands::pull::pull_help(),
+            commands::pull::list_help(),
+            commands::pull::rm_help(),
+            commands::info::help(),
+            commands::info::tokenize_help(),
+            commands::bench::help(),
+            commands::devices::help(),
+            commands::perplexity::help(),
+            commands::embed::embed_help(),
+            commands::embed::rerank_help(),
+            commands::config::help(),
+            commands::uninstall::help(),
+        ];
+        for help in &helps {
+            let first = help.lines().next().unwrap_or_default();
+            if let Some(command) = first.strip_prefix("Usage: smallm ") {
+                let name = command.split_whitespace().next().unwrap_or_default();
+                assert!(
+                    manual.contains(&format!("smallm {name}")),
+                    "the command {name} {stale}"
+                );
+            }
+            let words = help.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+            for option in words.filter(|word| word.starts_with("--") && word.len() > 2) {
+                assert!(manual.contains(option), "{option} {stale}");
+            }
+        }
+    }
+}

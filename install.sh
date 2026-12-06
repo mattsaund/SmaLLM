@@ -181,6 +181,11 @@ if [ "${1:-}" = "--uninstall" ]; then
         fi
         exit $?
     fi
+    manual="$(dirname "$PREFIX")/share/man/man1/smallm.1"
+    if [ -e "$manual" ]; then
+        rm -f "$manual"
+        log "Removed" "$manual"
+    fi
     if [ -e "$PREFIX/smallm" ]; then
         rm -f "$PREFIX/smallm"
         log "Removed" "$PREFIX/smallm"
@@ -358,6 +363,19 @@ put_in_place() {
         { rm -f "$PREFIX/.smallm.new"; return 1; }
 }
 
+# Puts the manual page at $1 where `man` finds it: share/man/man1 beside the
+# folder the program is in. Releases before 0.7.1 have none, which stops
+# nothing.
+put_manual() {
+    [ -f "$1" ] || return 0
+    man_dir="$(dirname "$PREFIX")/share/man/man1"
+    if mkdir -p "$man_dir" 2>/dev/null && cp "$1" "$man_dir/smallm.1" 2>/dev/null; then
+        log "Installed" "the manual in $man_dir: 'man smallm'"
+    else
+        warn "Skipped" "the manual, since $man_dir cannot be written"
+    fi
+}
+
 # What to say once there is a binary, from either route to one.
 finish() {
     need_curl
@@ -496,6 +514,8 @@ prebuilt() {
     fi
     progress 97 "installing"
     put_in_place "$WORK/smallm" || die "could not put smallm in $PREFIX"
+    tar -xzf "$WORK/$archive" -C "$WORK" smallm.1 2>/dev/null && put_manual "$WORK/smallm.1"
+    return 0
 }
 
 # True when the current folder is a checkout of this project.
@@ -569,4 +589,5 @@ run_logged 50 97 "compiling" cargo build --release --locked --manifest-path "$SR
 log "Built" "smallm, $(human "$(wc -c < "$SRC/target/release/smallm" | tr -d ' ')")"
 progress 98 "installing"
 put_in_place "$SRC/target/release/smallm" || die "could not put smallm in $PREFIX"
+put_manual "$SRC/docs/smallm.1"
 finish

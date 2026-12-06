@@ -15,10 +15,12 @@ use super::bind::{bind_layer, bind_norm};
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
 use super::finish_logits;
 use super::load::Loader;
+use super::mixers::DeviceMamba;
 use super::record::{
-    DeviceEmbedding, DeviceLayer, DeviceModel, DeviceOutput, FEW, RANGES, Recorder, Scratch, Shape,
-    Wanted, argument_bytes, padded,
+    DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW, RANGES,
+    Recorder, Scratch, Shape, Wanted, argument_bytes, expert_slots, expert_tile, padded,
 };
+use super::states::StateLayout;
 use crate::error::Result;
 use crate::gpu::program::{Compiled, Place, Program, Span};
 use crate::gpu::{self, Backend, DeviceInfo};
@@ -45,6 +47,20 @@ struct Row {
     position: u32,
     end: u32,
     temperature: f32,
+}
+
+/// Where a row of a batch stands in its conversation, as the shaders of the
+/// convolutions and recurrent blocks read it (`states.glsl`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Part {
+    /// Where the conversation's states are.
+    states: u64,
+    /// The row of the batch where its rows begin, and how many there are.
+    first: u32,
+    count: u32,
+    position: u32,
+    spare: u32,
 }
 
 /// One conversation's rows in a batch.
@@ -97,6 +113,8 @@ pub struct Runner {
     at_once: usize,
     most_across: usize,
     rows_at_once: u32,
+    shared_memory: usize,
+    cores: usize,
     fused_activation: usize,
     pieces: usize,
     unified: bool,
@@ -108,6 +126,8 @@ pub struct Runner {
     copied: bool,
     /// The gains of the first norm, when it is taken apart.
     first_gain: Vec<f32>,
+    /// Where each conversation's states of these layers are.
+    layout: Arc<StateLayout>,
     programs: HashMap<Shape, Recorded>,
     clock: u64,
     /// Rows of the last batch.
@@ -129,11 +149,14 @@ impl Runner {
         let mut device = gpu::open(info)?;
         let mut loader = Loader::default();
         let model_layers = |index: usize| (&*weights.layers[index], &config.layers[index]);
+        let layout = StateLayout::new(config, layers.clone());
         let bound: Vec<DeviceLayer> = layers
             .clone()
             .map(|index| {
                 let (layer, spec) = model_layers(index);
-                bind_layer(&mut loader, index, layer, spec, rope)
+                let mut bound = bind_layer(&mut loader, index, layer, spec, rope);
+                bound.state = layout.start(index).unwrap_or(0);
+                bound
             })
             .collect();
         let last = layers.end == config.n_layer;
@@ -151,7 +174,13 @@ impl Runner {
             }
             _ => None,
         };
-        let first_gain = match &weights.layers[layers.start].attn_norm {
+        // The first norm is that of the network in a block without a mixer.
+        let first = &weights.layers[layers.start];
+        let first_norm = match bound[0].mixer {
+            DeviceMixer::None => &first.ffn_norm,
+            _ => &first.attn_norm,
+        };
+        let first_gain = match first_norm {
             Some(norm) => norm.gain.clone(),
             None => Vec::new(),
         };
@@ -169,7 +198,15 @@ impl Runner {
             Some(_) => first_gain,
             None => Vec::new(),
         };
-        Runner::with(device, info.clone(), model, batch, rope, first_gain)
+        let layout = Arc::new(layout);
+        Runner::with(
+            device,
+            info.clone(),
+            model,
+            batch,
+            rope,
+            (first_gain, layout),
+        )
     }
 
     /// Makes the buffers.
@@ -179,7 +216,7 @@ impl Runner {
         model: DeviceModel,
         batch: usize,
         rope: &RopeTables,
-        first_gain: Vec<f32>,
+        (first_gain, layout): (Vec<f32>, Arc<StateLayout>),
     ) -> Result<Runner> {
         let config = &model.config;
         let d = padded(config.n_embd);
@@ -200,17 +237,20 @@ impl Runner {
         let embeds = model.embedding.is_some();
         let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
         let row_floats = batch * size_of::<Row>() / 4;
+        let part_floats = batch * size_of::<Part>() / 4;
         let upload_sizes = [
             row_floats,
             batch,
             rope_floats,
             when(!embeds, batch * d),
             when(!embeds, few * d),
+            when(!layout.is_empty(), part_floats),
         ];
         let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
         blocks.push(upload);
-        let [rows, tokens, tables, written, gained] = cut(&upload, upload_sizes);
+        let [rows, tokens, tables, written, gained, parts] = cut(&upload, upload_sizes);
         (scratch.rows, scratch.tokens, scratch.rope) = (rows, tokens, tables);
+        scratch.parts = parts;
         let copied = embeds || !device.upload_is_local();
         match copied {
             false => (scratch.x, scratch.gained) = (written, gained),
@@ -240,6 +280,8 @@ impl Runner {
             at_once: device.at_once(),
             most_across: device.most_across(),
             rows_at_once: device.rows_at_once(),
+            shared_memory: device.shared_memory(),
+            cores: device.cores(),
             fused_activation: device.fused_activation(),
             pieces: if slow { PIECES } else { 1 },
             unified,
@@ -254,6 +296,7 @@ impl Runner {
             written: [written, gained],
             copied: copied && !embeds,
             first_gain,
+            layout,
             programs: HashMap::new(),
             clock: 0,
             rows: 0,
@@ -296,7 +339,8 @@ impl Runner {
                 window: widest_window(&self.model.config, layer.index),
             })
             .collect();
-        DeviceCache::new(&self.device, self.model.config.n_layer, &shapes)
+        let n_layer = self.model.config.n_layer;
+        DeviceCache::new(&self.device, n_layer, &shapes, &self.layout)
     }
 
     /// Runs the layers on a batch of rows.
@@ -437,10 +481,16 @@ impl Runner {
         let (d, stride) = (config.n_embd, padded(config.n_embd));
         let rows: *mut Row = device.mapped(&self.scratch.rows).cast();
         let tokens: *mut u32 = device.mapped(&self.scratch.tokens).cast();
+        let states = !self.layout.is_empty();
+        let places: *mut Part = match states {
+            true => device.mapped(&self.scratch.parts).cast(),
+            false => std::ptr::null_mut(),
+        };
         let mut row = 0;
         for part in parts {
             let (table, pages) = part.cache.table();
             let end = part.first_position + part.tokens.len();
+            let first = row;
             for (position, &token) in (part.first_position..end).zip(part.tokens) {
                 let temperature = config.temperature.map_or(1.0, |t| t.at(position));
                 let entry = Row {
@@ -450,11 +500,21 @@ impl Runner {
                     end: end as u32,
                     temperature,
                 };
+                let place = Part {
+                    states: part.cache.states(),
+                    first: first as u32,
+                    count: part.tokens.len() as u32,
+                    position: position as u32,
+                    spare: 0,
+                };
                 // SAFETY: there is room for every row of a batch, and the
                 // device is idle. So it is below.
                 unsafe {
                     rows.add(row).write_volatile(entry);
                     tokens.add(row).write_volatile(token);
+                    if states {
+                        places.add(row).write_volatile(place);
+                    }
                 }
                 row += 1;
             }
@@ -509,6 +569,8 @@ impl Runner {
             at_once: self.at_once,
             most_across: self.most_across,
             rows_at_once: self.rows_at_once,
+            shared_memory: self.shared_memory,
+            cores: self.cores,
             fused_activation: self.fused_activation,
             pieces: self.pieces,
             unified: self.unified,
@@ -517,6 +579,8 @@ impl Runner {
             argument_bytes: Vec::new(),
             program: Program::new(),
             pending: None,
+            single: false,
+            whole: false,
         };
         if self.copied && shape.layers {
             let [x, gained] = self.written;
@@ -575,10 +639,14 @@ fn embeds_tokens(config: &Config, weights: &Weights) -> bool {
 pub struct Sizes {
     /// Those that hold something all along.
     common: [usize; 8],
-    /// Those of attention, and those of the network after it. They are in the
-    /// same place.
+    /// Those of attention, and those of the network after it, with those of
+    /// experts. They are in the same place.
     attention: [usize; 6],
-    network: [usize; 3],
+    network: [usize; 14],
+    /// Those of the convolutions and recurrent blocks, which may be beside
+    /// attention: their projections, what their convolutions and scans
+    /// give, and what their output projections read.
+    mixers: [usize; 7],
 }
 
 impl Sizes {
@@ -587,12 +655,59 @@ impl Sizes {
         let config = &model.config;
         let (mut q_dim, mut kv_dim, mut n_ff, mut n_gates) = (0, 0, 0, 0);
         let mut post_norms = false;
+        // The widest rows of each buffer of the other mixers.
+        let mut mixed = [0; 7];
+        let mut widen = |widths: [usize; 7]| {
+            for (most, width) in mixed.iter_mut().zip(widths) {
+                *most = (*most).max(padded(width));
+            }
+        };
+        // Mamba 1 and PLaMo 2 have B and C, the time steps and the time
+        // steps in low-rank form in buffers 1 to 3.
+        let mamba = |w: &DeviceMamba| {
+            let ssm = w.ssm;
+            let input = model.weights.matrix(w.input).rows;
+            let channels = ssm.conv_channels();
+            match &w.low {
+                None => [input, 0, 0, 0, channels, ssm.inner, ssm.inner],
+                Some(low) => {
+                    let steps = model.weights.matrix(low.dt).rows;
+                    let (bc, rank) = (2 * ssm.state, low.steps.len());
+                    [input, bc, steps, rank, channels, ssm.inner, ssm.inner]
+                }
+            }
+        };
         for layer in &model.layers {
             q_dim = q_dim.max(padded(layer.spec.q_dim()));
             kv_dim = kv_dim.max(padded(layer.spec.kv_dim()));
-            n_ff = n_ff.max(padded(layer.spec.n_ff));
-            if let Some(gate) = layer.attention.gate {
-                n_gates = n_gates.max(padded(model.weights.matrix(gate).rows));
+            if let Some(ffn) = &layer.ffn {
+                n_ff = n_ff.max(ffn.width(&model.weights));
+            }
+            match &layer.mixer {
+                DeviceMixer::Attention(w) => {
+                    if let Some(gate) = w.gate {
+                        n_gates = n_gates.max(padded(model.weights.matrix(gate).rows));
+                    }
+                }
+                DeviceMixer::ShortConv(_) => {
+                    let d = config.n_embd;
+                    widen([3 * d, 0, 0, 0, 0, 0, d]);
+                }
+                DeviceMixer::Mamba(w) => widen(mamba(w)),
+                DeviceMixer::Delta(w) => {
+                    let net = w.shape;
+                    let (channels, values) = (net.conv_channels(), net.value_dim());
+                    let gates = 2 * net.heads;
+                    widen([channels, values, gates, gates, channels, values, values]);
+                }
+                DeviceMixer::Lightning(w) => {
+                    let dim = w.shape.heads * w.shape.width;
+                    widen([3 * dim, dim, 0, 0, 0, dim, dim]);
+                }
+                DeviceMixer::None => {}
+            }
+            if let Some(w) = &layer.beside {
+                widen(mamba(w));
             }
             post_norms |= layer.attn_post_norm.is_some() || layer.ffn_post_norm.is_some();
         }
@@ -630,23 +745,39 @@ impl Sizes {
                 when(matrices, each(q_dim)),
                 each(q_dim),
             ],
-            network: [each(n_ff); 3],
+            network: experts_sizes(model, batch, matrices, each(n_ff)),
+            // Convolutions and scans give rows of floats for every row.
+            mixers: [
+                each(mixed[0]),
+                each(mixed[1]),
+                each(mixed[2]),
+                each(mixed[3]),
+                batch * mixed[4],
+                batch * mixed[5],
+                each(mixed[6]),
+            ],
         }
     }
 
     pub fn bytes(&self) -> u64 {
         let either = total_bytes(&self.attention).max(total_bytes(&self.network));
-        total_bytes(&self.common) + either
+        total_bytes(&self.common) + total_bytes(&self.mixers) + either
     }
 
     /// The buffers in a block of memory.
     fn place(&self, block: &Span) -> Scratch {
-        let shared = total_bytes(&self.common);
+        let shared = total_bytes(&self.common) + total_bytes(&self.mixers);
         let rest = block.slice(shared, block.bytes - shared);
         let a = cut(block, self.common);
+        let mixers = block.slice(total_bytes(&self.common), total_bytes(&self.mixers));
+        let m = cut(&mixers, self.mixers);
         let b = cut(&rest, self.attention);
         let c = cut(&rest, self.network);
         Scratch {
+            projections: [m[0], m[1], m[2], m[3]],
+            signal: m[4],
+            scanned: m[5],
+            gated: m[6],
             h: a[0],
             last: a[1],
             update: a[2],
@@ -661,9 +792,68 @@ impl Sizes {
             gate: c[0],
             up: c[1],
             act: c[2],
+            sorted: c[3],
+            expert_out: c[4],
+            shared_out: c[5],
+            scores: c[6],
+            chosen: c[7],
+            chosen_weights: c[8],
+            order: c[9],
+            slot_of: c[10],
+            tile_expert: c[11],
+            routed: c[12],
+            shared_gates: c[13],
             ..Scratch::default()
         }
     }
+}
+
+/// The buffers of a feed-forward network, of which `network` floats each are
+/// those of a plain one, and those that experts need besides: the rows of
+/// pairs of a row and an expert, sorted by expert for the matrix units or
+/// one after another, and where they are.
+fn experts_sizes(model: &DeviceModel, batch: usize, matrices: bool, network: usize) -> [usize; 14] {
+    let d = padded(model.config.n_embd);
+    let mut sizes = [0; 14];
+    sizes[..3].fill(network);
+    for layer in &model.layers {
+        let Some(DeviceFfn::Experts(w)) = &layer.ffn else {
+            continue;
+        };
+        let width = padded(w.up.rows);
+        // A few rows, or all of them where there are no matrix units, take a
+        // row of products for each pair.
+        let few = match matrices {
+            true => batch.min(FEW),
+            false => batch,
+        } * w.used;
+        let pairs = batch * w.used;
+        let slots = match matrices {
+            true => expert_slots(pairs, w.count, expert_tile(pairs, w.count)),
+            false => 0,
+        };
+        let shared = w.shared.is_some();
+        let wanted = [
+            (few * width).max(slots * width / 2),
+            (few * width).max(slots * width / 2),
+            (few * width).max(slots * width / 2),
+            slots * d / 2,
+            (few * d).max(slots * d / 2),
+            if shared { (batch * d).max(FEW * d) } else { 0 },
+            batch * padded(w.count),
+            pairs,
+            pairs,
+            slots.max(pairs),
+            pairs,
+            slots / 16 + 1,
+            if matrices { batch * d } else { 0 },
+            if shared { batch } else { 0 },
+        ];
+        for (size, wanted) in sizes.iter_mut().zip(wanted) {
+            *size = (*size).max(wanted);
+        }
+    }
+    sizes
 }
 
 /// Bytes of a buffer of so many floats, which the next one can follow.

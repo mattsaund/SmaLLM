@@ -795,7 +795,7 @@ impl Session {
         let mut done = 0;
         while done < tokens.len() {
             if done == head.len() {
-                self.context_mut().recurrent.save();
+                self.context_mut().save_recurrent();
             }
             let batch = match head.len() - done.min(head.len()) {
                 0 => last,

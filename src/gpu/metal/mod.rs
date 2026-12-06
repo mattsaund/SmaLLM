@@ -181,6 +181,20 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
             "",
             include_str!("shaders/attend_many.metal"),
         ],
+        // Experts, convolutions and recurrent blocks have no shaders here
+        // yet. The planner keeps them on the CPU (`device/support.rs`), so
+        // these are never compiled.
+        Kernel::Choose
+        | Kernel::Sort
+        | Kernel::Gather
+        | Kernel::Mix
+        | Kernel::Conv
+        | Kernel::LowRank
+        | Kernel::Scan
+        | Kernel::ScanMany
+        | Kernel::Delta
+        | Kernel::DeltaMany
+        | Kernel::Gated => [COMMON, "", "", "", ""],
     }
 }
 
@@ -504,6 +518,17 @@ impl Backend for Metal {
     fn at_once(&self) -> usize {
         // Splitting columns gains nothing here.
         1
+    }
+
+    fn shared_memory(&self) -> usize {
+        // What every Apple GPU has for a threadgroup.
+        32 << 10
+    }
+
+    fn cores(&self) -> usize {
+        // The fewest an Apple GPU has. Nothing that reads this runs on
+        // Metal yet.
+        7
     }
 
     fn unified(&self) -> bool {

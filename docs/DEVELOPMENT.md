@@ -425,13 +425,33 @@ llama.cpp 17.9 in 1,377 MB.
   model.
 - **GPUs of boards** were not tried. The RK3588 has a Mali GPU, which Vulkan
   may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
+- **Experts and recurrent blocks on Metal.** Their shaders are Vulkan's only,
+  so an Apple GPU leaves those layers to the CPU.
+- **Generating with hybrids on GPUs** trails llama.cpp's CUDA build by 5 to 11
+  percent, since a recurrent block is more steps that wait for each other than
+  attention is. Their norms are not taken apart yet: the convolution, the scan
+  and the gate would apply the norm's scale, as attention's preparation does.
+  A single row could also be convolved inside the scan.
+- **gpt-oss's prompts on GPUs** run at about 63 percent of llama.cpp's CUDA
+  build. The experts' tiles of 64 rows are about 70 percent full, the matrix
+  units multiply half floats where llama.cpp's multiply 8-bit integers, and
+  the biases of the experts are steps of their own.
+- **LFM2's accuracy with the CPU's default kernels.** Their 8-bit activations
+  move LFM2's logits far more than other models' (a divergence of about 0.1
+  from exact math, where a GPU's single rows give 1e-7). LFM2.5 350M's
+  perplexity on a text of the docs is 433 with them, 369 with
+  `SMALLM_KERNELS=exact`.
 
 ## Working on GPUs
 
 - `smallm devices` lists them, and `smallm bench --device 2` measures one.
 - The device tests compare models on a GPU with exact math on the CPU. They are
-  ignored by default and need a GPU:
-  `cargo test --release --lib model::device -- --ignored`.
+  ignored by default, and return at once unless `SMALLM_TEST_GPU` names a
+  device, counted from 0 in Vulkan's order:
+  `SMALLM_TEST_GPU=0 cargo test --release --lib model::device -- --ignored`.
+- `scan_speed` and `matmul_speed` in `src/gpu/vulkan/tests.rs` time the scans
+  of recurrent blocks and the products of tiles, in shapes that variables set
+  (`KERNEL=delta`, `HEADS`, `CHUNK`, `FORMAT`, `TILE`, `ACROSS` and others).
 - Mesa's lavapipe is a Vulkan driver for CPUs, which CI uses. Point
   `VK_DRIVER_FILES` at its `.json` file to test without a GPU.
 - A changed shader is compiled with `tools/shaders.py`, which needs `glslc`. A

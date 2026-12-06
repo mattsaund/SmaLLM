@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "tiles.glsl"
+
+// Puts the inputs of experts where the matrix units read them: the row of
+// each pair in the pair's slot, as tiles. Slots that hold no pair get zeros.
+// Where the router's weights multiply what the experts read (Llama 4), they
+// are applied here.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint WEIGH = 0;
+
+const uint NONE = 0xFFFFFFFFu;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Pairs rows;
+    PairsOut sorted;
+    Words order;
+    Floats weights;
+    // Groups of four elements in a row, elements in a row with its padding,
+    // and experts that each row chose.
+    uint count;
+    uint width;
+    uint used;
+};
+
+void main() {
+    uint i = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
+    uint slot = gl_WorkGroupID.y;
+    if (i >= count) {
+        return;
+    }
+    uint pair = order.at[slot];
+    uint to = tile_of_four(slot, i, width);
+    if (pair == NONE) {
+        sorted.at[to] = uvec2(0);
+        return;
+    }
+    uvec2 words = rows.at[tile_of_four(pair / used, i, width)];
+    if (WEIGH != 0) {
+        words = packed4(halves4(words) * weights.at[pair]);
+    }
+    sorted.at[to] = words;
+}

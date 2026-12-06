@@ -15,6 +15,13 @@ pub fn models_dir() -> PathBuf {
     if let Some(dir) = crate::config::get().and_then(|settings| settings.value("models")) {
         return PathBuf::from(dir);
     }
+    default_models_dir()
+}
+
+/// The models folder when nothing chooses another: `smallm/models` in each
+/// system's folder for application data. Only this folder, and the
+/// `smallm` folder around it, are SmaLLM's own.
+pub fn default_models_dir() -> PathBuf {
     let var = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())

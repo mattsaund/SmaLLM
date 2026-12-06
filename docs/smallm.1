@@ -1,0 +1,664 @@
+.TH SMALLM 1 "" "smallm 0.7.1" "User Commands"
+.SH NAME
+smallm \- a small, fast engine for language models
+.SH SYNOPSIS
+.B smallm
+\fIcommand\fR [\fIarguments\fR] [\fIoptions\fR]
+.SH DESCRIPTION
+SmaLLM runs language models in GGUF files, the format of llama.cpp and Ollama, on the CPU and on GPUs. A model is a .gguf file, or the name of a downloaded model, of which a part is enough when it singles one out. Every option of a command can also be set in the settings file, by the same name. An option on the command line wins over the file.
+.SH COMMANDS
+.TP
+\fBrun\fR <model> [prompt]
+Answer a prompt, or chat when none is given
+.TP
+\fBserve\fR <model>
+Serve an OpenAI\-compatible API
+.TP
+\fBpull\fR <user/repo>
+Download a model from Hugging Face
+.TP
+\fBlist\fR 
+List downloaded models
+.TP
+\fBrm\fR <model>
+Delete a downloaded model
+.TP
+\fBinfo\fR <model>
+Show what a model is
+.TP
+\fBbench\fR <model>
+Measure speed on this machine
+.TP
+\fBdevices\fR 
+List the GPUs that models can run on
+.TP
+\fBperplexity\fR <model>
+Measure how well a model predicts a text
+.TP
+\fBtokenize\fR <model> <text>
+Show how a model reads a text
+.TP
+\fBembed\fR <model> [text]
+Print the embedding of a text, with an embedding model
+.TP
+\fBrerank\fR <model> <query> <doc>...
+Score documents against a query
+.TP
+\fBconfig\fR 
+Show the settings file, or reset it with \-\-reset
+.TP
+\fBuninstall\fR 
+Remove SmaLLM and the models it downloaded
+.TP
+\fBversion\fR 
+Print the version
+.SH OPTIONS
+Each command's options, as 'smallm <command> \-\-help' lists them.
+.SS smallm run
+.B smallm run <model> [prompt] [options]
+.PP
+Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model.
+.TP
+\fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
+Stop after this many tokens, reasoning included unless \-\-reasoning\-budget is given (default: no limit)
+.TP
+\fB\-s\fR, \fB\-\-system\fR \fIvalue\fR
+A system message that sets the model's behavior
+.TP
+\fB\-f\fR, \fB\-\-file\fR \fIvalue\fR
+Read the prompt from a file
+.TP
+\fB\-\-stop\fR \fIvalue\fR
+Stop when this text appears. May be repeated
+.TP
+\fB\-\-session\fR \fIvalue\fR
+Keep the conversation in this file: go on with the one in it, and save it at the end
+.TP
+\fB\-\-show\-special\fR
+Show control tokens in the output
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Print how the model loaded, and the speed after every answer
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Print only the answer, without the speed and context line
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to generate with (default: one per performance core)
+.TP
+\fB\-\-threads\-batch\fR \fIvalue\fR
+Threads to read prompts with (default: every core, or \-\-threads when set)
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIvalue\fR
+Context window in tokens (default: the model's, up to 4096)
+.TP
+\fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
+Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+.TP
+\fB\-\-cache\-type\fR \fIvalue\fR
+What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+.TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
+.TP
+\fB\-\-gpu\-layers\fR \fIvalue\fR
+Layers that run on the GPU, counted from the model's end (default: as many as fit)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
+.TP
+\fB\-\-mlock\fR
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.TP
+\fB\-\-control\-vector\fR \fIvalue\fR
+A control vector for the model, a GGUF file, or file:scale
+.TP
+\fB\-\-overflow\fR \fIvalue\fR
+When the context is full: 'middle' keeps the start and drops the oldest after it, 'slide' drops the oldest, 'stop' ends the answer (default: middle)
+.TP
+\fB\-\-keep\fR \fIvalue\fR
+Tokens at the start that 'middle' keeps (default: the system prompt and first question)
+.TP
+\fB\-\-temp\fR \fIvalue\fR
+Randomness, 0 for none (default: the model's, else 0.8)
+.TP
+\fB\-\-top\-k\fR \fIvalue\fR
+Keep the k most likely tokens, 0 for all (default: the model's, else 40)
+.TP
+\fB\-\-top\-p\fR \fIvalue\fR
+Keep tokens within this probability mass (default: the model's, else 0.95)
+.TP
+\fB\-\-min\-p\fR \fIvalue\fR
+Drop tokens below this share of the best (default: the model's, else 0.05)
+.TP
+\fB\-\-repeat\-penalty\fR \fIvalue\fR
+Penalty on recent tokens, 1 for none (default: the model's, else 1.0)
+.TP
+\fB\-\-repeat\-last\-n\fR \fIvalue\fR
+Tokens the penalties look back (default: the model's, else 64)
+.TP
+\fB\-\-typical\fR \fIvalue\fR
+Keep tokens of typical surprise up to this mass, 1 for all (default: 1)
+.TP
+\fB\-\-top\-nsigma\fR \fIvalue\fR
+Keep tokens within n standard deviations of the best logit, 0 for all (default: 0)
+.TP
+\fB\-\-xtc\-probability\fR \fIvalue\fR
+How often XTC drops the most likely tokens, 0 for never (default: the model's, else 0)
+.TP
+\fB\-\-xtc\-threshold\fR \fIvalue\fR
+Probability a token needs for XTC to drop it (default: the model's, else 0.1)
+.TP
+\fB\-\-dynatemp\-range\fR \fIvalue\fR
+Let the temperature move this far with the entropy, 0 for fixed (default: 0)
+.TP
+\fB\-\-dynatemp\-exp\fR \fIvalue\fR
+How the dynamic temperature follows the entropy (default: 1)
+.TP
+\fB\-\-mirostat\fR \fIvalue\fR
+Mirostat version, 0 for off (default: the model's, else 0)
+.TP
+\fB\-\-mirostat\-ent\fR \fIvalue\fR
+Mirostat's target surprise, tau (default: the model's, else 5)
+.TP
+\fB\-\-mirostat\-lr\fR \fIvalue\fR
+Mirostat's learning rate, eta (default: the model's, else 0.1)
+.TP
+\fB\-\-dry\-multiplier\fR \fIvalue\fR
+DRY's penalty on tokens that lengthen a repetition, 0 for none (default: 0)
+.TP
+\fB\-\-dry\-base\fR \fIvalue\fR
+What DRY's penalty grows by per token of a repetition (default: 1.75)
+.TP
+\fB\-\-dry\-allowed\-length\fR \fIvalue\fR
+How long a repetition may be before DRY penalizes it (default: 2)
+.TP
+\fB\-\-dry\-penalty\-last\-n\fR \fIvalue\fR
+Recent tokens that DRY looks at, 0 for none, \-1 for all (default: 64)
+.TP
+\fB\-\-dry\-sequence\-breaker\fR \fIvalue\fR
+Text that ends a repetition for DRY, in place of line ends, ':', '"' and '*'. 'none' for no breakers. Repeatable
+.TP
+\fB\-\-adaptive\-target\fR \fIvalue\fR
+Adaptive\-p: draw tokens with a probability near this, below 0 for off (default: \-1)
+.TP
+\fB\-\-adaptive\-decay\fR \fIvalue\fR
+How slowly adaptive\-p forgets earlier choices, from 0 to 0.99 (default: 0.9)
+.TP
+\fB\-\-samplers\fR \fIvalue\fR
+The sampling steps in the order to take them, with ';' between (default: penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature)
+.TP
+\fB\-\-logit\-bias\fR \fIvalue\fR
+Add to a token's logit, as TOKEN+BIAS or TOKEN\-BIAS (\-inf bans it). Repeatable
+.TP
+\fB\-\-frequency\-penalty\fR \fIvalue\fR
+Lower a token's score for each recent use (default: 0)
+.TP
+\fB\-\-presence\-penalty\fR \fIvalue\fR
+Lower the score of every recently used token (default: 0)
+.TP
+\fB\-\-seed\fR \fIvalue\fR
+Seed of the random draw (default: random)
+.TP
+\fB\-\-grammar\fR \fIvalue\fR
+Keep the answer to this grammar, written in GBNF
+.TP
+\fB\-\-grammar\-file\fR \fIvalue\fR
+Keep the answer to the grammar in a file
+.TP
+\fB\-j\fR, \fB\-\-json\-schema\fR \fIvalue\fR
+Keep the answer to JSON that follows this schema ({} for any object)
+.TP
+\fB\-\-json\-schema\-file\fR \fIvalue\fR
+Keep the answer to JSON that follows the schema in a file
+.TP
+\fB\-\-draft\-max\fR \fIvalue\fR
+Tokens to guess ahead from what the context and the grammar say, 0 for none. Guesses are checked, so they change the speed and not the answer (default: 6)
+.TP
+\fB\-\-model\-draft\fR \fIvalue\fR
+A small model with the same vocabulary that guesses tokens ahead
+.TP
+\fB\-\-template\fR \fIvalue\fR
+A built\-in chat format instead of the model's own template: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4\-mini, zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv\-world
+.TP
+\fB\-\-chat\-template\-file\fR \fIvalue\fR
+A file with the Jinja chat template to use instead of the model's
+.TP
+\fB\-\-chat\-template\-kwargs\fR \fIvalue\fR
+Variables for the chat template, as a JSON object
+.TP
+\fB\-\-no\-jinja\fR
+Use the built\-in chat format the model's template is recognized as, if there is one
+.TP
+\fB\-\-raw\fR
+Complete the prompt as plain text, with no chat format
+.TP
+\fB\-\-think\fR \fIvalue\fR
+Whether a reasoning model thinks first: on or off, or low, medium or high for gpt\-oss and Inkling. gpt\-oss cannot turn it off (default: as the model does)
+.TP
+\fB\-\-reasoning\-budget\fR \fIvalue\fR
+End the reasoning after this many tokens, which \-\-max\-tokens then leaves out. \-1 for no end (default: \-1)
+.TP
+\fB\-\-diffusion\-steps\fR \fIvalue\fR
+Times a diffusion model reads its answer while it fills it in, at most (default: 128)
+.TP
+\fB\-\-diffusion\-algorithm\fR \fIvalue\fR
+Which tokens it puts in first: those of most confidence, lowest entropy or largest margin, or random ones (default: confidence)
+.TP
+\fB\-\-diffusion\-eps\fR \fIvalue\fR
+Fill in the answer as a whole, by timesteps down to this (default: 0.001 for Dream and RND1)
+.TP
+\fB\-\-diffusion\-block\-length\fR \fIvalue\fR
+Fill in the answer in blocks of this many tokens (default: 32 for LLaDA)
+.TP
+\fB\-\-diffusion\-visual\fR
+Draw the answer while it is filled in
+.SS smallm serve
+.B smallm serve [model...] [options]
+.PP
+Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/completions and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. The sampling options set the defaults for requests that do not give their own.
+.TP
+\fB\-\-host\fR \fIvalue\fR
+Address to listen on (default: 127.0.0.1, this machine only)
+.TP
+\fB\-p\fR, \fB\-\-port\fR \fIvalue\fR
+Port to listen on (default: 8080)
+.TP
+\fB\-\-api\-key\fR \fIvalue\fR
+Require this key as a bearer token
+.TP
+\fB\-\-parallel\fR \fIvalue\fR
+Requests answered at once, each in a context of its own (default: 4, and contexts not in use are shared)
+.TP
+\fB\-\-models\-max\fR \fIvalue\fR
+Models that stay loaded at once, when several are served (default: 2)
+.TP
+\fB\-\-slot\-save\-path\fR \fIvalue\fR
+Folder that clients may save the context to and load it from (default: none)
+.TP
+\fB\-\-pooling\fR \fIvalue\fR
+Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to generate with (default: one per performance core)
+.TP
+\fB\-\-threads\-batch\fR \fIvalue\fR
+Threads to read prompts with (default: every core, or \-\-threads when set)
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIvalue\fR
+Context window in tokens (default: the model's, up to 4096)
+.TP
+\fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
+Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+.TP
+\fB\-\-cache\-type\fR \fIvalue\fR
+What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+.TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
+.TP
+\fB\-\-gpu\-layers\fR \fIvalue\fR
+Layers that run on the GPU, counted from the model's end (default: as many as fit)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
+.TP
+\fB\-\-mlock\fR
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.TP
+\fB\-\-control\-vector\fR \fIvalue\fR
+A control vector for the model, a GGUF file, or file:scale
+.TP
+\fB\-\-overflow\fR \fIvalue\fR
+When the context is full: 'middle' keeps the start and drops the oldest after it, 'slide' drops the oldest, 'stop' ends the answer (default: middle)
+.TP
+\fB\-\-keep\fR \fIvalue\fR
+Tokens at the start that 'middle' keeps (default: the system prompt and first question)
+.TP
+\fB\-\-template\fR \fIvalue\fR
+A built\-in chat format instead of the model's own template: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4\-mini, zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv\-world
+.TP
+\fB\-\-chat\-template\-file\fR \fIvalue\fR
+A file with the Jinja chat template to use instead of the model's
+.TP
+\fB\-\-chat\-template\-kwargs\fR \fIvalue\fR
+Variables for the chat template, as a JSON object
+.TP
+\fB\-\-no\-jinja\fR
+Use the built\-in chat format the model's template is recognized as, if there is one
+.TP
+\fB\-\-raw\fR
+Complete the prompt as plain text, with no chat format
+.TP
+\fB\-\-think\fR \fIvalue\fR
+Whether a reasoning model thinks first: on or off, or low, medium or high for gpt\-oss and Inkling. gpt\-oss cannot turn it off (default: as the model does)
+.TP
+\fB\-\-reasoning\-budget\fR \fIvalue\fR
+End the reasoning after this many tokens, which \-\-max\-tokens then leaves out. \-1 for no end (default: \-1)
+.TP
+\fB\-\-temp\fR \fIvalue\fR
+Randomness, 0 for none (default: the model's, else 0.8)
+.TP
+\fB\-\-top\-k\fR \fIvalue\fR
+Keep the k most likely tokens, 0 for all (default: the model's, else 40)
+.TP
+\fB\-\-top\-p\fR \fIvalue\fR
+Keep tokens within this probability mass (default: the model's, else 0.95)
+.TP
+\fB\-\-min\-p\fR \fIvalue\fR
+Drop tokens below this share of the best (default: the model's, else 0.05)
+.TP
+\fB\-\-repeat\-penalty\fR \fIvalue\fR
+Penalty on recent tokens, 1 for none (default: the model's, else 1.0)
+.TP
+\fB\-\-repeat\-last\-n\fR \fIvalue\fR
+Tokens the penalties look back (default: the model's, else 64)
+.TP
+\fB\-\-typical\fR \fIvalue\fR
+Keep tokens of typical surprise up to this mass, 1 for all (default: 1)
+.TP
+\fB\-\-top\-nsigma\fR \fIvalue\fR
+Keep tokens within n standard deviations of the best logit, 0 for all (default: 0)
+.TP
+\fB\-\-xtc\-probability\fR \fIvalue\fR
+How often XTC drops the most likely tokens, 0 for never (default: the model's, else 0)
+.TP
+\fB\-\-xtc\-threshold\fR \fIvalue\fR
+Probability a token needs for XTC to drop it (default: the model's, else 0.1)
+.TP
+\fB\-\-dynatemp\-range\fR \fIvalue\fR
+Let the temperature move this far with the entropy, 0 for fixed (default: 0)
+.TP
+\fB\-\-dynatemp\-exp\fR \fIvalue\fR
+How the dynamic temperature follows the entropy (default: 1)
+.TP
+\fB\-\-mirostat\fR \fIvalue\fR
+Mirostat version, 0 for off (default: the model's, else 0)
+.TP
+\fB\-\-mirostat\-ent\fR \fIvalue\fR
+Mirostat's target surprise, tau (default: the model's, else 5)
+.TP
+\fB\-\-mirostat\-lr\fR \fIvalue\fR
+Mirostat's learning rate, eta (default: the model's, else 0.1)
+.TP
+\fB\-\-dry\-multiplier\fR \fIvalue\fR
+DRY's penalty on tokens that lengthen a repetition, 0 for none (default: 0)
+.TP
+\fB\-\-dry\-base\fR \fIvalue\fR
+What DRY's penalty grows by per token of a repetition (default: 1.75)
+.TP
+\fB\-\-dry\-allowed\-length\fR \fIvalue\fR
+How long a repetition may be before DRY penalizes it (default: 2)
+.TP
+\fB\-\-dry\-penalty\-last\-n\fR \fIvalue\fR
+Recent tokens that DRY looks at, 0 for none, \-1 for all (default: 64)
+.TP
+\fB\-\-dry\-sequence\-breaker\fR \fIvalue\fR
+Text that ends a repetition for DRY, in place of line ends, ':', '"' and '*'. 'none' for no breakers. Repeatable
+.TP
+\fB\-\-adaptive\-target\fR \fIvalue\fR
+Adaptive\-p: draw tokens with a probability near this, below 0 for off (default: \-1)
+.TP
+\fB\-\-adaptive\-decay\fR \fIvalue\fR
+How slowly adaptive\-p forgets earlier choices, from 0 to 0.99 (default: 0.9)
+.TP
+\fB\-\-samplers\fR \fIvalue\fR
+The sampling steps in the order to take them, with ';' between (default: penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature)
+.TP
+\fB\-\-logit\-bias\fR \fIvalue\fR
+Add to a token's logit, as TOKEN+BIAS or TOKEN\-BIAS (\-inf bans it). Repeatable
+.TP
+\fB\-\-frequency\-penalty\fR \fIvalue\fR
+Lower a token's score for each recent use (default: 0)
+.TP
+\fB\-\-presence\-penalty\fR \fIvalue\fR
+Lower the score of every recently used token (default: 0)
+.TP
+\fB\-\-seed\fR \fIvalue\fR
+Seed of the random draw (default: random)
+.TP
+\fB\-\-draft\-max\fR \fIvalue\fR
+Tokens to guess ahead from what the context and the grammar say, 0 for none. Guesses are checked, so they change the speed and not the answer (default: 6)
+.TP
+\fB\-\-model\-draft\fR \fIvalue\fR
+A small model with the same vocabulary that guesses tokens ahead
+.SS smallm pull
+.B smallm pull <user/repo>[:quantization]
+.PP
+smallm pull <url> Downloads a GGUF model from Hugging Face, or from any URL. Examples: smallm pull bartowski/SmolLM2\-135M\-Instruct\-GGUF smallm pull Qwen/Qwen2.5\-0.5B\-Instruct\-GGUF:q8_0
+.SS smallm list
+.B smallm list
+.PP
+Lists the downloaded models, with their sizes, and the folder they are kept in. The models setting, or SMALLM_MODELS, chooses the folder.
+.SS smallm rm
+.B smallm rm <model> [options]
+.PP
+Deletes a downloaded model. Part of its name is enough when it singles one out. Asks first.
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Delete without asking first
+.SS smallm info
+.B smallm info <model> [options]
+.PP
+Shows what a model is: its size, shape, format and tokenizer.
+.TP
+\fB\-m\fR, \fB\-\-metadata\fR
+List every metadata entry in the file
+.TP
+\fB\-\-tensors\fR
+List every tensor with its format and shape
+.SS smallm bench
+.B smallm bench <model> [options]
+.PP
+Measures prompt reading and generation speed.
+.TP
+\fB\-p\fR, \fB\-\-prompt\-tokens\fR \fIvalue\fR
+Tokens in the prompt (default: 256)
+.TP
+\fB\-n\fR, \fB\-\-gen\-tokens\fR \fIvalue\fR
+Tokens to generate (default: 128)
+.TP
+\fB\-r\fR, \fB\-\-repeat\fR \fIvalue\fR
+Runs to take the best of (default: 3)
+.TP
+\fB\-\-profile\fR
+Show where generation time goes, stage by stage
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to generate with (default: one per performance core)
+.TP
+\fB\-\-threads\-batch\fR \fIvalue\fR
+Threads to read prompts with (default: every core, or \-\-threads when set)
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIvalue\fR
+Context window in tokens (default: the model's, up to 4096)
+.TP
+\fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
+Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+.TP
+\fB\-\-cache\-type\fR \fIvalue\fR
+What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+.TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
+.TP
+\fB\-\-gpu\-layers\fR \fIvalue\fR
+Layers that run on the GPU, counted from the model's end (default: as many as fit)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
+.TP
+\fB\-\-mlock\fR
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.TP
+\fB\-\-control\-vector\fR \fIvalue\fR
+A control vector for the model, a GGUF file, or file:scale
+.SS smallm devices
+.B smallm devices
+.PP
+Lists the GPUs that models can run on, by the numbers that \-\-device takes.
+.SS smallm perplexity
+.B smallm perplexity <model> \-f <text file> [options]
+.PP
+Measures how well a model predicts a text: the perplexity, lower is better. The text is read in chunks of \-\-ctx tokens (default: 512), and the second half of each is scored, as llama.cpp's llama\-perplexity does.
+.TP
+\fB\-f\fR, \fB\-\-file\fR \fIvalue\fR
+The text, or '\-' for standard input
+.TP
+\fB\-p\fR, \fB\-\-prompt\fR \fIvalue\fR
+The text itself
+.TP
+\fB\-\-chunks\fR \fIvalue\fR
+Stop after this many chunks (default: all of the text)
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to generate with (default: one per performance core)
+.TP
+\fB\-\-threads\-batch\fR \fIvalue\fR
+Threads to read prompts with (default: every core, or \-\-threads when set)
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIvalue\fR
+Context window in tokens (default: the model's, up to 4096)
+.TP
+\fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
+Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+.TP
+\fB\-\-cache\-type\fR \fIvalue\fR
+What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+.TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
+.TP
+\fB\-\-gpu\-layers\fR \fIvalue\fR
+Layers that run on the GPU, counted from the model's end (default: as many as fit)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
+.TP
+\fB\-\-mlock\fR
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.TP
+\fB\-\-control\-vector\fR \fIvalue\fR
+A control vector for the model, a GGUF file, or file:scale
+.SS smallm tokenize
+.B smallm tokenize <model> <text> [options]
+.PP
+Shows the tokens a model reads a text as.
+.TP
+\fB\-\-no\-special\fR
+Do not add the beginning token or parse control tokens
+.TP
+\fB\-\-ids\fR
+Print only the token ids, on one line
+.SS smallm embed
+.B smallm embed <model> [text...]
+.PP
+Prints the embedding of each text, one JSON array per line, scaled to length one so that a dot product compares two texts. Without texts, each line of standard input is one. The encoders of speech models, and others with '\-\-pooling none', give an array for every token, as it is. So does a vocoder for every code.
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to compute with (default: every physical core)
+.TP
+\fB\-\-pooling\fR \fIvalue\fR
+Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
+.TP
+\fB\-\-ids\fR
+The texts are ids of tokens, with spaces in between
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.SS smallm rerank
+.B smallm rerank <model> <query> <document>...
+.PP
+Scores how well each document answers the query, with a reranking model, and prints the documents from best to worst, each after its score.
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to compute with (default: every physical core)
+.TP
+\fB\-\-pooling\fR \fIvalue\fR
+Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
+.TP
+\fB\-\-ids\fR
+The texts are ids of tokens, with spaces in between
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.SS smallm config
+.B smallm config [options]
+.PP
+Shows the settings in effect and where they are kept. The settings file holds every setting of the program, one `name = value` per line, named like the command\-line options. An option on the command line wins over the file. The first run writes the file with the defaults.
+.TP
+\fB\-\-reset\fR
+Write the default settings, replacing what the file holds
+.TP
+\fB\-\-path\fR
+Print where the settings file is, and nothing else
+.SS smallm uninstall
+.B smallm uninstall [options]
+.PP
+Removes SmaLLM from this computer: this program, the models it downloaded and the folder they are kept in, and on Windows the PATH entry the installer added. It lists what it will remove and asks first.
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Remove without asking first
+.TP
+\fB\-\-keep\-models\fR
+Leave downloaded models where they are
+.SH CHAT
+Without a prompt, 'smallm run' opens a chat, which takes these commands:
+.TP
+\fB/clear\fR
+forget the conversation
+.TP
+\fB/system <text>\fR
+set the system message and start over
+.TP
+\fB/save <file>\fR
+save the conversation
+.TP
+\fB/load <file>\fR
+go on with a saved one
+.TP
+\fB/help\fR
+show this list
+.TP
+\fB/exit\fR
+leave (Ctrl+D works too)
+.PP
+Start a message with """ to write several lines, and end it the same way.
+.PP
+Ctrl+C stops an answer.
+.SH FILES
+.TP
+\fI~/.config/smallm/smallm.conf\fR
+The settings, one line per option (on macOS in ~/Library/Application Support/smallm, on Windows in %APPDATA%\esmallm). 'smallm config' shows them and where they are.
+.TP
+\fI~/.local/share/smallm/models\fR
+Downloaded models (on macOS in ~/Library/Application Support/smallm, on Windows in %LOCALAPPDATA%\esmallm), unless the models setting or SMALLM_MODELS chooses another folder.
+.SH ENVIRONMENT
+.TP
+\fBSMALLM_MODELS\fR
+The folder that models are downloaded to and found in.
+.TP
+\fBSMALLM_CONFIG\fR
+The settings file to use instead of the usual one.
+.SH EXAMPLES
+.nf
+smallm pull bartowski/SmolLM2\-135M\-Instruct\-GGUF
+smallm run SmolLM2\-135M
+smallm run SmolLM2\-135M "Why is the sky blue?"
+smallm serve SmolLM2\-135M \-\-port 8080
+smallm bench SmolLM2\-135M \-\-device 1
+.fi
+.SH SEE ALSO
+https://github.com/mattsaund/SmaLLM

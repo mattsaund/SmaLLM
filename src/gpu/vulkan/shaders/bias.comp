@@ -3,9 +3,11 @@
 #include "common.glsl"
 #include "tiles.glsl"
 
-// Adds a bias to the products of a batch, which are tiles.
+// Adds a bias to the products of a batch, which are tiles. With experts, the
+// vectors are sorted by expert in tiles, and each expert has a row of biases.
 
 layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint EXPERTS = 0;
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict buffer PairsOut {
     uvec2 at[];
@@ -17,12 +19,27 @@ layout(push_constant, scalar) uniform Push {
     // Groups of four elements: in a row, and in a row with its padding.
     uint count;
     uint stride;
+    // The expert of each tile of vectors, and vectors in a tile.
+    Words tile_expert;
+    uint tile;
 };
+
+const uint NONE = 0xFFFFFFFFu;
 
 void main() {
     uint i = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
+    uint vector = gl_WorkGroupID.y;
+    uint first = 0;
+    if (EXPERTS != 0) {
+        uint expert = tile_expert.at[vector / tile];
+        if (expert == NONE) {
+            return;
+        }
+        // Each expert's row of biases is padded to whole groups of 32.
+        first = expert * ((count + 7) / 8 * 8);
+    }
     if (i < count) {
-        uint at = tile_of_four(gl_WorkGroupID.y, i, 4 * stride);
-        rows.at[at] = packed4(halves4(rows.at[at]) + bias.at[i] / 16.0);
+        uint at = tile_of_four(vector, i, 4 * stride);
+        rows.at[at] = packed4(halves4(rows.at[at]) + bias.at[first + i] / 16.0);
     }
 }

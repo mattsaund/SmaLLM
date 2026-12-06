@@ -1105,9 +1105,11 @@ pub(super) unsafe fn tile_dot(
             let mut partial = 0.0f32;
             for index in g * group / run..(g + 1) * group / run {
                 let mut integer = 0i32;
-                for col in index * run..(index + 1) * run {
+                let first = index * run;
+                for (offset, &value) in a[first..first + run].iter().enumerate() {
+                    let col = first + offset;
                     let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4];
-                    integer += weight as i32 * a[col] as i32;
+                    integer += weight as i32 * value as i32;
                 }
                 let at = index * run / 16 * height + r;
                 partial += tile.scale[at] * integer as f32;

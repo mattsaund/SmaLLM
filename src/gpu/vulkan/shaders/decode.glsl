@@ -60,6 +60,9 @@ void fetch32(Quads w, uint row, uint groups, uint g, out uvec4 raw[8]) {
         [[unroll]] for (uint i = 0; i < 3; i++) {
             raw[i] = w.at[row + 3 * g + i];
         }
+    } else if (FORMAT == MXFP4) {
+        raw[0] = w.at[row + g];
+        raw[1].x = w.at[row + groups + g / 16][(g / 4) & 3];
     } else {
         [[unroll]] for (uint i = 0; i < 8; i++) {
             raw[i] = w.at[row + 8 * g + i];
@@ -160,6 +163,12 @@ void unpack32(uvec4 raw[8], uint g, out f16vec4 weights[8]) {
         [[unroll]] for (uint k = 0; k < 4; k++) {
             weights[k] = f16vec4(d.x * signed_bytes(raw[0][k]) + d.z);
             weights[4 + k] = f16vec4(d.y * signed_bytes(raw[1][k]) + d.w);
+        }
+    } else if (FORMAT == MXFP4) {
+        float scale = e8m0_half(bitfieldExtract(raw[1].x, int(8 * (g & 3)), 8));
+        [[unroll]] for (uint k = 0; k < 4; k++) {
+            weights[k] = f16vec4(scale * levels(raw[0][k]));
+            weights[4 + k] = f16vec4(scale * levels(raw[0][k] >> 4));
         }
     } else {
         [[unroll]] for (uint k = 0; k < 8; k++) {

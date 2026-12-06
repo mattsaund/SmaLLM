@@ -77,6 +77,31 @@ pub enum Kernel {
     Attend,
     /// Attention of many rows of one conversation, with cooperative matrices.
     AttendMany,
+    /// Chooses the experts of each row from its router's scores.
+    Choose,
+    /// Sorts the pairs of a row and an expert by expert, for the matrix
+    /// units.
+    Sort,
+    /// Puts the rows of pairs where the matrix units read them.
+    Gather,
+    /// Adds what the experts of each row put out to its hidden state.
+    Mix,
+    /// Short convolutions over positions: LFM's, and those of the signals of
+    /// Mamba blocks and delta nets.
+    Conv,
+    /// The norms of what Mamba 1 and PLaMo 2 make of their signal before
+    /// their scan: the time step in low-rank form, B and C.
+    LowRank,
+    /// The scan of Mamba blocks.
+    Scan,
+    /// The same for many rows, a chunk of them at a time.
+    ScanMany,
+    /// Delta nets: linear attention through a matrix per head.
+    Delta,
+    /// The same for many rows, a chunk of them at a time.
+    DeltaMany,
+    /// The gates and norms between a recurrent block and its output.
+    Gated,
 }
 
 /// A program that a backend has translated. It can be run any number of

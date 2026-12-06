@@ -1,0 +1,100 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "states.glsl"
+
+// What Mamba 1 and PLaMo 2 project their convolved signal to, made ready for
+// what reads it next: the time step in low-rank form, B and C, in place.
+// Where the model normalizes them, each gets an RMS norm of its own, without
+// gains (Falcon Mamba) or with them (Jamba, PLaMo 2).
+//
+// The time steps go on to a projection of their own. That reads the padding
+// of their rows as well, which is made zeros, and it reads tiles of values
+// as they are. Tiles that a product made hold values 16 times smaller, so
+// those of the time steps are made 16 times larger. B and C stay in the form
+// they were in, for the scan.
+//
+// A workgroup takes one of the three parts of a row, a group of four
+// elements in each invocation. B and C start at multiples of four.
+
+layout(local_size_x = 128) in;
+// The rows are tiles.
+layout(constant_id = 1) const uint TILED = 0;
+// 0: no norms. 1: norms without gains. 2: norms with gains.
+layout(constant_id = 2) const uint NORMS = 0;
+
+layout(push_constant, scalar) uniform Push {
+    // The time steps, rows of `step_stride` floats, and B and C, rows of
+    // `bc_stride`, or tiles that wide.
+    Output steps;
+    Output bc;
+    // The gains of the three norms.
+    Floats step_gain;
+    Floats b_gain;
+    Floats c_gain;
+    uint rank;
+    uint state;
+    uint step_stride;
+    uint bc_stride;
+    uint b_column;
+    uint c_column;
+    float eps;
+};
+
+// Group `i` of four elements of a part of a row, which starts at `first` and
+// is `width` long. Zeros past its end.
+vec4 read4(Output from, uint row, uint first, uint i, uint width, uint stride) {
+    vec4 value = vec4(0.0);
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        uint column = 4 * i + e;
+        if (column < width) {
+            value[e] = projected(Floats(from), TILED != 0, row, first + column, stride);
+        }
+    }
+    return value;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint which = gl_WorkGroupID.y;
+    // B, C, or the time steps with the padding of their rows.
+    Output to = bc;
+    Floats gain = b_gain;
+    uint first = b_column;
+    uint width = state;
+    uint stride = bc_stride;
+    uint quads = (state + 3) / 4;
+    float back = TILED != 0 ? 0.0625 : 1.0;
+    if (which == 0) {
+        to = steps;
+        gain = step_gain;
+        first = 0;
+        width = rank;
+        stride = step_stride;
+        quads = step_stride / 4;
+        back = 1.0;
+    } else if (which == 2) {
+        gain = c_gain;
+        first = c_column;
+    }
+    float scale = 1.0;
+    if (NORMS != 0) {
+        float sum = 0.0;
+        for (uint i = gl_LocalInvocationIndex; 4 * i < width; i += 128) {
+            vec4 value = read4(to, row, first, i, width, stride);
+            sum += dot(value, value);
+        }
+        scale = inversesqrt(workgroup_add(sum) / float(width) + eps);
+    }
+    for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
+        vec4 value = read4(to, row, first, i, width, stride) * scale;
+        if (NORMS == 2) {
+            [[unroll]] for (uint e = 0; e < 4; e++) {
+                uint column = 4 * i + e;
+                value[e] *= column < width ? gain.at[column] : 0.0;
+            }
+        }
+        put4(to, TILED != 0, row, first / 4 + i, stride, value * back);
+    }
+}

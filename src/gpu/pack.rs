@@ -9,6 +9,9 @@
 //! whose byte `j` has weight `j` in its low half and weight `16 + j` in its
 //! high half. Fields of two bits and of one bit are placed so that a shift
 //! and a mask leave the fields of four neighbors in the four bytes of a word.
+//!
+//! MXFP4 is the one format whose codes are not numbers: each stands for one
+//! of sixteen levels, which the shaders look up.
 
 use crate::tensor::TensorType;
 use crate::tensor::quant::{DecodedRow, decode_row};
@@ -32,6 +35,8 @@ pub enum Format {
     /// 8-bit integers with a scale and an offset for every 16, which any
     /// quantized format turns into exactly.
     Wide = 13,
+    /// 4-bit codes of levels, with a power of two for every 32.
+    Mxfp4 = 14,
 }
 
 impl Format {
@@ -51,6 +56,7 @@ impl Format {
             TensorType::Q4K => Format::Q4K,
             TensorType::Q5K => Format::Q5K,
             TensorType::Q6K => Format::Q6K,
+            TensorType::Mxfp4 => Format::Mxfp4,
             _ => Format::Wide,
         }
     }
@@ -73,6 +79,8 @@ impl Format {
             Format::Q5_0 => groups + groups.div_ceil(4) + groups.div_ceil(8),
             Format::Q5_1 => groups + 2 * groups.div_ceil(4),
             Format::Wide => 3 * groups,
+            // A byte of exponent for each group.
+            Format::Mxfp4 => groups + groups.div_ceil(16),
         }
     }
 }
@@ -139,15 +147,17 @@ fn k_head(block: &[u8]) -> [u32; 4] {
 }
 
 /// Packs one row of `cols` weights of type `ty` into `out`, which holds as
-/// many words as the format takes. `decoded` is scratch.
+/// many words as `format` takes. That is the type's own format, or the wide
+/// one, which every type can be read in. `decoded` is scratch.
 pub fn pack_row(
+    format: Format,
     ty: TensorType,
     cols: usize,
     row: &[u8],
     decoded: &mut DecodedRow,
     out: &mut [u32],
 ) {
-    let format = Format::of(ty);
+    debug_assert!(format == Format::of(ty) || format == Format::Wide);
     let groups = cols.div_ceil(32);
     debug_assert_eq!(out.len(), 4 * format.row_quads(cols));
     let blocks = || row.chunks_exact(ty.block_bytes());
@@ -162,6 +172,19 @@ pub fn pack_row(
         Format::F16 | Format::Bf16 => {
             let halves = row.chunks_exact(2).map(|half| u16_at(half, 0));
             return put_halves(halves, out);
+        }
+        Format::Mxfp4 => {
+            // A block's codes are laid out as the shaders read 4-bit codes.
+            // Its exponent goes after all the codes, a byte for each group.
+            out.fill(0);
+            for (g, block) in blocks().enumerate() {
+                for (word, codes) in block[1..].chunks_exact(4).enumerate() {
+                    out[4 * g + word] =
+                        u32::from_le_bytes([codes[0], codes[1], codes[2], codes[3]]);
+                }
+                out[4 * groups + g / 4] |= u32::from(block[0]) << (8 * (g % 4));
+            }
+            return;
         }
         _ => decode_row(ty, row, decoded),
     }
@@ -307,6 +330,6 @@ pub fn pack_row(
                 }
             }
         }
-        Format::F32 | Format::F16 | Format::Bf16 => unreachable!("packed above"),
+        Format::F32 | Format::F16 | Format::Bf16 | Format::Mxfp4 => unreachable!("packed above"),
     }
 }

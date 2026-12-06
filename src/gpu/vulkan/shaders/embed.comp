@@ -27,6 +27,7 @@ layout(push_constant, scalar) uniform Push {
 #include "formats.glsl"
 
 void main() {
+    start_formats();
     uint i = gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex;
     if (i >= width) {
         return;

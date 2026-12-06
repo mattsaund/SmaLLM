@@ -2,12 +2,28 @@
 //!
 //! The lists below name every setting there is, so that a new one does not
 //! compile until someone decides whether the GPU knows it.
+//!
+//! The short convolutions and the recurrent blocks have Vulkan's shaders
+//! only. On a device of another backend they are `ported` false, and run on
+//! the CPU with the layers before them.
 
-use crate::model::config::{Config, LayerSpec, Mixer, Scored};
+use super::mixers::{MOST_CHANNEL_STATE, MOST_STATE, MOST_TAPS, MOST_WIDTH};
+use crate::model::config::{
+    Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Routing, Scored, Ssm,
+};
 use crate::model::head_norm::HeadNorm;
 use crate::model::weights::{
-    AttentionWeights, Dense, Extras, FeedForward, Layer, MixerWeights, Weights,
+    AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, Experts, Extras, FeedForward,
+    Layer, LightningWeights, MambaWeights, MixerWeights, Weights,
 };
+
+/// The most experts a layer may have on a GPU, and the most that a row may
+/// go through: what the shaders that choose and sort them hold.
+const MOST_EXPERTS: usize = 1024;
+const MOST_USED: usize = 16;
+
+/// What is said of the blocks that a backend has no shaders for yet.
+const NOT_PORTED: &str = "short convolutions and recurrent blocks, with Metal";
 
 /// The first reason that holds.
 fn first(reasons: &[(bool, &'static str)]) -> Option<&'static str> {
@@ -44,7 +60,9 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         pooling: _,
         diffusion: _,
         decision: _,
-        // What is in the rotary tables, or in the weights.
+        // What is in the rotary tables, or in the weights. Blocks that are
+        // halves are blocks without a mixer or without a network.
+        halves: _,
         rope_sections: _,
         rope_attn_factor: _,
         long_context_after: _,
@@ -72,6 +90,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         chunked: _,
         causal: _,
         parallel: _,
+        norm_residual: _,
         // What they do not.
         inner_eps,
         scored,
@@ -81,7 +100,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         unit_heads,
         conv_kernel: _,
         per_layer_embd: _,
-        norm_residual,
         alibi,
         post_gain_first,
         unit_post_norm,
@@ -90,7 +108,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         own_value_eps: _,
         value_routing,
         altup,
-        halves,
         experts_beside,
         rwkv,
         inkling,
@@ -139,7 +156,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         (inner_eps.is_some(), "its norms inside of attention"),
         (*embedding_skips, "embeddings that join every block"),
         (*unit_heads, "norms of what heads put out"),
-        (norm_residual.is_some(), "residuals that are normalized"),
         (*alibi != 0.0, "attention by distance"),
         (*post_gain_first, "gains before norms"),
         (*unit_post_norm, "norms without gains after blocks"),
@@ -151,7 +167,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
             *altup || hyper.is_some() || *residual_group > 0,
             "several residual streams",
         ),
-        (*halves, "blocks that are half ones"),
         (*experts_beside, "experts beside the network"),
         (per_layer_inputs.is_some(), "inputs per layer"),
         (rwkv.is_some(), "RWKV"),
@@ -170,8 +185,15 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
     ])
 }
 
-/// Why a layer cannot run on a GPU, if that is so.
-pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&'static str> {
+/// Why a layer cannot run on a GPU, if that is so. `ported` says whether
+/// the devices have the shaders of experts, convolutions and recurrent
+/// blocks. Metal has none of them yet.
+pub fn layer_lacks(
+    config: &Config,
+    layer: &Layer,
+    spec: &LayerSpec,
+    ported: bool,
+) -> Option<&'static str> {
     let LayerSpec {
         mixer,
         beside,
@@ -188,7 +210,7 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
         kv_source: _,
         taps,
         attention_scale: _,
-        bare,
+        bare: _,
         sparsity,
         activation: _,
         expert_activation: _,
@@ -196,7 +218,7 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
         mla,
         index,
         block_rows,
-        pool_floats: _,
+        pool_floats,
         attn_scales,
         ffn_scales,
         n_ff: _,
@@ -205,8 +227,8 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
     let Layer {
         attn_norm: _,
         mixer: weights,
-        beside: _,
-        attn_post_norm: _,
+        beside: beside_weights,
+        attn_post_norm,
         ffn_norm: _,
         ffn,
         ffn_post_norm: _,
@@ -216,16 +238,29 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
         per_layer,
         output_scale,
     } = layer;
+    let recurrent = !matches!(mixer, Mixer::Attention | Mixer::None) || beside.is_some();
+    let attends = *mixer == Mixer::Attention;
     let lacks = first(&[
-        (*mixer != Mixer::Attention, "blocks other than attention"),
-        (beside.is_some(), "blocks beside attention"),
-        (*head_dim > 256, "heads this wide"),
+        (recurrent && !ported, NOT_PORTED),
         (
-            *value_dim != 0 && value_dim != head_dim,
+            recurrent && config.parallel,
+            "networks beside recurrent blocks",
+        ),
+        (
+            matches!(mixer, Mixer::Linear | Mixer::Rwkv6 | Mixer::Rwkv7),
+            "its kind of blocks",
+        ),
+        (
+            beside.is_some() && attn_post_norm.is_some(),
+            "norms after blocks beside attention",
+        ),
+        (*pool_floats > 0, "blocks that keep more than their mixer"),
+        (attends && *head_dim > 256, "heads this wide"),
+        (
+            attends && *value_dim != 0 && value_dim != head_dim,
             "values of another width than keys",
         ),
         (!taps.is_empty(), "blocks that read several others"),
-        (*bare, "blocks without a network"),
         (*sparsity != 0.0, "sparse gates"),
         (mla.is_some(), "latent attention"),
         (index.is_some() || block_rows.is_some(), "sparse attention"),
@@ -241,32 +276,253 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
     if lacks.is_some() {
         return lacks;
     }
-    let MixerWeights::Attention(w) = weights else {
-        return Some("blocks other than attention");
+    let lacks = match (weights, *mixer) {
+        (MixerWeights::Attention(w), _) => attention_lacks(config, w, spec),
+        (MixerWeights::ShortConv(w), _) => conv_lacks(config, w),
+        (MixerWeights::Mamba(w), Mixer::Mamba(ssm)) => mamba_lacks(&ssm, w),
+        (MixerWeights::Delta(w), Mixer::DeltaNet(shape)) => delta_lacks(&shape, w),
+        (MixerWeights::Lightning(w), Mixer::Lightning(shape)) => lightning_lacks(&shape, w),
+        (MixerWeights::None, _) => None,
+        _ => Some("its kind of blocks"),
     };
-    if let Some(lacks) = attention_lacks(config, w, spec) {
-        return Some(lacks);
+    if lacks.is_some() {
+        return lacks;
+    }
+    if let (Some(w), Some(ssm)) = (beside_weights, beside) {
+        if let Some(lacks) = mamba_lacks(ssm, w) {
+            return Some(lacks);
+        }
     }
     match ffn {
-        FeedForward::Dense(dense) => {
-            let Dense {
-                gate: _,
-                up: _,
-                down: _,
-                sub_norm,
-                divisors,
-                switched,
-            } = &**dense;
-            first(&[
-                (sub_norm.is_some(), "norms inside of blocks"),
-                (divisors.is_some(), "divisors inside of blocks"),
-                (switched.is_some(), "adapters that are part of the model"),
-            ])
-        }
-        FeedForward::Experts(_) => Some("experts"),
-        FeedForward::None => Some("blocks without a network"),
+        FeedForward::Dense(dense) => dense_lacks(dense),
+        FeedForward::Experts(_) if !ported => Some("experts, with Metal"),
+        FeedForward::Experts(experts) => experts_lack(config, experts, spec),
+        FeedForward::None => None,
         FeedForward::ChannelMix(_) => Some("RWKV"),
     }
+}
+
+fn dense_lacks(dense: &Dense) -> Option<&'static str> {
+    let Dense {
+        gate: _,
+        up: _,
+        down: _,
+        sub_norm,
+        divisors,
+        switched,
+    } = dense;
+    first(&[
+        (sub_norm.is_some(), "norms inside of blocks"),
+        (divisors.is_some(), "divisors inside of blocks"),
+        (switched.is_some(), "adapters that are part of the model"),
+    ])
+}
+
+/// Why a mixture of experts cannot run on a GPU, if that is so. The shaders
+/// choose experts by a softmax, a sigmoid or a softplus of the scores, with
+/// a choice bias, weights that are normalized or scaled or multiply what the
+/// experts read, a network that every row goes through, and biases of each
+/// expert's projections.
+fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'static str> {
+    let Some(routing) = config.routing else {
+        return Some("experts without a router");
+    };
+    let Routing {
+        count: _,
+        used: _,
+        gating: _,
+        normalize: _,
+        sum_eps: _,
+        scale: _,
+        weigh_inputs: _,
+        groups,
+        groups_used: _,
+        by_scores,
+        early,
+        normed,
+        shared_scale: _,
+        chunks: second,
+    } = routing;
+    let Experts {
+        router: _,
+        depth,
+        choice_bias: _,
+        by_token,
+        gate: _,
+        up: _,
+        down: _,
+        biases: _,
+        scales,
+        shared,
+        latent,
+        post_norm,
+        chunks,
+    } = w;
+    let shared_lacks = shared.as_ref().and_then(|(dense, _)| dense_lacks(dense));
+    first(&[
+        (shared_lacks.is_some(), shared_lacks.unwrap_or("")),
+        (depth.is_some(), "routers that pass a state on"),
+        (by_token.is_some(), "experts by token"),
+        (latent.is_some(), "experts in a latent space"),
+        (post_norm.is_some(), "norms of what experts put out"),
+        (
+            chunks.is_some() || second.is_some(),
+            "a second mixture of experts",
+        ),
+        (scales.iter().any(Option::is_some), "scales of experts"),
+        (groups > 1, "experts chosen in groups"),
+        (by_scores, "experts chosen by their scores"),
+        (early, "routers that read the block's input"),
+        (normed, "routers with a norm of their own"),
+        (config.parallel, "experts beside attention"),
+        (
+            w.count() > MOST_EXPERTS || spec.experts_used > MOST_USED || spec.experts_used == 0,
+            "so many experts",
+        ),
+    ])
+}
+
+/// Why a short convolution cannot run on a GPU.
+fn conv_lacks(config: &Config, w: &ConvWeights) -> Option<&'static str> {
+    let ConvWeights {
+        b,
+        c,
+        x,
+        kernel: _,
+        out_proj: _,
+    } = w;
+    // The three maps are rows of one matrix, in this order.
+    let parts = [b, c, x];
+    let together = parts.iter().enumerate().all(|(index, part)| {
+        part.matrix.offset == b.matrix.offset
+            && part.first_row == b.first_row + index * config.n_embd
+            && part.bias.is_none()
+    });
+    first(&[
+        (config.conv_kernel > MOST_TAPS, "convolutions this long"),
+        (!together, "convolutions of their own layout"),
+    ])
+}
+
+/// Why a Mamba block cannot run on a GPU.
+fn mamba_lacks(ssm: &Ssm, w: &MambaWeights) -> Option<&'static str> {
+    let Ssm {
+        mamba2,
+        inner,
+        state,
+        conv_kernel,
+        dt_rank: _,
+        groups,
+        dt_b_c_norm: _,
+        plamo_heads,
+    } = ssm;
+    let MambaWeights {
+        z,
+        x,
+        conv: _,
+        conv_bias: _,
+        low_rank,
+        dt: _,
+        a: _,
+        d: _,
+        norm: _,
+        norm_eps,
+        out: _,
+    } = w;
+    let per_channel = !ssm.decays_by_head();
+    // The input projection is one matrix, which yields the gate and the
+    // signal, and in Mamba 2 the time steps. Mamba 1 and PLaMo 2 project the
+    // signal to the time steps, B and C with one more, where C follows B.
+    let together = z.matrix.offset == x.matrix.offset && z.first_row.min(x.first_row) == 0;
+    let low = match low_rank {
+        Some(low) => {
+            let one = [&low.b, &low.c]
+                .iter()
+                .all(|part| part.matrix.offset == low.dt.matrix.offset);
+            !*mamba2 && one && low.c.first_row == low.b.first_row + state
+        }
+        None => *mamba2,
+    };
+    // PLaMo 2's gates and signals take turns, head by head.
+    let turns = *plamo_heads == 0 || (z.first_row == 0 && x.first_row == 0);
+    first(&[
+        (*conv_kernel > MOST_TAPS, "convolutions this long"),
+        (
+            *state > MOST_STATE || (per_channel && *state > MOST_CHANNEL_STATE),
+            "Mamba blocks with this much state",
+        ),
+        (norm_eps.is_some(), "norms of their own in Mamba blocks"),
+        // Shaders take groups of four channels, and of four elements of the
+        // B and C that a projection makes.
+        (
+            inner % 4 != 0 || (inner / groups) % 4 != 0 || (low_rank.is_some() && state % 4 != 0),
+            "Mamba blocks of this width",
+        ),
+        (
+            !together || !low || !turns,
+            "Mamba blocks of their own layout",
+        ),
+    ])
+}
+
+/// Why a delta net cannot run on a GPU.
+fn delta_lacks(shape: &DeltaNet, w: &DeltaWeights) -> Option<&'static str> {
+    let DeltaNet {
+        heads,
+        key_heads,
+        grouped: _,
+        width,
+        conv_kernel,
+        rank: _,
+        unit_eps: _,
+        sigmoid: _,
+        kind,
+    } = shape;
+    let DeltaWeights {
+        inputs,
+        z,
+        gates,
+        alpha_bias: _,
+        write,
+        rates: _,
+        conv_bias: _,
+        norm: _,
+        out: _,
+    } = w;
+    let factored = match gates {
+        DeltaGates::Apart(_, alpha) => alpha.down.is_some(),
+        DeltaGates::Grouped(_) => false,
+    };
+    let kimi = matches!(kind, DeltaKind::Kimi { .. });
+    first(&[
+        (
+            *width > MOST_WIDTH || width % 4 != 0,
+            "delta nets with heads this wide",
+        ),
+        (*conv_kernel > MOST_TAPS, "convolutions this long"),
+        (heads % key_heads != 0, "delta nets of their own layout"),
+        (
+            kimi || inputs.len() != 1 || factored || z.down.is_some() || write.is_some(),
+            "Kimi's delta attention",
+        ),
+    ])
+}
+
+/// Why lightning attention cannot run on a GPU. Its shaders are those of
+/// the delta nets.
+fn lightning_lacks(shape: &Lightning, w: &LightningWeights) -> Option<&'static str> {
+    let Lightning { heads: _, width } = shape;
+    let LightningWeights {
+        qkv: _,
+        gate: _,
+        norm: _,
+        out: _,
+        decays: _,
+    } = w;
+    first(&[(
+        *width > MOST_WIDTH || width % 4 != 0,
+        "lightning attention with heads this wide",
+    )])
 }
 
 fn attention_lacks(
@@ -298,8 +554,9 @@ fn attention_lacks(
         })
     };
     first(&[
+        // Gates that follow each head's query are taken apart.
         (
-            gate.is_none() && q.rows != spec.q_dim(),
+            gate.is_none() && q.rows != spec.q_dim() && q.rows != 2 * spec.q_dim(),
             "gates among the queries",
         ),
         (

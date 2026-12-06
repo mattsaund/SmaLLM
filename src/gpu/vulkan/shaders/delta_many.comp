@@ -1,0 +1,219 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+#include "states.glsl"
+
+// Delta nets and lightning attention as `delta.comp` computes them, for many
+// rows of a conversation, on devices with matrix units, which add up
+// clusters of a subgroup.
+//
+// Four invocations take a row of a head's matrix, a quarter of its columns
+// each, which stays in their registers. What every row of the batch brings
+// is staged a chunk of rows at a time in shared memory: queries and keys,
+// of unit length in delta nets, the values of the workgroup's rows, and each
+// row's beta and decay. The invocations then go through the chunk's rows
+// without waiting for memory. A row's products with a key and a query are
+// added up within its cluster of four.
+//
+// Reading shared memory is what this costs most, so it is read four floats
+// at a time. An invocation's columns are groups of four next to each other,
+// and the four invocations of a row start at different groups, so that what
+// they read at once lies in different banks. Staging loads all of a chunk's
+// rows at once, and makes them of unit length from shared memory.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint WIDTH = 128;
+// The betas and alphas are tiles, or in lightning attention the queries,
+// keys and values.
+layout(constant_id = 3) const uint TILED = 0;
+// Heads that read the same key lie next to each other (Qwen3-Next), and so
+// do their betas and alphas, in one projection.
+layout(constant_id = 4) const uint GROUPED = 0;
+// Lightning attention.
+layout(constant_id = 5) const uint LIGHTNING = 0;
+// Rows that are staged at once.
+layout(constant_id = 0) const uint CHUNK = 16;
+
+// Invocations of a row of the matrix, the groups of four columns that each
+// one takes, the groups of a staged row with its padding, and the rows of a
+// workgroup.
+const uint QUARTERS = 4;
+const uint QUADS = (WIDTH + 4 * QUARTERS - 1) / (4 * QUARTERS);
+const uint ROW_QUADS = QUADS * QUARTERS;
+const uint ROWS = 128 / QUARTERS;
+// From one head's queries to the next one's.
+const uint HEAD_STRIDE = LIGHTNING != 0 ? 3 * WIDTH : WIDTH;
+
+layout(push_constant, scalar) uniform Push {
+    Floats signal;
+    Floats betas;
+    Floats alphas;
+    Floats rates;
+    Floats alpha_bias;
+    Output y;
+    Parts parts;
+    uint signal_stride;
+    uint key_column;
+    uint value_column;
+    uint gate_stride;
+    uint heads;
+    uint key_heads;
+    uint state;
+    float unit_eps;
+};
+
+shared vec4 queries[CHUNK * ROW_QUADS];
+shared vec4 keys[CHUNK * ROW_QUADS];
+shared float values[CHUNK * ROWS];
+// Each row's beta, decay, and the product of its key and query.
+shared vec3 gates[CHUNK];
+
+uint key_head(uint head) {
+    if (GROUPED != 0) {
+        return head / (heads / key_heads);
+    }
+    return head % key_heads;
+}
+
+uvec2 gate_columns(uint head) {
+    if (GROUPED != 0) {
+        uint per_key = heads / key_heads;
+        uint first = (head / per_key) * 2 * per_key + head % per_key;
+        return uvec2(first, first + per_key);
+    }
+    return uvec2(head, head);
+}
+
+// Element `column` of row `row` of the queries, keys and values.
+float signal_at(uint row, uint column) {
+    if (LIGHTNING != 0) {
+        return silu(projected(signal, TILED != 0, row, column, signal_stride));
+    }
+    return signal.at[row * signal_stride + column];
+}
+
+// Four floats of a row of the queries or keys, which start at `start`, or
+// zeros past their width.
+vec4 four(uint row, uint start, uint column) {
+    if (column >= WIDTH) {
+        return vec4(0.0);
+    }
+    return vec4(signal_at(row, start + column), signal_at(row, start + column + 1),
+                signal_at(row, start + column + 2), signal_at(row, start + column + 3));
+}
+
+void main() {
+    uint invocation = gl_LocalInvocationIndex;
+    uint blocks = (WIDTH + ROWS - 1) / ROWS;
+    uint head = gl_WorkGroupID.x / blocks;
+    uint first_row = (gl_WorkGroupID.x % blocks) * ROWS;
+    uint local = invocation / QUARTERS;
+    uint quarter = invocation % QUARTERS;
+    uint row_of_matrix = first_row + local;
+    Part part = parts.at[gl_WorkGroupID.y];
+    if (gl_WorkGroupID.y != part.first || head >= heads) {
+        return;
+    }
+    bool works = row_of_matrix < WIDTH;
+    // Where this invocation's groups of columns start, and the group it
+    // reads first. A bank of shared memory holds every eighth group.
+    uint own = quarter * QUADS;
+    uint turn = (quarter * QUADS) / 8;
+    uint matrix = state + head * WIDTH * WIDTH + row_of_matrix * WIDTH;
+    vec4 s[QUADS];
+    [[unroll]] for (uint j = 0; j < QUADS; j++) {
+        uint column = 4 * (own + (j + turn) % QUADS);
+        [[unroll]] for (uint e = 0; e < 4; e++) {
+            bool inside = works && column + e < WIDTH;
+            s[j][e] = inside ? part.state.at[matrix + column + e] : 0.0;
+        }
+    }
+    uint query_at = key_head(head) * HEAD_STRIDE;
+    uint value_at = value_column + head * HEAD_STRIDE + first_row;
+    uvec2 gate_at = gate_columns(head);
+    float rate = rates.at[head];
+    float bias = LIGHTNING != 0 ? 0.0 : alpha_bias.at[head];
+    float scale = LIGHTNING != 0 ? 1.0 : inversesqrt(float(WIDTH));
+    for (uint first = 0; first < part.count; first += CHUNK) {
+        uint count = min(CHUNK, part.count - first);
+        uint first_batch_row = part.first + first;
+        // Every invocation loads its share of the chunk's queries, keys and
+        // values at once, and a few the betas and decays.
+        for (uint i = invocation; i < count * ROW_QUADS; i += 128) {
+            uint row = first_batch_row + i / ROW_QUADS;
+            uint column = 4 * (i % ROW_QUADS);
+            queries[i] = four(row, query_at, column);
+            keys[i] = four(row, key_column + query_at, column);
+        }
+        for (uint i = invocation; i < count * ROWS; i += 128) {
+            uint row = first_batch_row + i / ROWS;
+            uint r = i % ROWS;
+            values[i] = first_row + r < WIDTH ? signal_at(row, value_at + r) : 0.0;
+        }
+        if (invocation < count) {
+            uint row = first_batch_row + invocation;
+            vec2 gate = vec2(1.0, rate);
+            if (LIGHTNING == 0) {
+                float beta = sigmoid(projected(betas, TILED != 0, row, gate_at.x, gate_stride));
+                float alpha = projected(alphas, TILED != 0, row, gate_at.y, gate_stride);
+                gate = vec2(beta, exp(rate * softplus(alpha + bias)));
+            }
+            gates[invocation] = vec3(gate, 0.0);
+        }
+        barrier();
+        // Each subgroup makes the queries and keys of some rows of unit
+        // length, in delta nets, and finds the product of each pair.
+        for (uint t = gl_SubgroupID; t < count; t += gl_NumSubgroups) {
+            vec3 sums = vec3(0.0);
+            for (uint j = gl_SubgroupInvocationID; j < ROW_QUADS; j += gl_SubgroupSize) {
+                vec4 q = queries[t * ROW_QUADS + j];
+                vec4 k = keys[t * ROW_QUADS + j];
+                sums += vec3(dot(q, q), dot(k, k), dot(q, k));
+            }
+            sums = subgroupAdd(sums);
+            vec2 norms = vec2(1.0);
+            if (LIGHTNING == 0) {
+                norms = inversesqrt(sums.xy + unit_eps);
+                for (uint j = gl_SubgroupInvocationID; j < ROW_QUADS; j += gl_SubgroupSize) {
+                    queries[t * ROW_QUADS + j] *= norms.x;
+                    keys[t * ROW_QUADS + j] *= norms.y;
+                }
+            }
+            if (subgroupElect()) {
+                gates[t].z = sums.z * norms.x * norms.y;
+            }
+        }
+        barrier();
+        for (uint t = 0; t < count; t++) {
+            vec2 products = vec2(0.0);
+            vec4 k[QUADS];
+            [[unroll]] for (uint j = 0; j < QUADS; j++) {
+                uint at = t * ROW_QUADS + own + (j + turn) % QUADS;
+                k[j] = keys[at];
+                products += vec2(dot(s[j], k[j]), dot(s[j], queries[at]));
+            }
+            products = subgroupClusteredAdd(products, QUARTERS);
+            vec3 gate = gates[t];
+            float value = values[t * ROWS + local];
+            float gain = LIGHTNING != 0 ? value : gate.x * (value - gate.y * products.x);
+            [[unroll]] for (uint j = 0; j < QUADS; j++) {
+                s[j] = s[j] * gate.y + gain * k[j];
+            }
+            if (quarter == 0 && works) {
+                uint row = first_batch_row + t;
+                float read = gate.y * products.y + gain * gate.z;
+                y.at[row * heads * WIDTH + head * WIDTH + row_of_matrix] = read * scale;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j = 0; j < QUADS; j++) {
+        uint column = 4 * (own + (j + turn) % QUADS);
+        [[unroll]] for (uint e = 0; e < 4; e++) {
+            if (works && column + e < WIDTH) {
+                part.state.at[matrix + column + e] = s[j][e];
+            }
+        }
+    }
+}
