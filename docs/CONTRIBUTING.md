@@ -130,6 +130,7 @@ SmaLLM/
 │   │   ├── context.rs       what a model keeps of one conversation
 │   │   ├── adapter.rs       LoRA adapters and control vectors
 │   │   ├── kv.rs            the key/value cache
+│   │   ├── media.rs         rows of images and sounds in the places of tokens
 │   │   ├── conv.rs          short convolution state, with rollback
 │   │   ├── recurrent.rs     recurrent block states, with saved copies
 │   │   ├── state.rs         saves a context to a file and loads it
@@ -193,9 +194,13 @@ SmaLLM/
 │   │   ├── forward/values.rs  values that are more than a projection
 │   │   ├── plain.rs         small models, plain math and damaged files, for tests
 │   │   ├── tests.rs         the forward pass against a slow oracle
+│   │   ├── tests/media.rs   media in a context, against the oracle
 │   │   ├── tests/streams.rs  models with hyper-connections, against one of their own
 │   │   ├── tests/unusual.rs  the models with parts of their own
 │   │   └── tests/unusual/speech.rs  the text sides of speech models
+│   ├── media/               images and sounds in prompts
+│   │   ├── mod.rs           attachments, and the prompts they make
+│   │   └── projector.rs     llama.cpp's mmproj files of encoders
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

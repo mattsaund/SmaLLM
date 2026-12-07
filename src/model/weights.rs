@@ -2708,7 +2708,7 @@ fn supported<'a>(file: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, TensorTy
 
 /// Binds the matrix `name`, which must have exactly `rows` by `cols`
 /// elements.
-pub(super) fn matrix(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
+pub(crate) fn matrix(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
     let (tensor, ty) = supported(file, name)?;
     // A single row may be stored as a vector.
     let shape_ok = match tensor.dims.len() {
@@ -2760,7 +2760,7 @@ fn half_scale(file: &Gguf, name: &str, normalized: bool) -> Result<f32> {
 }
 
 /// Reads the norm `{name}.weight`, with `{name}.bias` when there is one.
-pub(super) fn norm(file: &Gguf, name: &str, len: usize) -> Result<Norm> {
+pub(crate) fn norm(file: &Gguf, name: &str, len: usize) -> Result<Norm> {
     Ok(Norm {
         gain: vector(file, &gains(file, name), len)?,
         bias: optional_vector(file, &format!("{name}.bias"), len)?.unwrap_or_default(),
@@ -2777,7 +2777,7 @@ pub(super) fn optional_norm(file: &Gguf, name: &str, len: usize) -> Result<Optio
 
 /// Reads the vector `name` of `len` elements as f32. A tensor of any shape
 /// with that many elements will do.
-pub(super) fn vector(file: &Gguf, name: &str, len: usize) -> Result<Vec<f32>> {
+pub(crate) fn vector(file: &Gguf, name: &str, len: usize) -> Result<Vec<f32>> {
     let (tensor, ty) = supported(file, name)?;
     if tensor.n_elements() != len {
         return Err(Error::format(format!(
@@ -2804,7 +2804,7 @@ fn divisors(file: &Gguf, name: &str, len: usize) -> Result<Option<Vec<f32>>> {
 }
 
 /// Like [`vector`], for tensors a model may leave out.
-pub(super) fn optional_vector(file: &Gguf, name: &str, len: usize) -> Result<Option<Vec<f32>>> {
+pub(crate) fn optional_vector(file: &Gguf, name: &str, len: usize) -> Result<Option<Vec<f32>>> {
     match file.tensor(name) {
         Some(_) => vector(file, name, len).map(Some),
         None => Ok(None),

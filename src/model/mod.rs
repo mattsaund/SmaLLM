@@ -11,6 +11,7 @@
 //! | `context.rs`       | What a conversation's earlier tokens left behind.        |
 //! | `device.rs`        | The layers that run on a GPU. `device/` has its parts.   |
 //! | `kv.rs`            | The key/value cache, grown in chunks.                    |
+//! | `media.rs`         | Rows of images and sounds in the places of tokens.       |
 //! | `conv.rs`          | The state of short convolution blocks, with rollback.    |
 //! | `recurrent.rs`     | The state of recurrent blocks, with a saved copy.        |
 //! | `state.rs`         | Contexts saved to files and read back.                   |
@@ -52,6 +53,7 @@ mod hyper;
 mod inkling;
 mod kv;
 mod matmul;
+mod media;
 mod metis;
 mod profile;
 mod recurrent;
@@ -92,6 +94,8 @@ pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
 pub use head_norm::HeadNorm;
 pub use kv::CacheType;
+pub(crate) use matmul::{ActScratch, Engine, Target};
+pub use media::{Layout, MEDIA_BIT, Media, Placed, Prompt, hash_bytes, is_media, media_token};
 pub use profile::{Phase, Profile};
 pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
 pub use t5::{CrossWeights, T5Weights};
@@ -104,6 +108,7 @@ pub use weights::{
     PerLayerInputs, PerLayerWeights, SwitchedMap, Taps, TimeMix, TimeMix6, TimeMix7,
     TimeMixVersion, ValueExperts, Values, Weights,
 };
+pub(crate) use weights::{matrix, norm, optional_vector, vector};
 
 /// The text sides of speech models, as named in `general.architecture`. What
 /// they read or put out is made by an audio side, in a file of its own.

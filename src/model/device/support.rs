@@ -64,6 +64,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         // halves are blocks without a mixer or without a network.
         halves: _,
         rope_sections: _,
+        rope_interleaved: _,
         rope_attn_factor: _,
         long_context_after: _,
         yarn: _,

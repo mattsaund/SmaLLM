@@ -84,10 +84,11 @@ use super::device::Devices;
 use super::distance::{Distances, slopes, take_slope};
 use super::head_norm::HeadNorm;
 use super::matmul::{ActScratch, Engine, SharedOutput, Target};
+use super::media::is_media;
 use super::profile::{Phase, Profile, lap};
 use super::rope::{RopeTables, rope_factors, rotate};
 use super::rwkv::{self, RwkvScratch};
-use super::session::{NO_TOKEN, SessionConfig};
+use super::session::SessionConfig;
 use super::weights::{
     AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights, Norm,
     PerLayerInputs, PerLayerWeights, Values, Weights,
@@ -164,8 +165,25 @@ pub(super) struct Part<'a> {
     rows: Range<usize>,
     /// Context position of the first one.
     pub(super) first_position: usize,
+    /// Their rotary positions.
+    rotary: Rotary<'a>,
+    /// Whether they attend to each other both ways, as the rows of Gemma 3's
+    /// images do. They have to be in one batch.
+    together: bool,
     /// What their rows start from.
     start: Start<'a>,
+}
+
+/// The rotary positions of the rows of a part.
+#[derive(Clone, Copy)]
+pub(super) enum Rotary<'a> {
+    /// One after another, from this one. That is the context position of
+    /// the first, unless media before took fewer positions than rows.
+    From(usize),
+    /// Four numbers for each row (M-RoPE): see [`Media::axes`].
+    ///
+    /// [`Media::axes`]: super::media::Media
+    Axes(&'a [[u32; 4]]),
 }
 
 /// What the rows of a batch start from.
@@ -185,12 +203,15 @@ pub(super) enum Start<'a> {
 impl<'a> Part<'a> {
     /// The next `tokens` of a conversation.
     pub fn new(context: &'a mut Context, tokens: &'a [u32]) -> Part<'a> {
+        let first_position = context.tokens.len();
         Part {
-            first_position: context.tokens.len(),
+            rotary: Rotary::From(first_position - context.lag()),
+            first_position,
             context,
             tokens,
             embeddings: &[],
             rows: 0..0,
+            together: false,
             start: Start::Embeddings,
         }
     }
@@ -201,6 +222,7 @@ impl<'a> Part<'a> {
         Part {
             start,
             first_position,
+            rotary: Rotary::From(first_position),
             ..self
         }
     }
@@ -208,6 +230,21 @@ impl<'a> Part<'a> {
     /// The same with `embeddings`, a row for each token, or none.
     pub fn with(self, embeddings: &'a [f32]) -> Part<'a> {
         Part { embeddings, ..self }
+    }
+
+    /// The same with rows of media: their rotary positions, and whether they
+    /// attend to each other both ways.
+    pub fn placed(self, rotary: Rotary<'a>, together: bool) -> Part<'a> {
+        Part {
+            rotary,
+            together,
+            ..self
+        }
+    }
+
+    /// The rotary positions of its rows.
+    pub fn rotary(&self) -> Rotary<'a> {
+        self.rotary
     }
 
     /// The context position of a row of the batch.
@@ -462,68 +499,11 @@ struct Scratch {
     rope: RopeTables,
 }
 
-/// Per-thread scratch for attention.
-struct Slots(Vec<UnsafeCell<(Vec<f32>, Vec<f32>)>>);
-
-// SAFETY: the thread pool hands each slot index to one thread at a time, and
-// a slot's buffers are only reached through that index.
-unsafe impl Sync for Slots {}
-
-/// What runs a model: its threads and its buffers. The sessions that share
-/// one take turns.
-pub(super) struct Worker {
-    model: Arc<Model>,
-    kernels: &'static Kernels,
-    /// Threads for generating, one token at a time.
-    pool: ThreadPool,
-    /// Threads for reading prompts, when their number differs.
-    batch_pool: Option<ThreadPool>,
-    /// Tokens evaluated together at most.
-    batch: usize,
-    /// One past the last block that keeps something for later tokens: a
-    /// key/value cache, a convolution state or a recurrent state. From that
-    /// block on, only the rows whose output is wanted are computed in full.
-    state_end: usize,
-    scratch: Scratch,
-    /// The logits of a batch that several sessions share, empty until there
-    /// is one.
-    rows: Vec<f32>,
-    /// Stage timings, when profiling is on.
-    profile: Option<Profile>,
-    /// Runs the layers on a GPU, when they do.
-    devices: Option<Devices>,
-}
-
-impl Worker {
-    /// Makes the threads and the buffers for contexts of `n_ctx` tokens.
-    pub fn new(model: Arc<Model>, config: &SessionConfig, n_ctx: usize) -> Result<Worker> {
+impl Scratch {
+    /// Buffers for batches of `batch` tokens of `model`, in contexts of
+    /// `n_ctx`, with a slot for attention for each of `slots` threads.
+    fn new(model: &Model, batch: usize, slots: usize, n_ctx: usize, rope: RopeTables) -> Scratch {
         let c = model.config();
-        let rope = RopeTables::new(c, rope_factors(&model, n_ctx));
-        let shares = Devices::plan(&model, config, n_ctx, &rope)?;
-        let batch = match config.batch {
-            0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
-            0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS,
-            0 => DEFAULT_BATCH,
-            chosen => chosen,
-        };
-        let batch = batch.max(c.least_batch());
-        let threads = if config.threads == 0 {
-            default_threads()
-        } else {
-            config.threads
-        };
-        let batch_threads = match (config.batch_threads, config.threads) {
-            (0, 0) => default_batch_threads(),
-            (0, _) => threads,
-            (chosen, _) => chosen,
-        };
-        if threads > 4096 || batch_threads > 4096 || batch > 1 << 16 {
-            return Err(Error::invalid("thread count or batch size out of range"));
-        }
-        let kernels = config.kernels.unwrap_or_else(kernels::best);
-        let pool = ThreadPool::new(threads);
-        let batch_pool = (batch_threads != threads).then(|| ThreadPool::new(batch_threads));
-
         let d = c.n_embd;
         let conv_scratch = if c.layers.iter().any(|layer| layer.mixer == Mixer::ShortConv) {
             ConvScratch {
@@ -629,7 +609,7 @@ impl Worker {
             }
             None => ExpertScratch::default(),
         };
-        let scratch = Scratch {
+        Scratch {
             x: vec![0.0; batch * d],
             h: vec![0.0; batch * c.draft.as_ref().map_or(d, |draft| draft.reads(d))],
             attention: AttentionScratch {
@@ -641,7 +621,7 @@ impl Worker {
                 slopes: Vec::new(),
                 values: ValueScratch::new(c, model.weights(), batch),
                 slots: Slots(
-                    (0..threads.max(batch_threads))
+                    (0..slots)
                         .map(|_| UnsafeCell::new((Vec::new(), Vec::new())))
                         .collect(),
                 ),
@@ -677,7 +657,7 @@ impl Worker {
                 None => AltupScratch::default(),
             },
             rwkv: RwkvScratch::new(c, model.weights(), batch),
-            mla: MlaScratch::new(&model, batch),
+            mla: MlaScratch::new(model, batch),
             inkling: InklingScratch::new(c, batch),
             hyper: HyperScratch::new(c, batch),
             engram: EngramScratch::default(),
@@ -690,7 +670,75 @@ impl Worker {
             metis: MetisScratch::new(c, batch),
             acts: ActScratch::default(),
             rope,
+        }
+    }
+}
+
+/// Per-thread scratch for attention.
+struct Slots(Vec<UnsafeCell<(Vec<f32>, Vec<f32>)>>);
+
+// SAFETY: the thread pool hands each slot index to one thread at a time, and
+// a slot's buffers are only reached through that index.
+unsafe impl Sync for Slots {}
+
+/// What runs a model: its threads and its buffers. The sessions that share
+/// one take turns.
+pub(super) struct Worker {
+    model: Arc<Model>,
+    kernels: &'static Kernels,
+    /// Threads for generating, one token at a time.
+    pool: ThreadPool,
+    /// Threads for reading prompts, when their number differs.
+    batch_pool: Option<ThreadPool>,
+    /// Tokens evaluated together at most.
+    batch: usize,
+    /// One past the last block that keeps something for later tokens: a
+    /// key/value cache, a convolution state or a recurrent state. From that
+    /// block on, only the rows whose output is wanted are computed in full.
+    state_end: usize,
+    scratch: Scratch,
+    /// The logits of a batch that several sessions share, empty until there
+    /// is one.
+    rows: Vec<f32>,
+    /// Stage timings, when profiling is on.
+    profile: Option<Profile>,
+    /// Runs the layers on a GPU, when they do.
+    devices: Option<Devices>,
+    /// The size of the contexts it runs.
+    n_ctx: usize,
+}
+
+impl Worker {
+    /// Makes the threads and the buffers for contexts of `n_ctx` tokens.
+    pub fn new(model: Arc<Model>, config: &SessionConfig, n_ctx: usize) -> Result<Worker> {
+        let c = model.config();
+        let rope = RopeTables::new(c, rope_factors(&model, n_ctx));
+        let shares = Devices::plan(&model, config, n_ctx, &rope)?;
+        let batch = match config.batch {
+            0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
+            0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS,
+            0 => DEFAULT_BATCH,
+            chosen => chosen,
         };
+        let batch = batch.max(c.least_batch());
+        let threads = if config.threads == 0 {
+            default_threads()
+        } else {
+            config.threads
+        };
+        let batch_threads = match (config.batch_threads, config.threads) {
+            (0, 0) => default_batch_threads(),
+            (0, _) => threads,
+            (chosen, _) => chosen,
+        };
+        if threads > 4096 || batch_threads > 4096 || batch > 1 << 16 {
+            return Err(Error::invalid("thread count or batch size out of range"));
+        }
+        let kernels = config.kernels.unwrap_or_else(kernels::best);
+        let pool = ThreadPool::new(threads);
+        let batch_pool = (batch_threads != threads).then(|| ThreadPool::new(batch_threads));
+
+        let scratch = Scratch::new(&model, batch, threads.max(batch_threads), n_ctx, rope);
         let state_end = (0..c.n_layer)
             .rev()
             .find(|&index| Context::keeps(c, index))
@@ -707,7 +755,27 @@ impl Worker {
             rows: Vec::new(),
             profile: None,
             devices,
+            n_ctx,
         })
+    }
+
+    /// Makes room for batches of `rows` tokens. Media whose rows attend to
+    /// each other both ways has to be read in one batch. Returns false where
+    /// layers run on GPUs, whose buffers are made for the batch they have.
+    pub fn fit(&mut self, rows: usize) -> bool {
+        if rows <= self.batch {
+            return true;
+        }
+        if self.devices.is_some() {
+            return false;
+        }
+        let slots = self.threads().max(self.batch_threads());
+        let rope = std::mem::take(&mut self.scratch.rope);
+        let acts = std::mem::take(&mut self.scratch.acts);
+        self.scratch = Scratch::new(&self.model, rows, slots, self.n_ctx, rope);
+        self.scratch.acts = acts;
+        self.batch = rows;
+        true
     }
 
     /// What runs the layers on a GPU, if anything does.
@@ -933,7 +1001,10 @@ impl Worker {
         rope.clear();
         let mut state_end = *state_end;
         for part in parts.iter_mut() {
-            rope.fill(part.first_position, part.rows.len());
+            match part.rotary {
+                Rotary::From(first) => rope.fill(first, part.rows.len()),
+                Rotary::Axes(axes) => rope.fill_axes(&axes[..part.rows.len()]),
+            }
             let end = part.first_position + part.rows.len();
             part.context.kv.reserve(end);
             if let Some(given) = &mut part.context.given {
@@ -2092,7 +2163,7 @@ impl Pass<'_, '_> {
                 continue;
             };
             // Rows in the place of tokens have the padding token's.
-            let token = if token == NO_TOKEN { 0 } else { token };
+            let token = if is_media(token) { 0 } else { token };
             read_row(self.engine.map, token_embd, token as usize, &mut s.row);
             for (input, embedded) in row.chunks_exact_mut(per).zip(s.row.chunks_exact(per)) {
                 for (value, embedded) in input.iter_mut().zip(embedded) {
@@ -2626,11 +2697,16 @@ fn attend(
         let part = part_of(parts, row);
         let (kv, position) = (&part.context.kv, part.position(row));
         let total = part.first_position + part.rows.len();
+        // Rows that attend to each other both ways see the rest of their part.
+        let last = match part.together {
+            true => total,
+            false => position + 1,
+        };
         let (first, end) = match query.window {
-            0 if query.causal => (0, position + 1),
+            0 if query.causal => (0, last),
             0 => (0, total),
-            window if query.chunked => (position / window * window, position + 1),
-            window if query.causal => ((position + 1).saturating_sub(window), position + 1),
+            window if query.chunked => (position / window * window, last),
+            window if query.causal => ((position + 1).saturating_sub(window), last),
             window if query.ahead => ((position + 1).saturating_sub(window), total),
             // Half the window on each side.
             window => (

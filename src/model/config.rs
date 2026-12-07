@@ -968,6 +968,9 @@ pub struct Config {
     /// the fourth number of a position, for image models that rotate that
     /// way (M-RoPE). The fourth number of a text position is zero.
     pub rope_sections: Option<[usize; 4]>,
+    /// The sections take turns pair by pair, as in Qwen3-VL's M-RoPE, rather
+    /// than following each other.
+    pub rope_interleaved: bool,
     /// Multiplier on rotated queries and keys, which LongRoPE models such as
     /// Phi-3 use to keep attention sharp at long context. One for none.
     pub rope_attn_factor: f32,
@@ -1147,6 +1150,7 @@ impl Config {
             attention_softcap: 0.0,
             alibi: 0.0,
             rope_sections: None,
+            rope_interleaved: false,
             rope_attn_factor: 1.0,
             long_context_after: 0,
             yarn: None,

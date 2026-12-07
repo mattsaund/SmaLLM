@@ -1850,6 +1850,15 @@ impl TinyModel {
             "llama-embed" => {
                 builder.bool(&key("attention.causal"), false);
             }
+            // M-RoPE: sections of a head's pairs for the time, the line and
+            // the column of a position. Qwen3-VL's take turns, and leave two
+            // pairs to the fourth axis.
+            "qwen2vl" => {
+                builder.i32s(&key("rope.dimension_sections"), &[1, 1, 2, 0]);
+            }
+            "qwen3vl" => {
+                builder.i32s(&key("rope.dimension_sections"), &[4, 1, 1, 0]);
+            }
             // A pair of a head's four for each axis, and a base that turns
             // even the last of them.
             "hunyuan_vl" => {

@@ -18,6 +18,7 @@
 //! | [`tokenizer`] | Text to token ids and back.                              |
 //! | [`grammar`]   | Output that follows a grammar or a JSON schema.          |
 //! | [`model`]     | Weights, the forward pass, and the key/value cache.      |
+//! | [`media`]     | Images and sounds in prompts, and their encoders.        |
 //! | [`sampler`]   | Picks the next token from the logits.                    |
 //! | [`jinja`]     | Runs the chat templates that model files carry.          |
 //! | [`chat`]      | Formats a conversation the way a model was trained on.   |
@@ -48,6 +49,7 @@ pub mod generate;
 pub mod gguf;
 pub mod gpu;
 pub mod kernels;
+pub mod media;
 pub mod model;
 pub mod request;
 pub mod sampler;

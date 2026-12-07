@@ -1,0 +1,357 @@
+//! The files of encoders: llama.cpp's `mmproj` files, GGUF files whose
+//! architecture is `clip`.
+//!
+//! One file holds an encoder of images, one of sounds, or both. Each ends in
+//! a projector, which maps what the encoder makes into the embeddings of the
+//! language model it was made for. Their settings are under `clip.vision.`
+//! and `clip.audio.`, and their tensors under `v.` and `a.`, with the
+//! projector's under `mm.`. The kind of projector, by llama.cpp's name, says
+//! how the encoder works and what the model expects around its rows.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::error::{Error, Result};
+use crate::gguf::{Gguf, Mapping};
+use crate::kernels::{self, Kernels};
+use crate::model::{self, ActScratch, Adapters, Engine, Linear, Norm, Target};
+use crate::threads::{ThreadPool, default_batch_threads};
+
+/// The kinds of media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Image,
+    Sound,
+}
+
+impl Kind {
+    /// The part of the keys under which an encoder of this kind keeps its
+    /// settings.
+    fn prefix(self) -> &'static str {
+        match self {
+            Kind::Image => "vision",
+            Kind::Sound => "audio",
+        }
+    }
+
+    /// The word for media of this kind.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Image => "image",
+            Kind::Sound => "sound",
+        }
+    }
+}
+
+/// The settings that every encoder has.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The projector, by llama.cpp's name: `gemma3`, `idefics3`,
+    /// `qwen2.5vl_merger`, `ultravox` and so on.
+    pub projector: String,
+    /// The width of the encoder's rows, of its feed-forward networks, the
+    /// number of its blocks and of their heads.
+    pub width: usize,
+    pub n_ff: usize,
+    pub layers: usize,
+    pub heads: usize,
+    /// The epsilon of its norms.
+    pub eps: f32,
+    /// The width of what the projector puts out: the language model's
+    /// embeddings.
+    pub output: usize,
+}
+
+/// A file of encoders, opened, with the threads that run them.
+pub struct Projector {
+    file: Gguf,
+    image: Option<Settings>,
+    sound: Option<Settings>,
+    kernels: &'static Kernels,
+    pool: ThreadPool,
+    /// The activations of a multiply, rounded for the integer kernels.
+    acts: Mutex<ActScratch>,
+    /// None: what the multiply of a language model adds for its adapters.
+    adapters: Adapters,
+}
+
+impl Projector {
+    /// Opens the file at `path`. Its encoders run on as many threads as a
+    /// prompt is read with.
+    pub fn open(path: impl AsRef<Path>) -> Result<Projector> {
+        Projector::from_gguf(Gguf::open(path)?, 0)
+    }
+
+    /// A file that was parsed, whose encoders run on `threads` threads, or
+    /// one per physical core for zero.
+    pub fn from_gguf(file: Gguf, threads: usize) -> Result<Projector> {
+        if file.get_str("general.architecture") != Some("clip") {
+            return Err(Error::invalid(
+                "this is not a file of encoders for images or sounds (an mmproj file)",
+            ));
+        }
+        let has = |key: &str| file.get_bool(key).unwrap_or(false);
+        let image = match has("clip.has_vision_encoder") {
+            true => Some(settings(&file, Kind::Image)?),
+            false => None,
+        };
+        let sound = match has("clip.has_audio_encoder") {
+            true => Some(settings(&file, Kind::Sound)?),
+            false => None,
+        };
+        if image.is_none() && sound.is_none() {
+            return Err(Error::unsupported(
+                "a file of encoders with none for images or sounds",
+            ));
+        }
+        let threads = match threads {
+            0 => default_batch_threads(),
+            chosen => chosen.min(4096),
+        };
+        Ok(Projector {
+            file,
+            image,
+            sound,
+            kernels: kernels::best(),
+            pool: ThreadPool::new(threads),
+            acts: Mutex::new(ActScratch::default()),
+            adapters: Adapters::default(),
+        })
+    }
+
+    /// The settings of the encoder of `kind`, if the file has one.
+    pub fn settings(&self, kind: Kind) -> Option<&Settings> {
+        match kind {
+            Kind::Image => self.image.as_ref(),
+            Kind::Sound => self.sound.as_ref(),
+        }
+    }
+
+    /// Whether the file has an encoder of `kind`.
+    pub fn reads(&self, kind: Kind) -> bool {
+        self.settings(kind).is_some()
+    }
+
+    /// The width of the rows it makes, which must be the language model's.
+    pub fn output_width(&self) -> usize {
+        let settings = self.image.as_ref().or(self.sound.as_ref());
+        settings.map_or(0, |settings| settings.output)
+    }
+
+    /// The text that the language model expects before and after the rows
+    /// of media of `kind`, as llama.cpp's `mtmd` writes them. Empty where it
+    /// expects none.
+    pub fn marks(&self, kind: Kind) -> (&'static str, &'static str) {
+        match self.settings(kind) {
+            Some(settings) => marks(kind, &settings.projector),
+            None => ("", ""),
+        }
+    }
+
+    /// The underlying file: settings and tensors.
+    pub fn gguf(&self) -> &Gguf {
+        &self.file
+    }
+
+    /// The kernels its encoders compute with.
+    pub fn kernels(&self) -> &'static Kernels {
+        self.kernels
+    }
+
+    /// The threads its encoders run on.
+    pub fn pool(&self) -> &ThreadPool {
+        &self.pool
+    }
+
+    /// The linear map `{name}.weight` of the file, `rows` outputs of `cols`
+    /// inputs, with the bias `{name}.bias` where there is one.
+    pub fn linear(&self, name: &str, rows: usize, cols: usize) -> Result<Linear> {
+        let file = &self.file;
+        Ok(Linear {
+            matrix: model::matrix(file, &format!("{name}.weight"), rows, cols)?,
+            first_row: 0,
+            rows,
+            bias: model::optional_vector(file, &format!("{name}.bias"), rows)?,
+        })
+    }
+
+    /// The tensor `name` of the file as `len` floats.
+    pub fn vector(&self, name: &str, len: usize) -> Result<Vec<f32>> {
+        model::vector(&self.file, name, len)
+    }
+
+    /// The norm `{name}.weight`, with the bias `{name}.bias` where there is
+    /// one.
+    pub fn norm(&self, name: &str, len: usize) -> Result<Norm> {
+        model::norm(&self.file, name, len)
+    }
+
+    /// Multiplies each row of `x`, `cols` floats long, by the maps of
+    /// `targets`, each into its output, a row there for each row of `x`. The
+    /// maps are the file's, made by [`linear`](Self::linear). They share the
+    /// work of preparing `x`, and the threads are woken once for all.
+    pub fn multiply(&self, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
+        self.multiply_in(self.file.mapping(), x, cols, targets);
+    }
+
+    /// [`multiply`](Self::multiply) by maps whose rows are in `map`, a file
+    /// or memory of the encoder's own.
+    pub fn multiply_in(
+        &self,
+        map: &Mapping,
+        x: &[f32],
+        cols: usize,
+        targets: &mut [(&Linear, &mut [f32])],
+    ) {
+        let engine = Engine {
+            kernels: self.kernels,
+            pool: &self.pool,
+            map,
+            adapters: &self.adapters,
+        };
+        let mut targets: Vec<Target<'_>> = targets
+            .iter_mut()
+            .map(|(linear, out)| Target::new(linear, out))
+            .collect();
+        let mut acts = self
+            .acts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.multiply(&mut acts, x, cols, &mut targets);
+    }
+}
+
+/// Reads the settings of the encoder of `kind`. The projector's name is
+/// `clip.projector_type`, or the kind's own in a file with both.
+fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
+    let prefix = kind.prefix();
+    let key = |name: &str| format!("clip.{prefix}.{name}");
+    let projector = file
+        .get_str("clip.projector_type")
+        .or_else(|| file.get_str(&key("projector_type")))
+        .ok_or_else(|| Error::format(format!("the {} encoder has no projector", kind.name())))?;
+    let number = |name: &str| {
+        let key = key(name);
+        match file.get_usize(&key) {
+            Some(value) if value > 0 && value <= 1 << 20 => Ok(value),
+            _ => Err(Error::format(format!("{key} is missing or out of range"))),
+        }
+    };
+    let eps = file.get_f32(&key("attention.layer_norm_epsilon"));
+    Ok(Settings {
+        projector: projector.to_string(),
+        width: number("embedding_length")?,
+        n_ff: number("feed_forward_length")?,
+        layers: number("block_count")?,
+        heads: number("attention.head_count")?,
+        eps: eps
+            .filter(|eps| eps.is_finite() && *eps >= 0.0)
+            .unwrap_or(1e-6),
+        output: number("projection_dim")?,
+    })
+}
+
+/// The text before and after the rows of media of `kind` that the projector
+/// `projector`'s language model expects, from llama.cpp's `mtmd`. Projectors
+/// that put text between tiles of an image write it themselves.
+fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
+    match (kind, projector) {
+        (Kind::Image, "gemma3" | "gemma3nv") => ("<start_of_image>", "<end_of_image>"),
+        (Kind::Image, "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger") => {
+            ("<|vision_start|>", "<|vision_end|>")
+        }
+        (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "pixtral") => ("", "[IMG_END]"),
+        (Kind::Image, "internvl") => ("<img>", "</img>"),
+        (Kind::Image, "llama4") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "kimivl") => ("<|media_start|>", "<|media_end|>"),
+        (Kind::Image, "glm4v") => ("<|begin_of_image|>", "<|end_of_image|>"),
+        (Kind::Sound, "qwen2a" | "qwen2.5o") => ("<|audio_bos|>", "<|audio_eos|>"),
+        (Kind::Sound, "qwen3a") => ("<|audio_start|>", "<|audio_end|>"),
+        (Kind::Sound, "voxtral") => ("[BEGIN_AUDIO]", ""),
+        (Kind::Sound, "gemma4a" | "gemma4ua") => ("<|audio>", "<audio|>"),
+        _ => ("", ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::testing::Builder;
+
+    fn file(build: impl FnOnce(&mut Builder)) -> Result<Projector> {
+        let mut builder = Builder::new();
+        builder.string("general.architecture", "clip");
+        build(&mut builder);
+        Projector::from_gguf(Gguf::from_bytes(builder.build())?, 1)
+    }
+
+    fn vision(builder: &mut Builder) {
+        settings_of(builder, 2);
+    }
+
+    /// An encoder of images of `layers` blocks.
+    fn settings_of(builder: &mut Builder, layers: u32) {
+        builder.bool("clip.has_vision_encoder", true);
+        builder.string("clip.projector_type", "gemma3");
+        for (key, value) in [
+            ("embedding_length", 8),
+            ("feed_forward_length", 16),
+            ("block_count", layers),
+            ("attention.head_count", 2),
+            ("projection_dim", 12),
+        ] {
+            builder.u32(&format!("clip.vision.{key}"), value);
+        }
+    }
+
+    #[test]
+    fn a_file_says_what_it_reads() {
+        let projector = file(vision).unwrap();
+        assert!(projector.reads(Kind::Image) && !projector.reads(Kind::Sound));
+        assert_eq!(projector.output_width(), 12);
+        let settings = projector.settings(Kind::Image).unwrap();
+        assert_eq!(
+            (settings.width, settings.layers, settings.eps),
+            (8, 2, 1e-6)
+        );
+        let marks = projector.marks(Kind::Image);
+        assert_eq!(marks, ("<start_of_image>", "<end_of_image>"));
+        assert_eq!(projector.marks(Kind::Sound), ("", ""));
+    }
+
+    #[test]
+    fn maps_of_the_file_multiply() {
+        let projector = file(|builder| {
+            vision(builder);
+            builder.tensor_f32("mm.weight", &[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+            builder.tensor_f32("mm.bias", &[2], &[0.5, -0.5]);
+        })
+        .unwrap();
+        let linear = projector.linear("mm", 2, 3).unwrap();
+        assert!(projector.linear("mm", 3, 2).is_err());
+        let mut out = [0.0; 4];
+        projector.multiply(
+            &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+            3,
+            &mut [(&linear, &mut out)],
+        );
+        assert_eq!(out, [4.5, 9.5, 2.5, 4.5]);
+    }
+
+    #[test]
+    fn files_that_are_no_encoders_are_refused() {
+        assert!(file(|_| {}).is_err());
+        let mut builder = Builder::new();
+        builder.string("general.architecture", "llama");
+        assert!(Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), 1).is_err());
+        // Settings that are missing or out of range.
+        assert!(file(|builder| settings_of(builder, 0)).is_err());
+        assert!(
+            file(|builder| {
+                builder.bool("clip.has_audio_encoder", true);
+            })
+            .is_err()
+        );
+    }
+}

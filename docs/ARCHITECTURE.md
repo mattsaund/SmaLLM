@@ -30,6 +30,7 @@ Each module depends only on the ones below it in this list:
 | `tokenizer` | Text to token ids and back. |
 | `grammar` | Output that follows a grammar or a JSON schema. |
 | `model` | Weights, the forward pass and the key/value cache. |
+| `media` | Images and sounds in prompts, and their encoders. |
 | `sampler` | Picks the next token from the logits. |
 | `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
@@ -695,6 +696,46 @@ or its arguments where the name is outside of the JSON, is held to a grammar
 made of the tools' schemas, so it always names a tool there is, with
 arguments that tool takes. A model that has to call a tool finds its call
 begun at the end of the prompt.
+
+## Images and sounds in a prompt
+
+An encoder turns an image or a sound into rows of embeddings, one for each
+place it takes in the context, and the language model reads them where
+tokens would go. The encoders come from llama.cpp's `mmproj` files, which
+`media/projector.rs` opens. What an encoder makes of one image is a list of
+pieces: rows of media, and the markup the model expects around them, such as
+Gemma 3's `<start_of_image>`. Models that cut an image into tiles have text
+between the tiles as well.
+
+A conversation holds an attachment as a marker in the text of a message, a
+string of its own that no one types. The chat template writes the messages
+as usual, and the rendered text is cut at the markers, as llama.cpp's
+`mtmd` does: each run of text is tokenized on its own, and each marker
+becomes its attachment's pieces.
+
+In a prompt and in a context, each row of media stands as a number in the
+list of tokens: one bit above any vocabulary, and the rest made of a hash of
+the media and the row's place in it (`model/media.rs`). Two prompts with the
+same image have the same numbers there. So everything that reuses a context
+by comparing tokens, the generation loop from one turn of a chat to the next
+and the server's pool of contexts, does so for media as it does for text.
+
+The rows go through the forward pass like tokens, with three differences:
+
+- **Positions.** Models that rotate by the place in an image (M-RoPE: the
+  Qwen VL models) give each row of an image four numbers: the image's place
+  in the context, its line, its column and zero. Each pair of a head turns by
+  one of them, in sections that follow each other or, in Qwen3-VL, take
+  turns. An image takes as many positions as its longer side, so the text
+  after it is placed that many after its start, as llama.cpp counts.
+- **Rows that see each other.** The rows of Gemma 3's images attend to each
+  other both ways, and to what came before. They are read in one batch,
+  for which the buffers grow if they must.
+- **Keeping them.** The context keeps the rows of its media. A cut-back that
+  has to rebuild a convolution or a recurrent state, or a shift that cannot
+  move a windowed cache, reads them again like tokens. Media is never cut
+  apart: a cut that falls among its rows takes all of them. A saved context
+  holds its media too.
 
 ## GPUs
 

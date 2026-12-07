@@ -1,0 +1,222 @@
+//! Images and sounds in prompts.
+//!
+//! An encoder turns a piece of media into what a language model reads in its
+//! place: rows of embeddings, a [`Media`], and the markup the model expects
+//! around them, such as Gemma 3's `<start_of_image>`. Those [`Piece`]s make
+//! an [`Attachment`]. The encoders come from llama.cpp's `mmproj` files,
+//! which [`Projector`] opens.
+//!
+//! A conversation holds an attachment as a marker in the text of a message:
+//! a string of the attachment's own, which no one types. The chat template
+//! writes the messages as it always does, and the marker comes out where
+//! the attachment belongs. [`prompt_of`] then cuts the rendered text at the
+//! markers and puts the pieces there. This is how llama.cpp's `mtmd` does it
+//! too, so the tokens around media are the ones llama.cpp makes.
+//!
+//! | File          | Role                                                 |
+//! |---------------|------------------------------------------------------|
+//! | `projector.rs` | The files of encoders, and what each kind expects. |
+
+mod projector;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::model::{Media, Prompt};
+use crate::tokenizer::Tokenizer;
+
+pub use projector::{Kind, Projector, Settings};
+
+/// A part of what a model reads in the place of an attachment.
+#[derive(Clone, Debug)]
+pub enum Piece {
+    /// Text that the model expects around media, such as `<start_of_image>`.
+    /// Control tokens in it are read as such.
+    Markup(String),
+    /// A token of the vocabulary, found by its text.
+    Token(u32),
+    /// Rows of embeddings.
+    Media(Arc<Media>),
+}
+
+/// An image or a sound in a conversation: the marker that stands for it in
+/// the text of a message, and what the model reads in its place.
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    marker: String,
+    pieces: Vec<Piece>,
+}
+
+impl Attachment {
+    /// An attachment of `pieces`, with a marker of its own.
+    pub fn new(pieces: Vec<Piece>) -> Attachment {
+        Attachment {
+            marker: new_marker(),
+            pieces,
+        }
+    }
+
+    /// The text that stands for the attachment in a message. Put it where
+    /// the attachment goes.
+    pub fn marker(&self) -> &str {
+        &self.marker
+    }
+
+    /// What the model reads in its place.
+    pub fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    /// The rows of media it holds, as many as it takes in a context with
+    /// the markup around them.
+    pub fn media(&self) -> impl Iterator<Item = &Arc<Media>> {
+        self.pieces.iter().filter_map(|piece| match piece {
+            Piece::Media(media) => Some(media),
+            _ => None,
+        })
+    }
+}
+
+/// A marker that no other attachment of this process has, and that no one
+/// types: a number drawn when the process starts, and a count.
+fn new_marker() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::OnceLock;
+    static SALT: OnceLock<u64> = OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    // The standard library seeds its hashers from the system's randomness.
+    let salt = *SALT.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    });
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("<__media_{salt:016x}_{count}__>")
+}
+
+/// The prompt of rendered text in which the markers of `attachments` stand:
+/// `parts` of text, each with whether it is markup, as a chat format renders
+/// them. Each run of text between markers is tokenized on its own, as
+/// llama.cpp does, and each attachment's pieces go where its marker was.
+/// `add_special` begins the prompt as the tokenizer begins a text. A marker
+/// that is not in the text leaves its attachment out.
+pub fn prompt_of(
+    tokenizer: &Tokenizer,
+    parts: &[(&str, bool)],
+    attachments: &[Attachment],
+    add_special: bool,
+) -> Prompt {
+    let mut prompt = Prompt::default();
+    // The parts of the run of text since the last marker.
+    let mut run: Vec<(&str, bool)> = Vec::new();
+    let mut first = true;
+    let flush = |run: &mut Vec<(&str, bool)>, prompt: &mut Prompt, first: &mut bool| {
+        let tokens = tokenizer.encode_parts(run, add_special && *first);
+        prompt.push_tokens(&tokens);
+        run.clear();
+        *first = false;
+    };
+    for &(text, markup) in parts {
+        let mut rest = text;
+        while let Some((at, attachment)) = next_marker(rest, attachments) {
+            run.push((&rest[..at], markup));
+            flush(&mut run, &mut prompt, &mut first);
+            for piece in &attachment.pieces {
+                match piece {
+                    Piece::Markup(text) => {
+                        let tokens = tokenizer.encode_parts(&[(text.as_str(), true)], false);
+                        prompt.push_tokens(&tokens);
+                    }
+                    Piece::Token(token) => prompt.push_tokens(&[*token]),
+                    Piece::Media(media) => prompt.push_media(Arc::clone(media)),
+                }
+            }
+            rest = &rest[at + attachment.marker.len()..];
+        }
+        run.push((rest, markup));
+    }
+    if run.iter().any(|(text, _)| !text.is_empty()) || first {
+        flush(&mut run, &mut prompt, &mut first);
+    }
+    prompt
+}
+
+/// The first marker of `attachments` in `text`: where it is, and whose.
+fn next_marker<'a>(text: &str, attachments: &'a [Attachment]) -> Option<(usize, &'a Attachment)> {
+    attachments
+        .iter()
+        .filter_map(|attachment| Some((text.find(&attachment.marker)?, attachment)))
+        .min_by_key(|(at, _)| *at)
+}
+
+/// `text` with the markers of `attachments` that are not in it put first,
+/// as llama.cpp's command line puts images before a prompt that does not
+/// say where they go.
+pub fn with_markers(text: &str, attachments: &[Attachment]) -> String {
+    let missing = attachments.iter().filter(|a| !text.contains(&a.marker));
+    let mut out: String = missing
+        .map(|attachment| attachment.marker.as_str())
+        .collect();
+    out.push_str(text);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Layout, Model};
+    use crate::tensor::TensorType;
+    use crate::testing::TinyModel;
+
+    fn media(rows: usize, id: u64) -> Arc<Media> {
+        Arc::new(Media::new(vec![0.25; rows * 4], 4, Layout::Line, id).unwrap())
+    }
+
+    #[test]
+    fn markers_are_unlike_each_other() {
+        let a = Attachment::new(Vec::new());
+        let b = Attachment::new(Vec::new());
+        assert_ne!(a.marker(), b.marker());
+        assert!(a.marker().starts_with("<__media_"));
+    }
+
+    #[test]
+    fn markers_become_the_pieces_of_their_attachments() {
+        let model = Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap();
+        let tokenizer = model.tokenizer();
+        let image = Attachment::new(vec![
+            Piece::Markup("w5".into()),
+            Piece::Media(media(3, 1)),
+            Piece::Token(9),
+        ]);
+        let sound = Attachment::new(vec![Piece::Media(media(2, 2))]);
+        let unused = Attachment::new(vec![Piece::Media(media(2, 3))]);
+        let text = format!("w1 {}w2{} w3", image.marker(), sound.marker());
+        let parts = [("w7", true), (text.as_str(), false), ("w8", true)];
+        let attachments = [unused, sound, image];
+        let prompt = prompt_of(tokenizer, &parts, &attachments, false);
+        assert!(prompt.is_whole());
+        let media: Vec<u64> = prompt.media().iter().map(|p| p.media.id()).collect();
+        assert_eq!(media, [1, 2]);
+        // The text runs are tokenized apart, and the pieces of each
+        // attachment go in order where its marker was.
+        let alone = |text: &str, markup| tokenizer.encode_parts(&[(text, markup)], false);
+        let mut expected = tokenizer.encode_parts(&[("w7", true), ("w1 ", false)], false);
+        expected.extend(alone("w5", true));
+        expected.extend(prompt.media()[0].media.tokens());
+        expected.push(9);
+        expected.extend(alone("w2", false));
+        expected.extend(prompt.media()[1].media.tokens());
+        expected.extend(tokenizer.encode_parts(&[(" w3", false), ("w8", true)], false));
+        assert_eq!(prompt.tokens(), expected);
+        // Without markers, the text is the text.
+        let plain = prompt_of(tokenizer, &[("w1 w2", false)], &[], true);
+        assert_eq!(
+            plain.tokens(),
+            tokenizer.encode_parts(&[("w1 w2", false)], true)
+        );
+        let both = attachments[1].marker().len() + attachments[2].marker().len();
+        assert_eq!(with_markers("x", &attachments[1..]).len(), 1 + both);
+    }
+}

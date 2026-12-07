@@ -12,12 +12,17 @@ struct RopeKind {
     /// What every rotated value is multiplied by: the model's rotary
     /// attention factor, and YaRN's.
     scale: f32,
+    /// Which of the four numbers of a position each pair rotates by, in a
+    /// model that rotates by the place in an image (M-RoPE). Empty for the
+    /// others, whose positions are one number.
+    axes: Vec<u8>,
     /// `(cos, sin)` of every pair, for each token of the batch.
     table: Vec<f32>,
 }
 
 /// The rotary position tables for the batch being evaluated. Layers with
 /// the same rotary settings share one table.
+#[derive(Default)]
 pub(super) struct RopeTables {
     kinds: Vec<RopeKind>,
     /// The table each layer reads. Unused for layers without attention.
@@ -62,13 +67,22 @@ impl RopeTables {
                         false => 1.0,
                     };
                     let mut freqs = frequencies(layer, factors, yarn);
-                    if let Some(sections) = config.rope_sections {
-                        keep_still(&mut freqs, sections);
-                    }
+                    let axes = match config.rope_sections {
+                        Some(sections) => {
+                            let interleaved = config.rope_interleaved;
+                            let axes: Vec<u8> = (0..freqs.len())
+                                .map(|pair| axis_of(pair, sections, interleaved))
+                                .collect();
+                            keep_still(&mut freqs, &axes);
+                            axes
+                        }
+                        None => Vec::new(),
+                    };
                     kinds.push(RopeKind {
                         dims: layer.rope_dims,
                         freqs,
                         scale: scale * attn_factor,
+                        axes,
                         table: Vec::new(),
                     });
                     kinds.len() - 1
@@ -96,6 +110,23 @@ impl RopeTables {
                 let position = (first_position + index) as f64;
                 for frequency in &kind.freqs {
                     let (sin, cos) = (position * frequency).sin_cos();
+                    kind.table.push(cos as f32 * kind.scale);
+                    kind.table.push(sin as f32 * kind.scale);
+                }
+            }
+        }
+    }
+
+    /// Adds tokens with positions of four numbers each (M-RoPE) to the batch:
+    /// the time, the line and the column in an image, and a fourth. Each pair
+    /// rotates by the number of its section. In a model without sections,
+    /// every pair rotates by the first number.
+    pub(super) fn fill_axes(&mut self, positions: &[[u32; 4]]) {
+        for kind in &mut self.kinds {
+            for position in positions {
+                for (pair, frequency) in kind.freqs.iter().enumerate() {
+                    let axis = kind.axes.get(pair).map_or(0, |&axis| axis as usize);
+                    let (sin, cos) = (position[axis] as f64 * frequency).sin_cos();
                     kind.table.push(cos as f32 * kind.scale);
                     kind.table.push(sin as f32 * kind.scale);
                 }
@@ -215,14 +246,38 @@ fn frequencies(layer: &LayerSpec, factors: Option<&[f32]>, yarn: Option<&Yarn>) 
         .collect()
 }
 
+/// Which of the four numbers of a position (M-RoPE) pair `pair` of a head
+/// rotates by: the time, the line, the column or the fourth, as ggml assigns
+/// them. The sections of pairs repeat along a head that is wider than all
+/// four. In Qwen3-VL's way they take turns, the first three in a cycle of
+/// three pairs for as long as each lasts, and what is left goes to the
+/// fourth.
+fn axis_of(pair: usize, sections: [usize; 4], interleaved: bool) -> u8 {
+    let [time, line, column, _] = sections;
+    let sector = pair % sections.iter().sum::<usize>().max(1);
+    if interleaved {
+        match sector % 3 {
+            1 if sector < 3 * line => 1,
+            2 if sector < 3 * column => 2,
+            0 if sector < 3 * time => 0,
+            _ => 3,
+        }
+    } else if sector < time {
+        0
+    } else if sector < time + line {
+        1
+    } else if sector < time + line + column {
+        2
+    } else {
+        3
+    }
+}
+
 /// Takes the rotation off the pairs that rotate by the fourth number of a
-/// position (M-RoPE), which is zero for text. The sections of pairs repeat
-/// along a head that is wider than all four.
-fn keep_still(freqs: &mut [f64], sections: [usize; 4]) {
-    let all: usize = sections.iter().sum();
-    let first = all - sections[3];
-    for (pair, frequency) in freqs.iter_mut().enumerate() {
-        if pair % all >= first {
+/// position (M-RoPE), which is zero for text and images.
+fn keep_still(freqs: &mut [f64], axes: &[u8]) {
+    for (frequency, &axis) in freqs.iter_mut().zip(axes) {
+        if axis == 3 {
             *frequency = 0.0;
         }
     }
@@ -261,5 +316,31 @@ pub(super) fn rotate(vector: &mut [f32], table: &[f32], rope: Rope) {
                 *x1 = a * angle[1] + b * angle[0];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairs_take_their_axes_as_ggml_gives_them() {
+        let axes = |sections, interleaved, pairs| -> Vec<u8> {
+            (0..pairs)
+                .map(|pair| axis_of(pair, sections, interleaved))
+                .collect()
+        };
+        // Qwen2-VL's sections follow each other.
+        let qwen2 = axes([16, 24, 24, 0], false, 64);
+        assert_eq!(qwen2[..16], [0; 16]);
+        assert_eq!(qwen2[16..40], [1; 24]);
+        assert_eq!(qwen2[40..], [2; 24]);
+        // Qwen3-VL's take turns, and two pairs near the end are left to the
+        // fourth axis, which text and images hold at zero.
+        let qwen3 = axes([24, 20, 20, 0], true, 64);
+        assert_eq!(qwen3[..6], [0, 1, 2, 0, 1, 2]);
+        assert_eq!(qwen3[57..], [0, 1, 2, 0, 3, 3, 0]);
+        // A fourth section of its own, which repeats along a wider head.
+        assert_eq!(axes([1, 1, 1, 1], false, 8), [0, 1, 2, 3, 0, 1, 2, 3]);
     }
 }

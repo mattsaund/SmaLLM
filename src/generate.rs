@@ -8,6 +8,10 @@
 //! The context is reused between calls. When a new prompt starts with the
 //! tokens already in the session, as every turn of a chat does, only the new
 //! part is evaluated.
+//!
+//! A prompt may hold images and sounds (see [`media`](crate::media)). A
+//! message holds each as the marker of its [`Attachment`], and
+//! [`chat_prompt`] puts what its encoder made where the marker is.
 
 mod calls;
 mod channels;
@@ -22,7 +26,8 @@ use std::time::{Duration, Instant};
 use crate::chat::{Format, Message, ToolCall};
 use crate::error::{Error, Result};
 use crate::grammar::Grammar;
-use crate::model::Session;
+use crate::media::{self, Attachment};
+use crate::model::{Prompt, Session};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 pub use calls::ToolUse;
@@ -296,6 +301,21 @@ pub fn chat_tokens(
     format: &Format,
     messages: &[Message],
 ) -> Result<Vec<u32>> {
+    Ok(chat_prompt(tokenizer, format, messages, &[])?
+        .tokens()
+        .to_vec())
+}
+
+/// The prompt of a conversation that ends with an open assistant turn, whose
+/// messages hold the markers of `attachments` where they go. Each marker
+/// becomes what its attachment's encoder made: rows of media, and the markup
+/// around them.
+pub fn chat_prompt(
+    tokenizer: &Tokenizer,
+    format: &Format,
+    messages: &[Message],
+    attachments: &[Attachment],
+) -> Result<Prompt> {
     let eos = tokenizer
         .eos()
         .map(|token| tokenizer.token_text(token))
@@ -305,7 +325,15 @@ pub fn chat_tokens(
         .iter()
         .map(|part| (part.text.as_str(), part.markup))
         .collect();
-    Ok(tokenizer.encode_parts(&parts, true))
+    Ok(media::prompt_of(tokenizer, &parts, attachments, true))
+}
+
+/// The prompt of a plain text, with the markers of `attachments` where they
+/// go. Those that are not in the text go before it, as llama.cpp's command
+/// line puts them.
+pub fn text_prompt(tokenizer: &Tokenizer, text: &str, attachments: &[Attachment]) -> Prompt {
+    let text = media::with_markers(text, attachments);
+    media::prompt_of(tokenizer, &[(&text, true)], attachments, true)
 }
 
 /// Like [`chat_tokens`], for a conversation that may have outgrown the
@@ -322,10 +350,25 @@ pub fn chat_tokens_fitting(
     reserve: usize,
     overflow: Overflow,
 ) -> Result<(Vec<u32>, usize)> {
+    let fitting = chat_prompt_fitting(tokenizer, format, messages, &[], n_ctx, reserve, overflow);
+    fitting.map(|(prompt, dropped)| (prompt.tokens().to_vec(), dropped))
+}
+
+/// Like [`chat_tokens_fitting`], for a conversation with attachments. The
+/// attachments of messages that are dropped are left out with them.
+pub fn chat_prompt_fitting(
+    tokenizer: &Tokenizer,
+    format: &Format,
+    messages: &[Message],
+    attachments: &[Attachment],
+    n_ctx: usize,
+    reserve: usize,
+    overflow: Overflow,
+) -> Result<(Prompt, usize)> {
     use crate::chat::Role;
     let mut kept: Vec<Message> = messages.to_vec();
     loop {
-        let tokens = chat_tokens(tokenizer, format, &kept)?;
+        let tokens = chat_prompt(tokenizer, format, &kept, attachments)?;
         if tokens.len() + reserve <= n_ctx {
             return Ok((tokens, messages.len() - kept.len()));
         }
@@ -360,6 +403,18 @@ pub fn opening_tokens(
     messages: &[Message],
     prompt: &[u32],
 ) -> usize {
+    opening_places(tokenizer, format, messages, &[], prompt)
+}
+
+/// Like [`opening_tokens`], for a conversation with attachments: the places
+/// that the opening takes, media included.
+pub fn opening_places(
+    tokenizer: &Tokenizer,
+    format: &Format,
+    messages: &[Message],
+    attachments: &[Attachment],
+    prompt: &[u32],
+) -> usize {
     use crate::chat::Role;
     let system = messages
         .iter()
@@ -371,8 +426,16 @@ pub fn opening_tokens(
     }
     // The opening renders the same in front of any conversation, up to the
     // turn after it.
-    match chat_tokens(tokenizer, format, &messages[..system + first_user]) {
-        Ok(alone) => alone.iter().zip(prompt).take_while(|(a, b)| a == b).count(),
+    match chat_prompt(
+        tokenizer,
+        format,
+        &messages[..system + first_user],
+        attachments,
+    ) {
+        Ok(alone) => {
+            let alone = alone.tokens().iter().zip(prompt);
+            alone.take_while(|(a, b)| a == b).count()
+        }
         Err(_) => 0,
     }
 }
@@ -415,6 +478,31 @@ pub fn run_tokens_with(
     session: &mut Session,
     prompt: &[u32],
     options: &Options,
+    on_piece: impl FnMut(Piece<'_>) -> bool,
+) -> Result<Stats> {
+    let prompt = Prompt::from_tokens(prompt.to_vec());
+    run_prompt_with(session, &prompt, options, on_piece)
+}
+
+/// Like [`run_tokens`], for a prompt that may hold media.
+pub fn run_prompt(
+    session: &mut Session,
+    prompt: &Prompt,
+    options: &Options,
+    mut on_text: impl FnMut(&str) -> bool,
+) -> Result<Stats> {
+    run_prompt_with(session, prompt, options, |piece| {
+        piece.reasoning || on_text(piece.text)
+    })
+}
+
+/// Like [`run_tokens_with`], for a prompt that may hold media. A context
+/// that already holds the same media, as the next turn of a chat about an
+/// image does, does not read it again.
+pub fn run_prompt_with(
+    session: &mut Session,
+    prompt: &Prompt,
+    options: &Options,
     mut on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> Result<Stats> {
     let result = run_loop(session, prompt, options, &mut on_piece);
@@ -423,10 +511,10 @@ pub fn run_tokens_with(
     result
 }
 
-/// [`run_tokens_with`], compiled once, whatever the callback.
+/// [`run_prompt_with`], compiled once, whatever the callback.
 fn run_loop(
     session: &mut Session,
-    prompt: &[u32],
+    prompt: &Prompt,
     options: &Options,
     on_piece: &mut dyn FnMut(Piece<'_>) -> bool,
 ) -> Result<Stats> {
@@ -451,18 +539,18 @@ fn run_loop(
         Some(_) => 0,
         None => n_ctx / 4,
     };
-    let cut: Vec<u32>;
+    let cut: Prompt;
     let prompt = if prompt.len() + reserve > n_ctx && options.overflow != Overflow::Stop {
+        let first = prompt.tokens().first().copied();
         let head = match options.overflow {
             Overflow::Middle => keep.min(n_ctx / 2),
-            _ => {
-                usize::from(tokenizer.bos().is_some() && prompt.first().copied() == tokenizer.bos())
-            }
+            _ => usize::from(tokenizer.bos().is_some() && first == tokenizer.bos()),
         };
         let tail = (n_ctx - reserve).saturating_sub(head).max(1);
-        dropped = prompt.len() - head - tail;
-        cut = [&prompt[..head], &prompt[prompt.len() - tail..]].concat();
-        &cut[..]
+        // Media that either end goes through is left out whole.
+        cut = prompt.cut(head, tail);
+        dropped = prompt.len() - cut.len();
+        &cut
     } else {
         prompt
     };
@@ -476,30 +564,37 @@ fn run_loop(
     let prompt = match decoder_start {
         None => prompt,
         Some(token) => {
-            let same = session.encoded() == prompt;
+            if !prompt.media().is_empty() {
+                return Err(Error::unsupported(
+                    "media in the prompt of a model whose encoder reads it",
+                ));
+            }
+            let same = session.encoded() == prompt.tokens();
             if !same {
-                session.encode(prompt)?;
+                session.encode(prompt.tokens())?;
             }
             encoded = Some(if same { prompt.len() } else { 0 });
             keep = options.keep.unwrap_or(1);
-            first = [token];
-            &first[..]
+            first = Prompt::from_tokens(vec![token]);
+            &first
         }
     };
 
     // Keep the part of the context the prompt shares with it. The last
-    // prompt token is always evaluated, to get fresh logits.
+    // prompt token is always evaluated, to get fresh logits. Media is kept
+    // whole or not at all.
     let shared = session
         .tokens()
         .iter()
-        .zip(prompt)
+        .zip(prompt.tokens())
         .take_while(|(have, want)| have == want)
         .count();
-    session.truncate(shared.min(prompt.len() - 1));
+    session.truncate(prompt.floor(shared.min(prompt.len() - 1)));
     // Where embeddings cannot be read again, less of it is left.
-    let reused = session.tokens().len();
+    let reused = prompt.floor(session.tokens().len());
+    session.truncate(reused);
     session.start_prompt();
-    session.eval(&prompt[reused..])?;
+    session.eval_prompt(prompt, reused)?;
     session.start_answer();
     let prompt_time = start.elapsed();
 
@@ -507,7 +602,7 @@ fn run_loop(
     let mut sampler = Sampler::for_tokenizer(options.sampler.clone(), tokenizer);
     let mut channels = Channels::new(
         tokenizer,
-        prompt,
+        prompt.tokens(),
         options.reasoning && !options.show_special,
     );
     // Reasoning has no stop strings, so its stream only joins characters
