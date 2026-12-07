@@ -9,6 +9,7 @@ side of that comparison.
 | `speed.py` | Compares the speed of SmaLLM, llama.cpp and Ollama. |
 | `golden.sh` | Runs `ref` over a table of models and writes `tests/golden/*.golden`. |
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
+| `stbi.c` | Decodes images with llama.cpp's `stb_image`, for `tests/golden/images`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
 
@@ -80,6 +81,24 @@ as well. `tools/gen_iq_tables.py` writes them to `src/tensor/iq_tables.rs`:
 ```sh
 python3 tools/gen_iq_tables.py llama.cpp > src/tensor/iq_tables.rs
 ```
+
+## Write the image hashes
+
+`tests/images.rs` checks that SmaLLM decodes PNG and JPEG files to exactly
+the pixels that llama.cpp's `stb_image` makes of them. `stbi.c` prints each
+file's size and a hash of those pixels. It needs `stb_image.h` from
+llama.cpp's `vendor/stb`:
+
+```sh
+cc -O2 tools/reference/stbi.c -o stbi -Illama.cpp/vendor/stb -lm
+cd tests/golden/images && ../../../stbi *.jpg *.png > stbi.txt
+```
+
+The files are small crops of llama.cpp's `tools/mtmd/test-1.jpeg`, written
+by ImageMagick and libjpeg-turbo's `cjpeg`, and each progressive JPEG has a
+baseline twin from `jpegtran -copy none`, which holds the same frequencies.
+`stbi --raw file > pixels.rgb` writes the pixels themselves, for finding
+where two decoders differ.
 
 ## Compare chat templates
 

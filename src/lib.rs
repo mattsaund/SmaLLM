@@ -13,6 +13,7 @@
 //! | [`json`]      | Reads and writes JSON.                                   |
 //! | [`gguf`]      | Reads the model file: metadata and the tensor table.     |
 //! | [`tensor`]    | Tensor types and the bit layout of quantized blocks.     |
+//! | [`image`]     | PNG and JPEG files decoded to pixels.                    |
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
 //! | [`tokenizer`] | Text to token ids and back.                              |
@@ -48,6 +49,7 @@ pub mod diffuse;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;
+pub mod image;
 pub mod kernels;
 pub mod media;
 pub mod model;
