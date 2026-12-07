@@ -13,6 +13,7 @@
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
 //! | POST   | `/v1/systemone`        | Answers questions about a state.  |
 //! | POST   | `/v1/audio/speech`     | Says a text, see `audio.rs`.      |
+//! | POST   | `/v1/audio/transcriptions` | Writes down a sound, see `audio.rs`. |
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
@@ -30,6 +31,7 @@ use smallm::chat::Format;
 use smallm::decide::Decider;
 use smallm::generate::{self, Choice, Finish, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
+use smallm::media::Projector;
 use smallm::model::{Embedder, Pooling, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
@@ -63,6 +65,8 @@ pub struct Server {
     decider: Option<Mutex<Decider>>,
     /// What a speech model speaks with, if it does.
     pub speaking: Option<Speaking>,
+    /// The encoders that a model hears sounds through, from `--mmproj`.
+    pub hearing: Option<Projector>,
     /// The model any of them runs.
     pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
@@ -104,6 +108,7 @@ impl Server {
             embedder: None,
             decider: None,
             speaking: None,
+            hearing: None,
             template,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -134,6 +139,9 @@ impl Server {
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
             ("POST", "/v1/systemone") => self.decide(request, out),
             ("POST", "/v1/audio/speech" | "/audio/speech") => self.speech(request, out),
+            ("POST", "/v1/audio/transcriptions" | "/audio/transcriptions") => {
+                self.transcription(request, out)
+            }
             (
                 _,
                 "/v1/chat/completions"
@@ -156,7 +164,9 @@ impl Server {
                 | "/v1/reranking"
                 | "/v1/systemone"
                 | "/v1/audio/speech"
-                | "/audio/speech",
+                | "/audio/speech"
+                | "/v1/audio/transcriptions"
+                | "/audio/transcriptions",
             ) => send_error(out, 405, "method not allowed"),
             _ => send_error(out, 404, "no such endpoint"),
         }
@@ -188,6 +198,7 @@ impl Server {
             embedder: None,
             decider: None,
             speaking: None,
+            hearing: None,
             template: None,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -469,9 +480,13 @@ impl Server {
         if job.is_chat() && format.is_none() {
             return Err("this model has no chat format. Use /v1/completions.".to_string());
         }
-        let tokens = job
-            .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
-            .map_err(|error| error.to_string())?;
+        let tokens = match job.sounds.is_empty() {
+            true => job
+                .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
+                .map_err(|error| error.to_string())?,
+            // The rows of sounds come from the model's encoders.
+            false => self.prompt_with_sounds(job, format, pool.n_ctx())?,
+        };
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {
             job.options.max_tokens = LONGEST * pool.n_ctx();
@@ -752,7 +767,10 @@ pub(super) fn run(
     on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> smallm::Result<Stats> {
     if !job.prompt_only {
-        return generate::run_tokens_with(session, tokens, options, on_piece);
+        return match &job.media {
+            Some(prompt) => generate::run_prompt_with(session, prompt, options, on_piece),
+            None => generate::run_tokens_with(session, tokens, options, on_piece),
+        };
     }
     Ok(Stats {
         prompt_tokens: tokens.len(),

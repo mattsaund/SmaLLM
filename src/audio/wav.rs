@@ -23,6 +23,14 @@ impl Sound {
     pub fn seconds(&self) -> f64 {
         self.samples.len() as f64 / self.rate.max(1) as f64
     }
+
+    /// The same sound at `rate` samples a second.
+    pub fn at_rate(&self, rate: u32) -> Sound {
+        Sound {
+            samples: super::resample::resample(&self.samples, self.rate, rate),
+            rate,
+        }
+    }
 }
 
 /// How raw samples are stored, one after the other with no header.

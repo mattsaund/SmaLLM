@@ -10,6 +10,7 @@ pub mod perplexity;
 pub mod pull;
 pub mod run;
 pub mod serve;
+pub mod sound;
 pub mod speak;
 pub mod uninstall;
 

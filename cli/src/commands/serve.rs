@@ -11,6 +11,7 @@ use smallm::model::{Embedder, Pooling};
 use smallm::speech::Speech;
 
 use super::embed::{POOLING, pooling};
+use super::sound::{MMPROJ, open_projector};
 use super::speak::{SPEAKER, VOCODER, open_vocoder, speaker};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
@@ -29,7 +30,7 @@ const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 10] = [
     value(
         "host",
         None,
@@ -55,6 +56,7 @@ const SPECS: [Spec; 9] = [
     POOLING,
     VOCODER,
     SPEAKER,
+    MMPROJ,
 ];
 
 fn specs() -> Vec<Spec> {
@@ -79,8 +81,10 @@ pub fn help() -> String {
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
          /v1/systemone. A speech model, OuteTTS, speaks at /v1/audio/speech\n\
-         with its vocoder. The sampling options set the defaults for\n\
-         requests that do not give their own.\n\n\
+         with its vocoder. A model served with its encoders (--mmproj) hears\n\
+         sounds at /v1/audio/transcriptions and in input_audio parts of\n\
+         chats. The sampling options set the defaults for requests that do\n\
+         not give their own.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -117,7 +121,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if list.is_empty() {
         return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
     }
-    for option in ["lora", "control-vector", "model-draft"] {
+    for option in ["lora", "control-vector", "model-draft", "mmproj"] {
         if list.len() > 1 && args.given(option) {
             return Err(format!(
                 "--{option} is for one model, and there are several"
@@ -209,6 +213,14 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     let pool = Pool::new(session, count, parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
     server.speaking = speaking(name, args, model)?;
+    if let Some(path) = args.get("mmproj") {
+        let threads = args
+            .number("threads-batch")?
+            .or(args.number("threads")?)
+            .unwrap_or(0);
+        server.hearing = Some(open_projector(path, threads)?);
+        eprintln!("hears sounds at /v1/audio/transcriptions and in chats");
+    }
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_config(args, model)?;
     server.seed = args.number("seed")?;

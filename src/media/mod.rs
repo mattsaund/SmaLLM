@@ -16,8 +16,10 @@
 //! | File          | Role                                                 |
 //! |---------------|------------------------------------------------------|
 //! | `projector.rs` | The files of encoders, and what each kind expects. |
+//! | `whisper.rs`  | Whisper's encoder of sounds, and its projectors.     |
 
 mod projector;
+mod whisper;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
