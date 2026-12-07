@@ -360,7 +360,11 @@ pub struct Recorder<'a> {
     pub matrices: bool,
     pub at_once: usize,
     pub most_across: usize,
+    /// Rows that a workgroup of the kernel for few vectors computes, for up
+    /// to four vectors and for one, and the most subgroups it may have.
     pub rows_at_once: u32,
+    pub rows_alone: u32,
+    pub matvec_subgroups: u32,
     /// Bytes of shared memory that a workgroup may have, and the device's
     /// cores.
     pub shared_memory: usize,
@@ -786,12 +790,14 @@ impl Recorder<'_> {
                 None => values = k,
             }
         }
-        // A Mamba block beside attention reads what its projections read.
+        // A Mamba block beside attention reads what its projections read, and
+        // applies the same scales.
         if let Some(mamba) = &layer.beside {
-            let source = match (tiled, input) {
-                (true, _) => Source::Tiles(scratch.h.floats(0, tiles(inputs.len(), d))),
-                (false, Input::Plain(rows)) => Source::Plain(rows),
-                (false, Input::Gated { .. }) => unreachable!("a norm makes the input"),
+            let source = match (tiled, input, scales) {
+                (true, ..) => Source::Tiles(scratch.h.floats(0, tiles(inputs.len(), d))),
+                (false, Input::Plain(rows), Some(scales)) => Source::Apart(rows, scales),
+                (false, Input::Plain(rows), None) => Source::Plain(rows),
+                (false, Input::Gated { .. }, _) => unreachable!("a norm makes the input"),
             };
             let out = MixerOut {
                 rows: active.clone(),
@@ -1759,18 +1765,16 @@ impl Recorder<'_> {
             gained = (copy, next);
             writes.push(copy);
         }
-        let per_group = match vectors {
-            ..=4 => self.rows_at_once,
-            _ => self.rows_at_once / 2,
-        };
+        let gated = matches!(input, Input::Gated { .. });
+        let (per_group, subgroups) = self.matvec_shape(vectors, matrix.cols.div_ceil(32), gated);
         let constants = [
-            self.subgroup,
+            self.subgroup * subgroups,
             matrix.format as u32,
             per_group,
             vectors as u32,
             code,
             parts,
-            1,
+            subgroups,
         ];
         let mut push = Push::new()
             .span(&matrix.span)
@@ -1803,6 +1807,30 @@ impl Recorder<'_> {
             reads,
             writes,
         });
+    }
+
+    /// Rows that a workgroup of the kernel for few vectors computes, and the
+    /// subgroups that it has, for `vectors` vectors and rows of `groups`
+    /// groups of 32 columns.
+    ///
+    /// The product with one vector waits for memory more than it computes,
+    /// so it is spread over as many workgroups as do not wait for each other:
+    /// on an RTX 5060 Ti, workgroups of two rows made a product that a step
+    /// waits for 10 to 30 percent faster than workgroups of four. Where the
+    /// activation of a network is computed on the way, each workgroup computes
+    /// it for all of its columns again, so each takes more rows, and the
+    /// columns of wide rows are split between subgroups. That made the down
+    /// projections of Qwen3.5 0.8B and LFM2.5 350M a third faster.
+    fn matvec_shape(&self, vectors: usize, groups: usize, gated: bool) -> (u32, u32) {
+        match vectors {
+            1 if gated && groups >= 64 => {
+                let split = (groups.div_ceil(32) as u32).next_power_of_two();
+                (self.rows_at_once, split.min(self.matvec_subgroups))
+            }
+            1 => (self.rows_alone, 1),
+            ..=4 => (self.rows_at_once, 1),
+            _ => (self.rows_at_once / 2, 1),
+        }
     }
 
     /// Scores every expert for `count` rows of `input`, which are rows of
@@ -2388,6 +2416,10 @@ impl DeviceModel {
     /// Finds the norms that a few rows take apart: RMS norms whose readers
     /// have no biases, since those join a projection after its scale, and no
     /// norms over all heads, which read projections that are scaled.
+    ///
+    /// Convolutions and recurrent blocks take theirs apart too: their shaders
+    /// apply the scales to every projection of the input before anything
+    /// else, as `mixers.rs` says.
     pub fn take_norms_apart(&mut self) {
         let DeviceModel {
             config,
@@ -2406,25 +2438,46 @@ impl DeviceModel {
                 Some(DeviceNorm { gain, bias: None }) if !config.layer_norm => *gain,
                 _ => None,
             };
-            // The other mixers, and a Mamba block beside attention, read
-            // their input normalized.
-            if let (DeviceMixer::Attention(w), None) = (&layer.mixer, &layer.beside) {
-                let mut maps = vec![w.q];
-                maps.extend(w.gate);
-                if let Some((k, v)) = w.kv {
-                    maps.push(k);
-                    maps.extend(v);
+            // The projections of the block's input.
+            let mut maps = Vec::new();
+            let fits = match &layer.mixer {
+                DeviceMixer::Attention(w) => {
+                    maps.push(w.q);
+                    maps.extend(w.gate);
+                    if let Some((k, v)) = w.kv {
+                        maps.push(k);
+                        maps.extend(v);
+                    }
+                    let norms = [w.q_norm, w.k_norm];
+                    let wide = norms
+                        .iter()
+                        .flatten()
+                        .any(|(_, kind)| *kind == NormKind::Row);
+                    // A network beside attention may read what attention does.
+                    let shared = config.parallel && layer.ffn_norm.is_none();
+                    !wide && !shared
                 }
-                let norms = [w.q_norm, w.k_norm];
-                let wide = norms
-                    .iter()
-                    .flatten()
-                    .any(|(_, kind)| *kind == NormKind::Row);
-                // A network beside attention may read what attention does.
-                let shared = config.parallel && layer.ffn_norm.is_none();
-                if !wide && !shared && !maps.iter().any(biased) {
-                    layer.attn_apart = apart(&layer.attn_norm);
+                DeviceMixer::ShortConv(w) => {
+                    maps.push(w.input);
+                    true
                 }
+                DeviceMixer::Mamba(w) => {
+                    maps.push(w.input);
+                    true
+                }
+                DeviceMixer::Delta(w) => {
+                    maps.extend([w.qkv, w.z, w.beta]);
+                    maps.extend(w.alpha);
+                    true
+                }
+                // Only MiniMax-01 has it, whose norms stay whole.
+                DeviceMixer::Lightning(_) => false,
+                // The first norm is that of the network.
+                DeviceMixer::None => false,
+            };
+            maps.extend(layer.beside.as_ref().map(|mamba| mamba.input));
+            if fits && !maps.iter().any(biased) {
+                layer.attn_apart = apart(&layer.attn_norm);
             }
             let Some(ffn) = &layer.ffn else {
                 continue;
