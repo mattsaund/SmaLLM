@@ -27,6 +27,7 @@ Each module depends only on the ones below it in this list:
 | `tensor` | Tensor types and the bit layout of quantized blocks. |
 | `kernels` | Dot products, scalar and SIMD, picked at startup. |
 | `threads` | The thread pool that runs the kernels in parallel. |
+| `audio` | Fourier transforms, and WAV files. |
 | `tokenizer` | Text to token ids and back. |
 | `grammar` | Output that follows a grammar or a JSON schema. |
 | `model` | Weights, the forward pass and the key/value cache. |
@@ -35,6 +36,7 @@ Each module depends only on the ones below it in this list:
 | `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
+| `speech` | Text to speech: OuteTTS's codes, and their wave. |
 
 The program in `cli` and the C API in `capi` are two users of
 this library. Neither reaches past its public functions.
@@ -815,10 +817,32 @@ along llama.cpp's own output: each of its tokens must be the engine's
 choice, or within a small margin of it at the few steps where two tokens
 are nearly tied.
 
+## Speech
+
+OuteTTS is a text model whose vocabulary has a token for each code of
+WavTokenizer, `<|0|>` to `<|4099|>`. Its prompt (`speech.rs`) shows it how a
+speaker said thirty words, each word on a line with its length and codes,
+after a list of those words and the words to say. The model goes on with a
+line like those for each new word. Its codes go to the vocoder, which makes
+a frame of 1,282 floats for each: the logs of the magnitudes and the phases
+of a spectrum of 641 bins.
+
+`Vocoder::wave` turns each frame into 1,280 samples with an inverse Fourier
+transform (`audio/fft.rs`, mixed radix, since 1,280 is no power of two),
+weighs them with a Hann window and adds them up where they overlap, three
+quarters of each. Dividing by the sum of the squared windows evens out the
+overlaps. Each code makes 320 samples, 1/75 of a second at 24 kHz. The
+transform counts the first and the last bin twice, as llama.cpp's did, so
+that its waves agree with llama.cpp's to 70 dB.
+
+The prompt, the cleaning of the text and the choice of the next code follow
+llama.cpp's former `tts` tool, which `tools/reference/tts.cpp` keeps for the
+golden test.
+
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- It runs text only: no image or audio input.
+- It reads text only: no image or audio input.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

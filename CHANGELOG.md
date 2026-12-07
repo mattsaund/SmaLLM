@@ -3,6 +3,18 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.7.3 - unreleased
+
+- **Speech.** `smallm speak model.gguf "Hello there."` says a text with
+  OuteTTS 0.2 or 0.3 and writes a WAV file. The model writes codes of sound,
+  and the WavTokenizer vocoder, a file beside it or the one `--vocoder`
+  names, makes a wave of them. The server says texts at OpenAI's
+  `/v1/audio/speech`, as WAV or as raw 16-bit samples. Prompts, codes and
+  waves are those of llama.cpp's former `tts` tool: the prompt is the same
+  to the token, greedy codes are the same up to near ties, and the waves of
+  the same codes agree to 70 dB. A custom voice is an OuteTTS speaker file
+  (`--speaker`).
+
 ## 0.7.2 - 2026-12-06
 
 - **Prompts on Vulkan GPUs are as fast as in 0.7.0 again.** 0.7.1's shader for

@@ -12,6 +12,7 @@
 //! | POST   | `/v1/embeddings`       | Embeds texts.                     |
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
 //! | POST   | `/v1/systemone`        | Answers questions about a state.  |
+//! | POST   | `/v1/audio/speech`     | Says a text, see `audio.rs`.      |
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
@@ -33,6 +34,7 @@ use smallm::model::{Embedder, Pooling, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
+use super::audio::Speaking;
 use super::http::{self, Client, Request};
 use super::pool::{Pool, Taken};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
@@ -59,6 +61,8 @@ pub struct Server {
     pub embedder: Option<Mutex<Embedder>>,
     /// What runs a decision model.
     decider: Option<Mutex<Decider>>,
+    /// What a speech model speaks with, if it does.
+    pub speaking: Option<Speaking>,
     /// The model any of them runs.
     pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
@@ -99,6 +103,7 @@ impl Server {
             pool: Some(pool),
             embedder: None,
             decider: None,
+            speaking: None,
             template,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -128,6 +133,7 @@ impl Server {
             ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
             ("POST", "/v1/systemone") => self.decide(request, out),
+            ("POST", "/v1/audio/speech" | "/audio/speech") => self.speech(request, out),
             (
                 _,
                 "/v1/chat/completions"
@@ -148,7 +154,9 @@ impl Server {
                 | "/v1/rerank"
                 | "/rerank"
                 | "/v1/reranking"
-                | "/v1/systemone",
+                | "/v1/systemone"
+                | "/v1/audio/speech"
+                | "/audio/speech",
             ) => send_error(out, 405, "method not allowed"),
             _ => send_error(out, 404, "no such endpoint"),
         }
@@ -179,6 +187,7 @@ impl Server {
             pool: None,
             embedder: None,
             decider: None,
+            speaking: None,
             template: None,
             model_id: String::new(),
             overflow: Overflow::default(),

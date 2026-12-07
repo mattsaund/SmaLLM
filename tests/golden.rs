@@ -16,12 +16,16 @@
 //! name is listed in `SMALLM_TEST_REQUIRE` (comma separated), which is how
 //! CI makes sure it never passes by skipping everything.
 //!
-//! The golden files are written by `tools/reference/golden.sh`.
+//! The golden files are written by `tools/reference/golden.sh`. Speech is
+//! checked the same way, with the files in `golden/speech`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use smallm::audio::wav;
+use smallm::model::Vocoder;
 use smallm::sampler::argmax;
+use smallm::speech::Speech;
 use smallm::{Model, Session, SessionConfig};
 
 /// The reference results for one model.
@@ -407,4 +411,94 @@ fn every_golden_file_has_a_test() {
             );
         }
     }
+}
+
+/// The speech that llama.cpp's `tts` tool makes of a text with OuteTTS:
+/// the prompt, the greedy tokens after it, and the wave of some of their
+/// codes. The files in `golden/speech` come from `tools/reference/tts.cpp`.
+#[test]
+fn outetts_0_2_500m_q8_0_speaks() {
+    check_speech("OuteTTS-0.2-500M-Q8_0");
+}
+
+/// How many steps of a speech may differ within the margin. Thousands of
+/// codes compete at each step, so near ties are more common than in text:
+/// five of 282 steps on an i7-14700K.
+const MAX_SPEECH_TIES: usize = 15;
+
+/// How close a wave must be to llama.cpp's, in decibels of signal to
+/// difference. The vocoders round differently, and llama.cpp's wave is
+/// rounded to 16 bits. A wrong transform scores near zero.
+const WAVE_AGREEMENT: f64 = 55.0;
+
+/// Replays a speech golden file against the engine.
+fn check_speech(name: &str) {
+    let folder = golden_dir().join("speech");
+    let path = folder.join(format!("{name}.speech"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let field = |prefix: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(prefix));
+        line.unwrap_or_else(|| panic!("{} has no '{prefix}' line", path.display()))
+    };
+    let (Some(model_path), Some(vocoder_path)) = (
+        find_model(name, field("model ")),
+        find_model(name, field("vocoder ")),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model_path).unwrap());
+    let mut vocoder = Vocoder::load(&vocoder_path, 4).unwrap();
+    let speech = Speech::new(Arc::clone(&model), &vocoder, None).unwrap();
+    let prompt = speech.prompt(field("text ")).unwrap();
+    assert_same_tokens(&prompt, &ids(field("context ")), "speech prompt");
+
+    // The codes, step by step along the reference's path.
+    let greedy = ids(field("greedy "));
+    let config = SessionConfig {
+        n_ctx: prompt.len() + greedy.len() + 8,
+        threads: 4,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    session.eval(&prompt).unwrap();
+    let mut ties = 0;
+    for (step, &expected) in greedy.iter().enumerate() {
+        let logits = session.logits();
+        let chosen = argmax(logits);
+        if chosen != expected {
+            let margin = logits[chosen as usize] - logits[expected as usize];
+            assert!(
+                margin <= TIE_MARGIN,
+                "step {step}: chose token {chosen}, the reference chose {expected}, {margin:.3} logits lower"
+            );
+            ties += 1;
+        }
+        if model.tokenizer().is_end(expected) {
+            break;
+        }
+        session.eval(&[expected]).unwrap();
+    }
+    assert!(
+        ties <= MAX_SPEECH_TIES,
+        "{ties} steps differed within the tie margin"
+    );
+
+    // The wave of some codes, rounded to 16 bits as llama.cpp's is.
+    let wave = vocoder.wave(&ids(field("wave "))).unwrap();
+    let ours = wav::read(&wav::write(&wave, vocoder.sample_rate())).unwrap();
+    let file = std::fs::read(folder.join(format!("{name}.wav"))).unwrap();
+    let theirs = wav::read(&file).unwrap();
+    assert_eq!(ours.samples.len(), theirs.samples.len(), "samples");
+    let (mut signal, mut difference) = (0.0, 0.0);
+    for (a, b) in ours.samples.iter().zip(&theirs.samples) {
+        signal += (*b as f64).powi(2);
+        difference += (*a as f64 - *b as f64).powi(2);
+    }
+    let agreement = 10.0 * (signal / difference.max(1e-30)).log10();
+    eprintln!("the waves agree to {agreement:.1} dB");
+    assert!(
+        agreement > WAVE_AGREEMENT,
+        "the waves agree to {agreement:.1} dB, less than {WAVE_AGREEMENT}"
+    );
 }

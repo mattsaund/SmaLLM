@@ -61,9 +61,10 @@ name is enough when it singles one out.
 | Command | Does |
 |---|---|
 | `run <model> [prompt]` | Answers a prompt, or opens a chat when none is given |
-| `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), and `/v1/rerank`, `/tokenize`, `/detokenize`, `/apply-template` and `/slots`. Several models, or all that are downloaded, load when a request wants them |
+| `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), and `/v1/rerank`, `/tokenize`, `/detokenize`, `/apply-template` and `/slots`. Several models, or all that are downloaded, load when a request wants them |
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
+| `speak <model> [text]` | Says a text with a speech model, OuteTTS, into a WAV file |
 | `pull <user/repo>` | Downloads a model from Hugging Face, all its files. `user/repo:q8_0` picks a quantization |
 | `list`, `rm <model>` | Lists downloaded models, deletes one |
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
@@ -117,6 +118,12 @@ smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
 `--lora adapter.gguf:0.5` half of it. `--control-vector` adds a control
 vector. Both are read in place.
 
+**Speech.** `smallm speak OuteTTS-0.2-500M "Hello there."` writes
+`speech.wav`. The model writes codes of sound, and a vocoder makes the wave:
+WavTokenizer, a file of its own, found beside the model or named with
+`--vocoder`. `smallm serve` says texts at `/v1/audio/speech` with the same
+two files.
+
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
 where the file is, and writes it with the defaults the first time.
@@ -146,6 +153,8 @@ line wins over the file.
 - Diffusion models (Dream, LLaDA), decision models (Clef), draft models
   (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
   speech models.
+- Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
+  llama.cpp's former `tts` tool did.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.

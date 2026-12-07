@@ -1,0 +1,335 @@
+//! WAV files and raw samples: read into floats of one channel, and written
+//! as 16-bit integers.
+//!
+//! A WAV file is a RIFF file: `RIFF`, a size, `WAVE`, and then chunks, each
+//! a four-letter name, a size and that many bytes, padded to an even number.
+//! `fmt ` says how samples are stored and `data` holds them, the channels of
+//! a sample one after the other. What comes from the network is read here,
+//! so every size is checked against what is there, and nothing panics.
+
+use crate::error::{Error, Result};
+
+/// Sound of one channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sound {
+    /// Samples between -1 and 1.
+    pub samples: Vec<f32>,
+    /// Samples a second.
+    pub rate: u32,
+}
+
+impl Sound {
+    /// How long it lasts, in seconds.
+    pub fn seconds(&self) -> f64 {
+        self.samples.len() as f64 / self.rate.max(1) as f64
+    }
+}
+
+/// How raw samples are stored, one after the other with no header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    /// 16-bit signed integers, little-endian.
+    I16,
+    /// 32-bit floats, little-endian.
+    F32,
+}
+
+/// The format codes of `fmt `, and of the extensible format's subformat.
+const PCM: u16 = 1;
+const FLOAT: u16 = 3;
+const EXTENSIBLE: u16 = 0xFFFE;
+
+/// Rates outside this are taken for a damaged file.
+const RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
+
+/// Reads a WAV file of 8, 16, 24 or 32-bit integers or 32 or 64-bit floats.
+/// Several channels are mixed into one, as their average.
+pub fn read(bytes: &[u8]) -> Result<Sound> {
+    let bad = |what: &str| Error::invalid(format!("not a WAV file this can read: {what}"));
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(bad("it does not start with RIFF and WAVE"));
+    }
+    let mut format = None;
+    let mut at = 12;
+    while let Some(head) = bytes.get(at..at + 8) {
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let start = at + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        match &head[..4] {
+            b"fmt " => format = Some(Format::read(&bytes[start..end]).ok_or_else(|| bad("fmt"))?),
+            b"data" => {
+                let format = format.ok_or_else(|| bad("the data comes before its format"))?;
+                // Streams that did not know their length write a size of
+                // zero or of all ones: what follows is the data then.
+                let end = match size {
+                    0 | 0xFFFF_FFFF => bytes.len(),
+                    _ => end,
+                };
+                return format.decode(&bytes[start..end]);
+            }
+            _ => {}
+        }
+        at = start.saturating_add(size).saturating_add(size & 1);
+    }
+    Err(bad("it has no data"))
+}
+
+/// Reads raw samples of `channels` channels, mixed into one, at `rate`.
+pub fn read_raw(bytes: &[u8], encoding: Encoding, rate: u32, channels: u16) -> Result<Sound> {
+    let (code, bits) = match encoding {
+        Encoding::I16 => (PCM, 16),
+        Encoding::F32 => (FLOAT, 32),
+    };
+    let format = Format {
+        code,
+        channels,
+        rate,
+        bits,
+    };
+    format
+        .check()
+        .ok_or_else(|| Error::invalid("a rate or channel count out of range"))?;
+    format.decode(bytes)
+}
+
+/// What `fmt ` says.
+#[derive(Clone, Copy)]
+struct Format {
+    code: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+}
+
+impl Format {
+    fn read(chunk: &[u8]) -> Option<Format> {
+        let u16_at = |at: usize| Some(u16::from_le_bytes(chunk.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(chunk.get(at..at + 4)?.try_into().ok()?));
+        let mut code = u16_at(0)?;
+        // The extensible format names the real one first in its GUID.
+        if code == EXTENSIBLE {
+            code = u16_at(24)?;
+        }
+        let format = Format {
+            code,
+            channels: u16_at(2)?,
+            rate: u32_at(4)?,
+            bits: u16_at(14)?,
+        };
+        format.check()
+    }
+
+    /// The format, if it is one that can be read.
+    fn check(self) -> Option<Format> {
+        let known = matches!(
+            (self.code, self.bits),
+            (PCM, 8 | 16 | 24 | 32) | (FLOAT, 32 | 64)
+        );
+        let fits = (1..=64).contains(&self.channels) && RATES.contains(&self.rate);
+        (known && fits).then_some(self)
+    }
+
+    /// The samples of `data`, mixed into one channel. A frame cut short at
+    /// the end is left out.
+    fn decode(self, data: &[u8]) -> Result<Sound> {
+        let width = self.bits as usize / 8;
+        let channels = self.channels as usize;
+        let value = |bytes: &[u8]| -> f32 {
+            match (self.code, width) {
+                (PCM, 1) => (bytes[0] as f32 - 128.0) / 128.0,
+                (PCM, 2) => i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.0,
+                (PCM, 3) => {
+                    let whole = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8;
+                    whole as f32 / 8_388_608.0
+                }
+                (PCM, _) => {
+                    let whole = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    whole as f32 / 2_147_483_648.0
+                }
+                (_, 4) => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                _ => {
+                    let mut eight = [0; 8];
+                    eight.copy_from_slice(&bytes[..8]);
+                    f64::from_le_bytes(eight) as f32
+                }
+            }
+        };
+        let samples = data.chunks_exact(width * channels).map(|frame| {
+            let sum: f32 = frame.chunks_exact(width).map(value).sum();
+            sum / channels as f32
+        });
+        let samples: Vec<f32> = samples.collect();
+        if samples.is_empty() {
+            return Err(Error::invalid("the sound has no samples"));
+        }
+        Ok(Sound {
+            samples,
+            rate: self.rate,
+        })
+    }
+}
+
+/// A sample as a 16-bit integer, as llama.cpp writes it: scaled by 32,767,
+/// kept in range, and cut toward zero.
+fn to_i16(sample: f32) -> i16 {
+    (sample as f64 * 32767.0).clamp(-32768.0, 32767.0) as i16
+}
+
+/// Samples as 16-bit little-endian integers, with no header.
+pub fn pcm16(samples: &[f32]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|&s| to_i16(s).to_le_bytes())
+        .collect()
+}
+
+/// A WAV file of one channel of 16-bit samples at `rate`.
+pub fn write(samples: &[f32], rate: u32) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&PCM.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    out.extend_from_slice(&pcm16(samples));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WAV file with the given format fields and data.
+    fn file(code: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = b"RIFF\0\0\0\0WAVE".to_vec();
+        // A chunk that is skipped, of odd size.
+        out.extend_from_slice(b"LIST\x03\0\0\0abc\0");
+        out.extend_from_slice(b"fmt \x10\0\0\0");
+        out.extend_from_slice(&code.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * channels as u32 * bits as u32 / 8).to_le_bytes());
+        out.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn written_files_read_back() {
+        let samples = [0.0, 0.5, -0.5, 1.0, -1.0, 2.0];
+        let bytes = write(&samples, 24_000);
+        assert_eq!(bytes.len(), 44 + 12);
+        let sound = read(&bytes).unwrap();
+        assert_eq!(sound.rate, 24_000);
+        let want = [0.0, 16383.0, -16383.0, 32767.0, -32767.0, 32767.0].map(|v| v / 32768.0);
+        assert_eq!(sound.samples, want);
+        assert_eq!(&pcm16(&samples)[..4], &[0, 0, 0xFF, 0x3F]);
+    }
+
+    #[test]
+    fn every_format_is_read_and_channels_are_mixed() {
+        let rate = 16_000;
+        let cases: [(u16, u16, Vec<u8>, f32); 6] = [
+            (PCM, 8, vec![192, 64], 0.0),
+            (
+                PCM,
+                16,
+                [16384i16, 0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                0.25,
+            ),
+            (PCM, 24, vec![0, 0, 0x40, 0, 0, 0xC0], 0.0),
+            (
+                PCM,
+                32,
+                [i32::MIN, 0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                -0.5,
+            ),
+            (
+                FLOAT,
+                32,
+                [0.5f32, 0.25]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                0.375,
+            ),
+            (
+                FLOAT,
+                64,
+                [-1.0f64, 0.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                -0.5,
+            ),
+        ];
+        for (code, bits, data, want) in cases {
+            let sound = read(&file(code, 2, rate, bits, &data)).unwrap();
+            assert_eq!(sound.samples, [want], "{code} {bits}");
+            assert_eq!(sound.rate, rate);
+        }
+        // The extensible format, with float samples.
+        let mut bytes = file(EXTENSIBLE, 1, rate, 32, &0.75f32.to_le_bytes());
+        let fmt = bytes.windows(4).position(|w| w == b"fmt ").unwrap();
+        bytes.splice(fmt + 4..fmt + 8, 40u32.to_le_bytes());
+        let mut extra = vec![22, 0, 32, 0, 4, 0, 0, 0];
+        extra.extend_from_slice(&FLOAT.to_le_bytes());
+        extra.extend_from_slice(&[0; 14]);
+        bytes.splice(fmt + 24..fmt + 24, extra);
+        assert_eq!(read(&bytes).unwrap().samples, [0.75]);
+        // Raw samples.
+        let raw: Vec<u8> = [1000i16, -1000, 2000, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let sound = read_raw(&raw, Encoding::I16, 8_000, 2).unwrap();
+        assert_eq!(sound.samples, [0.0, 1000.0 / 32768.0]);
+        assert_eq!(sound.seconds(), 2.0 / 8_000.0);
+        let raw = 0.5f32.to_le_bytes();
+        assert_eq!(
+            read_raw(&raw, Encoding::F32, 16_000, 1).unwrap().samples,
+            [0.5]
+        );
+    }
+
+    #[test]
+    fn damaged_files_are_refused_without_panics() {
+        let good = file(PCM, 1, 16_000, 16, &[1, 2, 3, 4]);
+        assert!(read(&good).is_ok());
+        assert!(read(b"RIFF").is_err());
+        assert!(read(&good[..good.len() - 4]).is_err());
+        for (code, channels, rate, bits) in [
+            (2, 1, 16_000, 16),
+            (PCM, 0, 16_000, 16),
+            (PCM, 1, 10, 16),
+            (PCM, 1, 16_000, 12),
+            (FLOAT, 1, 16_000, 16),
+        ] {
+            assert!(read(&file(code, channels, rate, bits, &[0; 8])).is_err());
+        }
+        assert!(read_raw(&[1], Encoding::I16, 16_000, 1).is_err());
+        assert!(read_raw(&[0; 4], Encoding::I16, 0, 1).is_err());
+        // Every cut and every changed byte.
+        for end in 0..good.len() {
+            let _ = read(&good[..end]);
+        }
+        for at in 0..good.len() {
+            for value in [0, 0x7F, 0xFF] {
+                let mut bytes = good.clone();
+                bytes[at] = value;
+                let _ = read(&bytes);
+            }
+        }
+    }
+}

@@ -230,9 +230,10 @@ answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 181 of llama.cpp's 183 names. Speech models without their audio side | 183 names, including vision, audio and TTS | Most popular families |
+| Architectures | 181 of llama.cpp's 183 names. Speech models other than OuteTTS without their audio side | 183 names, including vision, audio and TTS | Most popular families |
 | Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, `clip` and `gptj` (llama.cpp has no text graph for these two) | Has them, except those two | Has some |
 | Image and audio input | No | Yes | Yes, for some models |
+| Text to speech | OuteTTS 0.2 and 0.3, through the WavTokenizer vocoder | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
 | Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2 | Same | Same |
@@ -262,7 +263,7 @@ answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
-| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama | Plus OpenAI Responses, realtime, infill, transcription, TTS, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
+| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama, speech | Plus OpenAI Responses, realtime, infill, transcription, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
@@ -314,8 +315,9 @@ full-context handling.
    percent behind CUDA on 8 of 11 models, and the prompts of gpt-oss (35
    percent), LFM2 8B A1B (11) and Mamba 2 130M (9).
 
-Images, audio, speech, NPUs, splitting models across machines, and the models
-that do not run on GPUs yet are next ([TODO.md](TODO.md)).
+Images, audio input, the audio sides of more speech models, NPUs, splitting
+models across machines, and the models that do not run on GPUs yet are next
+([TODO.md](TODO.md)).
 
 ## Keeping this page current
 
