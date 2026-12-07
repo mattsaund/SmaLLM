@@ -7,6 +7,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// A slot or a tile of sorted pairs of a row and an expert that holds none.
+constant uint NONE = 0xFFFFFFFFu;
+
 // Sums and maxima over a threadgroup of several SIMD groups.
 float3 workgroup_add(float3 value, threadgroup float3* reduced, uint simd, uint simds,
                      uint lane) {

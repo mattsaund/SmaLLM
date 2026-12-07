@@ -111,6 +111,12 @@ pub(crate) trait Backend: Send {
     /// most: 64, 128 or 256.
     fn most_across(&self) -> usize;
 
+    /// Vectors that a tile of one expert's rows takes at most, for the
+    /// products of experts with matrix units: 16, 32 or 64.
+    fn most_expert_tile(&self) -> usize {
+        64
+    }
+
     /// Weights of a down projection up to which its activation is computed on
     /// the way, for every few rows again. That saves a step.
     fn fused_activation(&self) -> usize;

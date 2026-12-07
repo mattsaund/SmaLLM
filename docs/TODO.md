@@ -31,15 +31,17 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 - [x] Mixtures of experts on Vulkan (gpt-oss, Mixtral, Qwen3-MoE, Granite MoE, OLMoE, LFM2-MoE, Llama 4 and the
       others whose experts are chosen by a softmax, a sigmoid or a softplus).
-- [ ] Mixtures of experts on Metal, and the rarer kinds on GPUs: experts chosen in groups or by their scores (DeepSeek
-      V3), routers that pass a state on or read the block's input, experts in a latent space, and a second mixture.
+- [x] Mixtures of experts on Metal.
+- [ ] The rarer kinds of experts on GPUs: experts chosen in groups or by their scores (DeepSeek V3), routers that pass a
+      state on or read the block's input, experts in a latent space, and a second mixture.
 - [ ] Gemma 4, which needs inputs per layer and scales of blocks. Gemma 4 with experts as well, which the CPU refuses
       too.
 - [ ] Gemma 3n, which needs inputs per layer, several residual streams and sparse gates.
 - [x] Hybrids on Vulkan: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and
       beside attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next) and lightning attention (MiniMax-01).
 - [x] Models without attention on Vulkan: Mamba and Mamba 2.
-- [ ] Hybrids and Mamba on Metal, Kimi Linear's delta attention, and RWKV-6, RWKV-7 and RWKV's distillations.
+- [x] Hybrids and Mamba on Metal.
+- [ ] Kimi Linear's delta attention, and RWKV-6, RWKV-7 and RWKV's distillations.
 - [ ] Latent attention (DeepSeek V2 and V3), and sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
 - [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
       K3). The blocks of Inkling 2 and Metis 16.
@@ -54,9 +56,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 ### Later, for GPUs
 
-- [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card.
-- [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones, and MXFP4 on
-      Metal. They are kept as 8-bit integers there today, which takes more memory.
+- [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card, and as the file has it on Metal.
+- [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones. They are kept
+      as 8-bit integers there today, which takes more memory.
 - [ ] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
       and a single row convolved inside the scan ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts, and their biases added on
@@ -104,7 +106,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.7.2
+- [x] Tagged releases, the latest 0.7.3
 
 ## Fixes from board testing
 

@@ -6,7 +6,7 @@ use super::bind::{bind_layer, bind_norm};
 use super::cache::LayerShape;
 use super::load::Loader;
 use super::mixers::mixer_width;
-use super::record::{expert_slots, expert_tile};
+use super::record::{MOST_EXPERT_TILE, expert_slots, expert_tile};
 use super::runner::widest_window;
 use super::states::StateLayout;
 use super::support::{layer_lacks, model_lacks};
@@ -73,12 +73,10 @@ pub fn plan(
         return Err(unsupported("adapters"));
     }
     // The last layers, as far as the GPU knows them and a cut is possible.
-    // Metal has no shaders for experts and recurrent blocks yet.
-    let ported = devices.iter().all(|info| info.backend != "Metal");
     let mut first = c.n_layer;
     let mut lacks = None;
     for (index, layer) in weights.layers.iter().enumerate().rev() {
-        lacks = layer_lacks(c, layer, &c.layers[index], ported);
+        lacks = layer_lacks(c, layer, &c.layers[index]);
         if lacks.is_some() {
             break;
         }
@@ -90,7 +88,9 @@ pub fn plan(
     if let (Some(what), true) = (lacks, first == c.n_layer) {
         return Err(unsupported(what));
     }
-    let needs = needs(model, n_ctx, batch, rope, ported);
+    // Metal reads weights in the file's own formats.
+    let native = devices.iter().any(|info| info.backend == "Metal");
+    let needs = needs(model, n_ctx, batch, rope, native);
     if let Some(wanted) = wanted {
         // The caller knows better than what is reckoned here.
         let cut = c.n_layer - wanted.min(c.n_layer - first);
@@ -173,12 +173,10 @@ fn split(
     shares
 }
 
-/// What the parts of a model take.
-fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, ported: bool) -> Needs {
+/// What the parts of a model take, on a device that reads weights in the
+/// file's own formats (`native`) or on one that reads them packed.
+fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, native: bool) -> Needs {
     let (config, weights) = (model.config(), model.weights());
-    // Metal is the device whose kernels are not all ported, and the one that
-    // reads weights in the file's own formats.
-    let native = !ported;
     let chunks = n_ctx.div_ceil(CHUNK_POSITIONS).max(1) as u64;
     let rows = batch.next_multiple_of(256);
     // What experts sort their rows into, at most.
@@ -186,12 +184,13 @@ fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, ported: b
     let states = StateLayout::new(config, 0..config.n_layer);
     let layers = weights.layers.iter().enumerate().map(|(index, layer)| {
         let spec = &config.layers[index];
-        if layer_lacks(config, layer, spec, ported).is_some() {
+        if layer_lacks(config, layer, spec).is_some() {
             return 0;
         }
         if let FeedForward::Experts(w) = &layer.ffn {
             let pairs = rows * spec.experts_used;
-            let slots = expert_slots(pairs, w.count(), expert_tile(pairs, w.count()));
+            let tile = expert_tile(pairs, w.count(), MOST_EXPERT_TILE);
+            let slots = expert_slots(pairs, w.count(), tile);
             let floats = slots * (config.n_embd + 3 * w.up.rows / 2) + pairs * 8;
             experts = experts.max(floats);
         }

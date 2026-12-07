@@ -21,6 +21,8 @@ struct Push {
 kernel void run(constant Push& p [[buffer(0)]],
                 uint3 group [[threadgroup_position_in_grid]],
                 uint index [[thread_index_in_threadgroup]]) {
+    threadgroup float levels[16];
+    start_formats(levels, index);
     uint i = group.x * 128 + index;
     if (i >= p.width) {
         return;
@@ -45,7 +47,7 @@ kernel void run(constant Push& p [[buffer(0)]],
         sums[n >> 1] += here ? 1.0f : 0.0f;
     }
     Bytes weights = p.weights + ulong(p.tokens[row]) * p.row_bytes;
-    float value = p.scale * slice_product(weights, slice, one, sums);
+    float value = p.scale * slice_product(weights, slice, one, sums, levels);
     p.x[row * p.stride + i] = value;
     if (GAINED != 0) {
         p.gained[row * p.stride + i] = value * p.gains[i];

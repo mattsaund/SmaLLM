@@ -291,15 +291,19 @@ pub(super) fn tiles(count: usize, width: usize) -> usize {
     count.next_multiple_of(across(count)) * width / 2
 }
 
+/// The most vectors that a tile of one expert's rows takes on any device.
+pub const MOST_EXPERT_TILE: usize = 64;
+
 /// Vectors in a tile of the rows of one expert, for `pairs` pairs of a row
-/// and one of `count` experts. Each expert's rows are padded to whole tiles,
-/// so small tiles waste less when experts have few rows, and large ones
-/// unpack each weight for more of them.
-pub fn expert_tile(pairs: usize, count: usize) -> usize {
+/// and one of `count` experts, on a device whose tiles take `most` at most.
+/// Each expert's rows are padded to whole tiles, so small tiles waste less
+/// when experts have few rows, and large ones unpack each weight for more of
+/// them.
+pub fn expert_tile(pairs: usize, count: usize, most: usize) -> usize {
     pairs
         .div_ceil(count.max(1))
         .next_power_of_two()
-        .clamp(16, 64)
+        .clamp(16, most)
 }
 
 /// Slots that the pairs take when they are sorted by expert, with each
@@ -360,6 +364,7 @@ pub struct Recorder<'a> {
     pub matrices: bool,
     pub at_once: usize,
     pub most_across: usize,
+    pub most_expert_tile: usize,
     pub rows_at_once: u32,
     /// Bytes of shared memory that a workgroup may have, and the device's
     /// cores.
@@ -2102,7 +2107,7 @@ impl Recorder<'_> {
 
         // The pairs, sorted by expert, and their rows in that order.
         let pairs = count * w.used;
-        let tile = expert_tile(pairs, w.count);
+        let tile = expert_tile(pairs, w.count, self.most_expert_tile);
         let slots = expert_slots(pairs, w.count, tile);
         let order = scratch.order.floats(0, slots);
         let slot_of = scratch.slot_of.floats(0, pairs);
