@@ -70,6 +70,17 @@ void fetch32(Quads w, uint row, uint groups, uint g, out uvec4 raw[8]) {
     }
 }
 
+// The levels of the MXFP4 codes in the low halves of the bytes of `word`,
+// computed rather than looked up: the doubled magnitudes are the nibbles of
+// one word, and the fourth bit of a code is its sign. Tiles unpack each weight
+// once, so this costs them little, where reading the table in shared memory
+// made the shader of every format's tiles slower.
+vec4 fp4(uint word) {
+    uvec4 codes = (uvec4(word) >> uvec4(0, 8, 16, 24)) & 15u;
+    uvec4 magnitudes = (uvec4(0xC8643210u) >> ((codes & 7u) * 4u)) & 15u;
+    return (vec4(1.0) - 2.0 * vec4(codes >> 3)) * vec4(magnitudes);
+}
+
 // The bytes of a word as half floats.
 f16vec4 byte_halves(uint word) {
     return f16vec4(unpack8(word));
@@ -167,8 +178,8 @@ void unpack32(uvec4 raw[8], uint g, out f16vec4 weights[8]) {
     } else if (FORMAT == MXFP4) {
         float scale = e8m0_half(bitfieldExtract(raw[1].x, int(8 * (g & 3)), 8));
         [[unroll]] for (uint k = 0; k < 4; k++) {
-            weights[k] = f16vec4(scale * levels(raw[0][k]));
-            weights[4 + k] = f16vec4(scale * levels(raw[0][k] >> 4));
+            weights[k] = f16vec4(scale * fp4(raw[0][k]));
+            weights[4 + k] = f16vec4(scale * fp4(raw[0][k] >> 4));
         }
     } else {
         [[unroll]] for (uint k = 0; k < 8; k++) {

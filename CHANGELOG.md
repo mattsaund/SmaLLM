@@ -3,6 +3,15 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.7.2 - 2026-12-06
+
+- **Prompts on Vulkan GPUs are as fast as in 0.7.0 again.** 0.7.1's shader for
+  the tiles of prompts kept a table of MXFP4's levels in shared memory, which
+  made it slower for every format: Llama 3.2 1B read prompts at 26,500 tokens
+  per second on an RTX 5060 Ti instead of 27,400. The levels are computed there
+  now. That makes the prompts of mixtures of experts and hybrids 2 to 12
+  percent faster than in 0.7.1 as well.
+
 ## 0.7.1 - 2026-12-06
 
 - **Mixtures of experts run on GPUs**, through Vulkan: gpt-oss, Mixtral, the

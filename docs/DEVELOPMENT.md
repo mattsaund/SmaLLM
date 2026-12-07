@@ -432,7 +432,7 @@ llama.cpp 17.9 in 1,377 MB.
   attention is. Their norms are not taken apart yet: the convolution, the scan
   and the gate would apply the norm's scale, as attention's preparation does.
   A single row could also be convolved inside the scan.
-- **gpt-oss's prompts on GPUs** run at about 63 percent of llama.cpp's CUDA
+- **gpt-oss's prompts on GPUs** run at about 65 percent of llama.cpp's CUDA
   build. The experts' tiles of 64 rows are about 70 percent full, the matrix
   units multiply half floats where llama.cpp's multiply 8-bit integers, and
   the biases of the experts are steps of their own.

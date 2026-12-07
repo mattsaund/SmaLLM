@@ -5,8 +5,8 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.7.1 (2026-12-06), against llama.cpp b12870 and Ollama
-0.40.18. The GPU tables of mixtures of experts and hybrids are 0.7.1's, the
+State as of SmaLLM 0.7.2 (2026-12-06), against llama.cpp b12870 and Ollama
+0.40.18. The GPU tables of mixtures of experts and hybrids are 0.7.2's, the
 other GPU tables 0.7.0's. The CPU tables below are 0.6.1's, against llama.cpp
 b12858. 0.7.0's CPU
 speed was compared with 0.6.1's on twelve models on the desktop and four on the
@@ -161,24 +161,25 @@ slows loading.
 | Gemma 2 2B | **6,278** | 5,686 | 5,145 | 3,294 | 117 | **119** | 110 | 110 |
 | Phi-4-mini 3.8B | **4,272** | 3,623 | 3,448 | Not measured | **94.0** | 88.1 | 82.9 | Not measured |
 
-Mixtures of experts and hybrids on the RTX 5060 Ti, new in 0.7.1. Every engine
+Mixtures of experts and hybrids on the RTX 5060 Ti, new in 0.7.1 and measured
+on 0.7.2. Every engine
 generates after the 512-token prompt here, llama.cpp with `-d 512`, so its
 cache is as full as SmaLLM's. llama.cpp's Vulkan build runs Mamba 1 on the CPU.
 Ollama was not measured.
 
 | NVIDIA RTX 5060 Ti | Prompt: SmaLLM | CUDA | Vulkan | Generation: SmaLLM | CUDA | Vulkan |
 |---|---|---|---|---|---|---|
-| LFM2.5 350M | **73,442** | 46,470 | 38,442 | 720 | **757** | 599 |
-| LFM3 1.7B | **17,199** | 13,602 | 11,871 | 238 | **260** | 222 |
-| Granite 4.0 H 350M | **32,625** | 24,571 | 19,495 | 468 | **487** | 348 |
-| Granite 4.0 H 1B | **11,734** | 10,436 | 7,576 | 226 | **254** | 197 |
-| Falcon-H1 0.5B | **19,477** | 18,946 | 13,717 | 370 | **394** | 308 |
-| Mamba 2 130M (Q8_0) | 43,947 | **49,473** | 30,847 | **1,020** | 922 | 640 |
-| Mamba 370M (Q8_0) | **26,707** | 19,095 | 401 | **456** | 426 | 28.4 |
-| Qwen3.5 0.8B | **23,039** | 20,695 | 17,734 | 276 | **308** | 240 |
-| Granite 3.1 1B A400M (MoE) | **26,263** | 26,052 | 19,219 | 517 | **554** | 409 |
-| LFM2 8B A1B (MoE) | 8,718 | **10,183** | 7,227 | 276 | **311** | 253 |
-| gpt-oss-20b (MoE, MXFP4) | 3,586 | **5,704** | 2,954 | **122** | 120 | 110 |
+| LFM2.5 350M | **76,321** | 46,470 | 38,442 | 719 | **757** | 599 |
+| LFM3 1.7B | **17,859** | 13,602 | 11,871 | 245 | **260** | 222 |
+| Granite 4.0 H 350M | **33,831** | 24,571 | 19,495 | 470 | **487** | 348 |
+| Granite 4.0 H 1B | **13,127** | 10,436 | 7,576 | 226 | **254** | 197 |
+| Falcon-H1 0.5B | **20,126** | 18,946 | 13,717 | 372 | **394** | 308 |
+| Mamba 2 130M (Q8_0) | 45,071 | **49,473** | 30,847 | **1,021** | 922 | 640 |
+| Mamba 370M (Q8_0) | **28,945** | 19,095 | 401 | **458** | 426 | 28.4 |
+| Qwen3.5 0.8B | **23,693** | 20,695 | 17,734 | 277 | **308** | 240 |
+| Granite 3.1 1B A400M (MoE) | **26,829** | 26,052 | 19,219 | 520 | **554** | 409 |
+| LFM2 8B A1B (MoE) | 9,072 | **10,183** | 7,227 | 279 | **311** | 253 |
+| gpt-oss-20b (MoE, MXFP4) | 3,695 | **5,704** | 2,954 | **123** | 120 | 110 |
 
 Prompts are ahead of CUDA on 8 of these 11 models and of the Vulkan build on
 all. Generation is 4 to 11 percent behind CUDA's on the hybrids with attention
@@ -310,8 +311,8 @@ full-context handling.
 6. Q4_0 prompts on ARM (7 percent on two cores).
 7. The first answer after a start on a GPU (2.6 seconds against CUDA's 1.8).
 8. Generation with hybrids and mixtures of experts on NVIDIA's cards, 4 to 11
-   percent behind CUDA on 8 of 11 models, and the prompts of gpt-oss (37
-   percent), LFM2 8B A1B (14) and Mamba 2 130M (11).
+   percent behind CUDA on 8 of 11 models, and the prompts of gpt-oss (35
+   percent), LFM2 8B A1B (11) and Mamba 2 130M (9).
 
 Images, audio, speech, NPUs, splitting models across machines, and the models
 that do not run on GPUs yet are next ([TODO.md](TODO.md)).
