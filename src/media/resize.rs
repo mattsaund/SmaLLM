@@ -1,0 +1,266 @@
+//! Images made the size an encoder reads, as llama.cpp's `mtmd` makes them.
+//!
+//! Resizing is Pillow's: each output pixel is a weighted sum of the input
+//! pixels near its center, with a filter that widens when the image
+//! shrinks, so that nothing aliases. Rows are resized first, then columns,
+//! each in fixed point with 22 bits after the point, and rounded to bytes
+//! in between, as Pillow and `mtmd` do it. An image that has to keep its
+//! shape is resized to fit and padded around.
+
+use crate::image::Image;
+
+/// The filter of a resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Filter {
+    /// Linear, a pixel either side.
+    Bilinear,
+    /// Cubic, with Pillow's `a = -0.5`, two pixels either side.
+    Bicubic,
+}
+
+impl Filter {
+    /// How far the filter reaches, in input pixels at full scale.
+    fn support(self) -> f64 {
+        match self {
+            Filter::Bilinear => 1.0,
+            Filter::Bicubic => 2.0,
+        }
+    }
+
+    /// The filter's weight at distance `x` from a pixel's center.
+    fn weight(self, x: f64) -> f64 {
+        let x = x.abs();
+        match self {
+            Filter::Bilinear => (1.0 - x).max(0.0),
+            Filter::Bicubic => {
+                let a = -0.5;
+                if x < 1.0 {
+                    ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+                } else if x < 2.0 {
+                    (((x - 5.0) * x + 8.0) * x - 4.0) * a
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Bits after the point of the weights.
+const PRECISION: u32 = 22;
+
+/// The weights of a resize along one side: for each output pixel, the first
+/// input pixel it reads and its weights, in fixed point.
+struct Weights {
+    first: Vec<usize>,
+    count: Vec<usize>,
+    /// `width` weights for each output pixel.
+    weights: Vec<i32>,
+    width: usize,
+}
+
+impl Weights {
+    /// The weights of a resize from `input` to `output` pixels, as Pillow
+    /// computes them.
+    fn new(input: usize, output: usize, filter: Filter) -> Weights {
+        let scale = input as f64 / output as f64;
+        let filter_scale = scale.max(1.0);
+        let support = filter.support() * filter_scale;
+        // Pillow multiplies by the inverse, which rounds unlike a division.
+        let inverse = 1.0 / filter_scale;
+        let width = support.ceil() as usize * 2 + 1;
+        let mut out = Weights {
+            first: Vec::with_capacity(output),
+            count: Vec::with_capacity(output),
+            weights: vec![0; output * width],
+            width,
+        };
+        let mut row = vec![0f64; width];
+        for x in 0..output {
+            let center = (x as f64 + 0.5) * scale;
+            // Truncated toward zero, as C casts.
+            let min = ((center - support + 0.5) as i64).max(0) as usize;
+            let max = ((center + support + 0.5) as i64).min(input as i64) as usize;
+            let count = max.saturating_sub(min);
+            let mut total = 0.0;
+            row.fill(0.0);
+            for (k, weight) in row.iter_mut().enumerate().take(count) {
+                *weight = filter.weight((k as f64 + min as f64 - center + 0.5) * inverse);
+                total += *weight;
+            }
+            if total != 0.0 {
+                row.iter_mut().for_each(|weight| *weight /= total);
+            }
+            let one = f64::from(1u32 << PRECISION);
+            for (k, weight) in row.iter().enumerate() {
+                // Pillow adds a half away from zero and truncates.
+                let half = if *weight < 0.0 { -0.5 } else { 0.5 };
+                out.weights[x * width + k] = (weight * one + half) as i32;
+            }
+            out.first.push(min);
+            out.count.push(count);
+        }
+        out
+    }
+}
+
+/// A byte of a fixed-point sum, clamped.
+fn to_byte(sum: i32) -> u8 {
+    (sum >> PRECISION).clamp(0, 255) as u8
+}
+
+/// `image` resized to `width` by `height` with `filter`: across, then down.
+pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
+    let (in_width, in_height) = (image.width(), image.height());
+    if (width, height) == (in_width, in_height) {
+        return image.clone();
+    }
+    let mut pixels = image.pixels().to_vec();
+    let mut current = in_width;
+    if width != in_width {
+        let weights = Weights::new(in_width, width, filter);
+        let mut out = vec![0u8; width * in_height * 3];
+        for y in 0..in_height {
+            let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
+            for x in 0..width {
+                let (first, count) = (weights.first[x], weights.count[x]);
+                let k = &weights.weights[x * weights.width..];
+                let mut sums = [1i32 << (PRECISION - 1); 3];
+                for (i, &weight) in k[..count].iter().enumerate() {
+                    let pixel = &row[(first + i) * 3..(first + i) * 3 + 3];
+                    for (sum, &value) in sums.iter_mut().zip(pixel) {
+                        *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+                    }
+                }
+                let at = (y * width + x) * 3;
+                for (channel, sum) in sums.into_iter().enumerate() {
+                    out[at + channel] = to_byte(sum);
+                }
+            }
+        }
+        pixels = out;
+        current = width;
+    }
+    if height != in_height {
+        let weights = Weights::new(in_height, height, filter);
+        let row_len = current * 3;
+        let mut out = vec![0u8; row_len * height];
+        let mut sums = vec![0i32; row_len];
+        for y in 0..height {
+            let (first, count) = (weights.first[y], weights.count[y]);
+            let k = &weights.weights[y * weights.width..];
+            sums.fill(1 << (PRECISION - 1));
+            for (i, &weight) in k[..count].iter().enumerate() {
+                let row = &pixels[(first + i) * row_len..(first + i + 1) * row_len];
+                for (sum, &value) in sums.iter_mut().zip(row) {
+                    *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+                }
+            }
+            let out_row = &mut out[y * row_len..(y + 1) * row_len];
+            for (byte, &sum) in out_row.iter_mut().zip(&sums) {
+                *byte = to_byte(sum);
+            }
+        }
+        pixels = out;
+    }
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// `image` resized to fit inside `width` by `height` with its shape kept,
+/// and padded with `color` to that size, centered: `mtmd`'s padding that
+/// rounds the fitted size up.
+pub(crate) fn fit_and_pad(
+    image: &Image,
+    width: usize,
+    height: usize,
+    filter: Filter,
+    color: [u8; 3],
+) -> Image {
+    if (image.width(), image.height()) == (width, height) {
+        return image.clone();
+    }
+    // In single precision, as `mtmd` computes it.
+    let scale_w = width as f32 / image.width() as f32;
+    let scale_h = height as f32 / image.height() as f32;
+    let scale = scale_w.min(scale_h);
+    let fitted_w = ((image.width() as f32 * scale).ceil() as usize).clamp(1, width);
+    let fitted_h = ((image.height() as f32 * scale).ceil() as usize).clamp(1, height);
+    let fitted = resize(image, fitted_w, fitted_h, filter);
+    let mut pixels: Vec<u8> = color.iter().copied().cycle().take(width * height * 3).collect();
+    let (left, top) = ((width - fitted_w) / 2, (height - fitted_h) / 2);
+    for y in 0..fitted_h {
+        let from = &fitted.pixels()[y * fitted_w * 3..(y + 1) * fitted_w * 3];
+        let at = ((top + y) * width + left) * 3;
+        pixels[at..at + fitted_w * 3].copy_from_slice(from);
+    }
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// The pixels of `image` as floats an encoder reads, a plane per channel:
+/// each byte over 255, less the channel's mean, over its deviation, in
+/// single precision as `mtmd` computes it.
+pub(crate) fn normalize(image: &Image, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+    let plane = image.width() * image.height();
+    let mut out = vec![0.0; plane * 3];
+    for (at, pixel) in image.pixels().chunks_exact(3).enumerate() {
+        for channel in 0..3 {
+            let value = f32::from(pixel[channel]) / 255.0;
+            out[channel * plane + at] = (value - mean[channel]) / std[channel];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gradient(width: usize, height: usize) -> Image {
+        let pixels = (0..width * height)
+            .flat_map(|at| {
+                let (x, y) = (at % width, at / width);
+                [(x * 255 / width) as u8, (y * 255 / height) as u8, 128]
+            })
+            .collect();
+        Image::new(width, height, pixels).unwrap()
+    }
+
+    #[test]
+    fn a_resize_keeps_flat_colors_and_sizes() {
+        let flat = Image::new(5, 3, [10u8, 200, 30].repeat(15)).unwrap();
+        for filter in [Filter::Bilinear, Filter::Bicubic] {
+            for (w, h) in [(7, 9), (2, 2), (5, 1), (1, 3)] {
+                let out = resize(&flat, w, h, filter);
+                assert_eq!((out.width(), out.height()), (w, h));
+                assert!(out.pixels().chunks(3).all(|p| p == [10, 200, 30]), "{filter:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_weights_are_pillows() {
+        // Halving a row averages pairs: Pillow's bilinear filter widens to
+        // two pixels either side and weighs them 1/8, 3/8, 3/8, 1/8.
+        let weights = Weights::new(8, 4, Filter::Bilinear);
+        assert_eq!(weights.first[1], 1);
+        let one = (1 << PRECISION) as f64;
+        let row: Vec<f64> = weights.weights[weights.width..weights.width + 4]
+            .iter()
+            .map(|&w| w as f64 / one)
+            .collect();
+        assert_eq!(row, [0.125, 0.375, 0.375, 0.125]);
+        let image = gradient(16, 8);
+        let half = resize(&image, 8, 4, Filter::Bicubic);
+        assert_eq!((half.width(), half.height()), (8, 4));
+    }
+
+    #[test]
+    fn padding_centers_the_fitted_image() {
+        let image = Image::new(4, 2, vec![255; 24]).unwrap();
+        let out = fit_and_pad(&image, 4, 4, Filter::Bilinear, [0, 0, 0]);
+        let rows: Vec<u8> = (0..4).map(|y| out.get(0, y)[0]).collect();
+        assert_eq!(rows, [0, 255, 255, 0]);
+        let planes = normalize(&out, [0.5; 3], [0.5; 3]);
+        assert_eq!((planes[0], planes[4]), (-1.0, 1.0));
+    }
+}

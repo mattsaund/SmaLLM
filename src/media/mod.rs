@@ -13,11 +13,19 @@
 //! markers and puts the pieces there. This is how llama.cpp's `mtmd` does it
 //! too, so the tokens around media are the ones llama.cpp makes.
 //!
-//! | File          | Role                                                 |
-//! |---------------|------------------------------------------------------|
-//! | `projector.rs` | The files of encoders, and what each kind expects. |
+//! | File           | Role                                                 |
+//! |----------------|------------------------------------------------------|
+//! | `projector.rs` | The files of encoders, and what each kind expects.   |
+//! | `vision.rs`    | The encoders of images, by the kind of projector.    |
+//! | `qwen.rs`      | Those of the Qwen VL models.                         |
+//! | `vit.rs`       | The blocks of a vision transformer, which they share. |
+//! | `resize.rs`    | Images made the size an encoder reads.               |
 
 mod projector;
+mod qwen;
+mod resize;
+mod vision;
+mod vit;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +82,26 @@ impl Attachment {
             Piece::Media(media) => Some(media),
             _ => None,
         })
+    }
+}
+
+/// Where the threads of a parallel loop write, each its own part.
+pub(crate) struct SharedOut(pub *mut f32);
+
+// SAFETY: every unit of work writes a slice of its own.
+unsafe impl Sync for SharedOut {}
+
+impl SharedOut {
+    /// The `len` floats from `start` on.
+    ///
+    /// # Safety
+    ///
+    /// The range must lie inside the output, and no other thread may use it
+    /// at the same time.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn slice(&self, start: usize, len: usize) -> &mut [f32] {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
     }
 }
 

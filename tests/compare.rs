@@ -172,6 +172,135 @@ fn logits_match_the_reference() {
     assert!(batched.cosine > 0.99999, "batching changes the result");
 }
 
+/// Compares the rows an image encoder makes of an image with those of
+/// llama.cpp's, from `tools/reference/media.c`:
+///
+/// ```sh
+/// media embed model.gguf mmproj.gguf image.png reference.bin
+/// SMALLM_COMPARE_IMAGE_ROWS="mmproj.gguf image.png reference.bin" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The rows of every piece of media of the image follow each other in the
+/// file. It prints how close the rows are, and how long the encoder took.
+#[test]
+#[ignore = "needs an encoder and a reference file, see above"]
+fn image_rows_match_the_reference() {
+    use smallm::media::{Piece, Projector};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_IMAGE_ROWS") else {
+        eprintln!("set SMALLM_COMPARE_IMAGE_ROWS to \"mmproj image reference\"");
+        return;
+    };
+    let [projector, image, reference] = spec.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("SMALLM_COMPARE_IMAGE_ROWS needs three paths: mmproj, image, reference rows");
+    };
+    let projector = Projector::open(projector).expect("the encoder loads");
+    let image = smallm::image::open(image).expect("the image decodes");
+    let start = std::time::Instant::now();
+    let pieces = projector.image_pieces(&image).expect("the image encodes");
+    let took = start.elapsed();
+    let mut rows = Vec::new();
+    for piece in &pieces {
+        if let Piece::Media(media) = piece {
+            rows.extend_from_slice(media.rows());
+        }
+    }
+    let reference = floats(reference);
+    assert_eq!(rows.len(), reference.len(), "as many rows");
+    let width = projector.output_width();
+    let mut worst = 0.0f64;
+    for (ours, theirs) in rows.chunks(width).zip(reference.chunks(width)) {
+        worst = worst.max(1.0 - cosine(ours, theirs));
+    }
+    let scale = reference.iter().fold(0.0f64, |max, v| max.max(f64::from(v.abs())));
+    let error = rows
+        .iter()
+        .zip(&reference)
+        .fold(0.0f64, |max, (a, b)| max.max(f64::from((a - b).abs())));
+    println!(
+        "{} rows in {:.2} s on {} threads: cosine {:.6}, worst row {:.6}, max error {:.4} of {:.2}",
+        rows.len() / width,
+        took.as_secs_f64(),
+        projector.pool().threads(),
+        cosine(&rows, &reference),
+        1.0 - worst,
+        error,
+        scale
+    );
+    assert!(cosine(&rows, &reference) > 0.99, "the rows point elsewhere");
+}
+
+/// Compares the logits after a prompt with an image with llama.cpp's, from
+/// `tools/reference/media.c`:
+///
+/// ```sh
+/// media prompt model.gguf mmproj.gguf image.png prompt.txt reference.bin
+/// SMALLM_COMPARE_IMAGE="model.gguf mmproj.gguf image.png prompt.txt reference.bin" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `prompt.txt` has `<__media__>` where the image goes, as llama.cpp reads
+/// it. The tokens of the text around the image are printed, to be held to
+/// those `media` prints.
+#[test]
+#[ignore = "needs a model, an encoder and a reference file, see above"]
+fn image_prompts_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::model::is_media;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_IMAGE") else {
+        eprintln!("set SMALLM_COMPARE_IMAGE to \"model mmproj image prompt reference\"");
+        return;
+    };
+    let [model, projector, image, prompt, reference] = spec.split_whitespace().collect::<Vec<_>>()[..]
+    else {
+        panic!("SMALLM_COMPARE_IMAGE needs five paths: model, mmproj, image, prompt, reference");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Projector::open(projector).expect("the encoder loads");
+    let image = smallm::image::open(image).expect("the image decodes");
+    let attachment = projector.attach_image(&image).expect("the image encodes");
+    let text = std::fs::read_to_string(prompt).expect("a prompt");
+    let text = text.replace("<__media__>", attachment.marker());
+    let prompt = smallm::generate::text_prompt(model.tokenizer(), &text, &[attachment]);
+    let mut runs: Vec<String> = vec![String::new()];
+    for &token in prompt.tokens() {
+        match is_media(token) {
+            true if !runs.last().unwrap().is_empty() => runs.push(String::new()),
+            true => {}
+            false => runs.last_mut().unwrap().push_str(&format!(" {token}")),
+        }
+    }
+    for run in runs.iter().filter(|run| !run.is_empty()) {
+        println!("text{run}");
+    }
+    let config = SessionConfig {
+        n_ctx: prompt.len() + 8,
+        cache: CacheType::F32,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    session.eval_prompt(&prompt, 0).expect("the prompt evaluates");
+    let reference = floats(reference);
+    let found = agreement(session.logits(), &reference);
+    println!(
+        "{} places: max error {:.4}, cosine {:.6}, same top token {}, top 10 shared {}",
+        prompt.len(),
+        found.max_error,
+        found.cosine,
+        found.same_top,
+        found.top10
+    );
+    assert!(found.cosine > 0.99, "the logits point elsewhere");
+    assert!(found.top10 >= 7, "the best tokens differ");
+}
+
+/// The cosine similarity of two vectors.
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    dot / (norm(a) * norm(b)).max(1e-30)
+}
+
 /// Reads a file of floats.
 fn floats(path: &str) -> Vec<f32> {
     std::fs::read(path)

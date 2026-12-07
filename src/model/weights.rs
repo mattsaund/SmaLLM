@@ -61,7 +61,7 @@ pub struct Linear {
 
 impl Linear {
     /// The map that `rows` of this one's rows make, from its row `first` on.
-    pub(super) fn part(&self, first: usize, rows: usize) -> Linear {
+    pub(crate) fn part(&self, first: usize, rows: usize) -> Linear {
         let bias = self.bias.as_ref();
         Linear {
             matrix: self.matrix,
