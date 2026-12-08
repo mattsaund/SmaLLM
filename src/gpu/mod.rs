@@ -125,6 +125,19 @@ pub(crate) trait Backend: Send {
     /// for up to four vectors. For more it is half of that.
     fn rows_at_once(&self) -> u32;
 
+    /// The same for one vector, whose product waits for memory more than it
+    /// computes, so that more workgroups are better.
+    fn rows_alone(&self) -> u32 {
+        self.rows_at_once()
+    }
+
+    /// The most subgroups that a workgroup of
+    /// [`MatVec`](program::Kernel::MatVec) may have, which take parts of the
+    /// columns of its rows.
+    fn matvec_subgroups(&self) -> u32 {
+        1
+    }
+
     /// How many workgroups keep the device busy.
     fn at_once(&self) -> usize;
 

@@ -155,8 +155,23 @@ pub struct DeviceLightning {
 pub enum Source {
     /// Rows of floats.
     Plain(Span),
+    /// Rows of the hidden state times the gains of the norm before the block,
+    /// which a few rows take apart, and what that norm scales each row by.
+    /// The projections are still to be multiplied by the scales, which the
+    /// shaders that read them do before anything else.
+    Apart(Span, Span),
     /// Tiles, for many rows on a device with matrix units.
     Tiles(Span),
+}
+
+impl Source {
+    /// What the projections of each row are still to be multiplied by.
+    fn scales(self) -> Option<Span> {
+        match self {
+            Source::Apart(_, scales) => Some(scales),
+            Source::Plain(_) | Source::Tiles(_) => None,
+        }
+    }
 }
 
 /// Where a mixer's output goes.
@@ -197,6 +212,8 @@ struct Convolution {
     copy: Option<Span>,
     /// Where its part of the block's state starts, in floats.
     state: usize,
+    /// What its inputs are still to be multiplied by, row by row.
+    scales: Option<Span>,
 }
 
 /// Where the scan of a Mamba block finds its time steps, B and C.
@@ -302,7 +319,7 @@ impl Recorder<'_> {
         let few = shape.rows <= FEW;
         let many = self.matrices && inputs.len() > FEW;
         if !inputs.is_empty() && !matches!(layer.mixer, DeviceMixer::None) {
-            let source = self.mixer_input(layer, &inputs, many);
+            let source = self.mixer_input(layer, &inputs, many, few);
             self.keep_normalized(layer.attn_norm.as_ref(), active.clone());
             let out = MixerOut {
                 rows: active.clone(),
@@ -342,7 +359,14 @@ impl Recorder<'_> {
     }
 
     /// The normalized input of a mixer, for every row it keeps a state of.
-    fn mixer_input(&mut self, layer: &DeviceLayer, inputs: &Range<usize>, many: bool) -> Source {
+    /// A batch of a few rows takes the norm apart where it can.
+    fn mixer_input(
+        &mut self,
+        layer: &DeviceLayer,
+        inputs: &Range<usize>,
+        many: bool,
+        few: bool,
+    ) -> Source {
         let scratch = *self.scratch;
         let d = padded(self.model.config.n_embd);
         if many {
@@ -351,9 +375,11 @@ impl Recorder<'_> {
             return Source::Tiles(h);
         }
         self.add_pending();
+        let apart = few && layer.attn_apart.is_some();
         match &layer.attn_norm {
-            Some(norm) => match self.normalized(norm, inputs.clone(), false, 0) {
-                (Input::Plain(rows), _) => Source::Plain(rows),
+            Some(norm) => match self.normalized(norm, inputs.clone(), apart, 0) {
+                (Input::Plain(rows), Some(scales)) => Source::Apart(rows, scales),
+                (Input::Plain(rows), None) => Source::Plain(rows),
                 (Input::Gated { .. }, _) => unreachable!("a norm makes rows"),
             },
             None => Source::Plain(scratch.x.floats(inputs.start * d, inputs.len() * d)),
@@ -365,7 +391,7 @@ impl Recorder<'_> {
     fn project(&mut self, map: Loaded, source: Source, out: Span, count: usize, width: usize) {
         let matrix = self.model.weights.matrix(map);
         match source {
-            Source::Plain(x) => {
+            Source::Plain(x) | Source::Apart(x, _) => {
                 self.multiply(matrix, Input::Plain(x), Output::Write(out), count, width)
             }
             Source::Tiles(x) => self.many(matrix, x, out, count, width),
@@ -375,7 +401,7 @@ impl Recorder<'_> {
     /// Where the projections of `count` rows of `width` go: buffer `which`.
     fn projections(&self, which: usize, source: Source, count: usize, width: usize) -> Span {
         let floats = match source {
-            Source::Plain(_) => count * width,
+            Source::Plain(_) | Source::Apart(..) => count * width,
             Source::Tiles(_) => tiles(count, width),
         };
         self.scratch.projections[which].floats(0, floats)
@@ -444,8 +470,9 @@ impl Recorder<'_> {
             out_first: out.rows.start,
             copy: None,
             state: layer.state,
+            scales: source.scales(),
         };
-        self.convolve(layer, &convolution, count);
+        self.convolve(layer, &convolution, count, false);
         if !out.rows.is_empty() {
             self.mixer_output(layer, w.out, result, out);
         }
@@ -504,8 +531,16 @@ impl Recorder<'_> {
             out_first: 0,
             copy,
             state: layer.state,
+            scales: source.scales(),
         };
-        self.convolve(layer, &convolution, count);
+        // Mamba 2's scan convolves its own inputs where it can, when all of a
+        // workgroup's channels are of one group.
+        let per_group = (128 / self.subgroup).max(1) as usize;
+        let inside =
+            self.scan_convolves(source) && w.low.is_none() && (inner / ssm.groups) % per_group == 0;
+        if !inside {
+            self.convolve(layer, &convolution, count, false);
+        }
         let steps = match &w.low {
             Some(low) => {
                 let input = match copy {
@@ -530,8 +565,11 @@ impl Recorder<'_> {
             },
         };
 
-        // The scan. Many rows go through it a chunk at a time.
+        // The scan. Many rows go through it a chunk at a time. Mamba 2's time
+        // steps are projections of the input, which may still need its scales.
         let y = scratch.scanned.floats(0, count * inner);
+        let scales = source.scales();
+        let step_scales = scales.filter(|_| w.low.is_none());
         let mut constants = [0; CONSTANTS];
         constants[0] = self.subgroup;
         constants[1] = ssm.state as u32;
@@ -540,7 +578,8 @@ impl Recorder<'_> {
             | if steps.tiled_bc { 2 } else { 0 }
             | if ssm.decays_by_head() { 0 } else { 4 };
         constants[4] = 1;
-        let per_group = (128 / self.subgroup).max(1) as usize;
+        constants[5] = step_scales.is_some().into();
+        constants[6] = if inside { ssm.conv_kernel as u32 } else { 0 };
         let mut kernel = Kernel::Scan;
         let mut workgroups = inner.div_ceil(per_group);
         if tiled {
@@ -552,6 +591,11 @@ impl Recorder<'_> {
             workgroups = ssm.groups * (inner / ssm.groups).div_ceil(chunked.channels());
         }
         let scan_part = state_part(layer.index, 1);
+        let mut reads = vec![signal, steps.steps, steps.bc, scratch.parts, scan_part];
+        reads.extend(step_scales);
+        if inside {
+            reads.push(state_part(layer.index, 0));
+        }
         self.program.dispatch(Dispatch {
             kernel,
             constants,
@@ -573,11 +617,18 @@ impl Recorder<'_> {
                 .u32(steps.group_stride)
                 .u32(inner)
                 .u32(heads / ssm.groups)
-                .u32(layer.state + (ssm.conv_kernel - 1) * channels),
+                .u32(layer.state + (ssm.conv_kernel - 1) * channels)
+                .span(&step_scales.unwrap_or(y))
+                .span(&weights.span(w.conv))
+                .span(&weights.span(w.conv_bias)),
             groups: Groups([workgroups as u32, self.conversations(count) as u32, 1]),
-            reads: vec![signal, steps.steps, steps.bc, scratch.parts, scan_part],
+            reads,
             writes: vec![y, scan_part],
         });
+        // The new inputs are kept once every workgroup has read the old ones.
+        if inside {
+            self.convolve(layer, &convolution, count, true);
+        }
         if out.rows.is_empty() {
             return;
         }
@@ -588,7 +639,12 @@ impl Recorder<'_> {
         constants[1] = 1;
         constants[2] = w.norm.is_some().into();
         constants[4] = u32::from(tiled) | if out.tiles { 2 } else { 0 };
+        constants[5] = scales.is_some().into();
+        let (by_subgroup, groups) = self.gated_groups(ssm.groups, inner / ssm.groups, &out);
+        constants[6] = by_subgroup;
         let gain = w.norm.map_or(y, |gain| weights.span(gain));
+        let mut reads = vec![y, projections];
+        reads.extend(scales);
         self.program.dispatch(Dispatch {
             kernel: Kernel::Gated,
             constants,
@@ -605,12 +661,29 @@ impl Recorder<'_> {
                 .u32(takes_turns)
                 .u32(padded(inner))
                 .u32(out.rows.start - inputs.start)
-                .f32(model.config.norm_eps),
-            groups: Groups([out.rows.len() as u32, 1, 1]),
-            reads: vec![y, projections],
+                .f32(model.config.norm_eps)
+                .u32(0)
+                .span(&scales.unwrap_or(y)),
+            groups,
+            reads,
             writes: vec![result],
         });
         self.mixer_output(layer, w.out, result, out);
+    }
+
+    /// How `gated.comp` makes `groups` groups of a norm, `group` elements
+    /// each, of the wanted rows: whether a subgroup makes each, and the
+    /// workgroups. A workgroup of a row makes one group after another, each
+    /// waiting for a sum of the workgroup's. Small groups are a subgroup's
+    /// each, so that none waits for another: the 16 heads of Qwen3.5 0.8B
+    /// took 7 us less a token that way on an RTX 5060 Ti.
+    fn gated_groups(&self, groups: usize, group: usize, out: &MixerOut) -> (u32, Groups) {
+        let rows = out.rows.len() as u32;
+        if groups < 2 || group > 1024 {
+            return (0, Groups([rows, 1, 1]));
+        }
+        let per_workgroup = (128 / self.subgroup).max(1) as usize;
+        (1, Groups([groups.div_ceil(per_workgroup) as u32, rows, 1]))
     }
 
     /// Mamba 1's and PLaMo 2's time steps, B and C, from the convolved
@@ -642,6 +715,7 @@ impl Recorder<'_> {
                     self.multiply(&part, Input::Plain(rows), Output::Write(out), count, stride)
                 }
                 Source::Tiles(tiles) => self.many(&part, tiles, out, count, stride),
+                Source::Apart(..) => unreachable!("the convolution applied the scales"),
             }
         }
 
@@ -758,17 +832,25 @@ impl Recorder<'_> {
             out_first: 0,
             copy: None,
             state: layer.state,
+            scales: source.scales(),
         };
-        self.convolve(layer, &convolution, count);
+        // The scan convolves its own inputs where it can.
+        let inside = self.scan_convolves(source);
+        if !inside {
+            self.convolve(layer, &convolution, count, false);
+        }
 
-        // The scan. Many rows go through it a chunk at a time.
+        // The scan. Many rows go through it a chunk at a time. The betas and
+        // alphas may still need the scales of their rows.
         let y = scratch.scanned.floats(0, count * value_dim);
+        let scales = source.scales();
         let mut constants = [0; CONSTANTS];
         constants[0] = self.subgroup;
         constants[1] = width as u32;
         constants[2] = DELTA_ROWS;
-        constants[3] = tiled.into();
+        constants[3] = u32::from(tiled) | if scales.is_some() { 2 } else { 0 };
         constants[4] = grouped.into();
+        constants[6] = if inside { net.conv_kernel as u32 } else { 0 };
         let rows_per_group = (128 / self.subgroup).max(1) * DELTA_ROWS;
         let mut groups_per_head = (width as u32).div_ceil(rows_per_group);
         let mut kernel = Kernel::Delta;
@@ -779,33 +861,51 @@ impl Recorder<'_> {
         }
         let scan_part = state_part(layer.index, 1);
         let key_dim = net.key_heads * width;
+        // Where the scan convolves, it reads the projection, and the state of
+        // the convolution.
+        let (input, stride) = match inside {
+            true => (qkv, qkv_width),
+            false => (signal, channels),
+        };
+        let mut reads = vec![input, betas, alphas, scratch.parts, scan_part];
+        reads.extend(scales);
+        if inside {
+            reads.push(state_part(layer.index, 0));
+        }
         self.program.dispatch(Dispatch {
             kernel,
             constants,
             push: Push::new()
-                .span(&signal)
+                .span(&input)
                 .span(&betas)
                 .span(&alphas)
                 .span(&weights.span(w.rates))
                 .span(&weights.span(w.alpha_bias))
                 .span(&y)
                 .span(&scratch.parts)
-                .u32(channels)
+                .u32(stride)
                 .u32(key_dim)
                 .u32(2 * key_dim)
                 .u32(gate_width)
                 .u32(heads)
                 .u32(net.key_heads)
                 .u32(layer.state + (net.conv_kernel - 1) * channels)
-                .f32(net.unit_eps),
+                .f32(net.unit_eps)
+                .span(&scales.unwrap_or(y))
+                .span(&weights.span(w.conv))
+                .span(&weights.span(w.conv_bias)),
             groups: Groups([
                 heads as u32 * groups_per_head,
                 self.conversations(count) as u32,
                 1,
             ]),
-            reads: vec![signal, betas, alphas, scratch.parts, scan_part],
+            reads,
             writes: vec![y, scan_part],
         });
+        // The new inputs are kept once every workgroup has read the old ones.
+        if inside {
+            self.convolve(layer, &convolution, count, true);
+        }
         if out.rows.is_empty() {
             return;
         }
@@ -817,6 +917,11 @@ impl Recorder<'_> {
         constants[2] = 1;
         constants[3] = net.sigmoid.into();
         constants[4] = u32::from(tiled) | if out.tiles { 2 } else { 0 };
+        constants[5] = scales.is_some().into();
+        let (by_subgroup, groups) = self.gated_groups(heads, width, &out);
+        constants[6] = by_subgroup;
+        let mut reads = vec![y, z];
+        reads.extend(scales);
         self.program.dispatch(Dispatch {
             kernel: Kernel::Gated,
             constants,
@@ -833,9 +938,11 @@ impl Recorder<'_> {
                 .u32(0)
                 .u32(padded(value_dim))
                 .u32(out.rows.start - inputs.start)
-                .f32(model.config.norm_eps),
-            groups: Groups([out.rows.len() as u32, 1, 1]),
-            reads: vec![y, z],
+                .f32(model.config.norm_eps)
+                .u32(0)
+                .span(&scales.unwrap_or(y)),
+            groups,
+            reads,
             writes: vec![result],
         });
         self.mixer_output(layer, w.out, result, out);
@@ -973,16 +1080,26 @@ impl Recorder<'_> {
         }
     }
 
+    /// Whether the scan of a Mamba block or a delta net convolves its own
+    /// inputs, which saves a step that it waits for: where each conversation
+    /// has one row in the batch, and the projections are rows of floats.
+    fn scan_convolves(&self, source: Source) -> bool {
+        self.single && !matches!(source, Source::Tiles(_))
+    }
+
     /// Records a convolution of `count` rows. Where each conversation has one
     /// row, a step makes the outputs and keeps the inputs. Otherwise the
     /// inputs are kept by a step of their own once all outputs are made.
-    fn convolve(&mut self, layer: &DeviceLayer, conv: &Convolution, count: usize) {
+    /// That step alone is recorded with `kept_only`, where the scan makes
+    /// the outputs.
+    fn convolve(&mut self, layer: &DeviceLayer, conv: &Convolution, count: usize, kept_only: bool) {
         let weights = &self.model.weights;
         let scratch = *self.scratch;
         let part = state_part(layer.index, 0);
-        let passes: &[u32] = match self.single {
-            true => &[3],
-            false => &[1, 2],
+        let passes: &[u32] = match (kept_only, self.single) {
+            (true, _) => &[2],
+            (false, true) => &[3],
+            (false, false) => &[1, 2],
         };
         for &pass in passes {
             let mut constants = [0; CONSTANTS];
@@ -1011,9 +1128,12 @@ impl Recorder<'_> {
             if pass & 2 != 0 {
                 writes.push(part);
             }
+            constants[0] = conv.scales.is_some().into();
             let bias = conv
                 .bias
                 .map_or(conv.projections, |bias| weights.span(bias));
+            let mut reads = vec![conv.projections, scratch.parts, part];
+            reads.extend(conv.scales);
             self.program.dispatch(Dispatch {
                 kernel: Kernel::Conv,
                 constants,
@@ -1029,9 +1149,10 @@ impl Recorder<'_> {
                     .u32(conv.first_column)
                     .u32(conv.out_stride)
                     .u32(conv.out_first)
-                    .u32(conv.state),
+                    .u32(conv.state)
+                    .span(&conv.scales.unwrap_or(conv.projections)),
                 groups: Groups([widest.div_ceil(4 * 128) as u32, rows as u32, 1]),
-                reads: vec![conv.projections, scratch.parts, part],
+                reads,
                 writes,
             });
         }
