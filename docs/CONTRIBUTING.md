@@ -97,10 +97,12 @@ SmaLLM/
 │   │   ├── arm.rs           NEON kernels
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
-│   ├── audio.rs             sound: Fourier transforms and WAV files
+│   ├── audio.rs             sound: Fourier transforms, WAV files, spectrograms
 │   ├── audio/
 │   │   ├── fft.rs           fast Fourier transforms of any length, and of reals
-│   │   └── wav.rs           WAV files and raw samples, read and written
+│   │   ├── wav.rs           WAV files and raw samples, read and written
+│   │   ├── resample.rs      sound at another rate, through a windowed sinc
+│   │   └── mel.rs           the log-mel spectrograms of Whisper's encoders
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── merge.rs         the pair merging loop both kinds share
@@ -204,7 +206,8 @@ SmaLLM/
 │   │   └── tests/unusual/speech.rs  the text sides of speech models
 │   ├── media/               images and sounds in prompts
 │   │   ├── mod.rs           attachments, and the prompts they make
-│   │   └── projector.rs     llama.cpp's mmproj files of encoders
+│   │   ├── projector.rs     llama.cpp's mmproj files of encoders
+│   │   └── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -246,8 +249,9 @@ SmaLLM/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
 │       ├── commands/        run, serve, embed, speak, pull, info, bench, devices,
-│       │                    perplexity, config, uninstall, and diffuse, which run
-│       │                    answers with for diffusion models
+│       │                    perplexity, config, uninstall, diffuse, which run
+│       │                    answers with for diffusion models, and sound, which
+│       │                    gives run and serve the sounds a model hears
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── hub.rs       the models, loaded when a request wants them
@@ -255,7 +259,7 @@ SmaLLM/
 │       │   ├── response.rs  the responses in OpenAI's form
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
-│       │   ├── audio.rs     OpenAI's audio endpoints: speech
+│       │   ├── audio.rs     OpenAI's audio endpoints: speech and transcriptions
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   └── slots.rs     shows, saves and loads the contexts
 │       ├── models.rs        where downloaded models live
@@ -303,6 +307,7 @@ SmaLLM/
 │   ├── golden/              reference results, prompts and texts
 │   │   ├── vocab/           tokenizer results for vocabularies llama.cpp has none for
 │   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
+│   │   ├── hear/            a sound, prompts, and what llama.cpp's encoders make of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
 │   ├── structured.rs        answers kept to a grammar, on real models
@@ -324,6 +329,7 @@ SmaLLM/
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
+│       ├── hear.c           sounds through llama.cpp's encoders, for tests/golden/hear
 │       └── quant.c          the vectors in tests/golden/quant
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why

@@ -14,6 +14,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   to the token, greedy codes are the same up to near ties, and the waves of
   the same codes agree to 70 dB. A custom voice is an OuteTTS speaker file
   (`--speaker`).
+- **Hearing.** Models that hear take sounds through Whisper's encoder in
+  llama.cpp's `mmproj` files: Ultravox, Voxtral, Qwen2-Audio and
+  Qwen2.5-Omni. `smallm run model.gguf --mmproj encoders.gguf --audio
+  talk.wav` writes down what a sound says, or answers a question about it.
+  The server hears at OpenAI's `/v1/audio/transcriptions` and in the
+  `input_audio` parts of chats. WAV files of any rate and channels are read,
+  and raw 16-bit samples. The spectrogram, the encoder and the prompt are
+  llama.cpp's: Ultravox with Llama 3.2 1B and Voxtral Mini give the same
+  prompts as llama.cpp, rows of media that agree to a cosine of 0.9997 or
+  better, and the same answers up to near ties.
 
 ## 0.7.3 - 2026-12-06
 

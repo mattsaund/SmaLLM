@@ -27,7 +27,7 @@ Each module depends only on the ones below it in this list:
 | `tensor` | Tensor types and the bit layout of quantized blocks. |
 | `kernels` | Dot products, scalar and SIMD, picked at startup. |
 | `threads` | The thread pool that runs the kernels in parallel. |
-| `audio` | Fourier transforms, and WAV files. |
+| `audio` | Fourier transforms, WAV files, resampling and spectrograms. |
 | `tokenizer` | Text to token ids and back. |
 | `grammar` | Output that follows a grammar or a JSON schema. |
 | `model` | Weights, the forward pass and the key/value cache. |
@@ -839,10 +839,46 @@ The prompt, the cleaning of the text and the choice of the next code follow
 llama.cpp's former `tts` tool, which `tools/reference/tts.cpp` keeps for the
 golden test.
 
+## Hearing
+
+A sound reaches a model the way llama.cpp's `mtmd` takes it there for the
+encoders that come from Whisper:
+
+1. **Samples.** WAV files of any rate, size of sample and number of channels
+   are read and mixed to one channel (`audio/wav.rs`), and resampled to
+   16 kHz through a sinc filter under a Hann window (`audio/resample.rs`).
+2. **Spectrogram.** Frames of 400 samples, 160 apart, are weighed by a Hann
+   window, and the power of their spectra is summed into 128 bands on the
+   mel scale, whose logs are kept within 8 of the largest (`audio/mel.rs`).
+   Like Whisper, the sound is padded with 200 samples mirrored before it and
+   30 seconds of silence after it, and read 3,000 frames, 30 seconds, at a
+   time.
+3. **Encoder.** Two convolutions over time, the second of stride two, leave
+   1,500 rows. Learned positions are added, and blocks of attention, every
+   row to every row, and of GELU networks follow (`media/whisper.rs`).
+4. **Projector.** It makes rows of the language model's width. Ultravox
+   stacks eight rows into one and has a SwiGLU network between RMS norms:
+   187 rows for 30 seconds. Voxtral averages pairs of rows, stacks four and
+   has a GELU network: 187 rows too. Qwen2-Audio, and Qwen2.5-Omni with it,
+   average pairs and map each: 750 rows.
+
+The rows of each 30 seconds are media of their own, between the markup the
+model expects around a sound, such as Voxtral's `[BEGIN_AUDIO]`. How many
+rows a sound makes is known from its length alone, so the server and the
+command line refuse a sound too long for the context before the work.
+Weights stored as floats are widened a block of rows at a time and
+multiplied by attention's kernel of scores, which reads each row of weights
+once for four rows of the sound. Quantized weights take the tiles of the
+engine's multiply.
+
+The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
+llama.cpp, with `tools/reference/hear.c`: the same tokens and rows of media
+in the prompt, and the answer step by step.
+
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- It reads text only: no image or audio input.
+- It reads no images yet.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.
