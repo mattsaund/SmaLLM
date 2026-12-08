@@ -162,6 +162,7 @@ SmaLLM/
 │   │   ├── device/states.rs what convolutions and recurrent blocks keep there
 │   │   ├── device/record.rs the layers as programs
 │   │   ├── device/mixers.rs convolutions and recurrent blocks as programs
+│   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there

@@ -91,6 +91,7 @@ fn models() -> Vec<(String, Tiny)> {
         "lfm2",
         "lfm3",
         "gemma4",
+        "gemma3n",
         "qwen2moe",
         "qwen3moe",
         "granitemoe",
@@ -109,7 +110,15 @@ fn models() -> Vec<(String, Tiny)> {
         "jamba",
     ];
     for arch in archs {
-        let plain = TinyModel::new(arch, TensorType::F32);
+        // Gemma 3n's streams amplify rounding in a small model of floats a
+        // hundredfold: there the CPU's own kernels move the logits by 0.0014
+        // from exact ones, and by 0.29 with wider heads. Rows of 256 random
+        // weights of Q4_K do not do that, and it is tested with those.
+        let ty = match arch {
+            "gemma3n" => TensorType::Q4K,
+            _ => TensorType::F32,
+        };
+        let plain = TinyModel::new(arch, ty);
         let mut windowed = plain.clone();
         windowed.window = 20;
         models.push((arch.to_string(), Tiny::Model(Box::new(plain.clone()))));
@@ -118,15 +127,19 @@ fn models() -> Vec<(String, Tiny)> {
             Tiny::Model(Box::new(windowed)),
         ));
         for ty in [TensorType::Q8_0, TensorType::Q4K, TensorType::Mxfp4] {
+            if arch == "gemma3n" {
+                break;
+            }
             // Random weights of this format are so large that projections of
-            // a hidden state without a norm leave what half floats can hold.
-            // So do the products of three projections in LFM's convolutions,
-            // which stay below a thousand in the released models, and the
-            // gated outputs of Mamba 1's scans, which reach 4e7 here and stay
-            // below 250 in Mamba 370M.
+            // a hidden state without a norm leave what half floats can hold,
+            // as Gemma 4's gates of the inputs of layers are. Its hidden state
+            // stays below 1300 in Gemma 4 E2B. So do the products of three
+            // projections in LFM's convolutions, which stay below a thousand
+            // in the released models, and the gated outputs of Mamba 1's
+            // scans, which reach 4e7 here and stay below 250 in Mamba 370M.
             let large = matches!(
                 arch,
-                "olmo2" | "exaone4" | "lfm2" | "lfm3" | "lfm2moe" | "mamba" | "jamba"
+                "olmo2" | "exaone4" | "lfm2" | "lfm3" | "lfm2moe" | "mamba" | "jamba" | "gemma4"
             );
             if ty == TensorType::Q4K && large {
                 continue;
@@ -146,7 +159,7 @@ fn models() -> Vec<(String, Tiny)> {
             let tiny = TinyModel::new(arch, ty);
             models.push((format!("{arch} {ty:?}"), Tiny::Model(Box::new(tiny))));
         }
-        for head in [16, 32, 48, 64, 96, 128, 256] {
+        for head in [16, 32, 48, 64, 96, 128, 256, 512] {
             let mut heads = plain.clone();
             heads.key_length = head;
             models.push((
@@ -185,6 +198,25 @@ fn difference(a: &[f32], b: &[f32]) -> f32 {
         true => most / spread.max(1e-6),
         false => f32::INFINITY,
     }
+}
+
+/// A session on the CPU with its fast kernels, which round as they may.
+fn fast_session(model: &Arc<Model>) -> Session {
+    let config = SessionConfig {
+        n_ctx: 2048,
+        batch: 64,
+        device: DeviceChoice::Cpu,
+        ..Default::default()
+    };
+    Session::new(Arc::clone(model), config).expect("a session")
+}
+
+/// How far a GPU's logits may be from `exact` ones. Some small models of
+/// random weights amplify rounding: there the CPU's own fast kernels move
+/// the logits far from exact ones (`fast`). Those are held to twice what the
+/// CPU's kernels do, the others to 0.02.
+fn allowed(exact: &[f32], fast: &[f32]) -> f32 {
+    (2.0 * difference(exact, fast)).max(0.02)
 }
 
 /// Random tokens of a model.
@@ -463,6 +495,43 @@ fn layers_may_be_split_between_devices() {
     }
 }
 
+/// Where the CPU runs the first layers of Gemma 4, it makes the inputs that
+/// layers have of their own, and the GPU takes those of its layers.
+#[test]
+#[ignore = "needs a GPU"]
+fn inputs_of_layers_go_where_their_layers_run() {
+    let Some(info) = device() else { return };
+    let model = plain("gemma4");
+    let tokens = random_tokens(&model, 90);
+    let mut cpu = session(&model, 64, None);
+    cpu.eval(&tokens).unwrap();
+    // The last layers read the caches of the second and third, so the
+    // first is all that the CPU can run alone.
+    for (batch, layers) in [(64, 5), (5, 5), (64, 6)] {
+        let config = SessionConfig {
+            n_ctx: 2048,
+            batch,
+            kernels: Some(kernels::exact()),
+            device: DeviceChoice::Devices(vec![info.clone(), info.clone()]),
+            gpu_layers: Some(layers),
+            ..Default::default()
+        };
+        let mut split = Session::new(Arc::clone(&model), config).unwrap();
+        let places = split.places();
+        assert_eq!(places.len(), 1, "one device makes the inputs");
+        assert_eq!(places[0].1.start, 6 - layers);
+        split.eval(&tokens[..80]).unwrap();
+        for &token in &tokens[80..] {
+            split.eval(&[token]).unwrap();
+        }
+        let off = difference(cpu.logits(), split.logits());
+        assert!(
+            off < 0.01,
+            "{layers} layers of batches of {batch}: off by {off}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn the_gpu_computes_what_the_cpu_does() {
@@ -517,8 +586,11 @@ fn the_gpu_computes_what_the_cpu_does() {
             }
             errors.push(difference(cpu.logits(), on_gpu.logits()));
         }
+        let mut fast = fast_session(&model);
+        fast.eval(&tokens).unwrap();
+        let most = allowed(cpu.logits(), fast.logits());
         println!("{name:32} {errors:.5?}{some}");
-        if errors.iter().any(|error| *error > 0.02) {
+        if errors.iter().any(|error| *error > most) {
             bad.push(name);
         }
     }

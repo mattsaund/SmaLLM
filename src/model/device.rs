@@ -10,6 +10,7 @@
 //! | `device/states.rs`  | The states of recurrent blocks there.           |
 //! | `device/record.rs`  | The layers as programs.                         |
 //! | `device/mixers.rs`  | Convolutions and recurrent blocks as programs.  |
+//! | `device/streams.rs` | Gemma 3n's residual streams as programs.        |
 //! | `device/runner.rs`  | Some layers on one GPU, and how they are run.   |
 //!
 //! The last layers of a model can run on one GPU or on several, one after
@@ -24,6 +25,7 @@ mod plan;
 mod record;
 mod runner;
 mod states;
+mod streams;
 mod support;
 
 use std::ops::Range;
@@ -143,11 +145,14 @@ impl Devices {
     }
 
     /// Runs the layers on a batch. `x` has what the first of them reads,
-    /// unless the GPUs make the embeddings.
+    /// unless the GPUs make the embeddings. In a model whose layers have
+    /// inputs of their own, `per_layer` has what the CPU made of them: the
+    /// inputs whole, or each row's own embeddings for them where the GPUs
+    /// run the first layer.
     pub fn forward(
         &mut self,
         parts: &mut [Part<'_>],
-        x: &mut [f32],
+        (x, per_layer): (&mut [f32], &[f32]),
         rope: &RopeTables,
         want: Want<'_>,
     ) -> Result<()> {
@@ -158,7 +163,7 @@ impl Devices {
                 true => Input::Tokens,
                 false => Input::Rows(x),
             };
-            runner.forward(&mut rows, input, rope, Goal::Through)?;
+            runner.forward(&mut rows, (input, per_layer), rope, Goal::Through)?;
             runner.take_rows(x);
         }
         let runner = &mut self.runners[last];
@@ -178,7 +183,7 @@ impl Devices {
             Want::Logits(each) => Goal::Each(None, each),
             Want::Some(rows, each) => Goal::Each(Some(rows), each),
         };
-        runner.forward(&mut rows, input, rope, goal)
+        runner.forward(&mut rows, (input, per_layer), rope, goal)
     }
 }
 

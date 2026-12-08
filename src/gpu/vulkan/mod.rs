@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::program::{CONSTANTS, Compiled, Groups, Kernel, PUSH_BYTES, Place, Program, Span, Step};
-use super::{Backend, DeviceInfo, DeviceKind};
+use super::{Backend, DeviceInfo, DeviceKind, Feature};
 use crate::error::{Error, Result};
 use ffi::{bits, feature, kind};
 use memory::Memory;
@@ -682,6 +682,9 @@ impl Vulkan {
             Kernel::Delta => include_bytes!("spirv/delta.bin"),
             Kernel::DeltaMany => include_bytes!("spirv/delta_many.bin"),
             Kernel::Gated => include_bytes!("spirv/gated.bin"),
+            Kernel::Inputs => include_bytes!("spirv/inputs.bin"),
+            Kernel::Streams => include_bytes!("spirv/streams.bin"),
+            Kernel::Sparse => include_bytes!("spirv/sparse.bin"),
         };
         let words = words(bytes);
         let info = ffi::ShaderModuleCreateInfo {
@@ -893,6 +896,11 @@ fn words(packed: &[u8]) -> Vec<u32> {
 }
 
 impl Backend for Vulkan {
+    fn has(_: Feature) -> bool {
+        // Features come to Vulkan's shaders first.
+        true
+    }
+
     fn subgroup(&self) -> u32 {
         self.description.subgroup
     }

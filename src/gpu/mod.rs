@@ -84,6 +84,36 @@ pub(crate) fn cards() -> Vec<DeviceInfo> {
     cards
 }
 
+/// What came to Vulkan's shaders after the other backends had theirs. A
+/// backend says in [`Backend::has`] whether it has it too. Where a device
+/// lacks something, the layers that need it run on the CPU
+/// (`model/device/support.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Feature {
+    /// What Gemma 4 and Gemma 3n have that other models do not: inputs that
+    /// layers have of their own, scales of blocks, sparse gates, heads of
+    /// 512, and Gemma 3n's residual streams. That is the kernels `Inputs`,
+    /// `Streams` and `Sparse`, and flags of `Norm` (512) and `Gate`
+    /// (`PLAIN_UP`).
+    Gemma,
+}
+
+/// Whether a device has what `feature` needs, which the planner asks before
+/// it opens one.
+#[cfg_attr(
+    any(target_env = "musl", not(any(unix, windows))),
+    allow(unused_variables)
+)]
+pub(crate) fn has(device: &DeviceInfo, feature: Feature) -> bool {
+    match device.backend {
+        #[cfg(target_os = "macos")]
+        "Metal" => metal::Metal::has(feature),
+        #[cfg(not(any(target_os = "macos", target_env = "musl", not(any(unix, windows)))))]
+        "Vulkan" => vulkan::Vulkan::has(feature),
+        _ => false,
+    }
+}
+
 /// Opens a device that [`devices`] lists.
 pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
     #[cfg(target_os = "macos")]
@@ -100,6 +130,14 @@ pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
 /// An open device.
 #[cfg_attr(any(target_env = "musl", not(any(unix, windows))), allow(dead_code))]
 pub(crate) trait Backend: Send {
+    /// Whether the devices of this backend have the shaders of `feature`.
+    /// Vulkan has all. Where a backend says no, the layers that need them run
+    /// on the CPU, as they did before the feature came, rather than on
+    /// shaders that were never tried there.
+    fn has(feature: Feature) -> bool
+    where
+        Self: Sized;
+
     /// Invocations that work in step, the size of the workgroups that are
     /// one subgroup.
     fn subgroup(&self) -> u32;

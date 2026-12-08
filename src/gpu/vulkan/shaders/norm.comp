@@ -13,11 +13,15 @@
 // Or only the gains are applied: `out = x * gain`. Without an update, `out`
 // may be times `factor` instead, and be `x` itself: MiniMax-01's residuals
 // join the normalized hidden state.
+//
+// The hidden state may be scaled after the update joins it, as it is at the
+// end of a block of Gemma 4: `x *= block_scale`.
 
 layout(local_size_x = 128) in;
 // 1: an update is added. 2: it is normalized first. 4: `out` is written.
 // 8: that norm is LayerNorm. 16: it has a bias. 32: it has gains. 64: there is
 // no norm, only gains. 128: `out` is tiles. 256: `out` is times `factor`.
+// 512: the hidden state is times `block_scale` after the update is added.
 layout(constant_id = 1) const uint PARTS = 0;
 // The update is rows of floats, or it is tiles, the results of this many
 // ranges of columns that are still to be added up.
@@ -45,6 +49,8 @@ layout(push_constant, scalar) uniform Push {
     float eps;
     // The same for the update's norm.
     float update_eps;
+    // Only pushed with 512.
+    float block_scale;
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
@@ -95,6 +101,9 @@ void main() {
                 added *= update_scale * update_gain.at[i];
             }
             value += factor * added;
+            if ((PARTS & 512) != 0) {
+                value *= block_scale;
+            }
             x.at[at + i] = value;
         }
         sums.x += dot(value, value);

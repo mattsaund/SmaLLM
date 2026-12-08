@@ -1,0 +1,63 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// The sparse gates of a network (Gemma 3n's first layers): of a row of
+// gates, only what stands more than `spread` standard deviations above its
+// mean passes, less that bar. A workgroup takes one row, in place.
+
+layout(local_size_x = 128) in;
+// The rows are tiles, which keep products 16 times smaller.
+layout(constant_id = 1) const uint TILED = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict buffer VecsOut {
+    vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    VecsOut gates;
+    // Elements of a row, and groups of four from one row to the next.
+    uint width;
+    uint stride;
+    float spread;
+};
+
+// Where group `i` of four of the row is.
+uint place(uint row, uint i) {
+    return TILED != 0 ? tile_of_four(row, i, 4 * stride) : row * stride + i;
+}
+
+vec4 load(uint row, uint i) {
+    uint at = place(row, i);
+    return TILED != 0 ? 16.0 * halves4(PairsOut(gates).at[at]) : gates.at[at];
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint count = width / 4;
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        sum += dot(load(row, i), vec4(1.0));
+    }
+    float mean = workgroup_add(sum) / float(width);
+    float squares = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 off = load(row, i) - mean;
+        squares += dot(off, off);
+    }
+    float bar = mean + sqrt(workgroup_add(squares) / float(width - 1)) * spread;
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 kept = max(load(row, i) - bar, 0.0);
+        uint at = place(row, i);
+        if (TILED != 0) {
+            PairsOut(gates).at[at] = packed4(kept * (1.0 / 16.0));
+        } else {
+            gates.at[at] = kept;
+        }
+    }
+}

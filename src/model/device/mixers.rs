@@ -403,6 +403,7 @@ impl Recorder<'_> {
                 rows: out.rows,
                 post_norm: layer.attn_post_norm,
                 parts,
+                scale: None,
             });
             return;
         }
