@@ -313,3 +313,42 @@ fn form(request: &Request) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
     Ok(fields)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that sends `body` as a form with `boundary`.
+    fn request(body: &[u8], boundary: &str) -> Request {
+        let head = format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\ncontent-type: multipart/form-data; \
+             boundary={boundary}\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        Request::read(&mut &bytes[..]).unwrap().unwrap()
+    }
+
+    #[test]
+    fn forms_are_read_and_damaged_ones_refused() {
+        let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n\
+            --XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+            Content-Type: audio/wav\r\n\r\nRIFF\r\n\x00\x01\r\n--XyZ--\r\n";
+        let fields = form(&request(body, "XyZ")).unwrap();
+        assert_eq!(
+            fields,
+            [
+                ("model".to_string(), b"whisper-1".to_vec()),
+                ("file".to_string(), b"RIFF\r\n\x00\x01".to_vec())
+            ]
+        );
+        assert_eq!(form(&request(body, "\"XyZ\"")).unwrap().len(), 2);
+        assert!(form(&request(body, "")).is_err());
+        assert!(form(&request(body, "Other")).is_err());
+        // Every cut of the form is refused, or read as far as it is whole.
+        for end in 0..body.len() {
+            let _ = form(&request(&body[..end], "XyZ"));
+        }
+    }
+}
