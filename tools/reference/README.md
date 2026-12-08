@@ -11,6 +11,7 @@ side of that comparison.
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
+| `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -147,3 +148,23 @@ a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
 to 8 bits. The distance from each engine to that exact result is the error
 its integer arithmetic adds. [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)
 has the numbers.
+
+## Compare speech
+
+llama.cpp's `tts` tool spoke with OuteTTS and the WavTokenizer vocoder until
+August 2026, when it moved to other models through libmtmd. `tts.cpp` is its
+OuteTTS part on today's library: the cleaning of the text, the prompt of the
+default speaker and the spectral functions are copied from the tool's last
+version (commit 67b2b7f), and the choice of each token is greedy. It is
+built like `ref.c`, with a C++ compiler and `-std=c++17 -pthread`.
+
+```sh
+./tts gen OuteTTS-0.2-500M-Q8_0.gguf WavTokenizer-Large-75-F16.gguf text.txt out.wav
+./tts wave WavTokenizer-Large-75-F16.gguf codes.txt out.wav
+```
+
+The first prints the prompt and the greedy tokens as the `context` and
+`greedy` lines of a golden file, and writes the wave of their codes. The
+second writes the wave of the codes in a file, without the quiet start.
+`tests/golden/speech` holds both for one text, and 48 of its codes.
+

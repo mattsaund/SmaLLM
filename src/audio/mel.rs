@@ -1,0 +1,275 @@
+//! The log-mel spectrogram that Whisper's encoder reads, as llama.cpp's
+//! `mtmd` computes it.
+//!
+//! Sound at 16 kHz is cut into frames of 400 samples, 160 apart, each
+//! weighed by a Hann window. The power of each frame's spectrum is summed
+//! into 80 or 128 bands that are as wide as the ear hears them (the mel
+//! scale, by Slaney's formula, as librosa has it), and the log of each sum
+//! is taken. Values more than 8 below the largest are raised to that, and
+//! all are scaled to about -1 to 1.
+//!
+//! The sound is padded as Whisper pads it: the first 200 samples mirrored
+//! before it, and 30 seconds of silence after it. The encoder reads 30
+//! seconds at a time, 3,000 frames, so a sound of up to 30 seconds makes one
+//! chunk, of up to a minute two, and so on.
+//!
+//! Like llama.cpp, the smallest power that is taken the log of is `2^-24`,
+//! where Whisper's Python code has `1e-10`. That changes quiet frames in
+//! sounds whose loudest band is quiet too.
+
+use std::f64::consts::PI;
+
+use super::fft::{Complex, RealFft};
+
+/// Samples a second that the spectrogram is made of.
+pub const SAMPLE_RATE: u32 = 16_000;
+
+/// Samples of a frame, and between two frames.
+const FRAME: usize = 400;
+const HOP: usize = 160;
+
+/// Frames in a chunk: 30 seconds.
+pub const CHUNK_FRAMES: usize = 3000;
+
+/// The silence after the sound: 30 seconds.
+const SILENCE: usize = 30 * SAMPLE_RATE as usize;
+
+/// The smallest power whose log is taken, as llama.cpp has it.
+const FLOOR: f32 = 5.960_464_5e-8;
+
+/// What makes the spectrograms of one number of bands.
+pub struct LogMel {
+    bands: usize,
+    /// Each band: the first bin it weighs, and its weights from there on.
+    filters: Vec<(usize, Vec<f32>)>,
+    window: Vec<f32>,
+    fft: RealFft,
+}
+
+impl LogMel {
+    /// Spectrograms of `bands` bands, 80 or 128 for Whisper's encoders.
+    pub fn new(bands: usize) -> LogMel {
+        let bands = bands.clamp(1, 1024);
+        // A periodic Hann window, as llama.cpp computes it.
+        let window = (0..FRAME)
+            .map(|i| {
+                let angle = (2.0 * PI * i as f64 / FRAME as f64) as f32;
+                (0.5 * (1.0 - angle.cos() as f64)) as f32
+            })
+            .collect();
+        LogMel {
+            bands,
+            filters: filters(bands),
+            window,
+            fft: RealFft::new(FRAME),
+        }
+    }
+
+    /// The number of bands.
+    pub fn bands(&self) -> usize {
+        self.bands
+    }
+
+    /// The spectrogram of `samples`, at 16 kHz, in chunks of 30 seconds. A
+    /// chunk holds a row of 3,000 frames for each band, band after band,
+    /// as the encoder's first convolution reads them.
+    pub fn chunks(&self, samples: &[f32]) -> Vec<Vec<f32>> {
+        // A sound shorter than the mirrored start is padded with silence.
+        let mut short = Vec::new();
+        let samples = if samples.len() <= FRAME / 2 {
+            short.extend_from_slice(samples);
+            short.resize(FRAME / 2 + 1, 0.0);
+            &short[..]
+        } else {
+            samples
+        };
+        let n = samples.len();
+        // The padded sound: 200 samples mirrored, the sound, then silence.
+        let at = |index: usize| -> f32 {
+            match index {
+                0..200 => samples[FRAME / 2 - index],
+                _ => samples.get(index - FRAME / 2).copied().unwrap_or(0.0),
+            }
+        };
+        let frames = (n + SILENCE) / HOP + 1;
+        // Frames past this one read only silence.
+        let sounding = ((n + FRAME / 2) / HOP + 1).min(frames);
+        let chunks = (n - 1) / HOP / CHUNK_FRAMES + 1;
+        let needed = (chunks * CHUNK_FRAMES).max(sounding);
+
+        // llama.cpp's natural log times the log of e, in single precision.
+        let log10 = |power: f32| power.max(FLOOR).ln() * std::f32::consts::LOG10_E;
+        let silence = log10(0.0);
+        let mut logs = vec![silence; needed * self.bands];
+        let mut frame = vec![0.0; FRAME];
+        let mut spectrum = vec![Complex::default(); FRAME / 2 + 1];
+        let mut power = vec![0.0; FRAME / 2 + 1];
+        for index in 0..sounding {
+            for (j, value) in frame.iter_mut().enumerate() {
+                *value = at(index * HOP + j) * self.window[j];
+            }
+            self.fft.forward(&frame, &mut spectrum);
+            for (power, bin) in power.iter_mut().zip(&spectrum) {
+                *power = bin.norm();
+            }
+            for (band, (first, weights)) in self.filters.iter().enumerate() {
+                let bins = &power[*first..*first + weights.len()];
+                let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
+                logs[band * needed + index] = log10(sum);
+            }
+        }
+        // Whisper's scaling, with the largest value of every frame.
+        let mut top = logs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if frames > needed {
+            top = top.max(silence);
+        }
+        let low = top - 8.0;
+        for value in &mut logs {
+            *value = (value.max(low) + 4.0) / 4.0;
+        }
+        (0..chunks)
+            .map(|chunk| {
+                let start = chunk * CHUNK_FRAMES;
+                let rows = logs.chunks_exact(needed);
+                let rows = rows.flat_map(|row| &row[start..start + CHUNK_FRAMES]);
+                rows.copied().collect()
+            })
+            .collect()
+    }
+}
+
+/// The mel filters of `bands` bands over the 201 bins of a frame of 400
+/// samples at 16 kHz: triangles from one band's center to the next one's,
+/// on Slaney's mel scale, each scaled so that its area is the same.
+fn filters(bands: usize) -> Vec<(usize, Vec<f32>)> {
+    const MIN_LOG_HZ: f64 = 1000.0;
+    const LINEAR: f64 = 3.0 / 200.0;
+    let min_log_mel = MIN_LOG_HZ * LINEAR;
+    let log_step = 6.4f64.ln() / 27.0;
+    let to_mel = |hz: f64| match hz < MIN_LOG_HZ {
+        true => hz * LINEAR,
+        false => min_log_mel + (hz / MIN_LOG_HZ).ln() / log_step,
+    };
+    let to_hz = |mel: f64| match mel < min_log_mel {
+        true => mel / LINEAR,
+        false => MIN_LOG_HZ * ((mel - min_log_mel) * log_step).exp(),
+    };
+    let top = to_mel(SAMPLE_RATE as f64 / 2.0);
+    let edges: Vec<f64> = (0..bands + 2)
+        .map(|i| to_hz(top * i as f64 / (bands + 1) as f64))
+        .collect();
+    let step = SAMPLE_RATE as f64 / FRAME as f64;
+    (0..bands)
+        .map(|band| {
+            let (left, center, right) = (edges[band], edges[band + 1], edges[band + 2]);
+            let area = 2.0 / (right - left).max(1e-30);
+            let weight = |bin: usize| {
+                let hz = bin as f64 * step;
+                let rise = (hz - left) / (center - left).max(1e-30);
+                let fall = (right - hz) / (right - center).max(1e-30);
+                let w = match hz {
+                    hz if hz >= left && hz <= center => rise,
+                    hz if hz > center && hz <= right => fall,
+                    _ => 0.0,
+                };
+                (w * area) as f32
+            };
+            let bins = 0..=FRAME / 2;
+            let first = bins.clone().find(|&bin| weight(bin) != 0.0).unwrap_or(0);
+            let last = bins.rev().find(|&bin| weight(bin) != 0.0).unwrap_or(first);
+            (first, (first..=last).map(weight).collect())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The spectrogram by its definition, without its chunks and scaling:
+    /// each frame's power through a plain transform, and full filters.
+    fn plain(samples: &[f32], bands: usize, frames: usize) -> Vec<f64> {
+        let mel = LogMel::new(bands);
+        let mut padded: Vec<f64> = (1..=200).rev().map(|i| samples[i] as f64).collect();
+        padded.extend(samples.iter().map(|&s| s as f64));
+        padded.resize(padded.len() + SILENCE + 200, 0.0);
+        let mut logs = vec![0.0; bands * frames];
+        for index in 0..frames {
+            let frame = &padded[index * HOP..index * HOP + FRAME];
+            for (band, (first, weights)) in mel.filters.iter().enumerate() {
+                let mut sum = 0.0;
+                for (offset, &w) in weights.iter().enumerate() {
+                    let k = first + offset;
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for (j, x) in frame.iter().enumerate() {
+                        let angle = 2.0 * PI * ((j * k) % FRAME) as f64 / FRAME as f64;
+                        let x = x * mel.window[j] as f64;
+                        re += x * angle.cos();
+                        im -= x * angle.sin();
+                    }
+                    sum += (re * re + im * im) * w as f64;
+                }
+                logs[band * frames + index] = sum.max(FLOOR as f64).log10();
+            }
+        }
+        logs
+    }
+
+    #[test]
+    fn filters_are_slaneys() {
+        let filters = filters(80);
+        assert_eq!(filters.len(), 80);
+        // The first band rises from 0 to 37 Hz and falls to 74 Hz, so it
+        // weighs one bin, that of 40 Hz, by its fall times two over 74 Hz.
+        assert_eq!(filters[0].0, 1);
+        assert_eq!(filters[0].1.len(), 1);
+        assert!((filters[0].1[0] - 0.024_86).abs() < 1e-5, "{:?}", filters[0]);
+        // The bands climb, and their weights are positive.
+        assert!(filters.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert!(filters.iter().all(|(_, weights)| weights.iter().all(|&w| w > 0.0)));
+        assert_eq!(LogMel::new(128).bands(), 128);
+    }
+
+    #[test]
+    fn spectrograms_follow_their_definition() {
+        // A tone and some noise, so that every band has some power.
+        let mut seed = 7u32;
+        let samples: Vec<f32> = (0..20_000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let noise = (seed >> 16) as f32 / 65_536.0 - 0.5;
+                let t = i as f32 / SAMPLE_RATE as f32;
+                0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin() + 0.1 * noise
+            })
+            .collect();
+        let mel = LogMel::new(80);
+        let chunks = mel.chunks(&samples);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 80 * CHUNK_FRAMES);
+        let frames = 140;
+        let want = plain(&samples, 80, frames);
+        let top = want.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for band in 0..80 {
+            for index in 0..frames {
+                let want = (want[band * frames + index].max(top - 8.0) + 4.0) / 4.0;
+                let got = chunks[0][band * CHUNK_FRAMES + index] as f64;
+                assert!((got - want).abs() < 1e-4, "{band} {index}: {got} {want}");
+            }
+        }
+        // The silence after the sound is at the bottom of the range.
+        let quiet = (top - 8.0 + 4.0) / 4.0;
+        assert!((chunks[0][CHUNK_FRAMES - 1] as f64 - quiet).abs() < 1e-5);
+    }
+
+    #[test]
+    fn long_and_short_sounds_make_whole_chunks() {
+        let mel = LogMel::new(80);
+        for (samples, chunks) in [(0, 1), (1, 1), (200, 1), (480_000, 1), (480_160, 2), (1_000_000, 3)] {
+            let sound = vec![0.25; samples];
+            let made = mel.chunks(&sound);
+            assert_eq!(made.len(), chunks, "{samples}");
+            assert!(made.iter().all(|chunk| chunk.len() == 80 * CHUNK_FRAMES));
+            assert!(made.iter().flatten().all(|value| value.is_finite()));
+        }
+    }
+}

@@ -2,14 +2,17 @@
 
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use smallm::Session;
 use smallm::decide::Decider;
 use smallm::gguf::Part;
 use smallm::model::{Embedder, Pooling};
+use smallm::speech::Speech;
 
 use super::embed::{POOLING, pooling};
+use super::sound::{MMPROJ, open_projector};
+use super::speak::{SPEAKER, VOCODER, open_vocoder, speaker};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
     describe, load_model, overflow_options, sampler_config, session_config,
@@ -17,6 +20,7 @@ use super::{
 use crate::args::{self, Args, Spec, value};
 use crate::models;
 use crate::server::api::Server;
+use crate::server::audio::Speaking;
 use crate::server::hub::Hub;
 use crate::server::pool::Pool;
 
@@ -26,7 +30,7 @@ const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 10] = [
     value(
         "host",
         None,
@@ -50,6 +54,9 @@ const SPECS: [Spec; 7] = [
         "Folder that clients may save the context to and load it from (default: none)",
     ),
     POOLING,
+    VOCODER,
+    SPEAKER,
+    MMPROJ,
 ];
 
 fn specs() -> Vec<Spec> {
@@ -73,8 +80,11 @@ pub fn help() -> String {
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
-         /v1/systemone. The sampling options set the defaults for requests\n\
-         that do not give their own.\n\n\
+         /v1/systemone. A speech model, OuteTTS, speaks at /v1/audio/speech\n\
+         with its vocoder. A model served with its encoders (--mmproj) hears\n\
+         sounds at /v1/audio/transcriptions and in input_audio parts of\n\
+         chats. The sampling options set the defaults for requests that do\n\
+         not give their own.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -111,7 +121,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if list.is_empty() {
         return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
     }
-    for option in ["lora", "control-vector", "model-draft"] {
+    for option in ["lora", "control-vector", "model-draft", "mmproj"] {
         if list.len() > 1 && args.given(option) {
             return Err(format!(
                 "--{option} is for one model, and there are several"
@@ -202,6 +212,15 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     }
     let pool = Pool::new(session, count, parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
+    server.speaking = speaking(name, args, model)?;
+    if let Some(path) = args.get("mmproj") {
+        let threads = args
+            .number("threads-batch")?
+            .or(args.number("threads")?)
+            .unwrap_or(0);
+        server.hearing = Some(open_projector(path, threads)?);
+        eprintln!("hears sounds at /v1/audio/transcriptions and in chats");
+    }
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_config(args, model)?;
     server.seed = args.number("seed")?;
@@ -209,4 +228,31 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     server.reasoning_budget = super::reasoning_budget(args)?;
     server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
     Ok(server)
+}
+
+/// What a speech model speaks with: its vocoder, from `--vocoder` or found
+/// beside it. A speech model without one is served as one that writes text.
+fn speaking(
+    name: &str,
+    args: &Args,
+    model: &Arc<smallm::Model>,
+) -> Result<Option<Speaking>, String> {
+    if !Speech::is_in(model) {
+        return Ok(None);
+    }
+    let vocoder = match open_vocoder(args, &models::resolve(name)?) {
+        Ok(vocoder) => vocoder,
+        Err(error) if !args.given("vocoder") => {
+            eprintln!("smallm: a speech model, without a vocoder: {error}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
+        .map_err(|error| error.to_string())?;
+    eprintln!("a speech model, speaking at /v1/audio/speech");
+    Ok(Some(Speaking {
+        speech,
+        vocoder: Mutex::new(vocoder),
+    }))
 }

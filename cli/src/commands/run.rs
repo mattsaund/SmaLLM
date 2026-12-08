@@ -15,6 +15,7 @@ use smallm::json::Json;
 use smallm::{Model, Session};
 
 use super::diffuse::{self, DIFFUSION_SPECS};
+use super::sound::{self, SOUND_SPECS};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS,
     chat_template, describe, load_model, sampler_config, stats_line,
@@ -67,6 +68,7 @@ fn specs() -> Vec<Spec> {
         .chain(DRAFT_SPECS)
         .chain(TEMPLATE_SPECS)
         .chain(DIFFUSION_SPECS)
+        .chain(SOUND_SPECS)
         .collect()
 }
 
@@ -140,6 +142,19 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     }
     if let Some(system) = args.get("system") {
         talk.system = Some(system.to_string());
+    }
+    let sounds = sound::attachments(&args, model)?;
+    if !sounds.is_empty() {
+        // Sounds without a question are to be written down.
+        let text = one_shot_prompt(&args)?.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
+        let system = talk.system.as_deref();
+        let prompt = sound::prompt(model, template.as_ref(), system, &text, &sounds)?;
+        term::begin_generation();
+        let result = generate::run_prompt(&mut session, &prompt, &options, print_piece);
+        term::end_generation();
+        println!();
+        report.answer(&result.map_err(|error| error.to_string())?);
+        return Ok(());
     }
     match one_shot_prompt(&args)? {
         Some(prompt) => {

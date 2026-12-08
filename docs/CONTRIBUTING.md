@@ -97,6 +97,10 @@ SmaLLM/
 │   │   ├── arm.rs           NEON kernels
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
+│   ├── audio.rs             sound: Fourier transforms and WAV files
+│   ├── audio/
+│   │   ├── fft.rs           fast Fourier transforms of any length, and of reals
+│   │   └── wav.rs           WAV files and raw samples, read and written
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── merge.rs         the pair merging loop both kinds share
@@ -231,15 +235,19 @@ SmaLLM/
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
 │   │   └── guess.rs         guesses tokens ahead (speculative decoding)
+│   ├── speech.rs            text to speech: OuteTTS's prompt and codes
+│   ├── speech/
+│   │   ├── text.rs          the words of a text as OuteTTS reads them
+│   │   └── speaker.rs       how a speaker said some words, which the prompt shows
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size
 │   └── src/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
-│       ├── commands/        run, serve, embed, pull, info, bench, devices, perplexity,
-│       │                    config, uninstall, and diffuse, which run answers with for
-│       │                    diffusion models
+│       ├── commands/        run, serve, embed, speak, pull, info, bench, devices,
+│       │                    perplexity, config, uninstall, and diffuse, which run
+│       │                    answers with for diffusion models
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── hub.rs       the models, loaded when a request wants them
@@ -247,6 +255,7 @@ SmaLLM/
 │       │   ├── response.rs  the responses in OpenAI's form
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
+│       │   ├── audio.rs     OpenAI's audio endpoints: speech
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   └── slots.rs     shows, saves and loads the contexts
 │       ├── models.rs        where downloaded models live
@@ -293,6 +302,7 @@ SmaLLM/
 │   ├── golden.rs            agreement with llama.cpp on real models
 │   ├── golden/              reference results, prompts and texts
 │   │   ├── vocab/           tokenizer results for vocabularies llama.cpp has none for
+│   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
 │   ├── structured.rs        answers kept to a grammar, on real models
@@ -313,6 +323,7 @@ SmaLLM/
 │       ├── jinja.py         renders chat templates with Python's jinja2
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
+│       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
 │       └── quant.c          the vectors in tests/golden/quant
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why
