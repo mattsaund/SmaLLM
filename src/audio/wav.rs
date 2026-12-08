@@ -67,7 +67,7 @@ pub fn read(bytes: &[u8]) -> Result<Sound> {
             _ => None,
         };
         return Err(match compressed {
-            Some(name) => Error::unsupported(format!("{name} sounds: convert them to WAV")),
+            Some(name) => Error::invalid(format!("{name} is not read here. Convert it to WAV")),
             None => bad("it does not start with RIFF and WAVE"),
         });
     }

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::audio::wav::{self, Encoding, Sound};
 use crate::chat::{Format, Message, Role, Thinking, ToolCall};
 use crate::error::{Error, Result as EngineResult};
 use crate::generate::{self, Options, Overflow, ToolUse};
@@ -105,9 +106,9 @@ pub struct Job {
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
-    /// The files of the sounds that the messages hold, in order. A
-    /// [`SOUND_MARK`] stands for each in the text.
-    pub sounds: Vec<Vec<u8>>,
+    /// The sounds that the messages hold, in order. A [`SOUND_MARK`] stands
+    /// for each in the text.
+    pub sounds: Vec<Sound>,
     /// The prompt with the rows of those sounds in it, once they are made.
     pub media: Option<Prompt>,
 }
@@ -166,6 +167,11 @@ impl Job {
         let tokenizer = model.tokenizer();
         self.options.overflow = overflow;
         self.options.keep = keep;
+        if !self.sounds.is_empty() {
+            return Err(Error::unsupported(
+                "sounds here: they need the encoders of a model that hears",
+            ));
+        }
         let format = match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
             Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
@@ -578,22 +584,28 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
     Ok(level.or(enable.map(|_| Thinking::On)))
 }
 
-/// The file of an `input_audio` part: `{"data": base64, "format": "wav"}`.
-fn sound(part: &Json) -> Result<Vec<u8>, String> {
+/// The sound of an `input_audio` part: `{"data": base64, "format": "wav"}`,
+/// or with `"format": "pcm16"` 16-bit samples of one channel at 24 kHz, as
+/// OpenAI's realtime API sends them.
+fn sound(part: &Json) -> Result<Sound, String> {
     let audio = part.get("input_audio");
-    if let Some(format) = audio
-        .and_then(|audio| audio.get("format"))
-        .and_then(Json::as_str)
-    {
-        if !format.eq_ignore_ascii_case("wav") {
-            return Err(format!("sounds are read from WAV files, not {format}"));
+    let field = |name: &str| {
+        audio
+            .and_then(|audio| audio.get(name))
+            .and_then(Json::as_str)
+    };
+    let data = field("data").ok_or("an 'input_audio' part has no 'data'")?;
+    let bytes = from_base64(data).ok_or("the 'data' of a sound is not base64")?;
+    let sound = match field("format").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("wav") => wav::read(&bytes),
+        Some("pcm16") => wav::read_raw(&bytes, Encoding::I16, wav::RAW_RATE, 1),
+        Some(other) => {
+            return Err(format!(
+                "sounds are WAV files or pcm16 samples, not {other}"
+            ));
         }
-    }
-    let data = audio
-        .and_then(|audio| audio.get("data"))
-        .and_then(Json::as_str);
-    let data = data.ok_or("an 'input_audio' part has no 'data'")?;
-    from_base64(data).ok_or_else(|| "the 'data' of a sound is not base64".to_string())
+    };
+    sound.map_err(|error| error.to_string())
 }
 
 /// Decodes base64, with or without padding, as a data URL may hold it after
@@ -628,9 +640,9 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Reads one chat message. Content is a string, or a list of text parts
-/// and `input_audio` parts. The files of those go to `sounds`, and a
+/// and `input_audio` parts. The sounds of those go to `sounds`, and a
 /// [`SOUND_MARK`] in the text stands for each.
-fn message(json: &Json, sounds: &mut Vec<Vec<u8>>) -> Result<Message, String> {
+fn message(json: &Json, sounds: &mut Vec<Sound>) -> Result<Message, String> {
     let role = json
         .get("role")
         .and_then(Json::as_str)
@@ -974,22 +986,54 @@ mod tests {
         assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
     }
 
+    /// Bytes in base64, with padding.
+    fn base64(bytes: &[u8]) -> String {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for group in bytes.chunks(3) {
+            let mut word = [0u8; 3];
+            word[..group.len()].copy_from_slice(group);
+            let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+            for index in 0..4 {
+                let six = (bits >> (18 - 6 * index)) & 63;
+                let padding = index > group.len();
+                out.push(if padding {
+                    '='
+                } else {
+                    alphabet[six as usize] as char
+                });
+            }
+        }
+        out
+    }
+
     #[test]
     fn sounds_are_read_from_messages() {
-        let body = r#"{"messages":[{"role":"user","content":[
-            {"type":"text","text":"What is it? "},
-            {"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},
-            {"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,AAEC"}}]}]}"#;
-        let job = job(body, Kind::Chat).unwrap();
-        assert_eq!(job.sounds, [b"RIFF".to_vec(), vec![0, 1, 2]]);
+        let wav = base64(&crate::audio::wav::write(&[0.5, -0.5], 16_000));
+        let pcm = base64(&crate::audio::wav::pcm16(&[0.25, 0.0, -0.25]));
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[
+            {{"type":"text","text":"What is it? "}},
+            {{"type":"input_audio","input_audio":{{"data":"{wav}","format":"wav"}}}},
+            {{"type":"input_audio","input_audio":{{"data":"data:audio/pcm;base64,{pcm}",
+              "format":"PCM16"}}}}]}}]}}"#
+        );
+        let job = job(&body, Kind::Chat).unwrap();
+        let sounds: Vec<(u32, usize)> = job
+            .sounds
+            .iter()
+            .map(|sound| (sound.rate, sound.samples.len()))
+            .collect();
+        assert_eq!(sounds, [(16_000, 2), (24_000, 3)]);
         let Input::Chat(messages) = &job.input else {
             panic!("a chat")
         };
         assert_eq!(messages[0].content, "What is it? <__media__><__media__>");
         for bad in [
-            r#"{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"mp3"}}"#,
-            r#"{"type":"input_audio","input_audio":{"data":"*$%"}}"#,
-            r#"{"type":"input_audio"}"#,
+            format!(r#"{{"type":"input_audio","input_audio":{{"data":"{wav}","format":"mp3"}}}}"#),
+            r#"{"type":"input_audio","input_audio":{"data":"UklGRg=="}}"#.to_string(),
+            r#"{"type":"input_audio","input_audio":{"data":"*$%"}}"#.to_string(),
+            r#"{"type":"input_audio"}"#.to_string(),
         ] {
             let body = format!(r#"{{"messages":[{{"role":"user","content":[{bad}]}}]}}"#);
             assert!(super::tests::job(&body, Kind::Chat).is_err(), "{bad}");
