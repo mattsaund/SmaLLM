@@ -1,0 +1,7 @@
+model Voxtral-Mini-3B-2507-Q4_K_M.gguf
+mmproj mmproj-Voxtral-Mini-3B-2507-Q8_0.gguf
+sound jfk.wav
+text 1 3 25
+media 187
+text 4 9909 1058 1262 34
+greedy 4998 1878 1044 2036 20574 20999 1044 4237 1605 2880 2

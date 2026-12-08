@@ -17,7 +17,8 @@
 //! CI makes sure it never passes by skipping everything.
 //!
 //! The golden files are written by `tools/reference/golden.sh`. Speech is
-//! checked the same way, with the files in `golden/speech`.
+//! checked the same way, with the files in `golden/speech`, and sounds that
+//! models hear with those in `golden/hear`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -500,5 +501,102 @@ fn check_speech(name: &str) {
     assert!(
         agreement > WAVE_AGREEMENT,
         "the waves agree to {agreement:.1} dB, less than {WAVE_AGREEMENT}"
+    );
+}
+
+/// What a model answers about a sound, through the encoders of a llama.cpp
+/// `mmproj` file: the pieces of the prompt, text and rows of media, and the
+/// greedy tokens after it. The files in `golden/hear` come from
+/// `tools/reference/hear.c`. Each test has a prompt with `<__media__>`
+/// where the sound goes, and the reference's results. They share a sound:
+/// the first seconds of John F. Kennedy's inaugural address, from
+/// whisper.cpp's samples, as 8-bit samples at 16 kHz.
+#[test]
+fn ultravox_v0_5_llama_3_2_1b_hears() {
+    check_hearing("ultravox-v0_5-llama-3_2-1b");
+}
+
+#[test]
+fn voxtral_mini_3b_2507_hears() {
+    check_hearing("Voxtral-Mini-3B-2507");
+}
+
+/// Replays a golden file of hearing against the engine.
+fn check_hearing(name: &str) {
+    use smallm::media::{Attachment, Projector};
+    use smallm::model::is_media;
+    let folder = golden_dir().join("hear");
+    let path = folder.join(format!("{name}.hear"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let field = |prefix: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(prefix));
+        line.unwrap_or_else(|| panic!("{} has no '{prefix}' line", path.display()))
+    };
+    let (Some(model_path), Some(projector_path)) = (
+        find_model(name, field("model ")),
+        find_model(name, field("mmproj ")),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model_path).unwrap());
+    let projector = Projector::open(&projector_path).unwrap();
+    let sound = std::fs::read(folder.join(field("sound "))).unwrap();
+    let sound = wav::read(&sound).unwrap();
+    let attachment = Attachment::new(projector.hear(&sound).unwrap());
+    let prompt = std::fs::read_to_string(folder.join(format!("{name}.prompt"))).unwrap();
+    let prompt = prompt.replace("<__media__>", attachment.marker());
+    let prompt = smallm::generate::text_prompt(model.tokenizer(), &prompt, &[attachment]);
+
+    // The pieces of the prompt: runs of text, and the rows of media.
+    let mut pieces: Vec<String> = Vec::new();
+    for &token in prompt.tokens() {
+        let media = is_media(token);
+        let last = pieces.last_mut();
+        match last.filter(|piece| piece.starts_with("media") == media) {
+            Some(piece) if media => {
+                let rows: usize = piece["media ".len()..].parse().unwrap();
+                *piece = format!("media {}", rows + 1);
+            }
+            Some(piece) => piece.push_str(&format!(" {token}")),
+            None if media => pieces.push("media 1".to_string()),
+            None => pieces.push(format!("text {token}")),
+        }
+    }
+    let expected: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("text ") || line.starts_with("media "))
+        .collect();
+    assert_eq!(pieces, expected, "the pieces of the prompt");
+
+    // The answer, step by step along the reference's path.
+    let greedy = ids(field("greedy "));
+    let config = SessionConfig {
+        n_ctx: prompt.len() + greedy.len() + 8,
+        threads: 4,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    session.eval_prompt(&prompt, 0).unwrap();
+    let mut ties = 0;
+    for (step, &expected) in greedy.iter().enumerate() {
+        let logits = session.logits();
+        let chosen = argmax(logits);
+        if chosen != expected {
+            let margin = logits[chosen as usize] - logits[expected as usize];
+            assert!(
+                margin <= TIE_MARGIN,
+                "step {step}: chose token {chosen}, the reference chose {expected}, {margin:.3} logits lower"
+            );
+            ties += 1;
+        }
+        if model.tokenizer().is_end(expected) {
+            break;
+        }
+        session.eval(&[expected]).unwrap();
+    }
+    assert!(
+        ties <= MAX_TIES,
+        "{ties} steps differed within the tie margin"
     );
 }
