@@ -27,8 +27,9 @@ pub const SOUND_SPECS: [Spec; 2] = [
     value(
         "audio",
         None,
-        "A sound for the model to hear, with --mmproj: a WAV file, or 16-bit samples at 24 kHz \
-         in a .pcm file. May be repeated. <__media__> in the prompt says where each goes",
+        "A sound for the model to hear, with --mmproj: a WAV file, or samples at 24 kHz, \
+         16-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the \
+         prompt says where each goes",
     ),
 ];
 
@@ -49,7 +50,7 @@ pub fn open_projector(path: &str, threads: usize) -> Result<Projector, String> {
 }
 
 /// Reads a sound file: a WAV file of any rate and number of channels, or
-/// raw 16-bit samples at 24 kHz if its name ends in `.pcm` or `.raw`.
+/// raw samples at 24 kHz, as [`wav::read_named`] tells them apart.
 pub fn read_sound(path: &str) -> Result<Sound, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     wav::read_named(&bytes, path).map_err(|error| format!("{path}: {error}"))

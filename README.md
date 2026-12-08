@@ -128,9 +128,9 @@ two files.
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj
 mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf --audio talk.wav` writes down what
 the sound says, and with a prompt answers about it. WAV files of any rate
-are read, and raw 16-bit samples at 24 kHz from a `.pcm` file. `smallm serve`
-with `--mmproj` hears at `/v1/audio/transcriptions` and in the `input_audio`
-parts of chats.
+are read, and raw samples at 24 kHz: 16-bit ones from a `.pcm` file and
+floats from a `.f32` one. `smallm serve` with `--mmproj` hears at
+`/v1/audio/transcriptions` and in the `input_audio` parts of chats.
 
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and

@@ -115,13 +115,18 @@ pub fn read_raw(bytes: &[u8], encoding: Encoding, rate: u32, channels: u16) -> R
 }
 
 /// Reads the bytes of a sound file whose name is `name`: a WAV file, or raw
-/// 16-bit samples of one channel at [`RAW_RATE`] if the name ends in `.pcm`
-/// or `.raw`, as `smallm speak` writes them.
+/// samples of one channel at [`RAW_RATE`], 16-bit if the name ends in
+/// `.pcm` or `.raw`, as `smallm speak` writes them, and 32-bit floats if it
+/// ends in `.f32`.
 pub fn read_named(bytes: &[u8], name: &str) -> Result<Sound> {
     let name = name.to_ascii_lowercase();
-    match name.ends_with(".pcm") || name.ends_with(".raw") {
-        true => read_raw(bytes, Encoding::I16, RAW_RATE, 1),
-        false => read(bytes),
+    let ends = |ending: &str| name.ends_with(ending);
+    if ends(".pcm") || ends(".raw") {
+        read_raw(bytes, Encoding::I16, RAW_RATE, 1)
+    } else if ends(".f32") {
+        read_raw(bytes, Encoding::F32, RAW_RATE, 1)
+    } else {
+        read(bytes)
     }
 }
 
@@ -340,6 +345,8 @@ mod tests {
         assert_eq!((sound.rate, sound.samples.len()), (RAW_RATE, 2));
         let sound = read_named(&write(&speech, 16_000), "speech.wav").unwrap();
         assert_eq!((sound.rate, sound.samples.len()), (16_000, 2));
+        let floats: Vec<u8> = speech.iter().flat_map(|v: &f32| v.to_le_bytes()).collect();
+        assert_eq!(read_named(&floats, "speech.f32").unwrap().samples, speech);
         assert!(read_named(&pcm16(&speech), "speech.wav").is_err());
     }
 
