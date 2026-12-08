@@ -12,8 +12,18 @@ use crate::error::{Error, Result as EngineResult};
 use crate::generate::{self, Options, Overflow, ToolUse};
 use crate::grammar::Grammar;
 use crate::json::Json;
+use crate::media::Attachment;
+use crate::model::Prompt;
 use crate::sampler::Step;
 use crate::{Model, SamplerConfig};
+
+/// What stands for a file of media in the text of a message, where an
+/// `image_url` part was, until its rows are made: llama.cpp's marker of
+/// media.
+pub const MEDIA_MARK: &str = "<__media__>";
+
+/// The largest file of media a request may hold, decoded: 64 MiB.
+const MAX_FILE: usize = 64 << 20;
 
 /// Tokens kept free for the answer when a long chat is trimmed to fit.
 const ANSWER_RESERVE: usize = 256;
@@ -99,6 +109,11 @@ pub struct Job {
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
+    /// The files of the images that the messages hold, in order. A
+    /// [`MEDIA_MARK`] stands for each in the text.
+    pub files: Vec<Vec<u8>>,
+    /// The prompt with the rows of those files in it, once they are made.
+    pub media: Option<Prompt>,
 }
 
 impl Job {
@@ -155,6 +170,11 @@ impl Job {
         let tokenizer = model.tokenizer();
         self.options.overflow = overflow;
         self.options.keep = keep;
+        if !self.files.is_empty() {
+            return Err(Error::unsupported(
+                "images without the model's encoders (an mmproj file)",
+            ));
+        }
         let format = match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
             Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
@@ -179,6 +199,66 @@ impl Job {
             tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
         }
         Ok(tokens)
+    }
+
+    /// Like [`prompt`](Self::prompt), for a chat whose messages hold the
+    /// files of `attachments`: one for each [`MEDIA_MARK`], in order, as
+    /// an encoder made them of [`files`](Self::files).
+    pub fn prompt_with(
+        &mut self,
+        model: &Model,
+        format: Option<&Format>,
+        n_ctx: usize,
+        overflow: Overflow,
+        keep: Option<usize>,
+        attachments: &[Attachment],
+    ) -> EngineResult<Prompt> {
+        let tokenizer = model.tokenizer();
+        self.options.overflow = overflow;
+        self.options.keep = keep;
+        let Input::Chat(messages) = &mut self.input else {
+            return Err(Error::unsupported("media in a plain completion"));
+        };
+        let mut markers = attachments.iter().map(Attachment::marker);
+        for message in messages.iter_mut() {
+            let mut at = 0;
+            while let Some(found) = message.content[at..].find(MEDIA_MARK) {
+                let start = at + found;
+                let marker = markers
+                    .next()
+                    .ok_or_else(|| Error::invalid("more places for media than files"))?;
+                let end = start + MEDIA_MARK.len();
+                message.content.replace_range(start..end, marker);
+                at = start + marker.len();
+            }
+        }
+        if markers.next().is_some() {
+            return Err(Error::invalid("more files of media than places for them"));
+        }
+        let format = format.ok_or_else(|| Error::unsupported("chats with this model"))?;
+        let format = self.format(format.clone());
+        let Input::Chat(messages) = &self.input else {
+            unreachable!("plain completions are refused above")
+        };
+        let (mut prompt, _) = generate::chat_prompt_fitting(
+            tokenizer,
+            &format,
+            messages,
+            attachments,
+            n_ctx,
+            ANSWER_RESERVE,
+            overflow,
+        )?;
+        if keep.is_none() {
+            let tokens = prompt.tokens();
+            let opening =
+                generate::opening_places(tokenizer, &format, messages, attachments, tokens);
+            self.options.keep = Some(opening);
+        }
+        if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
+            prompt.push_tokens(&tokenizer.encode_parts(&[(&tools.begun, true)], false));
+        }
+        Ok(prompt)
     }
 
     /// The text of a chat's prompt.
@@ -218,13 +298,17 @@ impl Job {
         defaults: &SamplerConfig,
         seed: Option<u64>,
     ) -> Result<Job, String> {
+        let mut files = Vec::new();
         let input = match kind {
             Kind::Chat => {
                 let list = body
                     .get("messages")
                     .and_then(Json::as_array)
                     .ok_or("'messages' must be an array")?;
-                let messages = list.iter().map(message).collect::<Result<Vec<_>, _>>()?;
+                let mut messages = Vec::with_capacity(list.len());
+                for item in list {
+                    messages.push(message(item, &mut files)?);
+                }
                 if messages.is_empty() {
                     return Err("'messages' is empty".to_string());
                 }
@@ -372,6 +456,8 @@ impl Job {
             parallel_calls: body.get("parallel_tool_calls") != Some(&Json::Bool(false)),
             stream: flag("stream"),
             include_usage,
+            files,
+            media: None,
         })
     }
 }
@@ -500,8 +586,80 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
     Ok(level.or(enable.map(|_| Thinking::On)))
 }
 
-/// Reads one chat message. Content is a string, or a list of text parts.
-fn message(json: &Json) -> Result<Message, String> {
+/// The file of an `image_url` part: a data URL, `{"url": "data:image/...;
+/// base64,..."}` or the URL alone, or bare base64 as llama.cpp's server
+/// takes it. Images on the web or on the disk are not fetched, so a
+/// request cannot make the server read what it should not.
+fn image_file(part: &Json) -> Result<Vec<u8>, String> {
+    let url = match part.get("image_url") {
+        Some(Json::String(url)) => url.as_str(),
+        Some(image) => image.get("url").and_then(Json::as_str).unwrap_or_default(),
+        None => "",
+    };
+    if url.is_empty() {
+        return Err("an 'image_url' part has no 'url'".to_string());
+    }
+    let data = match url.split_once(':') {
+        Some(("data", rest)) => {
+            let (kind, data) = rest.split_once(',').ok_or("a data URL without data")?;
+            if !kind.starts_with("image/") || !kind.ends_with(";base64") {
+                return Err("an image's data URL is 'data:image/...;base64,...'".to_string());
+            }
+            data
+        }
+        Some((scheme, _)) if scheme.chars().all(|c| c.is_ascii_alphabetic()) => {
+            return Err(format!(
+                "images are not fetched from {scheme} URLs: send the image itself, as a \
+                 data URL"
+            ));
+        }
+        _ => url,
+    };
+    let bytes = from_base64(data).ok_or("an image's data is not base64")?;
+    match bytes.len() {
+        0 => Err("an image's data is empty".to_string()),
+        len if len > MAX_FILE => Err("an image is larger than 64 MiB".to_string()),
+        _ => Ok(bytes),
+    }
+}
+
+/// Decodes base64, with or without padding. URL-safe letters are taken
+/// too, and spaces and line ends are skipped. `None` for anything else.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let value = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count) = (0u32, 0);
+    let mut padded = false;
+    for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        if byte == b'=' {
+            padded = true;
+            continue;
+        }
+        // Nothing but padding comes after padding.
+        if padded {
+            return None;
+        }
+        bits = (bits << 6) | u32::from(value(byte)?);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Reads one chat message. Content is a string, or a list of text parts
+/// and `image_url` parts. The files of images go to `files`, and a
+/// [`MEDIA_MARK`] in the text stands for each.
+fn message(json: &Json, files: &mut Vec<Vec<u8>>) -> Result<Message, String> {
     let role = json
         .get("role")
         .and_then(Json::as_str)
@@ -515,6 +673,10 @@ fn message(json: &Json) -> Result<Message, String> {
                 match part.get("type").and_then(Json::as_str) {
                     Some("text") => {
                         text.push_str(part.get("text").and_then(Json::as_str).unwrap_or_default())
+                    }
+                    Some("image_url") => {
+                        files.push(image_file(part)?);
+                        text.push_str(MEDIA_MARK);
                     }
                     other => {
                         return Err(format!(
@@ -839,5 +1001,77 @@ mod tests {
         );
         assert!(job(r#"{"prompt":7}"#, Kind::Text).is_err());
         assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
+    }
+
+    /// A chat about one image, `AAEC` (the bytes 0, 1 and 2), before its text.
+    const ONE_IMAGE: &str = r#"{"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"AAEC"}},
+        {"type":"text","text":"w1 w2"}]}]}"#;
+
+    #[test]
+    fn images_are_read_from_messages() {
+        let body = r#"{"messages":[{"role":"user","content":[
+            {"type":"text","text":"Which? "},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw=="}},
+            {"type":"image_url","image_url":"AAEC"},
+            {"type":"text","text":" Say."}]}]}"#;
+        let job = job(body, Kind::Chat).unwrap();
+        assert_eq!(job.files, [vec![0x89, b'P', b'N', b'G'], vec![0, 1, 2]]);
+        let Input::Chat(messages) = &job.input else {
+            panic!("a chat")
+        };
+        assert_eq!(messages[0].content, "Which? <__media__><__media__> Say.");
+        // Images are sent, not fetched, and they are base64.
+        for bad in [
+            r#"{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"file:///a.png"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"data:text/plain;base64,AAEC"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"data:image/png,AAEC"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"*$%"}}"#,
+            r#"{"type":"image_url","image_url":{"url":""}}"#,
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":[{bad}]}}]}}"#);
+            assert!(super::tests::job(&body, Kind::Chat).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn base64_is_read_with_or_without_padding() {
+        assert_eq!(from_base64("aGk=").unwrap(), b"hi");
+        assert_eq!(from_base64("aGk").unwrap(), b"hi");
+        assert_eq!(from_base64("aG\nk=").unwrap(), b"hi");
+        assert_eq!(from_base64("_-8=").unwrap(), [0xFF, 0xEF]);
+        assert!(from_base64("a?").is_none());
+        assert!(from_base64("aG=k").is_none());
+    }
+
+    #[test]
+    fn media_marks_become_the_markers_of_attachments() {
+        use crate::chat::Template;
+        use crate::media::{Attachment, Piece};
+        use crate::model::{Layout, Media};
+        let tiny = crate::testing::TinyModel::new("llama", crate::tensor::TensorType::F32);
+        let model = Model::from_bytes(tiny.build()).unwrap();
+        let format = Format::built_in(Template::ChatMl, None);
+        let width = model.config().n_embd;
+        let media = Media::new(vec![0.5; 2 * width], width, Layout::Line, 3).unwrap();
+        let attachment = Attachment::new(vec![Piece::Media(Arc::new(media))]);
+        let overflow = Overflow::default();
+        let prompt = |attachments: &[Attachment]| {
+            let mut job = job(ONE_IMAGE, Kind::Chat).unwrap();
+            job.prompt_with(&model, Some(&format), 64, overflow, None, attachments)
+        };
+        let made = prompt(std::slice::from_ref(&attachment)).unwrap();
+        assert_eq!(made.media().len(), 1);
+        assert!(made.is_whole());
+        // A file too many, or too few, is refused.
+        assert!(prompt(&[attachment.clone(), attachment]).is_err());
+        assert!(prompt(&[]).is_err());
+        // Without the encoders, a job with images has no prompt.
+        let mut job = job(ONE_IMAGE, Kind::Chat).unwrap();
+        assert!(
+            job.prompt(&model, Some(&format), 64, overflow, None)
+                .is_err()
+        );
     }
 }

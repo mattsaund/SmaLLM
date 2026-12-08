@@ -19,6 +19,11 @@
 //! contexts, and the others wait. Contexts are kept between
 //! requests, so a chat that grows by one message only pays for the new
 //! message. See `pool.rs`.
+//!
+//! A chat's messages may hold images, as `image_url` parts with data URLs,
+//! when the model has an encoder of images (`--mmproj`). Their rows are
+//! made before the prompt is read, and stand in it as tokens do, so a chat
+//! about an image does not read the image again.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,7 +34,8 @@ use smallm::chat::Format;
 use smallm::decide::Decider;
 use smallm::generate::{self, Choice, Finish, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
-use smallm::model::{Embedder, Pooling, normalize};
+use smallm::media::{Attachment, Projector};
+use smallm::model::{Embedder, Pooling, Prompt, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
@@ -59,6 +65,8 @@ pub struct Server {
     pub embedder: Option<Mutex<Embedder>>,
     /// What runs a decision model.
     decider: Option<Mutex<Decider>>,
+    /// The encoder that the model sees images through, if it has one.
+    pub seeing: Option<Projector>,
     /// The model any of them runs.
     pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
@@ -99,6 +107,7 @@ impl Server {
             pool: Some(pool),
             embedder: None,
             decider: None,
+            seeing: None,
             template,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -179,6 +188,7 @@ impl Server {
             pool: None,
             embedder: None,
             decider: None,
+            seeing: None,
             template: None,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -460,9 +470,17 @@ impl Server {
         if job.is_chat() && format.is_none() {
             return Err("this model has no chat format. Use /v1/completions.".to_string());
         }
-        let tokens = job
-            .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
-            .map_err(|error| error.to_string())?;
+        let tokens = match job.files.is_empty() {
+            true => job
+                .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
+                .map_err(|error| error.to_string())?,
+            false => {
+                let prompt = self.prompt_with_images(job, format, pool.n_ctx())?;
+                let tokens = prompt.tokens().to_vec();
+                job.media = Some(prompt);
+                tokens
+            }
+        };
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {
             job.options.max_tokens = LONGEST * pool.n_ctx();
@@ -478,6 +496,33 @@ impl Server {
             return Err("the prompt does not fit in the context window".to_string());
         }
         Ok((pool, tokens))
+    }
+
+    /// The prompt of a chat whose messages hold images: the files of the
+    /// request, decoded, and what the encoder makes of each.
+    fn prompt_with_images(
+        &self,
+        job: &mut Job,
+        format: Option<&Format>,
+        n_ctx: usize,
+    ) -> Result<Prompt, String> {
+        let projector = self.seeing.as_ref().ok_or(
+            "this model reads no images. Serve it with its encoder of images, an mmproj file \
+             (--mmproj)",
+        )?;
+        let mut attachments: Vec<Attachment> = Vec::with_capacity(job.files.len());
+        for (index, file) in job.files.iter().enumerate() {
+            let number = index + 1;
+            let image = smallm::image::decode(file)
+                .map_err(|error| format!("image {number} could not be read: {error}"))?;
+            let attachment = projector
+                .attach_image(&image)
+                .map_err(|error| format!("image {number}: {error}"))?;
+            attachments.push(attachment);
+        }
+        let (overflow, keep) = (self.overflow, self.keep);
+        job.prompt_with(&self.model, format, n_ctx, overflow, keep, &attachments)
+            .map_err(|error| error.to_string())
     }
 
     /// A name for an answer that no other has had.
@@ -587,8 +632,11 @@ impl Server {
         }
 
         // Answers beyond the first go on from what it has read of the
-        // prompt, in contexts that are free, and at the same time.
-        let others = match others(pool, &mut session, &tokens, job.count) {
+        // prompt, in contexts that are free, and at the same time. Those
+        // to a prompt with images follow each other in one context, which
+        // reads the images once.
+        let count = if job.media.is_some() { 1 } else { job.count };
+        let others = match others(pool, &mut session, &tokens, count) {
             Ok(others) => others,
             Err(error) => return send_error(out, 400, &error.to_string()),
         };
@@ -743,7 +791,10 @@ pub(super) fn run(
     on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> smallm::Result<Stats> {
     if !job.prompt_only {
-        return generate::run_tokens_with(session, tokens, options, on_piece);
+        return match &job.media {
+            Some(prompt) => generate::run_prompt_with(session, prompt, options, on_piece),
+            None => generate::run_tokens_with(session, tokens, options, on_piece),
+        };
     }
     Ok(Stats {
         prompt_tokens: tokens.len(),

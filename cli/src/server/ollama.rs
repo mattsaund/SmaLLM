@@ -12,6 +12,8 @@
 //!
 //! Requests are rewritten in the form of OpenAI's API. Answers are lines of
 //! JSON, one for each piece, unless the request asks for a single one.
+//! Images, which Ollama sends as base64 beside a message's text, become
+//! `image_url` parts before the text.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -338,6 +340,7 @@ fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
     let message = |role: &str, content: &Json| {
         Json::object([("role", Json::string(role)), ("content", content.clone())])
     };
+    let images = body.get("images").and_then(Json::as_array).unwrap_or(&[]);
     match (kind, body.get("prompt")) {
         (Kind::Chat, _) => {
             let given = body.get("messages").and_then(Json::as_array);
@@ -345,19 +348,17 @@ fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
             let messages = given.iter().map(translate_message);
             set("messages", Json::Array(messages.collect::<Result<_, _>>()?));
         }
+        (Kind::Text, Some(_)) if raw && !images.is_empty() => {
+            return Err("images go with a question, not a raw prompt".to_string());
+        }
         (Kind::Text, Some(prompt @ Json::String(_))) if raw => set("prompt", prompt.clone()),
         (Kind::Text, Some(prompt @ Json::String(_))) => {
             let system = body.get("system").map(|system| message("system", system));
-            let messages = system.into_iter().chain([message("user", prompt)]);
+            let content = with_images(prompt, images)?;
+            let messages = system.into_iter().chain([message("user", &content)]);
             set("messages", Json::Array(messages.collect()));
         }
         _ => return Err("'prompt' must be a string".to_string()),
-    }
-    if body
-        .get("images")
-        .is_some_and(|images| images.as_array().is_some_and(|list| !list.is_empty()))
-    {
-        return Err("images are not supported".to_string());
     }
     for name in ["tools", "stream"] {
         if let Some(value) = body.get(name) {
@@ -394,25 +395,50 @@ fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
     Ok(Json::Object(members))
 }
 
-/// A message of Ollama's form in OpenAI's. They differ in the calls' shape
-/// and a few names.
+/// A message of Ollama's form in OpenAI's. They differ in the calls' shape,
+/// a few names, and where images are.
 fn translate_message(message: &Json) -> Result<Json, String> {
     let Json::Object(given) = message else {
         return Err("a message is an object".to_string());
     };
+    let images = message
+        .get("images")
+        .and_then(Json::as_array)
+        .unwrap_or(&[]);
     let mut members: Members = Vec::new();
     for (name, value) in given {
         let (name, value) = match name.as_str() {
             "thinking" => ("reasoning_content", value.clone()),
             "tool_name" => ("name", value.clone()),
-            "images" if value.as_array().is_some_and(|list| !list.is_empty()) => {
-                return Err("images are not supported".to_string());
-            }
+            "content" => ("content", with_images(value, images)?),
+            "images" => continue,
             same => (same, value.clone()),
         };
         members.push((name.to_string(), value));
     }
     Ok(Json::Object(members))
+}
+
+/// The content of a message with `images`, Ollama's base64 strings, as
+/// OpenAI's parts: the images first, then the text. The text alone when
+/// there are none.
+fn with_images(text: &Json, images: &[Json]) -> Result<Json, String> {
+    if images.is_empty() {
+        return Ok(text.clone());
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    for image in images {
+        let data = image.as_str().ok_or("'images' must be base64 strings")?;
+        let url = Json::object([("url", Json::string(data))]);
+        let part = [("type", Json::string("image_url")), ("image_url", url)];
+        parts.push(Json::object(part));
+    }
+    let text = text.as_str().unwrap_or_default();
+    parts.push(Json::object([
+        ("type", Json::string("text")),
+        ("text", Json::string(text)),
+    ]));
+    Ok(Json::Array(parts))
 }
 
 #[cfg(test)]
@@ -465,12 +491,28 @@ mod tests {
             translated(r#"{"prompt": "Once"}"#, Kind::Text, true).unwrap(),
             r#"{"prompt":"Once"}"#
         );
-        for bad in [
-            r#"{"prompt": "x", "images": ["abc"]}"#,
-            r#"{"system": "x"}"#,
-        ] {
+        for bad in [r#"{"prompt": "x", "images": [7]}"#, r#"{"system": "x"}"#] {
             assert!(translated(bad, Kind::Text, false).is_err(), "{bad}");
         }
         assert!(translated(r#"{"prompt": "x"}"#, Kind::Chat, false).is_err());
+        let raw = r#"{"prompt": "x", "images": ["AAEC"]}"#;
+        assert!(translated(raw, Kind::Text, true).is_err());
+    }
+
+    #[test]
+    fn images_become_parts_before_the_text() {
+        let image = r#"{"type":"image_url","image_url":{"url":"AAEC"}}"#;
+        let chat = r#"{"messages": [{"role": "user", "content": "What?", "images": ["AAEC"]}]}"#;
+        let expected = format!(
+            r#"{{"messages":[{{"role":"user","content":[{image},{{"type":"text","text":"What?"}}]}}]}}"#
+        );
+        assert_eq!(translated(chat, Kind::Chat, false).unwrap(), expected);
+        let prompt = r#"{"prompt": "What?", "images": ["AAEC"]}"#;
+        assert_eq!(translated(prompt, Kind::Text, false).unwrap(), expected);
+        // The request that comes of it has the image's file in it.
+        let body = Json::parse(&expected).unwrap();
+        let defaults = smallm::SamplerConfig::default();
+        let job = Job::from_json(&body, Kind::Chat, &defaults, None).unwrap();
+        assert_eq!(job.files, [vec![0, 1, 2]]);
     }
 }
