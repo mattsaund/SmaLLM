@@ -50,16 +50,30 @@ const EXTENSIBLE: u16 = 0xFFFE;
 /// Rates outside this are taken for a damaged file.
 const RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
 
+/// The rate of raw samples in a file, as `smallm speak` writes them and as
+/// OpenAI's `pcm16` is: 24 kHz.
+pub const RAW_RATE: u32 = 24_000;
+
 /// Reads a WAV file of 8, 16, 24 or 32-bit integers or 32 or 64-bit floats.
 /// Several channels are mixed into one, as their average.
 pub fn read(bytes: &[u8]) -> Result<Sound> {
     let bad = |what: &str| Error::invalid(format!("not a WAV file this can read: {what}"));
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(bad("it does not start with RIFF and WAVE"));
+        // Compressed sounds are common, and need a decoder this has not.
+        let compressed = match bytes {
+            [b'I', b'D', b'3', ..] | [0xFF, 0xE0..=0xFF, ..] => Some("MP3"),
+            [b'f', b'L', b'a', b'C', ..] => Some("FLAC"),
+            [b'O', b'g', b'g', b'S', ..] => Some("Ogg"),
+            _ => None,
+        };
+        return Err(match compressed {
+            Some(name) => Error::unsupported(format!("{name} sounds: convert them to WAV")),
+            None => bad("it does not start with RIFF and WAVE"),
+        });
     }
     let mut format = None;
-    let mut at = 12;
-    while let Some(head) = bytes.get(at..at + 8) {
+    let mut at: usize = 12;
+    while let Some(head) = at.checked_add(8).and_then(|end| bytes.get(at..end)) {
         let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
         let start = at + 8;
         let end = start.saturating_add(size).min(bytes.len());
@@ -98,6 +112,17 @@ pub fn read_raw(bytes: &[u8], encoding: Encoding, rate: u32, channels: u16) -> R
         .check()
         .ok_or_else(|| Error::invalid("a rate or channel count out of range"))?;
     format.decode(bytes)
+}
+
+/// Reads the bytes of a sound file whose name is `name`: a WAV file, or raw
+/// 16-bit samples of one channel at [`RAW_RATE`] if the name ends in `.pcm`
+/// or `.raw`, as `smallm speak` writes them.
+pub fn read_named(bytes: &[u8], name: &str) -> Result<Sound> {
+    let name = name.to_ascii_lowercase();
+    match name.ends_with(".pcm") || name.ends_with(".raw") {
+        true => read_raw(bytes, Encoding::I16, RAW_RATE, 1),
+        false => read(bytes),
+    }
 }
 
 /// What `fmt ` says.
@@ -309,6 +334,13 @@ mod tests {
             read_raw(&raw, Encoding::F32, 16_000, 1).unwrap().samples,
             [0.5]
         );
+        // Files are told apart by their names: raw samples at 24 kHz, or WAV.
+        let speech = [0.5, -0.25];
+        let sound = read_named(&pcm16(&speech), "speech.PCM").unwrap();
+        assert_eq!((sound.rate, sound.samples.len()), (RAW_RATE, 2));
+        let sound = read_named(&write(&speech, 16_000), "speech.wav").unwrap();
+        assert_eq!((sound.rate, sound.samples.len()), (16_000, 2));
+        assert!(read_named(&pcm16(&speech), "speech.wav").is_err());
     }
 
     #[test]
@@ -328,6 +360,15 @@ mod tests {
         }
         assert!(read_raw(&[1], Encoding::I16, 16_000, 1).is_err());
         assert!(read_raw(&[0; 4], Encoding::I16, 0, 1).is_err());
+        // Compressed sounds are named in the error.
+        for (start, name) in [
+            (&b"ID3\x04"[..], "MP3"),
+            (b"\xFF\xFB\x90", "MP3"),
+            (b"fLaC", "FLAC"),
+        ] {
+            let error = read(start).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
         // Every cut and every changed byte.
         for end in 0..good.len() {
             let _ = read(&good[..end]);
