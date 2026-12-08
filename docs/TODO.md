@@ -32,8 +32,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Mixtures of experts on Vulkan (gpt-oss, Mixtral, Qwen3-MoE, Granite MoE, OLMoE, LFM2-MoE, Llama 4 and the
       others whose experts are chosen by a softmax, a sigmoid or a softplus).
 - [x] Mixtures of experts on Metal.
-- [ ] The rarer kinds of experts on GPUs: experts chosen in groups or by their scores (DeepSeek V3), routers that pass a
-      state on or read the block's input, experts in a latent space, and a second mixture.
+- [x] Experts chosen in groups (DeepSeek V3) or by their scores (Kolibri) on Vulkan.
+- [ ] The same on Metal (`Feature::Routing`), and the rarer kinds of experts on GPUs: routers that pass a state on or
+      read the block's input, experts in a latent space, and a second mixture (GroveMoE).
 - [x] Gemma 4 and Gemma 3n on Vulkan: inputs per layer, scales of blocks, heads of 512, several residual streams and
       sparse gates.
 - [ ] Gemma 4 and Gemma 3n on Metal (`Feature::Gemma` in `src/gpu/mod.rs` names the shaders). Gemma 4 with experts as

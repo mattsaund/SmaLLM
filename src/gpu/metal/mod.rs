@@ -546,10 +546,11 @@ impl Metal {
 impl Backend for Metal {
     fn has(feature: Feature) -> bool {
         // Not yet. The kernels of Gemma's blocks are named in `source`
-        // without a body, and the attention shaders here read the end of a
-        // row only where every row attends both ways.
+        // without a body, the attention shaders here read the end of a row
+        // only where every row attends both ways, and `choose.metal` knows
+        // no groups and chooses by the weights.
         match feature {
-            Feature::Gemma | Feature::Embeddings => false,
+            Feature::Gemma | Feature::Embeddings | Feature::Routing => false,
         }
     }
 

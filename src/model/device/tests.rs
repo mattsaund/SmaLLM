@@ -98,6 +98,8 @@ fn models() -> Vec<(String, Tiny)> {
         "olmoe",
         "gpt-oss",
         "lfm2moe",
+        "deepseek",
+        "kolibri1",
         "bitnet",
         "qwen35",
         "qwen35moe",
@@ -167,6 +169,22 @@ fn models() -> Vec<(String, Tiny)> {
                 Tiny::Model(Box::new(heads)),
             ));
         }
+    }
+    // DeepSeek V3's choice of experts: sigmoid scores with a bias, from the
+    // two best of four groups, with normalized and scaled weights. Around
+    // attention of the usual kind, since latent attention has no shaders.
+    for ty in [TensorType::F32, TensorType::Q8_0] {
+        let mut grouped = TinyModel::new("deepseek", ty);
+        grouped.gating = 2;
+        grouped.choice_bias = true;
+        grouped.expert_groups = 4;
+        grouped.groups_used = 2;
+        grouped.expert_norm = Some(true);
+        grouped.expert_scale = 2.5;
+        models.push((
+            format!("deepseek in groups {ty:?}"),
+            Tiny::Model(Box::new(grouped)),
+        ));
     }
     // Falcon Mamba: Mamba 1 blocks whose time steps, B and C have norms
     // without gains.

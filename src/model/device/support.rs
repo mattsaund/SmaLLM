@@ -24,6 +24,9 @@ use crate::model::weights::{
 const MOST_EXPERTS: usize = 1024;
 const MOST_USED: usize = 16;
 
+/// The most groups that experts are chosen from (`choose.comp`).
+const MOST_GROUPS: usize = 64;
+
 /// The widest heads of attention.
 const MOST_HEAD_DIM: usize = 512;
 
@@ -325,7 +328,7 @@ pub fn layer_lacks(
     }
     match ffn {
         FeedForward::Dense(dense) => dense_lacks(dense),
-        FeedForward::Experts(experts) => experts_lack(config, experts, spec),
+        FeedForward::Experts(experts) => experts_lack(config, experts, spec, has),
         FeedForward::None => None,
         FeedForward::ChannelMix(_) => Some("RWKV"),
     }
@@ -351,8 +354,14 @@ fn dense_lacks(dense: &Dense) -> Option<&'static str> {
 /// choose experts by a softmax, a sigmoid or a softplus of the scores, with
 /// a choice bias, weights that are normalized or scaled or multiply what the
 /// experts read, a network that every row goes through, and biases of each
-/// expert's projections.
-fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'static str> {
+/// expert's projections. Vulkan's also choose them by the scores as they
+/// come, and from the best groups only.
+fn experts_lack(
+    config: &Config,
+    w: &Experts,
+    spec: &LayerSpec,
+    has: &dyn Fn(Feature) -> bool,
+) -> Option<&'static str> {
     let Some(routing) = config.routing else {
         return Some("experts without a router");
     };
@@ -365,7 +374,7 @@ fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'stat
         scale: _,
         weigh_inputs: _,
         groups,
-        groups_used: _,
+        groups_used,
         by_scores,
         early,
         normed,
@@ -399,8 +408,15 @@ fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'stat
             "a second mixture of experts",
         ),
         (scales.iter().any(Option::is_some), "scales of experts"),
-        (groups > 1, "experts chosen in groups"),
-        (by_scores, "experts chosen by their scores"),
+        ((groups > 1 || by_scores) && !has(Feature::Routing), NOT_YET),
+        (
+            groups > 1
+                && (groups > MOST_GROUPS
+                    || w.count() != routing.count
+                    || w.count() % groups != 0
+                    || groups_used > groups),
+            "experts chosen in groups of this kind",
+        ),
         (early, "routers that read the block's input"),
         (normed, "routers with a norm of their own"),
         (config.parallel, "experts beside attention"),

@@ -10,6 +10,11 @@
 // are softmaxed, normalized or scaled as the model says. Of equal scores,
 // the expert with the lower number wins, as on the CPU.
 //
+// Experts may be chosen by the scores as they come instead of by the weights
+// (GroveMoE, Kolibri), and only from the best few of the groups they are
+// split into (DeepSeek V3). A group is rated by the sum of its two best
+// experts, as llama.cpp does.
+//
 // A token waits for this step, so it is kept short: each invocation keeps
 // the experts whose number is its own modulo the subgroup's size, and every
 // sum and maximum is the subgroup's, without a barrier.
@@ -20,12 +25,15 @@ layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint GATING = 0;
 // 1: the weights are divided by their sum. 2: there is a choice bias. 4: the
 // router read rows that are still to be scaled by their norm, which multiplies
-// the scores.
+// the scores. 8: experts are chosen from the best groups only. 16: they are
+// chosen by the scores, not by the weights.
 layout(constant_id = 2) const uint FLAGS = 0;
 
-// The most experts a layer has, and the most that a row goes through.
+// The most experts a layer has, the most that a row goes through, and the
+// most groups they are split into.
 const uint MOST = 1024;
 const uint MOST_USED = 16;
+const uint MOST_GROUPS = 64;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer WordsOut {
     uint at[];
@@ -45,12 +53,82 @@ layout(push_constant, scalar) uniform Push {
     // Added to the sum of the weights, or zero for a floor under it.
     float sum_eps;
     float scale;
+    // Groups the experts are split into, and how many of them a row's
+    // experts may come from. Only read with 8.
+    uint groups;
+    uint groups_used;
 };
 
 // Each expert's weight, and what it is chosen by. An invocation only reads
 // and writes its own experts', until all of them are written.
 shared float weighed[MOST];
 shared float keys[MOST];
+// What each group is rated by, and whether it was let in. Group `g` is the
+// invocation's whose number is `g` modulo the subgroup's size, which alone
+// reads and writes them.
+shared float ratings[MOST_GROUPS];
+shared bool let_in[MOST_GROUPS];
+
+// Takes the experts outside the best groups out of the running, after their
+// keys are written. Every invocation calls it.
+void keep_best_groups(uint lane, uint size) {
+    uint members = count / groups;
+    // A group's experts are not all the invocation's own.
+    memoryBarrierShared();
+    barrier();
+    for (uint g = 0; g < groups; g++) {
+        // The two best keys of the group: an invocation's own, then all.
+        float best = -1.0 / 0.0;
+        float second = -1.0 / 0.0;
+        for (uint e = g * members + lane; e < (g + 1) * members; e += size) {
+            float key = keys[e];
+            if (key > best) {
+                second = best;
+                best = key;
+            } else if (key > second) {
+                second = key;
+            }
+        }
+        // The second best of all is the best of what is left without one
+        // invocation's best.
+        float most = subgroupMax(best);
+        uint holder = subgroupMin(best == most ? lane : size);
+        float next = subgroupMax(lane == holder ? second : best);
+        if (g % size == lane) {
+            ratings[g] = members > 1 ? most + next : most;
+            let_in[g] = false;
+        }
+    }
+    // The best groups, one at a time. Of equal ratings, the lower group wins.
+    for (uint j = 0; j < groups_used; j++) {
+        float best = -1.0 / 0.0;
+        uint which = MOST_GROUPS;
+        for (uint g = lane; g < groups; g += size) {
+            if (!let_in[g] && ratings[g] > best) {
+                best = ratings[g];
+                which = g;
+            }
+        }
+        float most = subgroupMax(best);
+        uint group = subgroupMin(which < MOST_GROUPS && best == most ? which : MOST_GROUPS);
+        if (group < MOST_GROUPS && group % size == lane) {
+            let_in[group] = true;
+        }
+    }
+    // Every invocation learns which groups were let in, as bits.
+    uvec2 bits = uvec2(0);
+    for (uint g = 0; g < groups; g++) {
+        if (subgroupMax(g % size == lane && let_in[g] ? 1u : 0u) != 0) {
+            bits[g / 32] |= 1u << (g % 32);
+        }
+    }
+    for (uint e = lane; e < count; e += size) {
+        uint group = e / members;
+        if ((bits[group / 32] & (1u << (group % 32))) == 0) {
+            keys[e] = -1.0 / 0.0;
+        }
+    }
+}
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -62,6 +140,10 @@ void main() {
         float score = scores.at[row * stride + e] * norm;
         weighed[e] = score;
         top = max(top, score);
+        // Chosen by the scores as they come.
+        if ((FLAGS & 16) != 0) {
+            keys[e] = score + ((FLAGS & 2) != 0 ? bias.at[e] : 0.0);
+        }
     }
     if (GATING == 0) {
         top = subgroupMax(top);
@@ -86,8 +168,13 @@ void main() {
             weighed[e] = sqrt(softplus);
         }
     }
-    for (uint e = lane; e < count; e += size) {
-        keys[e] = weighed[e] + ((FLAGS & 2) != 0 ? bias.at[e] : 0.0);
+    if ((FLAGS & 16) == 0) {
+        for (uint e = lane; e < count; e += size) {
+            keys[e] = weighed[e] + ((FLAGS & 2) != 0 ? bias.at[e] : 0.0);
+        }
+    }
+    if ((FLAGS & 8) != 0) {
+        keep_best_groups(lane, size);
     }
 
     // The best key that is left, then the lowest expert that has it. Each

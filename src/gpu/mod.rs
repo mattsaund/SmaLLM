@@ -101,6 +101,10 @@ pub(crate) enum Feature {
     /// far each row sees from the end that the CPU writes for it, so that
     /// the rows of an image may see each other both ways.
     Embeddings,
+    /// Experts chosen by the router's scores as they come, and from the best
+    /// of the groups they are split into (DeepSeek V3): flags 8 and 16 of
+    /// `Choose`.
+    Routing,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

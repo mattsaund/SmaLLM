@@ -2232,9 +2232,12 @@ impl Recorder<'_> {
         let mut constants = [0; CONSTANTS];
         constants[0] = self.subgroup;
         constants[1] = gating_code(routing.gating);
+        let grouped = routing.groups > 1;
         constants[2] = u32::from(routing.normalize)
             | if bias.is_some() { 2 } else { 0 }
-            | if norms.is_some() { 4 } else { 0 };
+            | if norms.is_some() { 4 } else { 0 }
+            | if grouped { 8 } else { 0 }
+            | if routing.by_scores { 16 } else { 0 };
         self.program.dispatch(Dispatch {
             kernel: Kernel::Choose,
             constants,
@@ -2248,7 +2251,9 @@ impl Recorder<'_> {
                 .u32(w.used)
                 .u32(stride)
                 .f32(routing.sum_eps)
-                .f32(routing.scale),
+                .f32(routing.scale)
+                .u32(routing.groups)
+                .u32(routing.groups_used),
             groups: Groups([count as u32, 1, 1]),
             reads: [Some(scores), norms].into_iter().flatten().collect(),
             writes: vec![ids, weights],

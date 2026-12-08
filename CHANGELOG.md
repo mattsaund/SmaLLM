@@ -16,6 +16,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   of tokens, from `eval_embeddings` and from images and sounds, also where
   the GPU makes the embeddings of tokens. The rows of an image that attend
   to each other both ways (Gemma 3) do so on the GPU too, in one batch.
+- **Experts chosen in groups or by their scores run on Vulkan GPUs**: the
+  routing of DeepSeek V3 and its kind, and Kolibri's.
 - Metal keeps all of this on the CPU until its shaders are written and tried
   on a Mac. Each GPU backend now says what it has, and the planner asks it.
 
