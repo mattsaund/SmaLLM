@@ -70,6 +70,13 @@ impl LogMel {
         self.bands
     }
 
+    /// How many chunks of 30 seconds [`chunks`](Self::chunks) makes of a
+    /// sound of `samples` samples: as many as its frames fill, and one at
+    /// least.
+    pub fn chunk_count(samples: usize) -> usize {
+        (samples.max(FRAME / 2 + 1) - 1) / HOP / CHUNK_FRAMES + 1
+    }
+
     /// The spectrogram of `samples`, at 16 kHz, in chunks of 30 seconds. A
     /// chunk holds a row of 3,000 frames for each band, band after band,
     /// as the encoder's first convolution reads them.
@@ -94,7 +101,7 @@ impl LogMel {
         let frames = (n + SILENCE) / HOP + 1;
         // Frames past this one read only silence.
         let sounding = ((n + FRAME / 2) / HOP + 1).min(frames);
-        let chunks = (n - 1) / HOP / CHUNK_FRAMES + 1;
+        let chunks = LogMel::chunk_count(n);
         let needed = (chunks * CHUNK_FRAMES).max(sounding);
 
         // llama.cpp's natural log times the log of e, in single precision.
@@ -283,6 +290,7 @@ mod tests {
             let sound = vec![0.25; samples];
             let made = mel.chunks(&sound);
             assert_eq!(made.len(), chunks, "{samples}");
+            assert_eq!(LogMel::chunk_count(samples), chunks, "{samples}");
             assert!(made.iter().all(|chunk| chunk.len() == 80 * CHUNK_FRAMES));
             assert!(made.iter().flatten().all(|value| value.is_finite()));
         }

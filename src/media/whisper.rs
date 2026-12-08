@@ -90,6 +90,9 @@ impl Projector {
     /// expects around them. The sound is resampled to 16 kHz first.
     pub fn hear(&self, sound: &Sound) -> Result<Vec<Piece>> {
         let encoder = Encoder::bind(self)?;
+        if sound.rate == 0 {
+            return Err(Error::invalid("the sound has no rate"));
+        }
         let resampled;
         let samples = match sound.rate {
             SAMPLE_RATE => &sound.samples,
@@ -121,33 +124,81 @@ impl Projector {
         }
         Ok(pieces)
     }
+
+    /// How many rows of media [`hear`](Self::hear) makes of `sound`,
+    /// without making them, so that a sound too long for a context is
+    /// refused before the work.
+    pub fn heard_rows(&self, sound: &Sound) -> Result<usize> {
+        let (projection, stack) = projection(self)?;
+        if sound.rate == 0 {
+            return Err(Error::invalid("the sound has no rate"));
+        }
+        // As many samples as the resampled sound has.
+        let rate = SAMPLE_RATE as u64;
+        let samples = (sound.samples.len() as u64 * rate).div_ceil(sound.rate as u64);
+        let chunks = LogMel::chunk_count(samples.min(usize::MAX as u64) as usize);
+        Ok(chunks.saturating_mul(projection.rows(stack)))
+    }
+}
+
+impl Projection {
+    /// The rows it makes of a chunk of 30 seconds when it stacks `stack`
+    /// rows into one: the second convolution leaves 1,500, Qwen2-Audio and
+    /// Voxtral average pairs of them, and a stack cut short is left out.
+    fn rows(self, stack: usize) -> usize {
+        let rows = CHUNK_FRAMES / 2;
+        let rows = match self {
+            Projection::Ultravox => rows,
+            Projection::Qwen2Audio | Projection::Voxtral => rows / 2,
+        };
+        rows / stack.max(1)
+    }
+}
+
+/// The projector after the encoder of sounds of `projector`'s file, and how
+/// many rows it stacks into one.
+fn projection(projector: &Projector) -> Result<(Projection, usize)> {
+    let settings = projector
+        .settings(Kind::Sound)
+        .ok_or_else(|| Error::invalid("this file has no encoder of sounds"))?;
+    let projection = match settings.projector.as_str() {
+        "ultravox" => Projection::Ultravox,
+        // Qwen2.5-Omni's sounds take Qwen2-Audio's encoder, as in llama.cpp.
+        "qwen2a" | "qwen2.5o" => Projection::Qwen2Audio,
+        "voxtral" => Projection::Voxtral,
+        other => {
+            return Err(Error::unsupported(format!(
+                "the encoder of sounds of the '{other}' projector"
+            )));
+        }
+    };
+    let key = "clip.audio.projector.stack_factor";
+    let stack = match projection {
+        Projection::Qwen2Audio => 1,
+        _ => projector
+            .gguf()
+            .get_usize(key)
+            .filter(|stack| (1..=64).contains(stack))
+            .ok_or_else(|| Error::format(format!("missing or invalid metadata: {key}")))?,
+    };
+    Ok((projection, stack))
 }
 
 impl Encoder {
     /// Binds the encoder of sounds of `projector`'s file.
     fn bind(projector: &Projector) -> Result<Encoder> {
+        let (projection, stack) = projection(projector)?;
         let settings = projector
             .settings(Kind::Sound)
             .ok_or_else(|| Error::invalid("this file has no encoder of sounds"))?;
-        let projection = match settings.projector.as_str() {
-            "ultravox" => Projection::Ultravox,
-            "qwen2a" => Projection::Qwen2Audio,
-            "voxtral" => Projection::Voxtral,
-            other => {
-                return Err(Error::unsupported(format!(
-                    "the encoder of sounds of the '{other}' projector"
-                )));
-            }
-        };
         let file = projector.gguf();
         let wrong = |key: &str| Error::format(format!("missing or invalid metadata: {key}"));
-        let count = |key: &str| {
-            let value = file
-                .get_usize(key)
-                .filter(|value| (1..=4096).contains(value));
-            value.ok_or_else(|| wrong(key))
-        };
-        let bands = count("clip.audio.num_mel_bins")?;
+        // As llama.cpp, at most 256 bands.
+        let key = "clip.audio.num_mel_bins";
+        let bands = file
+            .get_usize(key)
+            .filter(|bands| (1..=256).contains(bands));
+        let bands = bands.ok_or_else(|| wrong(key))?;
         let (d, ff, heads) = (settings.width, settings.n_ff, settings.heads);
         if d % heads != 0 {
             return Err(wrong("clip.audio.attention.head_count"));
@@ -174,10 +225,6 @@ impl Encoder {
                 up: projector.linear(&name("ffn_up"), ff, d)?,
                 down: projector.linear(&name("ffn_down"), d, ff)?,
             })
-        };
-        let stack = match projection {
-            Projection::Qwen2Audio => 1,
-            _ => count("clip.audio.projector.stack_factor")?,
         };
         let (mut norms, mut maps) = (Vec::new(), Vec::new());
         match projection {
@@ -644,7 +691,7 @@ mod tests {
                 tensor("mm.a.norm_mid.weight", &[HIDDEN], 1.0);
                 tensor("mm.a.mlp.2.weight", &[HIDDEN, OUT], 0.0);
             }
-            "qwen2a" => {
+            "qwen2a" | "qwen2.5o" => {
                 tensor("mm.a.fc.weight", &[D, OUT], 0.0);
                 tensor("mm.a.fc.bias", &[OUT], 0.0);
             }
@@ -810,7 +857,7 @@ mod tests {
                         &rms(values, "mm.a.norm_mid.weight", &gated),
                     )
                 }
-                "qwen2a" => apply(values, "mm.a.fc", row),
+                "qwen2a" | "qwen2.5o" => apply(values, "mm.a.fc", row),
                 _ => {
                     let h = apply(values, "mm.a.mlp.1", row);
                     let h: Vec<f64> = h.into_iter().map(gelu).collect();
@@ -827,6 +874,7 @@ mod tests {
         for (kind, stack, rows) in [
             ("ultravox", 8, 187),
             ("qwen2a", 1, 750),
+            ("qwen2.5o", 1, 750),
             ("voxtral", 4, 187),
         ] {
             let (bytes, values) = build(kind, stack);
@@ -856,6 +904,13 @@ mod tests {
                 })
                 .collect();
             assert_eq!(media, [rows], "{kind}");
+            assert_eq!(projector.heard_rows(&sound).unwrap(), rows, "{kind}");
+            // 31 seconds at 8 kHz make two chunks.
+            let long = Sound {
+                samples: vec![0.0; 248_000],
+                rate: 8_000,
+            };
+            assert_eq!(projector.heard_rows(&long).unwrap(), 2 * rows, "{kind}");
             let marks = projector.marks(Kind::Sound);
             assert_eq!(
                 pieces.len(),
