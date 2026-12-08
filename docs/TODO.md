@@ -34,9 +34,10 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Mixtures of experts on Metal.
 - [ ] The rarer kinds of experts on GPUs: experts chosen in groups or by their scores (DeepSeek V3), routers that pass a
       state on or read the block's input, experts in a latent space, and a second mixture.
-- [ ] Gemma 4, which needs inputs per layer and scales of blocks. Gemma 4 with experts as well, which the CPU refuses
-      too.
-- [ ] Gemma 3n, which needs inputs per layer, several residual streams and sparse gates.
+- [x] Gemma 4 and Gemma 3n on Vulkan: inputs per layer, scales of blocks, heads of 512, several residual streams and
+      sparse gates.
+- [ ] Gemma 4 and Gemma 3n on Metal (`Feature::Gemma` in `src/gpu/mod.rs` names the shaders). Gemma 4 with experts as
+      well, which the CPU refuses too.
 - [x] Hybrids on Vulkan: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and
       beside attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next) and lightning attention (MiniMax-01).
 - [x] Models without attention on Vulkan: Mamba and Mamba 2.
@@ -49,7 +50,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
 - [ ] LoRA adapters and control vectors.
 - [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
-- [ ] Embeddings as input, which images and audio need.
+- [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.
+- [ ] The same on Metal (`Feature::Embeddings`): its attention shaders read the end of each row.
 - [ ] What few models have: norms inside of blocks (BitNet), blocks that run several times (Nanbeige, HRM-Text), adapters
       that are part of the model (Granite Switch), scores of some tokens (Moshi, Qwen3-TTS), and the parts of ZAYA1,
       Limite, K2 Horizon, Muse Spark, Arctic, Beam, Deci, Talkie, Raon 1 and ZONOS3.

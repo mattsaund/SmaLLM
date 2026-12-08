@@ -454,6 +454,17 @@ llama.cpp 17.9 in 1,377 MB.
   `VK_DRIVER_FILES` at its `.json` file to test without a GPU.
 - A changed shader is compiled with `tools/shaders.py`, which needs `glslc`. A
   test fails while the packed shaders are not those of the sources.
+- What Vulkan has and another backend does not is a `Feature` in
+  `src/gpu/mod.rs`, which `Backend::has` answers for each backend. Metal has
+  none of them yet: Gemma 4 and 3n's blocks (the `Inputs`, `Streams` and
+  `Sparse` kernels, the norm's scale of a block, the gate's plain up rows)
+  and media (its attention shaders have to read each row's end). Port the
+  shaders, run the device tests on a Mac, then say yes there.
+- Small random models amplify rounding in places. The device tests hold a
+  GPU to twice what the CPU's fast kernels move the logits by, or to 0.02.
+  Random weights of Q4_K make values that half floats cannot hold in some
+  models (OLMo 2, LFM2, Mamba 1, Gemma 4 and the inputs of a tied Gemma 3n),
+  which those tests leave out. The released models stay far below that.
 - On a Mac, stop it from sleeping (`caffeinate`) and wait a few seconds between
   runs: a machine without a fan slows down when it is warm.
 
