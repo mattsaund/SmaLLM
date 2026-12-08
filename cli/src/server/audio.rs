@@ -181,7 +181,14 @@ impl Server {
         }
         let attachments = self.hear(&job.sounds)?;
         let prompt = job
-            .prompt_with(&self.model, format, n_ctx, self.overflow, self.keep, &attachments)
+            .prompt_with(
+                &self.model,
+                format,
+                n_ctx,
+                self.overflow,
+                self.keep,
+                &attachments,
+            )
             .map_err(|error| error.to_string())?;
         let tokens = prompt.tokens().to_vec();
         job.media = Some(prompt);
@@ -239,7 +246,9 @@ impl Server {
             sampler.temperature = temperature;
         }
         let clock = SystemTime::now().duration_since(UNIX_EPOCH);
-        sampler.seed = self.seed.unwrap_or(clock.map_or(0, |time| time.as_nanos() as u64));
+        sampler.seed = self
+            .seed
+            .unwrap_or(clock.map_or(0, |time| time.as_nanos() as u64));
         let options = AnswerOptions {
             max_tokens: pool.n_ctx(),
             sampler,
@@ -285,7 +294,9 @@ fn form(request: &Request) -> Result<Vec<(String, Vec<u8>)>, String> {
     let between = format!("\r\n--{boundary}");
     let find = |needle: &[u8], from: usize| {
         let rest = body.get(from..)?;
-        let at = rest.windows(needle.len()).position(|window| window == needle)?;
+        let at = rest
+            .windows(needle.len())
+            .position(|window| window == needle)?;
         Some(from + at)
     };
     let bad = || "the form is not whole".to_string();
@@ -303,7 +314,9 @@ fn form(request: &Request) -> Result<Vec<(String, Vec<u8>)>, String> {
             if !key.trim().eq_ignore_ascii_case("content-disposition") {
                 return None;
             }
-            let name = value.split(';').find_map(|part| part.trim().strip_prefix("name="))?;
+            let name = value
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix("name="))?;
             Some(name.trim_matches('"').to_string())
         });
         if let Some(name) = name {

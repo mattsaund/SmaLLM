@@ -36,13 +36,18 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
         for (tap, weight) in out.iter_mut().enumerate() {
             let distance = tap as f64 + 1.0 - half as f64 - offset;
             let x = cutoff * distance;
-            let sinc = if x.abs() < 1e-12 { 1.0 } else { (PI * x).sin() / (PI * x) };
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                (PI * x).sin() / (PI * x)
+            };
             let window = 0.5 * (1.0 + (PI * distance / half as f64).cos());
             let value = cutoff * sinc * window;
             *weight = value as f32;
             sum += value;
         }
-        out.iter_mut().for_each(|weight| *weight = (*weight as f64 / sum) as f32);
+        out.iter_mut()
+            .for_each(|weight| *weight = (*weight as f64 / sum) as f32);
     };
     let taps = 2 * half;
     let table: Vec<f32> = match up <= TABLED {
@@ -94,7 +99,9 @@ mod tests {
     fn tone(rate: u32, hz: f64, seconds: f64) -> Vec<f32> {
         let n = (rate as f64 * seconds) as usize;
         let step = 2.0 * PI * hz / rate as f64;
-        (0..n).map(|i| (0.5 * (step * i as f64).sin()) as f32).collect()
+        (0..n)
+            .map(|i| (0.5 * (step * i as f64).sin()) as f32)
+            .collect()
     }
 
     /// The largest difference from `want`, away from both ends.
@@ -106,9 +113,17 @@ mod tests {
 
     #[test]
     fn tones_keep_their_pitch_and_loudness() {
-        for (from, to) in [(48_000, 16_000), (44_100, 16_000), (8_000, 16_000), (22_050, 16_000)] {
+        for (from, to) in [
+            (48_000, 16_000),
+            (44_100, 16_000),
+            (8_000, 16_000),
+            (22_050, 16_000),
+        ] {
             let got = resample(&tone(from, 440.0, 0.5), from, to);
-            assert_eq!(got.len(), (from as usize / 2 * to as usize).div_ceil(from as usize));
+            assert_eq!(
+                got.len(),
+                (from as usize / 2 * to as usize).div_ceil(from as usize)
+            );
             let e = error(&got, &tone(to, 440.0, 0.5));
             assert!(e < 2e-3, "{from} to {to}: {e}");
         }
@@ -122,10 +137,14 @@ mod tests {
         // 6 kHz fits 16 kHz, and 9 kHz, which would come back at 7 kHz,
         // does not.
         let high = resample(&tone(48_000, 9_000.0, 0.5), 48_000, 16_000);
-        let loudest = high[200..high.len() - 200].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let loudest = high[200..high.len() - 200]
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(loudest < 0.01, "{loudest}");
         let kept = resample(&tone(48_000, 6_000.0, 0.5), 48_000, 16_000);
-        let loudest = kept[200..kept.len() - 200].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let loudest = kept[200..kept.len() - 200]
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(loudest > 0.45, "{loudest}");
     }
 

@@ -223,10 +223,18 @@ mod tests {
         // weighs one bin, that of 40 Hz, by its fall times two over 74 Hz.
         assert_eq!(filters[0].0, 1);
         assert_eq!(filters[0].1.len(), 1);
-        assert!((filters[0].1[0] - 0.024_86).abs() < 1e-5, "{:?}", filters[0]);
+        assert!(
+            (filters[0].1[0] - 0.024_86).abs() < 1e-5,
+            "{:?}",
+            filters[0]
+        );
         // The bands climb, and their weights are positive.
         assert!(filters.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-        assert!(filters.iter().all(|(_, weights)| weights.iter().all(|&w| w > 0.0)));
+        assert!(
+            filters
+                .iter()
+                .all(|(_, weights)| weights.iter().all(|&w| w > 0.0))
+        );
         assert_eq!(LogMel::new(128).bands(), 128);
     }
 
@@ -264,7 +272,14 @@ mod tests {
     #[test]
     fn long_and_short_sounds_make_whole_chunks() {
         let mel = LogMel::new(80);
-        for (samples, chunks) in [(0, 1), (1, 1), (200, 1), (480_000, 1), (480_160, 2), (1_000_000, 3)] {
+        for (samples, chunks) in [
+            (0, 1),
+            (1, 1),
+            (200, 1),
+            (480_000, 1),
+            (480_160, 2),
+            (1_000_000, 3),
+        ] {
             let sound = vec![0.25; samples];
             let made = mel.chunks(&sound);
             assert_eq!(made.len(), chunks, "{samples}");

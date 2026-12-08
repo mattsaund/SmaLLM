@@ -142,7 +142,9 @@ impl Encoder {
         let file = projector.gguf();
         let wrong = |key: &str| Error::format(format!("missing or invalid metadata: {key}"));
         let count = |key: &str| {
-            let value = file.get_usize(key).filter(|value| (1..=4096).contains(value));
+            let value = file
+                .get_usize(key)
+                .filter(|value| (1..=4096).contains(value));
             value.ok_or_else(|| wrong(key))
         };
         let bands = count("clip.audio.num_mel_bins")?;
@@ -189,7 +191,9 @@ impl Encoder {
                 norms.push(projector.vector("mm.a.norm_mid.weight", hidden / 2)?);
                 maps.push(projector.linear("mm.a.mlp.2", rows("mm.a.mlp.2")?, hidden / 2)?);
             }
-            Projection::Qwen2Audio => maps.push(projector.linear("mm.a.fc", rows("mm.a.fc")?, d)?),
+            Projection::Qwen2Audio => {
+                maps.push(projector.linear("mm.a.fc", rows("mm.a.fc")?, d)?)
+            }
             Projection::Voxtral => {
                 let hidden = rows("mm.a.mlp.1")?;
                 maps.push(projector.linear("mm.a.mlp.1", hidden, d * stack)?);
@@ -393,7 +397,11 @@ fn convolution(projector: &Projector, name: &str, from: usize, to: usize) -> Res
     };
     let wrong = || Error::format(format!("tensor {full} is not a convolution of 3 rows"));
     Ok(Linear {
-        matrix: projector.gguf().tensor(&full).and_then(bind).ok_or_else(wrong)?,
+        matrix: projector
+            .gguf()
+            .tensor(&full)
+            .and_then(bind)
+            .ok_or_else(wrong)?,
         first_row: 0,
         rows: to,
         bias: Some(projector.vector(&format!("{name}.bias"), to)?),
@@ -402,7 +410,13 @@ fn convolution(projector: &Projector, name: &str, from: usize, to: usize) -> Res
 
 /// A convolution of three rows over the rows of `x`, `width` wide, with a
 /// row of zeros before and after, every `stride` rows.
-fn convolve(projector: &Projector, map: &Linear, x: &[f32], width: usize, stride: usize) -> Vec<f32> {
+fn convolve(
+    projector: &Projector,
+    map: &Linear,
+    x: &[f32],
+    width: usize,
+    stride: usize,
+) -> Vec<f32> {
     let n = x.len() / width;
     let count = n.saturating_sub(1) / stride + 1;
     let cols = 3 * width;
@@ -437,7 +451,8 @@ const WEIGHT_FLOATS: usize = 32 * 1024;
 /// multiply, which reads them once for each row of `x`, takes the others,
 /// for which it has tiles.
 fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
-    let floats = |ty: TensorType| matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16);
+    let floats =
+        |ty: TensorType| matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16);
     if !targets.iter().all(|(map, _)| floats(map.matrix.ty)) {
         return projector.multiply(x, cols, targets);
     }
@@ -465,10 +480,14 @@ fn multiply_floats(projector: &Projector, x: &[f32], cols: usize, map: &Linear, 
         }
         let mut scores = vec![0.0; n * count];
         kernels.dot_rows(x, &weights, cols, &mut scores, count);
-        *results[task].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = scores;
+        *results[task]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = scores;
     });
     for (task, result) in results.into_iter().enumerate() {
-        let scores = result.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scores = result
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let first = task * block;
         let count = block.min(total - first);
         for (row, part) in out.chunks_exact_mut(total).zip(scores.chunks_exact(count)) {
@@ -502,7 +521,9 @@ fn in_pieces(projector: &Projector, x: &mut [f32], len: usize, each: &(dyn Fn(&m
 /// GELU in its exact form, as Whisper has it, on every value.
 fn gelu(projector: &Projector, x: &mut [f32]) {
     in_pieces(projector, x, 16 * 1024, &|piece| {
-        piece.iter_mut().for_each(|value| *value = gelu_exact(*value));
+        piece
+            .iter_mut()
+            .for_each(|value| *value = gelu_exact(*value));
     });
 }
 
@@ -524,7 +545,8 @@ fn layer_norms(projector: &Projector, x: &mut [f32], norm: &Norm, eps: f32, widt
     in_pieces(projector, x, PIECE_ROWS * width, &|piece| {
         for row in piece.chunks_exact_mut(width) {
             let mean = row.iter().map(|&v| v as f64).sum::<f64>() / width as f64;
-            let variance = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / width as f64;
+            let variance =
+                row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / width as f64;
             let scale = 1.0 / (variance + eps as f64).sqrt();
             for (index, value) in row.iter_mut().enumerate() {
                 let unit = ((*value as f64 - mean) * scale) as f32;
@@ -662,7 +684,10 @@ mod tests {
         let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / x.len() as f64;
         let scale = 1.0 / (variance + 1e-5).sqrt();
         let unit = x.iter().map(|v| (v - mean) * scale);
-        unit.zip(gain).zip(bias).map(|((u, g), b)| u * g + b).collect()
+        unit.zip(gain)
+            .zip(bias)
+            .map(|((u, g), b)| u * g + b)
+            .collect()
     }
 
     /// An RMS norm with the gains `name` of `values`.
@@ -724,7 +749,11 @@ mod tests {
     /// What the encoder makes of a chunk of a spectrogram, computed plainly.
     fn plain(values: &Values, kind: &str, stack: usize, mel: &[f32]) -> Vec<f64> {
         let frames: Rows = (0..CHUNK_FRAMES)
-            .map(|t| (0..BANDS).map(|b| mel[b * CHUNK_FRAMES + t] as f64).collect())
+            .map(|t| {
+                (0..BANDS)
+                    .map(|b| mel[b * CHUNK_FRAMES + t] as f64)
+                    .collect()
+            })
             .collect();
         let mut x = conv(values, "a.conv1d.1", &frames, 1);
         x = conv(values, "a.conv1d.2", &x, 2);
@@ -734,22 +763,32 @@ mod tests {
         }
         for block in 0..2 {
             let name = |part: &str| format!("a.blk.{block}.{part}");
-            let h: Rows = x.iter().map(|row| norm(values, &name("ln1"), row)).collect();
-            let [q, k, v] = ["attn_q", "attn_k", "attn_v"]
-                .map(|part| h.iter().map(|row| apply(values, &name(part), row)).collect());
+            let h: Rows = x
+                .iter()
+                .map(|row| norm(values, &name("ln1"), row))
+                .collect();
+            let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|part| {
+                h.iter()
+                    .map(|row| apply(values, &name(part), row))
+                    .collect()
+            });
             for (row, attended) in x.iter_mut().zip(attend(&q, &k, &v)) {
                 let out = apply(values, &name("attn_out"), &attended);
                 row.iter_mut().zip(out).for_each(|(a, b)| *a += b);
             }
             for row in x.iter_mut() {
                 let h = norm(values, &name("ln2"), row);
-                let up: Vec<f64> = apply(values, &name("ffn_up"), &h).into_iter().map(gelu).collect();
+                let up: Vec<f64> = apply(values, &name("ffn_up"), &h)
+                    .into_iter()
+                    .map(gelu)
+                    .collect();
                 let down = apply(values, &name("ffn_down"), &up);
                 row.iter_mut().zip(down).for_each(|(a, b)| *a += b);
             }
         }
         if kind != "ultravox" {
-            let pair = |p: &[Vec<f64>]| p[0].iter().zip(&p[1]).map(|(a, b)| (a + b) / 2.0).collect();
+            let pair =
+                |p: &[Vec<f64>]| p[0].iter().zip(&p[1]).map(|(a, b)| (a + b) / 2.0).collect();
             x = x.chunks_exact(2).map(pair).collect();
         }
         let x: Vec<Vec<f64>> = x.iter().map(|row| norm(values, "a.post_ln", row)).collect();
@@ -757,11 +796,19 @@ mod tests {
         let project = |row: &Vec<f64>| -> Vec<f64> {
             match kind {
                 "ultravox" => {
-                    let h = apply(values, "mm.a.mlp.1", &rms(values, "mm.a.norm_pre.weight", row));
+                    let h = apply(
+                        values,
+                        "mm.a.mlp.1",
+                        &rms(values, "mm.a.norm_pre.weight", row),
+                    );
                     let (first, gate) = h.split_at(HIDDEN);
                     let silu = gate.iter().map(|g| g / (1.0 + (-g).exp()));
                     let gated: Vec<f64> = first.iter().zip(silu).map(|(a, b)| a * b).collect();
-                    apply(values, "mm.a.mlp.2", &rms(values, "mm.a.norm_mid.weight", &gated))
+                    apply(
+                        values,
+                        "mm.a.mlp.2",
+                        &rms(values, "mm.a.norm_mid.weight", &gated),
+                    )
                 }
                 "qwen2a" => apply(values, "mm.a.fc", row),
                 _ => {
@@ -777,7 +824,11 @@ mod tests {
     #[test]
     fn encoders_of_sounds_match_plain_ones() {
         let mel = Rng(9).floats(BANDS * CHUNK_FRAMES, -1.0, 1.0);
-        for (kind, stack, rows) in [("ultravox", 8, 187), ("qwen2a", 1, 750), ("voxtral", 4, 187)] {
+        for (kind, stack, rows) in [
+            ("ultravox", 8, 187),
+            ("qwen2a", 1, 750),
+            ("voxtral", 4, 187),
+        ] {
             let (bytes, values) = build(kind, stack);
             let projector = Projector::from_gguf(Gguf::from_bytes(bytes).unwrap(), 3).unwrap();
             let encoder = Encoder::bind(&projector).unwrap();
@@ -785,7 +836,11 @@ mod tests {
             assert_eq!(got.len(), rows * OUT, "{kind}");
             let want = plain(&values, kind, stack, &mel);
             let top = want.iter().fold(1e-9f64, |m, v| m.max(v.abs()));
-            let error = got.iter().zip(&want).map(|(g, w)| (*g as f64 - w).abs()).fold(0.0, f64::max);
+            let error = got
+                .iter()
+                .zip(&want)
+                .map(|(g, w)| (*g as f64 - w).abs())
+                .fold(0.0, f64::max);
             assert!(error / top < 1e-4, "{kind}: {}", error / top);
             // A sound of a few seconds makes one chunk, between the marks.
             let sound = Sound {
@@ -802,7 +857,10 @@ mod tests {
                 .collect();
             assert_eq!(media, [rows], "{kind}");
             let marks = projector.marks(Kind::Sound);
-            assert_eq!(pieces.len(), 1 + !marks.0.is_empty() as usize + !marks.1.is_empty() as usize);
+            assert_eq!(
+                pieces.len(),
+                1 + !marks.0.is_empty() as usize + !marks.1.is_empty() as usize
+            );
         }
     }
 

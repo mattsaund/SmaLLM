@@ -212,8 +212,12 @@ impl Job {
         let mut markers = attachments.iter().map(Attachment::marker);
         for message in messages.iter_mut() {
             while let Some(at) = message.content.find(SOUND_MARK) {
-                let marker = markers.next().ok_or_else(|| Error::invalid("too few sounds"))?;
-                message.content.replace_range(at..at + SOUND_MARK.len(), marker);
+                let marker = markers
+                    .next()
+                    .ok_or_else(|| Error::invalid("too few sounds"))?;
+                message
+                    .content
+                    .replace_range(at..at + SOUND_MARK.len(), marker);
             }
         }
         if markers.next().is_some() {
@@ -234,8 +238,13 @@ impl Job {
             overflow,
         )?;
         if keep.is_none() {
-            let opening =
-                generate::opening_places(tokenizer, &format, messages, attachments, prompt.tokens());
+            let opening = generate::opening_places(
+                tokenizer,
+                &format,
+                messages,
+                attachments,
+                prompt.tokens(),
+            );
             self.options.keep = Some(opening);
         }
         if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
@@ -572,12 +581,17 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
 /// The file of an `input_audio` part: `{"data": base64, "format": "wav"}`.
 fn sound(part: &Json) -> Result<Vec<u8>, String> {
     let audio = part.get("input_audio");
-    if let Some(format) = audio.and_then(|audio| audio.get("format")).and_then(Json::as_str) {
+    if let Some(format) = audio
+        .and_then(|audio| audio.get("format"))
+        .and_then(Json::as_str)
+    {
         if !format.eq_ignore_ascii_case("wav") {
             return Err(format!("sounds are read from WAV files, not {format}"));
         }
     }
-    let data = audio.and_then(|audio| audio.get("data")).and_then(Json::as_str);
+    let data = audio
+        .and_then(|audio| audio.get("data"))
+        .and_then(Json::as_str);
     let data = data.ok_or("an 'input_audio' part has no 'data'")?;
     from_base64(data).ok_or_else(|| "the 'data' of a sound is not base64".to_string())
 }
@@ -974,7 +988,7 @@ mod tests {
         assert_eq!(messages[0].content, "What is it? <__media__><__media__>");
         for bad in [
             r#"{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"mp3"}}"#,
-            r#"{"type":"input_audio","input_audio":{"data":"#$%"}}"#,
+            r#"{"type":"input_audio","input_audio":{"data":"*$%"}}"#,
             r#"{"type":"input_audio"}"#,
         ] {
             let body = format!(r#"{{"messages":[{{"role":"user","content":[{bad}]}}]}}"#);
