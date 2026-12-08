@@ -150,6 +150,15 @@ pub(crate) trait Backend: Send {
         false
     }
 
+    /// Whether [`MatVec`](program::Kernel::MatVec) adds up what the experts
+    /// of each row put out, each times its weight, as its last projection
+    /// of a few rows computes them, so that
+    /// [`Mix`](program::Kernel::Mix) is no step of its own. Metal's does not
+    /// yet.
+    fn mixes_experts(&self) -> bool {
+        false
+    }
+
     /// Whether [`Gate`](program::Kernel::Gate) adds the biases of experts'
     /// gate and up projections to tiles of sorted pairs, and
     /// [`Mix`](program::Kernel::Mix) those of their last projections to what

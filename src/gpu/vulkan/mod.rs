@@ -925,6 +925,10 @@ impl Backend for Vulkan {
         true
     }
 
+    fn mixes_experts(&self) -> bool {
+        true
+    }
+
     fn adds_expert_biases(&self) -> bool {
         true
     }

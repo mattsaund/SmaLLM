@@ -371,8 +371,10 @@ pub struct Recorder<'a> {
     pub rows_alone: u32,
     pub matvec_subgroups: u32,
     /// Whether the kernels of recurrent blocks save the steps of a few rows,
-    /// as the backend's `fuses_recurrent` says.
+    /// and whether the last projection of experts adds up what they put
+    /// out, as the backend's `fuses_recurrent` and `mixes_experts` say.
     pub fuses_recurrent: bool,
+    pub mixes_experts: bool,
     /// Whether Gate and Mix add the biases of experts, as the backend's
     /// `adds_expert_biases` says.
     pub adds_expert_biases: bool,
@@ -438,6 +440,16 @@ struct ExpertBiases {
     up: Span,
     tile_expert: Span,
     tile: usize,
+}
+
+/// Where the last projection of experts adds what they put out: rows of the
+/// hidden state, the weights of the pairs, and the gains of the next norm
+/// where a few rows take it apart.
+#[derive(Clone, Copy)]
+struct Mixed {
+    x: Span,
+    weights: Span,
+    next: Option<Loaded>,
 }
 
 impl Input {
@@ -2030,6 +2042,16 @@ impl Recorder<'_> {
                 Input::Plain(act)
             }
         };
+        // The down projection adds what each row's experts put out to the
+        // hidden state where nothing else joins it, so that Mix is no step of
+        // its own.
+        let alone = shared.is_none() && layer.ffn_post_norm.is_none() && !routing.weigh_inputs;
+        if alone && self.mixes_experts {
+            let x = scratch.x.floats(rows.start * d, count * d);
+            let next = self.next_gains(layer, few);
+            let mixed = Mixed { x, weights, next };
+            return self.expert_vectors_mixed(&w.down, bias(2), input, chosen, mixed);
+        }
         let out = scratch.expert_out.floats(0, pairs * d);
         self.expert_vectors(&w.down, bias(2), (input, true, None), chosen, out);
         let slot_of = scratch.slot_of;
@@ -2127,6 +2149,120 @@ impl Recorder<'_> {
             groups: Groups([(map.rows as u32).div_ceil(per_group), pairs as u32, 1]),
             reads,
             writes: vec![out.floats(0, pairs * stride)],
+        });
+    }
+
+    /// The last projection of each row's experts, `chosen`, which adds what
+    /// they put out, each times its weight, to the rows of the hidden state
+    /// in `mixed`, as Mix would. A workgroup takes some rows of the result
+    /// for one row of the batch, and its invocations the columns of all of
+    /// that row's pairs.
+    fn expert_vectors_mixed(
+        &mut self,
+        map: &ExpertMap,
+        bias: Option<Loaded>,
+        input: Input,
+        (ids, used, pairs): (Span, usize, usize),
+        mixed: Mixed,
+    ) {
+        let model = self.model;
+        let config = &model.config;
+        let matrix = model.weights.matrix(map.matrix);
+        let width = padded(matrix.cols);
+        let d = padded(config.n_embd);
+        let count = pairs / used;
+        let mut parameters = [0.0; 4];
+        let (x, second, scales, code, per_row) = match input {
+            Input::Plain(x) => (x, None, None, 0, false),
+            Input::Gated {
+                gate,
+                up,
+                scales,
+                activation,
+            } => {
+                let (kind, values) = activation_code(activation);
+                parameters = values;
+                let gated = if up.is_some() { 4 } else { 0 };
+                let scaled = if scales.is_some() { 8 } else { 0 };
+                (gate, up, scales, 2 | gated | scaled | kind << 4, true)
+            }
+        };
+        // The weights follow the ids in memory, as the scratch buffers are
+        // laid out, so that the push has room for them.
+        let offset = (mixed.weights.address - ids.address) / 4;
+        let next = mixed.next.map(|gain| model.weights.span(gain));
+        let mut reads = vec![ids, x, mixed.weights, mixed.x];
+        reads.extend(second);
+        reads.extend(scales);
+        let output = 2
+            | 16
+            | 32
+            | 128
+            | if per_row { 64 } else { 0 }
+            | if next.is_some() { 8 } else { 0 }
+            | u32::from(bias.is_some());
+        let mut writes = vec![mixed.x];
+        let gained = match next {
+            Some(_) => {
+                let offset = mixed.x.address - self.scratch.x.address;
+                let gained = self.scratch.gained.slice(offset, mixed.x.bytes);
+                writes.push(gained);
+                gained
+            }
+            None => mixed.x,
+        };
+        // A workgroup has as many subgroups as there are groups of columns
+        // of all pairs for each invocation to take one, up to the most: on an
+        // RTX 5060 Ti, one subgroup made Granite 3.1 1B A400M generate 4
+        // percent slower than with Mix as a step of its own, four made LFM2 8B
+        // A1B 2 percent faster.
+        let items = used * matrix.cols.div_ceil(32);
+        let subgroups = (items as u32)
+            .div_ceil(self.subgroup)
+            .clamp(1, self.matvec_subgroups);
+        let per_group = self.rows_at_once;
+        let constants = [
+            self.subgroup * subgroups,
+            matrix.format as u32,
+            per_group,
+            1,
+            code,
+            output,
+            subgroups,
+        ];
+        let bias = bias.map(|bias| model.weights.span(bias));
+        let mut push = Push::new()
+            .span(&matrix.span)
+            .span(&x)
+            .span(&second.unwrap_or(x))
+            .span(&scales.unwrap_or(x))
+            .span(&mixed.x)
+            .span(&bias.unwrap_or(x))
+            .span(&gained)
+            .span(&next.unwrap_or(x))
+            .span(&ids);
+        for parameter in parameters {
+            push = push.f32(parameter);
+        }
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::MatVec,
+            constants,
+            push: push
+                .u32(map.rows)
+                .u32(matrix.cols.div_ceil(32))
+                .u32(matrix.stride())
+                .u32(width / 4)
+                .u32(d)
+                .f32(config.residual_scale)
+                .f32(f32::from_bits(
+                    u32::try_from(offset).expect("weights after the ids"),
+                ))
+                .u32(map.stride)
+                .u32(map.offset)
+                .u32(used),
+            groups: Groups([(map.rows as u32).div_ceil(per_group), count as u32, 1]),
+            reads,
+            writes,
         });
     }
 
