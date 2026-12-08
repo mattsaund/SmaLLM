@@ -143,7 +143,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(system) = args.get("system") {
         talk.system = Some(system.to_string());
     }
-    let sounds = sound::attachments(&args, model)?;
+    let sounds = sound::attachments(&args, model, session.n_ctx())?;
     if !sounds.is_empty() {
         // Sounds without a question are to be written down.
         let text = one_shot_prompt(&args)?.unwrap_or_else(|| sound::TRANSCRIBE.to_string());

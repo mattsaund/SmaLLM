@@ -16,17 +16,18 @@
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use smallm::audio::wav;
+use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Options as AnswerOptions};
 use smallm::json::Json;
-use smallm::media::{Attachment, Piece};
+use smallm::media::Attachment;
 use smallm::model::Vocoder;
 use smallm::request::Job;
 use smallm::speech::{Options, Speech};
 
 use super::api::{Server, parse_body, send_error, send_json};
 use super::http::{self, Client, Request};
+use crate::commands::sound;
 
 /// What a model is asked about a sound when the request asks nothing, as
 /// llama.cpp's server asks it.
@@ -146,26 +147,16 @@ impl Server {
 }
 
 impl Server {
-    /// The attachments of sound files, made by the model's encoders.
-    fn hear(&self, files: &[Vec<u8>]) -> Result<Vec<Attachment>, String> {
+    /// The attachments of sounds, made by the model's encoders. Sounds whose
+    /// rows would not fit in a context of `n_ctx` are refused before the
+    /// work, since anyone may send a long one.
+    fn hear(&self, sounds: &[Sound], n_ctx: usize) -> Result<Vec<Attachment>, String> {
         let projector = self.hearing.as_ref().ok_or(
             "this model does not hear sounds. Serve it with its encoders, an mmproj file (--mmproj)",
         )?;
-        let width = self.model.config().n_embd;
-        let mut attachments = Vec::with_capacity(files.len());
-        for file in files {
-            let sound = wav::read(file).map_err(|error| error.to_string())?;
-            let pieces = projector.hear(&sound).map_err(|error| error.to_string())?;
-            let wrong = pieces.iter().any(|piece| match piece {
-                Piece::Media(media) => media.width() != width,
-                _ => false,
-            });
-            if wrong {
-                return Err("the encoders are not made for this model".to_string());
-            }
-            attachments.push(Attachment::new(pieces));
-        }
-        Ok(attachments)
+        sound::fits(projector, sounds, n_ctx)?;
+        let attach = |sound: &Sound| sound::attach(projector, sound, &self.model);
+        sounds.iter().map(attach).collect()
     }
 
     /// The prompt of a chat whose messages hold sounds, with their rows in
@@ -179,7 +170,7 @@ impl Server {
         if job.count > 1 {
             return Err("a request with sounds gets one answer".to_string());
         }
-        let attachments = self.hear(&job.sounds)?;
+        let attachments = self.hear(&job.sounds, n_ctx)?;
         let prompt = job
             .prompt_with(
                 &self.model,
@@ -196,10 +187,10 @@ impl Server {
     }
 
     /// Handles `/v1/audio/transcriptions` in OpenAI's shape: a form with the
-    /// sound as `file`, a WAV file, and maybe `prompt`, `language`,
-    /// `temperature` and `response_format`, `json` for `{"text": ...}` or
-    /// `text`. The model is asked as llama.cpp's server asks it: the
-    /// question, then the sound.
+    /// sound as `file`, a WAV file or 16-bit samples at 24 kHz in a file
+    /// named `.pcm`, and maybe `prompt`, `language`, `temperature` and
+    /// `response_format`, `json` for `{"text": ...}` or `text`. The model
+    /// is asked as llama.cpp's server asks it: the question, then the sound.
     pub(super) fn transcription(
         &self,
         request: &Request,
@@ -213,10 +204,10 @@ impl Server {
             Err(message) => return send_error(out, 400, &message),
         };
         let field = |name: &str| {
-            let found = fields.iter().find(|(field, _)| field == name);
-            found.map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+            let found = fields.iter().find(|field| field.name == name);
+            found.map(|field| String::from_utf8_lossy(&field.bytes).into_owned())
         };
-        let Some((_, file)) = fields.iter().find(|(name, _)| name == "file") else {
+        let Some(file) = fields.iter().find(|field| field.name == "file") else {
             return send_error(out, 400, "the form has no 'file'");
         };
         let raw = match field("response_format").as_deref() {
@@ -224,7 +215,12 @@ impl Server {
             Some("text") => true,
             Some(_) => return send_error(out, 400, "'response_format' is 'json' or 'text'"),
         };
-        let attachments = match self.hear(std::slice::from_ref(file)) {
+        let name = file.filename.as_deref().unwrap_or_default();
+        let sound = match wav::read_named(&file.bytes, name) {
+            Ok(sound) => sound,
+            Err(error) => return send_error(out, 400, &error.to_string()),
+        };
+        let attachments = match self.hear(&[sound], pool.n_ctx()) {
             Ok(attachments) => attachments,
             Err(message) => return send_error(out, 400, &message),
         };
@@ -277,10 +273,18 @@ impl Server {
     }
 }
 
-/// The fields of a form sent as `multipart/form-data`: the name of each and
-/// its bytes. Every part is read with its bounds checked, since anyone may
-/// send one.
-fn form(request: &Request) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// A field of a form.
+#[derive(Debug, PartialEq)]
+struct Field {
+    name: String,
+    /// The name of the file it holds, if it holds one.
+    filename: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// The fields of a form sent as `multipart/form-data`. Every part is read
+/// with its bounds checked, since anyone may send one.
+fn form(request: &Request) -> Result<Vec<Field>, String> {
     let kind = request.header("content-type").unwrap_or_default();
     let boundary = kind
         .split(';')
@@ -309,18 +313,26 @@ fn form(request: &Request) -> Result<Vec<(String, Vec<u8>)>, String> {
         let head = String::from_utf8_lossy(body.get(start..head_end).ok_or_else(bad)?);
         let content = head_end + 4;
         let end = find(between.as_bytes(), content).ok_or_else(bad)?;
-        let name = head.lines().find_map(|line| {
+        // `Content-Disposition: form-data; name="file"; filename="a.wav"`.
+        let disposition = head.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
-            if !key.trim().eq_ignore_ascii_case("content-disposition") {
-                return None;
-            }
-            let name = value
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("name="))?;
-            Some(name.trim_matches('"').to_string())
+            key.trim()
+                .eq_ignore_ascii_case("content-disposition")
+                .then_some(value)
         });
-        if let Some(name) = name {
-            fields.push((name, body[content..end].to_vec()));
+        let parameter = |wanted: &str| {
+            let parts = disposition?.split(';').map(str::trim);
+            let value = parts
+                .filter_map(|part| part.split_once('='))
+                .find(|(key, _)| *key == wanted);
+            value.map(|(_, value)| value.trim_matches('"').to_string())
+        };
+        if let Some(name) = parameter("name") {
+            fields.push(Field {
+                name,
+                filename: parameter("filename"),
+                bytes: body[content..end].to_vec(),
+            });
         }
         at = end + between.len();
     }
@@ -349,11 +361,16 @@ mod tests {
             --XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
             Content-Type: audio/wav\r\n\r\nRIFF\r\n\x00\x01\r\n--XyZ--\r\n";
         let fields = form(&request(body, "XyZ")).unwrap();
+        let field = |name: &str, filename: Option<&str>, bytes: &[u8]| Field {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            bytes: bytes.to_vec(),
+        };
         assert_eq!(
             fields,
             [
-                ("model".to_string(), b"whisper-1".to_vec()),
-                ("file".to_string(), b"RIFF\r\n\x00\x01".to_vec())
+                field("model", None, b"whisper-1"),
+                field("file", Some("a.wav"), b"RIFF\r\n\x00\x01")
             ]
         );
         assert_eq!(form(&request(body, "\"XyZ\"")).unwrap().len(), 2);
@@ -363,5 +380,177 @@ mod tests {
         for end in 0..body.len() {
             let _ = form(&request(&body[..end], "XyZ"));
         }
+    }
+
+    // The tests below run real models from the folder in
+    // `SMALLM_TEST_MODELS`, as the golden tests do, and are skipped without
+    // them.
+
+    /// A model file from `SMALLM_TEST_MODELS`, if it is there.
+    fn test_model(file: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(std::env::var_os("SMALLM_TEST_MODELS")?).join(file);
+        if !path.is_file() {
+            eprintln!("skipped: {file} is not in SMALLM_TEST_MODELS");
+            return None;
+        }
+        Some(path)
+    }
+
+    /// A server of `model` with one context of `n_ctx` tokens.
+    fn server(model: &std::path::Path, n_ctx: usize) -> Server {
+        let model = std::sync::Arc::new(smallm::Model::load(model).unwrap());
+        let config = smallm::SessionConfig {
+            n_ctx,
+            threads: 4,
+            ..Default::default()
+        };
+        let session = smallm::Session::new(model.clone(), config).unwrap();
+        let template = model.chat_format();
+        Server::new(
+            model,
+            super::super::pool::Pool::new(session, 1, false),
+            template,
+        )
+    }
+
+    /// Sends `body` of the type `kind` to `path`: the status, the type and
+    /// the body of the response.
+    fn ask(server: &Server, path: &str, kind: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+        let head = format!(
+            "POST {path} HTTP/1.1\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        let request = Request::read(&mut &bytes[..]).unwrap().unwrap();
+        let mut out = Vec::new();
+        server.route(&request, &mut out).unwrap();
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..split]).into_owned();
+        let kind = head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        });
+        (
+            head[9..12].parse().unwrap(),
+            kind.unwrap_or_default(),
+            out[split + 4..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn speech_is_sent_as_wav_and_as_samples() {
+        let (Some(model), Some(vocoder)) = (
+            test_model("OuteTTS-0.2-500M-Q8_0.gguf"),
+            test_model("WavTokenizer-Large-75-F16.gguf"),
+        ) else {
+            return;
+        };
+        let mut server = server(&model, 2048);
+        let vocoder = Vocoder::load(&vocoder, 4).unwrap();
+        let speech = Speech::new(server.model.clone(), &vocoder, None).unwrap();
+        server.speaking = Some(Speaking {
+            speech,
+            vocoder: Mutex::new(vocoder),
+        });
+        let json = "application/json";
+        let body = br#"{"input": "Hello there.", "temperature": 0}"#;
+        let (status, kind, file) = ask(&server, "/v1/audio/speech", json, body);
+        assert_eq!((status, kind.as_str()), (200, "audio/wav"));
+        let sound = wav::read(&file).unwrap();
+        assert!(sound.rate == 24_000 && sound.seconds() > 0.5, "{sound:?}");
+        let body = br#"{"input": "Goodbye.", "response_format": "pcm", "seed": 7}"#;
+        let (status, kind, samples) = ask(&server, "/v1/audio/speech", json, body);
+        let pcm = "audio/pcm;rate=24000;encoding=signed-int;bits=16";
+        assert_eq!((status, kind.as_str()), (200, pcm));
+        assert!(samples.len() % 2 == 0 && samples.len() > 24_000);
+        for body in [
+            r#"{"input": 5}"#,
+            r#"{"input": "Hi.", "response_format": "mp3"}"#,
+            r#"{"input": "Hi.", "stream_format": "sse"}"#,
+            r#"{"input": "!!!"}"#,
+        ] {
+            let (status, ..) = ask(&server, "/v1/audio/speech", json, body.as_bytes());
+            assert_eq!(status, 400, "{body}");
+        }
+        // A model that speaks has no chat format, and writes nothing down.
+        let form = "multipart/form-data; boundary=x";
+        let (status, ..) = ask(&server, "/v1/audio/transcriptions", form, b"--x--\r\n");
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn sounds_are_heard_in_chats_and_written_down() {
+        let (Some(model), Some(encoders)) = (
+            test_model("Llama-3.2-1B-Instruct-Q4_K_M.gguf"),
+            test_model("mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf"),
+        ) else {
+            return;
+        };
+        let mut server = server(&model, 1024);
+        let json = "application/json";
+        let jfk =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden/hear/jfk.wav");
+        let jfk = std::fs::read(jfk).unwrap();
+        let chat = |sound: &[u8]| {
+            let data: String = base64(sound);
+            let body = format!(
+                r#"{{"messages": [{{"role": "user", "content": [
+                    {{"type": "text", "text": "Who said this?"}},
+                    {{"type": "input_audio", "input_audio": {{"data": "{data}"}}}}]}}],
+                    "max_tokens": 4, "temperature": 0}}"#
+            );
+            body.into_bytes()
+        };
+        // Without its encoders, a model does not hear.
+        let (status, _, answer) = ask(&server, "/v1/chat/completions", json, &chat(&jfk));
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&answer));
+        server.hearing = Some(sound::open_projector(encoders.to_str().unwrap(), 0).unwrap());
+        let (status, _, answer) = ask(&server, "/v1/chat/completions", json, &chat(&jfk));
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(status == 200 && answer.contains("\"content\""), "{answer}");
+        // A form, as OpenAI's clients send it.
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"file\"; \
+            filename=\"jfk.wav\"\r\n\r\n"
+            .to_vec();
+        body.extend_from_slice(&jfk);
+        body.extend_from_slice(
+            b"\r\n--b\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n\
+              text\r\n--b--\r\n",
+        );
+        let form = "multipart/form-data; boundary=b";
+        let (status, kind, text) = ask(&server, "/v1/audio/transcriptions", form, &body);
+        assert_eq!((status, kind.as_str()), (200, "text/plain; charset=utf-8"));
+        assert!(!text.is_empty());
+        // Seven minutes of silence make 2,618 rows, more than the context
+        // holds: refused before they are encoded.
+        let silence = wav::write(&vec![0.0; 7 * 60 * 1000], 1000);
+        let start = std::time::Instant::now();
+        let (status, _, answer) = ask(&server, "/v1/chat/completions", json, &chat(&silence));
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(status == 400 && answer.contains("2618 rows"), "{answer}");
+        assert!(start.elapsed().as_secs() < 2, "the sound was encoded");
+    }
+
+    /// Bytes in base64, with padding.
+    fn base64(bytes: &[u8]) -> String {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for group in bytes.chunks(3) {
+            let mut word = [0u8; 3];
+            word[..group.len()].copy_from_slice(group);
+            let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+            for index in 0..4 {
+                let six = (bits >> (18 - 6 * index)) & 63;
+                let padding = index > group.len();
+                out.push(if padding {
+                    '='
+                } else {
+                    alphabet[six as usize] as char
+                });
+            }
+        }
+        out
     }
 }

@@ -26,8 +26,8 @@ pub const SOUND_SPECS: [Spec; 2] = [
     value(
         "audio",
         None,
-        "A sound for the model to hear, a WAV file, with --mmproj. Repeatable. \
-         <__media__> in the prompt says where",
+        "A sound for the model to hear, with --mmproj: a WAV file, or 16-bit samples at 24 kHz \
+         in a .pcm file. May be repeated. <__media__> in the prompt says where each goes",
     ),
 ];
 
@@ -47,10 +47,11 @@ pub fn open_projector(path: &str, threads: usize) -> Result<Projector, String> {
     Ok(projector)
 }
 
-/// Reads a sound file: a WAV file of any rate and number of channels.
+/// Reads a sound file: a WAV file of any rate and number of channels, or
+/// raw 16-bit samples at 24 kHz if its name ends in `.pcm` or `.raw`.
 pub fn read_sound(path: &str) -> Result<Sound, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-    wav::read(&bytes).map_err(|error| format!("{path}: {error}"))
+    wav::read_named(&bytes, path).map_err(|error| format!("{path}: {error}"))
 }
 
 /// The attachment of a sound: what the encoder makes of it, which must be
@@ -72,8 +73,9 @@ pub fn attach(projector: &Projector, sound: &Sound, model: &Model) -> Result<Att
     Ok(Attachment::new(pieces))
 }
 
-/// The sounds of `--audio`, attached, or none.
-pub fn attachments(args: &Args, model: &Model) -> Result<Vec<Attachment>, String> {
+/// The sounds of `--audio`, attached, or none. Sounds whose rows would not
+/// fit in a context of `n_ctx` are refused before they are encoded.
+pub fn attachments(args: &Args, model: &Model, n_ctx: usize) -> Result<Vec<Attachment>, String> {
     let paths = args.all("audio");
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -86,12 +88,31 @@ pub fn attachments(args: &Args, model: &Model) -> Result<Vec<Attachment>, String
         .or(args.number("threads")?)
         .unwrap_or(0);
     let projector = open_projector(path, threads)?;
-    let mut attachments = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let sound = read_sound(path)?;
-        attachments.push(attach(&projector, &sound, model)?);
+    let sounds = paths
+        .iter()
+        .map(|path| read_sound(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    fits(&projector, &sounds, n_ctx)?;
+    let attach = |sound: &Sound| attach(&projector, sound, model);
+    sounds.iter().map(attach).collect()
+}
+
+/// Whether the rows of `sounds` fit in a context of `n_ctx`, which is
+/// known before they are encoded, the long part of the work.
+pub fn fits(projector: &Projector, sounds: &[Sound], n_ctx: usize) -> Result<(), String> {
+    let mut rows = 0usize;
+    for sound in sounds {
+        let heard = projector
+            .heard_rows(sound)
+            .map_err(|error| error.to_string())?;
+        rows = rows.saturating_add(heard);
     }
-    Ok(attachments)
+    match rows < n_ctx {
+        true => Ok(()),
+        false => Err(format!(
+            "the sounds make {rows} rows, which do not fit in a context of {n_ctx}"
+        )),
+    }
 }
 
 /// What stands for a sound in a prompt, as in llama.cpp's.
