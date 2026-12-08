@@ -157,6 +157,16 @@ impl Projector {
         self.settings(kind).is_some()
     }
 
+    /// The width of the rows its encoder of images makes, which must be
+    /// what the language model reads ([`media_width`]). Wider than the
+    /// model's embeddings where rows of media add more after the first
+    /// blocks (Qwen3-VL). `None` when it has no encoder of images.
+    ///
+    /// [`media_width`]: crate::model::Config::media_width
+    pub fn image_width(&self) -> Option<usize> {
+        self.vision.as_ref().map(Vision::width)
+    }
+
     /// The width of the rows it makes, which must be the language model's.
     pub fn output_width(&self) -> usize {
         let settings = self.image.as_ref().or(self.sound.as_ref());

@@ -5,6 +5,7 @@ pub mod config;
 pub mod devices;
 pub mod diffuse;
 pub mod embed;
+pub mod image;
 pub mod info;
 pub mod perplexity;
 pub mod pull;

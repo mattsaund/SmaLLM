@@ -151,7 +151,7 @@ impl Qwen {
 
     /// The width of a row of what comes out: the model's, side by side with
     /// those of the deepstack blocks.
-    fn output(&self) -> usize {
+    pub fn output(&self) -> usize {
         self.merger_down.rows * (1 + self.deepstack.len())
     }
 

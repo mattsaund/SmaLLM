@@ -10,6 +10,7 @@ use smallm::gguf::Part;
 use smallm::model::{Embedder, Pooling};
 
 use super::embed::{POOLING, pooling};
+use super::image::{self, MMPROJ};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
     describe, load_model, overflow_options, sampler_config, session_config,
@@ -26,7 +27,7 @@ const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 8] = [
     value(
         "host",
         None,
@@ -50,6 +51,7 @@ const SPECS: [Spec; 7] = [
         "Folder that clients may save the context to and load it from (default: none)",
     ),
     POOLING,
+    MMPROJ,
 ];
 
 fn specs() -> Vec<Spec> {
@@ -74,7 +76,8 @@ pub fn help() -> String {
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
          /v1/systemone. The sampling options set the defaults for requests\n\
-         that do not give their own.\n\n\
+         that do not give their own. A model sees the images of chats\n\
+         through its mmproj file, found next to it or named with --mmproj.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -111,7 +114,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if list.is_empty() {
         return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
     }
-    for option in ["lora", "control-vector", "model-draft"] {
+    for option in ["lora", "control-vector", "model-draft", "mmproj"] {
         if list.len() > 1 && args.given(option) {
             return Err(format!(
                 "--{option} is for one model, and there are several"
@@ -200,8 +203,26 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     if !(1..=64).contains(&count) {
         return Err("--parallel must be 1 to 64".into());
     }
+    // An encoder of images, if the model has one. Images are read on the
+    // CPU alone.
+    let seeing = match image::encoders(args, name, model, args.given("mmproj"))? {
+        Some((path, _)) if image::refused(&session).is_some() => {
+            eprintln!(
+                "smallm: {} is not used: images are read on the CPU, and the model runs on a \
+                 GPU. --device cpu reads them",
+                path.display()
+            );
+            None
+        }
+        Some((path, projector)) => {
+            eprintln!("images through {}", path.display());
+            Some(projector)
+        }
+        None => None,
+    };
     let pool = Pool::new(session, count, parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
+    server.seeing = seeing;
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_config(args, model)?;
     server.seed = args.number("seed")?;

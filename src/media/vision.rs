@@ -48,6 +48,14 @@ impl Vision {
         }
     }
 
+    /// The width of the rows it makes.
+    pub fn width(&self) -> usize {
+        match self {
+            Vision::Gemma3(gemma) => gemma.output,
+            Vision::Qwen(qwen) => qwen.output(),
+        }
+    }
+
     /// The pieces of an image: rows of media, and the markup around them.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let (begin, end) = projector.marks(Kind::Image);

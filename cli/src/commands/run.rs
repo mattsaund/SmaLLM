@@ -3,7 +3,9 @@
 //! With a prompt on the command line, in a file or piped in, the model
 //! answers once and the program exits. Without one, it opens a chat that
 //! keeps the conversation in context from turn to turn. Diffusion models
-//! only answer once, see `diffuse.rs`.
+//! only answer once, see `diffuse.rs`. Images go with a prompt through
+//! `--image`, or with a message of the chat through `/image`, see
+//! `image.rs`.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -11,10 +13,13 @@ use std::path::Path;
 
 use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Options, Stats};
+use smallm::gpu::DeviceChoice;
 use smallm::json::Json;
+use smallm::media::{Attachment, Piece};
 use smallm::{Model, Session};
 
 use super::diffuse::{self, DIFFUSION_SPECS};
+use super::image::{self, IMAGE_SPECS, Sight};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS,
     chat_template, describe, load_model, sampler_config, stats_line,
@@ -67,6 +72,7 @@ fn specs() -> Vec<Spec> {
         .chain(DRAFT_SPECS)
         .chain(TEMPLATE_SPECS)
         .chain(DIFFUSION_SPECS)
+        .chain(IMAGE_SPECS)
         .collect()
 }
 
@@ -74,7 +80,10 @@ pub fn help() -> String {
     format!(
         "Usage: smallm run <model> [prompt] [options]\n\n\
          Answers the prompt and exits. Without a prompt, opens a chat.\n\
-         The model is a .gguf file or the name of a downloaded model.\n\n\
+         The model is a .gguf file or the name of a downloaded model.\n\
+         With --image, a model that sees images answers about them. Its\n\
+         encoder of images, an mmproj file, is found next to it, or named\n\
+         with --mmproj. In a chat, /image shows one with the next message.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -106,8 +115,13 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let prompt = one_shot_prompt(&args)?;
         return diffuse::answer(&args, model, template.as_ref(), prompt, report.stats);
     }
-    let mut session =
-        Session::new(model.clone(), super::session_config(&args)?).map_err(|e| e.to_string())?;
+    let mut config = super::session_config(&args)?;
+    // Images are read on the CPU alone, so a prompt with one runs there
+    // unless the command line says otherwise.
+    if args.given("image") && !args.given("device") {
+        config.device = DeviceChoice::Cpu;
+    }
+    let mut session = Session::new(model.clone(), config).map_err(|e| e.to_string())?;
     super::add_drafter(&mut session, &args)?;
     let (overflow, keep) = super::overflow_options(&args)?;
     let options = Options {
@@ -141,18 +155,29 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(system) = args.get("system") {
         talk.system = Some(system.to_string());
     }
-    match one_shot_prompt(&args)? {
+    if let Some(reason) = image::refused(&session).filter(|_| args.given("image")) {
+        return Err(reason);
+    }
+    let images = image::attachments(&args, name, model, verbose)?;
+    // Images without a question are to be described.
+    let prompt = match one_shot_prompt(&args)? {
+        None if !images.is_empty() => Some(String::new()),
+        prompt => prompt,
+    };
+    match prompt {
         Some(prompt) => {
             let stats = match &template {
-                Some(template) => talk.answer(&mut session, template, &prompt, &options)?,
-                None => complete(&mut session, &prompt, &options)?,
+                Some(template) => talk.answer(&mut session, template, &prompt, images, &options)?,
+                None => complete(&mut session, &prompt, &images, &options)?,
             };
             println!();
             report.answer(&stats);
         }
         None => {
             let template = template.as_ref();
-            chat(&mut session, model, template, &mut talk, &options, report)?
+            let mut sight = Sight::new(&args, name);
+            let chat_with = (&mut talk, &mut sight);
+            chat(&mut session, model, template, chat_with, &options, report)?
         }
     }
     match file {
@@ -166,32 +191,96 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
 struct Conversation {
     system: Option<String>,
     messages: Vec<Message>,
+    /// The images of the messages, whose markers their text holds.
+    images: Vec<Attachment>,
 }
 
 impl Conversation {
-    /// Answers `prompt` as the next message, and keeps both.
+    /// Answers `prompt`, with `images`, as the next message, and keeps
+    /// both.
     fn answer(
         &mut self,
         session: &mut Session,
         template: &Format,
         prompt: &str,
+        images: Vec<Attachment>,
         options: &Options,
     ) -> Result<Stats, String> {
-        self.messages.push(Message::new(Role::User, prompt));
+        let content = image::place(prompt, &images);
+        self.images.extend(images);
+        self.messages.push(Message::new(Role::User, content));
         let mut messages: Vec<Message> = self
             .system
             .iter()
             .map(|text| Message::new(Role::System, text))
             .collect();
         messages.extend(self.messages.iter().cloned());
-        let (reply, stats) = answer(session, template, &messages, options)?;
+        let (reply, stats) = answer(session, template, &messages, &self.images, options)?;
         self.messages.push(Message::new(Role::Assistant, reply));
         Ok(stats)
     }
 
     fn clear(&mut self, session: &mut Session) {
         self.messages.clear();
+        self.images.clear();
         session.clear();
+    }
+
+    /// The images, as a saved conversation keeps them: each one's marker
+    /// and pieces, with the rows of its media named by their ids. The rows
+    /// themselves are in the context, which is saved with it.
+    fn images_json(&self) -> Json {
+        let piece = |piece: &Piece| match piece {
+            Piece::Markup(text) => Json::object([("markup", Json::string(text))]),
+            Piece::Token(token) => Json::object([("token", Json::Number(f64::from(*token)))]),
+            Piece::Media(media) => {
+                Json::object([("media", Json::string(format!("{:016x}", media.id())))])
+            }
+        };
+        let images = self.images.iter().map(|image| {
+            let pieces = image.pieces().iter().map(piece).collect();
+            Json::object([
+                ("marker", Json::string(image.marker())),
+                ("pieces", Json::Array(pieces)),
+            ])
+        });
+        Json::Array(images.collect())
+    }
+
+    /// Takes back the images of a saved conversation, with the rows that
+    /// the context of `session` holds of them. Each gets a marker of its own
+    /// again, which takes the old one's place in the messages. An image
+    /// whose rows the context no longer holds is left out of the messages.
+    fn restore_images(&mut self, saved: &Json, session: &Session) {
+        let prompt = session.prompt();
+        let held = |id: &str| {
+            let id = u64::from_str_radix(id, 16).ok()?;
+            let found = prompt.media().iter().find(|placed| placed.media.id() == id);
+            found.map(|placed| std::sync::Arc::clone(&placed.media))
+        };
+        for image in saved.as_array().unwrap_or(&[]) {
+            let marker = image.get("marker").and_then(Json::as_str).unwrap_or("");
+            let pieces = image.get("pieces").and_then(Json::as_array).unwrap_or(&[]);
+            let piece = |piece: &Json| {
+                let text = |name: &str| piece.get(name).and_then(Json::as_str);
+                if let Some(markup) = text("markup") {
+                    return Some(Piece::Markup(markup.to_string()));
+                }
+                if let Some(token) = piece.get("token").and_then(Json::as_usize) {
+                    return Some(Piece::Token(u32::try_from(token).ok()?));
+                }
+                held(text("media")?).map(Piece::Media)
+            };
+            let pieces: Option<Vec<Piece>> = pieces.iter().map(piece).collect();
+            let restored = pieces.map(Attachment::new);
+            let new_marker = restored.as_ref().map_or("", Attachment::marker);
+            if !marker.is_empty() {
+                for message in &mut self.messages {
+                    message.content = message.content.replace(marker, new_marker);
+                }
+            }
+            self.images.extend(restored);
+        }
     }
 
     /// Saves the conversation, and the context the model has of it.
@@ -206,6 +295,7 @@ impl Conversation {
         let note = Json::object([
             ("system", system),
             ("messages", Json::Array(messages.collect())),
+            ("images", self.images_json()),
         ]);
         // The new file takes the old one's place once it is whole.
         let mut partial = path.as_os_str().to_owned();
@@ -239,7 +329,7 @@ impl Conversation {
                 .get("system")
                 .and_then(Json::as_str)
                 .map(str::to_string),
-            messages: Vec::new(),
+            ..Conversation::default()
         };
         for message in note.get("messages").and_then(Json::as_array).unwrap_or(&[]) {
             let text = |name: &str| message.get(name).and_then(Json::as_str);
@@ -247,6 +337,9 @@ impl Conversation {
                 let role = Role::from_name(role).ok_or_else(|| error(&"unknown role"))?;
                 talk.messages.push(Message::new(role, content));
             }
+        }
+        if let Some(images) = note.get("images") {
+            talk.restore_images(images, session);
         }
         Ok(talk)
     }
@@ -299,26 +392,41 @@ fn print_piece(piece: &str) -> bool {
         && !term::interrupted()
 }
 
-/// Completes a plain text prompt.
-fn complete(session: &mut Session, prompt: &str, options: &Options) -> Result<Stats, String> {
+/// Completes a plain text prompt, with `images` where it says or before it.
+fn complete(
+    session: &mut Session,
+    prompt: &str,
+    images: &[Attachment],
+    options: &Options,
+) -> Result<Stats, String> {
     term::begin_generation();
-    let result = generate::run(session, prompt, options, print_piece);
+    let result = match images.is_empty() {
+        true => generate::run(session, prompt, options, print_piece),
+        false => {
+            let tokenizer = session.model().tokenizer();
+            let prompt = generate::text_prompt(tokenizer, &image::place(prompt, images), images);
+            generate::run_prompt(session, &prompt, options, print_piece)
+        }
+    };
     term::end_generation();
     result.map_err(|error| error.to_string())
 }
 
-/// Answers a conversation. Returns the answer and how it went.
+/// Answers a conversation whose messages hold the markers of `images`.
+/// Returns the answer and how it went.
 fn answer(
     session: &mut Session,
     template: &Format,
     messages: &[Message],
+    images: &[Attachment],
     options: &Options,
 ) -> Result<(String, Stats), String> {
     let tokenizer = session.model().tokenizer();
-    let (tokens, dropped) = generate::chat_tokens_fitting(
+    let (prompt, dropped) = generate::chat_prompt_fitting(
         tokenizer,
         template,
         messages,
+        images,
         session.n_ctx(),
         ANSWER_RESERVE,
         options.overflow,
@@ -328,8 +436,9 @@ fn answer(
     // prompt and the first question.
     let mut options = options.clone();
     options.keep = options.keep.or_else(|| {
-        Some(generate::opening_tokens(
-            tokenizer, template, messages, &tokens,
+        let tokens = prompt.tokens();
+        Some(generate::opening_places(
+            tokenizer, template, messages, images, tokens,
         ))
     });
     let options = &options;
@@ -345,7 +454,7 @@ fn answer(
     let mut reply = String::new();
     let mut thinking = false;
     term::begin_generation();
-    let result = generate::run_tokens_with(session, &tokens, &options, |piece| {
+    let result = generate::run_prompt_with(session, &prompt, &options, |piece| {
         if piece.reasoning {
             if !show_reasoning {
                 return !term::interrupted();
@@ -369,6 +478,7 @@ fn answer(
 
 const CHAT_HELP: &str = "\
 Commands:
+  /image <file>     show the model an image, a PNG or JPEG file, with the next message
   /clear            forget the conversation
   /system <text>    set the system message and start over
   /save <file>      save the conversation
@@ -378,12 +488,12 @@ Commands:
 Start a message with \"\"\" to write several lines, and end it the same way.
 Ctrl+C stops an answer.";
 
-/// The interactive chat.
+/// The interactive chat, and the encoders its images go through.
 fn chat(
     session: &mut Session,
     model: &Model,
     template: Option<&Format>,
-    talk: &mut Conversation,
+    (talk, sight): (&mut Conversation, &mut Sight<'_>),
     options: &Options,
     report: Report,
 ) -> Result<(), String> {
@@ -399,6 +509,8 @@ fn chat(
     }
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
+    // The images that go with the next message.
+    let mut images: Vec<Attachment> = Vec::new();
     loop {
         eprint!(">>> ");
         let _ = io::stderr().flush();
@@ -415,10 +527,21 @@ fn chat(
             }
             "/clear" => {
                 talk.clear(session);
+                images.clear();
                 eprintln!("Conversation cleared.");
                 continue;
             }
             _ => {}
+        }
+        if let Some(path) = input.strip_prefix("/image ") {
+            match sight.attach(session, path.trim()) {
+                Ok(image) => {
+                    images.push(image);
+                    eprintln!("The image goes with the next message.");
+                }
+                Err(error) => eprintln!("smallm: {error}"),
+            }
+            continue;
         }
         if let Some(text) = input.strip_prefix("/system") {
             talk.system = Some(text.trim().to_string()).filter(|text| !text.is_empty());
@@ -454,9 +577,10 @@ fn chat(
             continue;
         }
 
+        let images = std::mem::take(&mut images);
         let stats = match template {
-            Some(template) => talk.answer(session, template, input, options)?,
-            None => complete(session, input, options)?,
+            Some(template) => talk.answer(session, template, input, images, options)?,
+            None => complete(session, input, &images, options)?,
         };
         println!();
         report.answer(&stats);
