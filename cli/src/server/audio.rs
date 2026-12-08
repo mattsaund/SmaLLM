@@ -29,10 +29,6 @@ use super::api::{Server, parse_body, send_error, send_json};
 use super::http::{self, Client, Request};
 use crate::commands::sound;
 
-/// What a model is asked about a sound when the request asks nothing, as
-/// llama.cpp's server asks it.
-const TRANSCRIBE: &str = "Transcribe audio to text";
-
 /// What a speech model speaks with.
 pub struct Speaking {
     pub speech: Speech,
@@ -226,7 +222,7 @@ impl Server {
         };
         let mut question = field("prompt")
             .filter(|prompt| !prompt.is_empty())
-            .unwrap_or_else(|| TRANSCRIBE.to_string());
+            .unwrap_or_else(|| sound::TRANSCRIBE.to_string());
         if let Some(language) = field("language").filter(|language| !language.is_empty()) {
             question.push_str(&format!(" (language: {language})"));
         }
@@ -237,6 +233,10 @@ impl Server {
             Ok(prompt) => prompt,
             Err(error) => return send_error(out, 400, &error.to_string()),
         };
+        if prompt.len() >= pool.n_ctx() {
+            let message = "the prompt does not fit in the context window";
+            return send_error(out, 400, message);
+        }
         let mut sampler = self.sampler.clone();
         if let Some(temperature) = field("temperature").and_then(|t| t.parse().ok()) {
             sampler.temperature = temperature;
