@@ -5,12 +5,13 @@
 //! embeddings of a sound, and the prompt holds them where a marker of the
 //! sound is, after the chat template has written the conversation.
 
-use smallm::Model;
 use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role};
 use smallm::generate;
+use smallm::gpu::DeviceChoice;
 use smallm::media::{Attachment, Kind, Piece, Projector};
 use smallm::request::MEDIA_MARK;
+use smallm::{Model, SessionConfig};
 
 use crate::args::{Args, Spec, value};
 
@@ -18,7 +19,8 @@ use crate::args::{Args, Spec, value};
 pub const MMPROJ: Spec = value(
     "mmproj",
     None,
-    "The encoders that read images and sounds for the model, an mmproj file",
+    "The encoders that read images and sounds for the model, an mmproj file. They run on \
+     the CPU, and the model with them unless --device names a GPU",
 );
 
 /// Options of `smallm run` that give a model sounds to hear.
@@ -32,6 +34,17 @@ pub const SOUND_SPECS: [Spec; 2] = [
          prompt says where each goes",
     ),
 ];
+
+/// The session settings of a model that hears. Rows of media are read on
+/// the CPU alone for now, so the model runs there too when the command line
+/// leaves the device to the program.
+pub fn hearing_config(args: &Args) -> Result<SessionConfig, String> {
+    let mut config = super::session_config(args)?;
+    if matches!(config.device, DeviceChoice::Auto) {
+        config.device = DeviceChoice::Cpu;
+    }
+    Ok(config)
+}
 
 /// What a model is asked about a sound it is given without a question, as
 /// llama.cpp's server asks it for a transcription.

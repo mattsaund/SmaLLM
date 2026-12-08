@@ -110,8 +110,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let prompt = one_shot_prompt(&args)?;
         return diffuse::answer(&args, model, template.as_ref(), prompt, report.stats);
     }
-    let mut session =
-        Session::new(model.clone(), super::session_config(&args)?).map_err(|e| e.to_string())?;
+    let config = match args.all("audio").is_empty() {
+        true => super::session_config(&args)?,
+        false => sound::hearing_config(&args)?,
+    };
+    let mut session = Session::new(model.clone(), config).map_err(|e| e.to_string())?;
     super::add_drafter(&mut session, &args)?;
     let (overflow, keep) = super::overflow_options(&args)?;
     let options = Options {

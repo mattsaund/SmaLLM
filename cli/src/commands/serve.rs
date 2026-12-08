@@ -11,7 +11,7 @@ use smallm::model::{Embedder, Pooling};
 use smallm::speech::Speech;
 
 use super::embed::{POOLING, pooling};
-use super::sound::{MMPROJ, open_projector};
+use super::sound::{MMPROJ, hearing_config, open_projector};
 use super::speak::{SPEAKER, VOCODER, open_vocoder, speaker};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
@@ -196,8 +196,11 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
         );
     }
     let template = chat_template(args, model)?;
-    let mut session =
-        Session::new(model.clone(), session_config(args)?).map_err(|error| error.to_string())?;
+    let config = match args.get("mmproj") {
+        Some(_) => hearing_config(args)?,
+        None => session_config(args)?,
+    };
+    let mut session = Session::new(model.clone(), config).map_err(|error| error.to_string())?;
     super::add_drafter(&mut session, args)?;
     eprintln!(
         "{}, context {}, chat format {}",
