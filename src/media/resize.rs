@@ -186,7 +186,12 @@ pub(crate) fn fit_and_pad(
     let fitted_w = ((image.width() as f32 * scale).ceil() as usize).clamp(1, width);
     let fitted_h = ((image.height() as f32 * scale).ceil() as usize).clamp(1, height);
     let fitted = resize(image, fitted_w, fitted_h, filter);
-    let mut pixels: Vec<u8> = color.iter().copied().cycle().take(width * height * 3).collect();
+    let mut pixels: Vec<u8> = color
+        .iter()
+        .copied()
+        .cycle()
+        .take(width * height * 3)
+        .collect();
     let (left, top) = ((width - fitted_w) / 2, (height - fitted_h) / 2);
     for y in 0..fitted_h {
         let from = &fitted.pixels()[y * fitted_w * 3..(y + 1) * fitted_w * 3];
@@ -232,7 +237,10 @@ mod tests {
             for (w, h) in [(7, 9), (2, 2), (5, 1), (1, 3)] {
                 let out = resize(&flat, w, h, filter);
                 assert_eq!((out.width(), out.height()), (w, h));
-                assert!(out.pixels().chunks(3).all(|p| p == [10, 200, 30]), "{filter:?}");
+                assert!(
+                    out.pixels().chunks(3).all(|p| p == [10, 200, 30]),
+                    "{filter:?}"
+                );
             }
         }
     }

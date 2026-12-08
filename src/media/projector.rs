@@ -311,11 +311,56 @@ mod tests {
         Projector::from_gguf(Gguf::from_bytes(builder.build())?, 1)
     }
 
+    /// A tiny Gemma 3 encoder of two blocks, with weights of its own:
+    /// images of 8 by 8 pixels in patches of 2, the 4 by 4 patches pooled
+    /// in squares of 2, rows of 8 projected to 12.
     fn vision(builder: &mut Builder) {
         settings_of(builder, 2);
+        builder.u32("clip.vision.image_size", 8);
+        builder.u32("clip.vision.patch_size", 2);
+        builder.u32("clip.vision.projector.scale_factor", 2);
+        builder.f32s("clip.vision.image_mean", &[0.5; 3]);
+        builder.f32s("clip.vision.image_std", &[0.5; 3]);
+        // Small numbers that look random, the same on every run.
+        let mut seed = 7u32;
+        let mut values = |n: u64| -> Vec<f32> {
+            let next = |_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.5
+            };
+            (0..n).map(next).collect()
+        };
+        let (width, n_ff, output) = (8u64, 16u64, 12u64);
+        let mut tensor = |name: &str, dims: &[u64]| {
+            let values = values(dims.iter().product());
+            builder.tensor_f32(name, dims, &values);
+        };
+        tensor("v.patch_embd.weight", &[2, 2, 3, width]);
+        tensor("v.patch_embd.bias", &[width]);
+        tensor("v.position_embd.weight", &[width, 16]);
+        for block in 0..2 {
+            let name = |part: &str| format!("v.blk.{block}.{part}");
+            for map in ["attn_q", "attn_k", "attn_v", "attn_out"] {
+                tensor(&name(&format!("{map}.weight")), &[width, width]);
+                tensor(&name(&format!("{map}.bias")), &[width]);
+            }
+            for norm in ["ln1", "ln2"] {
+                tensor(&name(&format!("{norm}.weight")), &[width]);
+                tensor(&name(&format!("{norm}.bias")), &[width]);
+            }
+            tensor(&name("ffn_up.weight"), &[width, n_ff]);
+            tensor(&name("ffn_up.bias"), &[n_ff]);
+            tensor(&name("ffn_down.weight"), &[n_ff, width]);
+            tensor(&name("ffn_down.bias"), &[width]);
+        }
+        tensor("v.post_ln.weight", &[width]);
+        tensor("v.post_ln.bias", &[width]);
+        tensor("mm.soft_emb_norm.weight", &[width]);
+        // Stored as a row of outputs for each input, as Gemma 3's is.
+        tensor("mm.input_projection.weight", &[output, width]);
     }
 
-    /// An encoder of images of `layers` blocks.
+    /// The settings of an encoder of images of `layers` blocks.
     fn settings_of(builder: &mut Builder, layers: u32) {
         builder.bool("clip.has_vision_encoder", true);
         builder.string("clip.projector_type", "gemma3");
@@ -328,6 +373,45 @@ mod tests {
         ] {
             builder.u32(&format!("clip.vision.{key}"), value);
         }
+    }
+
+    #[test]
+    fn an_encoder_makes_rows_of_an_image() {
+        use crate::model::Layout;
+        let projector = file(vision).unwrap();
+        let gradient = |shift: usize| {
+            let pixels = (0..12 * 6 * 3).map(|at| ((at * 7 + shift) % 256) as u8);
+            Image::new(12, 6, pixels.collect()).unwrap()
+        };
+        let pieces = projector.image_pieces(&gradient(0)).unwrap();
+        let [
+            Piece::Markup(begin),
+            Piece::Media(media),
+            Piece::Markup(end),
+        ] = &pieces[..]
+        else {
+            panic!("an image is its rows between Gemma 3's marks");
+        };
+        assert_eq!((begin.as_str(), end.as_str()), projector.marks(Kind::Image));
+        // Four pooled rows of the projection's width, which see each other.
+        assert_eq!((media.len(), media.width()), (4, 12));
+        assert_eq!(
+            media.layout(),
+            Layout::Grid {
+                width: 2,
+                height: 2
+            }
+        );
+        assert!(media.is_together());
+        assert!(media.rows().iter().all(|value| value.is_finite()));
+        // The same image makes the same rows, another image others.
+        let again = projector.attach_image(&gradient(0)).unwrap();
+        let again = again.media().next().unwrap();
+        assert_eq!((again.rows(), again.id()), (media.rows(), media.id()));
+        let other = projector.attach_image(&gradient(5)).unwrap();
+        let other = other.media().next().unwrap();
+        assert_ne!(other.id(), media.id());
+        assert_ne!(other.rows(), media.rows());
     }
 
     #[test]

@@ -121,7 +121,13 @@ impl PatchEmbedding {
 
     /// The rows of the patches of planes of `width` by `height` floats, one
     /// plane per channel: patch after patch, a row of patches at a time.
-    fn apply(&self, projector: &Projector, planes: &[f32], width: usize, height: usize) -> Vec<f32> {
+    fn apply(
+        &self,
+        projector: &Projector,
+        planes: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Vec<f32> {
         let p = self.patch;
         let (across, down) = (width / p, height / p);
         let cols = 3 * p * p;
@@ -163,7 +169,9 @@ pub(crate) struct Gemma3 {
 
 impl Gemma3 {
     fn bind(projector: &Projector) -> Result<Gemma3> {
-        let settings = projector.settings(Kind::Image).expect("checked by the caller");
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
         let common = Common::read(projector)?;
         let width = settings.width;
         let vit = Vit::bind(
@@ -179,7 +187,9 @@ impl Gemma3 {
         let side = common.image_size / common.patch_size;
         let positions = vit::matrix_of(projector, "v.position_embd.weight", side * side)?.matrix;
         if positions.cols != width {
-            return Err(Error::format("the positions of the patches have another width"));
+            return Err(Error::format(
+                "the positions of the patches have another width",
+            ));
         }
         let pool = projector
             .gguf()
@@ -217,7 +227,8 @@ impl Gemma3 {
             read_row(map, &self.positions, index, &mut row);
             vit::add(patch, &row);
         }
-        self.vit.run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
+        self.vit
+            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
         // Squares of patches averaged into one row each.
         let side = size / self.common.patch_size;
         let (pool, pooled_side) = (self.pool, side / self.pool);
@@ -256,7 +267,12 @@ fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
 /// A matrix the file stores as `inputs` rows of `outputs`, turned into one
 /// of `outputs` rows of `inputs` that the multiply reads, in memory of its
 /// own. Half floats stay half floats.
-fn transposed(projector: &Projector, name: &str, inputs: usize, outputs: usize) -> Result<(Linear, Mapping)> {
+fn transposed(
+    projector: &Projector,
+    name: &str,
+    inputs: usize,
+    outputs: usize,
+) -> Result<(Linear, Mapping)> {
     let stored = projector.linear(name.trim_end_matches(".weight"), inputs, outputs)?;
     let matrix = stored.matrix;
     let mut row = vec![0.0f32; outputs];
@@ -271,7 +287,10 @@ fn transposed(projector: &Projector, name: &str, inputs: usize, outputs: usize) 
     let (ty, bytes): (TensorType, Vec<u8>) = match matrix.ty {
         TensorType::F16 => (
             TensorType::F16,
-            values.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
+            values
+                .iter()
+                .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                .collect(),
         ),
         _ => (
             TensorType::F32,

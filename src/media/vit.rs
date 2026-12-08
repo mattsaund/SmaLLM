@@ -27,12 +27,12 @@ const QUERIES: usize = 32;
 /// The activation of the networks of the blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Activation {
-    /// GELU, with tanh, on the up projection alone.
+    /// GELU, with tanh.
     Gelu,
     /// GELU's quick form, `x * sigmoid(1.702 x)`.
     GeluQuick,
-    /// SiLU of a gate, times the up projection.
-    SiluGated,
+    /// SiLU, `x * sigmoid(x)`.
+    Silu,
 }
 
 /// One block's weights.
@@ -149,8 +149,8 @@ impl Vit {
     }
 
     /// Runs the blocks over `x`, rows of `width`, in place, and the norm
-    /// after them unless `skip_post_norm`. `taps` are called with the rows
-    /// after the blocks that `pass.taps` names.
+    /// after them where there is one. `tap` is called with the rows after
+    /// each block that `pass.taps` names.
     pub fn run(
         &self,
         projector: &Projector,
@@ -163,18 +163,25 @@ impl Vit {
         let mut h = vec![0.0f32; x.len()];
         let (mut q, mut k, mut v) = (vec![0.0; x.len()], vec![0.0; x.len()], vec![0.0; x.len()]);
         let mut attended = vec![0.0f32; x.len()];
+        // The window of blocks that see the whole image.
+        let whole_image = 0..n;
         for (index, block) in self.blocks.iter().enumerate() {
             self.norm(projector, x, &block.norm1, &mut h);
-            multiply(projector, &h, d, &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)]);
+            multiply(
+                projector,
+                &h,
+                d,
+                &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
+            );
             if let Some(rope) = pass.rope {
                 let head_dim = d / self.heads;
                 rotate_rows(&mut q, rope, head_dim);
                 rotate_rows(&mut k, rope, head_dim);
             }
-            let all = [0..n];
+            let all = std::slice::from_ref(&whole_image);
             let windows: &[Range<usize>] = match pass.windows {
                 Some((windows, whole)) if !whole[index] => windows,
-                _ => &all,
+                _ => all,
             };
             attend(projector, &q, &k, &v, self.heads, windows, &mut attended);
             multiply(projector, &attended, d, &mut [(&block.out, &mut h)]);
@@ -210,41 +217,58 @@ impl Vit {
     }
 
     /// The network of a block on the normalized rows `h`, in place, a few
-    /// hundred rows at a time so that its wide middle stays small.
+    /// hundred rows at a time so that its wide middle stays small. With a
+    /// gate, the activation of the gate times the up projection, as
+    /// llama.cpp's `build_ffn` does. Without, the activation of the up
+    /// projection alone.
     fn network(&self, projector: &Projector, block: &Block, h: &mut [f32]) {
         let (d, n_ff) = (self.width, block.up.rows);
         let rows = 256;
+        let kernels = projector.kernels();
         let mut up = vec![0.0f32; rows * n_ff];
         let mut gate = vec![0.0f32; if block.gate.is_some() { rows * n_ff } else { 0 }];
         let ones = vec![1.0f32; n_ff];
         for chunk in h.chunks_mut(rows * d) {
             let count = chunk.len() / d;
             let up = &mut up[..count * n_ff];
-            match &block.gate {
+            // What the activation is taken of, and what it is multiplied by.
+            let (active, by): (&mut [f32], &[f32]) = match &block.gate {
                 Some(gate_map) => {
                     let gate = &mut gate[..count * n_ff];
-                    multiply(projector, chunk, d, &mut [(gate_map, gate), (&block.up, up)]);
-                    for (g, u) in gate.chunks_mut(n_ff).zip(up.chunks(n_ff)) {
-                        projector.kernels().silu_mul(g, u);
-                    }
-                    up.copy_from_slice(gate);
+                    multiply(
+                        projector,
+                        chunk,
+                        d,
+                        &mut [(gate_map, &mut *gate), (&block.up, &mut *up)],
+                    );
+                    (gate, up)
                 }
                 None => {
-                    multiply(projector, chunk, d, &mut [(&block.up, up)]);
-                    for row in up.chunks_mut(n_ff) {
-                        match self.activation {
-                            Activation::Gelu => projector.kernels().gelu_mul(row, &ones),
-                            Activation::GeluQuick => {
-                                for value in row.iter_mut() {
-                                    *value /= 1.0 + (-1.702 * *value).exp();
-                                }
-                            }
-                            Activation::SiluGated => projector.kernels().silu_mul(row, &ones),
+                    multiply(projector, chunk, d, &mut [(&block.up, &mut *up)]);
+                    (up, &ones)
+                }
+            };
+            let gated = block.gate.is_some();
+            for (index, row) in active.chunks_mut(n_ff).enumerate() {
+                let by = match gated {
+                    true => &by[index * n_ff..(index + 1) * n_ff],
+                    false => by,
+                };
+                match self.activation {
+                    Activation::Gelu => kernels.gelu_mul(row, by),
+                    Activation::Silu => kernels.silu_mul(row, by),
+                    Activation::GeluQuick => {
+                        for (value, by) in row.iter_mut().zip(by) {
+                            *value = *value / (1.0 + (-1.702 * *value).exp()) * by;
                         }
                     }
                 }
             }
-            multiply(projector, up, n_ff, &mut [(&block.down, chunk)]);
+            let out = match &block.gate {
+                Some(_) => &gate[..count * n_ff],
+                None => &up[..count * n_ff],
+            };
+            multiply(projector, out, n_ff, &mut [(&block.down, chunk)]);
         }
     }
 }
@@ -288,7 +312,13 @@ const FLOAT_VECTORS: usize = 256;
 /// work widens a few rows of the map to 32 bits once, and meets a few
 /// hundred rows of `x` with them, four at a time, which the engine's row by
 /// row kernels do not share between rows of `x`.
-fn multiply_floats(projector: &Projector, x: &[f32], cols: usize, linear: &Linear, out: &mut [f32]) {
+fn multiply_floats(
+    projector: &Projector,
+    x: &[f32],
+    cols: usize,
+    linear: &Linear,
+    out: &mut [f32],
+) {
     let n = x.len() / cols;
     let rows = linear.rows;
     let matrix = &linear.matrix;
@@ -301,26 +331,30 @@ fn multiply_floats(projector: &Projector, x: &[f32], cols: usize, linear: &Linea
     let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..projector.pool().threads())
         .map(|_| std::sync::Mutex::new(Vec::new()))
         .collect();
-    projector.pool().run_slotted(blocks * chunks, &|unit, slot| {
-        let (block, chunk) = (unit % blocks, unit / blocks);
-        let first = block * FLOAT_ROWS;
-        let count = FLOAT_ROWS.min(rows - first);
-        let vectors = chunk * FLOAT_VECTORS..((chunk + 1) * FLOAT_VECTORS).min(n);
-        let mut widened = slots[slot].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        widened.resize(count * cols, 0.0);
-        for (index, row) in widened.chunks_mut(cols).enumerate() {
-            let start = matrix.offset + (linear.first_row + first + index) * matrix.row_bytes;
-            let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-            crate::tensor::quant::dequantize_row(matrix.ty, bytes, row);
-        }
-        let place = vectors.start * rows + first;
-        let len = ((vectors.len() - 1) * rows + count).min(total - place);
-        // SAFETY: each unit writes its own rows of its own vectors, `rows`
-        // apart, and no other unit writes those.
-        let scores = unsafe { out_at.slice(place, len) };
-        let queries = &x[vectors.start * cols..vectors.end * cols];
-        kernels.dot_rows(queries, &widened, cols, scores, rows);
-    });
+    projector
+        .pool()
+        .run_slotted(blocks * chunks, &|unit, slot| {
+            let (block, chunk) = (unit % blocks, unit / blocks);
+            let first = block * FLOAT_ROWS;
+            let count = FLOAT_ROWS.min(rows - first);
+            let vectors = chunk * FLOAT_VECTORS..((chunk + 1) * FLOAT_VECTORS).min(n);
+            let mut widened = slots[slot]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            widened.resize(count * cols, 0.0);
+            for (index, row) in widened.chunks_mut(cols).enumerate() {
+                let start = matrix.offset + (linear.first_row + first + index) * matrix.row_bytes;
+                let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+                crate::tensor::quant::dequantize_row(matrix.ty, bytes, row);
+            }
+            let place = vectors.start * rows + first;
+            let len = ((vectors.len() - 1) * rows + count).min(total - place);
+            // SAFETY: each unit writes its own rows of its own vectors, `rows`
+            // apart, and no other unit writes those.
+            let scores = unsafe { out_at.slice(place, len) };
+            let queries = &x[vectors.start * cols..vectors.end * cols];
+            kernels.dot_rows(queries, &widened, cols, scores, rows);
+        });
     if let Some(bias) = &linear.bias {
         for row in out.chunks_mut(rows) {
             add(row, bias);
@@ -335,7 +369,13 @@ pub(crate) fn add(x: &mut [f32], y: &[f32]) {
 
 /// LayerNorm of each row of `x` into `out`, with what was learned. The sums
 /// are in double precision.
-pub(crate) fn layer_norm_rows(projector: &Projector, x: &[f32], norm: &Norm, eps: f32, out: &mut [f32]) {
+pub(crate) fn layer_norm_rows(
+    projector: &Projector,
+    x: &[f32],
+    norm: &Norm,
+    eps: f32,
+    out: &mut [f32],
+) {
     let d = norm.gain.len();
     let rows = x.len() / d;
     let out_at = super::SharedOut(out.as_mut_ptr());
@@ -354,7 +394,11 @@ pub(crate) fn layer_norm_rows(projector: &Projector, x: &[f32], norm: &Norm, eps
 pub(crate) fn layer_norm(x: &[f32], norm: &Norm, eps: f32, out: &mut [f32]) {
     let n = x.len() as f64;
     let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-    let variance = x.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / n;
+    let variance = x
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / n;
     let scale = 1.0 / (variance + f64::from(eps)).sqrt();
     for (i, (out, &v)) in out.iter_mut().zip(x).enumerate() {
         let mut value = ((f64::from(v) - mean) * scale) as f32;
@@ -395,6 +439,10 @@ fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize) {
     }
 }
 
+/// What a thread of [`attend`] keeps between its units: the scaled
+/// queries, their scores and what they mix.
+type Buffers = (Vec<f32>, Vec<f32>, Vec<f32>);
+
 /// Attention of each row of `q` to the rows of `k` and `v` in its window,
 /// every head apart, into `out`. Windows cover the rows in order.
 fn attend(
@@ -434,8 +482,8 @@ fn attend(
     }
     let kernels = projector.kernels();
     let out_at = super::SharedOut(out.as_mut_ptr());
-    let slots: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>, Vec<f32>)>> = (0..projector.pool().threads())
-        .map(|_| std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new())))
+    let slots: Vec<std::sync::Mutex<Buffers>> = (0..projector.pool().threads())
+        .map(|_| std::sync::Mutex::default())
         .collect();
     projector.pool().run_slotted(units.len(), &|unit, slot| {
         let (head, queries, window) = &units[unit];
@@ -456,7 +504,8 @@ fn attend(
         }
         mixed.clear();
         mixed.resize(count * head_dim, 0.0);
-        let values = &values[(head * n + window.start) * head_dim..(head * n + window.end) * head_dim];
+        let values =
+            &values[(head * n + window.start) * head_dim..(head * n + window.end) * head_dim];
         kernels.mix_rows(scores, values, head_dim, mixed, seen);
         for (index, row) in queries.clone().enumerate() {
             // SAFETY: each unit writes its own head of its own rows.
@@ -473,12 +522,18 @@ pub(crate) fn matrix_of(projector: &Projector, name: &str, rows: usize) -> Resul
     let tensor = file
         .tensor(name)
         .ok_or_else(|| Error::format(format!("the encoder has no {name}")))?;
-    let ty = tensor
-        .ty
-        .ok_or_else(|| Error::unsupported(format!("tensor {name} uses the {} format", tensor.type_name())))?;
+    let ty = tensor.ty.ok_or_else(|| {
+        Error::unsupported(format!(
+            "tensor {name} uses the {} format",
+            tensor.type_name()
+        ))
+    })?;
     let elements = tensor.n_elements();
     if rows == 0 || elements % rows != 0 || !matches!(ty, TensorType::F32 | TensorType::F16) {
-        return Err(Error::format(format!("tensor {name} has shape {:?}", tensor.dims)));
+        return Err(Error::format(format!(
+            "tensor {name} has shape {:?}",
+            tensor.dims
+        )));
     }
     let cols = elements / rows;
     let row_bytes = ty

@@ -26,7 +26,6 @@ use crate::gguf::Mapping;
 use crate::image::Image;
 use crate::model::{Layout, Linear, Matrix, Media, Norm};
 use crate::tensor::TensorType;
-use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 
 /// Patches merged into one row, per side.
 const MERGE: usize = 2;
@@ -66,12 +65,14 @@ pub(crate) struct Qwen {
 
 impl Qwen {
     pub fn bind(projector: &Projector) -> Result<Qwen> {
-        let settings = projector.settings(Kind::Image).expect("checked by the caller");
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
         let file = projector.gguf();
         let common = Common::read(projector)?;
         let (width, kind) = (settings.width, settings.projector.as_str());
         let activation = match () {
-            _ if file.get_bool("clip.use_silu") == Some(true) => Activation::SiluGated,
+            _ if file.get_bool("clip.use_silu") == Some(true) => Activation::Silu,
             _ if file.get_bool("clip.use_gelu") == Some(true) => Activation::Gelu,
             _ => Activation::GeluQuick,
         };
@@ -126,8 +127,12 @@ impl Qwen {
         let merger_down = projector.linear("mm.2", settings.output, merged)?;
         // llama.cpp's limits: 8 to 4096 rows, unless the file says.
         let area = common.patch_size * common.patch_size * MERGE * MERGE;
-        let min_pixels = file.get_usize("clip.vision.image_min_pixels").unwrap_or(8 * area);
-        let max_pixels = file.get_usize("clip.vision.image_max_pixels").unwrap_or(4096 * area);
+        let min_pixels = file
+            .get_usize("clip.vision.image_min_pixels")
+            .unwrap_or(8 * area);
+        let max_pixels = file
+            .get_usize("clip.vision.image_max_pixels")
+            .unwrap_or(4096 * area);
         Ok(Qwen {
             common,
             vit,
@@ -168,14 +173,20 @@ impl Qwen {
         // The patches in squares of two by two, as the merger joins them, and
         // the squares in windows where blocks attend within them.
         let windows = self.windows(blocks_x, blocks_y);
-        let order: Vec<usize> = windows.iter().flat_map(|w| w.blocks.iter().copied()).collect();
+        let order: Vec<usize> = windows
+            .iter()
+            .flat_map(|w| w.blocks.iter().copied())
+            .collect();
         let patches = square_order(&order, blocks_x);
         let d = self.vit.width;
         let mut x = self.embed(projector, &planes, width, height, &patches);
         if let Some((matrix, side)) = &self.positions {
             let learned = resized_positions(projector, matrix, *side, d, across, down);
             for (row, &(px, py)) in x.chunks_mut(d).zip(&patches) {
-                vit::add(row, &learned[(py * across + px) * d..(py * across + px + 1) * d]);
+                vit::add(
+                    row,
+                    &learned[(py * across + px) * d..(py * across + px + 1) * d],
+                );
             }
         }
         let rope = rope_angles(&patches, d / self.vit.heads);
@@ -225,7 +236,12 @@ impl Qwen {
             width: blocks_x,
             height: blocks_y,
         };
-        Ok(Arc::new(Media::new(rows, total, layout, media_id(projector, image))?))
+        Ok(Arc::new(Media::new(
+            rows,
+            total,
+            layout,
+            media_id(projector, image),
+        )?))
     }
 
     /// The merger: four rows side by side through two maps with GELU
@@ -256,7 +272,6 @@ impl Qwen {
     ) -> Vec<f32> {
         let p = self.common.patch_size;
         let cols = 3 * p * p;
-        let half = self.patches.matrix.ty == TensorType::F16;
         let mut inputs = vec![0.0f32; patches.len() * cols];
         for (input, &(px, py)) in inputs.chunks_mut(cols).zip(patches) {
             for channel in 0..3 {
@@ -267,14 +282,15 @@ impl Qwen {
                     input[at..at + p].copy_from_slice(&plane[row..row + p]);
                 }
             }
-            // llama.cpp unfolds the patches in the kernel's precision.
-            if half {
-                input.iter_mut().for_each(|v| *v = f16_to_f32(f32_to_f16(*v)));
-            }
         }
         let rows = self.patches.rows;
         let mut out = vec![0.0f32; patches.len() * rows];
-        projector.multiply_in(&self.patch_map, &inputs, cols, &mut [(&self.patches, &mut out[..])]);
+        projector.multiply_in(
+            &self.patch_map,
+            &inputs,
+            cols,
+            &mut [(&self.patches, &mut out[..])],
+        );
         out
     }
 
@@ -326,7 +342,13 @@ fn square_order(order: &[usize], blocks_x: usize) -> Vec<(usize, usize)> {
 /// multiples of `factor`, and between `min` and `max` pixels in all, as
 /// llama.cpp's `smart_resize` computes it, in single precision with
 /// Python's rounding of halves to even.
-fn smart_size(width: usize, height: usize, factor: usize, min: usize, max: usize) -> (usize, usize) {
+fn smart_size(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
     let f = factor as f32;
     let round = |x: f32| ((x / f).round_ties_even() as usize) * factor;
     let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
@@ -513,10 +535,7 @@ mod tests {
         // The first pair turns by the line, the third by the column.
         assert!((angles[0] - 5f32.cos()).abs() < 1e-6);
         assert!((angles[4] - 3f32.cos()).abs() < 1e-6);
-        let windows = vec![
-            Window { blocks: vec![0, 1] },
-            Window { blocks: vec![2] },
-        ];
+        let windows = vec![Window { blocks: vec![0, 1] }, Window { blocks: vec![2] }];
         assert_eq!(window_ranges(&windows), [0..8, 8..12]);
     }
 }
