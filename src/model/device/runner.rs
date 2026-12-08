@@ -117,6 +117,7 @@ pub struct Runner {
     rows_at_once: u32,
     rows_alone: u32,
     matvec_subgroups: u32,
+    fuses_recurrent: bool,
     shared_memory: usize,
     cores: usize,
     fused_activation: usize,
@@ -197,7 +198,7 @@ impl Runner {
             weights: loaded,
             state_end,
         };
-        model.take_norms_apart();
+        model.take_norms_apart(device.fuses_recurrent());
         let first_gain = match model.first_gain() {
             Some(_) => first_gain,
             None => Vec::new(),
@@ -287,6 +288,7 @@ impl Runner {
             rows_at_once: device.rows_at_once(),
             rows_alone: device.rows_alone(),
             matvec_subgroups: device.matvec_subgroups(),
+            fuses_recurrent: device.fuses_recurrent(),
             shared_memory: device.shared_memory(),
             cores: device.cores(),
             fused_activation: device.fused_activation(),
@@ -579,6 +581,7 @@ impl Runner {
             rows_at_once: self.rows_at_once,
             rows_alone: self.rows_alone,
             matvec_subgroups: self.matvec_subgroups,
+            fuses_recurrent: self.fuses_recurrent,
             shared_memory: self.shared_memory,
             cores: self.cores,
             fused_activation: self.fused_activation,

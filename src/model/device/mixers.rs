@@ -679,7 +679,7 @@ impl Recorder<'_> {
     /// took 7 us less a token that way on an RTX 5060 Ti.
     fn gated_groups(&self, groups: usize, group: usize, out: &MixerOut) -> (u32, Groups) {
         let rows = out.rows.len() as u32;
-        if groups < 2 || group > 1024 {
+        if !self.fuses_recurrent || groups < 2 || group > 1024 {
             return (0, Groups([rows, 1, 1]));
         }
         let per_workgroup = (128 / self.subgroup).max(1) as usize;
@@ -1082,9 +1082,10 @@ impl Recorder<'_> {
 
     /// Whether the scan of a Mamba block or a delta net convolves its own
     /// inputs, which saves a step that it waits for: where each conversation
-    /// has one row in the batch, and the projections are rows of floats.
+    /// has one row in the batch, the projections are rows of floats, and the
+    /// device's kernels can.
     fn scan_convolves(&self, source: Source) -> bool {
-        self.single && !matches!(source, Source::Tiles(_))
+        self.fuses_recurrent && self.single && !matches!(source, Source::Tiles(_))
     }
 
     /// Records a convolution of `count` rows. Where each conversation has one

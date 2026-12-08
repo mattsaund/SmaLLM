@@ -370,6 +370,9 @@ pub struct Recorder<'a> {
     pub rows_at_once: u32,
     pub rows_alone: u32,
     pub matvec_subgroups: u32,
+    /// Whether the kernels of recurrent blocks save the steps of a few rows,
+    /// as the backend's `fuses_recurrent` says.
+    pub fuses_recurrent: bool,
     /// Bytes of shared memory that a workgroup may have, and the device's
     /// cores.
     pub shared_memory: usize,
@@ -2422,10 +2425,10 @@ impl DeviceModel {
     /// have no biases, since those join a projection after its scale, and no
     /// norms over all heads, which read projections that are scaled.
     ///
-    /// Convolutions and recurrent blocks take theirs apart too: their shaders
-    /// apply the scales to every projection of the input before anything
-    /// else, as `mixers.rs` says.
-    pub fn take_norms_apart(&mut self) {
+    /// Convolutions and recurrent blocks take theirs apart too where their
+    /// kernels can (`recurrent`): those apply the scales to every projection
+    /// of the input before anything else, as `mixers.rs` says.
+    pub fn take_norms_apart(&mut self, recurrent: bool) {
         let DeviceModel {
             config,
             layers,
@@ -2464,24 +2467,27 @@ impl DeviceModel {
                 }
                 DeviceMixer::ShortConv(w) => {
                     maps.push(w.input);
-                    true
+                    recurrent
                 }
                 DeviceMixer::Mamba(w) => {
                     maps.push(w.input);
-                    true
+                    recurrent
                 }
                 DeviceMixer::Delta(w) => {
                     maps.extend([w.qkv, w.z, w.beta]);
                     maps.extend(w.alpha);
-                    true
+                    recurrent
                 }
                 // Only MiniMax-01 has it, whose norms stay whole.
                 DeviceMixer::Lightning(_) => false,
                 // The first norm is that of the network.
                 DeviceMixer::None => false,
             };
+            // A Mamba block beside attention reads the same input, and applies
+            // the same scales.
             maps.extend(layer.beside.as_ref().map(|mamba| mamba.input));
-            if fits && !maps.iter().any(biased) {
+            let beside = layer.beside.is_none() || recurrent;
+            if fits && beside && !maps.iter().any(biased) {
                 layer.attn_apart = apart(&layer.attn_norm);
             }
             let Some(ffn) = &layer.ffn else {
