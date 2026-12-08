@@ -97,6 +97,11 @@ SmaLLM/
 │   │   ├── arm.rs           NEON kernels
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
+│   ├── image/               PNG and JPEG files to pixels, as stb_image makes them
+│   │   ├── mod.rs           the Image type, size limits, turning by EXIF
+│   │   ├── png.rs           chunks, filters, palettes, interlacing
+│   │   ├── inflate.rs       the zlib compression of PNG
+│   │   └── jpeg.rs          baseline and progressive JPEG
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── merge.rs         the pair merging loop both kinds share
@@ -293,8 +298,10 @@ SmaLLM/
 │   ├── golden.rs            agreement with llama.cpp on real models
 │   ├── golden/              reference results, prompts and texts
 │   │   ├── vocab/           tokenizer results for vocabularies llama.cpp has none for
+│   │   ├── images/          small PNG and JPEG files, and stb_image's hashes of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
+│   ├── images.rs            PNG and JPEG decoded to stb_image's pixels, damaged files
 │   ├── structured.rs        answers kept to a grammar, on real models
 │   ├── quant.rs             weight formats expanded exactly as ggml does
 │   ├── tokenizers.rs        llama.cpp's tokenizer test texts
@@ -313,7 +320,8 @@ SmaLLM/
 │       ├── jinja.py         renders chat templates with Python's jinja2
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
-│       └── quant.c          the vectors in tests/golden/quant
+│       ├── quant.c          the vectors in tests/golden/quant
+│       └── stbi.c           the hashes in tests/golden/images, from stb_image
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why
 │   ├── CONTRIBUTING.md      this page

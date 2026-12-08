@@ -11,8 +11,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use super::vision::Vision;
+use super::{Attachment, Piece};
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, Mapping};
+use crate::image::Image;
 use crate::kernels::{self, Kernels};
 use crate::model::{self, ActScratch, Adapters, Engine, Linear, Norm, Target};
 use crate::threads::{ThreadPool, default_batch_threads};
@@ -73,6 +76,8 @@ pub struct Projector {
     acts: Mutex<ActScratch>,
     /// None: what the multiply of a language model adds for its adapters.
     adapters: Adapters,
+    /// The encoder of images, when the file has one.
+    vision: Option<Vision>,
 }
 
 impl Projector {
@@ -108,7 +113,7 @@ impl Projector {
             0 => default_batch_threads(),
             chosen => chosen.min(4096),
         };
-        Ok(Projector {
+        let mut projector = Projector {
             file,
             image,
             sound,
@@ -116,7 +121,27 @@ impl Projector {
             pool: ThreadPool::new(threads),
             acts: Mutex::new(ActScratch::default()),
             adapters: Adapters::default(),
-        })
+            vision: None,
+        };
+        if projector.image.is_some() {
+            projector.vision = Some(Vision::bind(&projector)?);
+        }
+        Ok(projector)
+    }
+
+    /// What the language model reads in the place of `image`: its rows, and
+    /// the markup the model expects around them, with a marker of its own.
+    pub fn attach_image(&self, image: &Image) -> Result<Attachment> {
+        Ok(Attachment::new(self.image_pieces(image)?))
+    }
+
+    /// The pieces of [`attach_image`](Self::attach_image).
+    pub fn image_pieces(&self, image: &Image) -> Result<Vec<Piece>> {
+        let vision = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| Error::invalid("this file has no encoder of images"))?;
+        vision.encode(self, image)
     }
 
     /// The settings of the encoder of `kind`, if the file has one.
