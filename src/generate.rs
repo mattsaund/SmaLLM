@@ -9,7 +9,7 @@
 //! tokens already in the session, as every turn of a chat does, only the new
 //! part is evaluated.
 //!
-//! A prompt may hold images and sounds (see [`media`](crate::media)). A
+//! A prompt may hold images and sounds (see [`media`]). A
 //! message holds each as the marker of its [`Attachment`], and
 //! [`chat_prompt`] puts what its encoder made where the marker is.
 

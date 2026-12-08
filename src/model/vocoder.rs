@@ -281,8 +281,9 @@ impl Vocoder {
         Ok(pass.conv(&self.output, d, &x))
     }
 
-    /// The wave of `codes`, at [`SAMPLE_RATE`]: their [`frames`](Self::frames)
-    /// made into samples, a quarter of a frame's spectrum for each code.
+    /// The wave of `codes`, at the [`sample_rate`](Self::sample_rate):
+    /// their [`frames`](Self::frames) made into samples, a quarter of a
+    /// frame's spectrum for each code.
     pub fn wave(&mut self, codes: &[u32]) -> Result<Vec<f32>> {
         let width = self.width();
         if width < 6 || (width - 2) % 4 != 0 {
