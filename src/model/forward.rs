@@ -956,11 +956,13 @@ impl Worker {
         let start = parts[0].start;
         let mut rows = x.chunks_exact_mut(d);
         for part in parts.iter().take_while(|_| embeds) {
-            let mut embeddings = part.embeddings.chunks_exact(d);
+            // A row of media may hold more than the embedding, after it.
+            let width = part.embeddings.len() / part.tokens.len().max(1);
+            let mut embeddings = part.embeddings.chunks_exact(width.max(1));
             for (&token, row) in part.tokens.iter().zip(&mut rows) {
                 let mut scale = config.embedding_scale;
                 if let Some(embedding) = embeddings.next() {
-                    row.copy_from_slice(embedding);
+                    row.copy_from_slice(&embedding[..d]);
                     scale = if config.scales_tokens { 1.0 } else { scale };
                 } else {
                     // Control tokens of a model with adapters are embedded as
@@ -1319,6 +1321,7 @@ impl Worker {
                 None => {}
             }
             pass.steer(index, x_active);
+            pass.deepstack(index, run.active.start, x_active);
             pass.end_pass(index, x_active, h, pass_scratch);
             pass.lap(Phase::Norm);
         }
@@ -1484,6 +1487,34 @@ impl Pass<'_, '_> {
             for row in x.chunks_exact_mut(direction.len()) {
                 for (value, added) in row.iter_mut().zip(direction) {
                     *value += added;
+                }
+            }
+        }
+    }
+
+    /// Adds what rows of media bring to the output of block `layer`, in a
+    /// model with deepstack blocks (Qwen3-VL): the part of each row after
+    /// the embedding and `layer` others. `x` holds the rows of the batch
+    /// from `first` on. Tokens bring nothing, as their rows are only the
+    /// embedding.
+    fn deepstack(&self, layer: usize, first: usize, x: &mut [f32]) {
+        let (d, width) = (self.config.n_embd, self.config.media_width());
+        if layer >= self.config.deepstack {
+            return;
+        }
+        let end = first + x.len() / d;
+        let added = (layer + 1) * d..(layer + 2) * d;
+        for part in self.parts.iter() {
+            if part.embeddings.len() != part.tokens.len() * width {
+                continue;
+            }
+            for (index, row) in part.rows.clone().enumerate() {
+                if (first..end).contains(&row) {
+                    let embedding = &part.embeddings[index * width..(index + 1) * width];
+                    let out = &mut x[(row - first) * d..(row - first + 1) * d];
+                    for (value, add) in out.iter_mut().zip(&embedding[added.clone()]) {
+                        *value += add;
+                    }
                 }
             }
         }

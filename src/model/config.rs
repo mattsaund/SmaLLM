@@ -971,6 +971,11 @@ pub struct Config {
     /// The sections take turns pair by pair, as in Qwen3-VL's M-RoPE, rather
     /// than following each other.
     pub rope_interleaved: bool,
+    /// Blocks after which rows of media add more of their own (Qwen3-VL's
+    /// deepstack). A row of media is then this many more rows of the width
+    /// of the model side by side after its embedding, and block `i` adds
+    /// the one after `i` others to what it puts out. Zero for none.
+    pub deepstack: usize,
     /// Multiplier on rotated queries and keys, which LongRoPE models such as
     /// Phi-3 use to keep attention sharp at long context. One for none.
     pub rope_attn_factor: f32,
@@ -1151,6 +1156,7 @@ impl Config {
             alibi: 0.0,
             rope_sections: None,
             rope_interleaved: false,
+            deepstack: 0,
             rope_attn_factor: 1.0,
             long_context_after: 0,
             yarn: None,
@@ -1470,6 +1476,12 @@ impl Config {
     /// Epsilon of the norms of what the halves of a block put out.
     pub fn post_eps(&self) -> f32 {
         self.post_norm_eps.unwrap_or(self.norm_eps)
+    }
+
+    /// The width of a row of media: the embedding, and the rows that the
+    /// deepstack blocks add after it.
+    pub fn media_width(&self) -> usize {
+        self.n_embd * (1 + self.deepstack)
     }
 
     /// The widest of each per-layer size, for sizing buffers.

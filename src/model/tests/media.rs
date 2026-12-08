@@ -33,10 +33,17 @@ fn embeddings(model: &Model, tokens: &[u32]) -> Vec<f32> {
     rows
 }
 
-/// The media that stands for `MIDDLE`.
+/// The media that stands for `MIDDLE`. In a model whose rows of media add
+/// more after the first blocks (Qwen3-VL's deepstack), that is nothing.
 fn media(model: &Model, together: bool, id: u64) -> Arc<Media> {
-    let rows = embeddings(model, &MIDDLE);
-    let media = Media::new(rows, model.config().n_embd, GRID, id).unwrap();
+    let config = model.config();
+    let (d, width) = (config.n_embd, config.media_width());
+    let mut rows = vec![0.0; MIDDLE.len() * width];
+    let embedded = embeddings(model, &MIDDLE);
+    for (row, embedding) in rows.chunks_exact_mut(width).zip(embedded.chunks_exact(d)) {
+        row[..d].copy_from_slice(embedding);
+    }
+    let media = Media::new(rows, width, GRID, id).unwrap();
     Arc::new(media.together(together))
 }
 
@@ -136,6 +143,41 @@ fn media_takes_the_place_of_tokens() {
             );
         }
     }
+}
+
+#[test]
+fn deepstack_rows_join_after_their_blocks() {
+    // Qwen3-VL's rows of media hold a row for the first block to add to
+    // what it puts out. It changes what comes after, and nothing before.
+    let model = load(&spec("qwen3vl"));
+    let config = model.config();
+    assert_eq!(
+        (config.deepstack, config.media_width()),
+        (1, 2 * config.n_embd)
+    );
+    let plain = media(&model, false, 5);
+    let mut rows = plain.rows().to_vec();
+    for (index, value) in rows.iter_mut().enumerate() {
+        if index % config.media_width() >= config.n_embd {
+            *value = (index % 7) as f32 * 0.25 - 0.75;
+        }
+    }
+    let deep = Arc::new(Media::new(rows, config.media_width(), GRID, 6).unwrap());
+    let mut results = Vec::new();
+    for media in [&plain, &deep] {
+        let mut session = session(&model, 1, 4, None);
+        session.eval(&HEAD).unwrap();
+        let before = session.logits().to_vec();
+        session.eval_media(media).unwrap();
+        session.eval(&TAIL).unwrap();
+        results.push((before, session.logits().to_vec()));
+    }
+    assert_eq!(results[0].0, results[1].0);
+    assert_ne!(results[0].1, results[1].1);
+    // Rows as wide as the model alone are refused there.
+    let narrow = Media::new(vec![0.5; 2 * config.n_embd], config.n_embd, Layout::Line, 9);
+    let mut session = session(&model, 1, 4, None);
+    assert!(session.eval_media(&Arc::new(narrow.unwrap())).is_err());
 }
 
 #[test]

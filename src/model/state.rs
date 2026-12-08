@@ -270,7 +270,7 @@ impl Session {
         let mut spans: Vec<Span> = Vec::with_capacity(count);
         for _ in 0..count {
             let start = input.count(tokens.len())?;
-            let media = read_media(input, config.n_embd, tokens.len())?;
+            let media = read_media(input, config.media_width(), tokens.len())?;
             let end = start + media.len();
             let after = spans.last().map_or(0, Span::end);
             if start < after || end > tokens.len() {
@@ -313,15 +313,15 @@ fn save_media(out: &mut Writer<'_>, span: &Span) -> Result<()> {
     out.f32s(media.rows())
 }
 
-/// Reads what [`save_media`] wrote after the start, for a model `n_embd`
-/// wide and a context of `n_ctx` places.
-fn read_media(input: &mut Reader<'_>, n_embd: usize, n_ctx: usize) -> Result<Media> {
+/// Reads what [`save_media`] wrote after the start, for a model that reads
+/// rows of media `row_width` wide, in a context of `n_ctx` places.
+fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<Media> {
     let kind = input.u32()?;
     let width = input.count(n_ctx)?;
     let height = input.count(n_ctx)?;
     let together = input.u32()?;
     let id = input.u64()?;
-    if input.count(n_embd)? != n_embd || together > 1 {
+    if input.count(row_width)? != row_width || together > 1 {
         return Err(damaged());
     }
     let len = input.count(n_ctx)?;
@@ -330,8 +330,8 @@ fn read_media(input: &mut Reader<'_>, n_embd: usize, n_ctx: usize) -> Result<Med
         1 => Layout::Grid { width, height },
         _ => return Err(damaged()),
     };
-    let mut rows = vec![0.0; len * n_embd];
+    let mut rows = vec![0.0; len * row_width];
     input.f32s(&mut rows)?;
-    let media = Media::new(rows, n_embd, layout, id).map_err(|_| damaged())?;
+    let media = Media::new(rows, row_width, layout, id).map_err(|_| damaged())?;
     Ok(media.together(together == 1))
 }

@@ -737,11 +737,11 @@ impl Session {
     /// Whether this session can read `media`.
     fn check_media(&self, media: &Media) -> Result<()> {
         let config = self.model.config();
-        if media.width() != config.n_embd {
+        if media.width() != config.media_width() {
             return Err(Error::invalid(format!(
-                "media of rows of {} floats for a model of {}",
+                "media of rows of {} floats for a model that reads {}",
                 media.width(),
-                config.n_embd
+                config.media_width()
             )));
         }
         if !self.model.takes_embeddings() || config.t5.is_some() {
@@ -1029,10 +1029,9 @@ impl Session {
                 left => &head[done..done + left.min(size)],
             };
             let final_batch = done + batch.len() == tokens.len();
-            let width = match embeddings.len() {
-                0 => 0,
-                _ => self.model.config().n_embd,
-            };
+            // Rows of media may be wider than the model (Qwen3-VL's
+            // deepstack), other rows are as wide.
+            let width = embeddings.len() / tokens.len();
             let rows = &embeddings[done * width..(done + batch.len()) * width];
             // Rows with rotary positions of their own have them in the part.
             let axes = match place.axes {
