@@ -60,7 +60,7 @@ Each command's options, as 'smallm <command> \-\-help' lists them.
 .SS smallm run
 .B smallm run <model> [prompt] [options]
 .PP
-Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model.
+Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-audio, the model hears sounds through its encoders (\-\-mmproj), and writes them down when there is no prompt.
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, reasoning included unless \-\-reasoning\-budget is given (default: no limit)
@@ -264,7 +264,7 @@ Draw the answer while it is filled in
 The encoders that read images and sounds for the model, an mmproj file
 .TP
 \fB\-\-audio\fR \fIvalue\fR
-A sound for the model to hear, a WAV file, with \-\-mmproj. Repeatable. <__media__> in the prompt says where
+A sound for the model to hear, with \-\-mmproj: a WAV file, or 16\-bit samples at 24 kHz in a .pcm file. May be repeated. <__media__> in the prompt says where each goes
 .SS smallm serve
 .B smallm serve [model...] [options]
 .PP

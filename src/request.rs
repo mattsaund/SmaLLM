@@ -18,9 +18,10 @@ use crate::model::Prompt;
 use crate::sampler::Step;
 use crate::{Model, SamplerConfig};
 
-/// What stands for a sound in the text of a message, where an `input_audio`
-/// part was, until its rows are made. llama.cpp's marker of media.
-pub const SOUND_MARK: &str = "<__media__>";
+/// What stands for media in the text of a message, where an `input_audio`
+/// part was, until its rows are made. It is llama.cpp's marker of media, and
+/// the command line's too.
+pub const MEDIA_MARK: &str = "<__media__>";
 
 /// Tokens kept free for the answer when a long chat is trimmed to fit.
 const ANSWER_RESERVE: usize = 256;
@@ -106,7 +107,7 @@ pub struct Job {
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
-    /// The sounds that the messages hold, in order. A [`SOUND_MARK`] stands
+    /// The sounds that the messages hold, in order. A [`MEDIA_MARK`] stands
     /// for each in the text.
     pub sounds: Vec<Sound>,
     /// The prompt with the rows of those sounds in it, once they are made.
@@ -199,7 +200,7 @@ impl Job {
     }
 
     /// Like [`prompt`](Self::prompt), for a chat whose messages hold the
-    /// sounds of `attachments`, one for each [`SOUND_MARK`], in order.
+    /// sounds of `attachments`, one for each [`MEDIA_MARK`], in order.
     pub fn prompt_with(
         &mut self,
         model: &Model,
@@ -217,13 +218,13 @@ impl Job {
         };
         let mut markers = attachments.iter().map(Attachment::marker);
         for message in messages.iter_mut() {
-            while let Some(at) = message.content.find(SOUND_MARK) {
+            while let Some(at) = message.content.find(MEDIA_MARK) {
                 let marker = markers
                     .next()
                     .ok_or_else(|| Error::invalid("too few sounds"))?;
                 message
                     .content
-                    .replace_range(at..at + SOUND_MARK.len(), marker);
+                    .replace_range(at..at + MEDIA_MARK.len(), marker);
             }
         }
         if markers.next().is_some() {
@@ -641,7 +642,7 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
 
 /// Reads one chat message. Content is a string, or a list of text parts
 /// and `input_audio` parts. The sounds of those go to `sounds`, and a
-/// [`SOUND_MARK`] in the text stands for each.
+/// [`MEDIA_MARK`] in the text stands for each.
 fn message(json: &Json, sounds: &mut Vec<Sound>) -> Result<Message, String> {
     let role = json
         .get("role")
@@ -659,7 +660,7 @@ fn message(json: &Json, sounds: &mut Vec<Sound>) -> Result<Message, String> {
                     }
                     Some("input_audio") => {
                         sounds.push(sound(part)?);
-                        text.push_str(SOUND_MARK);
+                        text.push_str(MEDIA_MARK);
                     }
                     other => {
                         return Err(format!(

@@ -76,7 +76,9 @@ pub fn help() -> String {
     format!(
         "Usage: smallm run <model> [prompt] [options]\n\n\
          Answers the prompt and exits. Without a prompt, opens a chat.\n\
-         The model is a .gguf file or the name of a downloaded model.\n\n\
+         The model is a .gguf file or the name of a downloaded model.\n\
+         With --audio, the model hears sounds through its encoders\n\
+         (--mmproj), and writes them down when there is no prompt.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )

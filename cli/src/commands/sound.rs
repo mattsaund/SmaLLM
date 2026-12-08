@@ -10,6 +10,7 @@ use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role};
 use smallm::generate;
 use smallm::media::{Attachment, Kind, Piece, Projector};
+use smallm::request::MEDIA_MARK;
 
 use crate::args::{Args, Spec, value};
 
@@ -115,9 +116,6 @@ pub fn fits(projector: &Projector, sounds: &[Sound], n_ctx: usize) -> Result<(),
     }
 }
 
-/// What stands for a sound in a prompt, as in llama.cpp's.
-pub const PLACEHOLDER: &str = "<__media__>";
-
 /// The prompt of one question about `attachments`, in the chat format if
 /// there is one. Each `<__media__>` in the text stands for the next sound,
 /// and those it leaves go before the text, as llama.cpp's command line puts
@@ -133,7 +131,7 @@ pub fn prompt(
     let mut placed = String::with_capacity(text.len());
     let mut rest = text;
     for attachment in attachments {
-        let Some((before, after)) = rest.split_once(PLACEHOLDER) else {
+        let Some((before, after)) = rest.split_once(MEDIA_MARK) else {
             break;
         };
         placed.push_str(before);
