@@ -6,8 +6,15 @@
 //
 // Inputs and results are tiles (`tiles.metal`), and what is computed is the
 // product of the transposed matrices, which is how they lie in memory.
+//
+// For a mixture of experts, the matrix holds the same projection of every
+// expert, and the vectors are sorted by expert, each expert's padded to whole
+// tiles of `ACROSS`. A table says which expert each tile of vectors is for,
+// and a tile of none is skipped.
 
 constant uint ACROSS [[function_constant(3)]];
+// Whether the matrix is every expert's.
+constant uint EXPERTS [[function_constant(4)]];
 
 struct Push {
     Bytes weights;
@@ -21,6 +28,11 @@ struct Push {
     uint y_width;
     uint range_groups;
     uint region;
+    // The expert of each tile of vectors, rows from one expert's projection
+    // to the next, and where expert zero's start.
+    device const uint* tile_expert;
+    uint expert_stride;
+    uint expert_offset;
 };
 
 kernel void run(constant Push& p [[buffer(0)]],
@@ -28,6 +40,17 @@ kernel void run(constant Push& p [[buffer(0)]],
                 uint index [[thread_index_in_threadgroup]],
                 uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup half left[64 * 32];
+    threadgroup float levels[16];
+    // The expert's first row. A whole threadgroup leaves together.
+    uint expert_row = 0;
+    if (EXPERTS != 0) {
+        uint expert = p.tile_expert[group.y];
+        if (expert == NONE) {
+            return;
+        }
+        expert_row = expert * p.expert_stride + p.expert_offset;
+    }
+    start_formats(levels, index);
     uint row0 = group.x * 64;
     uint vector0 = group.y * ACROSS + (simd / 2) * 16;
     bool works = vector0 < p.vectors;
@@ -42,8 +65,9 @@ kernel void run(constant Push& p [[buffer(0)]],
     for (uint g = first; g < end; g++) {
         if (index < 64) {
             half4 values[8];
-            Bytes row = p.weights + ulong(min(row0 + index, p.rows - 1)) * p.row_bytes;
-            unpack32(row, g, values);
+            uint row_index = expert_row + min(row0 + index, p.rows - 1);
+            Bytes row = p.weights + ulong(row_index) * p.row_bytes;
+            unpack32(row, g, values, levels);
             // Block of rows, and the row in it.
             threadgroup half* to = left + (index / 8) * 256 + index % 8;
             #pragma unroll

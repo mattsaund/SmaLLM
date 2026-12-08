@@ -15,8 +15,10 @@ struct Push {
     device float4* result;
     device const float* scales;
     packed_float4 parameters;
-    // Groups of four elements in a row.
+    // Groups of four elements in a row, and rows that share a scale: the
+    // pairs of a row and its experts.
     uint count;
+    uint per_scale;
 };
 
 kernel void run(constant Push& p [[buffer(0)]],
@@ -37,7 +39,7 @@ kernel void run(constant Push& p [[buffer(0)]],
         ((device half4*)p.result)[at] = half4(activate(KIND, g, u, parameters));
         return;
     }
-    float scale = SCALED != 0 ? p.scales[group.y] : 1.0f;
+    float scale = SCALED != 0 ? p.scales[group.y / p.per_scale] : 1.0f;
     at += group.y * p.count;
     float4 u = GATED != 0 ? p.up[at] * scale : float4(1.0f);
     p.result[at] = activate(KIND, p.gate[at] * scale, u, parameters);

@@ -3,6 +3,20 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.7.3 - 2026-12-06
+
+- **Mixtures of experts and hybrids run on Apple's GPUs too.** Metal has the
+  shaders that Vulkan got in 0.7.1: experts, short convolutions, Mamba 1 and
+  2, delta nets and lightning attention. On an M4 they are ahead of llama.cpp
+  b12870's Metal build on all six models measured, up to 2.4 times for
+  prompts (Mamba 2 130M, 10,022 tokens per second against 4,091) and twice
+  for generation (410 against 202). Granite 3.1 1B A400M reads prompts at
+  3,020 and generates 223 (llama.cpp 2,931 and 211).
+- **MXFP4 is read as the file has it on Metal**, no longer widened to 8 bits:
+  2.5 times as fast for a row of gpt-oss's width, in a third of the memory.
+- Two bugs that only Metal had are fixed: MiniMax-01's normalized residuals,
+  and Mamba 1's time steps, whose rows are narrower than a block.
+
 ## 0.7.2 - 2026-12-06
 
 - **Prompts on Vulkan GPUs are as fast as in 0.7.0 again.** 0.7.1's shader for

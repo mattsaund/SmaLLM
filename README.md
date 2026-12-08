@@ -10,9 +10,9 @@ Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
 2.39 MB Linux (x86_64), 1.89 MB Linux (arm64)\
-2.70 MB and 2.20 MB for the same with GPUs\
+2.69 MB and 2.20 MB for the same with GPUs\
 1.90 MB Linux (armv7), 1.54 MB Linux (riscv64)\
-2.46 MB macOS (Intel), 2.01 MB macOS (Apple silicon)\
+2.52 MB macOS (Intel), 2.08 MB macOS (Apple silicon)\
 2.90 MB Windows (x86_64), 2.37 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
@@ -174,11 +174,10 @@ Loading takes milliseconds and allocates no memory for weights.
 NEON get hand-written kernels, selected at startup. Everything else,
 including 32-bit ARM and RISC-V, runs portable code. GPUs run models with plain
 attention and feed-forward networks, the Llama, Qwen, Gemma 1 to 3 and Phi kind.
-Through Vulkan they also run mixtures of experts (gpt-oss, Qwen3-MoE, Granite
-MoE, LFM2-MoE and others) and hybrids: LFM2 and LFM3, Granite 4.0 H, Falcon-H1,
-Nemotron-H, Mamba, Jamba, PLaMo 2, Qwen3.5, Qwen3-Next and MiniMax-01. On Apple's
-GPUs those, and on every GPU Gemma 3n and 4, RWKV and a few others, run on the
-CPU.
+They also run mixtures of experts (gpt-oss, Qwen3-MoE, Granite MoE, LFM2-MoE and
+others) and hybrids: LFM2 and LFM3, Granite 4.0 H, Falcon-H1, Nemotron-H, Mamba,
+Jamba, PLaMo 2, Qwen3.5, Qwen3-Next and MiniMax-01. Gemma 3n and 4, RWKV and a
+few others run on the CPU.
 
 **Chat formats.** The Jinja template in the model file, run by an interpreter
 built in. Sixteen formats are written out by hand for files without one that
@@ -316,7 +315,7 @@ llama.cpp b12858 on an Intel Core i7-14700K with a 4,096-token context.
 ## Size
 
 The program (chat, server, downloader) is 1.54 to 2.90 MB depending on the
-platform. The engine as a shared library is 1.71 to 2.46 MB. llama.cpp
+platform. The engine as a shared library is 1.78 to 2.46 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in

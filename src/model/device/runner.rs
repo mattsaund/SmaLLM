@@ -17,8 +17,9 @@ use super::finish_logits;
 use super::load::Loader;
 use super::mixers::DeviceMamba;
 use super::record::{
-    DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW, RANGES,
-    Recorder, Scratch, Shape, Wanted, argument_bytes, expert_slots, expert_tile, padded,
+    DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW,
+    MOST_EXPERT_TILE, RANGES, Recorder, Scratch, Shape, Wanted, argument_bytes, expert_slots,
+    expert_tile, padded,
 };
 use super::states::StateLayout;
 use crate::error::Result;
@@ -112,6 +113,7 @@ pub struct Runner {
     matrices: bool,
     at_once: usize,
     most_across: usize,
+    most_expert_tile: usize,
     rows_at_once: u32,
     shared_memory: usize,
     cores: usize,
@@ -279,6 +281,7 @@ impl Runner {
             subgroup: device.subgroup(),
             at_once: device.at_once(),
             most_across: device.most_across(),
+            most_expert_tile: device.most_expert_tile(),
             rows_at_once: device.rows_at_once(),
             shared_memory: device.shared_memory(),
             cores: device.cores(),
@@ -568,6 +571,7 @@ impl Runner {
             matrices: self.matrices,
             at_once: self.at_once,
             most_across: self.most_across,
+            most_expert_tile: self.most_expert_tile,
             rows_at_once: self.rows_at_once,
             shared_memory: self.shared_memory,
             cores: self.cores,
@@ -829,7 +833,13 @@ fn experts_sizes(model: &DeviceModel, batch: usize, matrices: bool, network: usi
         } * w.used;
         let pairs = batch * w.used;
         let slots = match matrices {
-            true => expert_slots(pairs, w.count, expert_tile(pairs, w.count)),
+            // Smaller tiles than the largest take fewer slots, and the table
+            // of the experts of tiles has room for tiles of 16.
+            true => expert_slots(
+                pairs,
+                w.count,
+                expert_tile(pairs, w.count, MOST_EXPERT_TILE),
+            ),
             false => 0,
         };
         let shared = w.shared.is_some();

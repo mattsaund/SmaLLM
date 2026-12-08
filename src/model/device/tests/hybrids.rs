@@ -20,13 +20,6 @@ const HYBRIDS: [&str; 11] = [
 ];
 
 /// A model of `testing.rs`, or one with parts of its own.
-/// The device to test on, unless it is an Apple GPU: Metal has no shaders
-/// for recurrent blocks yet, so they run on the CPU there and these tests have
-/// nothing to compare.
-fn recurrent_device() -> Option<DeviceInfo> {
-    device().filter(|info| info.backend != "Metal")
-}
-
 fn hybrid(arch: &'static str) -> Arc<Model> {
     match unusual::file(arch, TensorType::F32) {
         Some(bytes) => Arc::new(Model::from_bytes(bytes).unwrap()),
@@ -50,7 +43,7 @@ fn one_by_one(session: &mut Session, tokens: &[u32]) {
 #[test]
 #[ignore = "needs a GPU"]
 fn hybrid_contexts_are_cut_back() {
-    let Some(info) = recurrent_device() else {
+    let Some(info) = device() else {
         return;
     };
     for arch in HYBRIDS {
@@ -93,7 +86,7 @@ fn hybrid_contexts_are_cut_back() {
 #[test]
 #[ignore = "needs a GPU"]
 fn hybrid_contexts_are_saved_and_loaded() {
-    let Some(info) = recurrent_device() else {
+    let Some(info) = device() else {
         return;
     };
     for arch in HYBRIDS {
@@ -146,7 +139,7 @@ fn hybrid_contexts_are_saved_and_loaded() {
 #[test]
 #[ignore = "needs a GPU"]
 fn hybrid_conversations_do_not_change_each_other() {
-    let Some(info) = recurrent_device() else {
+    let Some(info) = device() else {
         return;
     };
     for arch in HYBRIDS {
@@ -191,7 +184,7 @@ fn hybrid_conversations_do_not_change_each_other() {
 #[test]
 #[ignore = "needs a GPU"]
 fn hybrids_may_start_anywhere() {
-    let Some(info) = recurrent_device() else {
+    let Some(info) = device() else {
         return;
     };
     for arch in HYBRIDS {
@@ -222,7 +215,7 @@ fn hybrids_may_start_anywhere() {
 #[test]
 #[ignore = "needs a GPU"]
 fn hybrid_contexts_slide() {
-    let Some(info) = recurrent_device() else {
+    let Some(info) = device() else {
         return;
     };
     for arch in HYBRIDS {

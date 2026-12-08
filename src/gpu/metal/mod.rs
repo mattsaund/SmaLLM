@@ -127,6 +127,7 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
     const FORMATS: &str = include_str!("shaders/formats.metal");
     const ACTIVATION: &str = include_str!("shaders/activation.metal");
     const HEADS: &str = include_str!("shaders/heads.metal");
+    const STATES: &str = include_str!("shaders/states.metal");
     match kernel {
         Kernel::MatVec => [
             COMMON,
@@ -181,20 +182,59 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
             "",
             include_str!("shaders/attend_many.metal"),
         ],
-        // Experts, convolutions and recurrent blocks have no shaders here
-        // yet. The planner keeps them on the CPU (`device/support.rs`), so
-        // these are never compiled.
-        Kernel::Choose
-        | Kernel::Sort
-        | Kernel::Gather
-        | Kernel::Mix
-        | Kernel::Conv
-        | Kernel::LowRank
-        | Kernel::Scan
-        | Kernel::ScanMany
-        | Kernel::Delta
-        | Kernel::DeltaMany
-        | Kernel::Gated => [COMMON, "", "", "", ""],
+        Kernel::Choose => [COMMON, "", "", "", include_str!("shaders/choose.metal")],
+        Kernel::Sort => [COMMON, "", "", "", include_str!("shaders/sort.metal")],
+        Kernel::Gather => [COMMON, TILES, "", "", include_str!("shaders/gather.metal")],
+        Kernel::Mix => [COMMON, TILES, "", "", include_str!("shaders/mix.metal")],
+        Kernel::Conv => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/conv.metal"),
+        ],
+        Kernel::LowRank => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/low_rank.metal"),
+        ],
+        Kernel::Scan => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/scan.metal"),
+        ],
+        Kernel::ScanMany => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/scan_many.metal"),
+        ],
+        Kernel::Delta => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/delta.metal"),
+        ],
+        Kernel::DeltaMany => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/delta_many.metal"),
+        ],
+        Kernel::Gated => [
+            COMMON,
+            TILES,
+            STATES,
+            "",
+            include_str!("shaders/gated.metal"),
+        ],
     }
 }
 
@@ -204,6 +244,10 @@ fn threads(kernel: Kernel, constants: &[u32; CONSTANTS]) -> usize {
         // One SIMD group, or as many as share the rows that they unpack.
         Kernel::MatVec => 32,
         Kernel::MatMul => 4 * constants[3] as usize,
+        // One SIMD group for each row, whose sums and maxima need no barrier.
+        Kernel::Choose => 32,
+        // One threadgroup sorts every pair, as Vulkan's does.
+        Kernel::Sort => 256,
         _ => 128,
     }
 }
@@ -507,6 +551,13 @@ impl Backend for Metal {
         64
     }
 
+    fn most_expert_tile(&self) -> usize {
+        // Granite 3.1 1B A400M read prompts of 512 tokens at 3,021 tokens per
+        // second on an M4 with tiles of 32, at 2,754 with 64 and 2,778 with 16:
+        // its experts' rows fill smaller tiles better.
+        32
+    }
+
     fn fused_activation(&self) -> usize {
         0
     }
@@ -526,8 +577,8 @@ impl Backend for Metal {
     }
 
     fn cores(&self) -> usize {
-        // The fewest an Apple GPU has. Nothing that reads this runs on
-        // Metal yet.
+        // The fewest an Apple GPU has. Only the delta nets' scan of many rows
+        // reads it, whose chunks threadgroup memory limits first.
         7
     }
 

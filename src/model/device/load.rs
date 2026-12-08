@@ -9,7 +9,6 @@ use crate::gpu::Backend;
 use crate::gpu::pack::{Format, pack_row};
 use crate::gpu::program::{Place, Span};
 use crate::model::weights::{Linear, Matrix};
-use crate::tensor::TensorType;
 use crate::tensor::quant::{DecodedRow, dequantize_row};
 
 /// Every tensor starts at a multiple of this, which covers what devices ask
@@ -99,23 +98,24 @@ pub struct Weights {
     matrices: Vec<Option<DeviceMatrix>>,
 }
 
-/// The format that a device reads a matrix of type `ty` in. Metal, the device
-/// that reads files, reads most formats as they are there. It has no shaders
-/// for MXFP4 yet, so it reads those weights widened.
-fn format_on(ty: TensorType, native: bool) -> Format {
-    match Format::of(ty) {
-        Format::Mxfp4 if native => Format::Wide,
-        format => format,
-    }
+/// Whether a device that reads files (Metal) reads a matrix as the file has
+/// it. It does for every format with a [`Format`] of its own, and widens the
+/// others. Shaders read rows a slice of 32 weights at a time, so rows of
+/// floats that end inside of a slice are packed, padded with zeros, as
+/// Mamba 1's narrow time step projections are: the next row, or what comes
+/// after the matrix in the file, could be infinities or not numbers.
+fn as_in_file(linear: &Linear) -> bool {
+    let format = Format::of(linear.matrix.ty);
+    let floats = matches!(format, Format::F32 | Format::F16 | Format::Bf16);
+    format != Format::Wide && !(floats && linear.matrix.cols % 32 != 0)
 }
 
 /// Bytes of a row as a device reads it: in the file's own layout, if the
 /// device reads that, or packed.
 fn row_bytes(linear: &Linear, native: bool) -> usize {
-    let format = format_on(linear.matrix.ty, native);
-    match native && format != Format::Wide {
+    match native && as_in_file(linear) {
         true => linear.matrix.row_bytes,
-        false => 16 * format.row_quads(linear.matrix.cols),
+        false => 16 * Format::of(linear.matrix.ty).row_quads(linear.matrix.cols),
     }
 }
 
@@ -192,9 +192,8 @@ impl Loader {
 
     /// Where the device reads the items that stay in the file.
     fn in_file(&self, device: &mut dyn Backend, map: &Mapping) -> Vec<Option<Span>> {
-        let native = device.reads_files();
         let span = |item: &Item| match item {
-            Item::Matrix(linear, None) if format_on(linear.matrix.ty, native) != Format::Wide => {
+            Item::Matrix(linear, None) if as_in_file(linear) => {
                 let matrix = &linear.matrix;
                 let start = matrix.offset + linear.first_row * matrix.row_bytes;
                 device.file_span(map, start, linear.rows * matrix.row_bytes)
@@ -272,8 +271,8 @@ impl Loader {
             weights.spans.push(span);
             weights.matrices.push(match item {
                 Item::Matrix(linear, picked) => {
-                    let format = format_on(linear.matrix.ty, native);
-                    let own = native && format != Format::Wide;
+                    let format = Format::of(linear.matrix.ty);
+                    let own = native && as_in_file(linear);
                     if in_file.is_none() {
                         match own {
                             true => copy(device, map, (linear, picked), &span)?,

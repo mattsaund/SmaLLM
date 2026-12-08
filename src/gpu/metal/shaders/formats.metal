@@ -23,8 +23,47 @@ constant uint BF16 = 12;
 // Any other format, with its weights as 8-bit integers: two quads of them and
 // a quad with the scales and offsets of either half, for each 32.
 constant uint WIDE = 13;
+// Blocks of 17 bytes: the exponent of the power of two that scales them, then
+// 16 bytes whose low halves are weights 0 to 15 and whose high halves are 16
+// to 31. A code is not a number but stands for one of sixteen levels.
+constant uint MXFP4 = 14;
 
 typedef device const uchar* Bytes;
+
+// The levels of MXFP4, doubled as in `quant.rs`.
+constant float MXFP4_LEVELS[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+                                   -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+
+// Every kernel that reads weights has a table of the levels in threadgroup
+// memory, where looking them up is fastest, as llama.cpp and MLX do. Each
+// thread of the threadgroup, which has 16 or more, calls this first, before
+// any of them leaves.
+void start_formats(threadgroup float* levels, uint index) {
+    if (FORMAT == MXFP4) {
+        if (index < 16) {
+            levels[index] = MXFP4_LEVELS[index];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 2 to the power `e - 128`: half the power of two that an exponent of MXFP4
+// stands for, as `e8m0_half` in `quant.rs` reads it.
+float e8m0_half(uint e) {
+    return as_type<float>(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+}
+
+// Four bytes wherever they are. The blocks of MXFP4 are 17 bytes long, so
+// its codes may start at any byte.
+uint4 bytes_at(Bytes bytes) {
+    return uint4(uchar4(*(device const packed_uchar4*)bytes));
+}
+
+// The levels of the codes in the low halves of four bytes.
+float4 levels_of(uint4 codes, threadgroup const float* levels) {
+    return float4(levels[codes.x & 15], levels[codes.y & 15], levels[codes.z & 15],
+                  levels[codes.w & 15]);
+}
 
 // Group `i` of four inputs of slice `s`, in groups of four.
 uint slice_at(uint s, uint i) {
@@ -90,8 +129,20 @@ int six_bits_of_q3(Bytes scales, uint j) {
 }
 
 // Slice `s` of the row at `row`, times its inputs. `sums` are those of each
-// two groups of four inputs.
-float slice_product(Bytes row, uint s, thread const float4* x, float4 sums) {
+// two groups of four inputs, and `levels` the table of `start_formats`.
+float slice_product(Bytes row, uint s, thread const float4* x, float4 sums,
+                    threadgroup const float* levels) {
+    if (FORMAT == MXFP4) {
+        Bytes block = row + 17 * s;
+        float total = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            uint4 codes = bytes_at(block + 1 + 4 * i);
+            total += dot(levels_of(codes, levels), x[i])
+                   + dot(levels_of(codes >> 4, levels), x[4 + i]);
+        }
+        return e8m0_half(block[0]) * total;
+    }
     if (FORMAT == Q4_K || FORMAT == Q5_K) {
         uint block_bytes = FORMAT == Q4_K ? 144 : 176;
         uint codes = FORMAT == Q4_K ? 16 : 48;
@@ -247,7 +298,18 @@ float slice_product(Bytes row, uint s, thread const float4* x, float4 sums) {
 }
 
 // The 32 weights of group `g`, which are next to each other, as half floats.
-void unpack32(Bytes row, uint g, thread half4* weights) {
+void unpack32(Bytes row, uint g, thread half4* weights, threadgroup const float* levels) {
+    if (FORMAT == MXFP4) {
+        Bytes block = row + 17 * g;
+        float scale = e8m0_half(block[0]);
+        #pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            uint4 codes = bytes_at(block + 1 + 4 * i);
+            weights[i] = half4(scale * levels_of(codes, levels));
+            weights[4 + i] = half4(scale * levels_of(codes >> 4, levels));
+        }
+        return;
+    }
     if (FORMAT == Q4_K || FORMAT == Q5_K) {
         uint block_bytes = FORMAT == Q4_K ? 144 : 176;
         uint codes = FORMAT == Q4_K ? 16 : 48;

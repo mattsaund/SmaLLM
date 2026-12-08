@@ -1,11 +1,8 @@
 //! What of a model a GPU can run.
 //!
 //! The lists below name every setting there is, so that a new one does not
-//! compile until someone decides whether the GPU knows it.
-//!
-//! The short convolutions and the recurrent blocks have Vulkan's shaders
-//! only. On a device of another backend they are `ported` false, and run on
-//! the CPU with the layers before them.
+//! compile until someone decides whether the GPU knows it. Vulkan and Metal
+//! have the same shaders, so the answer is the same for both.
 
 use super::mixers::{MOST_CHANNEL_STATE, MOST_STATE, MOST_TAPS, MOST_WIDTH};
 use crate::model::config::{
@@ -21,9 +18,6 @@ use crate::model::weights::{
 /// go through: what the shaders that choose and sort them hold.
 const MOST_EXPERTS: usize = 1024;
 const MOST_USED: usize = 16;
-
-/// What is said of the blocks that a backend has no shaders for yet.
-const NOT_PORTED: &str = "short convolutions and recurrent blocks, with Metal";
 
 /// The first reason that holds.
 fn first(reasons: &[(bool, &'static str)]) -> Option<&'static str> {
@@ -186,15 +180,8 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
     ])
 }
 
-/// Why a layer cannot run on a GPU, if that is so. `ported` says whether
-/// the devices have the shaders of experts, convolutions and recurrent
-/// blocks. Metal has none of them yet.
-pub fn layer_lacks(
-    config: &Config,
-    layer: &Layer,
-    spec: &LayerSpec,
-    ported: bool,
-) -> Option<&'static str> {
+/// Why a layer cannot run on a GPU, if that is so.
+pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&'static str> {
     let LayerSpec {
         mixer,
         beside,
@@ -242,7 +229,6 @@ pub fn layer_lacks(
     let recurrent = !matches!(mixer, Mixer::Attention | Mixer::None) || beside.is_some();
     let attends = *mixer == Mixer::Attention;
     let lacks = first(&[
-        (recurrent && !ported, NOT_PORTED),
         (
             recurrent && config.parallel,
             "networks beside recurrent blocks",
@@ -296,7 +282,6 @@ pub fn layer_lacks(
     }
     match ffn {
         FeedForward::Dense(dense) => dense_lacks(dense),
-        FeedForward::Experts(_) if !ported => Some("experts, with Metal"),
         FeedForward::Experts(experts) => experts_lack(config, experts, spec),
         FeedForward::None => None,
         FeedForward::ChannelMix(_) => Some("RWKV"),
@@ -454,9 +439,10 @@ fn mamba_lacks(ssm: &Ssm, w: &MambaWeights) -> Option<&'static str> {
         ),
         (norm_eps.is_some(), "norms of their own in Mamba blocks"),
         // Shaders take groups of four channels, and of four elements of the
-        // B and C that a projection makes.
+        // state, B and C. Metal's scan of many rows holds at most 16 such
+        // groups of a channel's state in each thread.
         (
-            inner % 4 != 0 || (inner / groups) % 4 != 0 || (low_rank.is_some() && state % 4 != 0),
+            inner % 4 != 0 || (inner / groups) % 4 != 0 || state % 4 != 0,
             "Mamba blocks of this width",
         ),
         (

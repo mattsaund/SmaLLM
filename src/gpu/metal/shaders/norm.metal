@@ -4,11 +4,13 @@
 //     x += factor * [rms norm] update
 //     out = norm(x) * gain + bias
 //
-// Or only the gains are applied: `out = x * gain`.
+// Or only the gains are applied: `out = x * gain`. Without an update, `out`
+// may be times `factor` instead, and be `x` itself: MiniMax-01's residuals
+// join the normalized hidden state.
 
 // 1: an update is added. 2: it is normalized first. 4: `out` is written.
 // 8: that norm is LayerNorm. 16: it has a bias. 32: it has gains. 64: there is
-// no norm, only gains. 128: `out` is tiles.
+// no norm, only gains. 128: `out` is tiles. 256: `out` is times `factor`.
 constant uint PARTS [[function_constant(1)]];
 // The update is rows of floats, or it is tiles, the results of this many
 // ranges of columns that are still to be added up.
@@ -115,6 +117,9 @@ kernel void run(constant Push& p [[buffer(0)]],
         }
         if ((PARTS & 8) != 0) {
             value *= inside(i, p.width);
+        }
+        if ((PARTS & 256) != 0) {
+            value *= p.factor;
         }
         if ((PARTS & 128) != 0) {
             ((device half4*)p.result)[tile_of_four(row, i, 4 * p.result_stride)] = half4(value);

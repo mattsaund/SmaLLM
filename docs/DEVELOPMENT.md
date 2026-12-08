@@ -425,8 +425,6 @@ llama.cpp 17.9 in 1,377 MB.
   model.
 - **GPUs of boards** were not tried. The RK3588 has a Mali GPU, which Vulkan
   may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
-- **Experts and recurrent blocks on Metal.** Their shaders are Vulkan's only,
-  so an Apple GPU leaves those layers to the CPU.
 - **Generating with hybrids on GPUs** trails llama.cpp's CUDA build by 5 to 11
   percent, since a recurrent block is more steps that wait for each other than
   attention is. Their norms are not taken apart yet: the convolution, the scan
