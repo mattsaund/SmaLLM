@@ -373,6 +373,9 @@ pub struct Recorder<'a> {
     /// Whether the kernels of recurrent blocks save the steps of a few rows,
     /// as the backend's `fuses_recurrent` says.
     pub fuses_recurrent: bool,
+    /// Whether Gate and Mix add the biases of experts, as the backend's
+    /// `adds_expert_biases` says.
+    pub adds_expert_biases: bool,
     /// Bytes of shared memory that a workgroup may have, and the device's
     /// cores.
     pub shared_memory: usize,
@@ -424,6 +427,17 @@ pub(super) enum Input {
         scales: Option<Span>,
         activation: Activation,
     },
+}
+
+/// The biases of experts' gate and up projections, which the activation of
+/// tiles of sorted pairs adds, with the expert of each tile and the pairs in
+/// a tile.
+#[derive(Clone, Copy)]
+struct ExpertBiases {
+    gate: Span,
+    up: Span,
+    tile_expert: Span,
+    tile: usize,
 }
 
 impl Input {
@@ -1317,11 +1331,14 @@ impl Recorder<'_> {
         activation: Activation,
         (count, width, tiled): (usize, usize, bool),
     ) {
-        self.gate_shared(gate, up, scales, out, activation, (count, width, tiled, 1));
+        let shape = (count, width, tiled, 1);
+        self.gate_shared(gate, up, scales, out, activation, shape, None);
     }
 
     /// The same, where `per_scale` rows in a row share a scale: the pairs of
-    /// a row and its experts.
+    /// a row and its experts. For tiles of sorted pairs, `biases` are those
+    /// of the experts' gate and up projections, which are added first.
+    #[allow(clippy::too_many_arguments)]
     fn gate_shared(
         &mut self,
         gate: Span,
@@ -1330,6 +1347,7 @@ impl Recorder<'_> {
         out: Span,
         activation: Activation,
         (count, width, tiled, per_scale): (usize, usize, bool, usize),
+        biases: Option<ExpertBiases>,
     ) {
         let (kind, parameters) = activation_code(activation);
         let mut constants = [0; CONSTANTS];
@@ -1337,6 +1355,7 @@ impl Recorder<'_> {
         constants[2] = up.is_some().into();
         constants[3] = scales.is_some().into();
         constants[4] = tiled.into();
+        constants[5] = biases.is_some().into();
         let mut push = Push::new()
             .span(&gate)
             .span(&up.unwrap_or(gate))
@@ -1348,10 +1367,23 @@ impl Recorder<'_> {
         let mut reads = vec![gate];
         reads.extend(up);
         reads.extend(scales);
+        reads.extend(biases.map(|biases| biases.tile_expert));
+        let biases = biases.unwrap_or(ExpertBiases {
+            gate,
+            up: gate,
+            tile_expert: gate,
+            tile: 1,
+        });
         self.program.dispatch(Dispatch {
             kernel: Kernel::Gate,
             constants,
-            push: push.u32(width / 4).u32(per_scale),
+            push: push
+                .u32(width / 4)
+                .u32(per_scale)
+                .span(&biases.gate)
+                .span(&biases.up)
+                .span(&biases.tile_expert)
+                .u32(biases.tile),
             groups: Groups([(width / 4).div_ceil(128) as u32, count as u32, 1]),
             reads,
             writes: vec![out],
@@ -1994,7 +2026,7 @@ impl Recorder<'_> {
             false => {
                 let act = scratch.act.floats(0, pairs * n_ff);
                 let shape = (pairs, n_ff, false, w.used);
-                self.gate_shared(gate, up, scales, act, activation, shape);
+                self.gate_shared(gate, up, scales, act, activation, shape, None);
                 Input::Plain(act)
             }
         };
@@ -2002,7 +2034,14 @@ impl Recorder<'_> {
         self.expert_vectors(&w.down, bias(2), (input, true, None), chosen, out);
         let slot_of = scratch.slot_of;
         let rows = (rows, few);
-        self.mix(layer, w, (out, false), (slot_of, weights), shared, rows);
+        self.mix(
+            layer,
+            w,
+            (out, false),
+            (slot_of, weights, None),
+            shared,
+            rows,
+        );
     }
 
     /// One projection of each pair's expert: a row of the input times the
@@ -2184,7 +2223,11 @@ impl Recorder<'_> {
             scratch.gate.floats(0, slots * n_ff / 2),
             scratch.up.floats(0, slots * n_ff / 2),
         );
-        let bias = |which: usize| w.biases.map(|biases| biases[which]);
+        // The experts' biases join the activation and the sum of what they
+        // put out where the device can, so that no product is followed by a
+        // step of its own.
+        let later = w.biases.filter(|_| self.adds_expert_biases);
+        let bias = |which: usize| w.biases.filter(|_| later.is_none()).map(|b| b[which]);
         let sorting = (slots, tile);
         let up = match w.gate {
             Some(map) => {
@@ -2199,14 +2242,23 @@ impl Recorder<'_> {
         };
         let activation = layer.spec.expert_activation.unwrap_or(config.activation);
         let act = scratch.act.floats(0, slots * n_ff / 2);
-        self.gate(gate, up, None, act, activation, (slots, n_ff, true));
+        let weights_of = |loaded: Loaded| model.weights.span(loaded);
+        let biases = later.map(|[gate_bias, up_bias, _]| ExpertBiases {
+            gate: weights_of(if w.gate.is_some() { gate_bias } else { up_bias }),
+            up: weights_of(up_bias),
+            tile_expert: scratch.tile_expert.floats(0, slots / tile),
+            tile,
+        });
+        let shape = (slots, n_ff, true, 1);
+        self.gate_shared(gate, up, None, act, activation, shape, biases);
         let out = scratch.expert_out.floats(0, slots * d / 2);
         self.expert_tiles(&w.down, bias(2), (act, out), sorting, d);
+        let down_bias = later.map(|[_, _, down]| (ids, weights_of(down)));
         self.mix(
             layer,
             w,
             (out, true),
-            (slot_of, weights),
+            (slot_of, weights, down_bias),
             shared,
             (rows, false),
         );
@@ -2286,13 +2338,15 @@ impl Recorder<'_> {
     /// state, with what a network that every row goes through puts out.
     /// The experts' outputs are rows of floats for each pair, or tiles in the
     /// pairs' slots, which `slot_of` finds. The shared network's are rows or
-    /// tiles as well, with the logits of its gate if it has one.
+    /// tiles as well, with the logits of its gate if it has one. Where
+    /// `down_bias` has the experts of the pairs and the biases of their last
+    /// projections, those are added to what they put out.
     fn mix(
         &mut self,
         layer: &DeviceLayer,
         w: &DeviceExperts,
         (outputs, tiled): (Span, bool),
-        (slot_of, weights): (Span, Span),
+        (slot_of, weights, down_bias): (Span, Span, Option<(Span, Span)>),
         shared: Option<(Span, bool, Option<Span>)>,
         (rows, few): (Range<usize>, bool),
     ) {
@@ -2320,6 +2374,7 @@ impl Recorder<'_> {
         set(post.is_some(), 16);
         set(next.is_some(), 32);
         set(routing.weigh_inputs, 64);
+        set(down_bias.is_some(), 128);
         let mut constants = [0; CONSTANTS];
         constants[1] = parts;
         let (shared_out, shared_gates) = match shared {
@@ -2333,6 +2388,8 @@ impl Recorder<'_> {
         if shared.is_some() {
             reads.extend([shared_out, shared_gates]);
         }
+        reads.extend(down_bias.map(|(ids, _)| ids));
+        let (ids, bias) = down_bias.unwrap_or((x, x));
         let mut writes = vec![x];
         if next.is_some() {
             writes.push(gained);
@@ -2355,7 +2412,9 @@ impl Recorder<'_> {
                 .u32(w.used)
                 .f32(config.residual_scale)
                 .f32(routing.shared_scale)
-                .f32(config.post_eps()),
+                .f32(config.post_eps())
+                .span(&ids)
+                .span(&bias),
             groups: Groups([count as u32, 1, 1]),
             reads,
             writes,

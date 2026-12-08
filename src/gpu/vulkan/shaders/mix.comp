@@ -13,13 +13,16 @@
 //
 // A workgroup takes one row. What the experts put out is a row of floats for
 // each pair, or tiles in the pairs' slots. Where the next norm's gains apply
-// on the way, the hidden state is stored times those as well.
+// on the way, the hidden state is stored times those as well. Each expert's
+// bias may be added to what it put out here (gpt-oss), which saves a step
+// after the product.
 
 layout(local_size_x = 128) in;
 // 1: the experts' outputs are tiles. 2: there is a shared expert. 4: it has a
 // gate. 8: its output is tiles. 16: the sum is normalized first. 32: the
 // result is stored times the next norm's gains as well. 64: the weights
 // multiplied what the experts read, so their outputs are added as they are.
+// 128: each expert's bias is added to what it put out.
 layout(constant_id = 1) const uint PARTS = 0;
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) restrict buffer VecsOut {
@@ -46,15 +49,25 @@ layout(push_constant, scalar) uniform Push {
     float factor;
     float shared_scale;
     float eps;
+    // The expert of each pair, and the biases of the experts, a row for each
+    // expert padded to whole groups of 32.
+    Words ids;
+    Vecs bias;
 };
 
 // Group `i` of four elements of what pair `p` put out.
 vec4 put_out(uint p, uint i) {
+    vec4 value;
     if ((PARTS & 1) != 0) {
         uint slot = slot_of.at[p];
-        return 16.0 * halves4(Pairs(outputs).at[tile_of_four(slot, i, 4 * stride)]);
+        value = 16.0 * halves4(Pairs(outputs).at[tile_of_four(slot, i, 4 * stride)]);
+    } else {
+        value = outputs.at[p * stride + i];
     }
-    return outputs.at[p * stride + i];
+    if ((PARTS & 128) != 0) {
+        value += bias.at[ids.at[p] * ((width + 31) / 32 * 8) + i];
+    }
+    return value;
 }
 
 // Group `i` of the row's sum.

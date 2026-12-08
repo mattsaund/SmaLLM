@@ -150,6 +150,15 @@ pub(crate) trait Backend: Send {
         false
     }
 
+    /// Whether [`Gate`](program::Kernel::Gate) adds the biases of experts'
+    /// gate and up projections to tiles of sorted pairs, and
+    /// [`Mix`](program::Kernel::Mix) those of their last projections to what
+    /// they put out (gpt-oss), so that [`Bias`](program::Kernel::Bias) is no
+    /// step after each product. Metal's kernels do not yet.
+    fn adds_expert_biases(&self) -> bool {
+        false
+    }
+
     /// How many workgroups keep the device busy.
     fn at_once(&self) -> usize;
 
