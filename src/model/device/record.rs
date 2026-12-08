@@ -818,6 +818,9 @@ impl Recorder<'_> {
             }
         }
         let attended = scratch.attended.floats(0, count * q_dim);
+        // The shaders find a row's scale by its place in the batch, which is
+        // not its place among `own` in a layer that reads another's cache.
+        let scales = scales.map(|_| scratch.scales[0]);
         self.attend(
             layer,
             &scales,
