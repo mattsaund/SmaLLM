@@ -20,6 +20,13 @@ use crate::error::{Error, Result};
 use ffi::{bits, feature, kind};
 use memory::Memory;
 
+/// The vendor of the Raspberry Pi's GPUs. Their driver, Mesa's V3DV, adds every
+/// block of memory that shaders reach by address to each job of a program when
+/// the program runs, and never takes one out. When a program runs again after
+/// one of those blocks was freed, the kernel refuses the unknown block and the
+/// device is lost.
+const BROADCOM: u32 = 0x14E4;
+
 /// Turns what a call returned into a result.
 fn check(what: &str, status: ffi::Status) -> Result<()> {
     let problem = match status {
@@ -223,6 +230,7 @@ impl Instance {
                 && features12.flags[feature::MEMORY_MODEL] != 0
                 && properties11.subgroup_operations & bits::SUBGROUP_CLUSTERED != 0
                 && self.multiplies_matrices(device),
+            keeps_freed: properties.properties.vendor == BROADCOM,
         }
     }
 
@@ -297,6 +305,9 @@ struct Description {
     cooperative: bool,
     /// Shader cores.
     cores: u32,
+    /// A recorded program goes on naming memory that was freed after it ran,
+    /// so it is recorded again before it runs after a free (see `BROADCOM`).
+    keeps_freed: bool,
 }
 
 impl Description {
@@ -366,6 +377,10 @@ struct Commands {
     commands: ffi::CommandBuffer,
     /// How long it took the last time.
     took: Duration,
+    /// The program, on devices that need it recorded again after a free.
+    program: Option<Program>,
+    /// How many blocks had been freed when it was last recorded or run.
+    frees: u64,
 }
 
 /// An open device.
@@ -386,6 +401,8 @@ pub struct Vulkan {
     staging: Option<Span>,
     /// The programs, by their numbers.
     programs: Vec<Option<Commands>>,
+    /// Blocks of memory freed so far.
+    frees: u64,
 }
 
 // SAFETY: the handles are not tied to a thread, and a `Vulkan` is used by one
@@ -434,6 +451,7 @@ impl Vulkan {
             running: None,
             staging: None,
             programs: Vec::new(),
+            frees: 0,
             f,
         };
         vulkan.create_objects(family)?;
@@ -700,15 +718,16 @@ impl Vulkan {
         Ok(module)
     }
 
-    fn record(&mut self, compiled: &Commands, program: &Program) -> Result<()> {
-        let commands = compiled.commands;
+    /// Records a program. A buffer that was recorded before starts again.
+    fn record(&mut self, commands: ffi::CommandBuffer, program: &Program) -> Result<()> {
         let begin = ffi::CommandBufferBeginInfo {
             kind: kind::COMMAND_BUFFER_BEGIN_INFO,
             next: ptr::null(),
             flags: 0,
             inheritance: ptr::null(),
         };
-        // SAFETY: the buffer is new, so nothing runs it. Everything recorded
+        // SAFETY: the buffer is new, or the device is done with it, so nothing
+        // runs it. Its pool lets a begin start it again. Everything recorded
         // below refers to memory and pipelines of this device.
         check("commands", unsafe { (self.f.begin)(commands, &begin) })?;
         // What ran before, and what the CPU wrote, comes first.
@@ -875,6 +894,36 @@ impl Vulkan {
             .as_ref()
             .expect("a program that was not discarded")
     }
+
+    /// Records a program again before it runs, if memory was freed since it
+    /// last ran and the device's driver would still name that memory. Other
+    /// devices run what was recorded once.
+    fn refresh(&mut self, compiled: Compiled) -> Result<()> {
+        if !self.description.keeps_freed {
+            return Ok(());
+        }
+        let frees = self.frees;
+        let commands = self.commands_mut(compiled);
+        if commands.frees == frees {
+            return Ok(());
+        }
+        let program = commands.program.take().expect("a program kept to record");
+        let buffer = commands.commands;
+        let recorded = self.record(buffer, &program);
+        let commands = self.commands_mut(compiled);
+        commands.program = Some(program);
+        // One that failed to record is recorded again before the next run.
+        if recorded.is_ok() {
+            commands.frees = frees;
+        }
+        recorded
+    }
+
+    fn commands_mut(&mut self, compiled: Compiled) -> &mut Commands {
+        self.programs[compiled.0]
+            .as_mut()
+            .expect("a program that was not discarded")
+    }
 }
 
 /// The words of a shader, which `tools/shaders.py` has made shorter.
@@ -941,6 +990,7 @@ impl Backend for Vulkan {
     fn free(&mut self, span: Span) {
         let _ = self.wait();
         self.memory.free(&self.f, span);
+        self.frees += 1;
     }
 
     fn mapped(&self, span: &Span) -> *mut u8 {
@@ -963,8 +1013,10 @@ impl Backend for Vulkan {
         let commands = Commands {
             took: Duration::ZERO,
             commands,
+            program: self.description.keeps_freed.then(|| program.clone()),
+            frees: self.frees,
         };
-        if let Err(error) = self.record(&commands, program) {
+        if let Err(error) = self.record(commands.commands, program) {
             self.free_commands(commands);
             return Err(error);
         }
@@ -988,6 +1040,7 @@ impl Backend for Vulkan {
 
     fn submit(&mut self, compiled: Compiled) -> Result<()> {
         self.wait()?;
+        self.refresh(compiled)?;
         let commands = self.commands(compiled).commands;
         let info = ffi::SubmitInfo {
             kind: kind::SUBMIT_INFO,
