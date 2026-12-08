@@ -20,10 +20,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   talk.wav` writes down what a sound says, or answers a question about it.
   The server hears at OpenAI's `/v1/audio/transcriptions` and in the
   `input_audio` parts of chats. WAV files of any rate and channels are read,
-  and raw 16-bit samples. The spectrogram, the encoder and the prompt are
-  llama.cpp's: Ultravox with Llama 3.2 1B and Voxtral Mini give the same
-  prompts as llama.cpp, rows of media that agree to a cosine of 0.9997 or
-  better, and the same answers up to near ties.
+  and raw samples, 16-bit or floats. The spectrogram, the encoder and the
+  prompt are llama.cpp's: Ultravox with Llama 3.2 1B and Voxtral Mini give
+  the same prompts as llama.cpp, rows of media that agree to a cosine of
+  0.9997 or better, and the same answers up to near ties. On 8 threads of an
+  i7-14700K, Voxtral's encoder, in 8-bit weights, takes 4.2 seconds for 30
+  seconds of sound, half of llama.cpp's 8.3.
 
 ## 0.7.3 - 2026-12-06
 
