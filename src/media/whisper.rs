@@ -35,6 +35,7 @@ use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::gguf::TensorInfo;
+use crate::kernels::Rows;
 use crate::model::{Layout, Linear, Matrix, Media, Norm, hash_bytes};
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
@@ -487,16 +488,21 @@ fn convolve(
     out
 }
 
-/// Floats of weights that a piece of a multiply widens at once: 128 KB,
-/// which stays in a core's own cache while it reads them again and again.
-const WEIGHT_FLOATS: usize = 32 * 1024;
+/// Rows of `x` that a piece of a multiply by float weights takes. With rows
+/// of 1,280 floats, they stay in a core's own cache while every block of
+/// weights passes by.
+const INPUT_ROWS: usize = 64;
+
+/// Rows of float weights multiplied at once: 160 KB of halves for rows of
+/// 1,280, which stay in a core's own cache while the rows of `x` are read
+/// against them, four at a time.
+const WEIGHT_ROWS: usize = 64;
 
 /// Multiplies the rows of `x`, `cols` floats each, by the maps of
-/// `targets`, each into its output. Weights stored as floats are widened a
-/// block of rows at a time and multiplied by attention's kernel of scores,
-/// which reads each row of weights once for four rows of `x`. The engine's
-/// multiply, which reads them once for each row of `x`, takes the others,
-/// for which it has tiles.
+/// `targets`, each into its output. Weights stored as floats are multiplied
+/// by attention's kernel of scores, which reads each row of weights once
+/// for four rows of `x`. The engine's multiply, which reads them once for
+/// each row of `x`, takes the others, for which it has tiles.
 fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
     let floats =
         |ty: TensorType| matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16);
@@ -508,43 +514,63 @@ fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Line
     }
 }
 
-/// [`multiply`] by one map of float weights.
+/// [`multiply`] by one map of float weights. Each piece of work takes some
+/// rows of `x` through every block of weights, so that the weights come
+/// from memory once for each piece, and writes its own rows of `out`.
 fn multiply_floats(projector: &Projector, x: &[f32], cols: usize, map: &Linear, out: &mut [f32]) {
-    let (n, total) = (x.len() / cols, map.rows);
-    let block = (WEIGHT_FLOATS / cols).clamp(4, 256);
-    let bytes = projector.gguf().mapping().as_slice();
-    let kernels = projector.kernels();
+    let total = map.rows;
     let matrix = &map.matrix;
-    let tasks = total.div_ceil(block);
-    let results: Vec<Mutex<Vec<f32>>> = (0..tasks).map(|_| Mutex::new(Vec::new())).collect();
-    projector.pool().run(tasks, &|task| {
-        let first = task * block;
-        let count = block.min(total - first);
-        let mut weights = vec![0.0; count * cols];
-        for (index, row) in weights.chunks_exact_mut(cols).enumerate() {
-            let at = matrix.offset + (map.first_row + first + index) * matrix.row_bytes;
-            dequantize_row(matrix.ty, &bytes[at..at + matrix.row_bytes], row);
-        }
-        let mut scores = vec![0.0; n * count];
-        kernels.dot_rows(x, &weights, cols, &mut scores, count);
-        *results[task]
+    let start = matrix.offset + map.first_row * matrix.row_bytes;
+    let data = &projector.gguf().mapping().as_slice()[start..start + total * matrix.row_bytes];
+    let kernels = projector.kernels();
+    let pieces: Vec<Mutex<&mut [f32]>> =
+        out.chunks_mut(INPUT_ROWS * total).map(Mutex::new).collect();
+    projector.pool().run(pieces.len(), &|index| {
+        let mut piece = pieces[index]
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = scores;
-    });
-    for (task, result) in results.into_iter().enumerate() {
-        let scores = result
-            .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let first = task * block;
-        let count = block.min(total - first);
-        for (row, part) in out.chunks_exact_mut(total).zip(scores.chunks_exact(count)) {
-            row[first..first + count].copy_from_slice(part);
+        let rows = piece.len() / total;
+        let input = &x[index * INPUT_ROWS * cols..][..rows * cols];
+        let mut widened = Vec::new();
+        for first in (0..total).step_by(WEIGHT_ROWS) {
+            let count = WEIGHT_ROWS.min(total - first);
+            let block = &data[first * matrix.row_bytes..(first + count) * matrix.row_bytes];
+            let weights = match in_place(matrix.ty, block) {
+                Some(weights) => weights,
+                None => {
+                    widened.resize(count * cols, 0.0);
+                    let rows = block.chunks_exact(matrix.row_bytes);
+                    for (row, bytes) in widened.chunks_exact_mut(cols).zip(rows) {
+                        dequantize_row(matrix.ty, bytes, row);
+                    }
+                    Rows::F32(&widened)
+                }
+            };
+            kernels.dot_rows_any(input, weights, cols, &mut piece[first..], total);
         }
-    }
-    if let Some(bias) = &map.bias {
-        for row in out.chunks_exact_mut(total) {
-            add(row, bias);
+        if let Some(bias) = &map.bias {
+            for row in piece.chunks_exact_mut(total) {
+                add(row, bias);
+            }
         }
+    });
+}
+
+/// Rows of weights stored as halves or floats, as the kernels read them
+/// where they lie, if they lie where their type may be read.
+fn in_place(ty: TensorType, bytes: &[u8]) -> Option<Rows<'_>> {
+    let at = bytes.as_ptr() as usize;
+    match ty {
+        // SAFETY: the bytes are aligned for halves, which every pattern of
+        // bits is, and the slice covers no more than they do.
+        TensorType::F16 if at % 2 == 0 => Some(Rows::F16(unsafe {
+            std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 2)
+        })),
+        // SAFETY: as above, for floats.
+        TensorType::F32 if at % 4 == 0 => Some(Rows::F32(unsafe {
+            std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 4)
+        })),
+        _ => None,
     }
 }
 
@@ -620,6 +646,7 @@ mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
+    use crate::tensor::f16::{f16_to_f32, f32_to_f16};
     use crate::testing::Rng;
 
     const BANDS: usize = 4;
@@ -655,7 +682,21 @@ mod tests {
         let mut tensor = |name: &str, dims: &[usize], middle: f32| {
             let data = rng.floats(dims.iter().product(), middle - 0.5, middle + 0.5);
             let shape: Vec<u64> = dims.iter().map(|&size| size as u64).collect();
-            builder.tensor_f32(name, &shape, &data);
+            // The maps of the second block are halves, as in most files,
+            // and the rest floats, so that both are read.
+            let halves = name.starts_with("a.blk.1.") && name.ends_with(".weight") && dims[0] > 1;
+            let data = match halves {
+                true => {
+                    let bits: Vec<u16> = data.iter().map(|&x| f32_to_f16(x)).collect();
+                    let bytes = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+                    builder.tensor(name, &shape, 1, bytes);
+                    bits.into_iter().map(f16_to_f32).collect()
+                }
+                false => {
+                    builder.tensor_f32(name, &shape, &data);
+                    data
+                }
+            };
             values.insert(name.to_string(), data.iter().map(|&x| x as f64).collect());
         };
         tensor("a.conv1d.1.weight", &[3, BANDS, D], 0.0);

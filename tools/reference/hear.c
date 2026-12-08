@@ -4,7 +4,8 @@
 //   hear rows   MODEL MMPROJ SOUND OUTFILE      the rows llama.cpp's encoder
 //                                               makes of a sound, as raw f32,
 //                                               every piece of media after
-//                                               the other
+//                                               the other, and the time it
+//                                               took on standard error
 //   hear greedy MODEL MMPROJ SOUND TEXTFILE N   the pieces of the prompt and
 //                                               N greedy tokens after it, as
 //                                               the lines of a golden file
@@ -98,6 +99,8 @@ int main(int argc, char ** argv) {
     struct mtmd_input_text input = { text, strlen(text), true, true };
     const mtmd_bitmap * bitmaps[1] = { sound.bitmap };
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    // The spectrogram is made here or when a chunk is encoded: time both.
+    const int64_t start = ggml_time_us();
     if (mtmd_tokenize(ctx, chunks, &input, bitmaps, 1) != 0) { fprintf(stderr, "cannot tokenize\n"); return 1; }
     print_chunks(chunks);
 
@@ -113,6 +116,7 @@ int main(int argc, char ** argv) {
             fwrite(rows, sizeof(float), (size_t) width * mtmd_input_chunk_get_n_tokens(chunk), out);
         }
         fclose(out);
+        fprintf(stderr, "encoded in %.2f s\n", (ggml_time_us() - start) / 1e6);
         return 0;
     }
 
