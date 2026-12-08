@@ -1068,7 +1068,10 @@ impl Backend for Vulkan {
     fn wait(&mut self) -> Result<()> {
         const EARLY: Duration = Duration::from_micros(400);
         const LOOK: Duration = Duration::from_millis(4);
-        let Some((compiled, start)) = self.running else {
+        // Taken at once. When the device stopped working, this ends in an
+        // error, and the program may be discarded before the next wait,
+        // which must not look for it.
+        let Some((compiled, start)) = self.running.take() else {
             return Ok(());
         };
         let took = self.commands(compiled).took;
@@ -1100,7 +1103,6 @@ impl Backend for Vulkan {
         if let Some(commands) = &mut self.programs[compiled.0] {
             commands.took = start.elapsed();
         }
-        self.running = None;
         // SAFETY: the fence is signaled, and nothing waits for it.
         check("a fence", unsafe {
             (self.f.reset_fences)(self.device, 1, &self.fence)
