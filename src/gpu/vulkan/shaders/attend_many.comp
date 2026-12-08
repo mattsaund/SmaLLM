@@ -77,7 +77,7 @@ float team_add(float value) {
 // The first position that a row sees, and one past the last.
 uvec2 visible(Row row) {
     uint first = 0;
-    uint end = has(BOTH_WAYS) ? row.end : row.position + 1;
+    uint end = row.end;
     if (window > 0) {
         if (has(CHUNKED)) {
             first = row.position / window * window;

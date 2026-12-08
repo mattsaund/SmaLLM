@@ -46,6 +46,8 @@ struct Row {
     table: u64,
     stride: u32,
     position: u32,
+    /// One past the last position that the row sees: the next one, or the
+    /// end of its part where rows attend both ways.
     end: u32,
     temperature: f32,
 }
@@ -69,6 +71,9 @@ pub struct Rows<'a> {
     pub cache: &'a mut DeviceCache,
     pub first_position: usize,
     pub tokens: &'a [u32],
+    /// Whether they attend to each other both ways, as the rows of Gemma 3's
+    /// images do.
+    pub together: bool,
 }
 
 /// What the first layer reads.
@@ -245,12 +250,14 @@ impl Runner {
         let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
         let row_floats = batch * size_of::<Row>() / 4;
         let part_floats = batch * size_of::<Part>() / 4;
+        // Where the device makes the embeddings, rows of floats may still take
+        // the place of some, which the CPU writes.
         let upload_sizes = [
             row_floats,
             batch,
             rope_floats,
-            when(!embeds, batch * d),
-            when(!embeds, few * d),
+            batch * d,
+            few * d,
             when(!layout.is_empty(), part_floats),
             batch * given_inputs(&model),
         ];
@@ -374,6 +381,7 @@ impl Runner {
             single: parts.iter().all(|part| part.tokens.len() == 1),
             whole: parts.len() == 1,
             layers: true,
+            given: self.embeds() && matches!(input, Input::Rows(_)),
             wanted: match &goal {
                 Goal::State => Wanted::State,
                 Goal::Logits(rows, _) => Wanted::Logits(count - rows..count),
@@ -434,6 +442,7 @@ impl Runner {
                 single: false,
                 whole: false,
                 layers: false,
+                given: false,
                 wanted: Wanted::Logits(first..first + count),
             };
             let compiled = self.program(&shape)?;
@@ -503,6 +512,7 @@ impl Runner {
         for part in parts {
             let (table, pages) = part.cache.table();
             let end = part.first_position + part.tokens.len();
+            let both_ways = part.together || !config.causal;
             let first = row;
             for (position, &token) in (part.first_position..end).zip(part.tokens) {
                 let temperature = config.temperature.map_or(1.0, |t| t.at(position));
@@ -510,7 +520,7 @@ impl Runner {
                     table,
                     stride: pages as u32,
                     position: position as u32,
-                    end: end as u32,
+                    end: if both_ways { end } else { position + 1 } as u32,
                     temperature,
                 };
                 let place = Part {
@@ -615,7 +625,7 @@ impl Runner {
             single: false,
             whole: false,
         };
-        if self.copied && shape.layers {
+        if (self.copied || shape.given) && shape.layers {
             let [x, gained] = self.written;
             let floats = shape.rows * padded(self.model.config.n_embd);
             recorder.program.copy(x.floats(0, floats), self.scratch.x);

@@ -396,6 +396,9 @@ pub struct Shape {
     /// Whether the layers run. Otherwise what an earlier program left goes
     /// through the output.
     pub layers: bool,
+    /// Whether the CPU gives the first layer's input where the device makes
+    /// embeddings otherwise: rows of floats take the place of some.
+    pub given: bool,
     pub wanted: Wanted,
 }
 
@@ -597,7 +600,7 @@ impl Recorder<'_> {
 
     /// The embeddings, when the device makes them, and the layers.
     fn layers(&mut self, shape: &Shape) {
-        if let Some(embedding) = &self.model.embedding {
+        if let Some(embedding) = self.model.embedding.as_ref().filter(|_| !shape.given) {
             self.embed(embedding, shape.rows);
         }
         if let Some(inputs) = &self.model.inputs {

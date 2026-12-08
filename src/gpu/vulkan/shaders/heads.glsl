@@ -33,7 +33,8 @@ const uint SINKS = 512;
 // The output of each head, or each of its elements, has a gate.
 const uint HEAD_GATES = 1024;
 const uint GATES = 2048;
-// Tokens attend to all positions, not only to earlier ones.
+// Tokens attend to all positions, not only to earlier ones. The ends of rows
+// say how far, and a window is centered on each.
 const uint BOTH_WAYS = 4096;
 // A window is the part of the context that the position falls in.
 const uint CHUNKED = 8192;
@@ -75,7 +76,8 @@ struct Row {
     // Chunks from one layer's entries in the table to the next.
     uint stride;
     uint position;
-    // One past the last position there is.
+    // One past the last position that the row sees: the next one, or the end
+    // of its part where rows attend both ways.
     uint end;
     float temperature;
 };

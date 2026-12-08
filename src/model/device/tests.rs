@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::gpu::{self, DeviceChoice, DeviceInfo};
 use crate::kernels;
 use crate::model::tests::unusual;
-use crate::model::{CacheType, Input, Model, Session, SessionConfig};
+use crate::model::{CacheType, Input, Layout, Media, Model, Prompt, Session, SessionConfig};
 use crate::tensor::TensorType;
 use crate::testing::{Rng, TinyModel};
 
@@ -491,6 +491,110 @@ fn layers_may_be_split_between_devices() {
             }
             let off = difference(cpu.logits(), split.logits());
             assert!(off < 0.01, "{arch}: {count} devices are off by {off}");
+        }
+    }
+}
+
+/// Rows of floats take the place of the embeddings of some tokens, as those
+/// of images and sounds do, also where the GPU makes embeddings itself.
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_take_the_place_of_embeddings() {
+    let Some(info) = device() else { return };
+    let models = [
+        ("llama", TensorType::F32),
+        ("gemma4", TensorType::F32),
+        ("gemma3n", TensorType::Q4K),
+        ("granitehybrid", TensorType::F32),
+    ];
+    for (arch, ty) in models {
+        for tied in [false, true] {
+            let mut tiny = TinyModel::new(arch, ty);
+            tiny.tied = tied;
+            // The first seed's tied Gemma 3n has an activation of 82,000 for
+            // the input of its first layer at one token, more than half
+            // floats hold, as tiny Gemma 4 of Q4_K has. The released models
+            // stay far below that.
+            if arch == "gemma3n" {
+                tiny.seed = 2;
+            }
+            let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
+            let tokens = random_tokens(&model, 60);
+            let rows = Rng(11).floats(20 * model.config().n_embd, -1.0, 1.0);
+            let run = |session: &mut Session| {
+                session.eval(&tokens[..20]).unwrap();
+                session.eval_embeddings(&rows).unwrap();
+                session.eval(&tokens[20..]).unwrap();
+                session.logits().to_vec()
+            };
+            let expected = run(&mut session(&model, 64, None));
+            let most = allowed(&expected, &run(&mut fast_session(&model)));
+            for batch in [1, 5, 64] {
+                let mut on_gpu = session(&model, batch, Some(info.clone()));
+                assert_eq!(on_gpu.places().len(), 1, "{arch} runs on the GPU");
+                let off = difference(&expected, &run(&mut on_gpu));
+                let name = if tied { "tied" } else { "apart" };
+                assert!(
+                    off < most,
+                    "{arch}, {name}, batches of {batch}: off by {off}"
+                );
+            }
+        }
+    }
+}
+
+/// Media runs on GPUs: rows placed on a grid, which take fewer positions
+/// than rows in a model that rotates by the place in an image, and rows that
+/// see each other both ways. Those take a batch at least as large as they
+/// are.
+#[test]
+#[ignore = "needs a GPU"]
+fn media_runs_on_gpus() {
+    let Some(info) = device() else { return };
+    let grid = Layout::Grid {
+        width: 3,
+        height: 2,
+    };
+    let models = [
+        ("llama", true),
+        ("gemma3", true),
+        ("qwen2vl", true),
+        ("gemma4", false),
+        ("lfm2", false),
+    ];
+    for (arch, attends) in models {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new(arch, TensorType::F32).build()).unwrap());
+        let d = model.config().n_embd;
+        let tokens = random_tokens(&model, 30);
+        let ways: &[bool] = if attends { &[false, true] } else { &[false] };
+        for &together in ways {
+            let rows = Rng(5).floats(6 * d, -1.0, 1.0);
+            let media = Media::new(rows, d, grid, 9).unwrap().together(together);
+            let mut prompt = Prompt::from_tokens(tokens[..10].to_vec());
+            prompt.push_media(Arc::new(media));
+            prompt.push_tokens(&tokens[10..20]);
+            let run = |session: &mut Session| {
+                session.eval_prompt(&prompt, 0).unwrap();
+                for &token in &tokens[20..] {
+                    session.eval(&[token]).unwrap();
+                }
+                session.logits().to_vec()
+            };
+            let expected = run(&mut session(&model, 64, None));
+            for batch in [1, 5, 8, 64] {
+                let mut on_gpu = session(&model, batch, Some(info.clone()));
+                assert_eq!(on_gpu.places().len(), 1, "{arch} runs on the GPU");
+                if together && batch < 6 {
+                    assert!(on_gpu.eval_prompt(&prompt, 0).is_err());
+                    continue;
+                }
+                let off = difference(&expected, &run(&mut on_gpu));
+                assert!(
+                    off < 0.02,
+                    "{arch}, together {together}, batches of {batch}: off by {off}"
+                );
+            }
         }
     }
 }

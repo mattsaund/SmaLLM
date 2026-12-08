@@ -169,7 +169,7 @@ pub(super) struct Part<'a> {
     rotary: Rotary<'a>,
     /// Whether they attend to each other both ways, as the rows of Gemma 3's
     /// images do. They have to be in one batch.
-    together: bool,
+    pub(super) together: bool,
     /// What their rows start from.
     start: Start<'a>,
 }
@@ -944,9 +944,11 @@ impl Worker {
         let post_eps = config.post_eps();
 
         // Token embeddings start the hidden state, unless a GPU makes them, or what takes their place:
-        // rows of floats, or what a draft model made of its target's.
+        // rows of floats, or what a draft model made of its target's. A GPU
+        // makes none where rows of floats take the place of some.
+        let given = parts.iter().any(|part| !part.embeddings.is_empty());
         let embeds = match parts[0].start {
-            Start::Embeddings => !devices.as_ref().is_some_and(Devices::embeds),
+            Start::Embeddings => given || !devices.as_ref().is_some_and(Devices::embeds),
             Start::Kept(_) => false,
             Start::Rows(rows) | Start::Pairs(rows, _) => {
                 x[..rows.len()].copy_from_slice(rows);
@@ -1337,7 +1339,7 @@ impl Worker {
                 Some(_) => &per_layer.inputs[..count * config.per_layer_embd * config.n_layer],
                 None => &[],
             };
-            let rows = (&mut x[..count * d], inputs);
+            let rows = (&mut x[..count * d], given, inputs);
             let ran = devices.forward(pass.parts, rows, pass.rope, want);
             ran.unwrap_or_else(|error| panic!("{error}"));
             for part in pass.parts.iter_mut() {

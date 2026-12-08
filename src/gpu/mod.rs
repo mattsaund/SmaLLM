@@ -96,6 +96,11 @@ pub(crate) enum Feature {
     /// `Streams` and `Sparse`, and flags of `Norm` (512) and `Gate`
     /// (`PLAIN_UP`).
     Gemma,
+    /// Rows of floats in the places of some tokens' embeddings, as media and
+    /// embeddings given as input have them. The attention shaders read how
+    /// far each row sees from the end that the CPU writes for it, so that
+    /// the rows of an image may see each other both ways.
+    Embeddings,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

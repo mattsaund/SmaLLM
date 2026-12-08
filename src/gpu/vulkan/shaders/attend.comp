@@ -165,7 +165,7 @@ void main() {
     barrier();
 
     // The visible positions.
-    uint end = has(BOTH_WAYS) ? row.end : position + 1;
+    uint end = row.end;
     uint first = 0;
     if (window > 0) {
         if (has(CHUNKED)) {
