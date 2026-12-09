@@ -379,7 +379,7 @@ struct Commands {
     took: Duration,
     /// The program, on devices that need it recorded again after a free.
     program: Option<Program>,
-    /// How many blocks had been freed when it was last recorded or run.
+    /// How many blocks had been freed when it was last recorded.
     frees: u64,
 }
 
@@ -919,6 +919,7 @@ impl Vulkan {
         recorded
     }
 
+    /// A program that `refresh` records again.
     fn commands_mut(&mut self, compiled: Compiled) -> &mut Commands {
         self.programs[compiled.0]
             .as_mut()

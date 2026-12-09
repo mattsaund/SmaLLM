@@ -66,8 +66,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
 - [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
-      two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates at
-      about a hundredth of its CPU's speed. It would need shaders of its own (fewer live values, 8-bit dot products,
+      two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates about
+      80 times slower than its CPU. It would need shaders of its own (fewer live values, 8-bit dot products,
       attention without spills, fewer dispatches), and could then at best match the CPU and keep it free
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
