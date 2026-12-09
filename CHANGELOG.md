@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## 0.7.8 - unreleased
+## 0.7.8 - 2026-12-09
 
 - **Speech.** `smallm speak model.gguf "Hello there."` says a text with
   OuteTTS 0.2 or 0.3 and writes a WAV file. The model writes codes of sound,
@@ -24,8 +24,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   prompt are llama.cpp's: Ultravox with Llama 3.2 1B and Voxtral Mini give
   the same prompts as llama.cpp, rows of media that agree to a cosine of
   0.9997 or better, and the same answers up to near ties. On 8 threads of an
-  i7-14700K, Voxtral's encoder, in 8-bit weights, takes 4.2 seconds for 30
-  seconds of sound, half of llama.cpp's 8.3.
+  i7-14700K, Voxtral's encoder, in 8-bit weights, takes 2.0 seconds for 4.4
+  seconds of speech (llama.cpp 2.9), and Ultravox's, in 16-bit floats, 3.2
+  (4.4). `-v` prints how long the encoder took, for sounds as for images.
 - **Seeing.** Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL answer about
   images, through their encoders in llama.cpp's `mmproj` files. `smallm run
   Qwen3-VL-2B --image photo.jpg "What is in it?"` and the chat's `/image`
@@ -38,21 +39,21 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   image agree with llama.cpp's to a cosine of 0.99999, and the logits after
   a prompt with an image to 0.996 for Gemma 3 4B and 0.999 for Qwen3-VL 2B
   and SmolVLM 256M, with the same top token. SmolVLM's tiles are laid out
-  with the same tokens between them as llama.cpp's. Qwen3-VL's rows add to what its first blocks put
-  out, as llama.cpp's deepstack does. Encoding a photo of 640 by 488 pixels
-  on 8 threads of a busy i7-14700K takes 0.55 seconds for SmolVLM 256M
-  (llama.cpp 1.43), 0.97 for Qwen3-VL 2B (2.10), 3.0 for Qwen2.5-VL 3B (7.2)
-  and 12.2 for Gemma 3's encoder in 16-bit floats (14.2), through a matrix
-  multiply that keeps its sums in registers.
+  with the same tokens between them as llama.cpp's. Qwen3-VL's rows add to
+  what its first blocks put out, as llama.cpp's deepstack does. Encoding a
+  photo of 640 by 488 pixels on 8 threads of an i7-14700K takes 0.33 seconds
+  for SmolVLM 256M (llama.cpp 0.52), 0.69 for Qwen3-VL 2B (1.19), 1.72 for
+  Qwen2.5-VL 3B (2.90) and 8.5 for Gemma 3's encoder in 16-bit floats (9.8),
+  through a matrix multiply that keeps its sums in registers.
 - Images and sounds are read on the CPU, and the model with them unless
   `--device` names a GPU. One `--mmproj` names the encoders of both.
 - **Gemma 4 and Gemma 3n run on Vulkan GPUs.** They ran on the CPU beside a
   GPU. The GPU makes the inputs that each of their layers has of its own,
   and Gemma 3n's four residual streams, its low-rank residual beside
-  attention and its sparse gates have shaders of their own. On an RTX 3060,
-  Gemma 4 E2B reads prompts at 8,630 tokens per second and generates 103
-  (llama.cpp b12870's CUDA build 7,808 and 118), and Gemma 3n E2B at 4,914
-  and 97 (2,282 and 87).
+  attention and its sparse gates have shaders of their own. On an RTX 5060
+  Ti, Gemma 3n E2B reads prompts at 8,940 tokens per second and generates 144
+  (llama.cpp b12870's CUDA build 5,184 and 140), and Gemma 4 E2B at 10,547
+  and 152 (10,995 and 161).
 - **Embeddings and media run on Vulkan GPUs**: rows of floats in the places
   of tokens, from `eval_embeddings` and from images and sounds, also where
   the GPU makes the embeddings of tokens. The rows of an image that attend
@@ -62,8 +63,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Latent attention runs on Vulkan GPUs**: DeepSeek V2 and V3, Kimi K2,
   MiniCPM3 and their kind, in files of either layout. The cache keeps
   one row of the shared key and the latent for each position, as the CPU's
-  does. On an RTX 3060, MiniCPM3 4B reads prompts at 252 tokens per second
-  and generates 57 (llama.cpp b12870's CUDA build 147 and 1.2).
+  does. On an RTX 5060 Ti, MiniCPM3 4B reads prompts at 511 tokens per second
+  and generates 89 (llama.cpp b12870's CUDA build 285 and 1.4).
 - **Control vectors steer the layers that run on Vulkan GPUs.** They were
   left out of those layers, without a word.
 - **Attention by distance (ALiBi) runs on Vulkan GPUs**: BLOOM, Jais and
@@ -75,25 +76,43 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   memory in programs that ran again, and the kernel refused them. Programs are
   recorded again after a free on that GPU now. It computes right, but far
   slower than the board's CPU, so `--device auto` still leaves it alone.
-- **Hybrids generate faster on Vulkan GPUs.** For a few rows, the norm before
-  a short convolution, a Mamba block or a delta net is taken apart as
+- **Generating on Vulkan GPUs is faster.** For a few rows, the norm before a
+  short convolution, a Mamba block or a delta net is taken apart as
   attention's was: the shaders that read the block's projections apply its
   scale, so the norm is no step of its own. A delta net's scan convolves a
-  single row's inputs itself and normalizes each head in a subgroup, products
-  with one row are spread over more workgroups, and attention beside a Mamba
-  block (Falcon-H1) runs beside the block's convolution and scan. On an RTX
-  5060 Ti, against 0.7.3 and llama.cpp b12870's CUDA build: Falcon-H1 0.5B
-  generates 450 tokens per second (368, CUDA 394), Granite 4.0 H 350M 522
-  (465, 485), Qwen3.5 0.8B 310 (272, 307), Mamba 2 130M 1,088 (1,020, 920),
-  Mamba 370M 504 (455, 426) and LFM2.5 350M 744 (712, 757).
+  single row's inputs itself and normalizes each head in a subgroup, and
+  attention beside a Mamba block (Falcon-H1) runs beside the block's
+  convolution and scan. Products with one row take two rows or four to a
+  workgroup, as the first steps of an answer find faster on the card: two on
+  an RTX 5060 Ti, four on an RTX 3060. With the next item, on an RTX 5060 Ti
+  against 0.7.3 and llama.cpp b12870's CUDA build: Qwen3.5 0.8B generates 425
+  tokens per second (276, CUDA 308), Granite 4.0 H 350M 631 (469, 489),
+  Falcon-H1 0.5B 451 (370, 396), Mamba 2 130M 1,182 (1,023, 925), Mamba 370M
+  526 (457, 427), LFM2.5 350M 828 (715, 760), Qwen3 0.6B 422 (349, 385) and
+  Llama 3.2 1B 372 (347, 338). On an RTX 3060, Llama 3.2 1B makes 294 (252,
+  266) and Phi-4-mini 105 (97, 101).
+- **Generating on a GPU behind a slow bus is faster.** Where reading the
+  logits of a vocabulary takes longer than 150 microseconds, as on a card
+  behind a PCIe x1 link, and the pick depends only on the most likely
+  tokens, the GPU sorts out those 128 and only they cross the bus: 1 KB in
+  place of 600 KB for Qwen3. That is the greedy pick, and the default
+  sampler, whose top-k of 40 comes before the steps that weigh the rest.
+  Grammars, biases, penalties and probabilities still read every logit. The
+  answers are the same to the byte. On an RTX 5060 Ti behind PCIe 3.0 x1,
+  Qwen3 0.6B generates 421 tokens per second instead of 358 (llama.cpp
+  b12870's CUDA build 385), Llama 3.2 1B 371 instead of 352 (338), and
+  Gemma 2 2B 168 instead of 151 (149).
 - **Mixtures of experts are faster on Vulkan GPUs.** A product with many rows
-  is one step, which makes prompts of 512 tokens 6 to 9 percent faster:
-  Granite 3.1 1B A400M reads 28,743 tokens per second (26,422 in 0.7.3, CUDA
-  26,441) and LFM2 8B A1B 9,437 (8,963, 10,153). gpt-oss's experts add their
+  is one step, which makes prompts of 512 tokens 4 to 8 percent faster:
+  Granite 3.1 1B A400M reads 28,930 tokens per second (26,746 in 0.7.3, CUDA
+  26,714) and LFM2 8B A1B 9,482 (9,086, 10,273). gpt-oss's experts add their
   biases in the activation and in the sum of what they put out, no longer in
-  steps of their own: its prompts are 6 percent faster (3,878, 3,668, 5,681).
+  steps of their own: its prompts are 5 percent faster (3,898, 3,701, 5,799).
   For a few rows, the experts' last projection adds what they put out to the
   rows itself.
+- Programs are larger, 1.75 to 3.30 MB (1.54 to 2.90 in 0.7.3), for images,
+  sounds, speech and the models that now run on GPUs. On Linux, x86-64 is
+  2.72 MB (2.39), 3.09 MB with GPUs (2.69), and ARM64 2.14 MB (1.89).
 
 ## 0.7.3 - 2026-12-06
 

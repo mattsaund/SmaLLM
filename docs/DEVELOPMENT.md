@@ -369,6 +369,30 @@ and 6.5 (the same) and Mamba 2 130M 326 and 51.3 (326 and 51.6). Four clients of
 Llama 3.2 1B get 18.3 tokens per second together in 41 MB of own memory,
 llama.cpp 17.9 in 1,377 MB.
 
+### 0.7.8
+
+The same, with 0.7.8's published ARM64 program from the release dry run:
+
+| Model | SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|
+| Llama 3.2 1B | 53.7 / 11.6 | 29.2 / 10.1 | 43.1 / 10.8 |
+| Qwen3 0.6B | 101 / 20.6 | 66.2 / 16.8 | 80.6 / 17.3 |
+| SmolLM2 135M | 412 / 60.8 | 120 / 55.7 | 131 / 56.8 |
+| Qwen3.5 0.8B | 80.7 / 15.5 | 48.8 / 12.7 | 59.3 / 13.1 |
+| LFM2.5 350M | 179 / 38.2 | 110 / 33.7 | 144 / 35.6 |
+| Granite 4.0 H 350M | 141 / 31.9 | 95.2 / 25.5 | 112 / 25.6 |
+| Gemma 3 270M | 432 / 31.9 | 139 / 31.8 | 148 / 31.7 |
+| Falcon-H1 0.5B | 86.0 / 23.4 | 57.2 / 18.3 | 68.5 / 18.6 |
+
+Against 0.7.3, best of three in turns, the same within about 1 percent: Llama
+3.2 1B 54.1 and 11.6 (0.7.3 54.7 and 11.6), Granite 3.1 1B A400M 105 and 29.6
+(105 and 29.5), Gemma 4 E2B 71.7 and 6.5 (71.4 and 6.5) and Mamba 2 130M 325
+and 51.4 (324 and 51.4). Four clients of Llama 3.2 1B get 18.4 tokens per
+second together in 40 MB of own memory, llama.cpp 17.9 in 1,377 MB. The board
+restarted three times under full load that night, during the measurements and
+a run of the tests, so the runs were done again; power or heat, since the
+logs are kept in memory and were lost with each restart.
+
 ## Second board: Raspberry Pi 5
 
 Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
@@ -530,14 +554,23 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   "Its GPU" under "Raspberry Pi 5" above). The RK3588 has a Mali GPU, which
   Vulkan may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
 - **Generating with mixtures of experts on GPUs** trails llama.cpp's CUDA
-  build by 3 to 12 percent (Granite 3.1 1B A400M, LFM2 8B A1B), and LFM3 by
-  about 10: their layers are more steps that wait for each other. Two ways to
-  save a step were tried on Vulkan and lost: the gate and norm of a recurrent
-  block computed in its output projection (each workgroup reads three times
-  the input), and Choose computing the router's scores, with the last
-  workgroup choosing (the atomic count and one workgroup's choice cost as much
-  as the step). Metal has none of 0.7.8's paths for few rows yet (the
-  capabilities in `src/gpu/mod.rs`).
+  build on an RTX 5060 Ti by 2 percent (Granite 3.1 1B A400M) and 9 (LFM2 8B
+  A1B), LFM3 by 2 and Gemma 4 E2B by 6: their layers are more steps that wait
+  for each other. Two ways to save a step were tried on Vulkan and lost: the
+  gate and norm of a recurrent block computed in its output projection (each
+  workgroup reads three times the input), and Choose computing the router's
+  scores, with the last workgroup choosing (the atomic count and one
+  workgroup's choice cost as much as the step). Metal has none of 0.7.8's
+  paths for few rows yet (the capabilities in `src/gpu/mod.rs`).
+- **Plain models on the M4** generate 5 to 25 percent slower than when 0.7.0
+  was measured, on macOS 26.6, with 0.7.0's own program as much as 0.7.8's,
+  and llama.cpp 2 to 10 percent slower. Qwen3 0.6B now trails llama.cpp by 1
+  percent and Gemma 2 2B by 9. Many small steps a token is what lost the
+  most, so fewer of them is where to look.
+- **Vulkan on NVIDIA's driver 620.85** generates slower than on 620.73 with
+  every program: 0.7.0's makes 778 tokens per second of SmolLM2 on the RTX
+  5060 Ti where it made 902, and llama.cpp's Vulkan build lost 3 to 8 percent.
+  CUDA lost 2 to 6.
 - **gpt-oss's prompts on GPUs** run at about 68 percent of llama.cpp's CUDA
   build. The experts' tiles of 64 rows are about 70 percent full, and the
   matrix units multiply half floats where llama.cpp's multiply 8-bit integers.
@@ -574,8 +607,14 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   update one row long). Port the shaders, run the device tests on a Mac,
   then say yes there.
 - Latent attention's prompts take rows of floats after the projections:
-  MiniCPM3 4B reads 252 tokens a second on an RTX 3060. Its heads' products
+  MiniCPM3 4B reads 508 tokens a second on an RTX 5060 Ti. Its heads' products
   through the matrix units would be the next step.
+- Measure on both cards. A shape that won on the RTX 5060 Ti (workgroups of
+  two rows for products with one vector) lost up to 30 percent on the RTX
+  3060, which is why the first steps of one row now time both
+  (`Tuning` in `model/device/runner.rs`). The `Top` feature, the device
+  picking the 128 most likely tokens, is on where the runner measures the
+  copy of a vocabulary's logits at over 150 microseconds, and in tests.
 - Small random models amplify rounding in places. The device tests hold a
   GPU to twice what the CPU's fast kernels move the logits by, or to 0.02.
   Random weights of Q4_K make values that half floats cannot hold in some

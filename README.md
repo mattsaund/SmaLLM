@@ -2,21 +2,21 @@
 
 SmaLLM is an inference engine for language models in GGUF format, the format
 llama.cpp and Ollama use. It targets single-board computers, mini PCs and old
-laptops, and uses GPUs where there are some. One binary of 1.5 to 2.9 MB, no
+laptops, and uses GPUs where there are some. One binary of 1.8 to 3.3 MB, no
 dependencies, no required configuration. Anonymous memory beyond the mapped
 model file is a few MB.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-2.39 MB Linux (x86_64), 1.89 MB Linux (arm64)\
-2.69 MB and 2.20 MB for the same with GPUs\
-1.90 MB Linux (armv7), 1.54 MB Linux (riscv64)\
-2.52 MB macOS (Intel), 2.08 MB macOS (Apple silicon)\
-2.90 MB Windows (x86_64), 2.37 MB Windows (arm64)
+2.72 MB Linux (x86_64), 2.14 MB Linux (arm64)\
+3.09 MB and 2.50 MB for the same with GPUs\
+2.18 MB Linux (armv7), 1.75 MB Linux (riscv64)\
+2.87 MB macOS (Intel), 2.36 MB macOS (Apple silicon)\
+3.30 MB Windows (x86_64), 2.68 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
-7.6 MB. llama.cpp b12858: 637 MB. [Memory](#memory) has the method and the
+7.9 MB. llama.cpp b12870: 637 MB. [Memory](#memory) has the method and the
 trade-offs.
 
 ## Install
@@ -230,29 +230,33 @@ Llama 3.2 1B, Q4_K_M, in tokens per second:
 
 | Threads | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| 1 | **182** | 104 | 101 | 26.1 | **27.0** | 25.3 |
-| 2 | **351** | 198 | 201 | **42.0** | 39.3 | 40.3 |
-| 4 | **678** | 386 | 389 | **48.9** | 46.4 | 48.0 |
-| 8 | **1209** | 706 | 716 | **52.4** | 48.9 | 50.9 |
-| 2, ARM board | **53.6** | 29.2 | 41.7 | **11.4** | 10.0 | 10.7 |
+| 1 | **181** | 103 | 104 | 27.1 | 27.2 | **27.6** |
+| 2 | **356** | 201 | 206 | **43.2** | 40.6 | 42.4 |
+| 4 | **688** | 392 | 402 | **50.4** | 47.3 | 48.6 |
+| 8 | **1,251** | 745 | 743 | **53.3** | 50.0 | 51.5 |
+| 2, ARM board | **53.7** | 29.2 | 43.1 | **11.6** | 10.1 | 10.8 |
 
-Intel Core i7-14700K under Linux, and an Allwinner A733's two Cortex-A76
-cores. Release builds of llama.cpp b12858 and Ollama 0.40.18 on the CPU, a
-256-token prompt (128 on the board) and 64 tokens generated after it, the best
-of five runs (three), the engines taking turns. With its threads tuned,
-llama.cpp reaches 744 and 51.4 on 8 threads.
+Intel Core i7-14700K under Linux, every engine on the fast cores, and an
+Allwinner A733's two Cortex-A76 cores. Release builds of llama.cpp b12870
+(b12858 on the board) and Ollama 0.40.18 on the CPU, a 256-token prompt (128
+on the board) and 64 tokens generated after it, the best of five runs (three),
+the engines taking turns. With its threads tuned, llama.cpp reaches 747 and
+51.4 on 8 threads.
 [docs/PARITY.md](docs/PARITY.md) has 28 more models and formats.
 
 On GPUs, a 512-token prompt (about 500 for Ollama) and 128 tokens generated:
 
 | GPU | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| RTX 5060 Ti | **27,362** | 19,372 | 18,462 | **359** | 345 | 323 |
-| RTX 3060 | **12,467** | 11,298 | 10,691 | 262 | **272** | 254 |
-| Apple M4 | **1,537** | 1,451 | 1,361 | **121** | 112 | 113 |
+| RTX 5060 Ti | **27,316** | 19,346 | 18,816 | **372** | 338 | 324 |
+| RTX 3060 | **12,352** | 11,422 | 10,659 | **294** | 266 | 255 |
+| Apple M4 | **1,538** | 1,475 | 1,361 | **116** | 110 | 113 |
 
 Vulkan and Metal, against llama.cpp b12870's CUDA build (its Vulkan build is
-slower) and Metal, and Ollama 0.40.18. The two cards are on PCIe x1 links.
+slower) and Metal, and Ollama 0.40.18, the best of ten runs. The two cards are
+on PCIe 3.0 x1 links, which SmaLLM crosses with only the most likely tokens'
+logits when the sampler needs no more. The M4's Ollama numbers are from
+0.7.0.
 
 **Guessing ahead.** Where an answer repeats its context, as in edits of code,
 summaries and lists, or where a grammar leaves one way to go on, the next
@@ -262,9 +266,9 @@ second:
 
 | Task | One at a time | Guessing ahead |
 |---|---|---|
-| Rename a variable in 30 lines of code | 36 | **90** |
-| A JSON list of five records, with a schema | 48 | **86** |
-| A 250-word explanation | 46 | **49** |
+| Rename a variable in 30 lines of code | 54 | **104** |
+| A JSON list of five records, with a schema | 54 | **71** |
+| A 250-word explanation | 53 | **57** |
 
 `--draft-max 0` turns it off, and `--model-draft` adds a small model that
 guesses.
@@ -276,12 +280,12 @@ before it is used. Anonymous memory (RssAnon), Llama 3.2 1B Q4_K_M:
 
 | | Model loaded | Session, 4,096-token context | After 256 tokens |
 |---|---|---|---|
-| SmaLLM | **7.5 MB** | **7.6 MB** | **26 MB** |
-| llama.cpp | 508 MB | 637 MB | 668 MB |
+| SmaLLM | **7.7 MB** | **7.9 MB** | **25 MB** |
+| llama.cpp | 508 MB | 637 MB | 670 MB |
 
-As servers, after the same request, SmaLLM holds 32 MB, llama.cpp 695 MB and
-Ollama 1,038 MB. The difference grows with the weights. On gpt-oss-20b (MXFP4)
-the servers hold 66 MB, 9,957 MB and 11,817 MB.
+As servers, after the same request, SmaLLM holds 29 MB, llama.cpp 695 MB and
+Ollama 1,041 MB. The difference grows with the weights. On gpt-oss-20b (MXFP4)
+the servers hold 64 MB, 9,957 MB and 11,810 MB.
 
 ### How it works
 
@@ -318,16 +322,16 @@ the servers hold 66 MB, 9,957 MB and 11,817 MB.
 - **Millisecond loads.** Nothing is copied or repacked at load.
 
 On a graphics card the weights are in its memory. A server with Llama 3.2 1B
-then holds 83 MB of its own and 848 MiB of the card's, llama.cpp's CUDA build
-305 MB and 1,120 MiB. On an Apple GPU the weights stay in the mapped file: 124
+then holds 35 MB of its own and 836 MiB of the card's, llama.cpp's CUDA build
+304 MB and 1,112 MiB. On an Apple GPU the weights stay in the mapped file: 126
 MB against 270.
 
 ### Trade-offs
 
 - **Total memory still includes the model.** The figures above leave out
   file-backed pages, and full speed needs the file resident. The total for
-  a server with Llama 3.2 1B is 0.80 GB for SmaLLM, 1.47 GB for llama.cpp and
-  1.07 GB for Ollama, which does not map the file.
+  a server with Llama 3.2 1B is 0.80 GB for SmaLLM, 1.48 GB for llama.cpp and
+  1.09 GB for Ollama, which does not map the file.
 - **Under memory pressure, speed depends on storage.** The kernel evicts
   file pages and faults them back in on access. That is workable on NVMe or
   eMMC and slow on an SD card. llama.cpp's repacked copy is anonymous memory
@@ -344,12 +348,12 @@ MB against 270.
   times as fast there.
 
 Measured with `smallm bench`, which prints these figures on Linux, against
-llama.cpp b12858 on an Intel Core i7-14700K with a 4,096-token context.
+llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.54 to 2.90 MB depending on the
-platform. The engine as a shared library is 1.78 to 2.46 MB. llama.cpp
+The program (chat, server, downloader) is 1.75 to 3.30 MB depending on the
+platform. The engine as a shared library is 1.84 to 2.58 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -358,7 +362,7 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-3.5 MB.
+3.9 MB.
 
 ## Context
 

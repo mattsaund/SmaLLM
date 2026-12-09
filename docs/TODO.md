@@ -75,10 +75,13 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card, and as the file has it on Metal.
 - [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones. They are kept
       as 8-bit integers there today, which takes more memory.
-- [ ] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
-      and a single row convolved inside the scan ([DEVELOPMENT.md](DEVELOPMENT.md)).
-- [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts, and their biases added on
-      the way.
+- [x] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
+      and a single row convolved inside the scan.
+- [x] Only the most likely tokens read from a GPU behind a slow bus, where the sampler needs no more.
+- [ ] Generation with LFM3, the mixtures of experts (LFM2 8B A1B, Granite 3.1 1B A400M) and Gemma 4 on GPUs as fast
+      as llama.cpp's CUDA build: fewer steps that wait for each other in their layers
+      ([DEVELOPMENT.md](DEVELOPMENT.md)).
+- [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
 - [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
@@ -125,7 +128,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.7.3
+- [x] Tagged releases, the latest 0.7.8
 
 ## Fixes from board testing
 
