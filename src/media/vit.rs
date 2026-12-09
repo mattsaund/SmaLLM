@@ -26,10 +26,12 @@ const CHUNK: usize = 64;
 /// rows that the matrix multiply's step takes at once.
 const QUERIES: usize = 8 * GEMM_ROWS;
 
-/// Rows that a block's network takes at once. Its middle, 576 rows of a
-/// few thousand floats, is about ten megabytes, and the matrix multiply
-/// has three blocks of rows to share between the threads.
-const NETWORK_ROWS: usize = 576;
+/// Rows that a block's network takes at once. Its middle, 1152 rows of a
+/// few thousand floats, is about twenty megabytes, a small part of what an
+/// image of thousands of patches takes. Fewer rows pack the network's
+/// matrices more often for less work, and leave the threads less of it to
+/// share.
+const NETWORK_ROWS: usize = 1152;
 
 /// Rows from which a matrix of floats takes the matrix multiply of
 /// `gemm.rs`. Fewer meet it row by row in the engine.
