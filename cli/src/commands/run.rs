@@ -164,7 +164,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         return Err(reason);
     }
     let images = image::attachments(&args, name, model, verbose)?;
-    let sounds = sound::attachments(&args, name, model, session.n_ctx())?;
+    let sounds = sound::attachments(&args, name, model, session.n_ctx(), verbose)?;
     if !sounds.is_empty() {
         // Sounds without a question are to be written down. Images go
         // before them.

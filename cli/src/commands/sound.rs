@@ -6,6 +6,8 @@
 //! embeddings of a sound, and the prompt holds them where a marker of the
 //! sound is, after the chat template has written the conversation.
 
+use std::time::Instant;
+
 use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role};
 use smallm::generate;
@@ -93,12 +95,14 @@ pub fn attach(projector: &Projector, sound: &Sound, model: &Model) -> Result<Att
 
 /// The sounds of `--audio`, attached, or none, through the encoders of the
 /// model the user named as `name`. Sounds whose rows would not fit in a
-/// context of `n_ctx` are refused before they are encoded.
+/// context of `n_ctx` are refused before they are encoded. `verbose` prints
+/// how long the encoder took, as it does for images.
 pub fn attachments(
     args: &Args,
     name: &str,
     model: &Model,
     n_ctx: usize,
+    verbose: bool,
 ) -> Result<Vec<Attachment>, String> {
     let paths = args.all("audio");
     if paths.is_empty() {
@@ -111,8 +115,20 @@ pub fn attachments(
         .map(|path| read_sound(path))
         .collect::<Result<Vec<_>, _>>()?;
     fits(&projector, &sounds, n_ctx)?;
-    let attach = |sound: &Sound| attach(&projector, sound, model);
-    sounds.iter().map(attach).collect()
+    let attach = |(path, sound): (&String, &Sound)| {
+        let start = Instant::now();
+        let attachment = attach(&projector, sound, model)?;
+        if verbose {
+            let rows: usize = attachment.media().map(|media| media.len()).sum();
+            eprintln!(
+                "{path}: {:.1} s of sound, {rows} rows in {:.2} s",
+                sound.seconds(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        Ok(attachment)
+    };
+    paths.iter().zip(&sounds).map(attach).collect()
 }
 
 /// Whether the rows of `sounds` fit in a context of `n_ctx`, which is
