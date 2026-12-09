@@ -115,6 +115,9 @@ pub(crate) enum Feature {
     /// Attention by distance (ALiBi): flag `ALIBI` of the attention shaders,
     /// and its steepest slope among their rare arguments.
     Alibi,
+    /// The most likely tokens of logits, the kernel `Top`, for a slow bus. A
+    /// GPU whose memory is the system's needs none.
+    Top,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

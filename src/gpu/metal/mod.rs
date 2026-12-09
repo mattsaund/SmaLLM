@@ -553,14 +553,16 @@ impl Backend for Metal {
         // the end of a row only where every row attends both ways, and
         // `choose.metal` knows no groups and chooses by the weights, and
         // `heads.metal` has no slopes of ALiBi. Control vectors would take
-        // the norm's kernel as it is, but were not tried here.
+        // the norm's kernel as it is, but were not tried here. Apple's GPUs
+        // read the logits where they are, so they need no `Top`.
         match feature {
             Feature::Gemma
             | Feature::Embeddings
             | Feature::Routing
             | Feature::Latent
             | Feature::Steering
-            | Feature::Alibi => false,
+            | Feature::Alibi
+            | Feature::Top => false,
         }
     }
 

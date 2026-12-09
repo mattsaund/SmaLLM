@@ -24,7 +24,7 @@ use super::record::{
 use super::states::StateLayout;
 use crate::error::Result;
 use crate::gpu::program::{Compiled, Place, Program, Span};
-use crate::gpu::{self, Backend, DeviceInfo};
+use crate::gpu::{self, Backend, DeviceInfo, Feature};
 use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::forward::Each;
@@ -312,9 +312,13 @@ impl Runner {
             slow = copy_time(&mut *device, logits, scratch.seen)? > SLOW_COPY;
         }
         // The lists of the most likely tokens, where the logits are slow to
-        // read, and in tests on any device. Logits that the CPU turns into
-        // others keep their order only through the plain ones.
-        let picks_top = (slow || cfg!(test)) && last && config.logit_sigmoid.is_none();
+        // read, and in tests on any device that has the kernel. Logits that
+        // the CPU turns into others keep their order only through the plain
+        // ones.
+        let picks_top = (slow || cfg!(test))
+            && last
+            && config.logit_sigmoid.is_none()
+            && gpu::has(&info, Feature::Top);
         if picks_top {
             let (first, second) = top_pairs(config.n_vocab);
             let sizes = [2 * FEW * first, 2 * FEW * second];

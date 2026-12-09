@@ -357,6 +357,9 @@ fn has_the_top_of(name: &str, all: &[f32], top: &[f32]) {
 #[ignore = "needs a GPU"]
 fn the_most_likely_tokens_keep_their_logits() {
     let Some(info) = device() else { return };
+    if !gpu::has(&info, Feature::Top) {
+        return;
+    }
     for arch in [
         "llama",
         "qwen3",
