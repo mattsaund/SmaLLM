@@ -133,11 +133,21 @@ void main() {
             uint j = item / groups;
             g = item - j * groups;
             uint p = gl_WorkGroupID.y * used + j;
-            first = ids.at[p] * expert_stride + expert_offset;
+            uint expert_of = ids.at[p];
+            first = expert_of * expert_stride + expert_offset;
             input0 = (OUTPUT & 32) != 0 ? p : gl_WorkGroupID.y;
             weight = mix_weight(p);
             if ((INPUT & 8) != 0) {
                 scale[0] = scales.at[(OUTPUT & 64) != 0 ? gl_WorkGroupID.y : p];
+            }
+            // The pair's biases join the sums once, with its first group.
+            if ((OUTPUT & 1) != 0 && g == 0) {
+                uint padded = (rows + 31) / 32 * 32;
+                [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                    if (row0 + r < rows) {
+                        sums[r * VECTORS] += weight * bias.at[expert_of * padded + row0 + r];
+                    }
+                }
             }
         }
         [[unroll]] for (uint v = 0; v < VECTORS; v++) {
@@ -172,18 +182,11 @@ void main() {
                         result += partial[s * ROWS * VECTORS + i];
                     }
                 }
-                if ((OUTPUT & 1) != 0) {
+                if ((OUTPUT & 1) != 0 && !MIXED) {
                     // Each expert's biases are a row of their own, padded to
                     // whole groups of 32.
                     uint padded = (rows + 31) / 32 * 32;
-                    if (MIXED) {
-                        for (uint j = 0; j < used; j++) {
-                            uint p = gl_WorkGroupID.y * used + j;
-                            result += mix_weight(p) * bias.at[ids.at[p] * padded + row0 + r];
-                        }
-                    } else {
-                        result += bias.at[expert * padded + row0 + r];
-                    }
+                    result += bias.at[expert * padded + row0 + r];
                 }
                 uint at = (EXPERTS ? pair : input0 + v) * y_stride + row0 + r;
                 if ((OUTPUT & 2) != 0) {
