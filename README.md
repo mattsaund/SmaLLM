@@ -9,10 +9,10 @@ model file is a few MB.
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-2.72 MB Linux (x86_64), 2.14 MB Linux (arm64)\
-3.09 MB and 2.50 MB for the same with GPUs\
-2.18 MB Linux (armv7), 1.75 MB Linux (riscv64)\
-2.87 MB macOS (Intel), 2.36 MB macOS (Apple silicon)\
+2.73 MB Linux (x86_64), 2.15 MB Linux (arm64)\
+3.09 MB and 2.51 MB for the same with GPUs\
+2.18 MB Linux (armv7), 1.76 MB Linux (riscv64)\
+2.88 MB macOS (Intel), 2.36 MB macOS (Apple silicon)\
 3.30 MB Windows (x86_64), 2.68 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
@@ -352,8 +352,8 @@ llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.75 to 3.30 MB depending on the
-platform. The engine as a shared library is 1.84 to 2.58 MB. llama.cpp
+The program (chat, server, downloader) is 1.76 to 3.30 MB depending on the
+platform. The engine as a shared library is 1.84 to 2.59 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in

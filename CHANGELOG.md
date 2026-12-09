@@ -110,9 +110,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   steps of their own: its prompts are 5 percent faster (3,898, 3,701, 5,799).
   For a few rows, the experts' last projection adds what they put out to the
   rows itself.
-- Programs are larger, 1.75 to 3.30 MB (1.54 to 2.90 in 0.7.3), for images,
+- Programs are larger, 1.76 to 3.30 MB (1.54 to 2.90 in 0.7.3), for images,
   sounds, speech and the models that now run on GPUs. On Linux, x86-64 is
-  2.72 MB (2.39), 3.09 MB with GPUs (2.69), and ARM64 2.14 MB (1.89).
+  2.73 MB (2.39), 3.09 MB with GPUs (2.69), and ARM64 2.15 MB (1.89).
 
 ## 0.7.3 - 2026-12-06
 
