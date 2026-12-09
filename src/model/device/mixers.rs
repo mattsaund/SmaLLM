@@ -328,7 +328,7 @@ impl Recorder<'_> {
             };
             match &layer.mixer {
                 DeviceMixer::ShortConv(w) => self.short_conv(layer, w, source, &inputs, out),
-                DeviceMixer::Mamba(w) => self.mamba(layer, w, source, &inputs, out),
+                DeviceMixer::Mamba(w) => self.mamba(layer, w, source, &inputs, out, None),
                 DeviceMixer::Delta(w) => self.delta(layer, w, source, &inputs, out),
                 DeviceMixer::Lightning(w) => self.lightning(layer, w, source, &inputs, out),
                 DeviceMixer::Attention(_) | DeviceMixer::None => unreachable!("not a mixer here"),
@@ -481,7 +481,9 @@ impl Recorder<'_> {
     /// A Mamba block: the convolution of its signal, the scan, and its gated
     /// output, which the output projection reads. Mamba 2 normalizes that
     /// output in groups. Mamba 1 and PLaMo 2 make their time steps, B and C
-    /// from the convolved signal before the scan (`low_rank`).
+    /// from the convolved signal before the scan (`low_rank`). What
+    /// `between` records comes after the convolution and before the scan:
+    /// the attention of a block beside it.
     pub(super) fn mamba(
         &mut self,
         layer: &DeviceLayer,
@@ -489,6 +491,7 @@ impl Recorder<'_> {
         source: Source,
         inputs: &Range<usize>,
         out: MixerOut,
+        between: Option<&mut dyn FnMut(&mut Self)>,
     ) {
         let (model, scratch) = (self.model, *self.scratch);
         let weights = &model.weights;
@@ -534,6 +537,9 @@ impl Recorder<'_> {
             scales: source.scales(),
         };
         self.convolve(layer, &convolution, count, false);
+        if let Some(between) = between {
+            between(self);
+        }
         let steps = match &w.low {
             Some(low) => {
                 let input = match copy {

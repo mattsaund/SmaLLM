@@ -824,59 +824,76 @@ impl Recorder<'_> {
                 None => values = k,
             }
         }
-        // A Mamba block beside attention reads what its projections read, and
-        // applies the same scales.
-        if let Some(mamba) = &layer.beside {
-            let source = match (tiled, input, scales) {
-                (true, ..) => Source::Tiles(scratch.h.floats(0, tiles(inputs.len(), d))),
-                (false, Input::Plain(rows), Some(scales)) => Source::Apart(rows, scales),
-                (false, Input::Plain(rows), None) => Source::Plain(rows),
-                (false, Input::Gated { .. }, _) => unreachable!("a norm makes the input"),
-            };
-            let out = MixerOut {
-                rows: active.clone(),
-                tiles: false,
-                next: None,
-            };
-            self.mamba(layer, mamba, source, inputs, out);
-        }
         let count = active.len();
-        let input = input.rows(active.start - own.start..active.end - own.start, d);
-        if count > 0 {
+        let rows = input.rows(active.start - own.start..active.end - own.start, d);
+        // The queries, and the gates of attention's output.
+        let queries = |recorder: &mut Self| {
+            if count == 0 {
+                return;
+            }
             let matrix = model.weights.matrix(w.q);
-            self.multiply(matrix, input, Output::Write(q), count, q_dim);
+            recorder.multiply(matrix, rows, Output::Write(q), count, q_dim);
             if let Some(gate) = w.gate {
                 let matrix = model.weights.matrix(gate);
                 let width = padded(matrix.rows);
                 let out = scratch.gates.floats(0, count * width);
-                self.multiply(matrix, input, Output::Write(out), count, width);
+                recorder.multiply(matrix, rows, Output::Write(out), count, width);
             }
-        }
+        };
         let attended = scratch.attended.floats(0, count * q_dim);
-        self.attend(
-            layer,
-            &scales,
-            (q, k, values),
-            attended,
-            (inputs, active),
-            route,
-        );
-        if count > 0 {
-            // The output projection.
-            let x = scratch.x.floats(active.start * d, count * d);
-            let matrix = model.weights.matrix(w.out);
-            let next = self.after_mixer(layer).filter(|_| few);
-            let output = Input::Plain(attended);
-            self.add_block(
-                matrix,
-                output,
-                layer.attn_post_norm,
-                next,
-                x,
-                active.clone(),
+        let next = self.after_mixer(layer).filter(|_| few);
+        // Attention, and its output projection, which adds to the active rows
+        // and applies the gains of the next norm if it is given them.
+        let attention = |recorder: &mut Self, next: Option<Loaded>| {
+            recorder.attend(
+                layer,
+                &scales,
+                (q, k, values),
+                attended,
+                (inputs, active),
+                route,
             );
+            if count > 0 {
+                let x = scratch.x.floats(active.start * d, count * d);
+                let matrix = model.weights.matrix(w.out);
+                let output = Input::Plain(attended);
+                let post = layer.attn_post_norm;
+                recorder.add_block(matrix, output, post, next, x, active.clone());
+            }
+        };
+        let Some(mamba) = &layer.beside else {
+            queries(self);
+            attention(self, next);
+            return rows;
+        };
+        // A Mamba block beside attention reads what its projections read, and
+        // applies the same scales. Attention is recorded between its
+        // convolution and its scan, so that it runs beside them, and adds to
+        // the rows first. The block's output follows with the next gains.
+        // That made Falcon-H1 0.5B generate 12 percent faster on an RTX 5060
+        // Ti. Metal, which is not measured yet, records the block first.
+        let source = match (tiled, input, scales) {
+            (true, ..) => Source::Tiles(scratch.h.floats(0, tiles(inputs.len(), d))),
+            (false, Input::Plain(rows), Some(scales)) => Source::Apart(rows, scales),
+            (false, Input::Plain(rows), None) => Source::Plain(rows),
+            (false, Input::Gated { .. }, _) => unreachable!("a norm makes the input"),
+        };
+        let mut out = MixerOut {
+            rows: active.clone(),
+            tiles: false,
+            next,
+        };
+        if !self.fuses_recurrent {
+            out.next = None;
+            self.mamba(layer, mamba, source, inputs, out, None);
+            queries(self);
+            attention(self, next);
+            return rows;
         }
-        input
+        queries(self);
+        let mut between = |recorder: &mut Self| attention(recorder, None);
+        self.mamba(layer, mamba, source, inputs, out, Some(&mut between));
+        rows
     }
 
     /// Where the keys and values of `count` rows go. Tiles take half as much.
@@ -1571,7 +1588,7 @@ impl Recorder<'_> {
                 tiles: count > FEW,
                 next: None,
             };
-            self.mamba(layer, mamba, Source::Tiles(h), &inputs, out);
+            self.mamba(layer, mamba, Source::Tiles(h), &inputs, out, None);
             self.add_pending();
         }
         let attended = scratch.attended.floats(0, tiles(count, q_dim));
