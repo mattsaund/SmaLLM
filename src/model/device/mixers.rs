@@ -533,14 +533,7 @@ impl Recorder<'_> {
             state: layer.state,
             scales: source.scales(),
         };
-        // Mamba 2's scan convolves its own inputs where it can, when all of a
-        // workgroup's channels are of one group.
-        let per_group = (128 / self.subgroup).max(1) as usize;
-        let inside =
-            self.scan_convolves(source) && w.low.is_none() && (inner / ssm.groups) % per_group == 0;
-        if !inside {
-            self.convolve(layer, &convolution, count, false);
-        }
+        self.convolve(layer, &convolution, count, false);
         let steps = match &w.low {
             Some(low) => {
                 let input = match copy {
@@ -579,7 +572,7 @@ impl Recorder<'_> {
             | if ssm.decays_by_head() { 0 } else { 4 };
         constants[4] = 1;
         constants[5] = step_scales.is_some().into();
-        constants[6] = if inside { ssm.conv_kernel as u32 } else { 0 };
+        let per_group = (128 / self.subgroup).max(1) as usize;
         let mut kernel = Kernel::Scan;
         let mut workgroups = inner.div_ceil(per_group);
         if tiled {
@@ -593,9 +586,6 @@ impl Recorder<'_> {
         let scan_part = state_part(layer.index, 1);
         let mut reads = vec![signal, steps.steps, steps.bc, scratch.parts, scan_part];
         reads.extend(step_scales);
-        if inside {
-            reads.push(state_part(layer.index, 0));
-        }
         self.program.dispatch(Dispatch {
             kernel,
             constants,
@@ -618,17 +608,11 @@ impl Recorder<'_> {
                 .u32(inner)
                 .u32(heads / ssm.groups)
                 .u32(layer.state + (ssm.conv_kernel - 1) * channels)
-                .span(&step_scales.unwrap_or(y))
-                .span(&weights.span(w.conv))
-                .span(&weights.span(w.conv_bias)),
+                .span(&step_scales.unwrap_or(y)),
             groups: Groups([workgroups as u32, self.conversations(count) as u32, 1]),
             reads,
             writes: vec![y, scan_part],
         });
-        // The new inputs are kept once every workgroup has read the old ones.
-        if inside {
-            self.convolve(layer, &convolution, count, true);
-        }
         if out.rows.is_empty() {
             return;
         }
@@ -1080,10 +1064,13 @@ impl Recorder<'_> {
         }
     }
 
-    /// Whether the scan of a Mamba block or a delta net convolves its own
-    /// inputs, which saves a step that it waits for: where each conversation
-    /// has one row in the batch, the projections are rows of floats, and the
-    /// device's kernels can.
+    /// Whether the scan of a delta net convolves its own inputs, which saves a
+    /// step that it waits for: where each conversation has one row in the
+    /// batch, the projections are rows of floats, and the device's kernels
+    /// can. On an RTX 5060 Ti that made Qwen3.5 0.8B generate 3 percent
+    /// faster. Mamba 2's scan did the same at first, and was as fast as with
+    /// the convolution as a step of its own (Granite 4.0 H) or slower
+    /// (Falcon-H1): each of its workgroups convolved all of B and C again.
     fn scan_convolves(&self, source: Source) -> bool {
         self.fuses_recurrent && self.single && !matches!(source, Source::Tiles(_))
     }

@@ -142,9 +142,9 @@ pub(crate) trait Backend: Send {
     /// steps of a few rows: [`Conv`](program::Kernel::Conv),
     /// [`Scan`](program::Kernel::Scan), [`Delta`](program::Kernel::Delta)
     /// and [`Gated`](program::Kernel::Gated) apply what a norm taken apart
-    /// scales each row by, the scans convolve a single row's inputs
-    /// themselves, and `Gated` makes small groups of a norm one subgroup
-    /// each. Metal's kernels do not have these modes yet, so its blocks are
+    /// scales each row by, a delta net's scan convolves a single row's inputs
+    /// itself, and `Gated` makes small groups of a norm one subgroup each.
+    /// Metal's kernels do not have these modes yet, so its blocks are
     /// recorded as they were before.
     fn fuses_recurrent(&self) -> bool {
         false

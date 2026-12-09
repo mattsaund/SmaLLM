@@ -22,13 +22,6 @@
 // channels. A subgroup takes one channel, whose row of the state stays in
 // its registers through the rows, a few floats in each invocation. The sums
 // of a row are a subgroup's, so no step waits for another subgroup.
-//
-// Where every conversation has one row in the batch, Mamba 2's scan makes its
-// own inputs: the convolution of the signal, B and C, as `conv.comp` makes
-// it, which saves a step that the scan waits for. A workgroup convolves B and
-// C of its group once for all of its channels. It only reads the
-// convolution's state, since other workgroups read the same inputs of B and
-// C: a step after this one keeps the new inputs.
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint SUBGROUP = 32;
@@ -44,9 +37,6 @@ layout(constant_id = 4) const uint BIASED = 1;
 // take apart, still to be multiplied by what that norm scales each row by.
 // The convolution did so for the signal, B and C.
 layout(constant_id = 5) const uint SCALED = 0;
-// Positions that the convolution of the signal, B and C sums, where the scan
-// makes it, and zero where it is a step of its own.
-layout(constant_id = 6) const uint TAPS = 0;
 
 const bool TILED_STEPS = (LAYOUT & 1) != 0;
 const bool TILED_BC = (LAYOUT & 2) != 0;
@@ -54,8 +44,7 @@ const bool PER_ELEMENT = (LAYOUT & 4) != 0;
 const uint PER_LANE = (STATE + SUBGROUP - 1) / SUBGROUP;
 
 layout(push_constant, scalar) uniform Push {
-    // The convolved signal of every row: `inner` channels of x first. Not
-    // read where the scan convolves, as it does B and C.
+    // The convolved signal of every row: `inner` channels of x first.
     Floats signal;
     // Each head's time steps, and their biases.
     Floats steps;
@@ -84,31 +73,7 @@ layout(push_constant, scalar) uniform Push {
     // What the norm before the block scales each row by, where it is taken
     // apart.
     Floats scales;
-    // Where the scan convolves: the kernel, tap by tap, and the bias. The
-    // signal's channels, B and C are then those of the convolution, which
-    // `signal_stride` counts. Its inputs are in the projections, which the
-    // time steps follow, and its state comes before the scan's.
-    Floats kernel;
-    Floats conv_bias;
 };
-
-// B and C of a workgroup's group, convolved, where the scan convolves.
-shared float convolved[TAPS > 0 ? 2 * STATE : 1];
-
-// The convolution of channel `c` at row `row`, its conversation's only one,
-// through a SiLU, as `conv.comp` makes it.
-float convolve(Part part, uint row, uint c) {
-    uint channels = signal_stride;
-    uint kept = state - (TAPS - 1) * channels;
-    float scale = SCALED != 0 ? scales.at[row] : 1.0;
-    float newest = steps.at[row * step_stride + step_column - channels + c] * scale;
-    float sum = 0.0;
-    [[unroll]] for (uint k = 0; k < TAPS; k++) {
-        float value = k + 1 < TAPS ? part.state.at[kept + k * channels + c] : newest;
-        sum += kernel.at[k * channels + c] * value;
-    }
-    return silu(sum + conv_bias.at[c]);
-}
 
 // Where element `n` of channel `channel`'s state is.
 uint element_at(uint channel, uint n) {
@@ -122,16 +87,6 @@ void main() {
     uint channel = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
     Part part = parts.at[gl_WorkGroupID.y];
-    if (TAPS > 0) {
-        // The workgroup's channels are of one group.
-        uint first = gl_WorkGroupID.x * gl_NumSubgroups;
-        uint group = first / HEAD_DIM / heads_per_group;
-        for (uint i = gl_LocalInvocationIndex; i < 2 * STATE; i += 128) {
-            uint column = i < STATE ? b_column + i : c_column + i - STATE;
-            convolved[i] = convolve(part, gl_WorkGroupID.y, column + group * group_stride);
-        }
-        barrier();
-    }
     // A conversation's rows are scanned by the workgroups of its first row.
     if (gl_WorkGroupID.y != part.first || channel >= inner) {
         return;
@@ -159,16 +114,15 @@ void main() {
         }
         float delta = softplus(step + bias);
         float decay = exp(delta * rate);
-        float x = TAPS > 0 ? convolve(part, row, channel) : signal.at[row * signal_stride + channel];
+        float x = signal.at[row * signal_stride + channel];
         float gain = x * delta;
         float sum = 0.0;
         [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
             uint n = lane + j * SUBGROUP;
             if (n < STATE) {
                 float factor = PER_ELEMENT ? exp(delta * rates[j]) : decay;
-                float b = TAPS > 0 ? convolved[n] : projected(bc, TILED_BC, row, b_at + n, bc_stride);
-                float c = TAPS > 0 ? convolved[STATE + n]
-                                   : projected(bc, TILED_BC, row, c_at + n, bc_stride);
+                float b = projected(bc, TILED_BC, row, b_at + n, bc_stride);
+                float c = projected(bc, TILED_BC, row, c_at + n, bc_stride);
                 s[j] = s[j] * factor + gain * b;
                 sum += s[j] * c;
             }
