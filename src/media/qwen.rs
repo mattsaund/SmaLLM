@@ -85,8 +85,11 @@ impl Qwen {
             settings.eps,
             activation,
         )?;
-        // Qwen2.5-VL normalizes with RMS norms, the others with LayerNorm.
-        vit.rms = kind == "qwen2.5vl_merger";
+        // Qwen2.5-VL, and Qwen2.5-Omni's encoder of images, attend in
+        // windows and normalize with RMS norms. The others see the whole
+        // image and use LayerNorm.
+        let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o");
+        vit.rms = windowed;
         if (width / settings.heads) % 4 != 0 {
             return Err(Error::format("the encoder's heads do not split into four"));
         }
@@ -104,7 +107,7 @@ impl Qwen {
             None => None,
         };
         let window_pattern = file.get_usize("clip.vision.n_wa_pattern").unwrap_or(0);
-        if kind == "qwen2.5vl_merger" && window_pattern == 0 {
+        if windowed && window_pattern == 0 {
             return Err(Error::format("Qwen2.5-VL's encoder has no window pattern"));
         }
         let window_size = file.get_usize("clip.vision.window_size").unwrap_or(112);

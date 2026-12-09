@@ -13,13 +13,14 @@ use std::path::Path;
 
 use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Options, Stats};
-use smallm::gpu::DeviceChoice;
 use smallm::json::Json;
 use smallm::media::{Attachment, Piece};
 use smallm::{Model, Session};
 
 use super::diffuse::{self, DIFFUSION_SPECS};
+use super::encoders;
 use super::image::{self, IMAGE_SPECS, Sight};
+use super::sound::{self, SOUND_SPECS};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS,
     chat_template, describe, load_model, sampler_config, stats_line,
@@ -72,6 +73,7 @@ fn specs() -> Vec<Spec> {
         .chain(DRAFT_SPECS)
         .chain(TEMPLATE_SPECS)
         .chain(DIFFUSION_SPECS)
+        .chain(SOUND_SPECS)
         .chain(IMAGE_SPECS)
         .collect()
 }
@@ -81,9 +83,11 @@ pub fn help() -> String {
         "Usage: smallm run <model> [prompt] [options]\n\n\
          Answers the prompt and exits. Without a prompt, opens a chat.\n\
          The model is a .gguf file or the name of a downloaded model.\n\
-         With --image, a model that sees images answers about them. Its\n\
-         encoder of images, an mmproj file, is found next to it, or named\n\
-         with --mmproj. In a chat, /image shows one with the next message.\n\n\
+         With --image, a model that sees answers about images, and with\n\
+         --audio, a model that hears writes sounds down when there is no\n\
+         prompt. Their encoders, an mmproj file, are found next to the\n\
+         model, or named with --mmproj. In a chat, /image shows an image\n\
+         with the next message.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -115,12 +119,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let prompt = one_shot_prompt(&args)?;
         return diffuse::answer(&args, model, template.as_ref(), prompt, report.stats);
     }
-    let mut config = super::session_config(&args)?;
-    // Images are read on the CPU alone, so a prompt with one runs there
-    // unless the command line says otherwise.
-    if args.given("image") && !args.given("device") {
-        config.device = DeviceChoice::Cpu;
-    }
+    // Images and sounds are read on the CPU alone, so a prompt with them
+    // runs there unless the command line names a device.
+    let config = match args.given("image") || args.given("audio") {
+        true => sound::hearing_config(&args)?,
+        false => super::session_config(&args)?,
+    };
     let mut session = Session::new(model.clone(), config).map_err(|e| e.to_string())?;
     super::add_drafter(&mut session, &args)?;
     let (overflow, keep) = super::overflow_options(&args)?;
@@ -155,10 +159,26 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(system) = args.get("system") {
         talk.system = Some(system.to_string());
     }
-    if let Some(reason) = image::refused(&session).filter(|_| args.given("image")) {
+    let media = args.given("image") || args.given("audio");
+    if let Some(reason) = encoders::refused(&session).filter(|_| media) {
         return Err(reason);
     }
     let images = image::attachments(&args, name, model, verbose)?;
+    let sounds = sound::attachments(&args, name, model, session.n_ctx())?;
+    if !sounds.is_empty() {
+        // Sounds without a question are to be written down. Images go
+        // before them.
+        let text = one_shot_prompt(&args)?.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
+        let system = talk.system.as_deref();
+        let media: Vec<Attachment> = images.into_iter().chain(sounds).collect();
+        let prompt = sound::prompt(model, template.as_ref(), system, &text, &media)?;
+        term::begin_generation();
+        let result = generate::run_prompt(&mut session, &prompt, &options, print_piece);
+        term::end_generation();
+        println!();
+        report.answer(&result.map_err(|error| error.to_string())?);
+        return Ok(());
+    }
     // Images without a question are to be described.
     let prompt = match one_shot_prompt(&args)? {
         None if !images.is_empty() => Some(String::new()),

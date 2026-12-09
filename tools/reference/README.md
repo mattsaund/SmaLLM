@@ -12,6 +12,8 @@ side of that comparison.
 | `stbi.c` | Decodes images with llama.cpp's `stb_image`, for `tests/golden/images`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
+| `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
+| `hear.c` | Sounds through llama.cpp's encoders (libmtmd): their rows, and greedy answers about them. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -166,3 +168,43 @@ a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
 to 8 bits. The distance from each engine to that exact result is the error
 its integer arithmetic adds. [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)
 has the numbers.
+
+## Compare speech
+
+llama.cpp's `tts` tool spoke with OuteTTS and the WavTokenizer vocoder until
+August 2026, when it moved to other models through libmtmd. `tts.cpp` is its
+OuteTTS part on today's library: the cleaning of the text, the prompt of the
+default speaker and the spectral functions are copied from the tool's last
+version (commit 67b2b7f), and the choice of each token is greedy. It is
+built like `ref.c`, with a C++ compiler and `-std=c++17 -pthread`.
+
+```sh
+./tts gen OuteTTS-0.2-500M-Q8_0.gguf WavTokenizer-Large-75-F16.gguf text.txt out.wav
+./tts wave WavTokenizer-Large-75-F16.gguf codes.txt out.wav
+```
+
+The first prints the prompt and the greedy tokens as the `context` and
+`greedy` lines of a golden file, and writes the wave of their codes. The
+second writes the wave of the codes in a file, without the quiet start.
+`tests/golden/speech` holds both for one text, and 48 of its codes.
+
+## Compare hearing
+
+`hear.c` gives a sound to a model through the encoders of its `mmproj`
+file, as `llama-mtmd-cli` does. It is built like `ref.c`, with mtmd's
+headers and library as well: `-Illama.cpp/tools/mtmd -lmtmd`.
+
+```sh
+./hear rows Llama-3.2-1B-Instruct-Q4_K_M.gguf mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf jfk.wav rows.bin
+./hear greedy Llama-3.2-1B-Instruct-Q4_K_M.gguf mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf jfk.wav prompt.txt 40
+```
+
+The first writes the rows the encoders make, as raw 32-bit floats. The
+second prints the pieces of a prompt, the ids of each run of text and the
+rows of each piece of media, and the greedy tokens after it. The prompt's
+text has `<__media__>` where the sound goes. Each file in
+`tests/golden/hear` is three lines that name the model, the encoders and
+the sound, followed by what `greedy` printed. Give llama.cpp the sound at
+16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of
+its own, which makes rows that differ a little.
+

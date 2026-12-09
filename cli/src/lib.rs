@@ -40,6 +40,7 @@ Commands:
   tokenize <model> <text>  Show how a model reads a text
   embed <model> [text]   Print the embedding of a text, with an embedding model
   rerank <model> <query> <doc>...  Score documents against a query
+  speak <model> [text]   Say a text with a speech model, into a WAV file
   config                 Show the settings file, or reset it with --reset
   uninstall              Remove SmaLLM and the models it downloaded
   version                Print the version
@@ -79,6 +80,7 @@ pub fn main() -> ExitCode {
         ("perplexity", true) => show(commands::perplexity::help()),
         ("embed", true) => show(commands::embed::embed_help()),
         ("rerank", true) => show(commands::embed::rerank_help()),
+        ("speak", true) => show(commands::speak::help()),
         ("config", true) => show(commands::config::help()),
         ("list" | "ls", true) => show(commands::pull::list_help()),
         ("rm" | "remove", true) => show(commands::pull::rm_help()),
@@ -95,6 +97,7 @@ pub fn main() -> ExitCode {
         ("perplexity", false) => commands::perplexity::main(rest),
         ("embed", false) => commands::embed::embed(rest),
         ("rerank", false) => commands::embed::rerank(rest),
+        ("speak", false) => commands::speak::main(rest),
         ("config", false) => commands::config::main(rest),
         (other, _) => Err(format!(
             "unknown command '{other}'. Run 'smallm help' for the list."
@@ -147,6 +150,7 @@ mod tests {
             commands::perplexity::help(),
             commands::embed::embed_help(),
             commands::embed::rerank_help(),
+            commands::speak::help(),
             commands::config::help(),
             commands::uninstall::help(),
         ];

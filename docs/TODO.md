@@ -16,9 +16,14 @@ The leads in speed, memory and size have to hold. These come first:
 
 - [ ] Images as input: the vision parts of the models whose text side runs (Qwen-VL, Gemma 3 and 4, Llama 4, Inkling 2
       and others), in the command line and the server.
-- [ ] Audio as input: the audio encoders of models that listen, and transcription (`/v1/audio/transcriptions`).
-- [ ] Speech as output: the audio side of the speech models, whose text sides run, and `/v1/audio/speech`. The
-      WavTokenizer vocoder is there.
+- [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
+      `input_audio` parts and `/v1/audio/transcriptions`.
+- [ ] The other encoders of sounds that llama.cpp has: Gemma 4's, Qwen3-ASR's, Granite Speech's, LFM's and the rest.
+- [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
+- [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
+      as llama.cpp's former `tts` tool spoke.
+- [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
+      others): their codecs, decoders and voices.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
@@ -350,7 +355,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] An endpoint for code infill.
 - [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
 - [ ] The OpenAI Responses API.
-- [ ] Speech endpoints (transcription and text to speech), with the models above.
+- [x] Text to speech (`/v1/audio/speech`), as WAV or 16-bit samples.
+- [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, with the models above.
 - [x] Several models, loaded and unloaded on demand: `smallm serve a.gguf b.gguf`, or `smallm serve` for every one that
       is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for

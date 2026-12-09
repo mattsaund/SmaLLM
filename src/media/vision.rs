@@ -39,7 +39,8 @@ impl Vision {
             .ok_or_else(|| Error::invalid("the file has no encoder of images"))?;
         match settings.projector.as_str() {
             "gemma3" => Ok(Vision::Gemma3(Gemma3::bind(projector)?)),
-            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" => {
+            // Qwen2.5-Omni's encoder of images is Qwen2.5-VL's.
+            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" => {
                 Ok(Vision::Qwen(Qwen::bind(projector)?))
             }
             other => Err(Error::unsupported(format!(

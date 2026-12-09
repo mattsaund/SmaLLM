@@ -78,6 +78,9 @@ pub struct Projector {
     adapters: Adapters,
     /// The encoder of images, when the file has one.
     vision: Option<Vision>,
+    /// Why the file's encoder of images is not read, in a file whose
+    /// encoder of sounds is.
+    unseen: Option<String>,
 }
 
 impl Projector {
@@ -122,9 +125,18 @@ impl Projector {
             acts: Mutex::new(ActScratch::default()),
             adapters: Adapters::default(),
             vision: None,
+            unseen: None,
         };
         if projector.image.is_some() {
-            projector.vision = Some(Vision::bind(&projector)?);
+            match Vision::bind(&projector) {
+                Ok(vision) => projector.vision = Some(vision),
+                // A file that hears is of use without its images.
+                Err(error) if projector.sound.is_some() => {
+                    projector.image = None;
+                    projector.unseen = Some(error.to_string());
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(projector)
     }
@@ -137,10 +149,12 @@ impl Projector {
 
     /// The pieces of [`attach_image`](Self::attach_image).
     pub fn image_pieces(&self, image: &Image) -> Result<Vec<Piece>> {
-        let vision = self
-            .vision
-            .as_ref()
-            .ok_or_else(|| Error::invalid("this file has no encoder of images"))?;
+        let Some(vision) = &self.vision else {
+            return Err(match &self.unseen {
+                Some(why) => Error::invalid(format!("this file's images are not read: {why}")),
+                None => Error::invalid("this file has no encoder of images"),
+            });
+        };
         vision.encode(self, image)
     }
 
@@ -292,7 +306,7 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
 fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
     match (kind, projector) {
         (Kind::Image, "gemma3" | "gemma3nv") => ("<start_of_image>", "<end_of_image>"),
-        (Kind::Image, "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger") => {
+        (Kind::Image, "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o") => {
             ("<|vision_start|>", "<|vision_end|>")
         }
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),

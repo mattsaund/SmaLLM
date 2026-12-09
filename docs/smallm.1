@@ -44,6 +44,9 @@ Print the embedding of a text, with an embedding model
 \fBrerank\fR <model> <query> <doc>...
 Score documents against a query
 .TP
+\fBspeak\fR <model> [text]
+Say a text with a speech model, into a WAV file
+.TP
 \fBconfig\fR 
 Show the settings file, or reset it with \-\-reset
 .TP
@@ -57,7 +60,7 @@ Each command's options, as 'smallm <command> \-\-help' lists them.
 .SS smallm run
 .B smallm run <model> [prompt] [options]
 .PP
-Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-image, a model that sees images answers about them. Its encoder of images, an mmproj file, is found next to it, or named with \-\-mmproj. In a chat, /image shows one with the next message.
+Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-image, a model that sees answers about images, and with \-\-audio, a model that hears writes sounds down when there is no prompt. Their encoders, an mmproj file, are found next to the model, or named with \-\-mmproj. In a chat, /image shows an image with the next message.
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, reasoning included unless \-\-reasoning\-budget is given (default: no limit)
@@ -258,14 +261,17 @@ Fill in the answer in blocks of this many tokens (default: 32 for LLaDA)
 Draw the answer while it is filled in
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The model's encoder of images, an mmproj file (default: the one next to the model)
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
+.TP
+\fB\-\-audio\fR \fIvalue\fR
+A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes
 .TP
 \fB\-\-image\fR \fIvalue\fR
 An image for the model to see, a PNG or JPEG file. May be repeated. Each <__media__> in the prompt says where the next one goes, and the others go first
 .SS smallm serve
 .B smallm serve [model...] [options]
 .PP
-Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/completions and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. The sampling options set the defaults for requests that do not give their own. A model sees the images of chats through its mmproj file, found next to it or named with \-\-mmproj.
+Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/completions and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A speech model, OuteTTS, speaks at /v1/audio/speech with its vocoder. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats. The sampling options set the defaults for requests that do not give their own.
 .TP
 \fB\-\-host\fR \fIvalue\fR
 Address to listen on (default: 127.0.0.1, this machine only)
@@ -288,8 +294,14 @@ Folder that clients may save the context to and load it from (default: none)
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
+\fB\-\-vocoder\fR \fIvalue\fR
+The vocoder that makes waves of a speech model's codes, a WavTokenizer file (default: one beside the model with wavtokenizer in its name)
+.TP
+\fB\-\-speaker\fR \fIvalue\fR
+How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
+.TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The model's encoder of images, an mmproj file (default: the one next to the model)
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to generate with (default: one per performance core)
@@ -603,6 +615,70 @@ The texts are ids of tokens, with spaces in between
 .TP
 \fB\-\-lora\fR \fIvalue\fR
 A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.SS smallm speak
+.B smallm speak <model> [text] [options]
+.PP
+Says the text with a speech model, OuteTTS 0.2 or 0.3, and writes the sound to a file. Without a text, it reads standard input. The model writes codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers.
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
+The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
+.TP
+\fB\-\-vocoder\fR \fIvalue\fR
+The vocoder that makes waves of a speech model's codes, a WavTokenizer file (default: one beside the model with wavtokenizer in its name)
+.TP
+\fB\-\-speaker\fR \fIvalue\fR
+How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
+.TP
+\fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
+Stop after this many tokens, about 75 for every second of speech (default: 4096)
+.TP
+\fB\-\-temp\fR \fIvalue\fR
+Randomness, 0 for none (default: 1)
+.TP
+\fB\-\-top\-k\fR \fIvalue\fR
+Choose among the k most likely tokens, 0 for all (default: 4)
+.TP
+\fB\-\-seed\fR \fIvalue\fR
+Seed of the random draw (default: random)
+.TP
+\fB\-\-guide\fR
+Start each word with its own first token, so that none is left out or made up
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Print nothing but errors
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to generate with (default: one per performance core)
+.TP
+\fB\-\-threads\-batch\fR \fIvalue\fR
+Threads to read prompts with (default: every core, or \-\-threads when set)
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIvalue\fR
+Context window in tokens (default: the model's, up to 4096)
+.TP
+\fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
+Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+.TP
+\fB\-\-cache\-type\fR \fIvalue\fR
+What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+.TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
+.TP
+\fB\-\-gpu\-layers\fR \fIvalue\fR
+Layers that run on the GPU, counted from the model's end (default: as many as fit)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
+.TP
+\fB\-\-mlock\fR
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+.TP
+\fB\-\-control\-vector\fR \fIvalue\fR
+A control vector for the model, a GGUF file, or file:scale
 .SS smallm config
 .B smallm config [options]
 .PP

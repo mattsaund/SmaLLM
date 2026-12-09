@@ -513,6 +513,6 @@ mod tests {
         let body = Json::parse(&expected).unwrap();
         let defaults = smallm::SamplerConfig::default();
         let job = Job::from_json(&body, Kind::Chat, &defaults, None).unwrap();
-        assert_eq!(job.files, [vec![0, 1, 2]]);
+        assert_eq!(job.images, [vec![0, 1, 2]]);
     }
 }

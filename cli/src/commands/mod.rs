@@ -5,12 +5,15 @@ pub mod config;
 pub mod devices;
 pub mod diffuse;
 pub mod embed;
+pub mod encoders;
 pub mod image;
 pub mod info;
 pub mod perplexity;
 pub mod pull;
 pub mod run;
 pub mod serve;
+pub mod sound;
+pub mod speak;
 pub mod uninstall;
 
 use std::collections::HashMap;

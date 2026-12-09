@@ -21,6 +21,7 @@
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
 //! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
+//! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 
 mod gemm;
 mod projector;
@@ -28,6 +29,7 @@ mod qwen;
 mod resize;
 mod vision;
 mod vit;
+mod whisper;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
