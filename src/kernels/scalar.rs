@@ -9,7 +9,7 @@
 
 use std::slice;
 
-use super::{ActRef, DotQuant, Kernels, Q8_GROUP, Q8Rows};
+use super::{ActRef, DotQuant, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Group, Tile};
@@ -31,6 +31,7 @@ pub static KERNELS: Kernels = Kernels {
     silu_mul,
     gelu_mul,
     softmax,
+    gemm,
     quantize,
     row_f32,
     row_f16,
@@ -67,6 +68,7 @@ pub static EXACT: Kernels = Kernels {
     silu_mul,
     gelu_mul,
     softmax,
+    gemm,
     quantize,
     row_f32,
     row_f16,
@@ -874,6 +876,40 @@ pub(super) unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
 pub(super) unsafe fn softmax(x: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { softmax_impl(x, n) }
+}
+
+/// See [`Kernels::gemm`]. Each output is a sum over the depth in order,
+/// from zero, which is then added to `c`, as the SIMD kernels add it.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn gemm(
+    a: *const f32,
+    a_stride: usize,
+    rows: usize,
+    panel: *const f32,
+    depth: usize,
+    c: *mut f32,
+    c_stride: usize,
+    cols: usize,
+) {
+    for i in 0..rows {
+        let mut sums = [0.0f32; GEMM_COLS];
+        for k in 0..depth {
+            // SAFETY: the caller guarantees `rows` rows of `depth` floats,
+            // `a_stride` apart, and a panel of `depth` steps.
+            let (x, step) = unsafe {
+                let step = slice::from_raw_parts(panel.add(k * GEMM_COLS), GEMM_COLS);
+                (*a.add(i * a_stride + k), step)
+            };
+            for (sum, &weight) in sums.iter_mut().zip(step) {
+                *sum += x * weight;
+            }
+        }
+        for (j, sum) in sums.iter().enumerate().take(cols) {
+            // SAFETY: the caller guarantees `cols` floats in each of the
+            // `rows` rows of `c`.
+            unsafe { *c.add(i * c_stride + j) += sum };
+        }
+    }
 }
 
 pub(super) unsafe fn quantize(

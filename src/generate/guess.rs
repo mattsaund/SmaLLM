@@ -28,7 +28,7 @@
 
 use std::time::Duration;
 
-use crate::model::{NO_TOKEN, Session};
+use crate::model::{Session, is_media};
 use crate::sampler::argmax;
 
 /// Tokens at the end of the context that must have occurred before, in the
@@ -214,7 +214,7 @@ pub(super) fn look_up(
             None => at(position),
         };
         // What is no token cannot be evaluated again.
-        if token == NO_TOKEN {
+        if is_media(token) {
             break;
         }
         out.push(token);

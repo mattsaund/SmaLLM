@@ -1,0 +1,559 @@
+//! Encoders of images: what each kind of projector does with an image, as
+//! llama.cpp's `mtmd` does it.
+//!
+//! Every one prepares the image (resizes it, pads it or cuts it into
+//! tiles), cuts it into patches that a convolution turns into rows, runs a
+//! vision transformer (`vit.rs`) over them, and maps what comes out into the
+//! language model's embeddings. They differ in each step:
+//!
+//! - **Gemma 3** (SigLIP): a square of 896 pixels, padded to keep the shape,
+//!   in 64 by 64 patches with learned positions. The rows are averaged in
+//!   squares of four by four, normalized, and projected: 256 rows, which
+//!   attend to each other both ways in the language model.
+//! - **SmolVLM** (Idefics3, SigLIP too): tiles of 512 pixels of the image
+//!   made a whole number of tiles, and the whole image squeezed into one
+//!   more. The patches of each are merged in squares of four by four, side
+//!   by side, and projected: 64 rows a tile, with text that says which
+//!   tile each is.
+//! - **Qwen2-VL, Qwen2.5-VL and Qwen3-VL**: in `qwen.rs`.
+
+use std::sync::Arc;
+
+use super::gemm;
+use super::qwen::Qwen;
+use super::resize::{self, Filter};
+use super::vit::{self, Activation, Pass, Vit};
+use super::{Kind, Piece, Projector};
+use crate::error::{Error, Result};
+use crate::gguf::Mapping;
+use crate::image::Image;
+use crate::model::{Layout, Linear, Matrix, Media};
+use crate::tensor::TensorType;
+use crate::tensor::f16::f32_to_f16;
+
+/// An encoder of images, by the kind of its projector.
+pub(crate) enum Vision {
+    Gemma3(Gemma3),
+    Idefics3(Idefics3),
+    Qwen(Qwen),
+}
+
+impl Vision {
+    /// Binds the image encoder of `projector`.
+    pub fn bind(projector: &Projector) -> Result<Vision> {
+        let settings = projector
+            .settings(Kind::Image)
+            .ok_or_else(|| Error::invalid("the file has no encoder of images"))?;
+        match settings.projector.as_str() {
+            "gemma3" => Ok(Vision::Gemma3(Gemma3::bind(projector)?)),
+            "idefics3" => Ok(Vision::Idefics3(Idefics3::bind(projector)?)),
+            // Qwen2.5-Omni's encoder of images is Qwen2.5-VL's.
+            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" => {
+                Ok(Vision::Qwen(Qwen::bind(projector)?))
+            }
+            other => Err(Error::unsupported(format!(
+                "images through the projector {other}"
+            ))),
+        }
+    }
+
+    /// The width of the rows it makes.
+    pub fn width(&self) -> usize {
+        match self {
+            Vision::Gemma3(gemma) => gemma.output,
+            Vision::Idefics3(idefics) => idefics.projection.rows,
+            Vision::Qwen(qwen) => qwen.output(),
+        }
+    }
+
+    /// The pieces of an image: rows of media, and the markup around them.
+    pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
+        let (begin, end) = projector.marks(Kind::Image);
+        let mut pieces = Vec::new();
+        if !begin.is_empty() {
+            pieces.push(Piece::Markup(begin.to_string()));
+        }
+        match self {
+            Vision::Gemma3(gemma) => pieces.push(Piece::Media(gemma.encode(projector, image)?)),
+            Vision::Idefics3(idefics) => pieces.extend(idefics.encode(projector, image)?),
+            Vision::Qwen(qwen) => pieces.push(Piece::Media(qwen.encode(projector, image)?)),
+        }
+        if !end.is_empty() {
+            pieces.push(Piece::Markup(end.to_string()));
+        }
+        Ok(pieces)
+    }
+}
+
+/// What every image encoder reads its settings from.
+pub(crate) struct Common {
+    pub image_size: usize,
+    pub patch_size: usize,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl Common {
+    pub fn read(projector: &Projector) -> Result<Common> {
+        let file = projector.gguf();
+        let number = |key: &str| {
+            file.get_usize(key)
+                .filter(|&value| value > 0 && value <= 1 << 16)
+                .ok_or_else(|| Error::format(format!("{key} is missing or out of range")))
+        };
+        let triple = |key: &str, default: f32| -> [f32; 3] {
+            let array = file.get_array(key);
+            std::array::from_fn(|i| {
+                let value = array.as_ref().and_then(|a| a.number(i)).map(|v| v as f32);
+                value.unwrap_or(default)
+            })
+        };
+        let std = triple("clip.vision.image_std", 1.0);
+        if std.iter().any(|&s| s == 0.0 || !s.is_finite()) {
+            return Err(Error::format("the image's deviations are not usable"));
+        }
+        Ok(Common {
+            image_size: number("clip.vision.image_size")?,
+            patch_size: number("clip.vision.patch_size")?,
+            mean: triple("clip.vision.image_mean", 0.0),
+            std,
+        })
+    }
+}
+
+/// The convolution that turns patches into rows: a weight per output,
+/// channel and pixel of a patch, and a bias.
+struct PatchEmbedding {
+    kernel: Linear,
+    patch: usize,
+}
+
+impl PatchEmbedding {
+    fn bind(projector: &Projector, width: usize, patch: usize) -> Result<PatchEmbedding> {
+        let mut kernel = vit::matrix_of(projector, "v.patch_embd.weight", width)?;
+        if kernel.matrix.cols != 3 * patch * patch {
+            return Err(Error::format("the patch convolution has another size"));
+        }
+        kernel.bias = Some(projector.vector("v.patch_embd.bias", width)?);
+        Ok(PatchEmbedding { kernel, patch })
+    }
+
+    /// The rows of the patches of planes of `width` by `height` floats, one
+    /// plane per channel: patch after patch, a row of patches at a time.
+    fn apply(
+        &self,
+        projector: &Projector,
+        planes: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Vec<f32> {
+        let p = self.patch;
+        let (across, down) = (width / p, height / p);
+        let cols = 3 * p * p;
+        let mut patches = vec![0.0f32; across * down * cols];
+        for (index, patch) in patches.chunks_mut(cols).enumerate() {
+            let (px, py) = (index % across, index / across);
+            for channel in 0..3 {
+                let plane = &planes[channel * width * height..];
+                for ky in 0..p {
+                    let row = (py * p + ky) * width + px * p;
+                    let at = (channel * p + ky) * p;
+                    patch[at..at + p].copy_from_slice(&plane[row..row + p]);
+                }
+            }
+        }
+        let mut rows = vec![0.0f32; across * down * self.kernel.rows];
+        vit::multiply(projector, &patches, cols, &mut [(&self.kernel, &mut rows)]);
+        rows
+    }
+}
+
+/// What the encoders of SigLIP share: square images in patches with
+/// learned positions, and the blocks.
+pub(crate) struct Siglip {
+    common: Common,
+    vit: Vit,
+    patches: PatchEmbedding,
+    /// The learned position of each patch.
+    positions: Matrix,
+}
+
+impl Siglip {
+    fn bind(projector: &Projector) -> Result<Siglip> {
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
+        let common = Common::read(projector)?;
+        let width = settings.width;
+        let vit = Vit::bind(
+            projector,
+            settings.layers,
+            width,
+            settings.n_ff,
+            settings.heads,
+            settings.eps,
+            Activation::Gelu,
+        )?;
+        let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
+        let side = common.image_size / common.patch_size;
+        let positions = vit::matrix_of(projector, "v.position_embd.weight", side * side)?.matrix;
+        if positions.cols != width {
+            return Err(Error::format(
+                "the positions of the patches have another width",
+            ));
+        }
+        Ok(Siglip {
+            common,
+            vit,
+            patches,
+            positions,
+        })
+    }
+
+    /// The patches of a side of the square images it reads.
+    fn side(&self) -> usize {
+        self.common.image_size / self.common.patch_size
+    }
+
+    /// The rows of the patches of `image`, a square of the size it reads,
+    /// after the blocks: a row of patches after another.
+    fn rows(&self, projector: &Projector, image: &Image) -> Result<Vec<f32>> {
+        let size = self.common.image_size;
+        let planes = resize::normalize(image, self.common.mean, self.common.std);
+        let mut x = self.patches.apply(projector, &planes, size, size);
+        let width = self.vit.width;
+        let map = projector.gguf().mapping();
+        let mut row = vec![0.0f32; width];
+        for (index, patch) in x.chunks_mut(width).enumerate() {
+            read_row(map, &self.positions, index, &mut row);
+            vit::add(patch, &row);
+        }
+        self.vit
+            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
+        Ok(x)
+    }
+}
+
+/// Gemma 3's encoder: SigLIP with a pooling projector.
+pub(crate) struct Gemma3 {
+    siglip: Siglip,
+    /// What the pooled rows are normalized with.
+    soft_norm: Vec<f32>,
+    /// The projection into the language model, stored the other way round
+    /// in the file, so kept here as the multiply reads it.
+    projection: Linear,
+    projection_map: Mapping,
+    /// Patches per side are averaged in squares of this side.
+    pool: usize,
+    output: usize,
+}
+
+impl Gemma3 {
+    fn bind(projector: &Projector) -> Result<Gemma3> {
+        let siglip = Siglip::bind(projector)?;
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
+        let pool = projector
+            .gguf()
+            .get_usize("clip.vision.projector.scale_factor")
+            .unwrap_or(4);
+        if pool == 0 || siglip.side() % pool != 0 {
+            return Err(Error::format("the pooling does not divide the patches"));
+        }
+        let (width, output) = (settings.width, settings.output);
+        let (projection, projection_map) =
+            transposed(projector, "mm.input_projection.weight", width, output)?;
+        Ok(Gemma3 {
+            siglip,
+            soft_norm: projector.vector("mm.soft_emb_norm.weight", width)?,
+            projection,
+            projection_map,
+            pool,
+            output,
+        })
+    }
+
+    /// The rows of an image: a grid of 16 by 16 that sees itself both ways.
+    fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
+        let size = self.siglip.common.image_size;
+        let fitted = resize::fit_and_pad(image, size, size, Filter::Bilinear, [0, 0, 0]);
+        let x = self.siglip.rows(projector, &fitted)?;
+        // Squares of patches averaged into one row each.
+        let (width, side) = (self.siglip.vit.width, self.siglip.side());
+        let (pool, pooled_side) = (self.pool, side / self.pool);
+        let mut pooled = vec![0.0f32; pooled_side * pooled_side * width];
+        for (index, out) in pooled.chunks_mut(width).enumerate() {
+            let (px, py) = (index % pooled_side, index / pooled_side);
+            for ky in 0..pool {
+                for kx in 0..pool {
+                    let patch = (py * pool + ky) * side + px * pool + kx;
+                    vit::add(out, &x[patch * width..(patch + 1) * width]);
+                }
+            }
+            let count = (pool * pool) as f32;
+            out.iter_mut().for_each(|value| *value /= count);
+            vit::rms_norm(out, &self.soft_norm, self.siglip.vit.eps);
+        }
+        let mut rows = vec![0.0f32; pooled_side * pooled_side * self.output];
+        let projection = (&self.projection_map, &self.projection);
+        gemm::multiply(
+            projector,
+            projection.0,
+            &pooled,
+            width,
+            projection.1,
+            &mut rows,
+        );
+        let layout = Layout::Grid {
+            width: pooled_side,
+            height: pooled_side,
+        };
+        let media = Media::new(rows, self.output, layout, media_id(projector, image))?;
+        Ok(Arc::new(media.together(true)))
+    }
+}
+
+/// SmolVLM's encoder (Idefics3): SigLIP on tiles of the image, whose
+/// patches are merged side by side and projected.
+pub(crate) struct Idefics3 {
+    siglip: Siglip,
+    /// The longest side the image is resized to before it is cut, where
+    /// the file says. Older files do not, and are cut as they come.
+    longest: Option<usize>,
+    /// Patches merged into a row, per side.
+    scale: usize,
+    projection: Linear,
+}
+
+impl Idefics3 {
+    fn bind(projector: &Projector) -> Result<Idefics3> {
+        let siglip = Siglip::bind(projector)?;
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
+        let file = projector.gguf();
+        let scale = file
+            .get_usize("clip.vision.projector.scale_factor")
+            .unwrap_or(2);
+        if scale < 2 || siglip.side() % scale != 0 {
+            return Err(Error::format("the merging of patches does not divide them"));
+        }
+        let merged = settings.width * scale * scale;
+        let longest = file
+            .get_usize("clip.vision.preproc_image_size")
+            .filter(|&size| size > 0 && size <= 1 << 14);
+        Ok(Idefics3 {
+            siglip,
+            longest,
+            scale,
+            projection: projector.linear("mm.model.fc", settings.output, merged)?,
+        })
+    }
+
+    /// The pieces of an image, as llama.cpp's `mtmd` lays them out: each
+    /// tile after the text that names its row and column, a line end
+    /// between rows of tiles, and the whole image last, after the text
+    /// that names it the global image.
+    fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
+        let tile = self.siglip.common.image_size;
+        let (overview, refined) = self.prepare(image, tile);
+        let (across, down) = (refined.width() / tile, refined.height() / tile);
+        let id = media_id(projector, image);
+        let mut pieces = Vec::new();
+        for y in 0..down {
+            for x in 0..across {
+                let marks = format!("<fake_token_around_image><row_{}_col_{}>", y + 1, x + 1);
+                pieces.push(Piece::Markup(marks));
+                let part = resize::crop(&refined, x * tile, y * tile, tile, tile);
+                pieces.push(Piece::Media(self.tile(
+                    projector,
+                    &part,
+                    id,
+                    1 + y * across + x,
+                )?));
+            }
+            if y + 1 < down {
+                pieces.push(Piece::Markup("\n".to_string()));
+            }
+        }
+        let global = "\n\n<fake_token_around_image><global-img>".to_string();
+        pieces.push(Piece::Markup(global));
+        pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));
+        pieces.push(Piece::Markup("<fake_token_around_image>".to_string()));
+        Ok(pieces)
+    }
+
+    /// The whole image as one tile, and the image made a whole number of
+    /// tiles, as llama.cpp's `mtmd` makes them of `image`. With a longest
+    /// side, the image is resized to it, keeping its shape, then stretched to
+    /// whole tiles, and the whole is made of that, all with Lanczos' filter.
+    /// Without, the tiles are the image fitted into the nearest number of
+    /// them and padded, and the whole is the image squeezed, both bicubic.
+    fn prepare(&self, image: &Image, tile: usize) -> (Image, Image) {
+        let (width, height) = (image.width(), image.height());
+        match self.longest {
+            Some(longest) => {
+                let ratio = width as f64 / height as f64;
+                let (mut w, mut h) = match width >= height {
+                    true => (longest, (longest as f64 / ratio) as usize),
+                    false => ((longest as f64 * ratio) as usize, longest),
+                };
+                // An odd side is made even, as llama.cpp makes it.
+                w = (w + w % 2).max(1);
+                h = (h + h % 2).max(1);
+                let resized = resize::resize(image, w, h, Filter::Lanczos);
+                let (across, down) = (w.div_ceil(tile), h.div_ceil(tile));
+                let refined = resize::resize(&resized, across * tile, down * tile, Filter::Lanczos);
+                let overview = resize::resize(&refined, tile, tile, Filter::Lanczos);
+                (overview, refined)
+            }
+            None => {
+                // Each side rounded to whole tiles, halves away from zero, in
+                // single precision.
+                let whole = |side: usize| {
+                    let tiles = (side as f32 / tile as f32).round() as usize;
+                    tiles.max(1) * tile
+                };
+                let overview = resize::resize(image, tile, tile, Filter::Bicubic);
+                let (w, h) = (whole(width), whole(height));
+                let refined = resize::fit_and_pad(image, w, h, Filter::Bicubic, [0, 0, 0]);
+                (overview, refined)
+            }
+        }
+    }
+
+    /// The rows of one tile: its patches after the blocks, merged in
+    /// squares side by side and projected. `index` tells the tiles of an
+    /// image apart.
+    fn tile(
+        &self,
+        projector: &Projector,
+        image: &Image,
+        id: u64,
+        index: usize,
+    ) -> Result<Arc<Media>> {
+        let side = self.siglip.side();
+        let x = self.siglip.rows(projector, image)?;
+        let merged = merge_patches(&x, self.siglip.vit.width, side, side, self.scale);
+        let cols = self.projection.matrix.cols;
+        let count = merged.len() / cols;
+        let mut rows = vec![0.0f32; count * self.projection.rows];
+        vit::multiply(
+            projector,
+            &merged,
+            cols,
+            &mut [(&self.projection, &mut rows)],
+        );
+        let grid = side / self.scale;
+        let layout = Layout::Grid {
+            width: grid,
+            height: grid,
+        };
+        let id =
+            crate::model::hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
+        Ok(Arc::new(Media::new(
+            rows,
+            self.projection.rows,
+            layout,
+            id,
+        )?))
+    }
+}
+
+/// The rows of a grid of `across` by `down` patches, `width` floats each,
+/// merged in squares of `scale` by `scale` patches into one row each: the
+/// patches of a square side by side, a line of them after another, and the
+/// squares a line after another. A grid that `scale` does not divide is
+/// padded with zeros, as llama.cpp's pixel shuffle pads it.
+pub(crate) fn merge_patches(
+    x: &[f32],
+    width: usize,
+    across: usize,
+    down: usize,
+    scale: usize,
+) -> Vec<f32> {
+    let (squares_across, squares_down) = (across.div_ceil(scale), down.div_ceil(scale));
+    let mut out = vec![0.0f32; squares_across * squares_down * scale * scale * width];
+    for (index, square) in out.chunks_mut(scale * scale * width).enumerate() {
+        let (sx, sy) = (index % squares_across, index / squares_across);
+        for dy in 0..scale {
+            for dx in 0..scale {
+                let (px, py) = (sx * scale + dx, sy * scale + dy);
+                if px < across && py < down {
+                    let patch = py * across + px;
+                    let at = (dy * scale + dx) * width;
+                    square[at..at + width].copy_from_slice(&x[patch * width..(patch + 1) * width]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Row `row` of a matrix of the file, as floats.
+fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
+    let start = matrix.offset + row * matrix.row_bytes;
+    let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+    crate::tensor::quant::dequantize_row(matrix.ty, bytes, out);
+}
+
+/// A matrix the file stores as `inputs` rows of `outputs`, turned into one
+/// of `outputs` rows of `inputs` that the multiply reads, in memory of its
+/// own. Half floats stay half floats.
+fn transposed(
+    projector: &Projector,
+    name: &str,
+    inputs: usize,
+    outputs: usize,
+) -> Result<(Linear, Mapping)> {
+    let stored = projector.linear(name.trim_end_matches(".weight"), inputs, outputs)?;
+    let matrix = stored.matrix;
+    let mut row = vec![0.0f32; outputs];
+    let mut values = vec![0.0f32; inputs * outputs];
+    let map = projector.gguf().mapping();
+    for input in 0..inputs {
+        read_row(map, &matrix, input, &mut row);
+        for (output, &value) in row.iter().enumerate() {
+            values[output * inputs + input] = value;
+        }
+    }
+    let (ty, bytes): (TensorType, Vec<u8>) = match matrix.ty {
+        TensorType::F16 => (
+            TensorType::F16,
+            values
+                .iter()
+                .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                .collect(),
+        ),
+        _ => (
+            TensorType::F32,
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ),
+    };
+    let row_bytes = ty.row_bytes(inputs).expect("whole rows");
+    let linear = Linear {
+        matrix: Matrix {
+            ty,
+            rows: outputs,
+            cols: inputs,
+            offset: 0,
+            row_bytes,
+        },
+        first_row: 0,
+        rows: outputs,
+        bias: None,
+    };
+    Ok((linear, Mapping::from_vec(bytes)))
+}
+
+/// The id of the rows an image makes: the image's, and the projector's, so
+/// that another encoder's rows of the same image are told apart.
+pub(crate) fn media_id(projector: &Projector, image: &Image) -> u64 {
+    let file = projector.gguf();
+    let kind = file.get_str("clip.projector_type").unwrap_or("");
+    let mut id = image.id() ^ crate::model::hash_bytes(kind.as_bytes());
+    id ^= (file.tensors().len() as u64).rotate_left(17);
+    id ^= (file.mapping().len() as u64).rotate_left(41);
+    crate::model::hash_bytes(&id.to_le_bytes())
+}

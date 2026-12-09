@@ -5,6 +5,7 @@
 //! reference implementation on real models is checked by the golden tests
 //! in `tests/`.
 
+mod media;
 mod streams;
 pub(in crate::model) mod unusual;
 
@@ -185,9 +186,55 @@ fn relative_error(got: &[f32], expected: &[f64]) -> f64 {
 
 /// A direct implementation of the model in f64.
 mod oracle {
+    use std::cell::RefCell;
+    use std::ops::Range;
+
     use super::super::weights::Norm;
     use super::super::*;
     use crate::tensor::quant::dequantize_row;
+
+    /// Where rows stand where they are not where text would, for
+    /// [`logits_placed`]: the rotary position of every row, four numbers
+    /// each (M-RoPE), and rows of media that attend to each other both ways.
+    #[derive(Clone, Default)]
+    pub struct Places {
+        pub axes: Vec<[usize; 4]>,
+        pub together: Vec<Range<usize>>,
+    }
+
+    thread_local! {
+        /// The places of the rows that the oracle reads now.
+        static PLACES: RefCell<Option<Places>> = const { RefCell::new(None) };
+    }
+
+    /// The rotary position of row `position`: the row's own along three
+    /// axes and zero along the fourth, unless it was placed otherwise.
+    fn axes_of(position: usize) -> [usize; 4] {
+        let placed = PLACES.with(|places| {
+            let places = places.borrow();
+            places.as_ref()?.axes.get(position).copied()
+        });
+        placed.unwrap_or([position, position, position, 0])
+    }
+
+    /// One past the last row that row `position` sees: the next one, or the
+    /// end of the media whose rows see each other.
+    fn causal_end(position: usize) -> usize {
+        let together = PLACES.with(|places| {
+            let places = places.borrow();
+            let mut ranges = places.as_ref()?.together.iter();
+            ranges.find(|range| range.contains(&position)).cloned()
+        });
+        together.map_or(position + 1, |range| range.end)
+    }
+
+    /// [`logits`] of rows placed as `places` says.
+    pub fn logits_placed(model: &Model, tokens: &[u32], places: Places) -> Vec<f64> {
+        PLACES.with(|placed| *placed.borrow_mut() = Some(places));
+        let logits = logits(model, tokens);
+        PLACES.with(|placed| *placed.borrow_mut() = None);
+        logits
+    }
 
     /// Applies a linear map to one vector.
     fn apply(model: &Model, linear: &Linear, x: &[f64]) -> Vec<f64> {
@@ -259,6 +306,7 @@ mod oracle {
         config: &Config,
         factors: Option<&[f32]>,
     ) {
+        let axes = axes_of(position);
         let n = spec.rope_dims;
         let mut scale = match spec.stretched {
             true => config.rope_attn_factor as f64,
@@ -294,18 +342,25 @@ mod oracle {
                 }
                 None => interpolation,
             };
-            // Text positions are zero along the fourth axis of M-RoPE.
-            let moves = config.rope_sections.is_none_or(|[t, h, w, e]| {
-                let axes = [t, h, w, e];
-                let starts = [0, t, t + h, t + h + w];
-                let at = i % axes.iter().sum::<usize>();
-                !(starts[3]..starts[3] + axes[3]).contains(&at)
+            // Each pair rotates by one of the four numbers of a position
+            // (M-RoPE), or all by the first. Qwen3-VL's axes take turns, three
+            // pairs to a turn, and what is left over goes to the fourth. Text
+            // and images are at zero along the fourth.
+            let axis = config.rope_sections.map_or(0, |sections| {
+                let at = i % sections.iter().sum::<usize>();
+                if config.rope_interleaved {
+                    let turn = (0..3).find(|&axis| at % 3 == axis && at < 3 * sections[axis]);
+                    return turn.unwrap_or(3);
+                }
+                let mut end = 0;
+                (0..4)
+                    .find(|&axis| {
+                        end += sections[axis];
+                        at < end
+                    })
+                    .unwrap_or(3)
             });
-            let angle = if moves {
-                position as f64 * inv_freq
-            } else {
-                0.0
-            };
+            let angle = axes[axis] as f64 * inv_freq;
             let (a, b) = match config.rope {
                 Rope::Pairs => (2 * i, 2 * i + 1),
                 Rope::Halves => (i, i + n / 2),
@@ -1159,10 +1214,11 @@ mod oracle {
                     };
                     q.iter_mut().for_each(|value| *value *= scale);
                 }
+                let last = causal_end(position);
                 let (first, end) = match (c.causal, spec.window) {
-                    (true, 0) => (0, position + 1),
-                    (true, window) if c.chunked => (position / window * window, position + 1),
-                    (true, window) => ((position + 1).saturating_sub(window), position + 1),
+                    (true, 0) => (0, last),
+                    (true, window) if c.chunked => (position / window * window, last),
+                    (true, window) => ((position + 1).saturating_sub(window), last),
                     (false, 0) => (0, inputs.len()),
                     (false, window) => (
                         position.saturating_sub(window / 2),

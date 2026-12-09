@@ -80,7 +80,7 @@ thread_local! {
 }
 
 /// What a multiplication needs besides its operands.
-pub(super) struct Engine<'a> {
+pub(crate) struct Engine<'a> {
     pub kernels: &'static Kernels,
     pub pool: &'a ThreadPool,
     pub map: &'a Mapping,
@@ -88,7 +88,7 @@ pub(super) struct Engine<'a> {
 }
 
 /// One output of a multiplication: a linear map and where its result goes.
-pub(super) struct Target<'a> {
+pub(crate) struct Target<'a> {
     pub linear: &'a Linear,
     /// One output row per input vector it reads, each `linear.rows` wide.
     pub out: &'a mut [f32],
@@ -270,7 +270,7 @@ impl QuantSet {
 
 /// Reusable buffers for quantized activations: one set per block family.
 #[derive(Default)]
-pub(super) struct ActScratch {
+pub(crate) struct ActScratch {
     block32: QuantSet,
     block256: QuantSet,
     /// Time spent quantizing, gathered while `timing` is on.

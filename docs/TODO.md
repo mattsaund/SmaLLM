@@ -14,11 +14,19 @@ default binary stays small.
 
 The leads in speed, memory and size have to hold. These come first:
 
-- [ ] Images as input: the vision parts of the models whose text side runs (Qwen-VL, Gemma 3 and 4, Llama 4, Inkling 2
-      and others), in the command line and the server.
-- [ ] Audio as input: the audio encoders of models that listen, and transcription (`/v1/audio/transcriptions`).
-- [ ] Speech as output: the audio side of the speech models, whose text sides run, and `/v1/audio/speech`. The
-      WavTokenizer vocoder is there.
+- [x] Images as input through the encoders of Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, with PNG and JPEG read
+      without a library: `smallm run --image`, the chat's `/image`, `image_url` parts and Ollama's `images`.
+- [ ] The other encoders of images that llama.cpp has: LFM2-VL's, Gemma 4's, Llama 4's, Pixtral's,
+      InternVL's, MiniCPM-V's, Inkling 2's and the rest.
+- [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
+- [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
+      `input_audio` parts and `/v1/audio/transcriptions`.
+- [ ] The other encoders of sounds that llama.cpp has: Gemma 4's, Qwen3-ASR's, Granite Speech's, LFM's and the rest.
+- [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
+- [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
+      as llama.cpp's former `tts` tool spoke.
+- [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
+      others): their codecs, decoders and voices.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
@@ -32,24 +40,32 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Mixtures of experts on Vulkan (gpt-oss, Mixtral, Qwen3-MoE, Granite MoE, OLMoE, LFM2-MoE, Llama 4 and the
       others whose experts are chosen by a softmax, a sigmoid or a softplus).
 - [x] Mixtures of experts on Metal.
-- [ ] The rarer kinds of experts on GPUs: experts chosen in groups or by their scores (DeepSeek V3), routers that pass a
-      state on or read the block's input, experts in a latent space, and a second mixture.
-- [ ] Gemma 4, which needs inputs per layer and scales of blocks. Gemma 4 with experts as well, which the CPU refuses
-      too.
-- [ ] Gemma 3n, which needs inputs per layer, several residual streams and sparse gates.
+- [x] Experts chosen in groups (DeepSeek V3) or by their scores (Kolibri) on Vulkan.
+- [ ] The same on Metal (`Feature::Routing`), and the rarer kinds of experts on GPUs: routers that pass a state on or
+      read the block's input, experts in a latent space, and a second mixture (GroveMoE).
+- [x] Gemma 4 and Gemma 3n on Vulkan: inputs per layer, scales of blocks, heads of 512, several residual streams and
+      sparse gates.
+- [ ] Gemma 4 and Gemma 3n on Metal (`Feature::Gemma` in `src/gpu/mod.rs` names the shaders). Gemma 4 with experts as
+      well, which the CPU refuses too.
 - [x] Hybrids on Vulkan: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and
       beside attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next) and lightning attention (MiniMax-01).
 - [x] Models without attention on Vulkan: Mamba and Mamba 2.
 - [x] Hybrids and Mamba on Metal.
 - [ ] Kimi Linear's delta attention, and RWKV-6, RWKV-7 and RWKV's distillations.
-- [ ] Latent attention (DeepSeek V2 and V3), and sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
+- [x] Latent attention on Vulkan (DeepSeek V2 and V3, Kimi K2, MiniCPM3), in files of either layout.
+- [ ] Latent attention on Metal (`Feature::Latent`), with gates or sinks (Ling 3, Hy 4), and its prompts through the
+      matrix units after the projections as well. Sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
 - [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
       K3). The blocks of Inkling 2 and Metis 16.
-- [ ] Attention by distance (BLOOM, MPT, Jais, Refact, Baichuan 13B).
+- [x] Attention by distance on Vulkan (BLOOM, Jais, Refact).
+- [ ] The same on Metal (`Feature::Alibi`), Baichuan 13B tried, and MPT, whose norms of queries and keys keep it on
+      the CPU.
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
-- [ ] LoRA adapters and control vectors.
+- [x] Control vectors on Vulkan.
+- [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
 - [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
-- [ ] Embeddings as input, which images and audio need.
+- [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.
+- [ ] The same on Metal (`Feature::Embeddings`): its attention shaders read the end of each row.
 - [ ] What few models have: norms inside of blocks (BitNet), blocks that run several times (Nanbeige, HRM-Text), adapters
       that are part of the model (Granite Switch), scores of some tokens (Moshi, Qwen3-TTS), and the parts of ZAYA1,
       Limite, K2 Horizon, Muse Spark, Arctic, Beam, Deci, Talkie, Raon 1 and ZONOS3.
@@ -59,14 +75,20 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card, and as the file has it on Metal.
 - [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones. They are kept
       as 8-bit integers there today, which takes more memory.
-- [ ] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
-      and a single row convolved inside the scan ([DEVELOPMENT.md](DEVELOPMENT.md)).
-- [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts, and their biases added on
-      the way.
+- [x] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
+      and a single row convolved inside the scan.
+- [x] Only the most likely tokens read from a GPU behind a slow bus, where the sampler needs no more.
+- [ ] Generation with LFM3, the mixtures of experts (LFM2 8B A1B, Granite 3.1 1B A400M) and Gemma 4 on GPUs as fast
+      as llama.cpp's CUDA build: fewer steps that wait for each other in their layers
+      ([DEVELOPMENT.md](DEVELOPMENT.md)).
+- [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
-- [ ] Vulkan tried on AMD's and Intel's cards and on board GPUs. It was tested on two drivers: NVIDIA's, on two
-      cards, and Mesa's for CPUs.
+- [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
+      two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates about
+      80 times slower than its CPU. It would need shaders of its own (fewer live values, 8-bit dot products,
+      attention without spills, fewer dispatches), and could then at best match the CPU and keep it free
+      ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
 - [ ] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76.
 - [ ] LFM2's accuracy with the CPU's default kernels, whose 8-bit activations move its logits far more than other
@@ -106,7 +128,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.7.3
+- [x] Tagged releases, the latest 0.7.8
 
 ## Fixes from board testing
 
@@ -125,7 +147,11 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       [DEVELOPMENT.md](DEVELOPMENT.md).
 - [x] Thread counts right on boards whose clusters number their cores from zero, and within the CPU affinity mask.
 - [x] Llama 3.2 1B measured on a board, for the README's tables.
-- [ ] More boards: the RK3588 and the Raspberry Pi 5.
+- [x] A second board, the Raspberry Pi 5: the tests, speed against llama.cpp and Ollama on four threads, and its GPU.
+      Results in [DEVELOPMENT.md](DEVELOPMENT.md).
+- [ ] The rest of the Raspberry Pi 5's speed: LFM2.5 350M and Granite 4.0 H 350M on four threads, and every model on
+      two. The board dropped off twice under four threads on its 3 A power supply.
+- [ ] More boards: the RK3588.
 - [x] The model-by-model comparison in PARITY.md repeated on ARM, against llama.cpp's release and Ollama.
 - [x] A comparison that anyone can repeat (`tools/reference/speed.py`), with the release builds of all three engines,
       each from the same depth of context. The earlier one measured llama.cpp too slow.
@@ -350,7 +376,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] An endpoint for code infill.
 - [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
 - [ ] The OpenAI Responses API.
-- [ ] Speech endpoints (transcription and text to speech), with the models above.
+- [x] Text to speech (`/v1/audio/speech`), as WAV or 16-bit samples.
+- [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, with the models above.
 - [x] Several models, loaded and unloaded on demand: `smallm serve a.gguf b.gguf`, or `smallm serve` for every one that
       is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for

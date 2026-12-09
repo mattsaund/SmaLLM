@@ -10,8 +10,9 @@ rules for changes and the map of the files are in
 
 SmaLLM is developed on an x86-64 desktop, an Intel Core i7-14700K. The
 first ARM board was measured on 2026-11-24: an Allwinner A733 (results
-below). CI runs every NEON kernel against the portable one on ARM runners,
-and the engine matches llama.cpp on real models there.
+below). The second was a Raspberry Pi 5, on 2026-12-08, with its GPU. CI
+runs every NEON kernel against the portable one on ARM runners, and the
+engine matches llama.cpp on real models there.
 
 - **Kernels.** AVX2, AVX2 with VNNI (Intel's and AVX-512's), NEON, and NEON
   with the dot product extension. The RK3588's cores have that extension, so
@@ -368,6 +369,128 @@ and 6.5 (the same) and Mamba 2 130M 326 and 51.3 (326 and 51.6). Four clients of
 Llama 3.2 1B get 18.3 tokens per second together in 41 MB of own memory,
 llama.cpp 17.9 in 1,377 MB.
 
+### 0.7.8
+
+The same, with 0.7.8's published ARM64 program from the release dry run:
+
+| Model | SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|
+| Llama 3.2 1B | 53.7 / 11.6 | 29.2 / 10.1 | 43.1 / 10.8 |
+| Qwen3 0.6B | 101 / 20.6 | 66.2 / 16.8 | 80.6 / 17.3 |
+| SmolLM2 135M | 412 / 60.8 | 120 / 55.7 | 131 / 56.8 |
+| Qwen3.5 0.8B | 80.7 / 15.5 | 48.8 / 12.7 | 59.3 / 13.1 |
+| LFM2.5 350M | 179 / 38.2 | 110 / 33.7 | 144 / 35.6 |
+| Granite 4.0 H 350M | 141 / 31.9 | 95.2 / 25.5 | 112 / 25.6 |
+| Gemma 3 270M | 432 / 31.9 | 139 / 31.8 | 148 / 31.7 |
+| Falcon-H1 0.5B | 86.0 / 23.4 | 57.2 / 18.3 | 68.5 / 18.6 |
+
+Against 0.7.3, best of three in turns, the same within about 1 percent: Llama
+3.2 1B 54.1 and 11.6 (0.7.3 54.7 and 11.6), Granite 3.1 1B A400M 105 and 29.6
+(105 and 29.5), Gemma 4 E2B 71.7 and 6.5 (71.4 and 6.5) and Mamba 2 130M 325
+and 51.4 (324 and 51.4). Four clients of Llama 3.2 1B get 18.4 tokens per
+second together in 40 MB of own memory, llama.cpp 17.9 in 1,377 MB. The board
+restarted three times under full load that night, during the measurements and
+a run of the tests, so the runs were done again; power or heat, since the
+logs are kept in memory and were lost with each restart.
+
+## Second board: Raspberry Pi 5
+
+Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
+product extension but no i8mm, 512 KB of L2 cache each and 2 MB of L3,
+LPDDR4X memory, an SD card, and Debian 13 with Raspberry Pi's 6.18 kernel. Its
+fan runs at full speed all the time, so a run starts at about 45°C. Measured
+2026-12-08 with SmaLLM 0.7.3.
+
+Everything passes there: clippy, the check with Rust 1.85, the 610 tests of
+the workspace, and the golden tests of the 25 models that the desktop keeps.
+gpt-oss-20b (12.1 GB) and Inkling 2 Mini (9.1 GB) are larger than the board's
+memory and pass too, reading their pages again from the SD card at about 72
+MB/s, in 300 seconds for both. 14 of the 15 device tests pass on its GPU
+(below). The last, `the_gpu_computes_what_the_cpu_does`, runs for more than
+15 minutes there, and was cut off twice before it ended.
+
+### Against llama.cpp and Ollama
+
+SmaLLM 0.7.3's published static program, which the installer gives a Pi,
+against llama.cpp b12870's `ubuntu-arm64` release (its `armv8.2_2` CPU
+variant) and Ollama 0.40.18, with `tools/reference/speed.py`: a 128-token
+prompt and 64 tokens generated after it, the engines in turns, each run
+started under 60°C, best of three. On all four cores with 4 threads, tokens
+per second, prompt / generation:
+
+| Model | SmaLLM | llama.cpp | llama.cpp, tuned | Ollama |
+|---|---|---|---|---|
+| SmolLM2 135M | **902** / **100** | 277 / 92.9 | 277 / 92.9 | 300 / 92.5 |
+| Qwen3 0.6B | **229** / **27.5** | 153 / 25.0 | 153 / 25.3 | 182 / 25.0 |
+| Qwen3.5 0.8B | **176** / **18.8** | 111 / 15.9 | 111 / 16.0 | 126 / 15.5 |
+| Llama 3.2 1B | **126** / **14.6** | 76.6 / 14.0 | 76.6 / 13.9 | 101 / 14.1 |
+
+SmaLLM reads prompts 1.5 to 3.3 times as fast as llama.cpp and 1.2 to 3.0
+times as fast as Ollama. It generates 4 to 18 percent faster than llama.cpp
+and 3 to 21 percent faster than Ollama. Tuning llama.cpp's threads changes it
+by 1.2 percent at most here.
+
+The board's power supply cut the rest short. It negotiates 3 A
+(`/proc/device-tree/chosen/power/max_current`), where a Pi 5 asks for 5 A.
+Under four threads the 5 V input falls from 5.00 V to 4.76 V, and the board
+dropped off the network twice, about 10 and 5 minutes into four-thread runs,
+the second time while LFM2.5 350M ran. Its system log lives in memory, so
+nothing of either drop survived the restart. LFM2.5 350M and Granite 4.0 H
+350M on four threads, and the runs on two threads, are still to measure.
+
+### Its GPU
+
+The VideoCore VII is a V3D 7.1.7 (16 QPUs in 4 slices, 4 TMUs, 960 MHz),
+which Mesa's V3DV 26.2.8 drives with Vulkan 1.3. It has what SmaLLM's shaders
+need: subgroups of 16 with arithmetic, buffer device addresses, scalar layouts,
+and 8- and 16-bit storage. It lacks 64-bit integers. It has no matrix units,
+so prompts go through the matrix-vector shader eight rows at a time. Its 32 KB of
+shared memory is main memory that the TMUs reach, and an allocation may have
+up to 1 GB, in a heap of 4 GB. Vulkan counts it as device 0
+(`SMALLM_TEST_GPU=0`), and `smallm devices` lists it as 1 (`--device 1`).
+`--device auto` leaves it to the CPU, since it is an integrated GPU.
+
+It computes right, and it is far too slow to use. SmolLM2 135M reads a
+32-token prompt at 1.9 tokens per second on it and generates 1.3, against 823
+and 102 on the CPU. llama.cpp b12870's Vulkan build does no better: 3.05 and
+0.38. A build that left named kernels out shows where a generated token's
+770 ms go:
+
+- **Matrix-vector products: 745 ms**, in 214 dispatches. A matrix of 8,192
+  by 2,048 takes 377 ms in Q4_K and 341 ms in F32, 0.03 to 0.2 GB/s. The
+  time follows the work of each invocation, not the bytes: workgroups of 128
+  invocations instead of 16 make it 5.7 times as fast, and four vectors take
+  3.6 times as long as one. The shader keeps about 64 values alive, so V3D's
+  compiler fails at 4 threads per QPU and falls back to 2 threads, without
+  unrolling loops, and for Q4_K to its last strategy, which does not overlap
+  the loads of the TMUs either (`V3D_DEBUG=perf,shaderdb` shows it). It also
+  puts the sums of the rows in scratch memory, since a loop indexes them,
+  but sums kept in variables of their own were no faster. What each
+  invocation waits for was not pinned down. V3DV has V3D's performance
+  counters (`VK_KHR_performance_query`), which would show it.
+- **Attention: 22 ms**, 0.7 ms for each of 30 dispatches. Its shader has
+  3,000 instructions and spills 124 values.
+- **Each dispatch costs 56 microseconds** of the above, even with nothing to
+  do. V3DV hands every dispatch to the kernel as a job of its own, which
+  cleans the GPU's caches after it. A token has 306 of them, 17 ms.
+
+So the GPU would need shaders of its own: few enough live values for 4
+threads per QPU, more invocations to a row, `V8DOT` (four 8-bit products in
+one instruction) instead of unpacking to floats, attention without spills,
+and a layer in a few dispatches. Even then it could at best match the CPU.
+`V8DOT` makes at most about 246 billion 8-bit products a second here (16
+QPUs, 4 lanes, 4 products, 960 MHz), and the four A76 cores at most 307
+billion with `sdot`, from the same memory. What the GPU could offer is a CPU
+kept free for other work.
+
+Mesa's V3DV also adds every block of memory that shaders reach by address to
+each job of a program when it runs, and never takes one out. A program that
+ran before a block was freed then names it the next time, and the kernel
+refuses the job: the device is lost. Two device tests found it, where a
+conversation's cache was cut back or freed. SmaLLM records such programs
+again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
+`src/gpu/vulkan/mod.rs`).
+
 ## Questions the board can answer
 
 1. **Is the tile route a win on these cores, and from which batch size?**
@@ -423,17 +546,36 @@ llama.cpp 17.9 in 1,377 MB.
   handles one dot product at a time.
 - **Mamba 1** keeps a 32-bit copy of its decay rates, 21 MB for the 2.8B
   model.
-- **GPUs of boards** were not tried. The RK3588 has a Mali GPU, which Vulkan
-  may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
-- **Generating with hybrids on GPUs** trails llama.cpp's CUDA build by 5 to 11
-  percent, since a recurrent block is more steps that wait for each other than
-  attention is. Their norms are not taken apart yet: the convolution, the scan
-  and the gate would apply the norm's scale, as attention's preparation does.
-  A single row could also be convolved inside the scan.
-- **gpt-oss's prompts on GPUs** run at about 65 percent of llama.cpp's CUDA
-  build. The experts' tiles of 64 rows are about 70 percent full, the matrix
-  units multiply half floats where llama.cpp's multiply 8-bit integers, and
-  the biases of the experts are steps of their own.
+- **GPUs of boards.** The Raspberry Pi 5's VideoCore VII computes every model
+  right but slowly: SmolLM2 135M generates 1.3 tokens per second on it and 102
+  on the board's CPU. Its matrix-vector products take 97 percent of the time,
+  each dispatch costs 56 microseconds, and attention spills registers. Shaders
+  of its own would be needed, and even those could at best match the CPU (see
+  "Its GPU" under "Raspberry Pi 5" above). The RK3588 has a Mali GPU, which
+  Vulkan may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
+- **Generating with mixtures of experts on GPUs** trails llama.cpp's CUDA
+  build on an RTX 5060 Ti by 2 percent (Granite 3.1 1B A400M) and 9 (LFM2 8B
+  A1B), LFM3 by 2 and Gemma 4 E2B by 6: their layers are more steps that wait
+  for each other. Two ways to save a step were tried on Vulkan and lost: the
+  gate and norm of a recurrent block computed in its output projection (each
+  workgroup reads three times the input), and Choose computing the router's
+  scores, with the last workgroup choosing (the atomic count and one
+  workgroup's choice cost as much as the step). Metal has none of 0.7.8's
+  paths for few rows yet (the capabilities in `src/gpu/mod.rs`).
+- **Plain models on the M4** generate 5 to 25 percent slower than when 0.7.0
+  was measured, on macOS 26.6, with 0.7.0's own program as much as 0.7.8's,
+  and llama.cpp 2 to 10 percent slower. Qwen3 0.6B now trails llama.cpp by 1
+  percent and Gemma 2 2B by 9. Many small steps a token is what lost the
+  most, so fewer of them is where to look.
+- **Vulkan on NVIDIA's driver 620.85** generates slower than on 620.73 with
+  every program: 0.7.0's makes 778 tokens per second of SmolLM2 on the RTX
+  5060 Ti where it made 902, and llama.cpp's Vulkan build lost 3 to 8 percent.
+  CUDA lost 2 to 6.
+- **gpt-oss's prompts on GPUs** run at about 68 percent of llama.cpp's CUDA
+  build. The experts' tiles of 64 rows are about 70 percent full, and the
+  matrix units multiply half floats where llama.cpp's multiply 8-bit integers.
+  Tiles of 32 rows were 20 percent slower, since each weight is unpacked for
+  half as many rows.
 - **LFM2's accuracy with the CPU's default kernels.** Their 8-bit activations
   move LFM2's logits far more than other models' (a divergence of about 0.1
   from exact math, where a GPU's single rows give 1e-7). LFM2.5 350M's
@@ -454,6 +596,30 @@ llama.cpp 17.9 in 1,377 MB.
   `VK_DRIVER_FILES` at its `.json` file to test without a GPU.
 - A changed shader is compiled with `tools/shaders.py`, which needs `glslc`. A
   test fails while the packed shaders are not those of the sources.
+- What Vulkan has and another backend does not is a `Feature` in
+  `src/gpu/mod.rs`, which `Backend::has` answers for each backend. Metal has
+  none of them yet: Gemma 4 and 3n's blocks (the `Inputs`, `Streams` and
+  `Sparse` kernels, the norm's scale of a block, the gate's plain up rows),
+  media (its attention shaders have to read each row's end), experts
+  chosen in groups or by their scores (`choose`), latent attention (the
+  `Latent` kernel, each head's own matrix in `matvec`, and attention whose
+  values are its keys) and control vectors (the norm's kernel with an
+  update one row long). Port the shaders, run the device tests on a Mac,
+  then say yes there.
+- Latent attention's prompts take rows of floats after the projections:
+  MiniCPM3 4B reads 508 tokens a second on an RTX 5060 Ti. Its heads' products
+  through the matrix units would be the next step.
+- Measure on both cards. A shape that won on the RTX 5060 Ti (workgroups of
+  two rows for products with one vector) lost up to 30 percent on the RTX
+  3060, which is why the first steps of one row now time both
+  (`Tuning` in `model/device/runner.rs`). The `Top` feature, the device
+  picking the 128 most likely tokens, is on where the runner measures the
+  copy of a vocabulary's logits at over 150 microseconds, and in tests.
+- Small random models amplify rounding in places. The device tests hold a
+  GPU to twice what the CPU's fast kernels move the logits by, or to 0.02.
+  Random weights of Q4_K make values that half floats cannot hold in some
+  models (OLMo 2, LFM2, Mamba 1, Gemma 4 and the inputs of a tied Gemma 3n),
+  which those tests leave out. The released models stay far below that.
 - On a Mac, stop it from sleeping (`caffeinate`) and wait a few seconds between
   runs: a machine without a fan slows down when it is warm.
 

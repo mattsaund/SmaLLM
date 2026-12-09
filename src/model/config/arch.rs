@@ -341,6 +341,17 @@ fn stretch_base(config: &mut Config, meta: &Meta) {
     }
 }
 
+/// How many of the first blocks add rows of an image's own after them
+/// (Qwen3-VL's deepstack), at most every block.
+fn deepstack(meta: &Meta, n_layer: usize) -> Result<usize> {
+    match meta.usize("n_deepstack_layers").unwrap_or(0) {
+        count if count <= n_layer => Ok(count),
+        count => Err(Error::format(format!(
+            "{count} deepstack blocks in a model of {n_layer}"
+        ))),
+    }
+}
+
 /// The settings of a head that scores the options of one question.
 fn decision(meta: &Meta) -> Result<Decision> {
     let eps = meta.f32("attention.layer_norm_epsilon");
@@ -628,11 +639,19 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.index_layers(indexer, ratio, &own)?;
         }
         // The language models of image models. A text position is the same
-        // along all their axes, so they rotate like the plain ones. Qwen3-TTS,
-        // which goes from text to codes of speech, is built like Qwen3-VL. Its
-        // output matrix scores the codes alone, which are the last tokens.
-        "qwen2vl" => {}
-        "qwen3vl" | "qwen3tts" => config.scored = Scored::Last,
+        // along their first three axes and zero along the fourth, so the pairs
+        // of the fourth stay still. The rows of an image are placed by their
+        // line and column (`media.rs`). Qwen3-VL's sections take turns pair by
+        // pair. Qwen3-TTS, which goes from text to codes of speech, is built
+        // like Qwen3-VL. Its output matrix scores the codes alone, which are
+        // the last tokens.
+        "qwen2vl" => config.rope_sections = meta.rope_sections()?,
+        "qwen3vl" | "qwen3tts" => {
+            config.scored = Scored::Last;
+            config.rope_sections = meta.rope_sections()?;
+            config.rope_interleaved = true;
+            config.deepstack = deepstack(meta, config.n_layer)?;
+        }
         // Hibiki, and other models made like Moshi: a Llama whose layers all
         // look back over a window. Its output matrix leaves out the last
         // tokens, which only start a stream.
@@ -645,7 +664,12 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 .iter_mut()
                 .for_each(|layer| layer.window = window);
         }
-        "qwen3vlmoe" => weigh_experts(config, Gating::Softmax, true),
+        "qwen3vlmoe" => {
+            weigh_experts(config, Gating::Softmax, true);
+            config.rope_sections = meta.rope_sections()?;
+            config.rope_interleaved = true;
+            config.deepstack = deepstack(meta, config.n_layer)?;
+        }
         "paddleocr" => config.rope_sections = meta.rope_sections()?,
         // SenseNova U1 rotates the first half of a head by the position, and
         // the second half by the place in an image, which text has none of.

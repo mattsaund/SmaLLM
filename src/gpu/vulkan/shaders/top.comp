@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// The most likely tokens of rows of logits, so that only they cross a slow
+// bus to the CPU and not the whole vocabulary.
+//
+// A workgroup sorts a part of a row in shared memory, the highest logit
+// first, and keeps the first `TOP` of it. The first pass reads the logits and
+// makes such a list for each part of a row. Each later pass reads the lists
+// of the one before and shrinks them the same way, until one list of `TOP` is
+// left for each row. Ties go to the lower token, as they do in the CPU's
+// search for the best one.
+
+layout(local_size_x = 256) in;
+
+// Values that a workgroup sorts.
+const uint PART = 2048;
+// Candidates that are kept of each part.
+const uint TOP = 128;
+
+// 0: the values are logits, whose tokens are their places in the row. 1: the
+// values are pairs of a token and its logit, from the pass before.
+layout(constant_id = 1) const uint PAIRS = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer PairsIn {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    // The logits of the first pass, or the pairs of a later one.
+    Floats logits;
+    PairsIn pairs;
+    PairsOut kept;
+    // Values in a row, and from one row's to the next one's.
+    uint count;
+    uint stride;
+    // Pairs from one row's lists to the next one's.
+    uint kept_stride;
+    // Tokens that are never candidates, from `masked_first` to before
+    // `masked_end`: those past the model's real vocabulary.
+    uint masked_first;
+    uint masked_end;
+};
+
+shared float values[PART];
+shared uint tokens[PART];
+
+const float LOWEST = -1.0 / 0.0;
+const uint NONE = 0xFFFFFFFFu;
+
+// Whether the pair (a, a_token) goes before (b, b_token).
+bool before(float a, uint a_token, float b, uint b_token) {
+    return a > b || (a == b && a_token < b_token);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint part = gl_WorkGroupID.x;
+    uint invocation = gl_LocalInvocationIndex;
+    uint size = gl_WorkGroupSize.x;
+    for (uint i = invocation; i < PART; i += size) {
+        uint at = part * PART + i;
+        float value = LOWEST;
+        uint token = NONE;
+        if (at < count) {
+            if (PAIRS == 0) {
+                value = logits.at[row * stride + at];
+                token = at;
+                if (at >= masked_first && at < masked_end) {
+                    value = LOWEST;
+                }
+            } else {
+                uvec2 pair = pairs.at[row * stride + at];
+                token = pair.x;
+                value = uintBitsToFloat(pair.y);
+            }
+        }
+        // A NaN would make the order partial.
+        values[i] = isnan(value) ? LOWEST : value;
+        tokens[i] = token;
+    }
+    barrier();
+    // A bitonic sort: runs of `span` values in alternating order are merged
+    // into runs twice as long, by compare and exchange at shrinking distances.
+    for (uint span = 2; span <= PART; span <<= 1) {
+        for (uint distance = span >> 1; distance > 0; distance >>= 1) {
+            for (uint k = invocation; k < PART / 2; k += size) {
+                uint i = 2 * distance * (k / distance) + k % distance;
+                uint j = i + distance;
+                bool forward = (i & span) == 0;
+                float a = values[i];
+                float b = values[j];
+                uint a_token = tokens[i];
+                uint b_token = tokens[j];
+                if (before(b, b_token, a, a_token) == forward) {
+                    values[i] = b;
+                    values[j] = a;
+                    tokens[i] = b_token;
+                    tokens[j] = a_token;
+                }
+            }
+            barrier();
+        }
+    }
+    for (uint i = invocation; i < TOP; i += size) {
+        kept.at[row * kept_stride + part * TOP + i] = uvec2(tokens[i], floatBitsToUint(values[i]));
+    }
+}

@@ -11,6 +11,7 @@ use super::device::Devices;
 use super::forward::{CCA_ROWS, cca_kept};
 use super::given::Given;
 use super::kv::{CacheType, KvCache};
+use super::media::{Prompt, Span};
 use super::recurrent::{self, RecurrentState};
 use super::rope::{RopeTables, rotate};
 use super::state::{Reader, Writer};
@@ -29,8 +30,12 @@ pub(super) struct Context {
     pub encoded: Option<Box<Encoded>>,
     /// What it gives to a draft model that reads hidden states.
     pub given: Option<Box<Given>>,
-    /// The tokens in the context, in order.
+    /// The tokens in the context, in order. Rows of media have the numbers
+    /// that stand for them (`media.rs`).
     pub tokens: Vec<u32>,
+    /// The media in the context, in order. Their rows are kept, so that
+    /// they can be read again where a state has to be rebuilt.
+    pub media: Vec<Span>,
     /// Where the context may be cut back to without reading tokens again,
     /// for models that free parts of their cache: positions from here on.
     /// Absent until an answer is started, and then nothing is freed.
@@ -166,9 +171,42 @@ impl Context {
             }),
             given: None,
             tokens: Vec::new(),
+            media: Vec::new(),
             anchor: None,
             prompting: false,
         }
+    }
+
+    /// How many fewer rotary positions the context takes than places:
+    /// images take fewer in models that place their rows on a grid.
+    pub fn lag(&self) -> usize {
+        self.media.iter().map(Span::lag).sum()
+    }
+
+    /// `len`, or the start of the media whose rows it falls among. A context
+    /// is never cut inside media.
+    pub fn floor(&self, len: usize) -> usize {
+        let inside = self
+            .media
+            .iter()
+            .find(|span| span.start < len && len < span.end());
+        inside.map_or(len, |span| span.start)
+    }
+
+    /// Places `range` of the context as a prompt, to be read again: the
+    /// tokens and the media among them, which `range` must not cut.
+    pub fn prompt_of(&self, range: std::ops::Range<usize>) -> Prompt {
+        let mut prompt = Prompt::default();
+        let mut at = range.start;
+        for span in &self.media {
+            if span.start >= range.start && span.end() <= range.end {
+                prompt.push_tokens(&self.tokens[at..span.start]);
+                prompt.push_media(std::sync::Arc::clone(&span.media));
+                at = span.end();
+            }
+        }
+        prompt.push_tokens(&self.tokens[at..range.end]);
+        prompt
     }
 
     /// Whether block `index` keeps something for later tokens.
@@ -219,11 +257,13 @@ impl Context {
         self.kv.start(len)
     }
 
-    /// Goes on from `tokens`, which a cache holds.
-    pub fn go_on(&mut self, tokens: &[u32], kv: KvCache) {
+    /// Goes on from `tokens`, which a cache holds, with the media among them.
+    pub fn go_on(&mut self, tokens: &[u32], kv: KvCache, media: &[Span]) {
         self.reset();
         self.kv = kv;
         self.tokens = tokens.to_vec();
+        let within = media.iter().filter(|span| span.end() <= tokens.len());
+        self.media = within.cloned().collect();
         self.conv.advance(tokens.len());
         self.recurrent.advance(tokens.len());
     }
@@ -251,16 +291,18 @@ impl Context {
     }
 
     /// Cuts the context back to `len` tokens or, where a state cannot go
-    /// there, to fewer. Returns the tokens up to `len` that must be read
-    /// again.
-    pub fn truncate(&mut self, len: usize) -> Vec<u32> {
+    /// there, to fewer. Returns what up to `len` must be read again: tokens,
+    /// and media among them. `len` must not cut media.
+    pub fn truncate(&mut self, len: usize) -> Prompt {
         // Both kinds of state must stand at the same position. Each one
         // stays where it is when asked for its own position, so this ends.
+        // Nor do they stop inside media, which is read again whole.
         let mut resume = len;
         loop {
             let held = self.kv.rewind(resume);
             let held = self.conv.rewind(held);
             let next = self.rewind_recurrent(held);
+            let next = self.floor(next);
             if next == resume {
                 break;
             }
@@ -273,8 +315,9 @@ impl Context {
         if self.anchor.is_some_and(|anchor| resume < anchor) {
             self.anchor = None;
         }
-        let again = self.tokens[resume..len].to_vec();
+        let again = self.prompt_of(resume..len);
         self.tokens.truncate(resume);
+        self.media.retain(|span| span.end() <= resume);
         again
     }
 
@@ -311,23 +354,41 @@ impl Context {
     }
 
     /// Removes tokens `keep..keep + discard` and moves the later ones down,
-    /// rotating their keys back. Returns the tokens to read from the start
-    /// instead, when the state cannot be moved.
+    /// rotating their keys back. Media that the cut goes through goes with
+    /// it. Returns what to read from the start instead, when the state
+    /// cannot be moved.
     pub fn shift(
         &mut self,
         model: &Model,
         rope: &RopeTables,
         keep: usize,
         discard: usize,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<Prompt> {
         let len = self.tokens.len();
-        let keep = keep.min(len);
-        let discard = discard.min(len.saturating_sub(keep + self.conv.rows()));
+        let keep = self.floor(keep.min(len));
+        let end = keep + discard.min(len.saturating_sub(keep + self.conv.rows()));
+        let end = match self
+            .media
+            .iter()
+            .find(|span| span.start < end && end < span.end())
+        {
+            Some(span) if span.end() + self.conv.rows() <= len => span.end(),
+            Some(span) => span.start.max(keep),
+            None => end,
+        };
+        let discard = end - keep;
         if discard == 0 {
             return None;
         }
+        // The rows after the gap move back by as many rotary positions as the
+        // gap takes, which is fewer than its places where it holds images.
+        let gone = self
+            .media
+            .iter()
+            .filter(|span| span.start >= keep && span.end() <= end);
+        let delta = discard - gone.map(Span::lag).sum::<usize>();
         let config = model.config();
-        let back = rope.back(discard);
+        let back = rope.back(delta);
         // Learned positions are part of what the cache holds, and cannot be
         // moved. DeepSeek V4's rows hold values that are rotated, beside
         // ones that are made of them.
@@ -368,8 +429,8 @@ impl Context {
         if !moved {
             // A layer that attends over a window no longer holds what it
             // would need.
-            let mut rest = self.tokens[..keep].to_vec();
-            rest.extend_from_slice(&self.tokens[keep + discard..]);
+            let mut rest = self.prompt_of(0..keep);
+            rest.append(&self.prompt_of(keep + discard..len));
             return Some(rest);
         }
         // The anchor moves down with the tokens that follow the gap.
@@ -383,6 +444,13 @@ impl Context {
             given.shift(keep + discard, discard);
         }
         self.tokens.drain(keep..keep + discard);
+        self.media
+            .retain(|span| span.end() <= keep || span.start >= keep + discard);
+        for span in &mut self.media {
+            if span.start >= keep + discard {
+                span.start -= discard;
+            }
+        }
         None
     }
 
@@ -399,6 +467,7 @@ impl Context {
             given.truncate(0);
         }
         self.tokens.clear();
+        self.media.clear();
         self.anchor = None;
         self.prompting = false;
     }

@@ -20,8 +20,15 @@
 //
 // An invocation takes four channels, and a workgroup one row of the batch,
 // or, in the second pass, one conversation.
+//
+// Where a few rows take the norm before the block apart, the projections are
+// of the hidden state times the norm's gains only. What the norm scales each
+// row by is applied here, to the inputs as they are read: so the outputs, and
+// the inputs that the state keeps, are those of the normalized rows.
 
 layout(local_size_x = 128) in;
+// The projections are still to be multiplied by the scales of their rows.
+layout(constant_id = 0) const uint SCALED = 0;
 // Positions that an output sums, its own included.
 layout(constant_id = 1) const uint TAPS = 4;
 // 1: LFM's gated convolution, whose ring holds `RING` inputs. 2: the signal
@@ -64,7 +71,15 @@ layout(push_constant, scalar) uniform Push {
     uint out_first;
     // Where the block's state starts among its conversation's, in floats.
     uint state;
+    // What the norm before the block scales each row by, where it is taken
+    // apart.
+    Floats scales;
 };
+
+// What the projections of row `row` are still to be multiplied by.
+float scale_of(uint row) {
+    return SCALED != 0 ? scales.at[row] : 1.0;
+}
 
 // Where channel `c`'s part of a projection is in a row.
 uint column(uint c) {
@@ -74,14 +89,16 @@ uint column(uint c) {
     return first_column + c;
 }
 
-// The input of channel `c` at row `row` of the batch.
+// The input of channel `c` at row `row` of the batch. LFM's is the product
+// of two projections, so it takes the scale twice.
 float input_at(uint row, uint c) {
+    float scale = scale_of(row);
     if (KIND == GATED) {
         float b = projected(projections, TILED_IN, row, first_column + c, stride);
         float x = projected(projections, TILED_IN, row, first_column + 2 * channels + c, stride);
-        return b * x;
+        return b * x * (scale * scale);
     }
-    return projected(projections, TILED_IN, row, column(c), stride);
+    return projected(projections, TILED_IN, row, column(c), stride) * scale;
 }
 
 // The input of channel `c` at a position before the batch: `back` positions
@@ -110,7 +127,8 @@ float convolved(Part part, uint row, uint t, uint c) {
         sum += kernel.at[k * channels + c] * value;
     }
     if (KIND == GATED) {
-        return projected(projections, TILED_IN, row, first_column + channels + c, stride) * sum;
+        float gate = projected(projections, TILED_IN, row, first_column + channels + c, stride);
+        return gate * scale_of(row) * sum;
     }
     return silu(sum + bias.at[c]);
 }

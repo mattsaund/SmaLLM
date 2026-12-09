@@ -38,6 +38,8 @@ pub struct LayerShape {
     pub head_dim: usize,
     /// How far back its readers look. Zero for all the way.
     pub window: usize,
+    /// Whether it keeps values. Latent attention reads them out of its keys.
+    pub values: bool,
 }
 
 impl LayerShape {
@@ -45,7 +47,17 @@ impl LayerShape {
     /// floats. Heads are padded to whole tiles of 16 elements.
     pub fn bytes(&self) -> u64 {
         let width = self.head_dim.next_multiple_of(16);
-        (2 * self.heads * CHUNK_POSITIONS * width * 2) as u64
+        (self.parts().len() * CHUNK_POSITIONS * width * 2) as u64
+    }
+
+    /// The parts of a page that the layer has, by the heads they are for:
+    /// the keys of every head, and then, as if they were more heads, the
+    /// values, where it keeps them.
+    fn parts(&self) -> Range<usize> {
+        match self.values {
+            true => 0..2 * self.heads,
+            false => 0..self.heads,
+        }
     }
 }
 
@@ -319,7 +331,10 @@ impl DeviceCache {
         drop(open);
         for head in 0..shape.heads {
             for ((_, rows), values) in pieces.iter().zip(&chunks) {
-                for part in [head, shape.heads + head] {
+                for part in [head, shape.heads + head]
+                    .into_iter()
+                    .filter(|part| shape.parts().contains(part))
+                {
                     let halves = rows.clone().flat_map(|slot| shape.places(part, slot));
                     let row: Vec<u16> = halves.map(|place| values[place]).collect();
                     out.u16s(&row)?;
@@ -342,7 +357,10 @@ impl DeviceCache {
         let mut chunks = vec![vec![0u16; shape.bytes() as usize / 2]; pieces.len()];
         for head in 0..shape.heads {
             for ((_, rows), values) in pieces.iter().zip(&mut chunks) {
-                for part in [head, shape.heads + head] {
+                for part in [head, shape.heads + head]
+                    .into_iter()
+                    .filter(|part| shape.parts().contains(part))
+                {
                     let mut row = vec![0u16; rows.len() * shape.head_dim];
                     input.u16s(&mut row)?;
                     let places = rows.clone().flat_map(|slot| shape.places(part, slot));

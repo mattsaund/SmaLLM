@@ -27,13 +27,17 @@ Each module depends only on the ones below it in this list:
 | `tensor` | Tensor types and the bit layout of quantized blocks. |
 | `kernels` | Dot products, scalar and SIMD, picked at startup. |
 | `threads` | The thread pool that runs the kernels in parallel. |
+| `image` | PNG and JPEG files decoded to pixels. |
+| `audio` | Fourier transforms, WAV files, resampling and spectrograms. |
 | `tokenizer` | Text to token ids and back. |
 | `grammar` | Output that follows a grammar or a JSON schema. |
 | `model` | Weights, the forward pass and the key/value cache. |
+| `media` | Images and sounds in prompts, and their encoders. |
 | `sampler` | Picks the next token from the logits. |
 | `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
+| `speech` | Text to speech: OuteTTS's codes, and their wave. |
 
 The program in `cli` and the C API in `capi` are two users of
 this library. Neither reaches past its public functions.
@@ -696,6 +700,49 @@ made of the tools' schemas, so it always names a tool there is, with
 arguments that tool takes. A model that has to call a tool finds its call
 begun at the end of the prompt.
 
+## Images and sounds in a prompt
+
+An encoder turns an image or a sound into rows of embeddings, one for each
+place it takes in the context, and the language model reads them where
+tokens would go. The encoders come from llama.cpp's `mmproj` files, which
+`media/projector.rs` opens. What an encoder makes of one image is a list of
+pieces: rows of media, and the markup the model expects around them, such as
+Gemma 3's `<start_of_image>`. Models that cut an image into tiles have text
+between the tiles as well.
+
+A conversation holds an attachment as a marker in the text of a message, a
+string of its own that no one types. The chat template writes the messages
+as usual, and the rendered text is cut at the markers, as llama.cpp's
+`mtmd` does: each run of text is tokenized on its own, and each marker
+becomes its attachment's pieces.
+
+In a prompt and in a context, each row of media stands as a number in the
+list of tokens: one bit above any vocabulary, and the rest made of a hash of
+the media and the row's place in it (`model/media.rs`). Two prompts with the
+same image have the same numbers there. So everything that reuses a context
+by comparing tokens, the generation loop from one turn of a chat to the next
+and the server's pool of contexts, does so for media as it does for text.
+
+The rows go through the forward pass like tokens, with four differences:
+
+- **Positions.** Models that rotate by the place in an image (M-RoPE: the
+  Qwen VL models) give each row of an image four numbers: the image's place
+  in the context, its line, its column and zero. Each pair of a head turns by
+  one of them, in sections that follow each other or, in Qwen3-VL, take
+  turns. An image takes as many positions as its longer side, so the text
+  after it is placed that many after its start, as llama.cpp counts.
+- **Rows that see each other.** The rows of Gemma 3's images attend to each
+  other both ways, and to what came before. They are read in one batch,
+  for which the buffers grow if they must.
+- **Rows wider than the model.** A row of Qwen3-VL's images is four rows of
+  the model's width side by side: the embedding, and one that each of the
+  first three blocks adds to what it puts out (deepstack).
+- **Keeping them.** The context keeps the rows of its media. A cut-back that
+  has to rebuild a convolution or a recurrent state, or a shift that cannot
+  move a windowed cache, reads them again like tokens. Media is never cut
+  apart: a cut that falls among its rows takes all of them. A saved context
+  holds its media too.
+
 ## GPUs
 
 `src/gpu/` knows devices and `src/model/device/` knows models. A model's last
@@ -708,10 +755,17 @@ where the rows stand, the rotary tables and the tokens.
 - **Support is a closed list.** `support.rs` names every field of the
   configuration and the weights, so a new one does not compile until someone
   decides whether the GPU knows it. What it does not know runs on the CPU.
+  What came to Vulkan's shaders later is a `Feature` that each backend says
+  it has or not, so a backend without those shaders keeps those layers on
+  the CPU.
 - **A token is a few steps.** Steps that wait for each other cost microseconds,
   so a layer is five of them for a few rows: norms are taken apart, the
   activation is computed as inputs are loaded, and attention writes the cache.
-  One row and several take the same shaders and agree to the last bit.
+  One row and several take the same shaders and agree to the last bit. A
+  product with one row waits for memory, and how many rows a workgroup of it
+  takes depends on the card: two kept an RTX 5060 Ti busier, four an RTX
+  3060, by up to 30 percent. So the first steps of one row take turns in
+  each, and the faster stays.
 - **A prompt is arithmetic.** Matrix units multiply tiles of 16 by 16 half
   floats, whose layout all the shaders of a prompt share. Of the last layer,
   only the wanted rows are computed, as a few rows are.
@@ -721,15 +775,45 @@ where the rows stand, the rotary tables and the tokens.
 - **Experts** are chosen on the device, by one subgroup for each row. The
   same projection of every expert is one matrix. For a few rows, each pair of
   a row and an expert it chose is a row of the products, which starts at that
-  expert's rows. For a prompt, the pairs are sorted by expert into tiles, so
+  expert's rows, and on Vulkan the last projection adds what a row's experts
+  put out to it. For a prompt, the pairs are sorted by expert into tiles, so
   that each expert's weights are unpacked once for all of its rows, and what
-  the experts put out is mixed back into the rows.
+  the experts put out is mixed back into the rows. Biases of experts join
+  the activation and that mix.
 - **Recurrent blocks** (short convolutions, Mamba and delta nets) keep their
   states in each conversation's memory on the device, in the CPU's layout. So
   a conversation is saved to the same file, cut back, and split between the
   CPU and a GPU as one with attention is. A prompt's rows go through a scan a
   chunk at a time, staged in shared memory, which the scans read four floats
-  at a time.
+  at a time. For a few rows on Vulkan, the norm before such a block is taken
+  apart as attention's is: the convolution, the scan and the gate apply its
+  scale to the projections they read. A delta net's scan convolves a single
+  row's inputs itself, and attention beside a Mamba block runs beside its
+  convolution and scan.
+- **Inputs of layers and streams** (Gemma 4 and 3n): the device that runs
+  the first layer makes each layer's own input from the embeddings. The CPU
+  looks up each row's own embeddings for them, in a table of 1.3 GB in Gemma
+  4 E2B that stays off the card. Gemma 3n's other residual streams are a
+  buffer beside the hidden state, and all of its layers run on one device.
+- **Latent attention** keeps one row for each position, the key that every
+  head shares and the latent, as the CPU does. Every head attends to it as
+  one wide head whose values are its keys. Each head's query moves into the
+  latent space, and its result out of it, through a product of the head's
+  own matrix, one pair of a row and a head at a time.
+- **Media** is rows that the CPU writes where the embeddings of tokens would
+  be, as it does when it runs the first layers. Each row says how far it
+  sees, so the rows of an image may attend to each other both ways.
+- **Logits on a slow bus.** Where reading a vocabulary's logits takes longer
+  than 150 microseconds, as on a card behind a PCIe x1 link, they are copied
+  in pieces while the rest are computed. And where the sampler's pick
+  depends only on the most likely tokens, the device sorts them out and
+  sends those 128, 1 KB, in place of 600 KB for Qwen3: the greedy pick, and
+  llama.cpp's default order, whose top-k of 40 comes before the steps that
+  weigh the rest. The others are negative infinity, so the pick is the one
+  that all the logits give. Grammars, biases, penalties, probabilities and
+  rows guessed ahead still get every logit. `top.comp` sorts parts of 2,048
+  logits in shared memory and keeps the best of each, in passes, until one
+  list is left.
 - **Vulkan** packs weights into 16-byte units, exactly. Its shaders are checked
   in compiled (`tools/shaders.py`). **Metal** reads the weights where the file
   is mapped, in the file's layouts, and compiles its shaders when they are used.
@@ -774,10 +858,108 @@ along llama.cpp's own output: each of its tokens must be the engine's
 choice, or within a small margin of it at the few steps where two tokens
 are nearly tied.
 
+## Speech
+
+OuteTTS is a text model whose vocabulary has a token for each code of
+WavTokenizer, `<|0|>` to `<|4099|>`. Its prompt (`speech.rs`) shows it how a
+speaker said thirty words, each word on a line with its length and codes,
+after a list of those words and the words to say. The model goes on with a
+line like those for each new word. Its codes go to the vocoder, which makes
+a frame of 1,282 floats for each: the logs of the magnitudes and the phases
+of a spectrum of 641 bins.
+
+`Vocoder::wave` turns each frame into 1,280 samples with an inverse Fourier
+transform (`audio/fft.rs`, mixed radix, since 1,280 is no power of two),
+weighs them with a Hann window and adds them up where they overlap, three
+quarters of each. Dividing by the sum of the squared windows evens out the
+overlaps. Each code makes 320 samples, 1/75 of a second at 24 kHz. The
+transform counts the first and the last bin twice, as llama.cpp's did, so
+that its waves agree with llama.cpp's to 70 dB.
+
+The prompt, the cleaning of the text and the choice of the next code follow
+llama.cpp's former `tts` tool, which `tools/reference/tts.cpp` keeps for the
+golden test.
+
+## Hearing
+
+A sound reaches a model the way llama.cpp's `mtmd` takes it there for the
+encoders that come from Whisper:
+
+1. **Samples.** WAV files of any rate, size of sample and number of channels
+   are read and mixed to one channel (`audio/wav.rs`), and resampled to
+   16 kHz through a sinc filter under a Hann window (`audio/resample.rs`).
+2. **Spectrogram.** Frames of 400 samples, 160 apart, are weighed by a Hann
+   window, and the power of their spectra is summed into 128 bands on the
+   mel scale, whose logs are kept within 8 of the largest (`audio/mel.rs`).
+   Like Whisper, the sound is padded with 200 samples mirrored before it and
+   30 seconds of silence after it, and read 3,000 frames, 30 seconds, at a
+   time.
+3. **Encoder.** Two convolutions over time, the second of stride two, leave
+   1,500 rows. Learned positions are added, and blocks of attention, every
+   row to every row, and of GELU networks follow (`media/whisper.rs`).
+4. **Projector.** It makes rows of the language model's width. Ultravox
+   stacks eight rows into one and has a SwiGLU network between RMS norms:
+   187 rows for 30 seconds. Voxtral averages pairs of rows, stacks four and
+   has a GELU network: 187 rows too. Qwen2-Audio, and Qwen2.5-Omni with it,
+   average pairs and map each: 750 rows.
+
+The rows of each 30 seconds are media of their own, between the markup the
+model expects around a sound, such as Voxtral's `[BEGIN_AUDIO]`. How many
+rows a sound makes is known from its length alone, so the server and the
+command line refuse a sound too long for the context before the work.
+Weights stored as floats take the matrix multiply of the encoders of
+images (`media/gemm.rs`, see Seeing). Quantized weights take the tiles of
+the engine's multiply.
+
+The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
+llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media
+in the prompt, and the answer step by step.
+
+## Seeing
+
+An image reaches a model the way llama.cpp's `mtmd` takes it there:
+
+1. **Pixels.** PNG and JPEG files are decoded with the standard library
+   alone, to the pixels that llama.cpp's `stb_image` makes of them
+   (`image/`): DEFLATE, PNG's filters, palettes and interlacing, and
+   baseline and progressive JPEG with any chroma sampling. A photo that EXIF
+   says is turned is turned upright. Sizes are checked before anything is
+   allocated, since images come from the network.
+2. **Size.** The image is resized as Pillow resizes, in fixed point
+   (`media/resize.rs`), to what the encoder reads: Gemma 3's square of 896
+   pixels, padded to keep the shape, SmolVLM's tiles of 512 pixels and the
+   whole image in one more, or for the Qwen VL models the nearest size in
+   whole squares of 28 or 32 pixels, between a least and a most number of
+   them. The pixels are normalized by the file's means and deviations.
+3. **Encoder.** A convolution turns each patch of 14 or 16 pixels into a row,
+   and blocks of attention and networks follow (`media/vit.rs`). Gemma 3's
+   patches have learned positions. The Qwen models turn queries and keys by
+   a patch's line and column, Qwen2.5-VL attends within windows of 8 by 8
+   merged rows in most blocks, and Qwen3-VL adds learned positions resized
+   to the image (`media/qwen.rs`).
+4. **Projector.** Gemma 3 averages squares of 4 by 4 patches, normalizes and
+   projects them: 256 rows. SmolVLM puts squares of 4 by 4 patches side by
+   side and projects them: 64 rows a tile, with text before each that names
+   its row and column. The Qwen models merge squares of 2 by 2 patches
+   into a row: a photo of 640 by 480 pixels is 300 rows. Qwen3-VL passes the
+   rows of three of its blocks on beside the merger's (deepstack).
+
+Matrices of floats meet the thousands of patches of an image as a matrix
+multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16
+rows of a matrix, packed so that one step of its depth holds a float of
+each, meets six patches at a time (`Kernels::gemm`). Attention takes the
+same steps, against keys and values packed the same way. Quantized weights
+take the tiles of the engine's multiply.
+
+`tests/compare.rs` holds the encoders to llama.cpp's, with
+`tools/reference/media.c`: the rows of an image, and the logits after a
+prompt with one.
+
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- It runs text only: no image or audio input.
+- Images and sounds are read on the CPU alone, and images through the
+  encoders of a few families.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

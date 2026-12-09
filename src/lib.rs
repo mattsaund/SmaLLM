@@ -13,17 +13,21 @@
 //! | [`json`]      | Reads and writes JSON.                                   |
 //! | [`gguf`]      | Reads the model file: metadata and the tensor table.     |
 //! | [`tensor`]    | Tensor types and the bit layout of quantized blocks.     |
+//! | [`image`]     | PNG and JPEG files decoded to pixels.                    |
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
+//! | [`audio`]     | Fourier transforms, and WAV files.                       |
 //! | [`tokenizer`] | Text to token ids and back.                              |
 //! | [`grammar`]   | Output that follows a grammar or a JSON schema.          |
 //! | [`model`]     | Weights, the forward pass, and the key/value cache.      |
+//! | [`media`]     | Images and sounds in prompts, and their encoders.        |
 //! | [`sampler`]   | Picks the next token from the logits.                    |
 //! | [`jinja`]     | Runs the chat templates that model files carry.          |
 //! | [`chat`]      | Formats a conversation the way a model was trained on.   |
 //! | [`generate`]  | The generation loop: prompt in, text out.                |
 //! | [`diffuse`]   | Diffusion models: a whole answer at once.                |
 //! | [`decide`]    | Decision models: questions answered without text.        |
+//! | [`speech`]    | Text to speech: the codes of OuteTTS, and their wave.    |
 //! | [`request`]   | Requests as JSON, in the form of OpenAI's API.           |
 //!
 //! # Example
@@ -42,15 +46,19 @@
 //! # Ok::<(), smallm::Error>(())
 //! ```
 
+pub mod audio;
 pub mod decide;
 pub mod diffuse;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;
+pub mod image;
 pub mod kernels;
+pub mod media;
 pub mod model;
 pub mod request;
 pub mod sampler;
+pub mod speech;
 pub mod tensor;
 pub mod threads;
 pub mod tokenizer;

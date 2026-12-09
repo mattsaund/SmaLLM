@@ -333,6 +333,9 @@ pub(crate) struct TinyModel {
     pub seed: u64,
     /// Texts of some control tokens, instead of plain words.
     pub controls: Vec<(usize, &'static str)>,
+    /// Leaves out the output matrix, so that the token embeddings serve as
+    /// that (Gemma, Llama 3.2).
+    pub tied: bool,
 }
 
 impl TinyModel {
@@ -459,6 +462,7 @@ impl TinyModel {
             ssm_norms: false,
             seed: 1,
             controls: Vec::new(),
+            tied: false,
         };
         if matches!(
             arch,
@@ -1183,7 +1187,9 @@ impl TinyModel {
             "gemma-embedding2" => 2 * d,
             _ => self.n_vocab,
         };
-        matrix(&mut builder, "output.weight", output, d, weight_scale);
+        if !self.tied {
+            matrix(&mut builder, "output.weight", output, d, weight_scale);
+        }
         if arch == "gemma-embedding" {
             matrix(&mut builder, "dense_2.weight", 2 * d, d, weight_scale);
             matrix(&mut builder, "dense_3.weight", d, 2 * d, weight_scale);
@@ -1849,6 +1855,18 @@ impl TinyModel {
             }
             "llama-embed" => {
                 builder.bool(&key("attention.causal"), false);
+            }
+            // M-RoPE: sections of a head's pairs for the time, the line and
+            // the column of a position. Qwen3-VL's take turns, and leave two
+            // pairs to the fourth axis.
+            "qwen2vl" => {
+                builder.i32s(&key("rope.dimension_sections"), &[1, 1, 2, 0]);
+            }
+            // Rows of media add one more row after the first block
+            // (deepstack).
+            "qwen3vl" => {
+                builder.i32s(&key("rope.dimension_sections"), &[4, 1, 1, 0]);
+                builder.u32(&key("n_deepstack_layers"), 1);
             }
             // A pair of a head's four for each axis, and a base that turns
             // even the last of them.

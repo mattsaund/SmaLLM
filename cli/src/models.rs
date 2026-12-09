@@ -51,6 +51,28 @@ pub struct Entry {
     pub bytes: u64,
 }
 
+/// The end of the name of the encoders that `smallm pull` saves next to a
+/// model, after the model's name.
+pub const ENCODER_SUFFIX: &str = ".mmproj.gguf";
+
+/// Whether a file name is that of an mmproj file, the encoders of a model,
+/// rather than of a model.
+pub fn is_encoder_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".gguf") && lower.contains("mmproj")
+}
+
+/// Where `smallm pull` keeps the encoders of the model at `path`: its name,
+/// without the number of a part, and [`ENCODER_SUFFIX`].
+pub fn encoders_beside(path: &Path) -> PathBuf {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = match Part::parse(&file) {
+        Some(part) => part.name.to_string(),
+        None => file.trim_end_matches(".gguf").to_string(),
+    };
+    path.with_file_name(format!("{name}{ENCODER_SUFFIX}"))
+}
+
 /// The files of the model at `path`, which are several when its name is that
 /// of a part.
 pub fn files(path: &Path) -> Vec<PathBuf> {
@@ -66,6 +88,10 @@ pub fn list(dir: &Path) -> Vec<Entry> {
         .filter_map(|entry| {
             let path = entry.ok()?.path();
             let file = path.file_name()?.to_str()?;
+            // The encoders of a model go with it.
+            if is_encoder_file(file) {
+                return None;
+            }
             let name = match Part::parse(file) {
                 // The first part stands for all of them.
                 Some(part) if part.number > 1 => return None,
@@ -173,9 +199,14 @@ mod tests {
         dir.add("a-model.gguf", 10);
         dir.add("notes.txt", 5);
         dir.add("partial.gguf.part", 5);
+        dir.add("a-model.mmproj.gguf", 5);
+        dir.add("mmproj-b-model-f16.gguf", 5);
         let models = list(&dir.0);
         let names: Vec<&str> = models.iter().map(|model| model.name.as_str()).collect();
         assert_eq!(names, ["a-model", "b-model"]);
+        let encoders = encoders_beside(&models[0].path);
+        assert_eq!(encoders, dir.0.join("a-model.mmproj.gguf"));
+        assert!(is_encoder_file("Qwen3-VL-2B.mmproj.gguf") && !is_encoder_file("q.gguf"));
         assert_eq!(models[0].bytes, 10);
         assert!(list(&dir.0.join("missing")).is_empty());
     }
@@ -189,6 +220,8 @@ mod tests {
         let models = list(&dir.0);
         assert_eq!(models.len(), 1);
         assert_eq!((models[0].name.as_str(), models[0].bytes), ("big-Q4_0", 60));
+        let encoders = encoders_beside(&models[0].path);
+        assert_eq!(encoders, dir.0.join("big-Q4_0.mmproj.gguf"));
         for name in ["big-Q4_0", "q4_0", "big-Q4_0-00002-of-00003.gguf"] {
             let path = resolve_in(&dir.0, name).unwrap();
             assert!(path.ends_with("big-Q4_0-00001-of-00003.gguf"), "{name}");

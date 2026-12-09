@@ -38,6 +38,9 @@ pub(super) struct Step {
     pub tokens: Vec<u32>,
     /// The logits after each of the tokens, row after row, once it is done.
     pub out: Vec<f32>,
+    /// Whether only the most likely tokens need theirs, as
+    /// [`Want::Top`] has it.
+    pub top: bool,
 }
 
 /// What ran last.
@@ -229,9 +232,10 @@ impl Shared {
     /// Runs steps as one batch.
     fn run(&self, mut batch: Vec<(u64, Step)>) -> Vec<(u64, Step)> {
         let mut worker = self.worker();
+        let top = batch.iter().all(|(_, step)| step.top);
         if let [(_, step)] = &mut batch[..] {
             let mut part = [Part::new(&mut step.context, &step.tokens)];
-            worker.forward(&mut part, Want::Rows(&mut step.out));
+            worker.forward(&mut part, logits(&mut step.out, top));
             return batch;
         }
         let rows = batch
@@ -246,7 +250,7 @@ impl Shared {
             .iter_mut()
             .map(|(_, step)| Part::new(&mut step.context, &step.tokens))
             .collect();
-        worker.forward(&mut parts, Want::Rows(&mut scores));
+        worker.forward(&mut parts, logits(&mut scores, top));
         drop(parts);
         let mut from = 0;
         for (_, step) in &mut batch {
@@ -299,5 +303,14 @@ impl Drop for Turn<'_> {
         queue.busy = false;
         queue.failed |= self.ran == Ran::Steps;
         self.shared.changed.notify_all();
+    }
+}
+
+/// The logits of every row of a batch of steps, or only those of the most
+/// likely tokens where every step needs no more.
+fn logits(out: &mut [f32], top: bool) -> Want<'_> {
+    match top {
+        true => Want::Top(out),
+        false => Want::Rows(out),
     }
 }

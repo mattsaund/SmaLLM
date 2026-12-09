@@ -97,6 +97,17 @@ SmaLLM/
 │   │   ├── arm.rs           NEON kernels
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
+│   ├── image/               PNG and JPEG files to pixels, as stb_image makes them
+│   │   ├── mod.rs           the Image type, size limits, turning by EXIF
+│   │   ├── png.rs           chunks, filters, palettes, interlacing
+│   │   ├── inflate.rs       the zlib compression of PNG
+│   │   └── jpeg.rs          baseline and progressive JPEG
+│   ├── audio.rs             sound: Fourier transforms, WAV files, spectrograms
+│   ├── audio/
+│   │   ├── fft.rs           fast Fourier transforms of any length, and of reals
+│   │   ├── wav.rs           WAV files and raw samples, read and written
+│   │   ├── resample.rs      sound at another rate, through a windowed sinc
+│   │   └── mel.rs           the log-mel spectrograms of Whisper's encoders
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── merge.rs         the pair merging loop both kinds share
@@ -130,6 +141,7 @@ SmaLLM/
 │   │   ├── context.rs       what a model keeps of one conversation
 │   │   ├── adapter.rs       LoRA adapters and control vectors
 │   │   ├── kv.rs            the key/value cache
+│   │   ├── media.rs         rows of images and sounds in the places of tokens
 │   │   ├── conv.rs          short convolution state, with rollback
 │   │   ├── recurrent.rs     recurrent block states, with saved copies
 │   │   ├── state.rs         saves a context to a file and loads it
@@ -161,6 +173,8 @@ SmaLLM/
 │   │   ├── device/states.rs what convolutions and recurrent blocks keep there
 │   │   ├── device/record.rs the layers as programs
 │   │   ├── device/mixers.rs convolutions and recurrent blocks as programs
+│   │   ├── device/latent.rs latent attention as programs
+│   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
@@ -193,9 +207,20 @@ SmaLLM/
 │   │   ├── forward/values.rs  values that are more than a projection
 │   │   ├── plain.rs         small models, plain math and damaged files, for tests
 │   │   ├── tests.rs         the forward pass against a slow oracle
+│   │   ├── tests/media.rs   media in a context, against the oracle
 │   │   ├── tests/streams.rs  models with hyper-connections, against one of their own
 │   │   ├── tests/unusual.rs  the models with parts of their own
 │   │   └── tests/unusual/speech.rs  the text sides of speech models
+│   ├── media/               images and sounds in prompts
+│   │   ├── mod.rs           attachments, and the prompts they make
+│   │   ├── projector.rs     llama.cpp's mmproj files of encoders
+│   │   ├── vision.rs        the encoders of images by the kind of projector: SigLIP's,
+│   │   │                    Gemma 3's and SmolVLM's
+│   │   ├── qwen.rs          those of Qwen2-VL, Qwen2.5-VL and Qwen3-VL
+│   │   ├── vit.rs           the blocks of a vision transformer, which they share
+│   │   ├── gemm.rs          many rows times a matrix of floats, as encoders multiply
+│   │   ├── resize.rs        images made the size an encoder reads, as Pillow resizes
+│   │   └── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -226,15 +251,22 @@ SmaLLM/
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
 │   │   └── guess.rs         guesses tokens ahead (speculative decoding)
+│   ├── speech.rs            text to speech: OuteTTS's prompt and codes
+│   ├── speech/
+│   │   ├── text.rs          the words of a text as OuteTTS reads them
+│   │   └── speaker.rs       how a speaker said some words, which the prompt shows
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size
 │   └── src/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
-│       ├── commands/        run, serve, embed, pull, info, bench, devices, perplexity,
-│       │                    config, uninstall, and diffuse, which run answers with for
-│       │                    diffusion models
+│       ├── commands/        run, serve, embed, speak, pull, info, bench, devices,
+│       │                    perplexity, config, uninstall, diffuse, which run
+│       │                    answers with for diffusion models, sound and image,
+│       │                    which give run and serve the sounds a model hears and
+│       │                    the images it sees, and encoders, which finds and
+│       │                    opens a model's mmproj file for both
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── hub.rs       the models, loaded when a request wants them
@@ -242,6 +274,7 @@ SmaLLM/
 │       │   ├── response.rs  the responses in OpenAI's form
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
+│       │   ├── audio.rs     OpenAI's audio endpoints: speech and transcriptions
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   └── slots.rs     shows, saves and loads the contexts
 │       ├── models.rs        where downloaded models live
@@ -288,8 +321,12 @@ SmaLLM/
 │   ├── golden.rs            agreement with llama.cpp on real models
 │   ├── golden/              reference results, prompts and texts
 │   │   ├── vocab/           tokenizer results for vocabularies llama.cpp has none for
+│   │   ├── images/          small PNG and JPEG files, and stb_image's hashes of them
+│   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
+│   │   ├── hear/            a sound, prompts, and what llama.cpp's encoders make of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
+│   ├── images.rs            PNG and JPEG decoded to stb_image's pixels, damaged files
 │   ├── structured.rs        answers kept to a grammar, on real models
 │   ├── quant.rs             weight formats expanded exactly as ggml does
 │   ├── tokenizers.rs        llama.cpp's tokenizer test texts
@@ -308,7 +345,11 @@ SmaLLM/
 │       ├── jinja.py         renders chat templates with Python's jinja2
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
-│       └── quant.c          the vectors in tests/golden/quant
+│       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
+│       ├── media.c          images and sounds through llama.cpp's encoders, for
+│       │                    tests/golden/hear and tests/compare.rs
+│       ├── quant.c          the vectors in tests/golden/quant
+│       └── stbi.c           the hashes in tests/golden/images, from stb_image
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why
 │   ├── CONTRIBUTING.md      this page

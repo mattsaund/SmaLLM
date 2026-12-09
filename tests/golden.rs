@@ -16,12 +16,17 @@
 //! name is listed in `SMALLM_TEST_REQUIRE` (comma separated), which is how
 //! CI makes sure it never passes by skipping everything.
 //!
-//! The golden files are written by `tools/reference/golden.sh`.
+//! The golden files are written by `tools/reference/golden.sh`. Speech is
+//! checked the same way, with the files in `golden/speech`, and sounds that
+//! models hear with those in `golden/hear`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use smallm::audio::wav;
+use smallm::model::Vocoder;
 use smallm::sampler::argmax;
+use smallm::speech::Speech;
 use smallm::{Model, Session, SessionConfig};
 
 /// The reference results for one model.
@@ -407,4 +412,191 @@ fn every_golden_file_has_a_test() {
             );
         }
     }
+}
+
+/// The speech that llama.cpp's `tts` tool makes of a text with OuteTTS:
+/// the prompt, the greedy tokens after it, and the wave of some of their
+/// codes. The files in `golden/speech` come from `tools/reference/tts.cpp`.
+#[test]
+fn outetts_0_2_500m_q8_0_speaks() {
+    check_speech("OuteTTS-0.2-500M-Q8_0");
+}
+
+/// How many steps of a speech may differ within the margin. Thousands of
+/// codes compete at each step, so near ties are more common than in text:
+/// five of 282 steps on an i7-14700K.
+const MAX_SPEECH_TIES: usize = 15;
+
+/// How close a wave must be to llama.cpp's, in decibels of signal to
+/// difference. The vocoders round differently, and llama.cpp's wave is
+/// rounded to 16 bits. A wrong transform scores near zero.
+const WAVE_AGREEMENT: f64 = 55.0;
+
+/// Replays a speech golden file against the engine.
+fn check_speech(name: &str) {
+    let folder = golden_dir().join("speech");
+    let path = folder.join(format!("{name}.speech"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let field = |prefix: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(prefix));
+        line.unwrap_or_else(|| panic!("{} has no '{prefix}' line", path.display()))
+    };
+    let (Some(model_path), Some(vocoder_path)) = (
+        find_model(name, field("model ")),
+        find_model(name, field("vocoder ")),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model_path).unwrap());
+    let mut vocoder = Vocoder::load(&vocoder_path, 4).unwrap();
+    let speech = Speech::new(Arc::clone(&model), &vocoder, None).unwrap();
+    let prompt = speech.prompt(field("text ")).unwrap();
+    assert_same_tokens(&prompt, &ids(field("context ")), "speech prompt");
+
+    // The codes, step by step along the reference's path.
+    let greedy = ids(field("greedy "));
+    let config = SessionConfig {
+        n_ctx: prompt.len() + greedy.len() + 8,
+        threads: 4,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    session.eval(&prompt).unwrap();
+    let mut ties = 0;
+    for (step, &expected) in greedy.iter().enumerate() {
+        let logits = session.logits();
+        let chosen = argmax(logits);
+        if chosen != expected {
+            let margin = logits[chosen as usize] - logits[expected as usize];
+            assert!(
+                margin <= TIE_MARGIN,
+                "step {step}: chose token {chosen}, the reference chose {expected}, {margin:.3} logits lower"
+            );
+            ties += 1;
+        }
+        if model.tokenizer().is_end(expected) {
+            break;
+        }
+        session.eval(&[expected]).unwrap();
+    }
+    assert!(
+        ties <= MAX_SPEECH_TIES,
+        "{ties} steps differed within the tie margin"
+    );
+
+    // The wave of some codes, rounded to 16 bits as llama.cpp's is.
+    let wave = vocoder.wave(&ids(field("wave "))).unwrap();
+    let ours = wav::read(&wav::write(&wave, vocoder.sample_rate())).unwrap();
+    let file = std::fs::read(folder.join(format!("{name}.wav"))).unwrap();
+    let theirs = wav::read(&file).unwrap();
+    assert_eq!(ours.samples.len(), theirs.samples.len(), "samples");
+    let (mut signal, mut difference) = (0.0, 0.0);
+    for (a, b) in ours.samples.iter().zip(&theirs.samples) {
+        signal += (*b as f64).powi(2);
+        difference += (*a as f64 - *b as f64).powi(2);
+    }
+    let agreement = 10.0 * (signal / difference.max(1e-30)).log10();
+    eprintln!("the waves agree to {agreement:.1} dB");
+    assert!(
+        agreement > WAVE_AGREEMENT,
+        "the waves agree to {agreement:.1} dB, less than {WAVE_AGREEMENT}"
+    );
+}
+
+/// What a model answers about a sound, through the encoders of a llama.cpp
+/// `mmproj` file: the pieces of the prompt, text and rows of media, and the
+/// greedy tokens after it. The files in `golden/hear` come from
+/// `tools/reference/media.c greedy`. Each test has a prompt with `<__media__>`
+/// where the sound goes, and the reference's results. They share a sound:
+/// the first seconds of John F. Kennedy's inaugural address, from
+/// whisper.cpp's samples, as 8-bit samples at 16 kHz.
+#[test]
+fn ultravox_v0_5_llama_3_2_1b_hears() {
+    check_hearing("ultravox-v0_5-llama-3_2-1b");
+}
+
+#[test]
+fn voxtral_mini_3b_2507_hears() {
+    check_hearing("Voxtral-Mini-3B-2507");
+}
+
+/// Replays a golden file of hearing against the engine.
+fn check_hearing(name: &str) {
+    use smallm::media::{Attachment, Projector};
+    use smallm::model::is_media;
+    let folder = golden_dir().join("hear");
+    let path = folder.join(format!("{name}.hear"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let field = |prefix: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(prefix));
+        line.unwrap_or_else(|| panic!("{} has no '{prefix}' line", path.display()))
+    };
+    let (Some(model_path), Some(projector_path)) = (
+        find_model(name, field("model ")),
+        find_model(name, field("mmproj ")),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model_path).unwrap());
+    let projector = Projector::open(&projector_path).unwrap();
+    let sound = std::fs::read(folder.join(field("sound "))).unwrap();
+    let sound = wav::read(&sound).unwrap();
+    let attachment = Attachment::new(projector.hear(&sound).unwrap());
+    let prompt = std::fs::read_to_string(folder.join(format!("{name}.prompt"))).unwrap();
+    let prompt = prompt.replace("<__media__>", attachment.marker());
+    let prompt = smallm::generate::text_prompt(model.tokenizer(), &prompt, &[attachment]);
+
+    // The pieces of the prompt: runs of text, and the rows of media.
+    let mut pieces: Vec<String> = Vec::new();
+    for &token in prompt.tokens() {
+        let media = is_media(token);
+        let last = pieces.last_mut();
+        match last.filter(|piece| piece.starts_with("media") == media) {
+            Some(piece) if media => {
+                let rows: usize = piece["media ".len()..].parse().unwrap();
+                *piece = format!("media {}", rows + 1);
+            }
+            Some(piece) => piece.push_str(&format!(" {token}")),
+            None if media => pieces.push("media 1".to_string()),
+            None => pieces.push(format!("text {token}")),
+        }
+    }
+    let expected: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("text ") || line.starts_with("media "))
+        .collect();
+    assert_eq!(pieces, expected, "the pieces of the prompt");
+
+    // The answer, step by step along the reference's path.
+    let greedy = ids(field("greedy "));
+    let config = SessionConfig {
+        n_ctx: prompt.len() + greedy.len() + 8,
+        threads: 4,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    session.eval_prompt(&prompt, 0).unwrap();
+    let mut ties = 0;
+    for (step, &expected) in greedy.iter().enumerate() {
+        let logits = session.logits();
+        let chosen = argmax(logits);
+        if chosen != expected {
+            let margin = logits[chosen as usize] - logits[expected as usize];
+            assert!(
+                margin <= TIE_MARGIN,
+                "step {step}: chose token {chosen}, the reference chose {expected}, {margin:.3} logits lower"
+            );
+            ties += 1;
+        }
+        if model.tokenizer().is_end(expected) {
+            break;
+        }
+        session.eval(&[expected]).unwrap();
+    }
+    assert!(
+        ties <= MAX_TIES,
+        "{ties} steps differed within the tie margin"
+    );
 }

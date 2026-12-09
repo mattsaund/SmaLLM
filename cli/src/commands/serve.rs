@@ -1,15 +1,20 @@
 //! `smallm serve`: an OpenAI-compatible API for one model, or several.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use smallm::Session;
 use smallm::decide::Decider;
 use smallm::gguf::Part;
+use smallm::media::{Kind, Projector};
 use smallm::model::{Embedder, Pooling};
+use smallm::speech::Speech;
 
 use super::embed::{POOLING, pooling};
+use super::encoders;
+use super::sound::{MMPROJ, hearing_config};
+use super::speak::{SPEAKER, VOCODER, open_vocoder, speaker};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
     describe, load_model, overflow_options, sampler_config, session_config,
@@ -17,6 +22,7 @@ use super::{
 use crate::args::{self, Args, Spec, value};
 use crate::models;
 use crate::server::api::Server;
+use crate::server::audio::Speaking;
 use crate::server::hub::Hub;
 use crate::server::pool::Pool;
 
@@ -26,7 +32,7 @@ const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 10] = [
     value(
         "host",
         None,
@@ -50,6 +56,9 @@ const SPECS: [Spec; 7] = [
         "Folder that clients may save the context to and load it from (default: none)",
     ),
     POOLING,
+    VOCODER,
+    SPEAKER,
+    MMPROJ,
 ];
 
 fn specs() -> Vec<Spec> {
@@ -73,8 +82,12 @@ pub fn help() -> String {
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
-         /v1/systemone. The sampling options set the defaults for requests\n\
-         that do not give their own.\n\n\
+         /v1/systemone. A speech model, OuteTTS, speaks at /v1/audio/speech\n\
+         with its vocoder. A model served with its encoders, an mmproj file\n\
+         found next to it or named with --mmproj, sees the images of chats\n\
+         and hears sounds at /v1/audio/transcriptions and in chats. The\n\
+         sampling options set the defaults for requests that do not give\n\
+         their own.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -111,7 +124,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if list.is_empty() {
         return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
     }
-    for option in ["lora", "control-vector", "model-draft"] {
+    for option in ["lora", "control-vector", "model-draft", "mmproj"] {
         if list.len() > 1 && args.given(option) {
             return Err(format!(
                 "--{option} is for one model, and there are several"
@@ -186,8 +199,23 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
         );
     }
     let template = chat_template(args, model)?;
-    let mut session =
-        Session::new(model.clone(), session_config(args)?).map_err(|error| error.to_string())?;
+    // The model's encoders of images and sounds: those of --mmproj, or one
+    // found next to it. They run on the CPU. With --mmproj the model runs
+    // there too unless --device names a GPU. Encoders that were only found
+    // leave the device to the usual choice, and go unused on a GPU.
+    let encoders = match args.get("mmproj") {
+        Some(path) => Some(PathBuf::from(path)),
+        None => {
+            let path = models::resolve(name)?;
+            let found = |kind| encoders::find(&path, model, kind);
+            found(Kind::Image).or_else(|| found(Kind::Sound))
+        }
+    };
+    let config = match args.given("mmproj") {
+        true => hearing_config(args)?,
+        false => session_config(args)?,
+    };
+    let mut session = Session::new(model.clone(), config).map_err(|error| error.to_string())?;
     super::add_drafter(&mut session, args)?;
     eprintln!(
         "{}, context {}, chat format {}",
@@ -200,8 +228,13 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     if !(1..=64).contains(&count) {
         return Err("--parallel must be 1 to 64".into());
     }
+    let refused = encoders::refused(&session);
     let pool = Pool::new(session, count, parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
+    server.speaking = speaking(name, args, model)?;
+    if let Some(path) = encoders {
+        server.encoders = open_encoders(&path, args, model, refused)?;
+    }
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_config(args, model)?;
     server.seed = args.number("seed")?;
@@ -209,4 +242,61 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     server.reasoning_budget = super::reasoning_budget(args)?;
     server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
     Ok(server)
+}
+
+/// The encoders at `path` that the model sees and hears through, unless
+/// the model runs where their rows cannot be read (`refused`). Encoders
+/// that were found rather than named, and do not open, are left out.
+fn open_encoders(
+    path: &Path,
+    args: &Args,
+    model: &smallm::Model,
+    refused: Option<String>,
+) -> Result<Option<Projector>, String> {
+    if let Some(reason) = refused {
+        eprintln!("smallm: {} is not used: {reason}", path.display());
+        return Ok(None);
+    }
+    let projector = match encoders::open(path, model, encoders::threads(args)?) {
+        Ok(projector) => projector,
+        Err(error) if !args.given("mmproj") => {
+            eprintln!("smallm: the encoders next to the model are not used: {error}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if projector.reads(Kind::Image) {
+        eprintln!("sees the images of chats, through {}", path.display());
+    }
+    if projector.reads(Kind::Sound) {
+        eprintln!("hears sounds at /v1/audio/transcriptions and in chats");
+    }
+    Ok(Some(projector))
+}
+
+/// What a speech model speaks with: its vocoder, from `--vocoder` or found
+/// beside it. A speech model without one is served as one that writes text.
+fn speaking(
+    name: &str,
+    args: &Args,
+    model: &Arc<smallm::Model>,
+) -> Result<Option<Speaking>, String> {
+    if !Speech::is_in(model) {
+        return Ok(None);
+    }
+    let vocoder = match open_vocoder(args, &models::resolve(name)?) {
+        Ok(vocoder) => vocoder,
+        Err(error) if !args.given("vocoder") => {
+            eprintln!("smallm: a speech model, without a vocoder: {error}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
+        .map_err(|error| error.to_string())?;
+    eprintln!("a speech model, speaking at /v1/audio/speech");
+    Ok(Some(Speaking {
+        speech,
+        vocoder: Mutex::new(vocoder),
+    }))
 }

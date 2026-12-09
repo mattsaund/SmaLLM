@@ -14,9 +14,15 @@
 // loaded, and the sum with the hidden state as the outputs are stored, along
 // with what the next norm's gains make of it.
 //
+// Without experts, each workgroup row of the grid takes the next `VECTORS`
+// vectors, so that a product with many is one step.
+//
 // For a mixture of experts, the matrix holds the same projection of every
 // expert, and each workgroup row of the grid is one pair of a vector and an
-// expert it chose. The expert's rows start where `ids` says.
+// expert it chose. The expert's rows start where `ids` says. The last
+// projection may instead take a vector in each workgroup row, and add up
+// what its experts put out, each times its weight, as `mix.comp` does: the
+// invocations take the groups of columns of all of its pairs.
 
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint FORMAT = 0;
@@ -31,9 +37,19 @@ const uint MODE = INPUT & 3;
 // the gains in `next` as well. 16: experts, one pair of a vector and an expert
 // per workgroup row of the grid. 32: with experts, the inputs are those of
 // the pairs, not of the vectors. 64: with experts, `scales` has one for each
-// vector, which its pairs share, and not one for each pair.
+// vector, which its pairs share, and not one for each pair. 128: with
+// experts, one vector per workgroup row of the grid, whose pairs are added
+// up times their weights, which follow the ids `cap` words further. 256: with
+// experts, the expert of a pair is its place among its vector's pairs: each
+// head of a vector has a matrix of its own (latent attention). 512: without
+// experts, the grid has more than one workgroup row. Without it, the vectors
+// are the first ones, which the compiler can count on. Found at run time,
+// they made generation 1 to 5 percent slower on an RTX 5060 Ti.
 layout(constant_id = 5) const uint OUTPUT = 0;
 const bool EXPERTS = (OUTPUT & 16) != 0;
+const bool MIXED = (OUTPUT & 128) != 0;
+const bool BY_HEAD = (OUTPUT & 256) != 0;
+const bool CHUNKS = (OUTPUT & 512) != 0;
 // Subgroups of a workgroup.
 layout(constant_id = 6) const uint SUBGROUPS = 1;
 
@@ -87,18 +103,22 @@ void load(uint v, uint g, float scale, out vec4 values[8]) {
     }
 }
 
+// The weight of pair `p`, where the pairs of a vector are added up.
+float mix_weight(uint p) {
+    return uintBitsToFloat(ids.at[floatBitsToUint(cap) + p]);
+}
+
 void main() {
     start_formats();
     uint row0 = gl_WorkGroupID.x * ROWS;
     // With experts: the pair, the vector it reads, and the expert's first row.
+    // Where pairs are added up, each group of columns has its own.
     uint pair = gl_WorkGroupID.y;
-    uint input0 = 0;
+    uint input0 = !EXPERTS && CHUNKS ? gl_WorkGroupID.y * VECTORS : 0;
     uint first = 0;
     uint expert = 0;
-    if (EXPERTS) {
-        expert = ids.at[pair];
-    }
-    if (EXPERTS) {
+    if (EXPERTS && !MIXED) {
+        expert = BY_HEAD ? pair % used : ids.at[pair];
         input0 = (OUTPUT & 32) != 0 ? pair : pair / used;
         first = expert * expert_stride + expert_offset;
     }
@@ -108,17 +128,42 @@ void main() {
     }
     float scale[VECTORS];
     [[unroll]] for (uint v = 0; v < VECTORS; v++) {
-        uint which = EXPERTS ? ((OUTPUT & 64) != 0 ? pair / used : pair) : v;
+        uint which = EXPERTS ? ((OUTPUT & 64) != 0 ? pair / used : pair) : input0 + v;
         scale[v] = (INPUT & 8) != 0 ? scales.at[which] : 1.0;
     }
-    for (uint g = gl_LocalInvocationIndex; g < groups; g += gl_WorkGroupSize.x) {
+    uint items = MIXED ? used * groups : groups;
+    for (uint item = gl_LocalInvocationIndex; item < items; item += gl_WorkGroupSize.x) {
+        // The group of columns, and where pairs are added up, its pair.
+        uint g = item;
+        float weight = 1.0;
+        if (MIXED) {
+            uint j = item / groups;
+            g = item - j * groups;
+            uint p = gl_WorkGroupID.y * used + j;
+            uint expert_of = ids.at[p];
+            first = expert_of * expert_stride + expert_offset;
+            input0 = (OUTPUT & 32) != 0 ? p : gl_WorkGroupID.y;
+            weight = mix_weight(p);
+            if ((INPUT & 8) != 0) {
+                scale[0] = scales.at[(OUTPUT & 64) != 0 ? gl_WorkGroupID.y : p];
+            }
+            // The pair's biases join the sums once, with its first group.
+            if ((OUTPUT & 1) != 0 && g == 0) {
+                uint padded = (rows + 31) / 32 * 32;
+                [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                    if (row0 + r < rows) {
+                        sums[r * VECTORS] += weight * bias.at[expert_of * padded + row0 + r];
+                    }
+                }
+            }
+        }
         [[unroll]] for (uint v = 0; v < VECTORS; v++) {
             vec4 values[8];
             load(input0 + v, g, scale[v], values);
             float sum = total(values);
             [[unroll]] for (uint r = 0; r < ROWS; r++) {
                 uint row = (first + row0 + r) * row_quads;
-                sums[r * VECTORS + v] += group(weights, row, groups, g, values, sum);
+                sums[r * VECTORS + v] += weight * group(weights, row, groups, g, values, sum);
             }
         }
     }
@@ -144,13 +189,13 @@ void main() {
                         result += partial[s * ROWS * VECTORS + i];
                     }
                 }
-                if ((OUTPUT & 1) != 0) {
+                if ((OUTPUT & 1) != 0 && !MIXED) {
                     // Each expert's biases are a row of their own, padded to
                     // whole groups of 32.
                     uint padded = (rows + 31) / 32 * 32;
                     result += bias.at[expert * padded + row0 + r];
                 }
-                uint at = (EXPERTS ? pair : v) * y_stride + row0 + r;
+                uint at = (EXPERTS ? pair : input0 + v) * y_stride + row0 + r;
                 if ((OUTPUT & 2) != 0) {
                     result = y.at[at] + factor * result;
                 }

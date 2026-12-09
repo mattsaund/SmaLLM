@@ -11,7 +11,9 @@
 //! early leaves an empty context.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
+use super::media::{Layout, Media, Span, is_media};
 use super::session::{NO_TOKEN, Session};
 use crate::error::{Error, Result};
 
@@ -20,6 +22,10 @@ const MAGIC: &[u8; 8] = b"smallm\x00\x01";
 
 /// What it ends with.
 const END: u32 = 0x5d5d_5d5d;
+
+/// What comes before the media of a context that holds some, in the place
+/// of the end. A file without media ends as files did before there was any.
+const MEDIA: u32 = 0x6d65_6469;
 
 /// The longest note kept with a context.
 const MAX_NOTE: u64 = 64 << 20;
@@ -172,6 +178,14 @@ impl Session {
         writer.u64(self.tokens().len() as u64)?;
         writer.u32s(self.tokens())?;
         self.save_states(&mut writer)?;
+        let media = self.media_spans();
+        if !media.is_empty() {
+            writer.u32(MEDIA)?;
+            writer.u64(media.len() as u64)?;
+            for span in media {
+                save_media(&mut writer, span)?;
+            }
+        }
         writer.u32(END)?;
         Ok(())
     }
@@ -218,21 +232,106 @@ impl Session {
         let mut tokens = vec![0; count as usize];
         reader.u32s(&mut tokens)?;
         let n_vocab = self.model().config().n_vocab;
-        let known = |&token: &u32| (token as usize) < n_vocab || token == NO_TOKEN;
+        let known = |&token: &u32| (token as usize) < n_vocab || is_media(token);
         if !tokens.iter().all(known) {
             return Err(damaged());
         }
         self.reset();
-        let restored =
-            self.restore_states(tokens, &mut reader)
-                .and_then(|()| match reader.u32()? {
-                    END => Ok(()),
-                    _ => Err(damaged()),
-                });
-        if let Err(error) = restored {
-            self.reset();
-            return Err(error);
+        let restored = self
+            .restore_states(tokens.clone(), &mut reader)
+            .and_then(|()| match reader.u32()? {
+                END => Ok(Vec::new()),
+                MEDIA => {
+                    let media = self.restore_media(&tokens, &mut reader)?;
+                    match reader.u32()? {
+                        END => Ok(media),
+                        _ => Err(damaged()),
+                    }
+                }
+                _ => Err(damaged()),
+            });
+        match restored {
+            Ok(media) => self.set_media(media),
+            Err(error) => {
+                self.reset();
+                return Err(error);
+            }
         }
         Ok(note)
     }
+
+    /// Reads the media that [`save`](Self::save) wrote, and checks that it
+    /// stands where `tokens` say. Every other number of embeddings in them
+    /// must be [`NO_TOKEN`].
+    fn restore_media(&self, tokens: &[u32], input: &mut Reader<'_>) -> Result<Vec<Span>> {
+        let config = self.model().config();
+        let grid = config.rope_sections.is_some();
+        let count = input.count(tokens.len())?;
+        let mut spans: Vec<Span> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = input.count(tokens.len())?;
+            let media = read_media(input, config.media_width(), tokens.len())?;
+            let end = start + media.len();
+            let after = spans.last().map_or(0, Span::end);
+            if start < after || end > tokens.len() {
+                return Err(damaged());
+            }
+            if !tokens[start..end].iter().copied().eq(media.tokens()) {
+                return Err(damaged());
+            }
+            spans.push(Span {
+                start,
+                positions: media.positions(grid),
+                media: Arc::new(media),
+            });
+        }
+        let within = |at: usize| spans.iter().any(|span| span.start <= at && at < span.end());
+        let loose = |at: usize| is_media(tokens[at]) && tokens[at] != NO_TOKEN && !within(at);
+        if (0..tokens.len()).any(loose) {
+            return Err(damaged());
+        }
+        Ok(spans)
+    }
+}
+
+/// Writes a piece of media of a context: where it starts, how its rows are
+/// placed, its id and its rows.
+fn save_media(out: &mut Writer<'_>, span: &Span) -> Result<()> {
+    let media = &span.media;
+    out.u64(span.start as u64)?;
+    let (kind, width, height) = match media.layout() {
+        Layout::Line => (0, media.len(), 1),
+        Layout::Grid { width, height } => (1, width, height),
+    };
+    out.u32(kind)?;
+    out.u64(width as u64)?;
+    out.u64(height as u64)?;
+    out.u32(u32::from(media.is_together()))?;
+    out.u64(media.id())?;
+    out.u64(media.width() as u64)?;
+    out.u64(media.len() as u64)?;
+    out.f32s(media.rows())
+}
+
+/// Reads what [`save_media`] wrote after the start, for a model that reads
+/// rows of media `row_width` wide, in a context of `n_ctx` places.
+fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<Media> {
+    let kind = input.u32()?;
+    let width = input.count(n_ctx)?;
+    let height = input.count(n_ctx)?;
+    let together = input.u32()?;
+    let id = input.u64()?;
+    if input.count(row_width)? != row_width || together > 1 {
+        return Err(damaged());
+    }
+    let len = input.count(n_ctx)?;
+    let layout = match kind {
+        0 if height == 1 && width == len => Layout::Line,
+        1 => Layout::Grid { width, height },
+        _ => return Err(damaged()),
+    };
+    let mut rows = vec![0.0; len * row_width];
+    input.f32s(&mut rows)?;
+    let media = Media::new(rows, row_width, layout, id).map_err(|_| damaged())?;
+    Ok(media.together(together == 1))
 }

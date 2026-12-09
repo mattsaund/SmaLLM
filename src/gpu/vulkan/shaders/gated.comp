@@ -10,7 +10,10 @@
 //     Mamba:      out = norm(y * silu(z))      Mamba 2 normalizes groups of channels
 //     delta nets: out = norm(y) * silu(z)      norms of each head, or a sigmoid gate
 //
-// A workgroup makes one row, a group of four elements in each invocation.
+// A workgroup makes one row, a group of four elements in each invocation,
+// one group of the norm after another. Where the groups are small, as the
+// heads of delta nets, a subgroup makes each group instead, so that no group
+// waits for another.
 
 layout(local_size_x = 128) in;
 // 1: the gate comes before the norm, as in Mamba. 2: after it.
@@ -21,6 +24,11 @@ layout(constant_id = 2) const uint NORMED = 1;
 layout(constant_id = 3) const uint SIGMOID = 0;
 // 1: the gates are tiles. 2: the result is tiles.
 layout(constant_id = 4) const uint TILED = 0;
+// The gates are projections of a hidden state whose norm a few rows take
+// apart, still to be multiplied by what that norm scales each row by.
+layout(constant_id = 5) const uint SCALED = 0;
+// A subgroup makes each group, and a workgroup some groups of a row.
+layout(constant_id = 6) const uint BY_SUBGROUP = 0;
 
 const bool TILED_IN = (TILED & 1) != 0;
 const bool TILED_OUT = (TILED & 2) != 0;
@@ -46,6 +54,10 @@ layout(push_constant, scalar) uniform Push {
     // The first row of the scan's output that is wanted.
     uint first_row;
     float eps;
+    uint spare;
+    // What the norm before the block scales each row by, where it is taken
+    // apart.
+    Floats scales;
 };
 
 // The gate of element `c` of row `row`.
@@ -55,6 +67,9 @@ float gate(uint row, uint c) {
         column = z_column + (c / takes_turns) * 2 * takes_turns + c % takes_turns;
     }
     float value = projected(z, TILED_IN, row, column, z_stride);
+    if (SCALED != 0) {
+        value *= scales.at[row];
+    }
     return SIGMOID != 0 ? sigmoid(value) : silu(value);
 }
 
@@ -66,45 +81,68 @@ vec4 gates(uint row, uint i) {
     return values;
 }
 
+// Group `i` of four elements of the result, of row `row` of the scan's
+// output, which is row `out_row` of the result. The norm, if there is one,
+// scales it by `scale`. `in_group` is its place in its group of the norm.
+void make4(uint row, uint out_row, uint quad, uint in_group, float scale) {
+    vec4 value = y.at[row * (width / 4) + quad];
+    if (ORDER == 1) {
+        value *= gates(row, quad);
+    }
+    if (NORMED != 0) {
+        uint at = own_gains != 0 ? quad : in_group;
+        vec4 g = vec4(gain.at[4 * at], gain.at[4 * at + 1], gain.at[4 * at + 2],
+                      gain.at[4 * at + 3]);
+        value *= scale * g;
+    }
+    if (ORDER == 2) {
+        value *= gates(row, quad);
+    }
+    put4(result, TILED_OUT, out_row, quad, out_stride, value);
+}
+
+// The sum of squares that the norm of a group takes, of the four elements
+// of group `quad`.
+float square4(uint row, uint quad) {
+    vec4 value = y.at[row * (width / 4) + quad];
+    if (ORDER == 1) {
+        value *= gates(row, quad);
+    }
+    return dot(value, value);
+}
+
 void main() {
-    uint row = first_row + gl_WorkGroupID.x;
-    uint out_row = gl_WorkGroupID.x;
+    // A workgroup makes a row, one group of the norm after another. With
+    // BY_SUBGROUP, each subgroup makes one group of a row: the workgroup's
+    // invocations, or the subgroup's, share the group's elements.
+    bool alone = BY_SUBGROUP != 0;
+    uint out_row = alone ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint row = first_row + out_row;
+    uint index = alone ? gl_SubgroupInvocationID : gl_LocalInvocationIndex;
+    uint size = alone ? gl_SubgroupSize : gl_WorkGroupSize.x;
+    uint which = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint begin = alone ? which * group : 0;
+    uint end = alone ? min(begin + group, width) : width;
     uint quads = group / 4;
-    for (uint first = 0; first < width; first += group) {
+    for (uint first = begin; first < end; first += group) {
         // What the norm scales the group by.
         float scale = 1.0;
         if (NORMED != 0) {
             float sum = 0.0;
-            for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
-                uint quad = first / 4 + i;
-                vec4 value = y.at[row * (width / 4) + quad];
-                if (ORDER == 1) {
-                    value *= gates(row, quad);
-                }
-                sum += dot(value, value);
+            for (uint i = index; i < quads; i += size) {
+                sum += square4(row, first / 4 + i);
             }
-            scale = inversesqrt(workgroup_add(sum) / float(group) + eps);
+            sum = alone ? subgroupAdd(sum) : workgroup_add(sum);
+            scale = inversesqrt(sum / float(group) + eps);
         }
-        for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
-            uint quad = first / 4 + i;
-            vec4 value = y.at[row * (width / 4) + quad];
-            if (ORDER == 1) {
-                value *= gates(row, quad);
-            }
-            if (NORMED != 0) {
-                uint at = own_gains != 0 ? quad : i;
-                vec4 g = vec4(gain.at[4 * at], gain.at[4 * at + 1], gain.at[4 * at + 2],
-                              gain.at[4 * at + 3]);
-                value *= scale * g;
-            }
-            if (ORDER == 2) {
-                value *= gates(row, quad);
-            }
-            put4(result, TILED_OUT, out_row, quad, out_stride, value);
+        for (uint i = index; i < quads; i += size) {
+            make4(row, out_row, first / 4 + i, i, scale);
         }
     }
     // The padding of the row, which a product reads.
-    for (uint quad = width / 4 + gl_LocalInvocationIndex; quad < out_stride / 4; quad += 128) {
-        put4(result, TILED_OUT, out_row, quad, out_stride, vec4(0.0));
+    if (!alone || which == 0) {
+        for (uint quad = width / 4 + index; quad < out_stride / 4; quad += size) {
+            put4(result, TILED_OUT, out_row, quad, out_stride, vec4(0.0));
+        }
     }
 }

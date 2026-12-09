@@ -205,7 +205,9 @@ fn profile(session: &mut Session, prompt: &[u32], n_gen: usize) -> Result<(), St
     session.set_profiling(true);
     for _ in 0..n_gen {
         let next = argmax(session.logits());
-        session.eval(&[next]).map_err(|error| error.to_string())?;
+        // The greedy pick needs only the best token, as in generation.
+        let evaluated = session.eval_top(&[next], Some(1));
+        evaluated.map_err(|error| error.to_string())?;
     }
     if let Some(profile) = session.profile() {
         print_profile("generation", &profile, n_gen);
@@ -256,7 +258,9 @@ fn measure(session: &mut Session, prompt: &[u32], n_gen: usize) -> Result<Run, S
     let start = Instant::now();
     for _ in 0..n_gen {
         let next = argmax(session.logits());
-        session.eval(&[next]).map_err(|error| error.to_string())?;
+        // The greedy pick needs only the best token, as in generation.
+        let evaluated = session.eval_top(&[next], Some(1));
+        evaluated.map_err(|error| error.to_string())?;
     }
     let generate_time = start.elapsed().as_secs_f64();
     Ok(Run {

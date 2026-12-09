@@ -54,6 +54,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         silu_mul,
         gelu_mul,
         softmax,
+        gemm,
         quantize,
         row_f32,
         row_f16,
@@ -1560,6 +1561,73 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
 unsafe fn softmax(x: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { scalar::softmax_impl(x, n) }
+}
+
+/// See [`Kernels::gemm`]. Each row's sixteen sums stay in two registers
+/// through the whole depth, so six rows take twelve of the sixteen, and
+/// each step loads the panel's two vectors once for all of them.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm(
+    a: *const f32,
+    a_stride: usize,
+    rows: usize,
+    panel: *const f32,
+    depth: usize,
+    c: *mut f32,
+    c_stride: usize,
+    cols: usize,
+) {
+    let at = (a, a_stride, panel, depth, c, c_stride, cols);
+    // SAFETY: forwarded contract, for as many rows as the call has.
+    unsafe {
+        match rows {
+            6 => gemm_rows::<6>(at),
+            5 => gemm_rows::<5>(at),
+            4 => gemm_rows::<4>(at),
+            3 => gemm_rows::<3>(at),
+            2 => gemm_rows::<2>(at),
+            _ => gemm_rows::<1>(at),
+        }
+    }
+}
+
+/// What [`gemm`] hands on: the operands without the number of rows.
+type GemmAt = (*const f32, usize, *const f32, usize, *mut f32, usize, usize);
+
+/// [`gemm`] for `R` rows.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn gemm_rows<const R: usize>((a, a_stride, panel, depth, c, c_stride, cols): GemmAt) {
+    // SAFETY: the caller guarantees `R` rows of `a` and `c` and a panel of
+    // `depth` steps of 16 floats.
+    unsafe {
+        let mut sums = [[_mm256_setzero_ps(); 2]; R];
+        for k in 0..depth {
+            let step = panel.add(k * 16);
+            let (low, high) = (_mm256_loadu_ps(step), _mm256_loadu_ps(step.add(8)));
+            for (i, sums) in sums.iter_mut().enumerate() {
+                let x = _mm256_broadcast_ss(&*a.add(i * a_stride + k));
+                sums[0] = _mm256_fmadd_ps(x, low, sums[0]);
+                sums[1] = _mm256_fmadd_ps(x, high, sums[1]);
+            }
+        }
+        for (i, sums) in sums.iter().enumerate() {
+            let out = c.add(i * c_stride);
+            if cols == 16 {
+                _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), sums[0]));
+                let high = out.add(8);
+                _mm256_storeu_ps(high, _mm256_add_ps(_mm256_loadu_ps(high), sums[1]));
+                continue;
+            }
+            let mut lanes = [0.0f32; 16];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), sums[0]);
+            _mm256_storeu_ps(lanes.as_mut_ptr().add(8), sums[1]);
+            for (j, lane) in lanes.iter().enumerate().take(cols) {
+                *out.add(j) += lane;
+            }
+        }
+    }
 }
 
 /// See [`Kernels::quantize`]. The results equal the portable version's to

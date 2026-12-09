@@ -7,13 +7,24 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::audio::wav::{self, Encoding, Sound};
 use crate::chat::{Format, Message, Role, Thinking, ToolCall};
 use crate::error::{Error, Result as EngineResult};
 use crate::generate::{self, Options, Overflow, ToolUse};
 use crate::grammar::Grammar;
 use crate::json::Json;
+use crate::media::{Attachment, Kind as MediaKind};
+use crate::model::Prompt;
 use crate::sampler::Step;
 use crate::{Model, SamplerConfig};
+
+/// What stands for media in the text of a message, where an `input_audio`
+/// or `image_url` part was, until its rows are made. It is llama.cpp's
+/// marker of media, and the command line's too.
+pub const MEDIA_MARK: &str = "<__media__>";
+
+/// The largest image a request may hold, decoded: 64 MiB.
+const MAX_IMAGE: usize = 64 << 20;
 
 /// Tokens kept free for the answer when a long chat is trimmed to fit.
 const ANSWER_RESERVE: usize = 256;
@@ -99,6 +110,17 @@ pub struct Job {
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
+    /// The sounds that the messages hold, in order. A [`MEDIA_MARK`] stands
+    /// for each in the text.
+    pub sounds: Vec<Sound>,
+    /// The files of the images that the messages hold, in order, a
+    /// [`MEDIA_MARK`] for each as well.
+    pub images: Vec<Vec<u8>>,
+    /// What each [`MEDIA_MARK`] of the messages stands for, in order: the
+    /// next image or the next sound.
+    pub marks: Vec<MediaKind>,
+    /// The prompt with the rows of that media in it, once they are made.
+    pub media: Option<Prompt>,
 }
 
 impl Job {
@@ -155,6 +177,16 @@ impl Job {
         let tokenizer = model.tokenizer();
         self.options.overflow = overflow;
         self.options.keep = keep;
+        if !self.sounds.is_empty() {
+            return Err(Error::unsupported(
+                "sounds here: they need the encoders of a model that hears",
+            ));
+        }
+        if !self.images.is_empty() {
+            return Err(Error::unsupported(
+                "images here: they need the encoders of a model that sees",
+            ));
+        }
         let format = match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
             Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
@@ -179,6 +211,68 @@ impl Job {
             tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
         }
         Ok(tokens)
+    }
+
+    /// Like [`prompt`](Self::prompt), for a chat whose messages hold the
+    /// sounds and images of `attachments`, one for each [`MEDIA_MARK`], in
+    /// order.
+    pub fn prompt_with(
+        &mut self,
+        model: &Model,
+        format: Option<&Format>,
+        n_ctx: usize,
+        overflow: Overflow,
+        keep: Option<usize>,
+        attachments: &[Attachment],
+    ) -> EngineResult<Prompt> {
+        let tokenizer = model.tokenizer();
+        self.options.overflow = overflow;
+        self.options.keep = keep;
+        let Input::Chat(messages) = &mut self.input else {
+            return Err(Error::unsupported("media in a plain completion"));
+        };
+        let mut markers = attachments.iter().map(Attachment::marker);
+        for message in messages.iter_mut() {
+            while let Some(at) = message.content.find(MEDIA_MARK) {
+                let marker = markers
+                    .next()
+                    .ok_or_else(|| Error::invalid("too little media for its places"))?;
+                message
+                    .content
+                    .replace_range(at..at + MEDIA_MARK.len(), marker);
+            }
+        }
+        if markers.next().is_some() {
+            return Err(Error::invalid("more media than places for it"));
+        }
+        let format = format.ok_or_else(|| Error::unsupported("chats with this model"))?;
+        let format = self.format(format.clone());
+        let Input::Chat(messages) = &self.input else {
+            unreachable!("plain completions are refused above")
+        };
+        let (mut prompt, _) = generate::chat_prompt_fitting(
+            tokenizer,
+            &format,
+            messages,
+            attachments,
+            n_ctx,
+            ANSWER_RESERVE,
+            overflow,
+        )?;
+        if keep.is_none() {
+            let opening = generate::opening_places(
+                tokenizer,
+                &format,
+                messages,
+                attachments,
+                prompt.tokens(),
+            );
+            self.options.keep = Some(opening);
+        }
+        if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
+            prompt.push_tokens(&tokenizer.encode_parts(&[(&tools.begun, true)], false));
+        }
+        Ok(prompt)
     }
 
     /// The text of a chat's prompt.
@@ -218,13 +312,17 @@ impl Job {
         defaults: &SamplerConfig,
         seed: Option<u64>,
     ) -> Result<Job, String> {
+        let mut media = Gathered::default();
         let input = match kind {
             Kind::Chat => {
                 let list = body
                     .get("messages")
                     .and_then(Json::as_array)
                     .ok_or("'messages' must be an array")?;
-                let messages = list.iter().map(message).collect::<Result<Vec<_>, _>>()?;
+                let mut messages = Vec::with_capacity(list.len());
+                for item in list {
+                    messages.push(message(item, &mut media)?);
+                }
                 if messages.is_empty() {
                     return Err("'messages' is empty".to_string());
                 }
@@ -372,6 +470,10 @@ impl Job {
             parallel_calls: body.get("parallel_tool_calls") != Some(&Json::Bool(false)),
             stream: flag("stream"),
             include_usage,
+            sounds: media.sounds,
+            images: media.images,
+            marks: media.marks,
+            media: None,
         })
     }
 }
@@ -500,8 +602,110 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
     Ok(level.or(enable.map(|_| Thinking::On)))
 }
 
-/// Reads one chat message. Content is a string, or a list of text parts.
-fn message(json: &Json) -> Result<Message, String> {
+/// The sound of an `input_audio` part: `{"data": base64, "format": "wav"}`,
+/// or with `"format": "pcm16"` 16-bit samples of one channel at 24 kHz, as
+/// OpenAI's realtime API sends them.
+fn sound(part: &Json) -> Result<Sound, String> {
+    let audio = part.get("input_audio");
+    let field = |name: &str| {
+        audio
+            .and_then(|audio| audio.get(name))
+            .and_then(Json::as_str)
+    };
+    let data = field("data").ok_or("an 'input_audio' part has no 'data'")?;
+    let bytes = from_base64(data).ok_or("the 'data' of a sound is not base64")?;
+    let sound = match field("format").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("wav") => wav::read(&bytes),
+        Some("pcm16") => wav::read_raw(&bytes, Encoding::I16, wav::RAW_RATE, 1),
+        Some(other) => {
+            return Err(format!(
+                "sounds are WAV files or pcm16 samples, not {other}"
+            ));
+        }
+    };
+    sound.map_err(|error| error.to_string())
+}
+
+/// The file of an `image_url` part: a data URL, `{"url": "data:image/...;
+/// base64,..."}` or the URL alone, or bare base64 as llama.cpp's server
+/// takes it. Images on the web or on the disk are not fetched, so a
+/// request cannot make the server read what it should not.
+fn image(part: &Json) -> Result<Vec<u8>, String> {
+    let url = match part.get("image_url") {
+        Some(Json::String(url)) => url.as_str(),
+        Some(image) => image.get("url").and_then(Json::as_str).unwrap_or_default(),
+        None => "",
+    };
+    if url.is_empty() {
+        return Err("an 'image_url' part has no 'url'".to_string());
+    }
+    match url.split_once(':') {
+        Some(("data", rest)) => {
+            let kind = rest.split_once(',').map_or(rest, |(kind, _)| kind);
+            if !kind.starts_with("image/") || !kind.ends_with(";base64") {
+                return Err("an image's data URL is 'data:image/...;base64,...'".to_string());
+            }
+        }
+        Some((scheme, _)) if scheme.chars().all(|c| c.is_ascii_alphabetic()) => {
+            return Err(format!(
+                "images are not fetched from {scheme} URLs: send the image itself, as a \
+                 data URL"
+            ));
+        }
+        _ => {}
+    }
+    let bytes = from_base64(url).ok_or("an image's data is not base64")?;
+    match bytes.len() {
+        0 => Err("an image's data is empty".to_string()),
+        len if len > MAX_IMAGE => Err("an image is larger than 64 MiB".to_string()),
+        _ => Ok(bytes),
+    }
+}
+
+/// Decodes base64, with or without padding, as a data URL may hold it after
+/// its comma. Spaces and line ends are skipped.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let text = match text.strip_prefix("data:") {
+        Some(url) => url.split_once(',')?.1,
+        None => text,
+    };
+    let value = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count) = (0u32, 0);
+    for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        if byte == b'=' {
+            break;
+        }
+        bits = (bits << 6) | value(byte)? as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The media of the messages of a request, as [`message`] reads it.
+#[derive(Default)]
+struct Gathered {
+    sounds: Vec<Sound>,
+    images: Vec<Vec<u8>>,
+    marks: Vec<MediaKind>,
+}
+
+/// Reads one chat message. Content is a string, or a list of text parts,
+/// `input_audio` parts and `image_url` parts. The sounds and the files of
+/// the images go to `media`, and a [`MEDIA_MARK`] in the text stands for
+/// each.
+fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
     let role = json
         .get("role")
         .and_then(Json::as_str)
@@ -515,6 +719,16 @@ fn message(json: &Json) -> Result<Message, String> {
                 match part.get("type").and_then(Json::as_str) {
                     Some("text") => {
                         text.push_str(part.get("text").and_then(Json::as_str).unwrap_or_default())
+                    }
+                    Some("input_audio") => {
+                        media.sounds.push(sound(part)?);
+                        media.marks.push(MediaKind::Sound);
+                        text.push_str(MEDIA_MARK);
+                    }
+                    Some("image_url") => {
+                        media.images.push(image(part)?);
+                        media.marks.push(MediaKind::Image);
+                        text.push_str(MEDIA_MARK);
                     }
                     other => {
                         return Err(format!(
@@ -839,5 +1053,133 @@ mod tests {
         );
         assert!(job(r#"{"prompt":7}"#, Kind::Text).is_err());
         assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
+    }
+
+    /// Bytes in base64, with padding.
+    fn base64(bytes: &[u8]) -> String {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for group in bytes.chunks(3) {
+            let mut word = [0u8; 3];
+            word[..group.len()].copy_from_slice(group);
+            let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+            for index in 0..4 {
+                let six = (bits >> (18 - 6 * index)) & 63;
+                let padding = index > group.len();
+                out.push(if padding {
+                    '='
+                } else {
+                    alphabet[six as usize] as char
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sounds_are_read_from_messages() {
+        let wav = base64(&crate::audio::wav::write(&[0.5, -0.5], 16_000));
+        let pcm = base64(&crate::audio::wav::pcm16(&[0.25, 0.0, -0.25]));
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[
+            {{"type":"text","text":"What is it? "}},
+            {{"type":"input_audio","input_audio":{{"data":"{wav}","format":"wav"}}}},
+            {{"type":"input_audio","input_audio":{{"data":"data:audio/pcm;base64,{pcm}",
+              "format":"PCM16"}}}}]}}]}}"#
+        );
+        let job = job(&body, Kind::Chat).unwrap();
+        let sounds: Vec<(u32, usize)> = job
+            .sounds
+            .iter()
+            .map(|sound| (sound.rate, sound.samples.len()))
+            .collect();
+        assert_eq!(sounds, [(16_000, 2), (24_000, 3)]);
+        let Input::Chat(messages) = &job.input else {
+            panic!("a chat")
+        };
+        assert_eq!(messages[0].content, "What is it? <__media__><__media__>");
+        for bad in [
+            format!(r#"{{"type":"input_audio","input_audio":{{"data":"{wav}","format":"mp3"}}}}"#),
+            r#"{"type":"input_audio","input_audio":{"data":"UklGRg=="}}"#.to_string(),
+            r#"{"type":"input_audio","input_audio":{"data":"*$%"}}"#.to_string(),
+            r#"{"type":"input_audio"}"#.to_string(),
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":[{bad}]}}]}}"#);
+            assert!(super::tests::job(&body, Kind::Chat).is_err(), "{bad}");
+        }
+        // Base64 with and without padding, and with line ends.
+        assert_eq!(from_base64("aGk=").unwrap(), b"hi");
+        assert_eq!(from_base64("aGk").unwrap(), b"hi");
+        assert_eq!(from_base64("aG\nk=").unwrap(), b"hi");
+        assert_eq!(from_base64("_-8=").unwrap(), [0xFF, 0xEF]);
+        assert!(from_base64("a?").is_none());
+    }
+
+    #[test]
+    fn images_are_read_from_messages() {
+        let wav = base64(&crate::audio::wav::write(&[0.5, -0.5], 16_000));
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[
+            {{"type":"text","text":"Which? "}},
+            {{"type":"image_url","image_url":{{"url":"data:image/png;base64,iVBORw=="}}}},
+            {{"type":"input_audio","input_audio":{{"data":"{wav}"}}}},
+            {{"type":"image_url","image_url":"AAEC"}},
+            {{"type":"text","text":" Say."}}]}}]}}"#
+        );
+        let job = job(&body, Kind::Chat).unwrap();
+        assert_eq!(job.images, [vec![0x89, b'P', b'N', b'G'], vec![0, 1, 2]]);
+        assert_eq!(job.sounds.len(), 1);
+        let (image, sound) = (MediaKind::Image, MediaKind::Sound);
+        assert_eq!(job.marks, [image, sound, image]);
+        let Input::Chat(messages) = &job.input else {
+            panic!("a chat")
+        };
+        let marks = "<__media__>".repeat(3);
+        assert_eq!(messages[0].content, format!("Which? {marks} Say."));
+        // Images are sent, not fetched, and they are base64.
+        for bad in [
+            r#"{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"file:///a.png"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"data:text/plain;base64,AAEC"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"data:image/png,AAEC"}}"#,
+            r#"{"type":"image_url","image_url":{"url":"*$%"}}"#,
+            r#"{"type":"image_url","image_url":{"url":""}}"#,
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":[{bad}]}}]}}"#);
+            assert!(super::tests::job(&body, Kind::Chat).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn media_marks_become_the_markers_of_attachments() {
+        use crate::chat::Template;
+        use crate::media::Piece;
+        use crate::model::{Layout, Media};
+        let tiny = crate::testing::TinyModel::new("llama", crate::tensor::TensorType::F32);
+        let model = Model::from_bytes(tiny.build()).unwrap();
+        let format = Format::built_in(Template::ChatMl, None);
+        let width = model.config().n_embd;
+        let media = Media::new(vec![0.5; 2 * width], width, Layout::Line, 3).unwrap();
+        let attachment = Attachment::new(vec![Piece::Media(Arc::new(media))]);
+        let overflow = Overflow::default();
+        let body = r#"{"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"AAEC"}},
+            {"type":"text","text":"w1 w2"}]}]}"#;
+        let prompt = |attachments: &[Attachment]| {
+            let mut job = job(body, Kind::Chat).unwrap();
+            job.prompt_with(&model, Some(&format), 64, overflow, None, attachments)
+        };
+        let made = prompt(std::slice::from_ref(&attachment)).unwrap();
+        assert_eq!(made.media().len(), 1);
+        assert!(made.is_whole());
+        // A file too many, or too few, is refused.
+        assert!(prompt(&[attachment.clone(), attachment]).is_err());
+        assert!(prompt(&[]).is_err());
+        // Without the encoders, a job with images has no prompt.
+        let mut job = job(body, Kind::Chat).unwrap();
+        assert!(
+            job.prompt(&model, Some(&format), 64, overflow, None)
+                .is_err()
+        );
     }
 }

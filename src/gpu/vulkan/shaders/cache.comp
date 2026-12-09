@@ -71,6 +71,8 @@ void main() {
     if (gl_LocalInvocationIndex < ROW_QUADS) {
         uint quad = gl_LocalInvocationIndex;
         chunk.at[key_at(kv_head, slot, quad)] = packed_key(quad);
-        chunk.at[value_at(kv_head, slot, quad)] = packed_value(quad);
+        if (!has(VALUES_ARE_KEYS)) {
+            chunk.at[value_at(kv_head, slot, quad)] = packed_value(quad);
+        }
     }
 }

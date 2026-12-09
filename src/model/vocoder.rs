@@ -1,6 +1,6 @@
 //! WavTokenizer's decoder, a vocoder: codes of sound in, and a spectrogram
-//! frame for each of them out. What makes a wave of the frames, an inverse
-//! Fourier transform, is not part of it.
+//! frame for each of them out. [`Vocoder::wave`] makes a wave of the frames
+//! with inverse Fourier transforms.
 //!
 //! It has no vocabulary, no cache and no positions, so it is no
 //! [`Model`](super::Model). Every row of `x` is a code:
@@ -18,8 +18,10 @@
 //! `norm` is a group norm, over all rows and the channels of a group. `conv7`
 //! mixes the channels of seven rows, and `around7` each channel on its own.
 
+use std::f64::consts::PI;
 use std::path::Path;
 
+use crate::audio::fft::{Complex, RealFft};
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
 use crate::kernels;
@@ -35,6 +37,10 @@ use super::weights::{Linear, Matrix, matrix, taps_first, vector, whole};
 
 /// The architecture, as named in `general.architecture`.
 const ARCH: &str = "wavtokenizer-dec";
+
+/// Samples a second in the waves of WavTokenizer, which the file does not
+/// say.
+const SAMPLE_RATE: u32 = 24_000;
 
 /// Rows whose surroundings are gathered at once for a convolution.
 const PIECE: usize = 64;
@@ -189,6 +195,21 @@ impl Vocoder {
         self.output.rows
     }
 
+    /// How many codes there are, 0 to one less than this.
+    pub fn codes(&self) -> usize {
+        self.embeddings.rows
+    }
+
+    /// Samples a second of its [`wave`](Self::wave).
+    pub fn sample_rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+
+    /// Samples of the wave for each code: a quarter of a frame's spectrum.
+    pub fn samples_per_code(&self) -> usize {
+        self.width().saturating_sub(2) / 4
+    }
+
     /// The frames of `codes`, row after row.
     pub fn frames(&mut self, codes: &[u32]) -> Result<Vec<f32>> {
         if codes.is_empty() {
@@ -259,6 +280,76 @@ impl Vocoder {
         normalize(&mut x, &self.output_norm);
         Ok(pass.conv(&self.output, d, &x))
     }
+
+    /// The wave of `codes`, at the [`sample_rate`](Self::sample_rate):
+    /// their [`frames`](Self::frames) made into samples, a quarter of a
+    /// frame's spectrum for each code.
+    pub fn wave(&mut self, codes: &[u32]) -> Result<Vec<f32>> {
+        let width = self.width();
+        if width < 6 || (width - 2) % 4 != 0 {
+            return Err(Error::unsupported(format!("waves of frames {width} wide")));
+        }
+        Ok(wave_of(&self.frames(codes)?, width))
+    }
+}
+
+/// What the last part of WavTokenizer makes of its frames. A frame holds the
+/// logs of the magnitudes of a spectrum's `n / 2 + 1` bins and then their
+/// phases. The inverse transform of each spectrum is weighed by a Hann
+/// window, the windows overlap by three quarters, and their sum is divided
+/// by that of the squared windows. What is cut from both ends leaves `n / 4`
+/// samples for each frame.
+///
+/// The inverse transform is llama.cpp's, so that the waves agree with those
+/// of its `tts` tool: it counts the first and the last bin twice as much as
+/// PyTorch's, which WavTokenizer was trained with, and scales the result by
+/// `n / (n + 2)`. Doubling those two bins of PyTorch's transform does both.
+/// The two waves differ by less than a quieter sound would.
+fn wave_of(frames: &[f32], width: usize) -> Vec<f32> {
+    let bins = width / 2;
+    let n = 2 * (bins - 1);
+    let (hop, count) = (n / 4, frames.len() / width);
+    let pad = (n - hop) / 2;
+    let fft = RealFft::new(n);
+    // A periodic Hann window, computed as llama.cpp does.
+    let window: Vec<f32> = (0..n)
+        .map(|i| {
+            let angle = (2.0 * PI * i as f64 / n as f64) as f32;
+            (0.5 * (1.0 - angle.cos() as f64)) as f32
+        })
+        .collect();
+    let scale = n as f32 / (n + 2) as f32;
+    let mut sum = vec![0.0; (count - 1) * hop + n];
+    let mut envelope = vec![0.0; sum.len()];
+    let mut spectrum = vec![Complex::default(); bins];
+    let mut signal = vec![0.0; n];
+    for (index, frame) in frames.chunks_exact(width).enumerate() {
+        let (logs, phases) = frame.split_at(bins);
+        for (bin, (log, phase)) in spectrum.iter_mut().zip(logs.iter().zip(phases)) {
+            // At most 100, as in WavTokenizer. A NaN stays one.
+            let magnitude = log.exp();
+            let magnitude = if magnitude > 100.0 { 100.0 } else { magnitude };
+            *bin = Complex::new(magnitude * phase.cos(), magnitude * phase.sin());
+        }
+        spectrum[0].re *= 2.0;
+        spectrum[bins - 1].re *= 2.0;
+        fft.inverse(&spectrum, &mut signal);
+        let at = index * hop;
+        for ((value, w), (out, envelope)) in signal
+            .iter()
+            .zip(&window)
+            .zip(sum[at..at + n].iter_mut().zip(&mut envelope[at..at + n]))
+        {
+            *out += value * scale * w;
+            *envelope += w * w;
+        }
+    }
+    let kept = pad..sum.len() - pad;
+    sum[kept.clone()]
+        .iter()
+        .zip(&envelope[kept])
+        .map(|(value, envelope)| value / envelope)
+        .collect()
 }
 
 /// `x += other`.
@@ -386,9 +477,11 @@ impl Pass<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::super::plain::{self, Plain, add, dot, gelu, relative_error, softmax};
     use super::super::{Model, Vocoder};
-    use super::ARCH;
+    use super::{ARCH, wave_of};
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
     use crate::tensor::TensorType;
@@ -403,6 +496,11 @@ mod tests {
     /// A small vocoder with convolutions of type `ty`. Its ten channels make
     /// three groups of four, the last of which has two.
     fn build(ty: TensorType) -> Vec<u8> {
+        build_with(ty, WIDTH)
+    }
+
+    /// The same, with frames `width` wide.
+    fn build_with(ty: TensorType, width: usize) -> Vec<u8> {
         let mut rng = Rng(17);
         let mut file = Builder::new();
         file.string("general.architecture", ARCH);
@@ -445,7 +543,7 @@ mod tests {
             map(&format!("convnext.{block}.pw1"), &[D, FF], false);
             map(&format!("convnext.{block}.pw2"), &[FF, D], false);
         }
-        map("output", &[D, WIDTH], false);
+        map("output", &[D, width], false);
         tensor("token_embd.weight", &[FEATURES, CODES], 0.0, false);
         let mut norms = vec!["token_embd_norm".to_string(), "output_norm".to_string()];
         for block in [0, 1, 3, 4] {
@@ -592,12 +690,66 @@ mod tests {
         }
     }
 
+    /// llama.cpp's `embd_to_audio` in double precision: each frame's inverse
+    /// transform as a plain sum over its bins, windowed, and overlapped.
+    fn llama_wave(frames: &[f32], width: usize) -> Vec<f64> {
+        let (n, bins) = (width - 2, width / 2);
+        let (hop, count) = (n / 4, frames.len() / width);
+        let pad = (n - hop) / 2;
+        let hann = |i: usize| 0.5 * (1.0 - (2.0 * PI * i as f64 / n as f64).cos());
+        let mut sum = vec![0.0; (count - 1) * hop + n];
+        let mut envelope = vec![0.0; sum.len()];
+        for (index, frame) in frames.chunks_exact(width).enumerate() {
+            for k in 0..n {
+                let mut value = 0.0;
+                for m in 0..bins {
+                    let magnitude = (frame[m] as f64).exp().min(100.0);
+                    let phase = frame[m + bins] as f64;
+                    let angle = 2.0 * PI * (k * m) as f64 / n as f64;
+                    value += magnitude * (phase + angle).cos();
+                }
+                sum[index * hop + k] += value / bins as f64 * hann(k);
+                envelope[index * hop + k] += hann(k) * hann(k);
+            }
+        }
+        (pad..sum.len() - pad)
+            .map(|i| sum[i] / envelope[i])
+            .collect()
+    }
+
+    #[test]
+    fn waves_are_llama_cpps() {
+        let mut rng = Rng(5);
+        for (width, count) in [(18, 1), (18, 7), (1282, 3)] {
+            let mut frames = Vec::new();
+            for _ in 0..count {
+                // Magnitudes up to and past the limit of 100.
+                frames.extend(rng.floats(width / 2, -4.0, 5.0));
+                frames.extend(rng.floats(width / 2, -3.2, 3.2));
+            }
+            let got = wave_of(&frames, width);
+            assert_eq!(got.len(), count * (width - 2) / 4);
+            let want = llama_wave(&frames, width);
+            let error = relative_error(&got, &want);
+            assert!(error < 1e-5, "{width} {count}: {error}");
+        }
+        // The vocoder makes waves of its frames.
+        let bytes = build_with(TensorType::F32, 18);
+        let mut vocoder = Vocoder::from_gguf(Gguf::from_bytes(bytes).unwrap(), 2).unwrap();
+        assert_eq!(vocoder.samples_per_code(), 4);
+        let codes = [3, 1, 4, 1, 5];
+        let frames = vocoder.frames(&codes).unwrap();
+        assert_eq!(vocoder.wave(&codes).unwrap(), wave_of(&frames, 18));
+    }
+
     #[test]
     fn what_cannot_be_run_is_refused() {
         let open = |bytes| Vocoder::from_gguf(Gguf::from_bytes(bytes).unwrap(), 1);
         let mut vocoder = open(build(TensorType::F32)).unwrap();
         assert!(vocoder.frames(&[]).is_err());
         assert!(vocoder.frames(&[CODES as u32]).is_err());
+        // Frames nine wide are no spectrum it can make a wave of.
+        assert!(vocoder.wave(&[1, 2]).is_err());
         // It is no model, and a model is none.
         let error = Model::from_bytes(build(TensorType::F32)).err().unwrap();
         assert!(error.to_string().contains("vocoder"), "{error}");

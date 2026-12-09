@@ -349,6 +349,50 @@ impl Sampler {
         &self.config
     }
 
+    /// How many of the most likely tokens the next pick depends on, when it
+    /// depends on no others. The logits of the rest may then be negative
+    /// infinity, and a GPU behind a slow bus sends no more of them. `None`
+    /// when a step looks at the whole vocabulary first, or may raise any
+    /// token: a bias, the penalties or DRY.
+    ///
+    /// The greedy pick needs the best token. Llama.cpp's order keeps the
+    /// `top_k` most likely before the steps that weigh the rest, so its
+    /// defaults need 40.
+    pub fn top_needed(&self) -> Option<usize> {
+        let config = &self.config;
+        let takes = |step: Step| config.order.contains(&step);
+        let any_penalty = config.repeat_penalty != 1.0
+            || config.frequency_penalty != 0.0
+            || config.presence_penalty != 0.0;
+        let penalize = any_penalty && config.repeat_last_n > 0 && takes(Step::Penalties);
+        let dry = config.uses_dry() && takes(Step::Dry);
+        if !config.logit_bias.is_empty() || penalize || dry || config.mirostat != 0 {
+            return None;
+        }
+        let greedy =
+            config.temperature <= 0.0 && config.dynatemp_range <= 0.0 && takes(Step::Temperature);
+        if greedy {
+            return Some(1);
+        }
+        for step in &config.order {
+            let weighs_all = match step {
+                Step::TopK if config.top_k > 0 => return Some(config.top_k),
+                Step::TopNSigma => config.top_n_sigma > 0.0,
+                Step::Typical => config.typical_p < 1.0,
+                Step::TopP => config.top_p < 1.0,
+                Step::MinP => config.min_p > 0.0,
+                Step::Xtc => config.xtc_probability > 0.0 && config.xtc_threshold <= 0.5,
+                Step::Temperature => config.dynatemp_range > 0.0,
+                _ => false,
+            };
+            if weighs_all {
+                return None;
+            }
+        }
+        // A draw from the whole vocabulary.
+        None
+    }
+
     /// Picks a token from `logits`. `history` is the context so far, used by
     /// the penalties on recent tokens.
     pub fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
@@ -789,6 +833,96 @@ fn softmax(candidates: &[Candidate], temperature: f32, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_say_how_many_of_the_best_tokens_they_need() {
+        let base = SamplerConfig::default();
+        assert_eq!(Sampler::new(base.clone()).top_needed(), Some(40));
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            ..base.clone()
+        };
+        assert_eq!(Sampler::new(greedy).top_needed(), Some(1));
+        let all = [
+            SamplerConfig {
+                top_k: 0,
+                ..base.clone()
+            },
+            SamplerConfig {
+                repeat_penalty: 1.1,
+                ..base.clone()
+            },
+            SamplerConfig {
+                logit_bias: vec![(3, 1.0)],
+                ..base.clone()
+            },
+            SamplerConfig {
+                mirostat: 2,
+                ..base.clone()
+            },
+            SamplerConfig {
+                top_n_sigma: 1.0,
+                ..base.clone()
+            },
+            SamplerConfig {
+                order: Step::parse_order("top_p;top_k;temperature").unwrap(),
+                ..base.clone()
+            },
+        ];
+        for config in all {
+            assert_eq!(
+                Sampler::new(config.clone()).top_needed(),
+                None,
+                "{config:?}"
+            );
+        }
+    }
+
+    /// Where a sampler needs only the most likely tokens, logits that have
+    /// only theirs pick what all of them pick, seed for seed.
+    #[test]
+    fn the_best_tokens_pick_what_all_pick() {
+        let mut values = Rng::new(17);
+        let logits: Vec<f32> = (0..5000).map(|_| 12.0 * values.next_f32() - 4.0).collect();
+        let mut kept: Vec<usize> = (0..logits.len()).collect();
+        kept.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let mut top = vec![f32::NEG_INFINITY; logits.len()];
+        for &token in &kept[..128] {
+            top[token] = logits[token];
+        }
+        let configs = [
+            SamplerConfig::default(),
+            SamplerConfig {
+                temperature: 0.0,
+                ..SamplerConfig::default()
+            },
+            SamplerConfig {
+                temperature: 1.5,
+                top_k: 100,
+                top_p: 0.5,
+                min_p: 0.0,
+                xtc_probability: 0.5,
+                xtc_threshold: 0.1,
+                dynatemp_range: 0.5,
+                ..SamplerConfig::default()
+            },
+        ];
+        for config in configs {
+            assert!(
+                Sampler::new(config.clone())
+                    .top_needed()
+                    .is_some_and(|k| k <= 128)
+            );
+            for seed in 0..50 {
+                let config = SamplerConfig {
+                    seed,
+                    ..config.clone()
+                };
+                let (mut a, mut b) = (Sampler::new(config.clone()), Sampler::new(config));
+                assert_eq!(a.sample(&logits, &[]), b.sample(&top, &[]), "seed {seed}");
+            }
+        }
+    }
 
     #[test]
     fn steps_run_in_the_order_given() {

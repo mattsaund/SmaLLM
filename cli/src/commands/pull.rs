@@ -1,5 +1,10 @@
 //! `smallm pull`, `list` and `rm`: manage downloaded models.
 //!
+//! A model that sees images has its encoder in a file of its own, an mmproj
+//! file. `pull` fetches it with the model when the repository has one, and
+//! keeps it beside the model as `<model>.mmproj.gguf`, which `list` does not
+//! show as a model and `rm` removes with it.
+//!
 //! Downloads go through `curl`, which every supported system ships. That
 //! keeps a TLS stack and an HTTP client out of this program. curl hands the
 //! bytes over through a pipe, and this program writes them to disk, hashes
@@ -24,7 +29,8 @@ const PREFERRED: [&str; 5] = ["q4_k_m", "q4_0", "q5_k_m", "q8_0", "q6_k"];
 
 pub fn pull_help() -> String {
     "Usage: smallm pull <user/repo>[:quantization]\n       smallm pull <url>\n\n\
-     Downloads a GGUF model from Hugging Face, or from any URL.\n\n\
+     Downloads a GGUF model from Hugging Face, or from any URL. A\n\
+     repository's encoder of images, its mmproj file, comes with the model.\n\n\
      Examples:\n\
      \x20 smallm pull bartowski/SmolLM2-135M-Instruct-GGUF\n\
      \x20 smallm pull Qwen/Qwen2.5-0.5B-Instruct-GGUF:q8_0\n"
@@ -157,6 +163,35 @@ fn choose_file(files: &[(String, u64)], tag: Option<&str>) -> Result<String, Str
             }
         }
     }
+}
+
+/// The encoder of images in a repository's listing, if it has one: its
+/// 8-bit file, which is half the size of 16-bit floats and sees as well,
+/// else 16-bit floats, else the file with the shortest name.
+fn choose_encoder(files: &[(String, u64)]) -> Option<String> {
+    let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+    let encoders: Vec<&String> = files
+        .iter()
+        .map(|(path, _)| path)
+        .filter(|path| models::is_encoder_file(&base(path)))
+        .collect();
+    let with = |tag: &str| {
+        let found = encoders
+            .iter()
+            .filter(|path| path.to_lowercase().contains(tag));
+        found
+            .min_by_key(|path| path.len())
+            .map(|path| path.to_string())
+    };
+    ["q8_0", "f16", "bf16", "f32"]
+        .into_iter()
+        .find_map(with)
+        .or_else(|| {
+            encoders
+                .iter()
+                .min_by_key(|path| path.len())
+                .map(|path| path.to_string())
+        })
 }
 
 /// Runs curl and returns what it printed.
@@ -446,7 +481,9 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let source = parse_source(args.positional(0).ok_or_else(pull_help)?)?;
     let mut screen = Screen::new();
     let base_name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
-    let fetches: Vec<Fetch> = match source {
+    // The encoder of images, fetched after the model and named for it.
+    let mut encoder: Option<Fetch> = None;
+    let mut fetches: Vec<Fetch> = match source {
         Source::Url(url) => {
             let end = url.find(['?', '#']).unwrap_or(url.len());
             let (path, rest) = url.split_at(end);
@@ -477,6 +514,15 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
                 .map(|file| (file.path.clone(), file.size))
                 .collect();
             let path = choose_file(&listing, tag.as_deref())?;
+            if let Some(path) = choose_encoder(&listing) {
+                let file = files.iter().find(|file| file.path == path);
+                encoder = Some(Fetch {
+                    url: format!("https://huggingface.co/{repo}/resolve/main/{path}"),
+                    name: path.clone(),
+                    size: file.map_or(0, |file| file.size),
+                    sha256: file.and_then(|file| file.sha256.clone()),
+                });
+            }
             let mut fetches = Vec::new();
             for path in model_files(&path) {
                 let file = files
@@ -519,6 +565,19 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
         Some(part) => part.name.to_string(),
         None => fetches[0].name.trim_end_matches(".gguf").to_string(),
     };
+    let encoder_file = models::encoders_beside(&first);
+    if let Some(mut fetch) = encoder.take() {
+        screen.log(
+            "Choosing",
+            &format!("{} as the encoder of images", fetch.name),
+        );
+        fetch.name = encoder_file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into();
+        fetches.push(fetch);
+    }
     let mut fetched = false;
     for fetch in &fetches {
         let dest = dir.join(&fetch.name);
@@ -564,6 +623,15 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
                 "Warning",
                 &format!("this version of smallm cannot run it yet: {error}"),
             ),
+        }
+        if encoder_file.is_file() {
+            match smallm::media::Projector::open(&encoder_file) {
+                Ok(_) => screen.log("Checked", "its encoder of images"),
+                Err(error) => screen.warn(
+                    "Warning",
+                    &format!("this version of smallm cannot read images with it yet: {error}"),
+                ),
+            }
         }
         screen.log("Saved", &first.display().to_string());
     }
@@ -624,7 +692,12 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .ok_or("which model? Usage: smallm rm <model>")?;
     // Only downloaded models are removed, never an arbitrary path.
     let path = models::resolve_in(&models::models_dir(), name)?;
-    let files = models::files(&path);
+    let mut files = models::files(&path);
+    // Its encoder of images goes with it.
+    let encoders = models::encoders_beside(&path);
+    if encoders.is_file() {
+        files.push(encoders);
+    }
     // Ask first, as uninstall does. Without a terminal to ask on, only
     // --yes deletes.
     if !args.has("yes") {
@@ -733,6 +806,26 @@ mod tests {
         );
         assert!(choose_file(&files(&["a-f16.gguf", "b-bf16.gguf"]), None).is_err());
         assert!(choose_file(&files(&["README.md"]), None).is_err());
+    }
+
+    #[test]
+    fn the_encoder_of_images_comes_with_the_model() {
+        let listing = files(&[
+            "m-Q4_K_M.gguf",
+            "mmproj-m-f16.gguf",
+            "mmproj-m-Q8_0.gguf",
+            "extra/mmproj-m-bf16.gguf",
+        ]);
+        assert_eq!(choose_encoder(&listing).unwrap(), "mmproj-m-Q8_0.gguf");
+        assert_eq!(
+            choose_encoder(&files(&["m.gguf", "mmproj-model-f16.gguf"])).unwrap(),
+            "mmproj-model-f16.gguf"
+        );
+        assert_eq!(
+            choose_encoder(&files(&["m.gguf", "MMPROJ-x.gguf"])).unwrap(),
+            "MMPROJ-x.gguf"
+        );
+        assert!(choose_encoder(&files(&["m-Q4_K_M.gguf", "README.md"])).is_none());
     }
 
     #[test]

@@ -7,12 +7,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::Model;
+use super::config::{LayerSpec, Mixer};
 use super::context::Context;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
-use super::forward::{Each, LOGIT_ROWS, Part, Start as RowStart, Want, Worker};
+use super::forward::{Each, LOGIT_ROWS, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::matmul::TILE_BATCH;
+use super::media::{Media, Prompt, Span, is_media};
 use super::profile::Profile;
 use super::shared::{Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
@@ -25,7 +27,8 @@ use crate::kernels::Kernels;
 const DEFAULT_CONTEXT: usize = 4096;
 
 /// What [`Session::tokens`] has at positions that embeddings took. No
-/// vocabulary has it.
+/// vocabulary has it. Rows of media have numbers of their own, which are
+/// not this one (see [`Media::tokens`]).
 pub const NO_TOKEN: u32 = u32::MAX;
 
 /// What a model reads.
@@ -51,11 +54,15 @@ impl Input<'_> {
     }
 }
 
-/// As many of `tokens` as can be read again: those before the first that
-/// embeddings took the place of.
-fn readable(tokens: &[u32]) -> &[u32] {
-    let end = tokens.iter().position(|&token| token == NO_TOKEN);
-    &tokens[..end.unwrap_or(tokens.len())]
+/// As much of `prompt` as can be read again: what comes before the first
+/// row of embeddings that are not media the context kept.
+fn readable(prompt: Prompt) -> Prompt {
+    let tokens = prompt.tokens();
+    let lost = (0..tokens.len()).find(|&at| is_media(tokens[at]) && prompt.media_at(at).is_none());
+    match lost {
+        Some(end) => prompt.slice(0..end),
+        None => prompt,
+    }
 }
 
 /// Options for a [`Session`].
@@ -108,6 +115,9 @@ pub struct Session {
     /// Logits of several tokens, for [`eval_rows`](Self::eval_rows). Empty
     /// until it is used.
     logit_rows: Vec<f32>,
+    /// Whether the evaluation that runs needs only the logits of the most
+    /// likely tokens ([`eval_top`](Self::eval_top)).
+    top: bool,
     /// A small model that guesses this one's next tokens.
     drafter: Option<Box<Drafter>>,
 }
@@ -117,20 +127,34 @@ pub struct Session {
 pub struct Start {
     tokens: Vec<u32>,
     kv: KvCache,
+    /// The media among the tokens.
+    media: Vec<Span>,
     /// What runs the sessions it is good for.
     shared: Arc<Shared>,
 }
 
 impl Start {
-    /// The tokens it holds.
+    /// The tokens it holds, with the numbers of media rows in their places.
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
 
-    /// Lets go of every token from position `len` on.
+    /// Lets go of every token from position `len` on, or from the start of
+    /// the media that `len` falls in.
     pub fn truncate(&mut self, len: usize) {
+        let len = self.floor(len);
         self.kv.truncate(len);
         self.tokens.truncate(len);
+        self.media.retain(|span| span.end() <= len);
+    }
+
+    /// `len`, or the start of the media whose rows it falls among.
+    fn floor(&self, len: usize) -> usize {
+        let inside = self
+            .media
+            .iter()
+            .find(|span| span.start < len && len < span.end());
+        inside.map_or(len, |span| span.start)
     }
 }
 
@@ -141,12 +165,16 @@ impl Session {
     /// keys and values, or that attends over a window.
     pub fn start(&self) -> Option<Start> {
         let len = self.tokens().len() / CHUNK_POSITIONS * CHUNK_POSITIONS;
+        let len = self.context().floor(len);
         if len == 0 {
             return None;
         }
+        let media = self.context().media.iter();
+        let media = media.filter(|span| span.end() <= len);
         Some(Start {
             tokens: self.tokens()[..len].to_vec(),
             kv: self.context().start(self.model.config(), len)?,
+            media: media.cloned().collect(),
             shared: Arc::clone(&self.shared),
         })
     }
@@ -156,7 +184,7 @@ impl Session {
     /// with nothing changed, when the start is not a sibling's. The logits
     /// are stale until the next [`eval`](Self::eval).
     pub fn go_on_from(&mut self, start: &Start, len: usize) -> bool {
-        let len = len.min(start.tokens.len());
+        let len = start.floor(len.min(start.tokens.len()));
         // A draft model that reads hidden states would miss those of it.
         let follows = self.drafter.as_ref().is_some_and(|d| d.reads_all());
         if !Arc::ptr_eq(&self.shared, &start.shared) || len == 0 || follows {
@@ -165,7 +193,8 @@ impl Session {
         let Some(kv) = start.kv.start(len) else {
             return false;
         };
-        self.context_mut().go_on(&start.tokens[..len], kv);
+        self.context_mut()
+            .go_on(&start.tokens[..len], kv, &start.media);
         true
     }
 
@@ -254,6 +283,7 @@ impl Session {
             config,
             n_ctx,
             logit_rows: Vec::new(),
+            top: false,
             drafter: None,
         }
     }
@@ -384,10 +414,17 @@ impl Session {
         self.n_ctx
     }
 
-    /// The tokens in the context, in order, and [`NO_TOKEN`] for those that
-    /// embeddings took the place of.
+    /// The tokens in the context, in order, the numbers of media rows in
+    /// their places (see [`Media::tokens`]), and [`NO_TOKEN`] for those that
+    /// other embeddings took the place of.
     pub fn tokens(&self) -> &[u32] {
         &self.context().tokens
+    }
+
+    /// The context as a prompt: its tokens, and the media among them.
+    pub fn prompt(&self) -> Prompt {
+        let context = self.context();
+        context.prompt_of(0..context.tokens.len())
     }
 
     /// Number of threads the session generates with.
@@ -405,6 +442,14 @@ impl Session {
     pub fn places(&self) -> Vec<(String, Range<usize>)> {
         let worker = self.shared.worker();
         worker.devices().map_or(Vec::new(), Devices::places)
+    }
+
+    /// Whether rows of floats may take the place of the embeddings of some
+    /// tokens where the layers run: always on the CPU, and on GPUs whose
+    /// backend has what that takes.
+    fn takes_rows(&self) -> bool {
+        let worker = self.shared.worker();
+        worker.devices().is_none_or(Devices::takes_rows)
     }
 
     /// Bytes of device memory that the model takes there, and that this
@@ -470,18 +515,30 @@ impl Session {
     }
 
     /// Removes every token from position `len` on. The logits are stale
-    /// until the next [`eval`](Self::eval).
+    /// until the next [`eval`](Self::eval). Media is not taken apart: where
+    /// `len` falls among its rows, all of them go.
     ///
     /// A model with convolution or recurrent blocks may have to read tokens
     /// before `len` again to rebuild their state (see `conv.rs` and
     /// `recurrent.rs`). So may one that attends over a window, when what
     /// the window at `len` needs was freed (see
-    /// [`start_answer`](Self::start_answer)). Embeddings cannot be read
-    /// again, so the context then ends before the first of them.
+    /// [`start_answer`](Self::start_answer)). Media is read again from the
+    /// rows the context keeps of it. Other embeddings cannot be read again,
+    /// so the context then ends before the first of them.
     pub fn truncate(&mut self, len: usize) {
+        let len = self.context().floor(len);
         if len < self.tokens().len() {
             let again = self.context_mut().truncate(len);
-            self.run(readable(&again), Goal::State);
+            self.read_again(again);
+        }
+    }
+
+    /// Reads what a cut-back or a shift left to be read again, as far as it
+    /// can be.
+    fn read_again(&mut self, again: Prompt) {
+        let again = readable(again);
+        if !again.is_empty() {
+            self.run_prompt(&again, 0, Goal::State);
         }
     }
 
@@ -503,7 +560,7 @@ impl Session {
         let before = self.tokens().len();
         if let Some(rest) = self.shift_context(keep, discard) {
             self.clear();
-            self.run(readable(&rest), Goal::State);
+            self.read_again(rest);
         } else if let Some(drafter) = &mut self.drafter {
             let len = self.context.as_ref().expect(HERE).tokens.len();
             drafter.shift(keep, before - len);
@@ -512,7 +569,7 @@ impl Session {
 
     /// The same without reading anything again. Returns the tokens that have
     /// to be, when the context cannot be moved.
-    pub(super) fn shift_context(&mut self, keep: usize, discard: usize) -> Option<Vec<u32>> {
+    pub(super) fn shift_context(&mut self, keep: usize, discard: usize) -> Option<Prompt> {
         let worker = self.shared.worker();
         let context = self.context.as_mut().expect(HERE);
         context.shift(&self.model, worker.rope(), keep, discard)
@@ -566,6 +623,16 @@ impl Session {
         self.context().save_states(out)
     }
 
+    /// The media in the context.
+    pub(super) fn media_spans(&self) -> &[Span] {
+        &self.context().media
+    }
+
+    /// Puts back the media of a context that was restored.
+    pub(super) fn set_media(&mut self, media: Vec<Span>) {
+        self.context_mut().media = media;
+    }
+
     /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into
     /// an empty context.
     pub(super) fn restore_states(
@@ -614,7 +681,17 @@ impl Session {
     /// Appends `tokens` to the context and computes the logits for the
     /// token after them.
     pub fn eval(&mut self, tokens: &[u32]) -> Result<()> {
+        self.eval_top(tokens, None)
+    }
+
+    /// Like [`eval`](Self::eval), where only the `top` most likely tokens
+    /// after a single one need their logits, as a sampler's
+    /// [`top_needed`](crate::sampler::Sampler::top_needed) says. A GPU
+    /// behind a slow bus then sends only those, and the others are negative
+    /// infinity. `None` gives all of them.
+    pub fn eval_top(&mut self, tokens: &[u32], top: Option<usize>) -> Result<()> {
         self.check(tokens)?;
+        self.top = top.is_some_and(|top| top <= TOP_TOKENS);
         self.run(tokens, Goal::Last);
         Ok(())
     }
@@ -624,6 +701,164 @@ impl Session {
     /// [take none](super::Model::takes_embeddings).
     pub fn eval_embeddings(&mut self, rows: &[f32]) -> Result<()> {
         self.run_input(Input::Embeddings(rows), Goal::Last)
+    }
+
+    /// Like [`eval`](Self::eval), for a piece of media: its rows go where
+    /// tokens would, placed as it says, and the context keeps it. See
+    /// [`eval_prompt`](Self::eval_prompt).
+    pub fn eval_media(&mut self, media: &Arc<Media>) -> Result<()> {
+        let mut prompt = Prompt::default();
+        prompt.push_media(Arc::clone(media));
+        self.eval_prompt(&prompt, 0)
+    }
+
+    /// Appends places `from..` of `prompt` to the context: its tokens, and
+    /// the rows of its media where they stand. Computes the logits after the
+    /// last of them.
+    ///
+    /// The rows of an image take rotary positions by their line and column
+    /// in a model that rotates that way (M-RoPE), and an image takes as many
+    /// positions there as its longer side. The rows of media that attend to
+    /// each other both ways (Gemma 3's images) are read in one batch, for
+    /// which the buffers grow if they have to. On a GPU, whose buffers do not
+    /// grow, they have to fit into a batch. Media cannot run with a draft
+    /// model, nor on Metal's GPUs yet.
+    pub fn eval_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
+        if from >= prompt.len() {
+            return Err(Error::invalid("nothing to evaluate"));
+        }
+        if prompt.floor(from) != from {
+            return Err(Error::invalid(
+                "a prompt is read from the start of its media",
+            ));
+        }
+        if !prompt.is_whole() {
+            return Err(Error::invalid(
+                "the prompt has numbers of media without the media",
+            ));
+        }
+        if self.model.is_draft() {
+            return Err(Error::invalid("a draft model reads no tokens by itself"));
+        }
+        let n_vocab = self.model.config().n_vocab;
+        let tokens = &prompt.tokens()[from..];
+        let outside = |&&token: &&u32| !is_media(token) && token as usize >= n_vocab;
+        if let Some(&bad) = tokens.iter().find(outside) {
+            return Err(Error::invalid(format!(
+                "token id {bad} is outside the vocabulary of {n_vocab}"
+            )));
+        }
+        let mut media = prompt.media().iter().filter(|placed| placed.start >= from);
+        media.try_for_each(|placed| self.check_media(&placed.media))?;
+        self.check_room(tokens.len())?;
+        let needed = self.tokens().len() + tokens.len();
+        self.context_mut().kv.reserve_devices(needed)?;
+        self.run_prompt(prompt, from, Goal::Last);
+        Ok(())
+    }
+
+    /// Whether this session can read `media`.
+    fn check_media(&self, media: &Media) -> Result<()> {
+        let config = self.model.config();
+        if media.width() != config.media_width() {
+            return Err(Error::invalid(format!(
+                "media of rows of {} floats for a model that reads {}",
+                media.width(),
+                config.media_width()
+            )));
+        }
+        if !self.model.takes_embeddings() || config.t5.is_some() {
+            return Err(Error::unsupported("media as this model's input"));
+        }
+        if !self.takes_rows() {
+            return Err(Error::unsupported("media, with Metal"));
+        }
+        // Rows that see each other are one batch, whose buffers on a GPU were
+        // made for a size.
+        if media.is_together() && media.len() > self.batch && !self.places().is_empty() {
+            return Err(Error::unsupported(
+                "media of more rows than a batch, on a GPU",
+            ));
+        }
+        if self.drafter.is_some() {
+            return Err(Error::unsupported("media with a draft model"));
+        }
+        // Rows that see each other are read in one batch, by attention.
+        let attends = |layer: &LayerSpec| {
+            layer.mixer == Mixer::Attention && layer.mla.is_none() && layer.beside.is_none()
+        };
+        let plain = config.layers.iter().all(attends)
+            && config.inkling.is_none()
+            && config.indexer.is_none()
+            && self.model.weights().altup.is_none();
+        if media.is_together() && !plain {
+            return Err(Error::unsupported(
+                "media that attends both ways, in a model with other blocks than attention",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates places `from..` of `prompt`, which were checked: each run of
+    /// tokens in batches, and each piece of media as its rows. What the goal
+    /// asks for is of the last place. A recurrent state is kept before the
+    /// last row only.
+    fn run_prompt(&mut self, prompt: &Prompt, from: usize, goal: Goal<'_>) {
+        let len = prompt.len();
+        let mut at = from;
+        let mut goal = Some(goal);
+        // A piece that ends the prompt is evaluated for the goal, the others
+        // for the state.
+        let mut goal_at = |end: usize| match end == len {
+            true => goal.take().unwrap_or(Goal::State),
+            false => Goal::State,
+        };
+        for placed in prompt.media().iter().filter(|placed| placed.start >= from) {
+            if at < placed.start {
+                let tokens = &prompt.tokens()[at..placed.start];
+                self.run_batches(tokens, &[], goal_at(placed.start), false);
+            }
+            let end = placed.end();
+            self.run_media(&placed.media, goal_at(end), end == len);
+            at = end;
+        }
+        if at < len {
+            let tokens = &prompt.tokens()[at..];
+            match goal_at(len) {
+                goal @ (Goal::State | Goal::Last) => self.run(tokens, goal),
+                goal => self.run_batches(tokens, &[], goal, true),
+            }
+        }
+    }
+
+    /// Evaluates the rows of `media`, and keeps it in the context. `last`
+    /// says whether it ends what is read, when a recurrent state is kept
+    /// before its last row.
+    fn run_media(&mut self, media: &Arc<Media>, goal: Goal<'_>, last: bool) {
+        let grid = self.model.config().rope_sections.is_some();
+        let context = self.context_mut();
+        let start = context.tokens.len();
+        let first = start - context.lag();
+        context.media.push(Span {
+            start,
+            media: Arc::clone(media),
+            positions: media.positions(grid),
+        });
+        let tokens: Vec<u32> = media.tokens().collect();
+        let axes = match grid {
+            true => media.axes(first),
+            false => Vec::new(),
+        };
+        let place = Place {
+            axes: &axes,
+            together: media.is_together(),
+        };
+        if place.together {
+            // The buffers were checked to be the CPU's, which can grow.
+            let rows = tokens.len();
+            self.shared.alone(self.number, |worker| worker.fit(rows));
+        }
+        self.run_placed(&tokens, media.rows(), goal, last, place);
     }
 
     /// Evaluates `input` and calls `each` with the final hidden state of
@@ -763,12 +998,14 @@ impl Session {
                 if !self.model.takes_embeddings() {
                     return Err(Error::unsupported("embeddings as this model's input"));
                 }
-                if !self.places().is_empty() {
-                    return Err(Error::unsupported("embeddings as input, on a GPU"));
+                if !self.takes_rows() {
+                    return Err(Error::unsupported("embeddings as input, with Metal"));
                 }
                 let count = input.positions(self.model.config().n_embd)?;
                 self.check_room(count)?;
-                self.run_batches(&vec![NO_TOKEN; count], rows, goal);
+                let needed = self.tokens().len() + count;
+                self.context_mut().kv.reserve_devices(needed)?;
+                self.run_batches(&vec![NO_TOKEN; count], rows, goal, true);
             }
         }
         Ok(())
@@ -776,22 +1013,45 @@ impl Session {
 
     /// Evaluates `tokens`.
     fn run(&mut self, tokens: &[u32], goal: Goal<'_>) {
+        let top = std::mem::take(&mut self.top);
         match goal {
-            Goal::Last if tokens.len() == 1 => self.step(tokens, false),
-            Goal::Rows if !tokens.is_empty() => self.step(tokens, true),
-            _ => self.run_batches(tokens, &[], goal),
+            Goal::Last if tokens.len() == 1 => self.step(tokens, false, top),
+            Goal::Rows if !tokens.is_empty() => self.step(tokens, true, false),
+            _ => self.run_batches(tokens, &[], goal, true),
         }
     }
 
     /// Evaluates `tokens` in batches. `embeddings` are the rows that take
-    /// the place of theirs, if any do.
-    fn run_batches(&mut self, tokens: &[u32], embeddings: &[f32], mut goal: Goal<'_>) {
+    /// the place of theirs, if any do. `save` says whether a recurrent state
+    /// is kept before the last of them.
+    fn run_batches(&mut self, tokens: &[u32], embeddings: &[f32], goal: Goal<'_>, save: bool) {
+        let place = Place {
+            axes: &[],
+            together: false,
+        };
+        self.run_placed(tokens, embeddings, goal, save, place);
+    }
+
+    /// [`run_batches`](Self::run_batches) for rows placed as `place` says.
+    /// Rows that attend to each other are one batch.
+    fn run_placed(
+        &mut self,
+        tokens: &[u32],
+        embeddings: &[f32],
+        mut goal: Goal<'_>,
+        save: bool,
+        place: Place<'_>,
+    ) {
         // A recurrent state is saved just before the last token of a
         // prompt, where a later prompt is likely to go back to (see
         // `recurrent.rs`). Single generated tokens are not worth a copy.
         let keeps_state = !self.context().recurrent.is_empty();
-        let held = usize::from(tokens.len() > 1 && keeps_state);
-        let (head, last) = tokens.split_at(tokens.len() - held);
+        let held = tokens.len() > 1 && keeps_state && save && !place.together;
+        let (head, last) = tokens.split_at(tokens.len() - usize::from(held));
+        let size = match place.together {
+            true => tokens.len(),
+            false => self.batch,
+        };
         let mut done = 0;
         while done < tokens.len() {
             if done == head.len() {
@@ -799,14 +1059,19 @@ impl Session {
             }
             let batch = match head.len() - done.min(head.len()) {
                 0 => last,
-                left => &head[done..done + left.min(self.batch)],
+                left => &head[done..done + left.min(size)],
             };
             let final_batch = done + batch.len() == tokens.len();
-            let width = match embeddings.len() {
-                0 => 0,
-                _ => self.model.config().n_embd,
-            };
+            // Rows of media may be wider than the model (Qwen3-VL's
+            // deepstack), other rows are as wide.
+            let width = embeddings.len() / tokens.len();
             let rows = &embeddings[done * width..(done + batch.len()) * width];
+            // Rows with rotary positions of their own have them in the part.
+            let axes = match place.axes {
+                [] => None,
+                axes => Some(Rotary::Axes(&axes[done..done + batch.len()])),
+            };
+            let together = place.together;
             let context = self.context.as_mut().expect(HERE);
             let (logits, end) = (&mut self.logits, tokens.len());
             // Other sessions get their turn between two batches.
@@ -817,13 +1082,14 @@ impl Session {
                 let last = final_batch && matches!(goal, Goal::Last);
                 let mut given = None;
                 if last && worker.computes_more_for(context) {
-                    let part = Part::new(context, batch).with(rows);
+                    let part = placed(context, batch, rows, axes, together);
                     worker.forward(&mut [part], Want::State);
                     given = context.given.take();
                     context.truncate(context.tokens.len() - batch.len());
                 }
                 let mut forward = |want: Want<'_>| {
-                    worker.forward(&mut [Part::new(context, batch).with(rows)], want)
+                    let part = placed(context, batch, rows, axes, together);
+                    worker.forward(&mut [part], want)
                 };
                 match &mut goal {
                     Goal::Last if final_batch => forward(Want::Last(logits)),
@@ -868,7 +1134,7 @@ impl Session {
 
     /// Evaluates a few tokens for the logits after each of them, together
     /// with what the sessions this one shares with evaluate at the time.
-    fn step(&mut self, tokens: &[u32], rows: bool) {
+    fn step(&mut self, tokens: &[u32], rows: bool, top: bool) {
         let n_vocab = self.logits.len();
         // A single token's logits go where they are read from.
         let out = match rows {
@@ -881,6 +1147,7 @@ impl Session {
                 context: self.context.take().expect(HERE),
                 tokens: tokens.to_vec(),
                 out,
+                top,
             },
         );
         self.context = Some(step.context);
@@ -911,6 +1178,29 @@ impl Drop for Session {
 
 /// Why a session's context must be there.
 const HERE: &str = "the context is only away during a step";
+
+/// How the rows of a run are placed: their rotary positions, when they have
+/// their own (M-RoPE), and whether they attend to each other both ways.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    axes: &'a [[u32; 4]],
+    together: bool,
+}
+
+/// The part that a batch of a run makes: `tokens` at the end of `context`,
+/// with `rows` in the place of their embeddings if there are any, and
+/// rotary positions of their own if they have them.
+fn placed<'a>(
+    context: &'a mut Context,
+    tokens: &'a [u32],
+    rows: &'a [f32],
+    axes: Option<Rotary<'a>>,
+    together: bool,
+) -> Part<'a> {
+    let part = Part::new(context, tokens).with(rows);
+    let rotary = axes.unwrap_or(part.rotary());
+    part.placed(rotary, together)
+}
 
 /// What an evaluation is for.
 enum Goal<'e> {

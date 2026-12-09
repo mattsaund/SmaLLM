@@ -12,6 +12,8 @@
 //! | POST   | `/v1/embeddings`       | Embeds texts.                     |
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
 //! | POST   | `/v1/systemone`        | Answers questions about a state.  |
+//! | POST   | `/v1/audio/speech`     | Says a text, see `audio.rs`.      |
+//! | POST   | `/v1/audio/transcriptions` | Writes down a sound, see `audio.rs`. |
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
@@ -19,6 +21,11 @@
 //! contexts, and the others wait. Contexts are kept between
 //! requests, so a chat that grows by one message only pays for the new
 //! message. See `pool.rs`.
+//!
+//! A chat's messages may hold images, as `image_url` parts with data URLs,
+//! when the model has an encoder of images (`--mmproj`). Their rows are
+//! made before the prompt is read, and stand in it as tokens do, so a chat
+//! about an image does not read the image again.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,10 +36,12 @@ use smallm::chat::Format;
 use smallm::decide::Decider;
 use smallm::generate::{self, Choice, Finish, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
-use smallm::model::{Embedder, Pooling, normalize};
+use smallm::media::{Attachment, Kind as MediaKind, Projector};
+use smallm::model::{Embedder, Pooling, Prompt, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
+use super::audio::Speaking;
 use super::http::{self, Client, Request};
 use super::pool::{Pool, Taken};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
@@ -59,6 +68,11 @@ pub struct Server {
     pub embedder: Option<Mutex<Embedder>>,
     /// What runs a decision model.
     decider: Option<Mutex<Decider>>,
+    /// What a speech model speaks with, if it does.
+    pub speaking: Option<Speaking>,
+    /// The encoders that a model sees images and hears sounds through, from
+    /// its mmproj file.
+    pub encoders: Option<Projector>,
     /// The model any of them runs.
     pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
@@ -99,6 +113,8 @@ impl Server {
             pool: Some(pool),
             embedder: None,
             decider: None,
+            speaking: None,
+            encoders: None,
             template,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -128,6 +144,10 @@ impl Server {
             ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
             ("POST", "/v1/systemone") => self.decide(request, out),
+            ("POST", "/v1/audio/speech" | "/audio/speech") => self.speech(request, out),
+            ("POST", "/v1/audio/transcriptions" | "/audio/transcriptions") => {
+                self.transcription(request, out)
+            }
             (
                 _,
                 "/v1/chat/completions"
@@ -148,7 +168,11 @@ impl Server {
                 | "/v1/rerank"
                 | "/rerank"
                 | "/v1/reranking"
-                | "/v1/systemone",
+                | "/v1/systemone"
+                | "/v1/audio/speech"
+                | "/audio/speech"
+                | "/v1/audio/transcriptions"
+                | "/audio/transcriptions",
             ) => send_error(out, 405, "method not allowed"),
             _ => send_error(out, 404, "no such endpoint"),
         }
@@ -179,6 +203,8 @@ impl Server {
             pool: None,
             embedder: None,
             decider: None,
+            speaking: None,
+            encoders: None,
             template: None,
             model_id: String::new(),
             overflow: Overflow::default(),
@@ -460,9 +486,18 @@ impl Server {
         if job.is_chat() && format.is_none() {
             return Err("this model has no chat format. Use /v1/completions.".to_string());
         }
-        let tokens = job
-            .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
-            .map_err(|error| error.to_string())?;
+        let tokens = match job.sounds.is_empty() && job.images.is_empty() {
+            true => job
+                .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
+                .map_err(|error| error.to_string())?,
+            // The rows of sounds and images come from the model's encoders.
+            false => {
+                let prompt = self.prompt_with_media(job, format, pool.n_ctx())?;
+                let tokens = prompt.tokens().to_vec();
+                job.media = Some(prompt);
+                tokens
+            }
+        };
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {
             job.options.max_tokens = LONGEST * pool.n_ctx();
@@ -478,6 +513,54 @@ impl Server {
             return Err("the prompt does not fit in the context window".to_string());
         }
         Ok((pool, tokens))
+    }
+
+    /// The prompt of a chat whose messages hold sounds or images, with the
+    /// rows that the model's encoders make of them in it.
+    fn prompt_with_media(
+        &self,
+        job: &mut Job,
+        format: Option<&Format>,
+        n_ctx: usize,
+    ) -> Result<Prompt, String> {
+        let mut sounds = self.hear(&job.sounds, n_ctx)?.into_iter();
+        let mut images = self.see(&job.images)?.into_iter();
+        // In the order of their marks.
+        let attachments: Vec<Attachment> = job
+            .marks
+            .iter()
+            .filter_map(|kind| match kind {
+                MediaKind::Sound => sounds.next(),
+                MediaKind::Image => images.next(),
+            })
+            .collect();
+        let (overflow, keep) = (self.overflow, self.keep);
+        job.prompt_with(&self.model, format, n_ctx, overflow, keep, &attachments)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The attachments of the image files of a request, made by the
+    /// model's encoder of images.
+    fn see(&self, files: &[Vec<u8>]) -> Result<Vec<Attachment>, String> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let projector = self.encoders.as_ref().filter(|p| p.reads(MediaKind::Image));
+        let projector = projector.ok_or(
+            "this model does not see images. Serve it with its encoder of images, an mmproj \
+             file (--mmproj)",
+        )?;
+        let mut attachments = Vec::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            let number = index + 1;
+            let image = smallm::image::decode(file)
+                .map_err(|error| format!("image {number} could not be read: {error}"))?;
+            let attachment = projector
+                .attach_image(&image)
+                .map_err(|error| format!("image {number}: {error}"))?;
+            attachments.push(attachment);
+        }
+        Ok(attachments)
     }
 
     /// A name for an answer that no other has had.
@@ -587,8 +670,11 @@ impl Server {
         }
 
         // Answers beyond the first go on from what it has read of the
-        // prompt, in contexts that are free, and at the same time.
-        let others = match others(pool, &mut session, &tokens, job.count) {
+        // prompt, in contexts that are free, and at the same time. Those
+        // to a prompt with images follow each other in one context, which
+        // reads the images once.
+        let count = if job.media.is_some() { 1 } else { job.count };
+        let others = match others(pool, &mut session, &tokens, count) {
             Ok(others) => others,
             Err(error) => return send_error(out, 400, &error.to_string()),
         };
@@ -743,7 +829,10 @@ pub(super) fn run(
     on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> smallm::Result<Stats> {
     if !job.prompt_only {
-        return generate::run_tokens_with(session, tokens, options, on_piece);
+        return match &job.media {
+            Some(prompt) => generate::run_prompt_with(session, prompt, options, on_piece),
+            None => generate::run_tokens_with(session, tokens, options, on_piece),
+        };
     }
     Ok(Stats {
         prompt_tokens: tokens.len(),

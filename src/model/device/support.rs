@@ -1,23 +1,40 @@
 //! What of a model a GPU can run.
 //!
 //! The lists below name every setting there is, so that a new one does not
-//! compile until someone decides whether the GPU knows it. Vulkan and Metal
-//! have the same shaders, so the answer is the same for both.
+//! compile until someone decides whether the GPU knows it. Vulkan's shaders
+//! know everything that is let through. Another backend may not have some
+//! of them yet, which it says through [`Backend::has`]: then the layers that
+//! need them run on the CPU, as they did before Vulkan had them.
+//!
+//! [`Backend::has`]: crate::gpu::Backend::has
 
 use super::mixers::{MOST_CHANNEL_STATE, MOST_STATE, MOST_TAPS, MOST_WIDTH};
+use crate::gpu::Feature;
 use crate::model::config::{
-    Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Routing, Scored, Ssm,
+    Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Mla, Routing, Scored, Ssm,
 };
 use crate::model::head_norm::HeadNorm;
 use crate::model::weights::{
     AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, Experts, Extras, FeedForward,
-    Layer, LightningWeights, MambaWeights, MixerWeights, Weights,
+    Layer, LightningWeights, MambaWeights, MixerWeights, MlaWeights, Weights,
 };
 
 /// The most experts a layer may have on a GPU, and the most that a row may
 /// go through: what the shaders that choose and sort them hold.
 const MOST_EXPERTS: usize = 1024;
 const MOST_USED: usize = 16;
+
+/// The most groups that experts are chosen from (`choose.comp`).
+const MOST_GROUPS: usize = 64;
+
+/// The widest heads of attention, and the widest rows of latent attention's
+/// cache, which its only head reads.
+const MOST_HEAD_DIM: usize = 512;
+const MOST_LATENT_WIDTH: usize = 576;
+
+/// What is said of a layer that needs a [`Feature`] that the devices lack.
+/// Metal is the only backend that lacks any.
+const NOT_YET: &str = "this kind of model, with Metal";
 
 /// The first reason that holds.
 fn first(reasons: &[(bool, &'static str)]) -> Option<&'static str> {
@@ -58,6 +75,9 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         // halves are blocks without a mixer or without a network.
         halves: _,
         rope_sections: _,
+        rope_interleaved: _,
+        // Rows of media, which are read on the CPU alone.
+        deepstack: _,
         rope_attn_factor: _,
         long_context_after: _,
         yarn: _,
@@ -94,7 +114,8 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         unit_heads,
         conv_kernel: _,
         per_layer_embd: _,
-        alibi,
+        // Each layer says whether its devices know it.
+        alibi: _,
         post_gain_first,
         unit_post_norm,
         norm_groups,
@@ -126,6 +147,8 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         rope_factors: _,
         rope_factors_long: _,
         layers,
+        // Made by the device that runs the first layer, or by the CPU. The
+        // layers that read them say whether the device can.
         per_layer_inputs,
         altup: _,
         embd_norm: _,
@@ -150,7 +173,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         (inner_eps.is_some(), "its norms inside of attention"),
         (*embedding_skips, "embeddings that join every block"),
         (*unit_heads, "norms of what heads put out"),
-        (*alibi != 0.0, "attention by distance"),
         (*post_gain_first, "gains before norms"),
         (*unit_post_norm, "norms without gains after blocks"),
         (*norm_groups > 1, "norms over parts of a row"),
@@ -158,11 +180,18 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         (value_routing.is_some(), "experts for values"),
         (value_embd.is_some(), "embeddings that join values"),
         (
-            *altup || hyper.is_some() || *residual_group > 0,
+            hyper.is_some() || *residual_group > 0,
             "several residual streams",
         ),
+        (
+            *altup && (weights.altup.is_none() || config.n_embd % 32 != 0),
+            "several residual streams of this width",
+        ),
         (*experts_beside, "experts beside the network"),
-        (per_layer_inputs.is_some(), "inputs per layer"),
+        (
+            per_layer_inputs.is_some() && config.per_layer_embd % 32 != 0,
+            "inputs per layer of this width",
+        ),
         (rwkv.is_some(), "RWKV"),
         (inkling.is_some() || metis.is_some(), "its kind of blocks"),
         (
@@ -179,8 +208,14 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
     ])
 }
 
-/// Why a layer cannot run on a GPU, if that is so.
-pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&'static str> {
+/// Why a layer cannot run on a GPU, if that is so. `has` says whether the
+/// devices all have a [`Feature`].
+pub fn layer_lacks(
+    config: &Config,
+    layer: &Layer,
+    spec: &LayerSpec,
+    has: &dyn Fn(Feature) -> bool,
+) -> Option<&'static str> {
     let LayerSpec {
         mixer,
         beside,
@@ -227,7 +262,16 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
     } = layer;
     let recurrent = !matches!(mixer, Mixer::Attention | Mixer::None) || beside.is_some();
     let attends = *mixer == Mixer::Attention;
+    let dense = matches!(ffn, FeedForward::Dense(_));
+    // What only Gemma 4 and Gemma 3n have.
+    let gemma = per_layer.is_some()
+        || output_scale.is_some()
+        || *sparsity != 0.0
+        || config.altup
+        || (attends && mla.is_none() && *head_dim > 256);
     let lacks = first(&[
+        (gemma && !has(Feature::Gemma), NOT_YET),
+        (config.alibi != 0.0 && !has(Feature::Alibi), NOT_YET),
         (
             recurrent && config.parallel,
             "networks beside recurrent blocks",
@@ -241,14 +285,20 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
             "norms after blocks beside attention",
         ),
         (*pool_floats > 0, "blocks that keep more than their mixer"),
-        (attends && *head_dim > 256, "heads this wide"),
         (
-            attends && *value_dim != 0 && value_dim != head_dim,
+            attends && mla.is_none() && *head_dim > MOST_HEAD_DIM,
+            "heads this wide",
+        ),
+        (
+            attends && mla.is_none() && *value_dim != 0 && value_dim != head_dim,
             "values of another width than keys",
         ),
         (!taps.is_empty(), "blocks that read several others"),
-        (*sparsity != 0.0, "sparse gates"),
-        (mla.is_some(), "latent attention"),
+        (
+            *sparsity != 0.0 && !(dense && spec.n_ff % 4 == 0),
+            "sparse gates",
+        ),
+        (mla.is_some() && !has(Feature::Latent), NOT_YET),
         (index.is_some() || block_rows.is_some(), "sparse attention"),
         (
             *attn_scales != [1.0; 2] || *ffn_scales != [1.0; 2],
@@ -256,14 +306,20 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
         ),
         (joins.is_some(), "scales of its halves"),
         (experts_beside.is_some(), "experts beside the network"),
-        (per_layer.is_some(), "inputs per layer"),
-        (output_scale.is_some(), "scales of blocks"),
+        // A block's own input follows its network, and the hidden state is
+        // scaled as that network's output or the input joins it.
+        (
+            per_layer.is_some() && !(attends && dense),
+            "inputs per layer",
+        ),
+        (output_scale.is_some() && !dense, "scales of blocks"),
     ]);
     if lacks.is_some() {
         return lacks;
     }
     let lacks = match (weights, *mixer) {
         (MixerWeights::Attention(w), _) => attention_lacks(config, w, spec),
+        (MixerWeights::Mla(w), _) => latent_lacks(w, spec),
         (MixerWeights::ShortConv(w), _) => conv_lacks(config, w),
         (MixerWeights::Mamba(w), Mixer::Mamba(ssm)) => mamba_lacks(&ssm, w),
         (MixerWeights::Delta(w), Mixer::DeltaNet(shape)) => delta_lacks(&shape, w),
@@ -281,7 +337,7 @@ pub fn layer_lacks(config: &Config, layer: &Layer, spec: &LayerSpec) -> Option<&
     }
     match ffn {
         FeedForward::Dense(dense) => dense_lacks(dense),
-        FeedForward::Experts(experts) => experts_lack(config, experts, spec),
+        FeedForward::Experts(experts) => experts_lack(config, experts, spec, has),
         FeedForward::None => None,
         FeedForward::ChannelMix(_) => Some("RWKV"),
     }
@@ -307,8 +363,14 @@ fn dense_lacks(dense: &Dense) -> Option<&'static str> {
 /// choose experts by a softmax, a sigmoid or a softplus of the scores, with
 /// a choice bias, weights that are normalized or scaled or multiply what the
 /// experts read, a network that every row goes through, and biases of each
-/// expert's projections.
-fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'static str> {
+/// expert's projections. Vulkan's also choose them by the scores as they
+/// come, and from the best groups only.
+fn experts_lack(
+    config: &Config,
+    w: &Experts,
+    spec: &LayerSpec,
+    has: &dyn Fn(Feature) -> bool,
+) -> Option<&'static str> {
     let Some(routing) = config.routing else {
         return Some("experts without a router");
     };
@@ -321,7 +383,7 @@ fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'stat
         scale: _,
         weigh_inputs: _,
         groups,
-        groups_used: _,
+        groups_used,
         by_scores,
         early,
         normed,
@@ -355,8 +417,15 @@ fn experts_lack(config: &Config, w: &Experts, spec: &LayerSpec) -> Option<&'stat
             "a second mixture of experts",
         ),
         (scales.iter().any(Option::is_some), "scales of experts"),
-        (groups > 1, "experts chosen in groups"),
-        (by_scores, "experts chosen by their scores"),
+        ((groups > 1 || by_scores) && !has(Feature::Routing), NOT_YET),
+        (
+            groups > 1
+                && (groups > MOST_GROUPS
+                    || w.count() != routing.count
+                    || w.count() % groups != 0
+                    || groups_used > groups),
+            "experts chosen in groups of this kind",
+        ),
         (early, "routers that read the block's input"),
         (normed, "routers with a norm of their own"),
         (config.parallel, "experts beside attention"),
@@ -509,6 +578,51 @@ fn lightning_lacks(shape: &Lightning, w: &LightningWeights) -> Option<&'static s
         *width > MOST_WIDTH || width % 4 != 0,
         "lightning attention with heads this wide",
     )])
+}
+
+/// Why latent attention cannot run on a GPU. Its shaders take the parts of
+/// a head in groups of four, and its products groups of 32.
+fn latent_lacks(w: &MlaWeights, spec: &LayerSpec) -> Option<&'static str> {
+    let MlaWeights {
+        q_a,
+        q: _,
+        kv_a: _,
+        k_norm: _,
+        growth,
+        absorb: _,
+        values: _,
+        gate,
+        sinks,
+        indexer,
+        out: _,
+    } = w;
+    let Some(Mla {
+        kv_rank,
+        nope_dims,
+        shared_dims,
+        value_dims,
+    }) = spec.mla
+    else {
+        return Some("its kind of blocks");
+    };
+    let (heads, width) = (spec.n_head, spec.head_dim);
+    let compressed = q_a.as_ref().map_or(0, |(linear, _)| linear.rows);
+    first(&[
+        (indexer.is_some(), "sparse attention"),
+        (gate.is_some(), "gates of latent attention"),
+        (sinks.is_some(), "sinks of latent attention"),
+        (growth.is_some(), "queries that grow with the position"),
+        (width > MOST_LATENT_WIDTH, "latent attention this wide"),
+        (
+            nope_dims % 32 != 0
+                || kv_rank % 32 != 0
+                || shared_dims % 4 != 0
+                || compressed % 4 != 0
+                || (heads * width) % 32 != 0
+                || (heads * value_dims) % 32 != 0,
+            "latent attention of this shape",
+        ),
+    ])
 }
 
 fn attention_lacks(

@@ -84,6 +84,58 @@ pub(crate) fn cards() -> Vec<DeviceInfo> {
     cards
 }
 
+/// What came to Vulkan's shaders after the other backends had theirs. A
+/// backend says in [`Backend::has`] whether it has it too. Where a device
+/// lacks something, the layers that need it run on the CPU
+/// (`model/device/support.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Feature {
+    /// What Gemma 4 and Gemma 3n have that other models do not: inputs that
+    /// layers have of their own, scales of blocks, sparse gates, heads of
+    /// 512, and Gemma 3n's residual streams. That is the kernels `Inputs`,
+    /// `Streams` and `Sparse`, and flags of `Norm` (512) and `Gate`
+    /// (`PLAIN_UP`).
+    Gemma,
+    /// Rows of floats in the places of some tokens' embeddings, as media and
+    /// embeddings given as input have them. The attention shaders read how
+    /// far each row sees from the end that the CPU writes for it, so that
+    /// the rows of an image may see each other both ways.
+    Embeddings,
+    /// Experts chosen by the router's scores as they come, and from the best
+    /// of the groups they are split into (DeepSeek V3): flags 8 and 16 of
+    /// `Choose`.
+    Routing,
+    /// Latent attention (DeepSeek V2 and V3): the kernel `Latent`, each head's
+    /// own matrix in `MatVec` (flag 128 of its output), and attention whose
+    /// values are its keys (`VALUES_ARE_KEYS`).
+    Latent,
+    /// Control vectors, which add to the output of blocks through the norm's
+    /// kernel, an update one row long for every row.
+    Steering,
+    /// Attention by distance (ALiBi): flag `ALIBI` of the attention shaders,
+    /// and its steepest slope among their rare arguments.
+    Alibi,
+    /// The most likely tokens of logits, the kernel `Top`, for a slow bus. A
+    /// GPU whose memory is the system's needs none.
+    Top,
+}
+
+/// Whether a device has what `feature` needs, which the planner asks before
+/// it opens one.
+#[cfg_attr(
+    any(target_env = "musl", not(any(unix, windows))),
+    allow(unused_variables)
+)]
+pub(crate) fn has(device: &DeviceInfo, feature: Feature) -> bool {
+    match device.backend {
+        #[cfg(target_os = "macos")]
+        "Metal" => metal::Metal::has(feature),
+        #[cfg(not(any(target_os = "macos", target_env = "musl", not(any(unix, windows)))))]
+        "Vulkan" => vulkan::Vulkan::has(feature),
+        _ => false,
+    }
+}
+
 /// Opens a device that [`devices`] lists.
 pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
     #[cfg(target_os = "macos")]
@@ -100,6 +152,14 @@ pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
 /// An open device.
 #[cfg_attr(any(target_env = "musl", not(any(unix, windows))), allow(dead_code))]
 pub(crate) trait Backend: Send {
+    /// Whether the devices of this backend have the shaders of `feature`.
+    /// Vulkan has all. Where a backend says no, the layers that need them run
+    /// on the CPU, as they did before the feature came, rather than on
+    /// shaders that were never tried there.
+    fn has(feature: Feature) -> bool
+    where
+        Self: Sized;
+
     /// Invocations that work in step, the size of the workgroups that are
     /// one subgroup.
     fn subgroup(&self) -> u32;
@@ -124,6 +184,57 @@ pub(crate) trait Backend: Send {
     /// Rows that a workgroup of [`MatVec`](program::Kernel::MatVec) computes,
     /// for up to four vectors. For more it is half of that.
     fn rows_at_once(&self) -> u32;
+
+    /// The same for one vector, whose product waits for memory more than it
+    /// computes, so that more workgroups are better.
+    fn rows_alone(&self) -> u32 {
+        self.rows_at_once()
+    }
+
+    /// The most subgroups that a workgroup of
+    /// [`MatVec`](program::Kernel::MatVec) may have, which take parts of the
+    /// columns of its rows.
+    fn matvec_subgroups(&self) -> u32 {
+        1
+    }
+
+    /// Whether the kernels of convolutions and recurrent blocks save the
+    /// steps of a few rows: [`Conv`](program::Kernel::Conv),
+    /// [`Scan`](program::Kernel::Scan), [`Delta`](program::Kernel::Delta)
+    /// and [`Gated`](program::Kernel::Gated) apply what a norm taken apart
+    /// scales each row by, a delta net's scan convolves a single row's inputs
+    /// itself, and `Gated` makes small groups of a norm one subgroup each.
+    /// Metal's kernels do not have these modes yet, so its blocks are
+    /// recorded as they were before.
+    fn fuses_recurrent(&self) -> bool {
+        false
+    }
+
+    /// Whether [`MatVec`](program::Kernel::MatVec) adds up what the experts
+    /// of each row put out, each times its weight, as its last projection
+    /// of a few rows computes them, so that
+    /// [`Mix`](program::Kernel::Mix) is no step of its own. Metal's does not
+    /// yet.
+    fn mixes_experts(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Gate`](program::Kernel::Gate) adds the biases of experts'
+    /// gate and up projections to tiles of sorted pairs, and
+    /// [`Mix`](program::Kernel::Mix) those of their last projections to what
+    /// they put out (gpt-oss), so that [`Bias`](program::Kernel::Bias) is no
+    /// step after each product. Metal's kernels do not yet.
+    fn adds_expert_biases(&self) -> bool {
+        false
+    }
+
+    /// Whether one dispatch of [`MatVec`](program::Kernel::MatVec) takes
+    /// several chunks of up to eight vectors, one for each workgroup row of
+    /// the grid, so that a product with many vectors is one step. Metal's
+    /// kernel takes one chunk.
+    fn batches_vectors(&self) -> bool {
+        false
+    }
 
     /// How many workgroups keep the device busy.
     fn at_once(&self) -> usize;

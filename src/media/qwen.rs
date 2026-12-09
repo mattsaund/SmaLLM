@@ -1,0 +1,544 @@
+//! The encoders of the Qwen VL models: Qwen2-VL, Qwen2.5-VL and Qwen3-VL.
+//!
+//! An image keeps its shape: it is resized to whole squares of two by two
+//! patches, between a least and a most number of them (`smart_resize`).
+//! The patches go through the blocks in squares of four, which the merger
+//! at the end joins into one row each, and each patch turns its queries and
+//! keys by its line and column (2D rope). What comes out is a grid of
+//! rows, which the language model places by line and column too (M-RoPE).
+//!
+//! - **Qwen2.5-VL** attends within windows of 8 by 8 patches in most
+//!   blocks, and every eighth block sees the whole image. Its blocks have
+//!   RMS norms and gated SiLU networks.
+//! - **Qwen3-VL** adds learned positions, resized to the image, and passes
+//!   the rows of three blocks on to the language model beside the merger's
+//!   (deepstack): each row of the image is four rows of the model's width
+//!   side by side, which the first blocks of the model add in.
+
+use std::sync::Arc;
+
+use super::resize::{self, Filter};
+use super::vision::{Common, media_id};
+use super::vit::{self, Activation, Pass, Vit};
+use super::{Kind, Projector};
+use crate::error::{Error, Result};
+use crate::gguf::Mapping;
+use crate::image::Image;
+use crate::model::{Layout, Linear, Matrix, Media, Norm};
+use crate::tensor::TensorType;
+
+/// Patches merged into one row, per side.
+const MERGE: usize = 2;
+
+/// The rotary base of the encoder's 2D rope.
+const ROPE_BASE: f32 = 10_000.0;
+
+/// The rows of one block that Qwen3-VL passes to the language model.
+struct Deepstack {
+    block: usize,
+    norm: Norm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+/// An encoder of the Qwen VL family.
+pub(crate) struct Qwen {
+    common: Common,
+    vit: Vit,
+    /// The patch convolution: the two of the file added, since an image is
+    /// one frame read twice. Kept in memory of its own.
+    patches: Linear,
+    patch_map: Mapping,
+    /// Learned positions on a square grid (Qwen3-VL).
+    positions: Option<(Matrix, usize)>,
+    /// Every this many blocks, one sees the whole image; the others attend
+    /// within windows (Qwen2.5-VL). Zero for none.
+    window_pattern: usize,
+    /// The side of a window, in merged rows.
+    window: usize,
+    deepstack: Vec<Deepstack>,
+    merger_up: Linear,
+    merger_down: Linear,
+    min_pixels: usize,
+    max_pixels: usize,
+}
+
+impl Qwen {
+    pub fn bind(projector: &Projector) -> Result<Qwen> {
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
+        let file = projector.gguf();
+        let common = Common::read(projector)?;
+        let (width, kind) = (settings.width, settings.projector.as_str());
+        let activation = match () {
+            _ if file.get_bool("clip.use_silu") == Some(true) => Activation::Silu,
+            _ if file.get_bool("clip.use_gelu") == Some(true) => Activation::Gelu,
+            _ => Activation::GeluQuick,
+        };
+        let mut vit = Vit::bind(
+            projector,
+            settings.layers,
+            width,
+            settings.n_ff,
+            settings.heads,
+            settings.eps,
+            activation,
+        )?;
+        // Qwen2.5-VL, and Qwen2.5-Omni's encoder of images, attend in
+        // windows and normalize with RMS norms. The others see the whole
+        // image and use LayerNorm.
+        let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o");
+        vit.rms = windowed;
+        if (width / settings.heads) % 4 != 0 {
+            return Err(Error::format("the encoder's heads do not split into four"));
+        }
+        let (patches, patch_map) = patch_kernels(projector, width, common.patch_size)?;
+        let positions = match file.tensor("v.position_embd.weight") {
+            Some(tensor) => {
+                let count = tensor.rows();
+                let side = (count as f64).sqrt() as usize;
+                if side * side != count {
+                    return Err(Error::format("the learned positions are not a square"));
+                }
+                let matrix = vit::matrix_of(projector, "v.position_embd.weight", count)?.matrix;
+                Some((matrix, side))
+            }
+            None => None,
+        };
+        let window_pattern = file.get_usize("clip.vision.n_wa_pattern").unwrap_or(0);
+        if windowed && window_pattern == 0 {
+            return Err(Error::format("Qwen2.5-VL's encoder has no window pattern"));
+        }
+        let window_size = file.get_usize("clip.vision.window_size").unwrap_or(112);
+        let window = (window_size / common.patch_size / MERGE).max(1);
+        let mut deepstack = Vec::new();
+        if let Some(flags) = file.get_array("clip.vision.is_deepstack_layers") {
+            let merged = width * MERGE * MERGE;
+            for block in (0..flags.len()).filter(|&i| flags.number(i).is_some_and(|v| v != 0.0)) {
+                let name = |part: &str| format!("v.deepstack.{block}.{part}");
+                deepstack.push(Deepstack {
+                    block,
+                    norm: projector.norm(&name("norm"), merged)?,
+                    fc1: projector.linear(&name("fc1"), merged, merged)?,
+                    fc2: projector.linear(&name("fc2"), settings.output, merged)?,
+                });
+            }
+        }
+        let merged = width * MERGE * MERGE;
+        let merger_up = projector.linear("mm.0", merged, merged)?;
+        let merger_down = projector.linear("mm.2", settings.output, merged)?;
+        // llama.cpp's limits: 8 to 4096 rows, unless the file says.
+        let area = common.patch_size * common.patch_size * MERGE * MERGE;
+        let min_pixels = file
+            .get_usize("clip.vision.image_min_pixels")
+            .unwrap_or(8 * area);
+        let max_pixels = file
+            .get_usize("clip.vision.image_max_pixels")
+            .unwrap_or(4096 * area);
+        Ok(Qwen {
+            common,
+            vit,
+            patches,
+            patch_map,
+            positions,
+            window_pattern,
+            window,
+            deepstack,
+            merger_up,
+            merger_down,
+            min_pixels: min_pixels.max(area),
+            max_pixels: max_pixels.max(area),
+        })
+    }
+
+    /// The width of a row of what comes out: the model's, side by side with
+    /// those of the deepstack blocks.
+    pub fn output(&self) -> usize {
+        self.merger_down.rows * (1 + self.deepstack.len())
+    }
+
+    /// The rows of an image: a grid of merged patches.
+    pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
+        let factor = self.common.patch_size * MERGE;
+        let (width, height) = smart_size(
+            image.width(),
+            image.height(),
+            factor,
+            self.min_pixels,
+            self.max_pixels,
+        );
+        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        let planes = resize::normalize(&resized, self.common.mean, self.common.std);
+        let p = self.common.patch_size;
+        let (across, down) = (width / p, height / p);
+        let (blocks_x, blocks_y) = (across / MERGE, down / MERGE);
+        // The patches in squares of two by two, as the merger joins them, and
+        // the squares in windows where blocks attend within them.
+        let windows = self.windows(blocks_x, blocks_y);
+        let order: Vec<usize> = windows
+            .iter()
+            .flat_map(|w| w.blocks.iter().copied())
+            .collect();
+        let patches = square_order(&order, blocks_x);
+        let d = self.vit.width;
+        let mut x = self.embed(projector, &planes, width, height, &patches);
+        if let Some((matrix, side)) = &self.positions {
+            let learned = resized_positions(projector, matrix, *side, d, across, down);
+            for (row, &(px, py)) in x.chunks_mut(d).zip(&patches) {
+                vit::add(
+                    row,
+                    &learned[(py * across + px) * d..(py * across + px + 1) * d],
+                );
+            }
+        }
+        let rope = rope_angles(&patches, d / self.vit.heads);
+        // Rows of each window together, four to a merged row.
+        let mut ranges = Vec::with_capacity(windows.len());
+        let mut at = 0;
+        for window in &windows {
+            let rows = window.blocks.len() * MERGE * MERGE;
+            ranges.push(at..at + rows);
+            at += rows;
+        }
+        let whole: Vec<bool> = (0..self.vit.blocks.len())
+            .map(|block| self.window_pattern == 0 || (block + 1) % self.window_pattern == 0)
+            .collect();
+        let taps: Vec<usize> = self.deepstack.iter().map(|stack| stack.block).collect();
+        let pass = Pass {
+            rope: Some(&rope),
+            windows: Some((&ranges, &whole)),
+            taps: &taps,
+        };
+        let merged_rows = order.len();
+        let mut deep: Vec<Vec<f32>> = Vec::new();
+        self.vit.run(projector, &mut x, &pass, |block, rows| {
+            let stack = self.deepstack.iter().find(|stack| stack.block == block);
+            let stack = stack.expect("only the deepstack blocks are tapped");
+            let mut normed = vec![0.0f32; rows.len()];
+            vit::layer_norm_rows(projector, rows, &stack.norm, self.vit.eps, &mut normed);
+            deep.push(self.merge(projector, &normed, &stack.fc1, &stack.fc2));
+            Ok(())
+        })?;
+        let main = self.merge(projector, &x, &self.merger_up, &self.merger_down);
+        // Back from the order of windows to that of the image, the model's
+        // rows and the deepstack rows side by side.
+        let out_width = self.merger_down.rows;
+        let total = self.output();
+        let mut rows = vec![0.0f32; merged_rows * total];
+        for (at, &block) in order.iter().enumerate() {
+            let target = &mut rows[block * total..(block + 1) * total];
+            target[..out_width].copy_from_slice(&main[at * out_width..(at + 1) * out_width]);
+            for (index, stack) in deep.iter().enumerate() {
+                let place = (index + 1) * out_width;
+                target[place..place + out_width]
+                    .copy_from_slice(&stack[at * out_width..(at + 1) * out_width]);
+            }
+        }
+        let layout = Layout::Grid {
+            width: blocks_x,
+            height: blocks_y,
+        };
+        Ok(Arc::new(Media::new(
+            rows,
+            total,
+            layout,
+            media_id(projector, image),
+        )?))
+    }
+
+    /// The merger: four rows side by side through two maps with GELU
+    /// between them.
+    fn merge(&self, projector: &Projector, x: &[f32], up: &Linear, down: &Linear) -> Vec<f32> {
+        let merged = self.vit.width * MERGE * MERGE;
+        let count = x.len() / merged;
+        let mut middle = vec![0.0f32; count * up.rows];
+        vit::multiply(projector, x, merged, &mut [(up, &mut middle)]);
+        let ones = vec![1.0f32; up.rows];
+        for row in middle.chunks_mut(up.rows) {
+            projector.kernels().gelu_mul(row, &ones);
+        }
+        let mut out = vec![0.0f32; count * down.rows];
+        vit::multiply(projector, &middle, up.rows, &mut [(down, &mut out)]);
+        out
+    }
+
+    /// The rows of the patches, in the order of `patches`: the convolution
+    /// of each, and its bias.
+    fn embed(
+        &self,
+        projector: &Projector,
+        planes: &[f32],
+        width: usize,
+        height: usize,
+        patches: &[(usize, usize)],
+    ) -> Vec<f32> {
+        let p = self.common.patch_size;
+        let cols = 3 * p * p;
+        let mut inputs = vec![0.0f32; patches.len() * cols];
+        for (input, &(px, py)) in inputs.chunks_mut(cols).zip(patches) {
+            for channel in 0..3 {
+                let plane = &planes[channel * width * height..];
+                for ky in 0..p {
+                    let row = (py * p + ky) * width + px * p;
+                    let at = (channel * p + ky) * p;
+                    input[at..at + p].copy_from_slice(&plane[row..row + p]);
+                }
+            }
+        }
+        let rows = self.patches.rows;
+        let mut out = vec![0.0f32; patches.len() * rows];
+        projector.multiply_in(
+            &self.patch_map,
+            &inputs,
+            cols,
+            &mut [(&self.patches, &mut out[..])],
+        );
+        out
+    }
+
+    /// The windows of merged rows that blocks attend within, in the order of
+    /// the image: one for all when no block uses windows.
+    fn windows(&self, across: usize, down: usize) -> Vec<Window> {
+        if self.window_pattern == 0 {
+            let blocks = (0..across * down).collect();
+            return vec![Window { blocks }];
+        }
+        let side = self.window;
+        let mut windows = Vec::new();
+        for y in (0..down).step_by(side) {
+            for x in (0..across).step_by(side) {
+                let mut blocks = Vec::new();
+                for dy in 0..side.min(down - y) {
+                    for dx in 0..side.min(across - x) {
+                        blocks.push((y + dy) * across + x + dx);
+                    }
+                }
+                windows.push(Window { blocks });
+            }
+        }
+        windows
+    }
+}
+
+/// A window of merged rows, by their places in the image.
+struct Window {
+    blocks: Vec<usize>,
+}
+
+/// The patches of the merged rows `order`, each as its four patches, the
+/// first line of a square first: their columns and lines.
+fn square_order(order: &[usize], blocks_x: usize) -> Vec<(usize, usize)> {
+    let mut patches = Vec::with_capacity(order.len() * MERGE * MERGE);
+    for &block in order {
+        let (bx, by) = (block % blocks_x, block / blocks_x);
+        for dy in 0..MERGE {
+            for dx in 0..MERGE {
+                patches.push((bx * MERGE + dx, by * MERGE + dy));
+            }
+        }
+    }
+    patches
+}
+
+/// The size an image is resized to: its shape kept, each side whole
+/// multiples of `factor`, and between `min` and `max` pixels in all, as
+/// llama.cpp's `smart_resize` computes it, in single precision with
+/// Python's rounding of halves to even.
+fn smart_size(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let f = factor as f32;
+    let round = |x: f32| ((x / f).round_ties_even() as usize) * factor;
+    let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
+    let floor = |x: f32| ((x / f).floor() as usize) * factor;
+    let (w, h) = (width as f32, height as f32);
+    let mut w_bar = factor.max(round(w));
+    let mut h_bar = factor.max(round(h));
+    if h_bar * w_bar > max {
+        let beta = (h * w / max as f32).sqrt();
+        h_bar = factor.max(floor(h / beta));
+        w_bar = factor.max(floor(w / beta));
+    } else if h_bar * w_bar < min {
+        let beta = (min as f32 / (h * w)).sqrt();
+        h_bar = ceil(h * beta);
+        w_bar = ceil(w * beta);
+    }
+    (w_bar, h_bar)
+}
+
+/// The angles of each patch's 2D rope: for a head of `head_dim`, half its
+/// pairs turn by the patch's line and half by its column, each half with
+/// frequencies from the top, as ggml's vision rope computes them in single
+/// precision.
+fn rope_angles(patches: &[(usize, usize)], head_dim: usize) -> Vec<f32> {
+    let pairs = head_dim / 2;
+    let scale = ROPE_BASE.powf(-2.0 / pairs as f32);
+    let mut out = Vec::with_capacity(patches.len() * head_dim);
+    for &(x, y) in patches {
+        let (mut by_line, mut by_column) = (y as f32, x as f32);
+        for pair in 0..pairs {
+            let theta = match pair < pairs / 2 {
+                true => by_line,
+                false => by_column,
+            };
+            out.push(theta.cos());
+            out.push(theta.sin());
+            match pair < pairs / 2 {
+                true => by_line *= scale,
+                false => by_column *= scale,
+            }
+        }
+    }
+    out
+}
+
+/// Learned positions on a grid of `side` by `side`, resized to `across` by
+/// `down` patches as ggml's bilinear interpolation with aligned corners
+/// does it: rows of `width` floats, line after line.
+fn resized_positions(
+    projector: &Projector,
+    matrix: &Matrix,
+    side: usize,
+    width: usize,
+    across: usize,
+    down: usize,
+) -> Vec<f32> {
+    let map = projector.gguf().mapping();
+    let row = |at: usize| {
+        let mut out = vec![0.0f32; width];
+        let start = matrix.offset + at * matrix.row_bytes;
+        let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+        crate::tensor::quant::dequantize_row(matrix.ty, bytes, &mut out);
+        out
+    };
+    let table: Vec<Vec<f32>> = (0..side * side).map(row).collect();
+    let factor = |out: usize| match out > 1 && side > 1 {
+        true => (out - 1) as f32 / (side - 1) as f32,
+        false => out as f32 / side as f32,
+    };
+    let (fx, fy) = (factor(across), factor(down));
+    let mut out = vec![0.0f32; across * down * width];
+    for oy in 0..down {
+        let y = oy as f32 / fy;
+        let y0 = (y.floor() as usize).min(side - 1);
+        let y1 = (y0 + 1).min(side - 1);
+        let dy = (y - y0 as f32).clamp(0.0, 1.0);
+        for ox in 0..across {
+            let x = ox as f32 / fx;
+            let x0 = (x.floor() as usize).min(side - 1);
+            let x1 = (x0 + 1).min(side - 1);
+            let dx = (x - x0 as f32).clamp(0.0, 1.0);
+            let (a, b) = (&table[y0 * side + x0], &table[y0 * side + x1]);
+            let (c, d) = (&table[y1 * side + x0], &table[y1 * side + x1]);
+            let target = &mut out[(oy * across + ox) * width..(oy * across + ox + 1) * width];
+            for i in 0..width {
+                target[i] = a[i] * (1.0 - dx) * (1.0 - dy)
+                    + b[i] * dx * (1.0 - dy)
+                    + c[i] * (1.0 - dx) * dy
+                    + d[i] * dx * dy;
+            }
+        }
+    }
+    out
+}
+
+/// The patch convolution of Qwen's encoders: two kernels, for two frames of
+/// a video, which an image reads both of. Added into one, in floats.
+fn patch_kernels(projector: &Projector, width: usize, patch: usize) -> Result<(Linear, Mapping)> {
+    let first = vit::matrix_of(projector, "v.patch_embd.weight", width)?;
+    let cols = 3 * patch * patch;
+    if first.matrix.cols != cols {
+        return Err(Error::format("the patch convolution has another size"));
+    }
+    let second = match projector.gguf().tensor("v.patch_embd.weight.1") {
+        Some(_) => Some(vit::matrix_of(projector, "v.patch_embd.weight.1", width)?),
+        None => None,
+    };
+    let map = projector.gguf().mapping();
+    let read = |linear: &Linear, row: usize, out: &mut [f32]| {
+        let matrix = &linear.matrix;
+        let start = matrix.offset + row * matrix.row_bytes;
+        let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+        crate::tensor::quant::dequantize_row(matrix.ty, bytes, out);
+    };
+    let mut values = vec![0.0f32; width * cols];
+    let mut other = vec![0.0f32; cols];
+    for (row, out) in values.chunks_mut(cols).enumerate() {
+        read(&first, row, out);
+        if let Some(second) = &second {
+            read(second, row, &mut other);
+            vit::add(out, &other);
+        }
+    }
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bias = match projector.gguf().tensor("v.patch_embd.bias") {
+        Some(_) => Some(projector.vector("v.patch_embd.bias", width)?),
+        None => None,
+    };
+    let linear = Linear {
+        matrix: Matrix {
+            ty: TensorType::F32,
+            rows: width,
+            cols,
+            offset: 0,
+            row_bytes: cols * 4,
+        },
+        first_row: 0,
+        rows: width,
+        bias,
+    };
+    Ok((linear, Mapping::from_vec(bytes)))
+}
+
+/// The ranges of rows of windows, for tests.
+#[cfg(test)]
+fn window_ranges(windows: &[Window]) -> Vec<std::ops::Range<usize>> {
+    let mut at = 0;
+    windows
+        .iter()
+        .map(|window| {
+            let rows = window.blocks.len() * MERGE * MERGE;
+            at += rows;
+            at - rows..at
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_are_sized_as_llama_cpp_sizes_them() {
+        // 640 by 488 with squares of 32: 488 / 32 = 15.25 rounds to 15.
+        assert_eq!(smart_size(640, 488, 32, 8 * 1024, 4096 * 1024), (640, 480));
+        // Too many pixels: scaled down to fit.
+        let (w, h) = smart_size(4000, 3000, 28, 8 * 784, 4096 * 784);
+        assert!(w * h <= 4096 * 784 && w % 28 == 0 && h % 28 == 0);
+        // Too few: scaled up.
+        let (w, h) = smart_size(20, 20, 32, 8 * 1024, 4096 * 1024);
+        assert!(w * h >= 8 * 1024);
+        // A half rounds to even, as Python's round does: 48 / 32 = 1.5.
+        assert_eq!(smart_size(48, 80, 32, 0, usize::MAX).0, 64);
+        assert_eq!(smart_size(80, 80, 32, 0, usize::MAX).0, 64);
+    }
+
+    #[test]
+    fn patches_go_in_squares_and_windows() {
+        let order = [0, 1, 2, 3];
+        let patches = square_order(&order, 2);
+        assert_eq!(patches[..4], [(0, 0), (1, 0), (0, 1), (1, 1)]);
+        assert_eq!(patches[4..8], [(2, 0), (3, 0), (2, 1), (3, 1)]);
+        let angles = rope_angles(&[(3, 5)], 8);
+        // The first pair turns by the line, the third by the column.
+        assert!((angles[0] - 5f32.cos()).abs() < 1e-6);
+        assert!((angles[4] - 3f32.cos()).abs() < 1e-6);
+        let windows = vec![Window { blocks: vec![0, 1] }, Window { blocks: vec![2] }];
+        assert_eq!(window_ranges(&windows), [0..8, 8..12]);
+    }
+}
