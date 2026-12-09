@@ -41,11 +41,15 @@ const uint MODE = INPUT & 3;
 // experts, one vector per workgroup row of the grid, whose pairs are added
 // up times their weights, which follow the ids `cap` words further. 256: with
 // experts, the expert of a pair is its place among its vector's pairs: each
-// head of a vector has a matrix of its own (latent attention).
+// head of a vector has a matrix of its own (latent attention). 512: without
+// experts, the grid has more than one workgroup row. Without it, the vectors
+// are the first ones, which the compiler can count on. Found at run time,
+// they made generation 1 to 5 percent slower on an RTX 5060 Ti.
 layout(constant_id = 5) const uint OUTPUT = 0;
 const bool EXPERTS = (OUTPUT & 16) != 0;
 const bool MIXED = (OUTPUT & 128) != 0;
 const bool BY_HEAD = (OUTPUT & 256) != 0;
+const bool CHUNKS = (OUTPUT & 512) != 0;
 // Subgroups of a workgroup.
 layout(constant_id = 6) const uint SUBGROUPS = 1;
 
@@ -110,7 +114,7 @@ void main() {
     // With experts: the pair, the vector it reads, and the expert's first row.
     // Where pairs are added up, each group of columns has its own.
     uint pair = gl_WorkGroupID.y;
-    uint input0 = EXPERTS ? 0 : gl_WorkGroupID.y * VECTORS;
+    uint input0 = !EXPERTS && CHUNKS ? gl_WorkGroupID.y * VECTORS : 0;
     uint first = 0;
     uint expert = 0;
     if (EXPERTS && !MIXED) {

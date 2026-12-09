@@ -2254,6 +2254,11 @@ impl Recorder<'_> {
             Output::Logits(y, factor, cap) => (place(y), factor, cap, 4),
         };
         parts |= u32::from(matrix.bias.is_some());
+        // Only a grid of several rows finds its vectors at run time, which
+        // makes the product with one vector slower.
+        if chunks > 1 {
+            parts |= 512;
+        }
         // What is stored again times the gains of the next norm is where the
         // rows of the hidden state are, in a buffer of its own.
         let mut writes = vec![y];
