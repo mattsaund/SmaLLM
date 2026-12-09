@@ -177,7 +177,8 @@ attention and feed-forward networks, the Llama, Qwen, Gemma 1 to 3 and Phi kind.
 They also run mixtures of experts (gpt-oss, Qwen3-MoE, Granite MoE, LFM2-MoE and
 others) and hybrids: LFM2 and LFM3, Granite 4.0 H, Falcon-H1, Nemotron-H, Mamba,
 Jamba, PLaMo 2, Qwen3.5, Qwen3-Next and MiniMax-01. Vulkan runs Gemma 3n and 4
-as well. RWKV and a few others run on the CPU.
+and latent attention (DeepSeek V2 and V3) as well. RWKV and a few others run on
+the CPU.
 
 **Chat formats.** The Jinja template in the model file, run by an interpreter
 built in. Sixteen formats are written out by hand for files without one that

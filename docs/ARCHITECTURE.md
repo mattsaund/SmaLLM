@@ -779,6 +779,11 @@ where the rows stand, the rotary tables and the tokens.
   looks up each row's own embeddings for them, in a table of 1.3 GB in Gemma
   4 E2B that stays off the card. Gemma 3n's other residual streams are a
   buffer beside the hidden state, and all of its layers run on one device.
+- **Latent attention** keeps one row for each position, the key that every
+  head shares and the latent, as the CPU does. Every head attends to it as
+  one wide head whose values are its keys. Each head's query moves into the
+  latent space, and its result out of it, through a product of the head's
+  own matrix, one pair of a row and a head at a time.
 - **Media** is rows that the CPU writes where the embeddings of tokens would
   be, as it does when it runs the first layers. Each row says how far it
   sees, so the rows of an image may attend to each other both ways.

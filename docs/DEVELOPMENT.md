@@ -457,9 +457,16 @@ llama.cpp 17.9 in 1,377 MB.
 - What Vulkan has and another backend does not is a `Feature` in
   `src/gpu/mod.rs`, which `Backend::has` answers for each backend. Metal has
   none of them yet: Gemma 4 and 3n's blocks (the `Inputs`, `Streams` and
-  `Sparse` kernels, the norm's scale of a block, the gate's plain up rows)
-  and media (its attention shaders have to read each row's end). Port the
-  shaders, run the device tests on a Mac, then say yes there.
+  `Sparse` kernels, the norm's scale of a block, the gate's plain up rows),
+  media (its attention shaders have to read each row's end), experts
+  chosen in groups or by their scores (`choose`), latent attention (the
+  `Latent` kernel, each head's own matrix in `matvec`, and attention whose
+  values are its keys) and control vectors (the norm's kernel with an
+  update one row long). Port the shaders, run the device tests on a Mac,
+  then say yes there.
+- Latent attention's prompts take rows of floats after the projections:
+  MiniCPM3 4B reads 252 tokens a second on an RTX 3060. Its heads' products
+  through the matrix units would be the next step.
 - Small random models amplify rounding in places. The device tests hold a
   GPU to twice what the CPU's fast kernels move the logits by, or to 0.02.
   Random weights of Q4_K make values that half floats cannot hold in some

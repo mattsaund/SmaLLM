@@ -44,12 +44,15 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Models without attention on Vulkan: Mamba and Mamba 2.
 - [x] Hybrids and Mamba on Metal.
 - [ ] Kimi Linear's delta attention, and RWKV-6, RWKV-7 and RWKV's distillations.
-- [ ] Latent attention (DeepSeek V2 and V3), and sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
+- [x] Latent attention on Vulkan (DeepSeek V2 and V3, Kimi K2, MiniCPM3), in files of either layout.
+- [ ] Latent attention on Metal (`Feature::Latent`), with gates or sinks (Ling 3, Hy 4), and its prompts through the
+      matrix units after the projections as well. Sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
 - [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
       K3). The blocks of Inkling 2 and Metis 16.
 - [ ] Attention by distance (BLOOM, MPT, Jais, Refact, Baichuan 13B).
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
-- [ ] LoRA adapters and control vectors.
+- [x] Control vectors on Vulkan.
+- [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
 - [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
 - [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.
 - [ ] The same on Metal (`Feature::Embeddings`): its attention shaders read the end of each row.
