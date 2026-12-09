@@ -168,6 +168,14 @@ pub(crate) trait Backend: Send {
         false
     }
 
+    /// Whether one dispatch of [`MatVec`](program::Kernel::MatVec) takes
+    /// several chunks of up to eight vectors, one for each workgroup row of
+    /// the grid, so that a product with many vectors is one step. Metal's
+    /// kernel takes one chunk.
+    fn batches_vectors(&self) -> bool {
+        false
+    }
+
     /// How many workgroups keep the device busy.
     fn at_once(&self) -> usize;
 

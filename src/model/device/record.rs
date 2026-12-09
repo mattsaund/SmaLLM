@@ -375,6 +375,9 @@ pub struct Recorder<'a> {
     /// out, as the backend's `fuses_recurrent` and `mixes_experts` say.
     pub fuses_recurrent: bool,
     pub mixes_experts: bool,
+    /// Whether one dispatch of MatVec takes several chunks of a few vectors,
+    /// as the backend's `batches_vectors` says.
+    pub batches_vectors: bool,
     /// Whether Gate and Mix add the biases of experts, as the backend's
     /// `adds_expert_biases` says.
     pub adds_expert_biases: bool,
@@ -1430,15 +1433,20 @@ impl Recorder<'_> {
         stride: usize,
     ) {
         let width = padded(matrix.cols);
-        for first in (0..count).step_by(FEW) {
+        // Whole chunks of a few vectors are one step where the device can.
+        let chunks = match self.batches_vectors {
+            true => count / FEW,
+            false => 0,
+        };
+        if chunks > 1 {
+            let rows = 0..chunks * FEW;
+            self.few(matrix, input, output, rows, (width, stride, chunks));
+        }
+        let done = if chunks > 1 { chunks * FEW } else { 0 };
+        for first in (done..count).step_by(FEW) {
             let vectors = (count - first).min(FEW);
-            self.few(
-                matrix,
-                input,
-                output,
-                first..first + vectors,
-                (width, stride),
-            );
+            let rows = first..first + vectors;
+            self.few(matrix, input, output, rows, (width, stride, 1));
         }
     }
 
@@ -1783,17 +1791,18 @@ impl Recorder<'_> {
         });
     }
 
-    /// The product with a few rows of the input.
+    /// The product with a few rows of the input, or with `chunks` chunks of
+    /// a few rows, one for each workgroup row of the grid.
     fn few(
         &mut self,
         matrix: &DeviceMatrix,
         input: Input,
         output: Output,
         rows: Range<usize>,
-        (width, stride): (usize, usize),
+        (width, stride, chunks): (usize, usize, usize),
     ) {
-        let vectors = rows.len();
-        let cut = |span: Span| span.floats(rows.start * width, vectors * width);
+        let vectors = rows.len() / chunks;
+        let cut = |span: Span| span.floats(rows.start * width, rows.len() * width);
         let mut reads = Vec::with_capacity(3);
         let mut parameters = [0.0; 4];
         let (x, second, scales, code) = match input {
@@ -1806,7 +1815,7 @@ impl Recorder<'_> {
             } => {
                 let (kind, values) = activation_code(activation);
                 parameters = values;
-                let scales = scales.map(|scales| scales.floats(rows.start, vectors));
+                let scales = scales.map(|scales| scales.floats(rows.start, rows.len()));
                 let up = up.map(cut);
                 reads.extend(up);
                 reads.extend(scales);
@@ -1816,7 +1825,7 @@ impl Recorder<'_> {
             }
         };
         reads.push(x);
-        let place = |span: Span| span.floats(rows.start * stride, vectors * stride);
+        let place = |span: Span| span.floats(rows.start * stride, rows.len() * stride);
         let (y, factor, cap, mut parts) = match output {
             Output::Write(y) => (place(y), 1.0, 0.0, 0),
             Output::Add(y, factor, _) => (place(y), factor, 0.0, 2),
@@ -1872,7 +1881,7 @@ impl Recorder<'_> {
                 .u32(0)
                 .u32(0)
                 .u32(0),
-            groups: Groups([(matrix.rows as u32).div_ceil(per_group), 1, 1]),
+            groups: Groups([(matrix.rows as u32).div_ceil(per_group), chunks as u32, 1]),
             reads,
             writes,
         });

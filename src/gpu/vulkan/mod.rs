@@ -933,6 +933,10 @@ impl Backend for Vulkan {
         true
     }
 
+    fn batches_vectors(&self) -> bool {
+        true
+    }
+
     fn at_once(&self) -> usize {
         // Two or three workgroups of two subgroups on each core.
         (9 * self.description.cores as usize) / 4

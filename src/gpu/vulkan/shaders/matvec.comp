@@ -14,6 +14,9 @@
 // loaded, and the sum with the hidden state as the outputs are stored, along
 // with what the next norm's gains make of it.
 //
+// Without experts, each workgroup row of the grid takes the next `VECTORS`
+// vectors, so that a product with many is one step.
+//
 // For a mixture of experts, the matrix holds the same projection of every
 // expert, and each workgroup row of the grid is one pair of a vector and an
 // expert it chose. The expert's rows start where `ids` says. The last
@@ -104,7 +107,7 @@ void main() {
     // With experts: the pair, the vector it reads, and the expert's first row.
     // Where pairs are added up, each group of columns has its own.
     uint pair = gl_WorkGroupID.y;
-    uint input0 = 0;
+    uint input0 = EXPERTS ? 0 : gl_WorkGroupID.y * VECTORS;
     uint first = 0;
     uint expert = 0;
     if (EXPERTS && !MIXED) {
@@ -118,7 +121,7 @@ void main() {
     }
     float scale[VECTORS];
     [[unroll]] for (uint v = 0; v < VECTORS; v++) {
-        uint which = EXPERTS ? ((OUTPUT & 64) != 0 ? pair / used : pair) : v;
+        uint which = EXPERTS ? ((OUTPUT & 64) != 0 ? pair / used : pair) : input0 + v;
         scale[v] = (INPUT & 8) != 0 ? scales.at[which] : 1.0;
     }
     uint items = MIXED ? used * groups : groups;
@@ -182,7 +185,7 @@ void main() {
                         result += bias.at[expert * padded + row0 + r];
                     }
                 }
-                uint at = (EXPERTS ? pair : v) * y_stride + row0 + r;
+                uint at = (EXPERTS ? pair : input0 + v) * y_stride + row0 + r;
                 if ((OUTPUT & 2) != 0) {
                     result = y.at[at] + factor * result;
                 }
