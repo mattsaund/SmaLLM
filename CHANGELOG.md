@@ -39,10 +39,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a prompt with an image to 0.996 for Gemma 3 4B and 0.999 for Qwen3-VL 2B
   and SmolVLM 256M, with the same top token. SmolVLM's tiles are laid out
   with the same tokens between them as llama.cpp's. Qwen3-VL's rows add to what its first blocks put
-  out, as llama.cpp's deepstack does. Encoding an image on 8 threads of an
-  i7-14700K takes 0.99 seconds for Qwen3-VL 2B (llama.cpp 2.34), 3.1 for
-  Qwen2.5-VL 3B (5.0) and about 11 for Gemma 3's encoder in 16-bit floats
-  (13.7), through a matrix multiply that keeps its sums in registers.
+  out, as llama.cpp's deepstack does. Encoding a photo of 640 by 488 pixels
+  on 8 threads of a busy i7-14700K takes 0.55 seconds for SmolVLM 256M
+  (llama.cpp 1.43), 0.97 for Qwen3-VL 2B (2.10), 3.0 for Qwen2.5-VL 3B (7.2)
+  and 12.2 for Gemma 3's encoder in 16-bit floats (14.2), through a matrix
+  multiply that keeps its sums in registers.
 - Images and sounds are read on the CPU, and the model with them unless
   `--device` names a GPU. One `--mmproj` names the encoders of both.
 
