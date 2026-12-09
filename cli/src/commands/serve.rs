@@ -200,8 +200,9 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     }
     let template = chat_template(args, model)?;
     // The model's encoders of images and sounds: those of --mmproj, or one
-    // found next to it. They run on the CPU, and the model with them unless
-    // --device names a GPU.
+    // found next to it. They run on the CPU. With --mmproj the model runs
+    // there too unless --device names a GPU. Encoders that were only found
+    // leave the device to the usual choice, and go unused on a GPU.
     let encoders = match args.get("mmproj") {
         Some(path) => Some(PathBuf::from(path)),
         None => {
@@ -210,9 +211,9 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
             found(Kind::Image).or_else(|| found(Kind::Sound))
         }
     };
-    let config = match encoders {
-        Some(_) => hearing_config(args)?,
-        None => session_config(args)?,
+    let config = match args.given("mmproj") {
+        true => hearing_config(args)?,
+        false => session_config(args)?,
     };
     let mut session = Session::new(model.clone(), config).map_err(|error| error.to_string())?;
     super::add_drafter(&mut session, args)?;

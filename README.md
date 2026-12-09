@@ -139,7 +139,9 @@ photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
 `/image photo.jpg` shows one with the next message. `smallm serve` sees the
 images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
 `images`. Images on the web are not fetched. Images and sounds are read on
-the CPU, and the model with them unless `--device` names a GPU.
+the CPU, and the model with them unless `--device` names a GPU. A server
+that only finds a model's encoders, without `--mmproj`, keeps the model on
+its GPU and leaves them unused there.
 
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
