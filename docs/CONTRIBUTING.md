@@ -212,7 +212,8 @@ SmaLLM/
 │   ├── media/               images and sounds in prompts
 │   │   ├── mod.rs           attachments, and the prompts they make
 │   │   ├── projector.rs     llama.cpp's mmproj files of encoders
-│   │   ├── vision.rs        the encoders of images, Gemma 3's, by the kind of projector
+│   │   ├── vision.rs        the encoders of images by the kind of projector: SigLIP's,
+│   │   │                    Gemma 3's and SmolVLM's
 │   │   ├── qwen.rs          those of Qwen2-VL, Qwen2.5-VL and Qwen3-VL
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
 │   │   ├── gemm.rs          many rows times a matrix of floats, as encoders multiply

@@ -344,7 +344,30 @@ pub(crate) mod tests {
     /// images of 8 by 8 pixels in patches of 2, the 4 by 4 patches pooled
     /// in squares of 2, rows of 8 projected to 12.
     fn vision(builder: &mut Builder) {
+        siglip(builder, "gemma3", |tensor| {
+            tensor("mm.soft_emb_norm.weight", &[8]);
+            // Stored as a row of outputs for each input, as Gemma 3's is.
+            tensor("mm.input_projection.weight", &[12, 8]);
+        });
+    }
+
+    /// A tiny SmolVLM encoder (Idefics3) of the same blocks: tiles of 8 by
+    /// 8 pixels, whose 4 by 4 patches are merged in squares of 2.
+    fn smolvlm(builder: &mut Builder) {
+        siglip(builder, "idefics3", |tensor| {
+            tensor("mm.model.fc.weight", &[32, 12]);
+        });
+    }
+
+    /// The settings and tensors of a tiny SigLIP encoder with the projector
+    /// `kind`, whose own tensors `projector` adds.
+    fn siglip(
+        builder: &mut Builder,
+        kind: &str,
+        projector: impl FnOnce(&mut dyn FnMut(&str, &[u64])),
+    ) {
         settings_of(builder, 2);
+        builder.string("clip.projector_type", kind);
         builder.u32("clip.vision.image_size", 8);
         builder.u32("clip.vision.patch_size", 2);
         builder.u32("clip.vision.projector.scale_factor", 2);
@@ -359,7 +382,7 @@ pub(crate) mod tests {
             };
             (0..n).map(next).collect()
         };
-        let (width, n_ff, output) = (8u64, 16u64, 12u64);
+        let (width, n_ff) = (8u64, 16u64);
         let mut tensor = |name: &str, dims: &[u64]| {
             let values = values(dims.iter().product());
             builder.tensor_f32(name, dims, &values);
@@ -384,15 +407,12 @@ pub(crate) mod tests {
         }
         tensor("v.post_ln.weight", &[width]);
         tensor("v.post_ln.bias", &[width]);
-        tensor("mm.soft_emb_norm.weight", &[width]);
-        // Stored as a row of outputs for each input, as Gemma 3's is.
-        tensor("mm.input_projection.weight", &[output, width]);
+        projector(&mut tensor);
     }
 
     /// The settings of an encoder of images of `layers` blocks.
     fn settings_of(builder: &mut Builder, layers: u32) {
         builder.bool("clip.has_vision_encoder", true);
-        builder.string("clip.projector_type", "gemma3");
         for (key, value) in [
             ("embedding_length", 8),
             ("feed_forward_length", 16),
@@ -402,6 +422,44 @@ pub(crate) mod tests {
         ] {
             builder.u32(&format!("clip.vision.{key}"), value);
         }
+    }
+
+    #[test]
+    fn smolvlm_cuts_an_image_into_tiles() {
+        let projector = file(smolvlm).unwrap();
+        // 20 by 9 pixels make three tiles of 8 across, and one down.
+        let pixels = (0..20 * 9 * 3).map(|at| (at * 5 % 256) as u8).collect();
+        let pieces = projector
+            .image_pieces(&Image::new(20, 9, pixels).unwrap())
+            .unwrap();
+        let text = |piece: &Piece| match piece {
+            Piece::Markup(text) => text.clone(),
+            Piece::Media(media) => format!("{} rows of {}", media.len(), media.width()),
+            Piece::Token(token) => format!("token {token}"),
+        };
+        let pieces: Vec<String> = pieces.iter().map(text).collect();
+        let tile = "4 rows of 12";
+        assert_eq!(
+            pieces,
+            [
+                "<fake_token_around_image><row_1_col_1>",
+                tile,
+                "<fake_token_around_image><row_1_col_2>",
+                tile,
+                "<fake_token_around_image><row_1_col_3>",
+                tile,
+                "\n\n<fake_token_around_image><global-img>",
+                tile,
+                "<fake_token_around_image>",
+            ]
+        );
+        let ids: std::collections::HashSet<u64> = projector
+            .attach_image(&Image::new(8, 8, vec![9; 192]).unwrap())
+            .unwrap()
+            .media()
+            .map(|media| media.id())
+            .collect();
+        assert_eq!(ids.len(), 2, "each tile has an id of its own");
     }
 
     #[test]

@@ -243,9 +243,9 @@ answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 181 of llama.cpp's 183 names. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3 and Qwen-VL without their encoders | 183 names, including vision, audio and TTS | Most popular families |
+| Architectures | 181 of llama.cpp's 183 names. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, SmolVLM and Qwen-VL without their encoders | 183 names, including vision, audio and TTS | Most popular families |
 | Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, `clip` and `gptj` (llama.cpp has no text graph for these two) | Has them, except those two | Has some |
-| Image input | Gemma 3, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, PNG and JPEG, on the CPU. Encoding an image: 1.6 to 2.4 times as fast as llama.cpp's CPU build for Qwen's encoders, ahead for Gemma 3's | Those, and SmolVLM, LFM2-VL, Pixtral, InternVL, MiniCPM-V, Gemma 4, LLaVA and others, on GPUs too | For some models |
+| Image input | Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, PNG and JPEG, on the CPU. Encoding an image: 1.6 to 2.4 times as fast as llama.cpp's CPU build for Qwen's encoders, ahead for Gemma 3's | Those, and LFM2-VL, Pixtral, InternVL, MiniCPM-V, Gemma 4, LLaVA and others, on GPUs too | For some models |
 | Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni | Those, and the encoders of Gemma 4, Qwen3-ASR, Granite Speech, LFM and others | For some models |
 | Text to speech | OuteTTS 0.2 and 0.3, through the WavTokenizer vocoder | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |

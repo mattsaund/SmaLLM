@@ -16,6 +16,9 @@ pub(crate) enum Filter {
     Bilinear,
     /// Cubic, with Pillow's `a = -0.5`, two pixels either side.
     Bicubic,
+    /// Lanczos, a sinc windowed by a sinc three times as wide, three pixels
+    /// either side.
+    Lanczos,
 }
 
 impl Filter {
@@ -24,6 +27,7 @@ impl Filter {
         match self {
             Filter::Bilinear => 1.0,
             Filter::Bicubic => 2.0,
+            Filter::Lanczos => 3.0,
         }
     }
 
@@ -42,8 +46,19 @@ impl Filter {
                     0.0
                 }
             }
+            Filter::Lanczos if x < 3.0 => sinc(x) * sinc(x / 3.0),
+            Filter::Lanczos => 0.0,
         }
     }
+}
+
+/// `sin(pi x) / (pi x)`, and 1 at 0.
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
+    let angle = x * std::f64::consts::PI;
+    angle.sin() / angle
 }
 
 /// Bits after the point of the weights.
@@ -201,6 +216,17 @@ pub(crate) fn fit_and_pad(
     Image::new(width, height, pixels).expect("the sizes were made for the pixels")
 }
 
+/// The part of `image` of `width` by `height` pixels whose top left corner
+/// is at `x` and `y`. It must lie inside the image.
+pub(crate) fn crop(image: &Image, x: usize, y: usize, width: usize, height: usize) -> Image {
+    let mut pixels = Vec::with_capacity(width * height * 3);
+    for line in y..y + height {
+        let start = (line * image.width() + x) * 3;
+        pixels.extend_from_slice(&image.pixels()[start..start + width * 3]);
+    }
+    Image::new(width, height, pixels).expect("the part lies inside the image")
+}
+
 /// The pixels of `image` as floats an encoder reads, a plane per channel:
 /// each byte over 255, less the channel's mean, over its deviation, in
 /// single precision as `mtmd` computes it.
@@ -233,7 +259,7 @@ mod tests {
     #[test]
     fn a_resize_keeps_flat_colors_and_sizes() {
         let flat = Image::new(5, 3, [10u8, 200, 30].repeat(15)).unwrap();
-        for filter in [Filter::Bilinear, Filter::Bicubic] {
+        for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Lanczos] {
             for (w, h) in [(7, 9), (2, 2), (5, 1), (1, 3)] {
                 let out = resize(&flat, w, h, filter);
                 assert_eq!((out.width(), out.height()), (w, h));

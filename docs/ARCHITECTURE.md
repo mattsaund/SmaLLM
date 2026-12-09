@@ -890,10 +890,10 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    allocated, since images come from the network.
 2. **Size.** The image is resized as Pillow resizes, in fixed point
    (`media/resize.rs`), to what the encoder reads: Gemma 3's square of 896
-   pixels, padded to keep the shape, or for the Qwen VL models the nearest
-   size in whole squares of 28 or 32 pixels, between a least and a most
-   number of them. The pixels are normalized by the file's means and
-   deviations.
+   pixels, padded to keep the shape, SmolVLM's tiles of 512 pixels and the
+   whole image in one more, or for the Qwen VL models the nearest size in
+   whole squares of 28 or 32 pixels, between a least and a most number of
+   them. The pixels are normalized by the file's means and deviations.
 3. **Encoder.** A convolution turns each patch of 14 or 16 pixels into a row,
    and blocks of attention and networks follow (`media/vit.rs`). Gemma 3's
    patches have learned positions. The Qwen models turn queries and keys by
@@ -901,7 +901,9 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    merged rows in most blocks, and Qwen3-VL adds learned positions resized
    to the image (`media/qwen.rs`).
 4. **Projector.** Gemma 3 averages squares of 4 by 4 patches, normalizes and
-   projects them: 256 rows. The Qwen models merge squares of 2 by 2 patches
+   projects them: 256 rows. SmolVLM puts squares of 4 by 4 patches side by
+   side and projects them: 64 rows a tile, with text before each that names
+   its row and column. The Qwen models merge squares of 2 by 2 patches
    into a row: a photo of 640 by 480 pixels is 300 rows. Qwen3-VL passes the
    rows of three of its blocks on beside the merger's (deepstack).
 
