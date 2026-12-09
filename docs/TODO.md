@@ -65,8 +65,11 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       the way.
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
-- [ ] Vulkan tried on AMD's and Intel's cards and on board GPUs. It was tested on two drivers: NVIDIA's, on two
-      cards, and Mesa's for CPUs.
+- [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
+      two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates at
+      about a hundredth of its CPU's speed. It would need shaders of its own (fewer live values, 8-bit dot products,
+      attention without spills, fewer dispatches), and could then at best match the CPU and keep it free
+      ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
 - [ ] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76.
 - [ ] LFM2's accuracy with the CPU's default kernels, whose 8-bit activations move its logits far more than other
@@ -125,7 +128,9 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       [DEVELOPMENT.md](DEVELOPMENT.md).
 - [x] Thread counts right on boards whose clusters number their cores from zero, and within the CPU affinity mask.
 - [x] Llama 3.2 1B measured on a board, for the README's tables.
-- [ ] More boards: the RK3588 and the Raspberry Pi 5.
+- [x] A second board, the Raspberry Pi 5: the tests, speed against llama.cpp and Ollama, and its GPU. Results in
+      [DEVELOPMENT.md](DEVELOPMENT.md).
+- [ ] More boards: the RK3588.
 - [x] The model-by-model comparison in PARITY.md repeated on ARM, against llama.cpp's release and Ollama.
 - [x] A comparison that anyone can repeat (`tools/reference/speed.py`), with the release builds of all three engines,
       each from the same depth of context. The earlier one measured llama.cpp too slow.

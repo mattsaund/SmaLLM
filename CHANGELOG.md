@@ -3,6 +3,14 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.7.8 - unreleased
+
+- **The Raspberry Pi 5's GPU no longer stops working** after a conversation's
+  cache is cut back or freed. Its driver, Mesa's V3DV, went on naming freed
+  memory in programs that ran again, and the kernel refused them. Programs are
+  recorded again after a free on that GPU now. It computes right, but far
+  slower than the board's CPU, so `--device auto` still leaves it alone.
+
 ## 0.7.3 - 2026-12-06
 
 - **Mixtures of experts and hybrids run on Apple's GPUs too.** Metal has the

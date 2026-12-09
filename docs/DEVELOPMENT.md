@@ -10,8 +10,9 @@ rules for changes and the map of the files are in
 
 SmaLLM is developed on an x86-64 desktop, an Intel Core i7-14700K. The
 first ARM board was measured on 2026-11-24: an Allwinner A733 (results
-below). CI runs every NEON kernel against the portable one on ARM runners,
-and the engine matches llama.cpp on real models there.
+below). The second was a Raspberry Pi 5, on 2026-12-08, with its GPU. CI
+runs every NEON kernel against the portable one on ARM runners, and the
+engine matches llama.cpp on real models there.
 
 - **Kernels.** AVX2, AVX2 with VNNI (Intel's and AVX-512's), NEON, and NEON
   with the dot product extension. The RK3588's cores have that extension, so
@@ -368,6 +369,75 @@ and 6.5 (the same) and Mamba 2 130M 326 and 51.3 (326 and 51.6). Four clients of
 Llama 3.2 1B get 18.3 tokens per second together in 41 MB of own memory,
 llama.cpp 17.9 in 1,377 MB.
 
+## Second board: Raspberry Pi 5
+
+Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
+product extension but no i8mm, 512 KB of L2 cache each and 2 MB of L3,
+LPDDR4X memory, an SD card, and Debian 13 with Raspberry Pi's 6.18 kernel. Its
+fan runs at full speed all the time, so a run starts at about 45°C. Measured
+2026-12-08 with SmaLLM 0.7.3.
+
+Everything passes there: clippy, the check with Rust 1.85, the 610 tests of
+the workspace, and the golden tests of the 25 models that the desktop keeps.
+gpt-oss-20b (12.1 GB) and Inkling 2 Mini (9.1 GB) are larger than the board's
+memory and pass too, reading their pages again from the SD card at about 72
+MB/s, in 300 seconds for both. 14 of the 15 device tests pass on its GPU
+(below). The last, `the_gpu_computes_what_the_cpu_does`, runs for more than
+15 minutes there, and was cut off twice before it ended.
+
+### Its GPU
+
+The VideoCore VII is a V3D 7.1.7 (16 QPUs in 4 slices, 4 TMUs, 960 MHz),
+which Mesa's V3DV 26.2.8 drives with Vulkan 1.3. It has what SmaLLM's shaders
+need: subgroups of 16 with arithmetic, buffer device addresses, scalar layouts,
+and 8- and 16-bit storage. It lacks 64-bit integers and matrix units, so
+prompts go through the matrix-vector shader eight rows at a time. Its 32 KB of
+shared memory is main memory that the TMUs reach, and an allocation may have
+up to 1 GB, in a heap of 4 GB. Vulkan counts it as device 0
+(`SMALLM_TEST_GPU=0`), and `smallm devices` lists it as 1 (`--device 1`).
+`--device auto` leaves it to the CPU, since it is an integrated GPU.
+
+It computes right, and it is far too slow to use. SmolLM2 135M reads a
+32-token prompt at 1.9 tokens per second on it and generates 1.3, against 823
+and 102 on the CPU. llama.cpp b12870's Vulkan build does no better: 3.05 and
+0.38. A build that left named kernels out shows where a generated token's
+770 ms go:
+
+- **Matrix-vector products: 745 ms**, in 214 dispatches. A matrix of 8,192
+  by 2,048 takes 377 ms in Q4_K and 341 ms in F32, 0.03 to 0.2 GB/s. The
+  time follows the work of each invocation, not the bytes: workgroups of 128
+  invocations instead of 16 make it 5.7 times as fast, and four vectors take
+  3.6 times as long as one. The shader keeps about 64 values alive, so V3D's
+  compiler fails at 4 threads per QPU and falls back to 2 threads, without
+  unrolling loops, and for Q4_K to its last strategy, which does not overlap
+  the loads of the TMUs either (`V3D_DEBUG=perf,shaderdb` shows it). It also
+  puts the sums of the rows in scratch memory, since a loop indexes them,
+  but sums kept in variables of their own were no faster. What each
+  invocation waits for was not pinned down. V3DV has V3D's performance
+  counters (`VK_KHR_performance_query`), which would show it.
+- **Attention: 22 ms**, 0.7 ms for each of 30 dispatches. Its shader has
+  3,000 instructions and spills 124 values.
+- **Each dispatch costs 56 microseconds** of the above, even with nothing to
+  do. V3DV hands every dispatch to the kernel as a job of its own, which
+  cleans the GPU's caches after it. A token has 306 of them, 17 ms.
+
+So the GPU would need shaders of its own: few enough live values for 4
+threads per QPU, more invocations to a row, `V8DOT` (four 8-bit products in
+one instruction) instead of unpacking to floats, attention without spills,
+and a layer in a few dispatches. Even then it could at best match the CPU.
+`V8DOT` makes at most about 246 billion 8-bit products a second here (16
+QPUs, 4 lanes, 4 products, 960 MHz), and the four A76 cores at most 307
+billion with `sdot`, from the same memory. What the GPU could offer is a CPU
+kept free for other work.
+
+Mesa's V3DV also adds every block of memory that shaders reach by address to
+each job of a program when it runs, and never takes one out. A program that
+ran before a block was freed then names it the next time, and the kernel
+refuses the job: the device is lost. Two device tests found it, where a
+conversation's cache was cut back or freed. SmaLLM records such programs
+again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
+`src/gpu/vulkan/mod.rs`).
+
 ## Questions the board can answer
 
 1. **Is the tile route a win on these cores, and from which batch size?**
@@ -423,8 +493,13 @@ llama.cpp 17.9 in 1,377 MB.
   handles one dot product at a time.
 - **Mamba 1** keeps a 32-bit copy of its decay rates, 21 MB for the 2.8B
   model.
-- **GPUs of boards** were not tried. The RK3588 has a Mali GPU, which Vulkan
-  may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
+- **GPUs of boards.** The Raspberry Pi 5's VideoCore VII computes every model
+  right but slowly: SmolLM2 135M generates 1.3 tokens per second on it and 102
+  on the board's CPU. Its matrix-vector products take 97 percent of the time,
+  each dispatch costs 56 microseconds, and attention spills registers. Shaders
+  of its own would be needed, and even those could at best match the CPU (see
+  "Its GPU" under "Raspberry Pi 5" above). The RK3588 has a Mali GPU, which
+  Vulkan may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
 - **Generating with hybrids on GPUs** trails llama.cpp's CUDA build by 5 to 11
   percent, since a recurrent block is more steps that wait for each other than
   attention is. Their norms are not taken apart yet: the convolution, the scan

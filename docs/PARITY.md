@@ -233,7 +233,7 @@ answer of Llama 3.2 1B comes 2.6 seconds after the start (CUDA 1.8), and Gemma
 | ARM64 CPU | NEON, dot product | NEON, dot product, i8mm, SVE, KleidiAI | Yes (llama.cpp) |
 | ARMv7, RISC-V | Portable code | Vector kernels for RISC-V | No builds |
 | Low-bit formats (Q2_K, Q3_K, IQ1 to IQ3) | SIMD on x86 and ARM64 | SIMD on x86 and ARM64 | llama.cpp's |
-| GPU | Vulkan (tried on NVIDIA's cards only): plain models, mixtures of experts and hybrids. Metal: the same. The rest on the CPU | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
+| GPU | Vulkan (tried on NVIDIA's cards, and on the Raspberry Pi 5's, where it is far slower than the CPU): plain models, mixtures of experts and hybrids. Metal: the same. The rest on the CPU | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
 | NPU | None | Hexagon, OpenVINO, CANN | None |
 | Split across machines | No | Yes (RPC) | No |
 | CPU affinity option | Yes (`--cpus`, Linux and Android) | Yes | No |
@@ -316,7 +316,9 @@ full-context handling.
 2. Models that run on the CPU, also where there is a GPU: Gemma 3n and 4,
    RWKV, latent and sparse attention, and encoders. Low-bit formats other than
    MXFP4 take more of a GPU's memory than their files.
-3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried.
+3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried,
+   but for the Raspberry Pi 5's, which computes right but far slower than the
+   board's CPU, as llama.cpp's Vulkan build does.
 4. Converting and quantizing models.
 5. Generation against the faster of Ollama and a tuned llama.cpp on x86, on
    one thread (4 percent) and on 8 with IQ1 (17 percent), IQ2_XXS and Q2_K
