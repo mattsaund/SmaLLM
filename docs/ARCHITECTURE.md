@@ -870,10 +870,9 @@ The rows of each 30 seconds are media of their own, between the markup the
 model expects around a sound, such as Voxtral's `[BEGIN_AUDIO]`. How many
 rows a sound makes is known from its length alone, so the server and the
 command line refuse a sound too long for the context before the work.
-Weights stored as floats are widened a block of rows at a time and
-multiplied by attention's kernel of scores, which reads each row of weights
-once for four rows of the sound. Quantized weights take the tiles of the
-engine's multiply.
+Weights stored as floats take the matrix multiply of the encoders of
+images (`media/gemm.rs`, see Seeing). Quantized weights take the tiles of
+the engine's multiply.
 
 The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
 llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media

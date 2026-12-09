@@ -30,15 +30,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::{Kind, Piece, Projector};
+use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::gguf::TensorInfo;
-use crate::kernels::Rows;
 use crate::model::{Layout, Linear, Matrix, Media, Norm, hash_bytes};
-use crate::tensor::TensorType;
-use crate::tensor::quant::dequantize_row;
 
 /// The projectors that follow Whisper's encoder.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -488,89 +485,18 @@ fn convolve(
     out
 }
 
-/// Rows of `x` that a piece of a multiply by float weights takes. With rows
-/// of 1,280 floats, they stay in a core's own cache while every block of
-/// weights passes by.
-const INPUT_ROWS: usize = 64;
-
-/// Rows of float weights multiplied at once: 160 KB of halves for rows of
-/// 1,280, which stay in a core's own cache while the rows of `x` are read
-/// against them, four at a time.
-const WEIGHT_ROWS: usize = 64;
-
 /// Multiplies the rows of `x`, `cols` floats each, by the maps of
-/// `targets`, each into its output. Weights stored as floats are multiplied
-/// by attention's kernel of scores, which reads each row of weights once
-/// for four rows of `x`. The engine's multiply, which reads them once for
-/// each row of `x`, takes the others, for which it has tiles.
+/// `targets`, each into its output. Weights stored as floats take the
+/// matrix multiply of the encoders of images (`gemm.rs`), which keeps its
+/// sums in registers. The engine's multiply, which has tiles for them,
+/// takes the others.
 fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
-    let floats =
-        |ty: TensorType| matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16);
-    if !targets.iter().all(|(map, _)| floats(map.matrix.ty)) {
+    if !targets.iter().all(|(map, _)| gemm::takes(map.matrix.ty)) {
         return projector.multiply(x, cols, targets);
     }
-    for (map, out) in targets.iter_mut() {
-        multiply_floats(projector, x, cols, map, out);
-    }
-}
-
-/// [`multiply`] by one map of float weights. Each piece of work takes some
-/// rows of `x` through every block of weights, so that the weights come
-/// from memory once for each piece, and writes its own rows of `out`.
-fn multiply_floats(projector: &Projector, x: &[f32], cols: usize, map: &Linear, out: &mut [f32]) {
-    let total = map.rows;
-    let matrix = &map.matrix;
-    let start = matrix.offset + map.first_row * matrix.row_bytes;
-    let data = &projector.gguf().mapping().as_slice()[start..start + total * matrix.row_bytes];
-    let kernels = projector.kernels();
-    let pieces: Vec<Mutex<&mut [f32]>> =
-        out.chunks_mut(INPUT_ROWS * total).map(Mutex::new).collect();
-    projector.pool().run(pieces.len(), &|index| {
-        let mut piece = pieces[index]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let rows = piece.len() / total;
-        let input = &x[index * INPUT_ROWS * cols..][..rows * cols];
-        let mut widened = Vec::new();
-        for first in (0..total).step_by(WEIGHT_ROWS) {
-            let count = WEIGHT_ROWS.min(total - first);
-            let block = &data[first * matrix.row_bytes..(first + count) * matrix.row_bytes];
-            let weights = match in_place(matrix.ty, block) {
-                Some(weights) => weights,
-                None => {
-                    widened.resize(count * cols, 0.0);
-                    let rows = block.chunks_exact(matrix.row_bytes);
-                    for (row, bytes) in widened.chunks_exact_mut(cols).zip(rows) {
-                        dequantize_row(matrix.ty, bytes, row);
-                    }
-                    Rows::F32(&widened)
-                }
-            };
-            kernels.dot_rows_any(input, weights, cols, &mut piece[first..], total);
-        }
-        if let Some(bias) = &map.bias {
-            for row in piece.chunks_exact_mut(total) {
-                add(row, bias);
-            }
-        }
-    });
-}
-
-/// Rows of weights stored as halves or floats, as the kernels read them
-/// where they lie, if they lie where their type may be read.
-fn in_place(ty: TensorType, bytes: &[u8]) -> Option<Rows<'_>> {
-    let at = bytes.as_ptr() as usize;
-    match ty {
-        // SAFETY: the bytes are aligned for halves, which every pattern of
-        // bits is, and the slice covers no more than they do.
-        TensorType::F16 if at % 2 == 0 => Some(Rows::F16(unsafe {
-            std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 2)
-        })),
-        // SAFETY: as above, for floats.
-        TensorType::F32 if at % 4 == 0 => Some(Rows::F32(unsafe {
-            std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 4)
-        })),
-        _ => None,
+    let map = projector.gguf().mapping();
+    for (linear, out) in targets.iter_mut() {
+        gemm::multiply(projector, map, x, cols, linear, out);
     }
 }
 
