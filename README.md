@@ -176,14 +176,14 @@ line wins over the file.
   llama.cpp's former `tts` tool did.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
   encoder in llama.cpp's `mmproj` files.
-- Seeing: Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, through their encoders
-  in llama.cpp's `mmproj` files, with images read from PNG and JPEG files
-  without a library.
+- Seeing: Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, through their
+  encoders in llama.cpp's `mmproj` files, with images read from PNG and JPEG
+  files without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.
 
-The engine is tested against llama.cpp on 35 models. Tokens match exactly,
+The engine is tested against llama.cpp on 37 models. Tokens match exactly,
 and greedy output matches up to near ties between two candidates. Every
 architecture added since 0.4.0 is also compared with llama.cpp b12870 on a
 small random model ([tools/reference](tools/reference/README.md)). LFM3 is
