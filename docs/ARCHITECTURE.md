@@ -762,15 +762,21 @@ where the rows stand, the rotary tables and the tokens.
 - **Experts** are chosen on the device, by one subgroup for each row. The
   same projection of every expert is one matrix. For a few rows, each pair of
   a row and an expert it chose is a row of the products, which starts at that
-  expert's rows. For a prompt, the pairs are sorted by expert into tiles, so
+  expert's rows, and on Vulkan the last projection adds what a row's experts
+  put out to it. For a prompt, the pairs are sorted by expert into tiles, so
   that each expert's weights are unpacked once for all of its rows, and what
-  the experts put out is mixed back into the rows.
+  the experts put out is mixed back into the rows. Biases of experts join
+  the activation and that mix.
 - **Recurrent blocks** (short convolutions, Mamba and delta nets) keep their
   states in each conversation's memory on the device, in the CPU's layout. So
   a conversation is saved to the same file, cut back, and split between the
   CPU and a GPU as one with attention is. A prompt's rows go through a scan a
   chunk at a time, staged in shared memory, which the scans read four floats
-  at a time.
+  at a time. For a few rows on Vulkan, the norm before such a block is taken
+  apart as attention's is: the convolution, the scan and the gate apply its
+  scale to the projections they read. A delta net's scan convolves a single
+  row's inputs itself, and attention beside a Mamba block runs beside its
+  convolution and scan.
 - **Vulkan** packs weights into 16-byte units, exactly. Its shaders are checked
   in compiled (`tools/shaders.py`). **Metal** reads the weights where the file
   is mapped, in the file's layouts, and compiles its shaders when they are used.
