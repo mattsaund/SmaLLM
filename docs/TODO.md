@@ -144,8 +144,10 @@ Bugs the first board found (the Allwinner A733, 2026-11-24).
       [DEVELOPMENT.md](DEVELOPMENT.md).
 - [x] Thread counts right on boards whose clusters number their cores from zero, and within the CPU affinity mask.
 - [x] Llama 3.2 1B measured on a board, for the README's tables.
-- [x] A second board, the Raspberry Pi 5: the tests, speed against llama.cpp and Ollama, and its GPU. Results in
-      [DEVELOPMENT.md](DEVELOPMENT.md).
+- [x] A second board, the Raspberry Pi 5: the tests, speed against llama.cpp and Ollama on four threads, and its GPU.
+      Results in [DEVELOPMENT.md](DEVELOPMENT.md).
+- [ ] The rest of the Raspberry Pi 5's speed: LFM2.5 350M and Granite 4.0 H 350M on four threads, and every model on
+      two. The board dropped off twice under four threads on its 3 A power supply.
 - [ ] More boards: the RK3588.
 - [x] The model-by-model comparison in PARITY.md repeated on ARM, against llama.cpp's release and Ollama.
 - [x] A comparison that anyone can repeat (`tools/reference/speed.py`), with the release builds of all three engines,
