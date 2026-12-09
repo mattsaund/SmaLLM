@@ -320,6 +320,41 @@ fn attention_kernels_match_the_definition() {
 }
 
 #[test]
+fn matrix_multiply_steps_match_the_definition() {
+    let mut rng = Rng(33);
+    for kernels in available() {
+        for depth in [1, 2, 7, 16, 72, 257] {
+            for rows in 1..=GEMM_ROWS {
+                for cols in [1, 7, 8, 9, 15, 16] {
+                    let (a_stride, c_stride) = (depth + 3, cols + 5);
+                    let a = rng.floats((rows - 1) * a_stride + depth, -2.0, 2.0);
+                    let panel = rng.floats(depth * GEMM_COLS, -1.0, 1.0);
+                    let start = rng.floats(rows * c_stride, -1.0, 1.0);
+                    let mut c = start.clone();
+                    kernels.gemm(&a, a_stride, rows, &panel, &mut c, c_stride, cols);
+                    let what = format!("{} depth {depth} rows {rows} cols {cols}", kernels.name);
+                    for i in 0..rows {
+                        for j in 0..c_stride {
+                            let at = i * c_stride + j;
+                            if j >= cols {
+                                assert_eq!(c[at], start[at], "{what}: wrote past the outputs");
+                                continue;
+                            }
+                            let sum: f64 = (0..depth)
+                                .map(|k| {
+                                    a[i * a_stride + k] as f64 * panel[k * GEMM_COLS + j] as f64
+                                })
+                                .sum();
+                            assert_close(c[at], start[at] as f64 + sum, depth as f64 + 1.0, &what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn gates_match_the_definition() {
     let mut rng = Rng(12);
     for kernels in available() {
@@ -965,6 +1000,27 @@ fn kernel_speed() {
         }
         println!("{line}");
     }
+
+    // The step of the matrix multiply that image encoders run, six rows by
+    // a panel of sixteen outputs, all in the nearest cache. Picoseconds per
+    // multiply-add.
+    let depth = 256;
+    let a = rng.floats(GEMM_ROWS * depth, -1.0, 1.0);
+    let panel = rng.floats(depth * GEMM_COLS, -1.0, 1.0);
+    let mut line = "  gemm step".to_string();
+    for kernels in available() {
+        let mut c = [0.0f32; GEMM_ROWS * GEMM_COLS];
+        let rounds = 20000;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            kernels.gemm(&a, depth, GEMM_ROWS, &panel, &mut c, GEMM_COLS, GEMM_COLS);
+            std::hint::black_box(&mut c);
+        }
+        let count = rounds * GEMM_ROWS * GEMM_COLS * depth;
+        let picos = start.elapsed().as_secs_f64() * 1e12 / count as f64;
+        line.push_str(&format!("  {} {picos:>5.2}", kernels.name));
+    }
+    println!("{line}");
 
     // Reading a prompt passes a whole batch of activations by each tile. For
     // wide matrices they no longer fit the nearest caches. Picoseconds per

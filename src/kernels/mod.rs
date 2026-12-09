@@ -120,6 +120,7 @@ pub struct Kernels {
     silu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
     gelu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
     softmax: unsafe fn(x: *mut f32, n: usize),
+    gemm: GemmFn,
     quantize: QuantizeFn,
     row_f32: DotFloat,
     row_f16: DotFloat,
@@ -137,6 +138,25 @@ pub struct Kernels {
     tile_dot4: Option<TileDot4>,
     tile_fill: TileFill,
 }
+
+/// The most rows of `a` that [`Kernels::gemm`] multiplies at once.
+pub const GEMM_ROWS: usize = 6;
+
+/// The outputs of a panel of [`Kernels::gemm`]: each step of its depth
+/// holds this many floats, one for each output.
+pub const GEMM_COLS: usize = 16;
+
+/// See [`Kernels::gemm`].
+type GemmFn = unsafe fn(
+    a: *const f32,
+    a_stride: usize,
+    rows: usize,
+    panel: *const f32,
+    depth: usize,
+    c: *mut f32,
+    c_stride: usize,
+    cols: usize,
+);
 
 /// See [`Kernels::scan_row`].
 type ScanRowFn =
@@ -358,6 +378,53 @@ impl Kernels {
                 len,
                 scores.as_mut_ptr(),
                 stride,
+            )
+        }
+    }
+
+    /// Adds the product of a few rows of `a` and a panel to a block of `c`,
+    /// the step of a matrix multiply that keeps its sums in registers:
+    ///
+    /// ```text
+    /// c[i * c_stride + j] += sum over k of a[i * a_stride + k] * panel[k * GEMM_COLS + j]
+    /// ```
+    ///
+    /// for the `rows` rows of `a`, at most [`GEMM_ROWS`], and the first
+    /// `cols` of the panel's [`GEMM_COLS`] outputs. The panel holds the
+    /// depth's steps one after another, the outputs of each side by side,
+    /// so that one load serves every row. A matrix whose rows are outputs
+    /// is packed that way a few rows at a time (see `media/gemm.rs`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn gemm(
+        &self,
+        a: &[f32],
+        a_stride: usize,
+        rows: usize,
+        panel: &[f32],
+        c: &mut [f32],
+        c_stride: usize,
+        cols: usize,
+    ) {
+        let depth = panel.len() / GEMM_COLS;
+        if rows == 0 || depth == 0 {
+            return;
+        }
+        assert!(rows <= GEMM_ROWS && (1..=GEMM_COLS).contains(&cols));
+        assert!(a_stride >= depth && a.len() >= (rows - 1) * a_stride + depth);
+        assert!(c_stride >= cols && c.len() >= (rows - 1) * c_stride + cols);
+        // SAFETY: the asserts above bound every read of `a` and the panel,
+        // and every write of `c`.
+        unsafe {
+            (self.gemm)(
+                a.as_ptr(),
+                a_stride,
+                rows,
+                panel.as_ptr(),
+                depth,
+                c.as_mut_ptr(),
+                c_stride,
+                cols,
             )
         }
     }

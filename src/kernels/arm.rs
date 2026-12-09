@@ -75,6 +75,7 @@ const fn kernels(
         silu_mul,
         gelu_mul,
         softmax,
+        gemm,
         quantize,
         row_f32,
         row_f16,
@@ -835,6 +836,72 @@ unsafe fn softmax(x: *mut f32, n: usize) {
         }
         for t in i..n {
             *x.add(t) *= inverse;
+        }
+    }
+}
+
+/// See [`Kernels::gemm`]. Each row's sixteen sums stay in four registers
+/// through the whole depth, so six rows take 24 of the 32, and each step
+/// loads the panel's four vectors once for all of them.
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm(
+    a: *const f32,
+    a_stride: usize,
+    rows: usize,
+    panel: *const f32,
+    depth: usize,
+    c: *mut f32,
+    c_stride: usize,
+    cols: usize,
+) {
+    let at = (a, a_stride, panel, depth, c, c_stride, cols);
+    // SAFETY: forwarded contract, for as many rows as the call has.
+    unsafe {
+        match rows {
+            6 => gemm_rows::<6>(at),
+            5 => gemm_rows::<5>(at),
+            4 => gemm_rows::<4>(at),
+            3 => gemm_rows::<3>(at),
+            2 => gemm_rows::<2>(at),
+            _ => gemm_rows::<1>(at),
+        }
+    }
+}
+
+/// What [`gemm`] hands on: the operands without the number of rows.
+type GemmAt = (*const f32, usize, *const f32, usize, *mut f32, usize, usize);
+
+/// [`gemm`] for `R` rows.
+#[inline(always)]
+unsafe fn gemm_rows<const R: usize>((a, a_stride, panel, depth, c, c_stride, cols): GemmAt) {
+    // SAFETY: the caller guarantees `R` rows of `a` and `c` and a panel of
+    // `depth` steps of 16 floats.
+    unsafe {
+        let mut sums = [[vdupq_n_f32(0.0); 4]; R];
+        for k in 0..depth {
+            let step = panel.add(k * 16);
+            let panel = [
+                vld1q_f32(step),
+                vld1q_f32(step.add(4)),
+                vld1q_f32(step.add(8)),
+                vld1q_f32(step.add(12)),
+            ];
+            for (i, sums) in sums.iter_mut().enumerate() {
+                let x = vld1q_dup_f32(a.add(i * a_stride + k));
+                for (sum, &weights) in sums.iter_mut().zip(&panel) {
+                    *sum = vfmaq_f32(*sum, weights, x);
+                }
+            }
+        }
+        for (i, sums) in sums.iter().enumerate() {
+            let out = c.add(i * c_stride);
+            let mut lanes = [0.0f32; 16];
+            for (q, sum) in sums.iter().enumerate() {
+                vst1q_f32(lanes.as_mut_ptr().add(4 * q), *sum);
+            }
+            for (j, lane) in lanes.iter().enumerate().take(cols) {
+                *out.add(j) += lane;
+            }
         }
     }
 }
