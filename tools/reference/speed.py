@@ -82,9 +82,10 @@ class SmaLLM(Engine):
 
     def run(self, model):
         o = self.options
+        # On the CPU, also where there are GPUs.
         command = self.command(
-            o.smallm, "bench", model, "-p", o.prompt, "-n", o.tokens, "-r", 1, "-t", o.threads,
-            "--threads-batch", o.threads_batch or o.threads,
+            o.smallm, "bench", model, "--device", "cpu", "-p", o.prompt, "-n", o.tokens,
+            "-r", 1, "-t", o.threads, "--threads-batch", o.threads_batch or o.threads,
         )
         out = subprocess.run(command, capture_output=True, text=True, check=True).stdout
         speed = lambda what: float(re.search(what + r"\s+([\d.]+) tokens/s", out)[1])
