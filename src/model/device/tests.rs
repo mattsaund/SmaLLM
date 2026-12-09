@@ -616,7 +616,17 @@ fn rows_take_the_place_of_embeddings() {
                 session.logits().to_vec()
             };
             let expected = run(&mut session(&model, 64, None));
-            let most = allowed(&expected, &run(&mut fast_session(&model)));
+            let fast = run(&mut fast_session(&model));
+            // Tiny Gemma 3n amplifies rounding by amounts that differ between
+            // cards. In batches of 64 its logits were off by 0.14 untied and
+            // 0.10 tied on an RTX 5060 Ti, and by 0.03 and 0.14 on an RTX
+            // 3060. The CPU's fast kernels move them by 0.05 to 0.07, and
+            // single rows are off by 0.001 to 0.03. It is held to four times
+            // the CPU's drift.
+            let most = match arch {
+                "gemma3n" => 2.0 * allowed(&expected, &fast),
+                _ => allowed(&expected, &fast),
+            };
             for batch in [1, 5, 64] {
                 let mut on_gpu = session(&model, batch, Some(info.clone()));
                 assert_eq!(on_gpu.places().len(), 1, "{arch} runs on the GPU");
