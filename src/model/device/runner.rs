@@ -39,6 +39,65 @@ const KEPT_PROGRAMS: usize = 24;
 const SLOW_COPY: Duration = Duration::from_micros(150);
 const PIECES: usize = 4;
 
+/// Steps of one row that each shape of the products with one vector is timed
+/// on in a turn, and the turns.
+const TUNING_STEPS: usize = 8;
+const TUNING_TURNS: usize = 3;
+
+/// The shape of products with one vector, chosen by timing the steps of one
+/// row that generate tokens.
+///
+/// More workgroups keep more loads going on one card and run out of room on
+/// another: on an RTX 5060 Ti, workgroups of two rows made Granite 4.0 H 1B
+/// generate 13 percent faster than workgroups of four, and on an RTX 3060
+/// they made Phi-4-mini generate 79 tokens per second where four made 104.
+/// Timing the products alone at load chose wrong for some models, since a
+/// token is more than its products. So the first steps of one row take turns
+/// in each shape, eight at a time, and the shape with the faster step stays.
+/// Both shapes sum each row the same way, so the tokens are the same.
+struct Tuning {
+    shapes: [u32; 2],
+    /// The shape that runs now, steps timed in this turn, turns taken.
+    now: usize,
+    steps: usize,
+    turns: usize,
+    /// The fastest step of each shape.
+    best: [Duration; 2],
+}
+
+impl Tuning {
+    /// Timing between workgroups of `alone` rows and of `at_once`, where the
+    /// backend offers both.
+    fn new(alone: u32, at_once: u32) -> Option<Tuning> {
+        (alone != at_once).then_some(Tuning {
+            shapes: [alone, at_once],
+            now: 0,
+            steps: 0,
+            turns: 0,
+            best: [Duration::MAX; 2],
+        })
+    }
+
+    /// Takes a step's time. The shape to record programs with from now on,
+    /// when it changes, and whether that is the end of the timing.
+    fn took(&mut self, took: Duration) -> Option<(u32, bool)> {
+        self.best[self.now] = self.best[self.now].min(took);
+        self.steps += 1;
+        if self.steps < TUNING_STEPS {
+            return None;
+        }
+        self.steps = 0;
+        self.turns += 1;
+        if self.turns < TUNING_TURNS {
+            self.now ^= 1;
+            return Some((self.shapes[self.now], false));
+        }
+        // The second shape stays where it is clearly faster.
+        let faster = self.best[1].as_secs_f64() < 0.95 * self.best[0].as_secs_f64();
+        Some((self.shapes[usize::from(faster)], true))
+    }
+}
+
 /// Where a row of a batch stands, as the shaders read it.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -152,6 +211,8 @@ pub struct Runner {
     clock: u64,
     /// Rows of the last batch.
     rows: usize,
+    /// The timing of steps of one row in each shape, until it ends.
+    tuning: Option<Tuning>,
 }
 
 impl Runner {
@@ -327,7 +388,8 @@ impl Runner {
             let [a, b] = cut(&block, sizes);
             scratch.top = [a, b];
         }
-        Ok(Runner {
+        let tuning = Tuning::new(device.rows_alone(), device.rows_at_once());
+        let runner = Runner {
             subgroup: device.subgroup(),
             at_once: device.at_once(),
             most_across: device.most_across(),
@@ -360,7 +422,31 @@ impl Runner {
             programs: HashMap::new(),
             clock: 0,
             rows: 0,
-        })
+            tuning,
+        };
+        Ok(runner)
+    }
+
+    /// Times a step of one row for [`Tuning`]. When the shape changes,
+    /// programs are recorded again.
+    fn tune(&mut self, took: Duration) {
+        let Some(tuning) = &mut self.tuning else {
+            return;
+        };
+        let Some((rows_alone, done)) = tuning.took(took) else {
+            return;
+        };
+        if done {
+            self.tuning = None;
+        }
+        if rows_alone != self.rows_alone {
+            self.rows_alone = rows_alone;
+            let mut device = lock(&self.device);
+            for (_, recorded) in self.programs.drain() {
+                device.discard(recorded.compiled);
+                device.free(recorded.arguments);
+            }
+        }
     }
 
     /// The device this runs on.
@@ -442,13 +528,18 @@ impl Runner {
             },
         };
         let compiled = self.program(&shape)?;
-        {
+        let took = {
             let mut device = lock(&self.device);
             device.wait()?;
             self.write_batch(&**device, parts, input, rope);
             self.write_inputs(&**device, per_layer, count);
+            let start = Instant::now();
             device.submit(compiled)?;
             device.wait()?;
+            start.elapsed()
+        };
+        if count == 1 {
+            self.tune(took);
         }
         self.rows = count;
         let n_vocab = self.model.config.n_vocab;

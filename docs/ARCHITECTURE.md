@@ -761,7 +761,11 @@ where the rows stand, the rotary tables and the tokens.
 - **A token is a few steps.** Steps that wait for each other cost microseconds,
   so a layer is five of them for a few rows: norms are taken apart, the
   activation is computed as inputs are loaded, and attention writes the cache.
-  One row and several take the same shaders and agree to the last bit.
+  One row and several take the same shaders and agree to the last bit. A
+  product with one row waits for memory, and how many rows a workgroup of it
+  takes depends on the card: two kept an RTX 5060 Ti busier, four an RTX
+  3060, by up to 30 percent. So the first steps of one row take turns in
+  each, and the faster stays.
 - **A prompt is arithmetic.** Matrix units multiply tiles of 16 by 16 half
   floats, whose layout all the shaders of a prompt share. Of the last layer,
   only the wanted rows are computed, as a few rows are.
