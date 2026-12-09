@@ -12,8 +12,9 @@
 
 use std::ops::Range;
 
-use super::Projector;
+use super::{Projector, gemm};
 use crate::error::{Error, Result};
+use crate::kernels::{GEMM_COLS, GEMM_ROWS};
 use crate::model::{Linear, Norm};
 use crate::tensor::TensorType;
 
@@ -21,8 +22,18 @@ use crate::tensor::TensorType;
 /// would not stay in a cache.
 const CHUNK: usize = 64;
 
-/// Queries that a unit of attention scores together.
-const QUERIES: usize = 32;
+/// Queries that a unit of attention scores together: whole groups of the
+/// rows that the matrix multiply's step takes at once.
+const QUERIES: usize = 8 * GEMM_ROWS;
+
+/// Rows that a block's network takes at once. Its middle, 576 rows of a
+/// few thousand floats, is about ten megabytes, and the matrix multiply
+/// has three blocks of rows to share between the threads.
+const NETWORK_ROWS: usize = 576;
+
+/// Rows from which a matrix of floats takes the matrix multiply of
+/// `gemm.rs`. Fewer meet it row by row in the engine.
+const GEMM_FROM: usize = 16;
 
 /// The activation of the networks of the blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,14 +227,14 @@ impl Vit {
         }
     }
 
-    /// The network of a block on the normalized rows `h`, in place, a few
-    /// hundred rows at a time so that its wide middle stays small. With a
+    /// The network of a block on the normalized rows `h`, in place,
+    /// [`NETWORK_ROWS`] at a time so that its wide middle stays small. With a
     /// gate, the activation of the gate times the up projection, as
     /// llama.cpp's `build_ffn` does. Without, the activation of the up
     /// projection alone.
     fn network(&self, projector: &Projector, block: &Block, h: &mut [f32]) {
         let (d, n_ff) = (self.width, block.up.rows);
-        let rows = 256;
+        let rows = NETWORK_ROWS;
         let kernels = projector.kernels();
         let mut up = vec![0.0f32; rows * n_ff];
         let mut gate = vec![0.0f32; if block.gate.is_some() { rows * n_ff } else { 0 }];
@@ -248,22 +259,28 @@ impl Vit {
                     (up, &ones)
                 }
             };
+            // The activation, a few rows on each thread.
             let gated = block.gate.is_some();
-            for (index, row) in active.chunks_mut(n_ff).enumerate() {
-                let by = match gated {
-                    true => &by[index * n_ff..(index + 1) * n_ff],
-                    false => by,
-                };
-                match self.activation {
-                    Activation::Gelu => kernels.gelu_mul(row, by),
-                    Activation::Silu => kernels.silu_mul(row, by),
-                    Activation::GeluQuick => {
-                        for (value, by) in row.iter_mut().zip(by) {
-                            *value = *value / (1.0 + (-1.702 * *value).exp()) * by;
+            let (activation, active_at) = (self.activation, super::SharedOut(active.as_mut_ptr()));
+            projector.pool().ranges(count, 16, &|rows: Range<usize>| {
+                for index in rows {
+                    // SAFETY: each row is taken by one thread, inside `active`.
+                    let row = unsafe { active_at.slice(index * n_ff, n_ff) };
+                    let by = match gated {
+                        true => &by[index * n_ff..(index + 1) * n_ff],
+                        false => by,
+                    };
+                    match activation {
+                        Activation::Gelu => kernels.gelu_mul(row, by),
+                        Activation::Silu => kernels.silu_mul(row, by),
+                        Activation::GeluQuick => {
+                            for (value, by) in row.iter_mut().zip(by) {
+                                *value = *value / (1.0 + (-1.702 * *value).exp()) * by;
+                            }
                         }
                     }
                 }
-            }
+            });
             let out = match &block.gate {
                 Some(_) => &gate[..count * n_ff],
                 None => &up[..count * n_ff],
@@ -273,8 +290,10 @@ impl Vit {
     }
 }
 
-/// Multiplies the rows of `x`, `cols` wide, by each map of `targets`, in
-/// chunks of [`CHUNK`] rows.
+/// Multiplies the rows of `x`, `cols` wide, by each map of `targets`.
+/// Matrices of floats take a matrix multiply of their own (`gemm.rs`) once
+/// there are a few rows. The engine multiplies the others, in chunks of
+/// [`CHUNK`] rows.
 pub(crate) fn multiply(
     projector: &Projector,
     x: &[f32],
@@ -282,11 +301,14 @@ pub(crate) fn multiply(
     targets: &mut [(&Linear, &mut [f32])],
 ) {
     let n = x.len() / cols;
-    // Maps of floats meet many rows better in blocks of their own.
-    let floats = |linear: &Linear| matches!(linear.matrix.ty, TensorType::F32 | TensorType::F16);
-    if n >= CHUNK && targets.iter().all(|(linear, _)| floats(linear)) {
+    let map = projector.gguf().mapping();
+    if n >= GEMM_FROM
+        && targets
+            .iter()
+            .all(|(linear, _)| gemm::takes(linear.matrix.ty))
+    {
         for (linear, out) in targets.iter_mut() {
-            multiply_floats(projector, x, cols, linear, out);
+            gemm::multiply(projector, map, x, cols, linear, out);
         }
         return;
     }
@@ -300,65 +322,6 @@ pub(crate) fn multiply(
             })
             .collect();
         projector.multiply(&x[start * cols..end * cols], cols, &mut parts);
-    }
-}
-
-/// Weight rows that a unit of [`multiply_floats`] widens and meets rows
-/// with, and the rows of `x` it meets them with.
-const FLOAT_ROWS: usize = 16;
-const FLOAT_VECTORS: usize = 256;
-
-/// Multiplies the rows of `x` by a map of 16 or 32-bit floats. Each unit of
-/// work widens a few rows of the map to 32 bits once, and meets a few
-/// hundred rows of `x` with them, four at a time, which the engine's row by
-/// row kernels do not share between rows of `x`.
-fn multiply_floats(
-    projector: &Projector,
-    x: &[f32],
-    cols: usize,
-    linear: &Linear,
-    out: &mut [f32],
-) {
-    let n = x.len() / cols;
-    let rows = linear.rows;
-    let matrix = &linear.matrix;
-    let map = projector.gguf().mapping();
-    let kernels = projector.kernels();
-    let blocks = rows.div_ceil(FLOAT_ROWS);
-    let chunks = n.div_ceil(FLOAT_VECTORS);
-    let out_at = super::SharedOut(out.as_mut_ptr());
-    let total = out.len();
-    let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..projector.pool().threads())
-        .map(|_| std::sync::Mutex::new(Vec::new()))
-        .collect();
-    projector
-        .pool()
-        .run_slotted(blocks * chunks, &|unit, slot| {
-            let (block, chunk) = (unit % blocks, unit / blocks);
-            let first = block * FLOAT_ROWS;
-            let count = FLOAT_ROWS.min(rows - first);
-            let vectors = chunk * FLOAT_VECTORS..((chunk + 1) * FLOAT_VECTORS).min(n);
-            let mut widened = slots[slot]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            widened.resize(count * cols, 0.0);
-            for (index, row) in widened.chunks_mut(cols).enumerate() {
-                let start = matrix.offset + (linear.first_row + first + index) * matrix.row_bytes;
-                let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-                crate::tensor::quant::dequantize_row(matrix.ty, bytes, row);
-            }
-            let place = vectors.start * rows + first;
-            let len = ((vectors.len() - 1) * rows + count).min(total - place);
-            // SAFETY: each unit writes its own rows of its own vectors, `rows`
-            // apart, and no other unit writes those.
-            let scores = unsafe { out_at.slice(place, len) };
-            let queries = &x[vectors.start * cols..vectors.end * cols];
-            kernels.dot_rows(queries, &widened, cols, scores, rows);
-        });
-    if let Some(bias) = &linear.bias {
-        for row in out.chunks_mut(rows) {
-            add(row, bias);
-        }
     }
 }
 
@@ -439,12 +402,24 @@ fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize) {
     }
 }
 
-/// What a thread of [`attend`] keeps between its units: the scaled
-/// queries, their scores and what they mix.
-type Buffers = (Vec<f32>, Vec<f32>, Vec<f32>);
+/// What a thread of [`attend`] keeps between its units: the scores of its
+/// queries, and what they mix of the values.
+type Buffers = (Vec<f32>, Vec<f32>);
+
+/// Keys or values met in a step of the depth of [`attend`]'s mix.
+const KEYS_AT_ONCE: usize = 256;
 
 /// Attention of each row of `q` to the rows of `k` and `v` in its window,
 /// every head apart, into `out`. Windows cover the rows in order.
+///
+/// Both products are the steps of a matrix multiply ([`Kernels::gemm`]).
+/// The keys of each head and window are packed in panels of 16 keys, so
+/// that a step of the head's width holds a float of each key, and the
+/// values in panels of 16 of the head's floats, a step for each key. The
+/// queries meet the key panels, and the scores, after a softmax, meet the
+/// value panels.
+///
+/// [`Kernels::gemm`]: crate::kernels::Kernels::gemm
 fn attend(
     projector: &Projector,
     q: &[f32],
@@ -458,59 +433,117 @@ fn attend(
     let width = q.len() / n.max(1);
     let head_dim = width / heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    // Each head's keys and values together, row after row.
-    let by_head = |x: &[f32]| {
-        let mut out = vec![0.0f32; x.len()];
-        for (row, values) in x.chunks(width).enumerate() {
-            for (head, values) in values.chunks(head_dim).enumerate() {
-                let at = (head * n + row) * head_dim;
-                out[at..at + head_dim].copy_from_slice(values);
+    let dim_panels = head_dim.div_ceil(GEMM_COLS);
+    // Where the panels of each window start, for one head.
+    let (mut key_at, mut value_at) = (Vec::new(), Vec::new());
+    let (mut keys_size, mut values_size) = (0, 0);
+    for window in windows {
+        key_at.push(keys_size);
+        value_at.push(values_size);
+        keys_size += window.len().div_ceil(GEMM_COLS) * GEMM_COLS * head_dim;
+        values_size += dim_panels * window.len() * GEMM_COLS;
+    }
+    let mut keys = vec![0.0f32; heads * keys_size];
+    let mut values = vec![0.0f32; heads * values_size];
+    let pool = projector.pool();
+    let (keys_at, values_at) = (
+        super::SharedOut(keys.as_mut_ptr()),
+        super::SharedOut(values.as_mut_ptr()),
+    );
+    pool.run(heads * windows.len(), &|unit| {
+        let (head, index) = (unit / windows.len(), unit % windows.len());
+        let window = &windows[index];
+        let len = window.len();
+        // SAFETY: each unit packs the panels of its own head and window.
+        let (keys, values) = unsafe {
+            let keys_len = len.div_ceil(GEMM_COLS) * GEMM_COLS * head_dim;
+            let keys = keys_at.slice(head * keys_size + key_at[index], keys_len);
+            let values = values_at.slice(
+                head * values_size + value_at[index],
+                dim_panels * len * GEMM_COLS,
+            );
+            (keys, values)
+        };
+        for (t, row) in window.clone().enumerate() {
+            let from = row * width + head * head_dim;
+            let (panel, lane) = (t / GEMM_COLS, t % GEMM_COLS);
+            let panel = &mut keys[panel * head_dim * GEMM_COLS..];
+            for (d, &value) in k[from..from + head_dim].iter().enumerate() {
+                panel[d * GEMM_COLS + lane] = value;
+            }
+            for (d, &value) in v[from..from + head_dim].iter().enumerate() {
+                let (panel, lane) = (d / GEMM_COLS, d % GEMM_COLS);
+                values[(panel * len + t) * GEMM_COLS + lane] = value;
             }
         }
-        out
-    };
-    let (keys, values) = (by_head(k), by_head(v));
+    });
     // Units: a head and up to `QUERIES` queries of one window.
     let mut units = Vec::new();
-    for window in windows {
+    for (index, window) in windows.iter().enumerate() {
         for start in window.clone().step_by(QUERIES) {
             let queries = start..(start + QUERIES).min(window.end);
             for head in 0..heads {
-                units.push((head, queries.clone(), window.clone()));
+                units.push((head, queries.clone(), index));
             }
         }
     }
     let kernels = projector.kernels();
     let out_at = super::SharedOut(out.as_mut_ptr());
-    let slots: Vec<std::sync::Mutex<Buffers>> = (0..projector.pool().threads())
+    let slots: Vec<std::sync::Mutex<Buffers>> = (0..pool.threads())
         .map(|_| std::sync::Mutex::default())
         .collect();
-    projector.pool().run_slotted(units.len(), &|unit, slot| {
-        let (head, queries, window) = &units[unit];
+    let mixed_width = dim_panels * GEMM_COLS;
+    pool.run_slotted(units.len(), &|unit, slot| {
+        let (head, queries, index) = &units[unit];
+        let (head, index) = (*head, *index);
+        let window = &windows[index];
         let mut buffers = slots[slot].lock().unwrap_or_else(|p| p.into_inner());
-        let (scaled, scores, mixed) = &mut *buffers;
-        let (count, seen) = (queries.len(), window.len());
-        scaled.clear();
-        for row in queries.clone() {
-            let query = &q[row * width + head * head_dim..row * width + (head + 1) * head_dim];
-            scaled.extend(query.iter().map(|value| value * scale));
-        }
+        let (scores, mixed) = &mut *buffers;
+        let (count, len) = (queries.len(), window.len());
+        let padded = len.div_ceil(GEMM_COLS) * GEMM_COLS;
         scores.clear();
-        scores.resize(count * seen, 0.0);
-        let keys = &keys[(head * n + window.start) * head_dim..(head * n + window.end) * head_dim];
-        kernels.dot_rows(scaled, keys, head_dim, scores, seen);
-        for row in scores.chunks_mut(seen) {
+        scores.resize(count * padded, 0.0);
+        let keys = &keys[head * keys_size + key_at[index]..];
+        for panel in 0..len.div_ceil(GEMM_COLS) {
+            let steps = &keys[panel * head_dim * GEMM_COLS..(panel + 1) * head_dim * GEMM_COLS];
+            let cols = GEMM_COLS.min(len - panel * GEMM_COLS);
+            for group in (0..count).step_by(GEMM_ROWS) {
+                let size = GEMM_ROWS.min(count - group);
+                let first = (queries.start + group) * width + head * head_dim;
+                let a = &q[first..first + (size - 1) * width + head_dim];
+                let at = group * padded + panel * GEMM_COLS;
+                let c = &mut scores[at..at + (size - 1) * padded + cols];
+                kernels.gemm(a, width, size, steps, c, padded, cols);
+            }
+        }
+        for row in scores.chunks_mut(padded) {
+            let row = &mut row[..len];
+            row.iter_mut().for_each(|score| *score *= scale);
             kernels.softmax(row);
         }
         mixed.clear();
-        mixed.resize(count * head_dim, 0.0);
-        let values =
-            &values[(head * n + window.start) * head_dim..(head * n + window.end) * head_dim];
-        kernels.mix_rows(scores, values, head_dim, mixed, seen);
+        mixed.resize(count * mixed_width, 0.0);
+        let values = &values[head * values_size + value_at[index]..];
+        for panel in 0..dim_panels {
+            let cols = GEMM_COLS.min(head_dim - panel * GEMM_COLS);
+            for from in (0..len).step_by(KEYS_AT_ONCE) {
+                let depth = KEYS_AT_ONCE.min(len - from);
+                let at = (panel * len + from) * GEMM_COLS;
+                let steps = &values[at..at + depth * GEMM_COLS];
+                for group in (0..count).step_by(GEMM_ROWS) {
+                    let size = GEMM_ROWS.min(count - group);
+                    let first = group * padded + from;
+                    let a = &scores[first..first + (size - 1) * padded + depth];
+                    let at = group * mixed_width + panel * GEMM_COLS;
+                    let c = &mut mixed[at..at + (size - 1) * mixed_width + cols];
+                    kernels.gemm(a, padded, size, steps, c, mixed_width, cols);
+                }
+            }
+        }
         for (index, row) in queries.clone().enumerate() {
             // SAFETY: each unit writes its own head of its own rows.
             let target = unsafe { out_at.slice(row * width + head * head_dim, head_dim) };
-            target.copy_from_slice(&mixed[index * head_dim..(index + 1) * head_dim]);
+            target.copy_from_slice(&mixed[index * mixed_width..index * mixed_width + head_dim]);
         }
     });
 }

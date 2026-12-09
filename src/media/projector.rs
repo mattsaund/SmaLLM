@@ -310,9 +310,14 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gguf::testing::Builder;
+
+    /// A projector of a tiny Gemma 3 encoder, for the tests of others.
+    pub(crate) fn tiny() -> Projector {
+        file(vision).unwrap()
+    }
 
     fn file(build: impl FnOnce(&mut Builder)) -> Result<Projector> {
         let mut builder = Builder::new();

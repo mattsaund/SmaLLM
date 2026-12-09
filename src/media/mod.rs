@@ -19,8 +19,10 @@
 //! | `vision.rs`    | The encoders of images, by the kind of projector.    |
 //! | `qwen.rs`      | Those of the Qwen VL models.                         |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
+//! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 
+mod gemm;
 mod projector;
 mod qwen;
 mod resize;
