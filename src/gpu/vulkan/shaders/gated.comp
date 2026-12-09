@@ -111,59 +111,38 @@ float square4(uint row, uint quad) {
     return dot(value, value);
 }
 
-// One group of a row by each subgroup.
-void by_subgroup() {
-    uint row = first_row + gl_WorkGroupID.y;
-    uint out_row = gl_WorkGroupID.y;
-    uint lane = gl_SubgroupInvocationID;
-    uint which = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    uint quads = group / 4;
-    uint first = which * quads;
-    if (which * group < width) {
-        float scale = 1.0;
-        if (NORMED != 0) {
-            float sum = 0.0;
-            for (uint i = lane; i < quads; i += gl_SubgroupSize) {
-                sum += square4(row, first + i);
-            }
-            scale = inversesqrt(subgroupAdd(sum) / float(group) + eps);
-        }
-        for (uint i = lane; i < quads; i += gl_SubgroupSize) {
-            make4(row, out_row, first + i, i, scale);
-        }
-    }
-    // The padding of the row, which a product reads.
-    if (which == 0) {
-        for (uint quad = width / 4 + lane; quad < out_stride / 4; quad += gl_SubgroupSize) {
-            put4(result, TILED_OUT, out_row, quad, out_stride, vec4(0.0));
-        }
-    }
-}
-
 void main() {
-    if (BY_SUBGROUP != 0) {
-        by_subgroup();
-        return;
-    }
-    uint row = first_row + gl_WorkGroupID.x;
-    uint out_row = gl_WorkGroupID.x;
+    // A workgroup makes a row, one group of the norm after another. With
+    // BY_SUBGROUP, each subgroup makes one group of a row: the workgroup's
+    // invocations, or the subgroup's, share the group's elements.
+    bool alone = BY_SUBGROUP != 0;
+    uint out_row = alone ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint row = first_row + out_row;
+    uint index = alone ? gl_SubgroupInvocationID : gl_LocalInvocationIndex;
+    uint size = alone ? gl_SubgroupSize : gl_WorkGroupSize.x;
+    uint which = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint begin = alone ? which * group : 0;
+    uint end = alone ? min(begin + group, width) : width;
     uint quads = group / 4;
-    for (uint first = 0; first < width; first += group) {
+    for (uint first = begin; first < end; first += group) {
         // What the norm scales the group by.
         float scale = 1.0;
         if (NORMED != 0) {
             float sum = 0.0;
-            for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
+            for (uint i = index; i < quads; i += size) {
                 sum += square4(row, first / 4 + i);
             }
-            scale = inversesqrt(workgroup_add(sum) / float(group) + eps);
+            sum = alone ? subgroupAdd(sum) : workgroup_add(sum);
+            scale = inversesqrt(sum / float(group) + eps);
         }
-        for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
+        for (uint i = index; i < quads; i += size) {
             make4(row, out_row, first / 4 + i, i, scale);
         }
     }
     // The padding of the row, which a product reads.
-    for (uint quad = width / 4 + gl_LocalInvocationIndex; quad < out_stride / 4; quad += 128) {
-        put4(result, TILED_OUT, out_row, quad, out_stride, vec4(0.0));
+    if (!alone || which == 0) {
+        for (uint quad = width / 4 + index; quad < out_stride / 4; quad += size) {
+            put4(result, TILED_OUT, out_row, quad, out_stride, vec4(0.0));
+        }
     }
 }
