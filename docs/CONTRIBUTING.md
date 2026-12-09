@@ -343,8 +343,8 @@ SmaLLM/
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
-│       ├── hear.c           sounds through llama.cpp's encoders, for tests/golden/hear
-│       ├── media.c          images through llama.cpp's encoders, for tests/compare.rs
+│       ├── media.c          images and sounds through llama.cpp's encoders, for
+│       │                    tests/golden/hear and tests/compare.rs
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image
 ├── docs/

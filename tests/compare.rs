@@ -176,7 +176,7 @@ fn logits_match_the_reference() {
 /// llama.cpp's, from `tools/reference/media.c`:
 ///
 /// ```sh
-/// media embed model.gguf mmproj.gguf image.png reference.bin
+/// media rows model.gguf mmproj.gguf image.png reference.bin
 /// SMALLM_COMPARE_IMAGE_ROWS="mmproj.gguf image.png reference.bin" \
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
@@ -242,7 +242,7 @@ fn image_rows_match_the_reference() {
 /// `tools/reference/media.c`:
 ///
 /// ```sh
-/// media prompt model.gguf mmproj.gguf image.png prompt.txt reference.bin
+/// media logits model.gguf mmproj.gguf image.png prompt.txt reference.bin
 /// SMALLM_COMPARE_IMAGE="model.gguf mmproj.gguf image.png prompt.txt reference.bin" \
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
@@ -251,7 +251,7 @@ fn image_rows_match_the_reference() {
 /// it. The tokens of the text around the image are printed, to be held to
 /// those `media` prints.
 ///
-/// A sixth path, the rows that `media embed` wrote of the same image, puts
+/// A sixth path, the rows that `media rows` wrote of the same image, puts
 /// llama.cpp's rows in the place of this encoder's as well. How far those
 /// logits are from the reference is the language model's share of the
 /// difference.

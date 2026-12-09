@@ -13,7 +13,7 @@ side of that comparison.
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
-| `hear.c` | Sounds through llama.cpp's encoders (libmtmd): their rows, and greedy answers about them. |
+| `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -188,21 +188,24 @@ The first prints the prompt and the greedy tokens as the `context` and
 second writes the wave of the codes in a file, without the quiet start.
 `tests/golden/speech` holds both for one text, and 48 of its codes.
 
-## Compare hearing
+## Compare images and sounds
 
-`hear.c` gives a sound to a model through the encoders of its `mmproj`
-file, as `llama-mtmd-cli` does. It is built like `ref.c`, with mtmd's
-headers and library as well: `-Illama.cpp/tools/mtmd -lmtmd`.
+`media.c` gives an image or a sound to a model through the encoders of its
+`mmproj` file, as `llama-mtmd-cli` does. It is built like `ref.c`, with
+mtmd's headers and library as well: `-Illama.cpp/tools/mtmd -lmtmd`.
 
 ```sh
-./hear rows Llama-3.2-1B-Instruct-Q4_K_M.gguf mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf jfk.wav rows.bin
-./hear greedy Llama-3.2-1B-Instruct-Q4_K_M.gguf mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf jfk.wav prompt.txt 40
+./media rows Llama-3.2-1B-Instruct-Q4_K_M.gguf mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf jfk.wav rows.bin
+./media greedy Llama-3.2-1B-Instruct-Q4_K_M.gguf mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf jfk.wav prompt.txt 40
+./media logits Qwen3-VL-2B-Instruct-Q8_0.gguf mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf photo.jpg prompt.txt logits.bin
 ```
 
-The first writes the rows the encoders make, as raw 32-bit floats. The
-second prints the pieces of a prompt, the ids of each run of text and the
-rows of each piece of media, and the greedy tokens after it. The prompt's
-text has `<__media__>` where the sound goes. Each file in
+`rows` writes the rows the encoders make, as raw 32-bit floats. `greedy`
+prints the pieces of a prompt, the ids of each run of text and the rows of
+each piece of media, and the greedy tokens after it. `logits` writes the
+logits after the prompt. The prompt's text has `<__media__>` where the
+image or sound goes. `tests/compare.rs` holds SmaLLM's encoders of images
+to the first and the last, by hand. Each file in
 `tests/golden/hear` is three lines that name the model, the encoders and
 the sound, followed by what `greedy` printed. Give llama.cpp the sound at
 16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of

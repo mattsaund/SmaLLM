@@ -507,7 +507,7 @@ fn check_speech(name: &str) {
 /// What a model answers about a sound, through the encoders of a llama.cpp
 /// `mmproj` file: the pieces of the prompt, text and rows of media, and the
 /// greedy tokens after it. The files in `golden/hear` come from
-/// `tools/reference/hear.c`. Each test has a prompt with `<__media__>`
+/// `tools/reference/media.c greedy`. Each test has a prompt with `<__media__>`
 /// where the sound goes, and the reference's results. They share a sound:
 /// the first seconds of John F. Kennedy's inaugural address, from
 /// whisper.cpp's samples, as 8-bit samples at 16 kHz.
