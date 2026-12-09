@@ -565,6 +565,7 @@ mod flag {
     pub const TILED: u32 = 65536;
     pub const OWN_GAINS: u32 = 131072;
     pub const VALUES_ARE_KEYS: u32 = 262144;
+    pub const ALIBI: u32 = 524288;
 }
 
 impl Recorder<'_> {
@@ -1068,6 +1069,7 @@ impl Recorder<'_> {
         set(fused, flag::FUSED);
         set(many, flag::TILED | flag::HALVES);
         set(config.attention_softcap > 0.0, flag::SOFTCAP);
+        set(config.alibi > 0.0, flag::ALIBI);
         set(w.sinks.is_some(), flag::SINKS);
         set(!config.causal, flag::BOTH_WAYS);
         set(config.chunked, flag::CHUNKED);
@@ -2781,7 +2783,7 @@ impl Recorder<'_> {
         for span in [q_scales, k_scales, sinks, scratch.gates] {
             bytes.extend_from_slice(&span.address.to_le_bytes());
         }
-        for value in [config.clamp_qkv, config.attention_softcap] {
+        for value in [config.clamp_qkv, config.attention_softcap, config.alibi] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.resize(RARE, 0);

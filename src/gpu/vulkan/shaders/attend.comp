@@ -193,6 +193,7 @@ void main() {
         weight_sum = invocation == 0 ? 1.0 : 0.0;
     }
 
+    float slope = has(ALIBI) ? alibi_slope(head) : 0.0;
     for (uint c = first / 256; c <= (end - 1) / 256; c++) {
         chunk = row.table.at[layer * row.stride + c];
         uint start = c * 256;
@@ -225,6 +226,9 @@ void main() {
             }
             if (has(SOFTCAP)) {
                 score[n] = soft_capped(score[n], rare.softcap);
+            }
+            if (has(ALIBI)) {
+                score[n] -= slope * abs(float(int(position) - int(start + slot)));
             }
             if (slot < low || slot >= high) {
                 score[n] = -1e30;

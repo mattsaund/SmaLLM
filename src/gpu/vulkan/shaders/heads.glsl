@@ -49,6 +49,9 @@ const uint OWN_GAINS = 131072;
 // The values are the keys, of which only a part is read (latent attention).
 // The cache has no values then, and nothing writes them.
 const uint VALUES_ARE_KEYS = 262144;
+// Scores fall with the distance between the query's position and the key's,
+// by a slope of each head's own (ALiBi).
+const uint ALIBI = 524288;
 
 // Some drivers get tanh of large numbers wrong.
 float soft_capped(float value, float cap) {
@@ -96,6 +99,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     Floats gates;
     float limit;
     float softcap;
+    // The steepest slope of `ALIBI`'s.
+    float alibi;
 };
 
 layout(push_constant, scalar) uniform Push {
@@ -122,6 +127,17 @@ layout(push_constant, scalar) uniform Push {
     // Rows that are attended for.
     uint rows_in_batch;
 };
+
+// What a score of `head` loses for each position between the query and the
+// key with `ALIBI`: powers of two, as `distance.rs` makes them.
+float alibi_slope(uint head) {
+    uint n = 1u << findMSB(heads);
+    float steepest = rare.alibi;
+    if (head < n) {
+        return exp2(-steepest / float(n) * float(head + 1));
+    }
+    return exp2(-steepest / float(2 * n) * float(2 * (head - n) + 1));
+}
 
 // An element of a projection.
 float projected(Floats from, uint row, uint width, uint column, float scale) {

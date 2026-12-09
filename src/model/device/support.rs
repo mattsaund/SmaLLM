@@ -112,7 +112,8 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         unit_heads,
         conv_kernel: _,
         per_layer_embd: _,
-        alibi,
+        // Each layer says whether its devices know it.
+        alibi: _,
         post_gain_first,
         unit_post_norm,
         norm_groups,
@@ -170,7 +171,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         (inner_eps.is_some(), "its norms inside of attention"),
         (*embedding_skips, "embeddings that join every block"),
         (*unit_heads, "norms of what heads put out"),
-        (*alibi != 0.0, "attention by distance"),
         (*post_gain_first, "gains before norms"),
         (*unit_post_norm, "norms without gains after blocks"),
         (*norm_groups > 1, "norms over parts of a row"),
@@ -269,6 +269,7 @@ pub fn layer_lacks(
         || (attends && mla.is_none() && *head_dim > 256);
     let lacks = first(&[
         (gemma && !has(Feature::Gemma), NOT_YET),
+        (config.alibi != 0.0 && !has(Feature::Alibi), NOT_YET),
         (
             recurrent && config.parallel,
             "networks beside recurrent blocks",

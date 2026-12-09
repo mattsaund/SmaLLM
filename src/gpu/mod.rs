@@ -112,6 +112,9 @@ pub(crate) enum Feature {
     /// Control vectors, which add to the output of blocks through the norm's
     /// kernel, an update one row long for every row.
     Steering,
+    /// Attention by distance (ALiBi): flag `ALIBI` of the attention shaders,
+    /// and its steepest slope among their rare arguments.
+    Alibi,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

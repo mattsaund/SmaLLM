@@ -123,6 +123,7 @@ void main() {
         sums[i] = MatrixC(0.0);
     }
     float top = has(SINKS) ? rare.sinks.at[head] : -1e30;
+    float slope = has(ALIBI) ? alibi_slope(head) : 0.0;
     float weight_sum = has(SINKS) && member == 0 ? 1.0 : 0.0;
 
     for (uint b = first_block; b <= last_block; b++) {
@@ -159,6 +160,9 @@ void main() {
                 value = soft_capped(value, rare.softcap);
             }
             uint position = b * BLOCK + slot;
+            if (has(ALIBI)) {
+                value -= slope * abs(float(int(row.position) - int(position)));
+            }
             own_scores[i] = position >= range.x && position < range.y ? value : -1e30;
             best = max(best, own_scores[i]);
         }
