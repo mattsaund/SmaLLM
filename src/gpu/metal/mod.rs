@@ -238,8 +238,9 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
         // The kernels of what came to Vulkan after 0.7.3 have no shaders here
         // yet. Metal says so in `Backend::has` and the planner keeps those
         // blocks on the CPU (`model/device/support.rs`), so these are never
-        // compiled.
-        Kernel::Inputs | Kernel::Streams | Kernel::Sparse | Kernel::Latent => {
+        // compiled. Top is for a slow bus, and the memory of Apple's GPUs is
+        // the system's.
+        Kernel::Inputs | Kernel::Streams | Kernel::Sparse | Kernel::Latent | Kernel::Top => {
             [COMMON, "", "", "", ""]
         }
     }

@@ -691,6 +691,7 @@ impl Vulkan {
             Kernel::Embed => include_bytes!("spirv/embed.bin"),
             Kernel::Choose => include_bytes!("spirv/choose.bin"),
             Kernel::Sort => include_bytes!("spirv/sort.bin"),
+            Kernel::Top => include_bytes!("spirv/top.bin"),
             Kernel::Gather => include_bytes!("spirv/gather.bin"),
             Kernel::Mix => include_bytes!("spirv/mix.bin"),
             Kernel::Conv => include_bytes!("spirv/conv.bin"),

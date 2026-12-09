@@ -37,6 +37,18 @@ pub const FEW: usize = 8;
 /// Ranges of columns that a matrix is split into at most.
 pub const RANGES: usize = 4;
 
+/// The most likely tokens of a row that `top.comp` finds, and the logits
+/// that a workgroup of it sorts. They are the shader's `TOP` and `PART`.
+pub const TOP: usize = crate::model::forward::TOP_TOKENS;
+const TOP_PART: usize = 2048;
+
+/// Pairs of a token and its logit that a row's lists take after the first
+/// pass of `top.comp` and after the second, of a vocabulary of `n_vocab`.
+pub fn top_pairs(n_vocab: usize) -> (usize, usize) {
+    let first = n_vocab.div_ceil(TOP_PART) * TOP;
+    (first, first.div_ceil(TOP_PART) * TOP)
+}
+
 /// A norm in device memory.
 #[derive(Clone, Copy)]
 pub struct DeviceNorm {
@@ -291,6 +303,9 @@ pub struct Scratch {
     /// What comes out, and where it is copied for the CPU to read.
     pub output: Span,
     pub seen: Span,
+    /// The lists of the most likely tokens of a few rows of logits, as two
+    /// spans that the passes of `top.comp` take turns writing.
+    pub top: [Span; 2],
     /// The router's scores of a batch's rows, the experts that each row
     /// chose, and their weights.
     pub scores: Span,
@@ -374,6 +389,9 @@ pub enum Wanted {
     State,
     /// Logits of some rows, up to [`FEW`].
     Logits(Range<usize>),
+    /// The [`TOP`] most likely tokens of some rows and their logits, up to
+    /// [`FEW`] rows, for a slow bus.
+    Top(Range<usize>),
     /// The final hidden state of every row, normalized.
     Hidden,
     /// The hidden state of every row for layers elsewhere, or for later.
@@ -386,7 +404,7 @@ impl Wanted {
     pub fn rows(&self, count: usize) -> Range<usize> {
         match self {
             Wanted::State => 0..0,
-            Wanted::Logits(rows) => rows.clone(),
+            Wanted::Logits(rows) | Wanted::Top(rows) => rows.clone(),
             Wanted::Hidden | Wanted::Through | Wanted::Kept => 0..count,
         }
     }
@@ -639,7 +657,17 @@ impl Recorder<'_> {
                 self.norm(&output.norm, rows, h, d);
                 self.logits(output, h, count);
             }
-            (Wanted::Hidden | Wanted::Logits(_), None) => unreachable!("the output is elsewhere"),
+            (Wanted::Top(_), Some(output)) => {
+                let h = match self.matrices {
+                    true => self.scratch.last,
+                    false => self.scratch.h,
+                };
+                self.norm(&output.norm, rows, h, d);
+                self.top(output, h, count);
+            }
+            (Wanted::Hidden | Wanted::Logits(_) | Wanted::Top(_), None) => {
+                unreachable!("the output is elsewhere")
+            }
         }
     }
 
@@ -780,6 +808,59 @@ impl Recorder<'_> {
             let seen = self.scratch.seen.floats(first, piece.rows);
             self.program.copy_out(place, seen);
         }
+    }
+
+    /// The [`TOP`] most likely tokens of the rows that `h` has, and their
+    /// logits, for the CPU to read.
+    ///
+    /// On a slow bus, the logits of a whole vocabulary take longer to cross
+    /// it than a small model takes for the rest of a token: 0.7 ms for
+    /// Qwen3's 151,936 on a PCIe 3.0 x1 link. Sampling that only looks at
+    /// the most likely tokens needs no more than these 1 KB of them. Passes
+    /// of `top.comp` sort parts of each row and keep their best, until one
+    /// list is left.
+    fn top(&mut self, output: &DeviceOutput, h: Span, count: usize) {
+        let (model, config) = (self.model, &self.model.config);
+        let matrix = model.weights.matrix(output.matrix);
+        let (factor, cap) = (1.0 / config.logit_scale, config.logit_softcap);
+        let n_vocab = config.n_vocab;
+        let logits = self.scratch.output.floats(0, count * n_vocab);
+        let goes = match factor == 1.0 && cap == 0.0 {
+            true => Output::Write(logits),
+            false => Output::Logits(logits, factor, cap),
+        };
+        self.multiply(matrix, Input::Plain(h), goes, count, n_vocab);
+        let masked = &config.masked_tokens;
+        let (mut from, mut values, mut pass) = (logits, n_vocab, 0);
+        loop {
+            let parts = values.div_ceil(TOP_PART);
+            let kept = parts * TOP;
+            let to = self.scratch.top[pass % 2].floats(0, 2 * count * kept);
+            let mut constants = [0; CONSTANTS];
+            constants[1] = u32::from(pass > 0);
+            self.program.dispatch(Dispatch {
+                kernel: Kernel::Top,
+                constants,
+                push: Push::new()
+                    .span(&from)
+                    .span(&from)
+                    .span(&to)
+                    .u32(values)
+                    .u32(values)
+                    .u32(kept)
+                    .u32(masked.start.min(n_vocab))
+                    .u32(masked.end.min(n_vocab)),
+                groups: Groups([parts as u32, count as u32, 1]),
+                reads: vec![from],
+                writes: vec![to],
+            });
+            (from, values, pass) = (to, kept, pass + 1);
+            if parts == 1 {
+                break;
+            }
+        }
+        let seen = self.scratch.seen.floats(0, 2 * count * TOP);
+        self.program.copy_out(from, seen);
     }
 
     /// The rows that a block reads, and those of them that it computes to its

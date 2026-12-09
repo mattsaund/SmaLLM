@@ -11,7 +11,7 @@ use super::config::{LayerSpec, Mixer};
 use super::context::Context;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
-use super::forward::{Each, LOGIT_ROWS, Part, Rotary, Start as RowStart, Want, Worker};
+use super::forward::{Each, LOGIT_ROWS, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::matmul::TILE_BATCH;
 use super::media::{Media, Prompt, Span, is_media};
@@ -115,6 +115,9 @@ pub struct Session {
     /// Logits of several tokens, for [`eval_rows`](Self::eval_rows). Empty
     /// until it is used.
     logit_rows: Vec<f32>,
+    /// Whether the evaluation that runs needs only the logits of the most
+    /// likely tokens ([`eval_top`](Self::eval_top)).
+    top: bool,
     /// A small model that guesses this one's next tokens.
     drafter: Option<Box<Drafter>>,
 }
@@ -280,6 +283,7 @@ impl Session {
             config,
             n_ctx,
             logit_rows: Vec::new(),
+            top: false,
             drafter: None,
         }
     }
@@ -677,7 +681,17 @@ impl Session {
     /// Appends `tokens` to the context and computes the logits for the
     /// token after them.
     pub fn eval(&mut self, tokens: &[u32]) -> Result<()> {
+        self.eval_top(tokens, None)
+    }
+
+    /// Like [`eval`](Self::eval), where only the `top` most likely tokens
+    /// after a single one need their logits, as a sampler's
+    /// [`top_needed`](crate::sampler::Sampler::top_needed) says. A GPU
+    /// behind a slow bus then sends only those, and the others are negative
+    /// infinity. `None` gives all of them.
+    pub fn eval_top(&mut self, tokens: &[u32], top: Option<usize>) -> Result<()> {
         self.check(tokens)?;
+        self.top = top.is_some_and(|top| top <= TOP_TOKENS);
         self.run(tokens, Goal::Last);
         Ok(())
     }
@@ -999,9 +1013,10 @@ impl Session {
 
     /// Evaluates `tokens`.
     fn run(&mut self, tokens: &[u32], goal: Goal<'_>) {
+        let top = std::mem::take(&mut self.top);
         match goal {
-            Goal::Last if tokens.len() == 1 => self.step(tokens, false),
-            Goal::Rows if !tokens.is_empty() => self.step(tokens, true),
+            Goal::Last if tokens.len() == 1 => self.step(tokens, false, top),
+            Goal::Rows if !tokens.is_empty() => self.step(tokens, true, false),
             _ => self.run_batches(tokens, &[], goal, true),
         }
     }
@@ -1119,7 +1134,7 @@ impl Session {
 
     /// Evaluates a few tokens for the logits after each of them, together
     /// with what the sessions this one shares with evaluate at the time.
-    fn step(&mut self, tokens: &[u32], rows: bool) {
+    fn step(&mut self, tokens: &[u32], rows: bool, top: bool) {
         let n_vocab = self.logits.len();
         // A single token's logits go where they are read from.
         let out = match rows {
@@ -1132,6 +1147,7 @@ impl Session {
                 context: self.context.take().expect(HERE),
                 tokens: tokens.to_vec(),
                 out,
+                top,
             },
         );
         self.context = Some(step.context);

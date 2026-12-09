@@ -329,6 +329,85 @@ fn a_few_rows_are_those_of_single_tokens() {
     }
 }
 
+/// Says that `top`, logits of which only the most likely tokens' were
+/// wanted, has those of `all` for them, and negative infinity for the rest,
+/// none of which is more likely.
+fn has_the_top_of(name: &str, all: &[f32], top: &[f32]) {
+    let kept: Vec<usize> = (0..top.len())
+        .filter(|&token| top[token].is_finite())
+        .collect();
+    let finite = all.iter().filter(|logit| logit.is_finite()).count();
+    assert_eq!(kept.len(), finite.min(128), "{name}: tokens kept");
+    let lowest = kept
+        .iter()
+        .map(|&token| all[token])
+        .fold(f32::INFINITY, f32::min);
+    for (token, (&all, &top)) in all.iter().zip(top).enumerate() {
+        match top.is_finite() {
+            true => assert_eq!(all, top, "{name}: token {token}"),
+            false => assert!(all <= lowest, "{name}: token {token} at {all} was left out"),
+        }
+    }
+}
+
+/// Steps that need only the most likely tokens get the logits that steps
+/// of all of them get, for those tokens, alone and in steps of several
+/// conversations at once.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_most_likely_tokens_keep_their_logits() {
+    let Some(info) = device() else { return };
+    for arch in [
+        "llama",
+        "qwen3",
+        "gemma2",
+        "phi3",
+        "granitehybrid",
+        "lfm2moe",
+    ] {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new(arch, TensorType::Q8_0).build()).unwrap());
+        let tokens = random_tokens(&model, 32);
+        let mut all = session(&model, 64, Some(info.clone()));
+        let mut top = session(&model, 64, Some(info.clone()));
+        all.eval(&tokens[..20]).unwrap();
+        top.eval(&tokens[..20]).unwrap();
+        for &token in &tokens[20..] {
+            all.eval(&[token]).unwrap();
+            top.eval_top(&[token], Some(1)).unwrap();
+            has_the_top_of(arch, all.logits(), top.logits());
+        }
+        // A step that does not ask for them has all.
+        all.eval(&[tokens[0]]).unwrap();
+        top.eval(&[tokens[0]]).unwrap();
+        assert!(
+            all.logits() == top.logits(),
+            "{arch}: all logits after a plain step"
+        );
+    }
+    // Conversations that step together.
+    let model = plain("llama");
+    let tokens = random_tokens(&model, 40);
+    let first = session(&model, 64, Some(info.clone()));
+    let sessions: Vec<Session> = (0..3).map(|_| first.sibling()).collect();
+    std::thread::scope(|scope| {
+        for (index, mut session) in sessions.into_iter().enumerate() {
+            let (model, tokens, info) = (&model, &tokens, info.clone());
+            scope.spawn(move || {
+                let mut alone = super::tests::session(model, 64, Some(info));
+                let prompt = &tokens[index..index + 12];
+                session.eval(prompt).unwrap();
+                alone.eval(prompt).unwrap();
+                for &token in &tokens[index + 12..index + 24] {
+                    session.eval_top(&[token], Some(40)).unwrap();
+                    alone.eval(&[token]).unwrap();
+                    has_the_top_of("llama, together", alone.logits(), session.logits());
+                }
+            });
+        }
+    });
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn conversations_do_not_change_each_other() {

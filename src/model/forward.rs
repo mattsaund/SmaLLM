@@ -134,6 +134,10 @@ pub(super) const DEFAULT_BATCH_DEVICES: usize = 512;
 /// a float per vocabulary entry, half a megabyte for the larger ones.
 pub(super) const LOGIT_ROWS: usize = 8;
 
+/// The most likely tokens of a row whose logits [`Want::Top`] may give
+/// alone, the `TOP` of `top.comp`.
+pub(super) const TOP_TOKENS: usize = 128;
+
 /// Receives what is computed for each token: the token's row in the batch
 /// and its floats.
 pub(super) type Each<'e> = &'e mut dyn FnMut(usize, &[f32]);
@@ -146,6 +150,10 @@ pub(super) enum Want<'e> {
     Last(&'e mut [f32]),
     /// The logits after every token, at most [`LOGIT_ROWS`], row after row.
     Rows(&'e mut [f32]),
+    /// The same, where only the most likely tokens of each row need theirs
+    /// and the others may be negative infinity: a GPU behind a slow bus
+    /// sends no more (`model/device/record.rs`). The CPU computes them all.
+    Top(&'e mut [f32]),
     /// The same for any number of tokens, one after the other.
     Logits(Each<'e>),
     /// The same for the tokens of some rows.
@@ -936,7 +944,9 @@ impl Worker {
 
         // The rows whose output is wanted are the last ones of the batch.
         let wanted = match want {
-            Want::Rows(_) | Want::Logits(_) | Want::Some(..) | Want::Hidden(_) => 0..count,
+            Want::Rows(_) | Want::Top(_) | Want::Logits(_) | Want::Some(..) | Want::Hidden(_) => {
+                0..count
+            }
             Want::Last(_) => count - 1..count,
             Want::State => count..count,
         };
@@ -1368,7 +1378,9 @@ impl Worker {
         match want {
             Want::State => {}
             Want::Last(out) => pass.logits(x, h, wanted, out),
-            Want::Rows(out) => pass.logits(x, h, wanted, &mut out[..count * n_vocab]),
+            Want::Rows(out) | Want::Top(out) => {
+                pass.logits(x, h, wanted, &mut out[..count * n_vocab])
+            }
             Want::Hidden(each) => {
                 for (row, hidden) in x.chunks_exact(d).take(count).enumerate() {
                     let out = &mut h[..d];

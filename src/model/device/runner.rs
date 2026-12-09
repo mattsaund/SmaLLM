@@ -18,8 +18,8 @@ use super::load::Loader;
 use super::mixers::DeviceMamba;
 use super::record::{
     DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW,
-    MOST_EXPERT_TILE, RANGES, Recorder, Scratch, Shape, Wanted, argument_bytes, expert_slots,
-    expert_tile, padded,
+    MOST_EXPERT_TILE, RANGES, Recorder, Scratch, Shape, TOP, Wanted, argument_bytes, expert_slots,
+    expert_tile, padded, top_pairs,
 };
 use super::states::StateLayout;
 use crate::error::Result;
@@ -89,6 +89,10 @@ pub enum Goal<'a> {
     State,
     /// Logits of the last `n` rows, up to [`FEW`], row after row.
     Logits(usize, &'a mut [f32]),
+    /// The same, where only the [`TOP`] most likely tokens of each row have
+    /// theirs and the others negative infinity. Only for a runner that
+    /// [`picks_top`](Runner::picks_top).
+    Top(usize, &'a mut [f32]),
     /// The normalized final hidden state of every row.
     Hidden(Each<'a>),
     /// Logits of these rows, or of all, one after the other.
@@ -130,6 +134,9 @@ pub struct Runner {
     cores: usize,
     fused_activation: usize,
     pieces: usize,
+    /// Whether the logits cross a slow bus, so that the most likely tokens
+    /// are found on the device where sampling needs no more of them.
+    picks_top: bool,
     unified: bool,
     rope_starts: Vec<usize>,
     /// Where the CPU writes what the first layer reads: the hidden state
@@ -304,6 +311,18 @@ impl Runner {
             let logits = scratch.output.floats(0, config.n_vocab.min(output));
             slow = copy_time(&mut *device, logits, scratch.seen)? > SLOW_COPY;
         }
+        // The lists of the most likely tokens, where the logits are slow to
+        // read, and in tests on any device. Logits that the CPU turns into
+        // others keep their order only through the plain ones.
+        let picks_top = (slow || cfg!(test)) && last && config.logit_sigmoid.is_none();
+        if picks_top {
+            let (first, second) = top_pairs(config.n_vocab);
+            let sizes = [2 * FEW * first, 2 * FEW * second];
+            let block = device.allocate(total_bytes(&sizes), Place::Device)?;
+            blocks.push(block);
+            let [a, b] = cut(&block, sizes);
+            scratch.top = [a, b];
+        }
         Ok(Runner {
             subgroup: device.subgroup(),
             at_once: device.at_once(),
@@ -320,6 +339,7 @@ impl Runner {
             cores: device.cores(),
             fused_activation: device.fused_activation(),
             pieces: if slow { PIECES } else { 1 },
+            picks_top,
             unified,
             matrices,
             device: Arc::new(Mutex::new(device)),
@@ -352,6 +372,12 @@ impl Runner {
     }
 
     /// Whether the device makes embeddings of tokens.
+    /// Whether this finds the most likely tokens of logits on the device,
+    /// for [`Goal::Top`]: where the logits cross a slow bus.
+    pub fn picks_top(&self) -> bool {
+        self.picks_top
+    }
+
     pub fn embeds(&self) -> bool {
         self.model.embedding.is_some()
     }
@@ -405,6 +431,7 @@ impl Runner {
             wanted: match &goal {
                 Goal::State => Wanted::State,
                 Goal::Logits(rows, _) => Wanted::Logits(count - rows..count),
+                Goal::Top(rows, _) => Wanted::Top(count - rows..count),
                 Goal::Hidden(_) => Wanted::Hidden,
                 Goal::Each(..) => Wanted::Kept,
                 Goal::Through => Wanted::Through,
@@ -427,6 +454,24 @@ impl Runner {
                 let out = &mut out[..rows * n_vocab];
                 self.read(0, out);
                 finish_logits(&self.model.config, out);
+            }
+            Goal::Top(rows, out) => {
+                let mut pairs = vec![0.0; 2 * rows * TOP];
+                self.read(0, &mut pairs);
+                let out = &mut out[..rows * n_vocab];
+                out.fill(f32::NEG_INFINITY);
+                for (row, pairs) in out
+                    .chunks_exact_mut(n_vocab)
+                    .zip(pairs.chunks_exact(2 * TOP))
+                {
+                    for pair in pairs.chunks_exact(2) {
+                        let token = pair[0].to_bits() as usize;
+                        // Lists of fewer tokens than `TOP` end in no token.
+                        if let Some(logit) = row.get_mut(token) {
+                            *logit = pair[1];
+                        }
+                    }
+                }
             }
             Goal::Hidden(each) => {
                 let d = self.model.config.n_embd;

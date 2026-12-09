@@ -111,6 +111,9 @@ pub enum Kernel {
     /// What latent attention does between its products: the rows of the
     /// cache, the norm of compressed queries, and the parts of queries.
     Latent,
+    /// The most likely tokens of rows of logits, which are all that crosses
+    /// a slow bus.
+    Top,
 }
 
 /// A program that a backend has translated. It can be run any number of

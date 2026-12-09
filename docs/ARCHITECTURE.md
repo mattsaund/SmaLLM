@@ -799,6 +799,17 @@ where the rows stand, the rotary tables and the tokens.
 - **Media** is rows that the CPU writes where the embeddings of tokens would
   be, as it does when it runs the first layers. Each row says how far it
   sees, so the rows of an image may attend to each other both ways.
+- **Logits on a slow bus.** Where reading a vocabulary's logits takes longer
+  than 150 microseconds, as on a card behind a PCIe x1 link, they are copied
+  in pieces while the rest are computed. And where the sampler's pick
+  depends only on the most likely tokens, the device sorts them out and
+  sends those 128, 1 KB, in place of 600 KB for Qwen3: the greedy pick, and
+  llama.cpp's default order, whose top-k of 40 comes before the steps that
+  weigh the rest. The others are negative infinity, so the pick is the one
+  that all the logits give. Grammars, biases, penalties, probabilities and
+  rows guessed ahead still get every logit. `top.comp` sorts parts of 2,048
+  logits in shared memory and keeps the best of each, in passes, until one
+  list is left.
 - **Vulkan** packs weights into 16-byte units, exactly. Its shaders are checked
   in compiled (`tools/shaders.py`). **Metal** reads the weights where the file
   is mapped, in the file's layouts, and compiles its shaders when they are used.

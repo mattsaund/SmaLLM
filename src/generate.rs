@@ -694,7 +694,14 @@ fn run_loop(
                 guesses.truncate(guesser.worth(source, guesses.len()));
             }
             if guesses.is_empty() {
-                session.eval(&[token])?;
+                // Where the pick depends only on the most likely tokens, a
+                // GPU behind a slow bus sends no more. Grammars, calls of
+                // tools and probabilities look at every token.
+                let top = match (&rail, &watcher, options.probabilities) {
+                    (None, None, None) => sampler.top_needed(),
+                    _ => None,
+                };
+                session.eval_top(&[token], top)?;
                 guesser.evaluated_one(begun.elapsed());
             } else {
                 guesses.insert(0, token);

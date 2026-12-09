@@ -189,6 +189,8 @@ impl Devices {
             Want::State => Goal::State,
             Want::Last(out) => Goal::Logits(1, out),
             Want::Rows(out) => Goal::Logits(count, out),
+            Want::Top(out) if runner.picks_top() => Goal::Top(count, out),
+            Want::Top(out) => Goal::Logits(count, out),
             Want::Hidden(each) => Goal::Hidden(each),
             Want::Logits(each) => Goal::Each(None, each),
             Want::Some(rows, each) => Goal::Each(Some(rows), each),

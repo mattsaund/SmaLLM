@@ -640,6 +640,101 @@ fn rows_do_not_depend_on_how_many_there_are() {
 
 /// The shaders are checked in compiled. This sees whether they were compiled
 /// again after they were changed.
+/// The most likely tokens of rows of logits, against a sort on the CPU, in
+/// the passes that `model/device/record.rs` makes: rows shorter and longer
+/// than a workgroup's part, ties that the lower token wins, a NaN, and
+/// tokens that are never candidates.
+#[test]
+#[ignore = "needs a GPU"]
+fn top_finds_the_most_likely_tokens() {
+    let Some(mut vulkan) = device() else { return };
+    const PART: usize = 2048;
+    const TOP: usize = 128;
+    const NONE: u32 = u32::MAX;
+    let mut rng = Rng(5);
+    let cases = [
+        (100, 1, 0..0),
+        (2048, 2, 0..0),
+        (2049, 3, 2040..2049),
+        (49_152, 1, 0..0),
+        (151_936, 2, 151_000..151_936),
+    ];
+    for (n_vocab, rows, masked) in cases {
+        let mut logits = rng.floats(rows * n_vocab, -8.0, 8.0);
+        for row in logits.chunks_exact_mut(n_vocab) {
+            row[n_vocab / 2] = 20.0;
+            row[n_vocab / 3] = 20.0;
+            row[1] = row[n_vocab - 1];
+            row[7] = f32::NAN;
+        }
+        let span = floats(&mut vulkan, &logits);
+        let first = n_vocab.div_ceil(PART) * TOP;
+        let lists = [
+            vulkan
+                .allocate(8 * (rows * first) as u64, Place::Device)
+                .unwrap(),
+            vulkan
+                .allocate(
+                    8 * (rows * first.div_ceil(PART) * TOP) as u64,
+                    Place::Device,
+                )
+                .unwrap(),
+        ];
+        let mut program = Program::new();
+        let (mut from, mut values, mut pass) = (span, n_vocab, 0);
+        loop {
+            let parts = values.div_ceil(PART);
+            let kept = parts * TOP;
+            let to = lists[pass % 2].slice(0, 8 * (rows * kept) as u64);
+            program.dispatch(Dispatch {
+                kernel: Kernel::Top,
+                constants: [0, u32::from(pass > 0), 0, 0, 0, 0, 0],
+                push: Push::new()
+                    .span(&from)
+                    .span(&from)
+                    .span(&to)
+                    .u32(values)
+                    .u32(values)
+                    .u32(kept)
+                    .u32(masked.start)
+                    .u32(masked.end),
+                groups: Groups([parts as u32, rows as u32, 1]),
+                reads: vec![from],
+                writes: vec![to],
+            });
+            (from, values, pass) = (to, kept, pass + 1);
+            if parts == 1 {
+                break;
+            }
+        }
+        vulkan.run(&program).unwrap();
+        let got = read(&mut vulkan, &from, 2 * rows * TOP);
+        for (row, (logits, got)) in logits
+            .chunks_exact(n_vocab)
+            .zip(got.chunks_exact(2 * TOP))
+            .enumerate()
+        {
+            let mut expected: Vec<(u32, f32)> = logits
+                .iter()
+                .enumerate()
+                .map(
+                    |(token, &logit)| match masked.contains(&token) || logit.is_nan() {
+                        true => (token as u32, f32::NEG_INFINITY),
+                        false => (token as u32, logit),
+                    },
+                )
+                .collect();
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            expected.resize(TOP.max(expected.len()), (NONE, f32::NEG_INFINITY));
+            let got: Vec<(u32, f32)> = got
+                .chunks_exact(2)
+                .map(|pair| (pair[0].to_bits(), pair[1]))
+                .collect();
+            assert_eq!(got, expected[..TOP], "{n_vocab} tokens, row {row}");
+        }
+    }
+}
+
 #[test]
 fn shaders_are_those_of_the_sources() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/vulkan");
