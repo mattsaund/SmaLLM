@@ -164,6 +164,13 @@ impl Runner {
                 let mut bound = bind_layer(&mut loader, index, layer, spec, rope);
                 bound.state = layout.start(index).unwrap_or(0);
                 bound.altup = bind_altup_layer(&mut loader, weights, index);
+                // Gemma 3n's blocks are not steered, as on the CPU, nor is a
+                // block that is nothing at all.
+                let nothing = matches!(bound.mixer, DeviceMixer::None) && bound.ffn.is_none();
+                if bound.altup.is_none() && !nothing {
+                    let direction = model.adapters().direction(index);
+                    bound.direction = direction.map(|direction| loader.floats(direction));
+                }
                 bound
             })
             .collect();

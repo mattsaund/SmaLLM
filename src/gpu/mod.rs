@@ -109,6 +109,9 @@ pub(crate) enum Feature {
     /// own matrix in `MatVec` (flag 128 of its output), and attention whose
     /// values are its keys (`VALUES_ARE_KEYS`).
     Latent,
+    /// Control vectors, which add to the output of blocks through the norm's
+    /// kernel, an update one row long for every row.
+    Steering,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

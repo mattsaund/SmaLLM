@@ -671,6 +671,58 @@ fn media_runs_on_gpus() {
     }
 }
 
+/// A control vector adds to the output of each block on a GPU as on the CPU,
+/// also where the CPU runs the first blocks.
+#[test]
+#[ignore = "needs a GPU"]
+fn control_vectors_steer_blocks_there() {
+    let Some(info) = device() else { return };
+    let models = [
+        ("llama", TinyModel::new("llama", TensorType::F32)),
+        (
+            "granitehybrid",
+            TinyModel::new("granitehybrid", TensorType::F32),
+        ),
+        ("deepseek2", latent(TensorType::F32)),
+    ];
+    for (arch, spec) in models {
+        let width = spec.n_embd;
+        let mut rng = Rng(5);
+        let mut file = crate::gguf::testing::Builder::new();
+        for layer in 1..spec.n_layer {
+            let values = rng.floats(width, -0.5, 0.5);
+            file.tensor_f32(&format!("direction.{layer}"), &[width as u64], &values);
+        }
+        let file = crate::gguf::Gguf::from_bytes(file.build()).unwrap();
+        let mut model = Model::from_bytes(spec.build()).unwrap();
+        model.steer_with(&file, 0.75).unwrap();
+        let model = Arc::new(model);
+        let tokens = random_tokens(&model, 90);
+        let mut cpu = session(&model, 64, None);
+        cpu.eval(&tokens).unwrap();
+        for (batch, layers) in [(1, None), (5, None), (64, None), (64, Some(1))] {
+            let config = SessionConfig {
+                n_ctx: 2048,
+                batch,
+                kernels: Some(kernels::exact()),
+                device: DeviceChoice::Devices(vec![info.clone()]),
+                gpu_layers: layers,
+                ..Default::default()
+            };
+            let mut on_gpu = Session::new(Arc::clone(&model), config).unwrap();
+            assert!(!on_gpu.places().is_empty(), "{arch} runs on the GPU");
+            match batch {
+                1 => tokens
+                    .iter()
+                    .for_each(|&token| on_gpu.eval(&[token]).unwrap()),
+                _ => on_gpu.eval(&tokens).unwrap(),
+            }
+            let off = difference(cpu.logits(), on_gpu.logits());
+            assert!(off < 0.02, "{arch}, batches of {batch}: off by {off}");
+        }
+    }
+}
+
 /// Where the CPU runs the first layers of Gemma 4, it makes the inputs that
 /// layers have of their own, and the GPU takes those of its layers.
 #[test]

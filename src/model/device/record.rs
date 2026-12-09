@@ -187,6 +187,8 @@ pub struct DeviceLayer {
     pub output_scale: Option<f32>,
     /// What it has for the residual streams of Gemma 3n.
     pub altup: Option<DeviceAltupLayer>,
+    /// What a control vector adds to its output.
+    pub direction: Option<Loaded>,
 }
 
 impl DeviceLayer {
@@ -618,21 +620,64 @@ impl Recorder<'_> {
         let many = shape.rows > FEW && self.matrices;
         for layer in &self.model.layers {
             let (inputs, active) = self.rows_of(layer, shape);
+            let steered = active.clone();
             if !matches!(layer.mixer, DeviceMixer::Attention(_)) {
                 self.hybrid(layer, inputs, active, shape);
-                continue;
+            } else {
+                // The wanted rows are all of them, or a few.
+                match many && inputs.len() > FEW && (active.is_empty() || active.len() > FEW) {
+                    true if active.is_empty() => self.layer_of_many(layer, inputs, active, shape),
+                    true => self.layer_of_many(layer, 0..shape.rows, 0..shape.rows, shape),
+                    false => self.layer(layer, inputs, active, shape),
+                }
             }
-            // The wanted rows are all of them, or a few.
-            match many && inputs.len() > FEW && (active.is_empty() || active.len() > FEW) {
-                true if active.is_empty() => self.layer_of_many(layer, inputs, active, shape),
-                true => self.layer_of_many(layer, 0..shape.rows, 0..shape.rows, shape),
-                false => self.layer(layer, inputs, active, shape),
+            if let Some(direction) = layer.direction {
+                self.steer(direction, steered);
             }
         }
         self.add_pending();
         if let Some(altup) = &self.model.altup {
             self.streams_end(altup, shape.wanted.rows(shape.rows));
         }
+    }
+
+    /// Adds what a control vector has for a block to its output, in rows
+    /// `rows` of the hidden state: the same vector to each row, as an update
+    /// one row long that the norm's kernel adds.
+    fn steer(&mut self, direction: Loaded, rows: Range<usize>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.add_pending();
+        let (model, config) = (self.model, &self.model.config);
+        let d = padded(config.n_embd);
+        let x = self.scratch.x.floats(rows.start * d, rows.len() * d);
+        let update = model.weights.span(direction);
+        let mut constants = [0; CONSTANTS];
+        constants[1] = 1;
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Norm,
+            constants,
+            push: Push::new()
+                .span(&x)
+                .span(&update)
+                .span(&update)
+                .span(&x)
+                .span(&update)
+                .span(&update)
+                .u32(config.n_embd)
+                .u32(d / 4)
+                .u32(0)
+                .u32(d / 4)
+                .u32(0)
+                .f32(1.0)
+                .f32(config.norm_eps)
+                .f32(config.norm_eps)
+                .f32(1.0),
+            groups: Groups([rows.len() as u32, 1, 1]),
+            reads: vec![update],
+            writes: vec![x],
+        });
     }
 
     /// The hidden state of `count` rows, from their tokens.
@@ -2782,8 +2827,10 @@ impl DeviceModel {
         } = self;
         // The residuals of MiniMax-01 join the normalized rows, which are
         // computed whole for that. The blocks of Gemma 3n read predictions,
-        // which are made in a step of their own.
-        if config.norm_residual.is_some() || self.altup.is_some() {
+        // which are made in a step of their own. A control vector joins the
+        // output of blocks after what would apply the next gains.
+        let steered = layers.iter().any(|layer| layer.direction.is_some());
+        if config.norm_residual.is_some() || self.altup.is_some() || steered {
             return;
         }
         let biased = |map: &Loaded| weights.matrix(*map).bias.is_some();

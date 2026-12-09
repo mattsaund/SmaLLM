@@ -80,10 +80,16 @@ pub fn plan(
     }
     // The last layers, as far as the GPU knows them and a cut is possible.
     let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
+    // A control vector adds to the output of blocks.
+    let adapters = model.adapters();
+    let steered = |index| adapters.direction(index).is_some() && !has(Feature::Steering);
     let mut first = c.n_layer;
     let mut lacks = None;
     for (index, layer) in weights.layers.iter().enumerate().rev() {
         lacks = layer_lacks(c, layer, &c.layers[index], &has);
+        if steered(index) {
+            lacks = lacks.or(Some("control vectors, with Metal"));
+        }
         if lacks.is_some() {
             break;
         }

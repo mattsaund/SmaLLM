@@ -547,12 +547,18 @@ impl Metal {
 
 impl Backend for Metal {
     fn has(feature: Feature) -> bool {
-        // Not yet. The kernels of Gemma's blocks are named in `source`
-        // without a body, the attention shaders here read the end of a row
-        // only where every row attends both ways, and `choose.metal` knows
-        // no groups and chooses by the weights.
+        // Not yet. The kernels of Gemma's blocks and of latent attention are
+        // named in `source` without a body, the attention shaders here read
+        // the end of a row only where every row attends both ways, and
+        // `choose.metal` knows no groups and chooses by the weights. Control
+        // vectors would take the norm's kernel as it is, but were not tried
+        // here.
         match feature {
-            Feature::Gemma | Feature::Embeddings | Feature::Routing | Feature::Latent => false,
+            Feature::Gemma
+            | Feature::Embeddings
+            | Feature::Routing
+            | Feature::Latent
+            | Feature::Steering => false,
         }
     }
 
