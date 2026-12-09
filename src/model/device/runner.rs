@@ -354,6 +354,7 @@ impl Runner {
                 heads: layer.spec.n_head_kv,
                 head_dim: layer.spec.head_dim,
                 window: widest_window(&self.model.config, layer.index),
+                values: layer.spec.mla.is_none(),
             })
             .collect();
         let n_layer = self.model.config.n_layer;
@@ -711,6 +712,7 @@ impl Sizes {
         let config = &model.config;
         let (mut q_dim, mut kv_dim, mut n_ff, mut n_gates) = (0, 0, 0, 0);
         let mut post_norms = false;
+        let mut latent = false;
         // The widest rows of each buffer of the other mixers.
         let mut mixed = [0; 7];
         let mut widen = |widths: [usize; 7]| {
@@ -760,6 +762,21 @@ impl Sizes {
                     let dim = w.shape.heads * w.shape.width;
                     widen([3 * dim, dim, 0, 0, 0, dim, dim]);
                 }
+                // The rows of the cache, the compressed queries and their
+                // norm, the queries, and each head's part that does not
+                // rotate and its value, as `latent.rs` places them.
+                DeviceMixer::Latent(w) => {
+                    let (spec, shape) = (&layer.spec, w.shape);
+                    let heads = spec.n_head;
+                    let rank = w
+                        .compressed
+                        .map_or(0, |(map, _)| model.weights.matrix(map).rows);
+                    let queries = heads * (shape.nope_dims + shape.shared_dims);
+                    let rest = heads * shape.nope_dims;
+                    let values = heads * shape.value_dims;
+                    widen([spec.head_dim, rank, rank, queries, rest, values, 0]);
+                    latent = true;
+                }
                 DeviceMixer::None => {}
             }
             if let Some(w) = &layer.beside {
@@ -789,6 +806,12 @@ impl Sizes {
             false => rows * width,
         };
         let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
+        // Latent attention keeps its queries, keys and results as rows of
+        // floats, also for many rows.
+        let floats = |width: usize| match latent {
+            true => each(width).max(batch * width),
+            false => each(width),
+        };
         let mut update = match matrices {
             true => RANGES * each(d),
             false => when(post_norms, rows * d),
@@ -826,12 +849,12 @@ impl Sizes {
                 low,
             ],
             attention: [
-                each(q_dim),
-                each(kv_dim),
-                each(kv_dim),
+                floats(q_dim),
+                floats(kv_dim),
+                floats(kv_dim),
                 each(n_gates),
                 when(matrices, each(q_dim)),
-                each(q_dim),
+                floats(q_dim),
             ],
             network: experts_sizes(model, batch, matrices, each(n_ff)),
             // Convolutions and scans give rows of floats for every row.

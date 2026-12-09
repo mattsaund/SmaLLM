@@ -146,7 +146,9 @@ void main() {
             if (head % sharing == 0) {
                 ChunkOut place = ChunkOut(chunk);
                 place.at[key_at(kv_head, own_slot, quad)] = key_quad;
-                place.at[value_at(kv_head, own_slot, quad)] = value_quad;
+                if (!has(VALUES_ARE_KEYS)) {
+                    place.at[value_at(kv_head, own_slot, quad)] = value_quad;
+                }
             }
         } else {
             key_quad = chunk.at[key_at(kv_head, own_slot, quad)];

@@ -105,6 +105,10 @@ pub(crate) enum Feature {
     /// of the groups they are split into (DeepSeek V3): flags 8 and 16 of
     /// `Choose`.
     Routing,
+    /// Latent attention (DeepSeek V2 and V3): the kernel `Latent`, each head's
+    /// own matrix in `MatVec` (flag 128 of its output), and attention whose
+    /// values are its keys (`VALUES_ARE_KEYS`).
+    Latent,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

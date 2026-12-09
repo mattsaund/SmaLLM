@@ -24,6 +24,7 @@
 
 use std::ops::Range;
 
+pub use super::latent::DeviceLatent;
 use super::load::{DeviceMatrix, Loaded, Weights};
 use super::mixers::{DeviceConv, DeviceDelta, DeviceLightning, DeviceMamba, MixerOut, Source};
 pub use super::streams::{DeviceAltup, DeviceAltupLayer};
@@ -153,6 +154,8 @@ pub enum DeviceMixer {
     Mamba(DeviceMamba),
     Delta(DeviceDelta),
     Lightning(DeviceLightning),
+    /// Latent attention (DeepSeek V2 and V3).
+    Latent(Box<DeviceLatent>),
     /// Nothing: the block is its network alone (Nemotron-H).
     None,
 }
@@ -187,10 +190,12 @@ pub struct DeviceLayer {
 }
 
 impl DeviceLayer {
-    /// Its attention, in a block that has it.
+    /// Its attention, in a block that has it. That of latent attention reads
+    /// the cache as attention of one wide head does.
     pub fn attention(&self) -> &DeviceAttention {
         match &self.mixer {
             DeviceMixer::Attention(w) => w,
+            DeviceMixer::Latent(w) => &w.attention,
             _ => unreachable!("only attention blocks attend"),
         }
     }
@@ -527,7 +532,7 @@ fn activation_code(activation: Activation) -> (u32, [f32; 4]) {
 
 /// How attention is computed.
 #[derive(Clone, Copy)]
-enum Route {
+pub(super) enum Route {
     /// A few rows, whose own keys and values come straight from their
     /// projections. No two of them may be of the same conversation.
     Fused { single: bool },
@@ -557,6 +562,7 @@ mod flag {
     pub const HALVES: u32 = 32768;
     pub const TILED: u32 = 65536;
     pub const OWN_GAINS: u32 = 131072;
+    pub const VALUES_ARE_KEYS: u32 = 262144;
 }
 
 impl Recorder<'_> {
@@ -938,7 +944,7 @@ impl Recorder<'_> {
 
     /// The steps from projections to what attention puts out: norms over all
     /// heads, the cache, and attention.
-    fn attend(
+    pub(super) fn attend(
         &mut self,
         layer: &DeviceLayer,
         scales: &Option<Span>,
@@ -972,6 +978,9 @@ impl Recorder<'_> {
         set(config.clamp_qkv > 0.0, flag::CLAMP);
         set(config.value_norm, flag::VALUE_NORM);
         set(config.norm_after_rotation, flag::NORM_AFTER);
+        // The cache of latent attention keeps keys only, which are the values.
+        let latent = matches!(layer.mixer, DeviceMixer::Latent(_));
+        set(latent, flag::VALUES_ARE_KEYS);
         let norm_flag = |norm: &Option<(Loaded, NormKind)>| match norm {
             Some((_, NormKind::Head)) => flag::HEAD_NORM,
             Some((_, NormKind::OwnGains)) => flag::HEAD_NORM | flag::OWN_GAINS,

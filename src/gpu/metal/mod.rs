@@ -239,7 +239,9 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
         // yet. Metal says so in `Backend::has` and the planner keeps those
         // blocks on the CPU (`model/device/support.rs`), so these are never
         // compiled.
-        Kernel::Inputs | Kernel::Streams | Kernel::Sparse => [COMMON, "", "", "", ""],
+        Kernel::Inputs | Kernel::Streams | Kernel::Sparse | Kernel::Latent => {
+            [COMMON, "", "", "", ""]
+        }
     }
 }
 
@@ -550,7 +552,7 @@ impl Backend for Metal {
         // only where every row attends both ways, and `choose.metal` knows
         // no groups and chooses by the weights.
         match feature {
-            Feature::Gemma | Feature::Embeddings | Feature::Routing => false,
+            Feature::Gemma | Feature::Embeddings | Feature::Routing | Feature::Latent => false,
         }
     }
 

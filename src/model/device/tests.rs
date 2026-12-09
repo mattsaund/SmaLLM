@@ -170,9 +170,36 @@ fn models() -> Vec<(String, Tiny)> {
             ));
         }
     }
+    // Latent attention (DeepSeek V2): as it is, with compressed queries and
+    // V3's choice of experts, and with values wider than the keys' part
+    // that does not rotate.
+    for ty in [TensorType::F32, TensorType::Q8_0, TensorType::Q4K] {
+        let latent = latent(ty);
+        let mut v3 = latent.clone();
+        v3.q_rank = latent.n_embd;
+        v3.gating = 2;
+        v3.choice_bias = true;
+        v3.expert_groups = 4;
+        v3.groups_used = 2;
+        v3.expert_norm = Some(true);
+        v3.expert_scale = 2.5;
+        let mut wide = latent.clone();
+        wide.value_dims = 2 * latent.nope_dims;
+        // Older files have the up-projection in one tensor.
+        let mut older = latent.clone();
+        older.split_kv_b = false;
+        for (name, tiny) in [
+            ("deepseek2", latent),
+            ("deepseek3", v3),
+            ("deepseek2 wide", wide),
+            ("deepseek2 older", older),
+        ] {
+            models.push((format!("{name} {ty:?}"), Tiny::Model(Box::new(tiny))));
+        }
+    }
     // DeepSeek V3's choice of experts: sigmoid scores with a bias, from the
-    // two best of four groups, with normalized and scaled weights. Around
-    // attention of the usual kind, since latent attention has no shaders.
+    // two best of four groups, with normalized and scaled weights, around
+    // attention of the usual kind.
     for ty in [TensorType::F32, TensorType::Q8_0] {
         let mut grouped = TinyModel::new("deepseek", ty);
         grouped.gating = 2;
@@ -242,6 +269,24 @@ fn random_tokens(model: &Model, count: usize) -> Vec<u32> {
     let mut rng = Rng(7);
     let vocab = model.config().n_vocab as u64;
     (0..count).map(|_| (rng.next() % vocab) as u32).collect()
+}
+
+/// A small model of latent attention (DeepSeek V2) whose shapes the GPU
+/// takes: its up-projection in two tensors, as newer files have it, and
+/// heads that are whole groups of 32. Q4_K's rows are wide enough as they
+/// are.
+fn latent(ty: TensorType) -> TinyModel {
+    let mut latent = TinyModel::new("deepseek2", ty);
+    latent.split_kv_b = true;
+    if ty != TensorType::Q4K {
+        latent.n_embd = 128;
+        latent.n_ff = 128;
+        latent.kv_rank = 128;
+        latent.nope_dims = 32;
+        latent.rope_dims = 16;
+        latent.value_dims = 32;
+    }
+    latent
 }
 
 /// A plain model, whose blocks the GPU knows.
@@ -325,8 +370,12 @@ fn conversations_do_not_change_each_other() {
 #[ignore = "needs a GPU"]
 fn contexts_are_cut_back_shared_and_moved() {
     let Some(info) = device() else { return };
-    for arch in ["llama", "gemma2"] {
-        let mut tiny = TinyModel::new(arch, TensorType::F32);
+    for arch in ["llama", "gemma2", "deepseek2"] {
+        let mut tiny = match arch {
+            // Latent attention keeps keys only.
+            "deepseek2" => latent(TensorType::F32),
+            arch => TinyModel::new(arch, TensorType::F32),
+        };
         tiny.window = if arch == "gemma2" { 40 } else { 0 };
         let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
         let tokens = random_tokens(&model, 700);
@@ -378,10 +427,11 @@ fn contexts_are_cut_back_shared_and_moved() {
         let mut again = session(&model, 64, Some(info.clone()));
         again.eval(&tokens[..50]).unwrap();
         again.eval(&tokens[150..340]).unwrap();
-        assert!(
-            difference(again.logits(), slid.logits()) < 1e-3,
-            "{arch}: slid"
-        );
+        // What is read again comes in other batches, which round otherwise,
+        // and the choice of experts makes more of that.
+        let most = if arch == "deepseek2" { 5e-3 } else { 1e-3 };
+        let off = difference(again.logits(), slid.logits());
+        assert!(off < most, "{arch}: slid, off by {off}");
     }
 }
 
@@ -441,8 +491,12 @@ fn every_kind_of_result_is_that_of_the_cpu() {
 #[ignore = "needs a GPU"]
 fn contexts_are_saved_and_loaded() {
     let Some(info) = device() else { return };
-    for arch in ["llama", "gemma2"] {
-        let mut tiny = TinyModel::new(arch, TensorType::F32);
+    for arch in ["llama", "gemma2", "deepseek2"] {
+        let mut tiny = match arch {
+            // Latent attention keeps keys only.
+            "deepseek2" => latent(TensorType::F32),
+            arch => TinyModel::new(arch, TensorType::F32),
+        };
         tiny.window = if arch == "gemma2" { 40 } else { 0 };
         let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
         let tokens = random_tokens(&model, 620);

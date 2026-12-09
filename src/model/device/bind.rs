@@ -1,5 +1,6 @@
 //! The weights of a block, by what they are for.
 
+use super::latent::DeviceLatent;
 use super::load::{Loaded, Loader};
 use super::mixers::{
     DeviceConv, DeviceDelta, DeviceLightning, DeviceLowRank, DeviceMamba, LowNorms,
@@ -12,8 +13,8 @@ use crate::model::config::{Config, LayerSpec, Mixer, Ssm};
 use crate::model::head_norm::HeadNorm;
 use crate::model::rope::RopeTables;
 use crate::model::weights::{
-    AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, ExpertMatrix, Experts,
-    FeedForward, Layer, Linear, MambaWeights, MixerWeights, Norm, Weights,
+    Absorb, AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, ExpertMatrix, Experts,
+    FeedForward, HeadMatrix, Layer, Linear, MambaWeights, MixerWeights, MlaWeights, Norm, Weights,
 };
 
 pub fn bind_norm(loader: &mut Loader, norm: &Norm) -> DeviceNorm {
@@ -60,6 +61,7 @@ pub fn bind_layer(
                 out: loader.matrix(&w.out),
             })
         }
+        (MixerWeights::Mla(w), _) => DeviceMixer::Latent(Box::new(bind_latent(loader, w, spec))),
         (MixerWeights::None, _) => DeviceMixer::None,
         _ => unreachable!("only supported blocks are bound"),
     };
@@ -154,6 +156,71 @@ pub fn bind_inputs(
         projection,
         embedded: inputs.token_embd.is_some(),
     })
+}
+
+/// The weights of a latent attention block. The rows of the projection that
+/// makes the rows of the cache are loaded with the key first, as the cache
+/// keeps it. Each head's matrices are one matrix, as the experts' are.
+fn bind_latent(loader: &mut Loader, w: &MlaWeights, spec: &LayerSpec) -> DeviceLatent {
+    let shape = spec.mla.expect("a latent attention block has its shape");
+    let kv = w.kv_a.as_ref().map(|(linear, gains)| {
+        let rank = shape.kv_rank;
+        let rows = (rank..rank + shape.shared_dims).chain(0..rank).collect();
+        (loader.gathered(linear, rows), loader.floats(gains))
+    });
+    let heads = |loader: &mut Loader, matrices: &HeadMatrix| ExpertMap {
+        matrix: loader.matrix(&Linear {
+            matrix: matrices.matrix,
+            first_row: 0,
+            rows: matrices.matrix.rows,
+            bias: None,
+        }),
+        rows: matrices.rows,
+        stride: matrices.stride,
+        offset: matrices.offset,
+    };
+    let absorb = match &w.absorb {
+        Absorb::Rows(matrices) => heads(loader, matrices),
+        // Older files have each head's map turned over. It is loaded turned
+        // back, as floats.
+        Absorb::Columns(matrices) => {
+            let rank = matrices.matrix.cols;
+            let place = (matrices.rows, matrices.stride, matrices.offset);
+            ExpertMap {
+                matrix: loader.turned(&matrices.matrix, spec.n_head, place),
+                rows: rank,
+                stride: rank,
+                offset: 0,
+            }
+        }
+    };
+    let values = heads(loader, &w.values);
+    let q = loader.matrix(&w.q);
+    let out = loader.matrix(&w.out);
+    DeviceLatent {
+        kv,
+        key_norm: w.k_norm.as_ref().map(|gains| loader.floats(gains)),
+        compressed: w
+            .q_a
+            .as_ref()
+            .map(|(linear, gains)| (loader.matrix(linear), loader.floats(gains))),
+        q,
+        absorb,
+        values,
+        out,
+        // What attention reads of these is whether there is a cache to
+        // write, the queries and the output being those above.
+        attention: DeviceAttention {
+            q,
+            kv: kv.map(|(map, _)| (map, None)),
+            q_norm: None,
+            k_norm: None,
+            gate: None,
+            sinks: None,
+            out,
+        },
+        shape,
+    }
 }
 
 /// The rows of a matrix from those of `linear` on, as one map without a

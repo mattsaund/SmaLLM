@@ -10,6 +10,7 @@
 //! | `device/states.rs`  | The states of recurrent blocks there.           |
 //! | `device/record.rs`  | The layers as programs.                         |
 //! | `device/mixers.rs`  | Convolutions and recurrent blocks as programs.  |
+//! | `device/latent.rs`  | Latent attention as programs.                   |
 //! | `device/streams.rs` | Gemma 3n's residual streams as programs.        |
 //! | `device/runner.rs`  | Some layers on one GPU, and how they are run.   |
 //!
@@ -19,6 +20,7 @@
 
 mod bind;
 mod cache;
+mod latent;
 mod load;
 mod mixers;
 mod plan;

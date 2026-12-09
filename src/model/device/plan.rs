@@ -223,6 +223,7 @@ fn needs(
             heads: spec.n_head_kv,
             head_dim: spec.head_dim,
             window: widest_window(config, index),
+            values: spec.mla.is_none(),
         };
         let cache = match spec.owns_kv() {
             true => shape.bytes() * chunks,

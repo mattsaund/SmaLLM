@@ -46,6 +46,9 @@ const uint HALVES = 32768;
 const uint TILED = 65536;
 // Each head has gains of its own.
 const uint OWN_GAINS = 131072;
+// The values are the keys, of which only a part is read (latent attention).
+// The cache has no values then, and nothing writes them.
+const uint VALUES_ARE_KEYS = 262144;
 
 // Some drivers get tanh of large numbers wrong.
 float soft_capped(float value, float cap) {
@@ -211,7 +214,7 @@ uint key_at(uint kv_head, uint slot, uint quad) {
 
 // The same for its value.
 uint value_at(uint kv_head, uint slot, uint quad) {
-    return key_at(kv_heads + kv_head, slot, quad);
+    return key_at(has(VALUES_ARE_KEYS) ? kv_head : kv_heads + kv_head, slot, quad);
 }
 
 // Where the queries of a head for the 16 rows around `row` start, among those

@@ -108,6 +108,9 @@ pub enum Kernel {
     Streams,
     /// Gates of a network of which only the largest pass (Gemma 3n).
     Sparse,
+    /// What latent attention does between its products: the rows of the
+    /// cache, the norm of compressed queries, and the parts of queries.
+    Latent,
 }
 
 /// A program that a backend has translated. It can be run any number of

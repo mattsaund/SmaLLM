@@ -11,12 +11,12 @@
 use super::mixers::{MOST_CHANNEL_STATE, MOST_STATE, MOST_TAPS, MOST_WIDTH};
 use crate::gpu::Feature;
 use crate::model::config::{
-    Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Routing, Scored, Ssm,
+    Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Mla, Routing, Scored, Ssm,
 };
 use crate::model::head_norm::HeadNorm;
 use crate::model::weights::{
     AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, Experts, Extras, FeedForward,
-    Layer, LightningWeights, MambaWeights, MixerWeights, Weights,
+    Layer, LightningWeights, MambaWeights, MixerWeights, MlaWeights, Weights,
 };
 
 /// The most experts a layer may have on a GPU, and the most that a row may
@@ -27,8 +27,10 @@ const MOST_USED: usize = 16;
 /// The most groups that experts are chosen from (`choose.comp`).
 const MOST_GROUPS: usize = 64;
 
-/// The widest heads of attention.
+/// The widest heads of attention, and the widest rows of latent attention's
+/// cache, which its only head reads.
 const MOST_HEAD_DIM: usize = 512;
+const MOST_LATENT_WIDTH: usize = 576;
 
 /// What is said of a layer that needs a [`Feature`] that the devices lack.
 /// Metal is the only backend that lacks any.
@@ -264,7 +266,7 @@ pub fn layer_lacks(
         || output_scale.is_some()
         || *sparsity != 0.0
         || config.altup
-        || (attends && *head_dim > 256);
+        || (attends && mla.is_none() && *head_dim > 256);
     let lacks = first(&[
         (gemma && !has(Feature::Gemma), NOT_YET),
         (
@@ -280,9 +282,12 @@ pub fn layer_lacks(
             "norms after blocks beside attention",
         ),
         (*pool_floats > 0, "blocks that keep more than their mixer"),
-        (attends && *head_dim > MOST_HEAD_DIM, "heads this wide"),
         (
-            attends && *value_dim != 0 && value_dim != head_dim,
+            attends && mla.is_none() && *head_dim > MOST_HEAD_DIM,
+            "heads this wide",
+        ),
+        (
+            attends && mla.is_none() && *value_dim != 0 && value_dim != head_dim,
             "values of another width than keys",
         ),
         (!taps.is_empty(), "blocks that read several others"),
@@ -290,7 +295,7 @@ pub fn layer_lacks(
             *sparsity != 0.0 && !(dense && spec.n_ff % 4 == 0),
             "sparse gates",
         ),
-        (mla.is_some(), "latent attention"),
+        (mla.is_some() && !has(Feature::Latent), NOT_YET),
         (index.is_some() || block_rows.is_some(), "sparse attention"),
         (
             *attn_scales != [1.0; 2] || *ffn_scales != [1.0; 2],
@@ -311,6 +316,7 @@ pub fn layer_lacks(
     }
     let lacks = match (weights, *mixer) {
         (MixerWeights::Attention(w), _) => attention_lacks(config, w, spec),
+        (MixerWeights::Mla(w), _) => latent_lacks(w, spec),
         (MixerWeights::ShortConv(w), _) => conv_lacks(config, w),
         (MixerWeights::Mamba(w), Mixer::Mamba(ssm)) => mamba_lacks(&ssm, w),
         (MixerWeights::Delta(w), Mixer::DeltaNet(shape)) => delta_lacks(&shape, w),
@@ -569,6 +575,51 @@ fn lightning_lacks(shape: &Lightning, w: &LightningWeights) -> Option<&'static s
         *width > MOST_WIDTH || width % 4 != 0,
         "lightning attention with heads this wide",
     )])
+}
+
+/// Why latent attention cannot run on a GPU. Its shaders take the parts of
+/// a head in groups of four, and its products groups of 32.
+fn latent_lacks(w: &MlaWeights, spec: &LayerSpec) -> Option<&'static str> {
+    let MlaWeights {
+        q_a,
+        q: _,
+        kv_a: _,
+        k_norm: _,
+        growth,
+        absorb: _,
+        values: _,
+        gate,
+        sinks,
+        indexer,
+        out: _,
+    } = w;
+    let Some(Mla {
+        kv_rank,
+        nope_dims,
+        shared_dims,
+        value_dims,
+    }) = spec.mla
+    else {
+        return Some("its kind of blocks");
+    };
+    let (heads, width) = (spec.n_head, spec.head_dim);
+    let compressed = q_a.as_ref().map_or(0, |(linear, _)| linear.rows);
+    first(&[
+        (indexer.is_some(), "sparse attention"),
+        (gate.is_some(), "gates of latent attention"),
+        (sinks.is_some(), "sinks of latent attention"),
+        (growth.is_some(), "queries that grow with the position"),
+        (width > MOST_LATENT_WIDTH, "latent attention this wide"),
+        (
+            nope_dims % 32 != 0
+                || kv_rank % 32 != 0
+                || shared_dims % 4 != 0
+                || compressed % 4 != 0
+                || (heads * width) % 32 != 0
+                || (heads * value_dims) % 32 != 0,
+            "latent attention of this shape",
+        ),
+    ])
 }
 
 fn attention_lacks(

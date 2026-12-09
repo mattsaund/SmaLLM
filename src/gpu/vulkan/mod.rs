@@ -685,6 +685,7 @@ impl Vulkan {
             Kernel::Inputs => include_bytes!("spirv/inputs.bin"),
             Kernel::Streams => include_bytes!("spirv/streams.bin"),
             Kernel::Sparse => include_bytes!("spirv/sparse.bin"),
+            Kernel::Latent => include_bytes!("spirv/latent.bin"),
         };
         let words = words(bytes);
         let info = ffi::ShaderModuleCreateInfo {

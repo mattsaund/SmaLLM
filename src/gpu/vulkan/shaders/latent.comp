@@ -1,0 +1,132 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// What latent attention (DeepSeek V2 and V3) does between its products, on
+// rows of floats or of tiles. A workgroup takes one row. It does one of these:
+//
+// 0. The row that the cache keeps: the key that all heads share, then the
+//    latent, each normalized with gains of its own. The key is normalized
+//    only where the model does that (`FLAGS` 4). The projection makes the
+//    key first, since its rows were loaded in that order.
+// 1. A row normalized with gains: the compressed query.
+// 2. Each head's query as attention reads it: the part that rotates first,
+//    and after it the latent part, which a product of each head's own
+//    matrix writes later. That product reads the rest of the head, which
+//    goes to rows of its own here, one for each head.
+//
+// Tiles hold products 16 times smaller than they are. What this writes is
+// rows of floats as they are, and mode 1 may write tiles as a norm's are,
+// as they are, for the product that reads them.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint MODE = 0;
+// 1: the input is tiles. 2: mode 1 writes tiles. 4: mode 0 normalizes the
+// key.
+layout(constant_id = 2) const uint FLAGS = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer VecsOut {
+    vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Vecs x;
+    VecsOut y;
+    // Mode 2: the rows of the parts of the heads that do not rotate.
+    VecsOut rest;
+    // Mode 0: the gains of the latent, and of the key. Mode 1: the gains.
+    Vecs gain;
+    Vecs key_gain;
+    // The row of `x` that the first row of `y` comes from.
+    uint x_first;
+    // Groups of four from one row of `x` to the next, and of `y`. For tiles,
+    // a fourth of their width.
+    uint x_quads;
+    uint y_quads;
+    // Mode 0: elements of the key, and of the latent. Mode 1: of the row.
+    // Mode 2: elements of a head that do not rotate, and that do.
+    uint first;
+    uint width;
+    // Mode 2: heads, and groups of four from one head's query to the next.
+    uint heads;
+    uint head_quads;
+    float eps;
+};
+
+// Group `i` of four elements of the row of `x` that row `row` of `y` comes
+// from, as it is.
+vec4 load(uint row, uint i) {
+    row += x_first;
+    if ((FLAGS & 1) != 0) {
+        return 16.0 * halves4(Pairs(x).at[tile_of_four(row, i, 4 * x_quads)]);
+    }
+    return x.at[row * x_quads + i];
+}
+
+// What an RMS norm of `count` groups of four of a row, from group `from`,
+// scales them by.
+float norm_scale(uint row, uint from, uint count) {
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 value = load(row, from + i);
+        sum += dot(value, value);
+    }
+    return inversesqrt(workgroup_add(sum) / float(4 * count) + eps);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+
+    if (MODE == 0) {
+        uint key = first / 4;
+        uint latent = width / 4;
+        float key_scale = (FLAGS & 4) != 0 ? norm_scale(row, 0, key) : 1.0;
+        float latent_scale = norm_scale(row, key, latent);
+        for (uint i = gl_LocalInvocationIndex; i < key + latent; i += 128) {
+            vec4 value = load(row, i);
+            if (i >= key) {
+                value *= latent_scale * gain.at[i - key];
+            } else if ((FLAGS & 4) != 0) {
+                value *= key_scale * key_gain.at[i];
+            }
+            y.at[row * y_quads + i] = value;
+        }
+        return;
+    }
+
+    if (MODE == 1) {
+        uint count = width / 4;
+        float scale = norm_scale(row, 0, count);
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 value = load(row, i) * scale * gain.at[i];
+            if ((FLAGS & 2) != 0) {
+                PairsOut(y).at[tile_of_four(row, i, 4 * y_quads)] = packed4(value);
+            } else {
+                y.at[row * y_quads + i] = value;
+            }
+        }
+        return;
+    }
+
+    // 2: the queries.
+    uint rest_quads = first / 4;
+    uint head = (first + width) / 4;
+    for (uint i = gl_LocalInvocationIndex; i < heads * head; i += 128) {
+        uint h = i / head;
+        uint at = i % head;
+        vec4 value = load(row, i);
+        if (at < rest_quads) {
+            rest.at[(row * heads + h) * rest_quads + at] = value;
+        } else {
+            y.at[row * y_quads + h * head_quads + at - rest_quads] = value;
+        }
+    }
+}
