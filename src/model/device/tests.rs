@@ -6,7 +6,7 @@ mod hybrids;
 
 use std::sync::Arc;
 
-use crate::gpu::{self, DeviceChoice, DeviceInfo};
+use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
 use crate::kernels;
 use crate::model::tests::unusual;
 use crate::model::{CacheType, Input, Layout, Media, Model, Prompt, Session, SessionConfig};
@@ -375,6 +375,10 @@ fn conversations_do_not_change_each_other() {
 fn contexts_are_cut_back_shared_and_moved() {
     let Some(info) = device() else { return };
     for arch in ["llama", "gemma2", "deepseek2"] {
+        // A backend without latent attention refuses it (Metal, so far).
+        if arch == "deepseek2" && !gpu::has(&info, Feature::Latent) {
+            continue;
+        }
         let mut tiny = match arch {
             // Latent attention keeps keys only.
             "deepseek2" => latent(TensorType::F32),
@@ -496,6 +500,10 @@ fn every_kind_of_result_is_that_of_the_cpu() {
 fn contexts_are_saved_and_loaded() {
     let Some(info) = device() else { return };
     for arch in ["llama", "gemma2", "deepseek2"] {
+        // A backend without latent attention refuses it (Metal, so far).
+        if arch == "deepseek2" && !gpu::has(&info, Feature::Latent) {
+            continue;
+        }
         let mut tiny = match arch {
             // Latent attention keeps keys only.
             "deepseek2" => latent(TensorType::F32),
@@ -577,6 +585,10 @@ fn layers_may_be_split_between_devices() {
 #[ignore = "needs a GPU"]
 fn rows_take_the_place_of_embeddings() {
     let Some(info) = device() else { return };
+    // A backend without rows in the places of embeddings refuses it (Metal, so far).
+    if !gpu::has(&info, Feature::Embeddings) {
+        return;
+    }
     let models = [
         ("llama", TensorType::F32),
         ("gemma4", TensorType::F32),
@@ -627,6 +639,10 @@ fn rows_take_the_place_of_embeddings() {
 #[ignore = "needs a GPU"]
 fn media_runs_on_gpus() {
     let Some(info) = device() else { return };
+    // A backend without rows in the places of embeddings refuses it (Metal, so far).
+    if !gpu::has(&info, Feature::Embeddings) {
+        return;
+    }
     let grid = Layout::Grid {
         width: 3,
         height: 2,
@@ -681,6 +697,10 @@ fn media_runs_on_gpus() {
 #[ignore = "needs a GPU"]
 fn control_vectors_steer_blocks_there() {
     let Some(info) = device() else { return };
+    // A backend without control vectors refuses it (Metal, so far).
+    if !gpu::has(&info, Feature::Steering) {
+        return;
+    }
     let models = [
         ("llama", TinyModel::new("llama", TensorType::F32)),
         (
@@ -733,6 +753,10 @@ fn control_vectors_steer_blocks_there() {
 #[ignore = "needs a GPU"]
 fn inputs_of_layers_go_where_their_layers_run() {
     let Some(info) = device() else { return };
+    // A backend without Gemma 4's inputs of layers refuses it (Metal, so far).
+    if !gpu::has(&info, Feature::Gemma) {
+        return;
+    }
     let model = plain("gemma4");
     let tokens = random_tokens(&model, 90);
     let mut cpu = session(&model, 64, None);
