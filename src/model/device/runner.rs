@@ -24,7 +24,7 @@ use super::record::{
 use super::states::StateLayout;
 use crate::error::Result;
 use crate::gpu::program::{Compiled, Place, Program, Span};
-use crate::gpu::{self, Backend, DeviceInfo, Feature};
+use crate::gpu::{self, Backend, DeviceInfo, DeviceKind, Feature};
 use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::forward::Each;
@@ -388,7 +388,12 @@ impl Runner {
             let [a, b] = cut(&block, sizes);
             scratch.top = [a, b];
         }
-        let tuning = Tuning::new(device.rows_alone(), device.rows_at_once());
+        // A driver that runs on the CPU gains nothing from the timing, and
+        // compiles each shape's shaders slowly.
+        let tuning = match info.kind {
+            DeviceKind::Cpu => None,
+            _ => Tuning::new(device.rows_alone(), device.rows_at_once()),
+        };
         let runner = Runner {
             subgroup: device.subgroup(),
             at_once: device.at_once(),
