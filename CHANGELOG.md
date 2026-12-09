@@ -26,6 +26,24 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   0.9997 or better, and the same answers up to near ties. On 8 threads of an
   i7-14700K, Voxtral's encoder, in 8-bit weights, takes 4.2 seconds for 30
   seconds of sound, half of llama.cpp's 8.3.
+- **Seeing.** Gemma 3, Qwen2-VL, Qwen2.5-VL and Qwen3-VL answer about
+  images, through their encoders in llama.cpp's `mmproj` files. `smallm run
+  Qwen3-VL-2B --image photo.jpg "What is in it?"` and the chat's `/image`
+  show a model a PNG or JPEG file, which is decoded without a library to the
+  pixels of llama.cpp's `stb_image`. `smallm pull` fetches a repository's
+  `mmproj` file with the model, and `run` and `serve` find it next to the
+  model. The server sees the images of chats: OpenAI's `image_url` parts as
+  data URLs, and Ollama's `images`. Images on the web or the disk are not
+  fetched. The sizing and the encoders are llama.cpp's: Gemma 3's rows of an
+  image agree with llama.cpp's to a cosine of 0.99999, and the logits after
+  a prompt with an image to 0.996 for Gemma 3 4B and 0.999 for Qwen3-VL 2B,
+  with the same top token. Qwen3-VL's rows add to what its first blocks put
+  out, as llama.cpp's deepstack does. Encoding an image on 8 threads of an
+  i7-14700K takes 0.99 seconds for Qwen3-VL 2B (llama.cpp 2.34), 3.1 for
+  Qwen2.5-VL 3B (5.0) and about 11 for Gemma 3's encoder in 16-bit floats
+  (13.7), through a matrix multiply that keeps its sums in registers.
+- Images and sounds are read on the CPU, and the model with them unless
+  `--device` names a GPU. One `--mmproj` names the encoders of both.
 
 ## 0.7.3 - 2026-12-06
 

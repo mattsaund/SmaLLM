@@ -14,8 +14,11 @@ default binary stays small.
 
 The leads in speed, memory and size have to hold. These come first:
 
-- [ ] Images as input: the vision parts of the models whose text side runs (Qwen-VL, Gemma 3 and 4, Llama 4, Inkling 2
-      and others), in the command line and the server.
+- [x] Images as input through the encoders of Gemma 3, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, with PNG and JPEG read
+      without a library: `smallm run --image`, the chat's `/image`, `image_url` parts and Ollama's `images`.
+- [ ] The other encoders of images that llama.cpp has: SmolVLM's, LFM2-VL's, Gemma 4's, Llama 4's, Pixtral's,
+      InternVL's, MiniCPM-V's, Inkling 2's and the rest.
+- [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
 - [ ] The other encoders of sounds that llama.cpp has: Gemma 4's, Qwen3-ASR's, Granite Speech's, LFM's and the rest.

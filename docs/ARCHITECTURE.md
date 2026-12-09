@@ -27,6 +27,7 @@ Each module depends only on the ones below it in this list:
 | `tensor` | Tensor types and the bit layout of quantized blocks. |
 | `kernels` | Dot products, scalar and SIMD, picked at startup. |
 | `threads` | The thread pool that runs the kernels in parallel. |
+| `image` | PNG and JPEG files decoded to pixels. |
 | `audio` | Fourier transforms, WAV files, resampling and spectrograms. |
 | `tokenizer` | Text to token ids and back. |
 | `grammar` | Output that follows a grammar or a JSON schema. |
@@ -722,7 +723,7 @@ same image have the same numbers there. So everything that reuses a context
 by comparing tokens, the generation loop from one turn of a chat to the next
 and the server's pool of contexts, does so for media as it does for text.
 
-The rows go through the forward pass like tokens, with three differences:
+The rows go through the forward pass like tokens, with four differences:
 
 - **Positions.** Models that rotate by the place in an image (M-RoPE: the
   Qwen VL models) give each row of an image four numbers: the image's place
@@ -733,6 +734,9 @@ The rows go through the forward pass like tokens, with three differences:
 - **Rows that see each other.** The rows of Gemma 3's images attend to each
   other both ways, and to what came before. They are read in one batch,
   for which the buffers grow if they must.
+- **Rows wider than the model.** A row of Qwen3-VL's images is four rows of
+  the model's width side by side: the embedding, and one that each of the
+  first three blocks adds to what it puts out (deepstack).
 - **Keeping them.** The context keeps the rows of its media. A cut-back that
   has to rebuild a convolution or a recurrent state, or a shift that cannot
   move a windowed cache, reads them again like tokens. Media is never cut
@@ -872,13 +876,52 @@ once for four rows of the sound. Quantized weights take the tiles of the
 engine's multiply.
 
 The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
-llama.cpp, with `tools/reference/hear.c`: the same tokens and rows of media
+llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media
 in the prompt, and the answer step by step.
+
+## Seeing
+
+An image reaches a model the way llama.cpp's `mtmd` takes it there:
+
+1. **Pixels.** PNG and JPEG files are decoded with the standard library
+   alone, to the pixels that llama.cpp's `stb_image` makes of them
+   (`image/`): DEFLATE, PNG's filters, palettes and interlacing, and
+   baseline and progressive JPEG with any chroma sampling. A photo that EXIF
+   says is turned is turned upright. Sizes are checked before anything is
+   allocated, since images come from the network.
+2. **Size.** The image is resized as Pillow resizes, in fixed point
+   (`media/resize.rs`), to what the encoder reads: Gemma 3's square of 896
+   pixels, padded to keep the shape, or for the Qwen VL models the nearest
+   size in whole squares of 28 or 32 pixels, between a least and a most
+   number of them. The pixels are normalized by the file's means and
+   deviations.
+3. **Encoder.** A convolution turns each patch of 14 or 16 pixels into a row,
+   and blocks of attention and networks follow (`media/vit.rs`). Gemma 3's
+   patches have learned positions. The Qwen models turn queries and keys by
+   a patch's line and column, Qwen2.5-VL attends within windows of 8 by 8
+   merged rows in most blocks, and Qwen3-VL adds learned positions resized
+   to the image (`media/qwen.rs`).
+4. **Projector.** Gemma 3 averages squares of 4 by 4 patches, normalizes and
+   projects them: 256 rows. The Qwen models merge squares of 2 by 2 patches
+   into a row: a photo of 640 by 480 pixels is 300 rows. Qwen3-VL passes the
+   rows of three of its blocks on beside the merger's (deepstack).
+
+Matrices of floats meet the thousands of patches of an image as a matrix
+multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16
+rows of a matrix, packed so that one step of its depth holds a float of
+each, meets six patches at a time (`Kernels::gemm`). Attention takes the
+same steps, against keys and values packed the same way. Quantized weights
+take the tiles of the engine's multiply.
+
+`tests/compare.rs` holds the encoders to llama.cpp's, with
+`tools/reference/media.c`: the rows of an image, and the logits after a
+prompt with one.
 
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- It reads no images yet.
+- Images and sounds are read on the CPU alone, and images through the
+  encoders of a few families.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

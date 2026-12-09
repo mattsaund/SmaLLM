@@ -65,7 +65,7 @@ name is enough when it singles one out.
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
 | `speak <model> [text]` | Says a text with a speech model, OuteTTS, into a WAV file |
-| `pull <user/repo>` | Downloads a model from Hugging Face, all its files. `user/repo:q8_0` picks a quantization |
+| `pull <user/repo>` | Downloads a model from Hugging Face, all its files, and its encoder of images or sounds when the repository has one. `user/repo:q8_0` picks a quantization |
 | `list`, `rm <model>` | Lists downloaded models, deletes one |
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
@@ -132,6 +132,15 @@ are read, and raw samples at 24 kHz: 16-bit ones from a `.pcm` file and
 floats from a `.f32` one. `smallm serve` with `--mmproj` hears at
 `/v1/audio/transcriptions` and in the `input_audio` parts of chats.
 
+**Seeing.** A model that sees does it through its encoder of images, an
+`mmproj` file too, which `smallm pull` fetches with the model and which is
+found next to it, or named with `--mmproj`. `smallm run Qwen3-VL-2B --image
+photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
+`/image photo.jpg` shows one with the next message. `smallm serve` sees the
+images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
+`images`. Images on the web are not fetched. Images and sounds are read on
+the CPU, and the model with them unless `--device` names a GPU.
+
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
 where the file is, and writes it with the defaults the first time.
@@ -165,6 +174,9 @@ line wins over the file.
   llama.cpp's former `tts` tool did.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
   encoder in llama.cpp's `mmproj` files.
+- Seeing: Gemma 3, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, through their encoders
+  in llama.cpp's `mmproj` files, with images read from PNG and JPEG files
+  without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.
