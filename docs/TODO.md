@@ -49,7 +49,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       matrix units after the projections as well. Sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
 - [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
       K3). The blocks of Inkling 2 and Metis 16.
-- [ ] Attention by distance (BLOOM, MPT, Jais, Refact, Baichuan 13B).
+- [x] Attention by distance on Vulkan (BLOOM, Jais, Refact).
+- [ ] The same on Metal (`Feature::Alibi`), Baichuan 13B tried, and MPT, whose norms of queries and keys keep it on
+      the CPU.
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
 - [x] Control vectors on Vulkan.
 - [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).

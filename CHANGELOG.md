@@ -25,6 +25,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and generates 57 (llama.cpp b12870's CUDA build 147 and 1.2).
 - **Control vectors steer the layers that run on Vulkan GPUs.** They were
   left out of those layers, without a word.
+- **Attention by distance (ALiBi) runs on Vulkan GPUs**: BLOOM, Jais and
+  Refact.
 - Metal keeps all of this on the CPU until its shaders are written and tried
   on a Mac. Each GPU backend now says what it has, and the planner asks it.
 
