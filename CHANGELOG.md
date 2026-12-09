@@ -46,6 +46,30 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   multiply that keeps its sums in registers.
 - Images and sounds are read on the CPU, and the model with them unless
   `--device` names a GPU. One `--mmproj` names the encoders of both.
+- **Gemma 4 and Gemma 3n run on Vulkan GPUs.** They ran on the CPU beside a
+  GPU. The GPU makes the inputs that each of their layers has of its own,
+  and Gemma 3n's four residual streams, its low-rank residual beside
+  attention and its sparse gates have shaders of their own. On an RTX 3060,
+  Gemma 4 E2B reads prompts at 8,630 tokens per second and generates 103
+  (llama.cpp b12870's CUDA build 7,808 and 118), and Gemma 3n E2B at 4,914
+  and 97 (2,282 and 87).
+- **Embeddings and media run on Vulkan GPUs**: rows of floats in the places
+  of tokens, from `eval_embeddings` and from images and sounds, also where
+  the GPU makes the embeddings of tokens. The rows of an image that attend
+  to each other both ways (Gemma 3) do so on the GPU too, in one batch.
+- **Experts chosen in groups or by their scores run on Vulkan GPUs**: the
+  routing of DeepSeek V3 and its kind, and Kolibri's.
+- **Latent attention runs on Vulkan GPUs**: DeepSeek V2 and V3, Kimi K2,
+  MiniCPM3 and their kind, in files of either layout. The cache keeps
+  one row of the shared key and the latent for each position, as the CPU's
+  does. On an RTX 3060, MiniCPM3 4B reads prompts at 252 tokens per second
+  and generates 57 (llama.cpp b12870's CUDA build 147 and 1.2).
+- **Control vectors steer the layers that run on Vulkan GPUs.** They were
+  left out of those layers, without a word.
+- **Attention by distance (ALiBi) runs on Vulkan GPUs**: BLOOM, Jais and
+  Refact.
+- Metal keeps all of this on the CPU until its shaders are written and tried
+  on a Mac. Each GPU backend now says what it has, and the planner asks it.
 
 ## 0.7.3 - 2026-12-06
 

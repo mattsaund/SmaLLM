@@ -1,19 +1,20 @@
 //! The weights of a block, by what they are for.
 
+use super::latent::DeviceLatent;
 use super::load::{Loaded, Loader};
 use super::mixers::{
     DeviceConv, DeviceDelta, DeviceLightning, DeviceLowRank, DeviceMamba, LowNorms,
 };
 use super::record::{
-    DeviceAttention, DeviceDense, DeviceExperts, DeviceFfn, DeviceLayer, DeviceMixer, DeviceNorm,
-    ExpertMap, NormKind,
+    DeviceAltup, DeviceAltupLayer, DeviceAttention, DeviceDense, DeviceExperts, DeviceFfn,
+    DeviceInputs, DeviceLayer, DeviceMixer, DeviceNorm, DevicePerLayer, ExpertMap, NormKind,
 };
-use crate::model::config::{LayerSpec, Mixer, Ssm};
+use crate::model::config::{Config, LayerSpec, Mixer, Ssm};
 use crate::model::head_norm::HeadNorm;
 use crate::model::rope::RopeTables;
 use crate::model::weights::{
-    AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, ExpertMatrix, Experts,
-    FeedForward, Layer, Linear, MambaWeights, MixerWeights, Norm,
+    Absorb, AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, ExpertMatrix, Experts,
+    FeedForward, HeadMatrix, Layer, Linear, MambaWeights, MixerWeights, MlaWeights, Norm, Weights,
 };
 
 pub fn bind_norm(loader: &mut Loader, norm: &Norm) -> DeviceNorm {
@@ -60,6 +61,7 @@ pub fn bind_layer(
                 out: loader.matrix(&w.out),
             })
         }
+        (MixerWeights::Mla(w), _) => DeviceMixer::Latent(Box::new(bind_latent(loader, w, spec))),
         (MixerWeights::None, _) => DeviceMixer::None,
         _ => unreachable!("only supported blocks are bound"),
     };
@@ -75,6 +77,11 @@ pub fn bind_layer(
         FeedForward::None => None,
         _ => unreachable!("only plain networks and experts are supported"),
     };
+    let per_layer = layer.per_layer.as_ref().map(|w| DevicePerLayer {
+        gate: loader.matrix(&w.gate),
+        proj: loader.matrix(&w.proj),
+        post_norm: loader.floats(&w.post_norm),
+    });
     DeviceLayer {
         index,
         spec: spec.clone(),
@@ -89,6 +96,131 @@ pub fn bind_layer(
         attn_apart: None,
         ffn_apart: None,
         state: 0,
+        per_layer,
+        output_scale: layer.output_scale,
+        altup: None,
+        direction: None,
+    }
+}
+
+/// The weights of Gemma 3n's residual streams: how they are made and taken
+/// back, and what layer `index` has for them, if the model has them.
+pub fn bind_altup(loader: &mut Loader, weights: &Weights) -> Option<DeviceAltup> {
+    let altup = weights.altup.as_ref()?;
+    let maps = |loader: &mut Loader, maps: &[Linear]| {
+        let loaded = maps.iter().map(|map| loader.matrix(map));
+        loaded.collect::<Vec<Loaded>>()
+    };
+    Some(DeviceAltup {
+        streams: altup.streams(),
+        proj: maps(loader, &altup.proj),
+        unembed: maps(loader, &altup.unembed),
+    })
+}
+
+/// What layer `index` of Gemma 3n has for its residual streams. The small
+/// matrices that the shader of the streams reads are rows of floats.
+pub fn bind_altup_layer(
+    loader: &mut Loader,
+    weights: &Weights,
+    index: usize,
+) -> Option<DeviceAltupLayer> {
+    let w = &weights.altup.as_ref()?.layers[index];
+    Some(DeviceAltupLayer {
+        router: loader.rows(&w.router.matrix),
+        router_norm: loader.floats(&w.router_norm),
+        predict: loader.rows(&w.predict.matrix),
+        correct: loader.rows(&w.correct.matrix),
+        correct_scale: loader.floats(&w.correct_scale),
+        laurel_down: loader.matrix(&w.laurel_l),
+        laurel_up: loader.matrix(&w.laurel_r),
+        laurel_norm: loader.floats(&w.laurel_norm),
+    })
+}
+
+/// How the inputs that layers have of their own are made, for a device
+/// whose first layer is `first`. The device that runs the first layer makes
+/// them from the embeddings. Otherwise the CPU does.
+pub fn bind_inputs(
+    loader: &mut Loader,
+    config: &Config,
+    weights: &Weights,
+    first: usize,
+) -> Option<DeviceInputs> {
+    let inputs = weights.per_layer_inputs.as_ref()?;
+    let projection = (first == 0).then(|| {
+        let gain = loader.floats(&inputs.proj_norm);
+        (loader.matrix(&inputs.model_proj), gain)
+    });
+    Some(DeviceInputs {
+        width: config.per_layer_embd,
+        projection,
+        embedded: inputs.token_embd.is_some(),
+    })
+}
+
+/// The weights of a latent attention block. The rows of the projection that
+/// makes the rows of the cache are loaded with the key first, as the cache
+/// keeps it. Each head's matrices are one matrix, as the experts' are.
+fn bind_latent(loader: &mut Loader, w: &MlaWeights, spec: &LayerSpec) -> DeviceLatent {
+    let shape = spec.mla.expect("a latent attention block has its shape");
+    let kv = w.kv_a.as_ref().map(|(linear, gains)| {
+        let rank = shape.kv_rank;
+        let rows = (rank..rank + shape.shared_dims).chain(0..rank).collect();
+        (loader.gathered(linear, rows), loader.floats(gains))
+    });
+    let heads = |loader: &mut Loader, matrices: &HeadMatrix| ExpertMap {
+        matrix: loader.matrix(&Linear {
+            matrix: matrices.matrix,
+            first_row: 0,
+            rows: matrices.matrix.rows,
+            bias: None,
+        }),
+        rows: matrices.rows,
+        stride: matrices.stride,
+        offset: matrices.offset,
+    };
+    let absorb = match &w.absorb {
+        Absorb::Rows(matrices) => heads(loader, matrices),
+        // Older files have each head's map turned over. It is loaded turned
+        // back, as floats.
+        Absorb::Columns(matrices) => {
+            let rank = matrices.matrix.cols;
+            let place = (matrices.rows, matrices.stride, matrices.offset);
+            ExpertMap {
+                matrix: loader.turned(&matrices.matrix, spec.n_head, place),
+                rows: rank,
+                stride: rank,
+                offset: 0,
+            }
+        }
+    };
+    let values = heads(loader, &w.values);
+    let q = loader.matrix(&w.q);
+    let out = loader.matrix(&w.out);
+    DeviceLatent {
+        kv,
+        key_norm: w.k_norm.as_ref().map(|gains| loader.floats(gains)),
+        compressed: w
+            .q_a
+            .as_ref()
+            .map(|(linear, gains)| (loader.matrix(linear), loader.floats(gains))),
+        q,
+        absorb,
+        values,
+        out,
+        // What attention reads of these is whether there is a cache to
+        // write, the queries and the output being those above.
+        attention: DeviceAttention {
+            q,
+            kv: kv.map(|(map, _)| (map, None)),
+            q_norm: None,
+            k_norm: None,
+            gate: None,
+            sinks: None,
+            out,
+        },
+        shape,
     }
 }
 

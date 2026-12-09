@@ -314,6 +314,7 @@ impl Recorder<'_> {
                 DeviceMixer::Mamba(w) => self.mamba(layer, w, source, &inputs, out),
                 DeviceMixer::Delta(w) => self.delta(layer, w, source, &inputs, out),
                 DeviceMixer::Lightning(w) => self.lightning(layer, w, source, &inputs, out),
+                DeviceMixer::Latent(w) => self.latent(layer, w, source, (&inputs, shape), out),
                 DeviceMixer::Attention(_) | DeviceMixer::None => unreachable!("not a mixer here"),
             }
         }
@@ -362,7 +363,14 @@ impl Recorder<'_> {
 
     /// Multiplies what a mixer reads by one of its maps: into rows that are
     /// `width` floats apart, or into tiles that wide.
-    fn project(&mut self, map: Loaded, source: Source, out: Span, count: usize, width: usize) {
+    pub(super) fn project(
+        &mut self,
+        map: Loaded,
+        source: Source,
+        out: Span,
+        count: usize,
+        width: usize,
+    ) {
         let matrix = self.model.weights.matrix(map);
         match source {
             Source::Plain(x) => {
@@ -373,7 +381,13 @@ impl Recorder<'_> {
     }
 
     /// Where the projections of `count` rows of `width` go: buffer `which`.
-    fn projections(&self, which: usize, source: Source, count: usize, width: usize) -> Span {
+    pub(super) fn projections(
+        &self,
+        which: usize,
+        source: Source,
+        count: usize,
+        width: usize,
+    ) -> Span {
         let floats = match source {
             Source::Plain(_) => count * width,
             Source::Tiles(_) => tiles(count, width),
@@ -392,7 +406,13 @@ impl Recorder<'_> {
 
     /// A mixer's output projection, of what `input` has for the wanted rows,
     /// which adds to them.
-    fn mixer_output(&mut self, layer: &DeviceLayer, map: Loaded, input: Span, out: MixerOut) {
+    pub(super) fn mixer_output(
+        &mut self,
+        layer: &DeviceLayer,
+        map: Loaded,
+        input: Span,
+        out: MixerOut,
+    ) {
         let (model, scratch) = (self.model, *self.scratch);
         let d = padded(model.config.n_embd);
         let matrix = model.weights.matrix(map);
@@ -403,6 +423,7 @@ impl Recorder<'_> {
                 rows: out.rows,
                 post_norm: layer.attn_post_norm,
                 parts,
+                scale: None,
             });
             return;
         }

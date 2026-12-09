@@ -146,7 +146,9 @@ void main() {
             if (head % sharing == 0) {
                 ChunkOut place = ChunkOut(chunk);
                 place.at[key_at(kv_head, own_slot, quad)] = key_quad;
-                place.at[value_at(kv_head, own_slot, quad)] = value_quad;
+                if (!has(VALUES_ARE_KEYS)) {
+                    place.at[value_at(kv_head, own_slot, quad)] = value_quad;
+                }
             }
         } else {
             key_quad = chunk.at[key_at(kv_head, own_slot, quad)];
@@ -165,7 +167,7 @@ void main() {
     barrier();
 
     // The visible positions.
-    uint end = has(BOTH_WAYS) ? row.end : position + 1;
+    uint end = row.end;
     uint first = 0;
     if (window > 0) {
         if (has(CHUNKED)) {
@@ -191,6 +193,7 @@ void main() {
         weight_sum = invocation == 0 ? 1.0 : 0.0;
     }
 
+    float slope = has(ALIBI) ? alibi_slope(head) : 0.0;
     for (uint c = first / 256; c <= (end - 1) / 256; c++) {
         chunk = row.table.at[layer * row.stride + c];
         uint start = c * 256;
@@ -223,6 +226,9 @@ void main() {
             }
             if (has(SOFTCAP)) {
                 score[n] = soft_capped(score[n], rare.softcap);
+            }
+            if (has(ALIBI)) {
+                score[n] -= slope * abs(float(int(position) - int(start + slot)));
             }
             if (slot < low || slot >= high) {
                 score[n] = -1e30;

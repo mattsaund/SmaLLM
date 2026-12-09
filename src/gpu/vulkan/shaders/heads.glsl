@@ -33,7 +33,8 @@ const uint SINKS = 512;
 // The output of each head, or each of its elements, has a gate.
 const uint HEAD_GATES = 1024;
 const uint GATES = 2048;
-// Tokens attend to all positions, not only to earlier ones.
+// Tokens attend to all positions, not only to earlier ones. The ends of rows
+// say how far, and a window is centered on each.
 const uint BOTH_WAYS = 4096;
 // A window is the part of the context that the position falls in.
 const uint CHUNKED = 8192;
@@ -45,6 +46,12 @@ const uint HALVES = 32768;
 const uint TILED = 65536;
 // Each head has gains of its own.
 const uint OWN_GAINS = 131072;
+// The values are the keys, of which only a part is read (latent attention).
+// The cache has no values then, and nothing writes them.
+const uint VALUES_ARE_KEYS = 262144;
+// Scores fall with the distance between the query's position and the key's,
+// by a slope of each head's own (ALiBi).
+const uint ALIBI = 524288;
 
 // Some drivers get tanh of large numbers wrong.
 float soft_capped(float value, float cap) {
@@ -75,7 +82,8 @@ struct Row {
     // Chunks from one layer's entries in the table to the next.
     uint stride;
     uint position;
-    // One past the last position there is.
+    // One past the last position that the row sees: the next one, or the end
+    // of its part where rows attend both ways.
     uint end;
     float temperature;
 };
@@ -91,6 +99,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     Floats gates;
     float limit;
     float softcap;
+    // The steepest slope of `ALIBI`'s.
+    float alibi;
 };
 
 layout(push_constant, scalar) uniform Push {
@@ -117,6 +127,17 @@ layout(push_constant, scalar) uniform Push {
     // Rows that are attended for.
     uint rows_in_batch;
 };
+
+// What a score of `head` loses for each position between the query and the
+// key with `ALIBI`: powers of two, as `distance.rs` makes them.
+float alibi_slope(uint head) {
+    uint n = 1u << findMSB(heads);
+    float steepest = rare.alibi;
+    if (head < n) {
+        return exp2(-steepest / float(n) * float(head + 1));
+    }
+    return exp2(-steepest / float(2 * n) * float(2 * (head - n) + 1));
+}
 
 // An element of a projection.
 float projected(Floats from, uint row, uint width, uint column, float scale) {
@@ -209,7 +230,7 @@ uint key_at(uint kv_head, uint slot, uint quad) {
 
 // The same for its value.
 uint value_at(uint kv_head, uint slot, uint quad) {
-    return key_at(kv_heads + kv_head, slot, quad);
+    return key_at(has(VALUES_ARE_KEYS) ? kv_head : kv_heads + kv_head, slot, quad);
 }
 
 // Where the queries of a head for the 16 rows around `row` start, among those

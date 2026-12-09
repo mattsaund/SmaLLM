@@ -169,7 +169,7 @@ pub(super) struct Part<'a> {
     rotary: Rotary<'a>,
     /// Whether they attend to each other both ways, as the rows of Gemma 3's
     /// images do. They have to be in one batch.
-    together: bool,
+    pub(super) together: bool,
     /// What their rows start from.
     start: Start<'a>,
 }
@@ -944,9 +944,11 @@ impl Worker {
         let post_eps = config.post_eps();
 
         // Token embeddings start the hidden state, unless a GPU makes them, or what takes their place:
-        // rows of floats, or what a draft model made of its target's.
+        // rows of floats, or what a draft model made of its target's. A GPU
+        // makes none where rows of floats take the place of some.
+        let given = parts.iter().any(|part| !part.embeddings.is_empty());
         let embeds = match parts[0].start {
-            Start::Embeddings => !devices.as_ref().is_some_and(Devices::embeds),
+            Start::Embeddings => given || !devices.as_ref().is_some_and(Devices::embeds),
             Start::Kept(_) => false,
             Start::Rows(rows) | Start::Pairs(rows, _) => {
                 x[..rows.len()].copy_from_slice(rows);
@@ -1038,8 +1040,15 @@ impl Worker {
             switch: config.switch.is_some().then_some(switch),
         };
         pass.start_switch();
+        // A GPU that runs the first layer makes the inputs that layers have
+        // of their own from the embeddings, and is given each row's own
+        // embeddings for them. Otherwise they are made here.
+        let first_there = devices.as_ref().is_some_and(|d| d.first_layer() == 0);
         if let Some(inputs) = &weights.per_layer_inputs {
-            pass.per_layer_inputs(inputs, &x[..count * d], per_layer);
+            match first_there {
+                true => pass.per_layer_rows(inputs, per_layer),
+                false => pass.per_layer_inputs(inputs, &x[..count * d], per_layer),
+            }
         }
         pass.start_passes(&mut x[..count * d], pass_scratch);
         pass.start_values(&x[..count * d], &mut attention.values);
@@ -1073,7 +1082,8 @@ impl Worker {
             .as_ref()
             .map_or(weights.layers.len(), Devices::first_layer);
         let mut blocks = &weights.layers[..here];
-        if let Some(altup) = &weights.altup {
+        // A GPU runs all of them or none.
+        if let Some(altup) = weights.altup.as_ref().filter(|_| here > 0) {
             blocks = &[];
             let buffers = altup::Buffers {
                 h: &mut *h,
@@ -1328,7 +1338,12 @@ impl Worker {
         if let Some(devices) = devices {
             // Memory was reserved before. What is left to go wrong is that
             // the GPU stops working, after which there is nothing to do.
-            let ran = devices.forward(pass.parts, &mut x[..count * d], pass.rope, want);
+            let inputs = match weights.per_layer_inputs {
+                Some(_) => &per_layer.inputs[..count * config.per_layer_embd * config.n_layer],
+                None => &[],
+            };
+            let rows = (&mut x[..count * d], given, inputs);
+            let ran = devices.forward(pass.parts, rows, pass.rope, want);
             ran.unwrap_or_else(|error| panic!("{error}"));
             for part in pass.parts.iter_mut() {
                 part.context.advance(part.tokens);
@@ -2202,6 +2217,23 @@ impl Pass<'_, '_> {
                         (*value + embedded * embedding_scale) * std::f32::consts::FRAC_1_SQRT_2;
                 }
             }
+        }
+    }
+
+    /// Each token's own row of the per-layer embeddings, as it is, for a GPU
+    /// that makes the rest of the per-layer inputs.
+    fn per_layer_rows(&mut self, w: &PerLayerInputs, s: &mut PerLayerScratch) {
+        let config = self.config;
+        let width = config.per_layer_embd * config.n_layer;
+        let Some(token_embd) = &w.token_embd else {
+            return;
+        };
+        let inputs = &mut s.inputs[..self.count * width];
+        let tokens = self.parts.iter().flat_map(|part| part.tokens);
+        for (row, &token) in inputs.chunks_exact_mut(width).zip(tokens) {
+            // Rows in the place of tokens have the padding token's.
+            let token = if is_media(token) { 0 } else { token };
+            read_row(self.engine.map, token_embd, token as usize, row);
         }
     }
 

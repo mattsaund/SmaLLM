@@ -84,6 +84,55 @@ pub(crate) fn cards() -> Vec<DeviceInfo> {
     cards
 }
 
+/// What came to Vulkan's shaders after the other backends had theirs. A
+/// backend says in [`Backend::has`] whether it has it too. Where a device
+/// lacks something, the layers that need it run on the CPU
+/// (`model/device/support.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Feature {
+    /// What Gemma 4 and Gemma 3n have that other models do not: inputs that
+    /// layers have of their own, scales of blocks, sparse gates, heads of
+    /// 512, and Gemma 3n's residual streams. That is the kernels `Inputs`,
+    /// `Streams` and `Sparse`, and flags of `Norm` (512) and `Gate`
+    /// (`PLAIN_UP`).
+    Gemma,
+    /// Rows of floats in the places of some tokens' embeddings, as media and
+    /// embeddings given as input have them. The attention shaders read how
+    /// far each row sees from the end that the CPU writes for it, so that
+    /// the rows of an image may see each other both ways.
+    Embeddings,
+    /// Experts chosen by the router's scores as they come, and from the best
+    /// of the groups they are split into (DeepSeek V3): flags 8 and 16 of
+    /// `Choose`.
+    Routing,
+    /// Latent attention (DeepSeek V2 and V3): the kernel `Latent`, each head's
+    /// own matrix in `MatVec` (flag 128 of its output), and attention whose
+    /// values are its keys (`VALUES_ARE_KEYS`).
+    Latent,
+    /// Control vectors, which add to the output of blocks through the norm's
+    /// kernel, an update one row long for every row.
+    Steering,
+    /// Attention by distance (ALiBi): flag `ALIBI` of the attention shaders,
+    /// and its steepest slope among their rare arguments.
+    Alibi,
+}
+
+/// Whether a device has what `feature` needs, which the planner asks before
+/// it opens one.
+#[cfg_attr(
+    any(target_env = "musl", not(any(unix, windows))),
+    allow(unused_variables)
+)]
+pub(crate) fn has(device: &DeviceInfo, feature: Feature) -> bool {
+    match device.backend {
+        #[cfg(target_os = "macos")]
+        "Metal" => metal::Metal::has(feature),
+        #[cfg(not(any(target_os = "macos", target_env = "musl", not(any(unix, windows)))))]
+        "Vulkan" => vulkan::Vulkan::has(feature),
+        _ => false,
+    }
+}
+
 /// Opens a device that [`devices`] lists.
 pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
     #[cfg(target_os = "macos")]
@@ -100,6 +149,14 @@ pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
 /// An open device.
 #[cfg_attr(any(target_env = "musl", not(any(unix, windows))), allow(dead_code))]
 pub(crate) trait Backend: Send {
+    /// Whether the devices of this backend have the shaders of `feature`.
+    /// Vulkan has all. Where a backend says no, the layers that need them run
+    /// on the CPU, as they did before the feature came, rather than on
+    /// shaders that were never tried there.
+    fn has(feature: Feature) -> bool
+    where
+        Self: Sized;
+
     /// Invocations that work in step, the size of the workgroups that are
     /// one subgroup.
     fn subgroup(&self) -> u32;

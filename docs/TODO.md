@@ -40,24 +40,32 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Mixtures of experts on Vulkan (gpt-oss, Mixtral, Qwen3-MoE, Granite MoE, OLMoE, LFM2-MoE, Llama 4 and the
       others whose experts are chosen by a softmax, a sigmoid or a softplus).
 - [x] Mixtures of experts on Metal.
-- [ ] The rarer kinds of experts on GPUs: experts chosen in groups or by their scores (DeepSeek V3), routers that pass a
-      state on or read the block's input, experts in a latent space, and a second mixture.
-- [ ] Gemma 4, which needs inputs per layer and scales of blocks. Gemma 4 with experts as well, which the CPU refuses
-      too.
-- [ ] Gemma 3n, which needs inputs per layer, several residual streams and sparse gates.
+- [x] Experts chosen in groups (DeepSeek V3) or by their scores (Kolibri) on Vulkan.
+- [ ] The same on Metal (`Feature::Routing`), and the rarer kinds of experts on GPUs: routers that pass a state on or
+      read the block's input, experts in a latent space, and a second mixture (GroveMoE).
+- [x] Gemma 4 and Gemma 3n on Vulkan: inputs per layer, scales of blocks, heads of 512, several residual streams and
+      sparse gates.
+- [ ] Gemma 4 and Gemma 3n on Metal (`Feature::Gemma` in `src/gpu/mod.rs` names the shaders). Gemma 4 with experts as
+      well, which the CPU refuses too.
 - [x] Hybrids on Vulkan: short convolutions (LFM2, LFM2.5, LFM3), Mamba (Granite 4.0 H, Jamba, Nemotron-H, PLaMo 2, and
       beside attention in Falcon-H1), delta nets (Qwen3.5, Qwen3-Next) and lightning attention (MiniMax-01).
 - [x] Models without attention on Vulkan: Mamba and Mamba 2.
 - [x] Hybrids and Mamba on Metal.
 - [ ] Kimi Linear's delta attention, and RWKV-6, RWKV-7 and RWKV's distillations.
-- [ ] Latent attention (DeepSeek V2 and V3), and sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
+- [x] Latent attention on Vulkan (DeepSeek V2 and V3, Kimi K2, MiniCPM3), in files of either layout.
+- [ ] Latent attention on Metal (`Feature::Latent`), with gates or sinks (Ling 3, Hy 4), and its prompts through the
+      matrix units after the projections as well. Sparse attention (DeepSeek V3.2, GLM-5, Mistral Large 4, MiniMax M3).
 - [ ] Several residual streams: hyper-connections (DeepSeek V4, Hunyuan V4 and others) and attention over depth (Kimi
       K3). The blocks of Inkling 2 and Metis 16.
-- [ ] Attention by distance (BLOOM, MPT, Jais, Refact, Baichuan 13B).
+- [x] Attention by distance on Vulkan (BLOOM, Jais, Refact).
+- [ ] The same on Metal (`Feature::Alibi`), Baichuan 13B tried, and MPT, whose norms of queries and keys keep it on
+      the CPU.
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
-- [ ] LoRA adapters and control vectors.
+- [x] Control vectors on Vulkan.
+- [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
 - [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
-- [ ] Embeddings as input, which images and audio need.
+- [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.
+- [ ] The same on Metal (`Feature::Embeddings`): its attention shaders read the end of each row.
 - [ ] What few models have: norms inside of blocks (BitNet), blocks that run several times (Nanbeige, HRM-Text), adapters
       that are part of the model (Granite Switch), scores of some tokens (Moshi, Qwen3-TTS), and the parts of ZAYA1,
       Limite, K2 Horizon, Muse Spark, Arctic, Beam, Deci, Talkie, Raon 1 and ZONOS3.

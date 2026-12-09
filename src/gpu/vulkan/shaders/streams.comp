@@ -1,0 +1,275 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// The residual streams of Gemma 3n (AltUp). One stream is active: it is the
+// hidden state that attention and the network read and add to. The others
+// are kept apart, rows of floats, the rows of one stream after those of the
+// one before it. A workgroup takes one row. It does one of these:
+//
+// 0. The start: the other streams are projections of the embeddings, each
+//    scaled to the length of the embeddings.
+// 1. The prediction before a block: a router reads the active stream, and
+//    decides how every stream predicts every other one. The predictions are
+//    kept, and the active one is the hidden state that the block reads.
+// 2. The correction after a block: the router reads what the block made of
+//    the active prediction, and decides how far that change, the innovation,
+//    moves each prediction. The active stream is written once more, times
+//    `third`, for the gate of the block's own input.
+// 3. An update joins every stream but the active one, behind a norm.
+// 4. LAuReL's output joins the hidden state behind a norm, with the block's
+//    normalized input, and the sum is divided by the square root of two.
+// 5. The end: the other streams, projected back, are scaled to the length of
+//    the active one, and the average of all of them is the hidden state.
+//
+// The router reads the active stream normalized, times its gains and
+// `factor`, and its scores go through a tanh.
+
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint MODE = 0;
+// 1: `first` is tiles. 2: `third` is tiles. 4: the active stream that the
+// correction writes again is tiles.
+layout(constant_id = 2) const uint TILED = 0;
+// The update of 3 is the results of this many ranges of columns, as tiles.
+// None for rows of floats.
+layout(constant_id = 3) const uint RANGES = 0;
+// Streams, the active one included.
+layout(constant_id = 4) const uint N = 4;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict buffer VecsOut {
+    vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    VecsOut x;
+    // The streams other than the active one, and the predictions of all.
+    VecsOut streams;
+    VecsOut predicted;
+    // The router's rows, its norm's gains, and the coefficients that its
+    // scores make, a row of 32 floats for each.
+    Floats router;
+    Vecs router_gain;
+    Floats coefs;
+    // What else is read, by mode: 0 the projections of the streams, 2 the
+    // gains of the active stream, 3 the update, 4 LAuReL's output, 5 the
+    // projections back.
+    Vecs first;
+    // 2 where the active stream goes again, 3 and 4 the gains of the norm.
+    Vecs second;
+    // 4 the block's normalized input.
+    Vecs third;
+    // Elements of a row, a multiple of 32.
+    uint width;
+    // Groups of four from one stream's rows to the next one's, and from one
+    // row of `first`, `second` and `third` to the next. For tiles, the second
+    // is a fourth of their width.
+    uint stream_quads;
+    uint row_quads;
+    // Pairs from one stream's tiles of `first` to the next one's, or from one
+    // range's update to the next one's.
+    uint region;
+    // Floats from one row of the router to the next.
+    uint router_stride;
+    float eps;
+    float factor;
+};
+
+// Group `i` of four elements of a row of `first`, of the `part`th stream
+// or range.
+vec4 first_at(uint row, uint i, uint part) {
+    if (MODE == 3 && RANGES > 0) {
+        uint at = tile_of_four(row, i, 4 * row_quads);
+        vec4 sum = vec4(0.0);
+        [[unroll]] for (uint r = 0; r < RANGES; r++) {
+            sum += halves4(Pairs(first).at[at + r * region]);
+        }
+        return 16.0 * sum;
+    }
+    if ((TILED & 1) != 0) {
+        // Products of matrices are kept 16 times smaller.
+        uint at = tile_of_four(row, i, 4 * row_quads) + part * region;
+        return 16.0 * halves4(Pairs(first).at[at]);
+    }
+    return first.at[part * stream_quads + row * row_quads + i];
+}
+
+// The same of `third`. Its tiles are a norm's, which are kept as they are.
+vec4 third_at(uint row, uint i) {
+    if ((TILED & 2) != 0) {
+        return halves4(Pairs(third).at[tile_of_four(row, i, 4 * row_quads)]);
+    }
+    return third.at[row * row_quads + i];
+}
+
+// Group `i` of the `s`th stream of a row: the active one is the hidden state.
+vec4 stream(uint row, uint i, uint s) {
+    if (s == 0) {
+        return x.at[row * (width / 4) + i];
+    }
+    return streams.at[(s - 1) * stream_quads + row * (width / 4) + i];
+}
+
+// The router's scores of the hidden state of a row, through a tanh.
+void route(uint row, out float modes[N]) {
+    uint count = width / 4;
+    float sums[N + 1];
+    [[unroll]] for (uint k = 0; k <= N; k++) {
+        sums[k] = 0.0;
+    }
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 value = x.at[row * count + i];
+        sums[N] += dot(value, value);
+        value *= router_gain.at[i];
+        [[unroll]] for (uint k = 0; k < N; k++) {
+            uint at = k * router_stride + 4 * i;
+            vec4 weights = vec4(router.at[at], router.at[at + 1], router.at[at + 2], router.at[at + 3]);
+            sums[k] += dot(value, weights);
+        }
+    }
+    [[unroll]] for (uint k = 0; k <= N; k++) {
+        sums[k] = workgroup_add(sums[k]);
+    }
+    float scale = inversesqrt(sums[N] / float(width) + eps) * factor;
+    [[unroll]] for (uint k = 0; k < N; k++) {
+        modes[k] = tanh(clamp(sums[k] * scale, -20.0, 20.0));
+    }
+}
+
+// A coefficient: the scores times row `row` of `coefs`.
+float coefficient(uint row, float modes[N]) {
+    float sum = 0.0;
+    [[unroll]] for (uint k = 0; k < N; k++) {
+        sum += coefs.at[row * 32 + k] * modes[k];
+    }
+    return sum;
+}
+
+// What an RMS norm of a row of `first` scales it by.
+float first_norm(uint row) {
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < width / 4; i += 128) {
+        vec4 value = first_at(row, i, 0);
+        sum += dot(value, value);
+    }
+    return inversesqrt(workgroup_add(sum) / float(width) + eps);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint count = width / 4;
+    uint at = row * count;
+
+    if (MODE == 0 || MODE == 5) {
+        // Lengths: of the active stream, and of each projection.
+        float lengths[N];
+        [[unroll]] for (uint s = 0; s < N; s++) {
+            lengths[s] = 0.0;
+        }
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 value = x.at[at + i];
+            lengths[0] += dot(value, value);
+            [[unroll]] for (uint s = 1; s < N; s++) {
+                value = first_at(row, i, s - 1);
+                lengths[s] += dot(value, value);
+            }
+        }
+        [[unroll]] for (uint s = 0; s < N; s++) {
+            lengths[s] = sqrt(workgroup_add(lengths[s]));
+        }
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 sum = x.at[at + i];
+            [[unroll]] for (uint s = 1; s < N; s++) {
+                vec4 value = first_at(row, i, s - 1) * (lengths[0] / lengths[s]);
+                if (MODE == 0) {
+                    streams.at[(s - 1) * stream_quads + at + i] = value;
+                } else {
+                    sum += value;
+                }
+            }
+            if (MODE == 5) {
+                x.at[at + i] = sum * (1.0 / float(N));
+            }
+        }
+        return;
+    }
+
+    if (MODE == 1) {
+        float modes[N];
+        route(row, modes);
+        float coefficients[N * N];
+        [[unroll]] for (uint c = 0; c < N * N; c++) {
+            coefficients[c] = coefficient(c, modes);
+        }
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 values[N];
+            [[unroll]] for (uint s = 0; s < N; s++) {
+                values[s] = stream(row, i, s);
+            }
+            [[unroll]] for (uint s = 0; s < N; s++) {
+                vec4 made = values[s];
+                [[unroll]] for (uint o = 0; o < N; o++) {
+                    made += coefficients[s * N + o] * values[o];
+                }
+                predicted.at[s * stream_quads + at + i] = made;
+                if (s == 0) {
+                    x.at[at + i] = made;
+                }
+            }
+        }
+        return;
+    }
+
+    if (MODE == 2) {
+        float modes[N];
+        route(row, modes);
+        float coefficients[N];
+        [[unroll]] for (uint s = 0; s < N; s++) {
+            coefficients[s] = coefficient(s, modes) + 1.0;
+        }
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 innovation = x.at[at + i] - predicted.at[at + i];
+            [[unroll]] for (uint s = 0; s < N; s++) {
+                vec4 made = predicted.at[s * stream_quads + at + i] + coefficients[s] * innovation;
+                if (s == 0) {
+                    x.at[at + i] = made;
+                    vec4 gated = made * first.at[i];
+                    if ((TILED & 4) != 0) {
+                        PairsOut(second).at[tile_of_four(row, i, 4 * row_quads)] = packed4(gated);
+                    } else {
+                        VecsOut(second).at[row * row_quads + i] = gated;
+                    }
+                } else {
+                    streams.at[(s - 1) * stream_quads + at + i] = made;
+                }
+            }
+        }
+        return;
+    }
+
+    if (MODE == 3) {
+        float scale = first_norm(row);
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 update = first_at(row, i, 0) * scale * second.at[i];
+            [[unroll]] for (uint s = 1; s < N; s++) {
+                uint to = (s - 1) * stream_quads + at + i;
+                streams.at[to] = streams.at[to] + update;
+            }
+        }
+        return;
+    }
+
+    // 4: LAuReL.
+    float scale = first_norm(row);
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 laurel = first_at(row, i, 0) * scale * second.at[i] + third_at(row, i);
+        x.at[at + i] = (x.at[at + i] + laurel) * 0.70710678;
+    }
+}

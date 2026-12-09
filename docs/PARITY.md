@@ -7,7 +7,8 @@ move.
 
 State as of SmaLLM 0.7.3 (2026-12-06), against llama.cpp b12870 and Ollama
 0.40.18. The GPU tables of mixtures of experts and hybrids are 0.7.2's on the
-RTX 5060 Ti and 0.7.3's on the M4, the other GPU tables 0.7.0's. The CPU tables below are 0.6.1's, against llama.cpp
+RTX 5060 Ti and 0.7.3's on the M4, Gemma's on the RTX 3060 those of 0.7.8 before
+its release, the other GPU tables 0.7.0's. The CPU tables below are 0.6.1's, against llama.cpp
 b12858. 0.7.0's CPU
 speed was compared with 0.6.1's on twelve models on the desktop and four on the
 board. It is the same within noise, except that Qwen3 0.6B's prompts are about 2
@@ -189,6 +190,17 @@ apart yet. gpt-oss's prompts are behind because the experts' tiles are about 70
 percent full and CUDA multiplies 8-bit integers where the matrix units here
 multiply half floats ([DEVELOPMENT.md](DEVELOPMENT.md)).
 
+Gemma 4, Gemma 3n and latent attention on the RTX 3060, new in 0.7.8. The best
+of five runs, of two rounds where there were two, on a busy machine and a card
+that ran hot. Generation follows the 512-token prompt in both engines
+(llama.cpp with `-d 512`). Only CUDA was measured, whose MiniCPM3 is slow.
+
+| NVIDIA RTX 3060 | Prompt: SmaLLM | CUDA | Generation: SmaLLM | CUDA |
+|---|---|---|---|---|
+| Gemma 4 E2B (Q4_0) | **8,630** | 7,808 | 103 | **118** |
+| Gemma 3n E2B (Q4_K_M) | **4,914** | 2,282 | **97.4** | 87.1 |
+| MiniCPM3 4B (Q4_K_M) | **252** | 147 | **57.1** | 1.17 |
+
 Apple M4 (MacBook Air, 24 GB), Metal in all three, Ollama's prompts 510 to 600
 tokens:
 
@@ -314,11 +326,12 @@ full-context handling.
 
 **Behind, ordered by how much each blocks users:**
 
-1. Images and sounds for the encoders of only a few families, and on the
-   CPU alone.
-2. Models that run on the CPU, also where there is a GPU: Gemma 3n and 4,
-   RWKV, latent and sparse attention, and encoders. Low-bit formats other than
-   MXFP4 take more of a GPU's memory than their files.
+1. Images and sounds through the encoders of only a few families, and the
+   encoders themselves on the CPU alone.
+2. Models that run on the CPU, also where there is a GPU: RWKV, sparse
+   attention and encoders, and on Apple's GPUs Gemma 3n and 4, latent
+   attention and media. Low-bit formats other than MXFP4 take more of a GPU's
+   memory than their files.
 3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried.
 4. Converting and quantizing models.
 5. Generation against the faster of Ollama and a tuned llama.cpp on x86, on

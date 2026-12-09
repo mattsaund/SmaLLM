@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::program::{CONSTANTS, Compiled, Groups, Kernel, Place, Program, Push, Span, Step};
-use super::{Backend, DeviceInfo, DeviceKind};
+use super::{Backend, DeviceInfo, DeviceKind, Feature};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use objc::{Id, NIL, Runtime, Size, msg};
@@ -235,6 +235,13 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
             "",
             include_str!("shaders/gated.metal"),
         ],
+        // The kernels of what came to Vulkan after 0.7.3 have no shaders here
+        // yet. Metal says so in `Backend::has` and the planner keeps those
+        // blocks on the CPU (`model/device/support.rs`), so these are never
+        // compiled.
+        Kernel::Inputs | Kernel::Streams | Kernel::Sparse | Kernel::Latent => {
+            [COMMON, "", "", "", ""]
+        }
     }
 }
 
@@ -539,6 +546,23 @@ impl Metal {
 }
 
 impl Backend for Metal {
+    fn has(feature: Feature) -> bool {
+        // Not yet. The kernels of Gemma's blocks and of latent attention are
+        // named in `source` without a body, the attention shaders here read
+        // the end of a row only where every row attends both ways, and
+        // `choose.metal` knows no groups and chooses by the weights, and
+        // `heads.metal` has no slopes of ALiBi. Control vectors would take
+        // the norm's kernel as it is, but were not tried here.
+        match feature {
+            Feature::Gemma
+            | Feature::Embeddings
+            | Feature::Routing
+            | Feature::Latent
+            | Feature::Steering
+            | Feature::Alibi => false,
+        }
+    }
+
     fn subgroup(&self) -> u32 {
         32
     }

@@ -69,6 +69,34 @@ enum Item {
     /// Every row of a matrix as floats, each padded to whole groups of 32.
     /// The rows are read from the file when they are loaded.
     Rows(Matrix),
+    /// The matrices of some heads, each turned over, as one matrix of floats
+    /// whose rows are whole groups of 32.
+    Turned(Turned),
+}
+
+/// Matrices of `heads` heads that are loaded turned over: in the file, each
+/// head's `rows` rows start `stride` rows after the last head's, from row
+/// `offset` on.
+#[derive(Clone, Copy)]
+struct Turned {
+    matrix: Matrix,
+    heads: usize,
+    rows: usize,
+    stride: usize,
+    offset: usize,
+}
+
+impl Turned {
+    /// Bytes of a row of the matrix that is loaded: as many floats as a head
+    /// has rows in the file.
+    fn row_bytes(&self) -> usize {
+        4 * self.rows
+    }
+
+    /// Its rows: a head's as many as its rows in the file are long.
+    fn count(&self) -> usize {
+        self.heads * self.matrix.cols
+    }
 }
 
 /// Rows of a matrix that is loaded.
@@ -168,6 +196,29 @@ impl Loader {
         Loaded(self.items.len() - 1)
     }
 
+    /// Adds the matrices of `heads` heads, as one matrix of floats in which
+    /// each head's is turned over: latent attention's key half of the
+    /// up-projection in older files, whose rows are the columns of the map
+    /// that moves queries into the latent space. Each head's map starts
+    /// `stride` rows after the last one's, from row `offset` on, and has
+    /// `rows` of them. They have to be whole groups of 32.
+    pub fn turned(
+        &mut self,
+        matrix: &Matrix,
+        heads: usize,
+        (rows, stride, offset): (usize, usize, usize),
+    ) -> Loaded {
+        debug_assert_eq!(rows % 32, 0, "rows that make whole groups of 32");
+        self.items.push(Item::Turned(Turned {
+            matrix: *matrix,
+            heads,
+            rows,
+            stride,
+            offset,
+        }));
+        Loaded(self.items.len() - 1)
+    }
+
     /// Adds every row of a matrix as floats, each padded to whole groups of
     /// 32: the biases of experts, one row for each.
     pub fn rows(&mut self, matrix: &Matrix) -> Loaded {
@@ -187,6 +238,10 @@ impl Loader {
                 4 * (matrix.rows * matrix.cols.next_multiple_of(32)) as u64,
                 0,
             ),
+            Item::Turned(turned) => {
+                let row = turned.row_bytes() as u64;
+                (row * turned.count() as u64, row * PADDING_ROWS)
+            }
         }
     }
 
@@ -307,6 +362,20 @@ impl Loader {
                     device.write(&span, &data)?;
                     None
                 }
+                Item::Turned(turned) => {
+                    device.write(&span, &turned_floats(map, turned))?;
+                    // Floats are the same in either layout, since the rows
+                    // are whole groups of 32.
+                    Some(DeviceMatrix {
+                        span,
+                        format: Format::F32,
+                        rows: turned.count(),
+                        cols: turned.rows,
+                        row_bytes: turned.row_bytes(),
+                        in_bytes: native,
+                        bias: None,
+                    })
+                }
             });
         }
         device.end_writes();
@@ -398,6 +467,36 @@ fn upload(
         first = rows.end;
     }
     Ok(())
+}
+
+/// The bytes of the matrices of [`Turned`] heads, each turned over: row `j`
+/// of a head's is column `j` of its matrix in the file.
+fn turned_floats(map: &Mapping, turned: &Turned) -> Vec<u8> {
+    let Turned {
+        matrix,
+        heads,
+        rows,
+        stride,
+        offset,
+    } = *turned;
+    let cols = matrix.cols;
+    let mut floats = vec![0.0f32; heads * cols * rows];
+    let mut row = vec![0.0; cols];
+    for head in 0..heads {
+        let out = &mut floats[head * cols * rows..(head + 1) * cols * rows];
+        for element in 0..rows {
+            let start = matrix.offset + (head * stride + offset + element) * matrix.row_bytes;
+            let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+            dequantize_row(matrix.ty, bytes, &mut row);
+            for (column, value) in row.iter().enumerate() {
+                out[column * rows + element] = *value;
+            }
+        }
+    }
+    floats
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 /// Packs `rows` of a loaded matrix into `out` in a format, on a few threads.

@@ -10,6 +10,8 @@
 //! | `device/states.rs`  | The states of recurrent blocks there.           |
 //! | `device/record.rs`  | The layers as programs.                         |
 //! | `device/mixers.rs`  | Convolutions and recurrent blocks as programs.  |
+//! | `device/latent.rs`  | Latent attention as programs.                   |
+//! | `device/streams.rs` | Gemma 3n's residual streams as programs.        |
 //! | `device/runner.rs`  | Some layers on one GPU, and how they are run.   |
 //!
 //! The last layers of a model can run on one GPU or on several, one after
@@ -18,12 +20,14 @@
 
 mod bind;
 mod cache;
+mod latent;
 mod load;
 mod mixers;
 mod plan;
 mod record;
 mod runner;
 mod states;
+mod streams;
 mod support;
 
 use std::ops::Range;
@@ -35,7 +39,7 @@ use super::kv::CacheType;
 use super::rope::RopeTables;
 use super::session::SessionConfig;
 use crate::error::{Error, Result};
-use crate::gpu::{self, DeviceChoice};
+use crate::gpu::{self, DeviceChoice, Feature};
 pub use cache::DeviceCache;
 pub use plan::Share;
 use runner::{Goal, Input, Rows, Runner};
@@ -126,6 +130,13 @@ impl Devices {
         self.runners[0].embeds()
     }
 
+    /// Whether rows of floats may take the place of the embeddings of some
+    /// tokens, as those of media do.
+    pub fn takes_rows(&self) -> bool {
+        let has = |runner: &Runner| gpu::has(runner.info(), Feature::Embeddings);
+        self.runners.iter().all(has)
+    }
+
     /// Bytes of device memory that the layers and their buffers take.
     pub fn bytes(&self) -> u64 {
         self.runners.iter().map(Runner::bytes).sum()
@@ -143,26 +154,30 @@ impl Devices {
     }
 
     /// Runs the layers on a batch. `x` has what the first of them reads,
-    /// unless the GPUs make the embeddings.
+    /// unless the GPUs make the embeddings, which they do not when `given`:
+    /// then rows of floats took the place of some, and the CPU made them
+    /// all. In a model whose layers have inputs of their own, `per_layer` has
+    /// what the CPU made of them: the inputs whole, or each row's own
+    /// embeddings for them where the GPUs run the first layer.
     pub fn forward(
         &mut self,
         parts: &mut [Part<'_>],
-        x: &mut [f32],
+        (x, given, per_layer): (&mut [f32], bool, &[f32]),
         rope: &RopeTables,
         want: Want<'_>,
     ) -> Result<()> {
         let last = self.runners.len() - 1;
         for (at, runner) in self.runners[..last].iter_mut().enumerate() {
             let mut rows = rows_of(parts, at);
-            let input = match runner.embeds() {
+            let input = match runner.embeds() && !given {
                 true => Input::Tokens,
                 false => Input::Rows(x),
             };
-            runner.forward(&mut rows, input, rope, Goal::Through)?;
+            runner.forward(&mut rows, (input, per_layer), rope, Goal::Through)?;
             runner.take_rows(x);
         }
         let runner = &mut self.runners[last];
-        let embeds = runner.embeds();
+        let embeds = runner.embeds() && !given;
         let count: usize = parts.iter().map(|part| part.tokens.len()).sum();
         let mut rows = rows_of(parts, last);
         let input = if embeds {
@@ -178,7 +193,7 @@ impl Devices {
             Want::Logits(each) => Goal::Each(None, each),
             Want::Some(rows, each) => Goal::Each(Some(rows), each),
         };
-        runner.forward(&mut rows, input, rope, goal)
+        runner.forward(&mut rows, (input, per_layer), rope, goal)
     }
 }
 
@@ -188,6 +203,7 @@ fn rows_of<'a>(parts: &'a mut [Part<'_>], at: usize) -> Vec<Rows<'a>> {
         cache: &mut part.context.kv.devices[at],
         first_position: part.first_position,
         tokens: part.tokens,
+        together: part.together,
     });
     rows.collect()
 }

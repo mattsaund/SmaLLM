@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::bind::{bind_layer, bind_norm};
+use super::bind::{bind_altup, bind_altup_layer, bind_inputs, bind_layer, bind_norm};
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
 use super::finish_logits;
 use super::load::Loader;
@@ -46,6 +46,8 @@ struct Row {
     table: u64,
     stride: u32,
     position: u32,
+    /// One past the last position that the row sees: the next one, or the
+    /// end of its part where rows attend both ways.
     end: u32,
     temperature: f32,
 }
@@ -69,6 +71,9 @@ pub struct Rows<'a> {
     pub cache: &'a mut DeviceCache,
     pub first_position: usize,
     pub tokens: &'a [u32],
+    /// Whether they attend to each other both ways, as the rows of Gemma 3's
+    /// images do.
+    pub together: bool,
 }
 
 /// What the first layer reads.
@@ -158,6 +163,14 @@ impl Runner {
                 let (layer, spec) = model_layers(index);
                 let mut bound = bind_layer(&mut loader, index, layer, spec, rope);
                 bound.state = layout.start(index).unwrap_or(0);
+                bound.altup = bind_altup_layer(&mut loader, weights, index);
+                // Gemma 3n's blocks are not steered, as on the CPU, nor is a
+                // block that is nothing at all.
+                let nothing = matches!(bound.mixer, DeviceMixer::None) && bound.ffn.is_none();
+                if bound.altup.is_none() && !nothing {
+                    let direction = model.adapters().direction(index);
+                    bound.direction = direction.map(|direction| loader.floats(direction));
+                }
                 bound
             })
             .collect();
@@ -186,6 +199,8 @@ impl Runner {
             Some(norm) => norm.gain.clone(),
             None => Vec::new(),
         };
+        let inputs = bind_inputs(&mut loader, config, weights, layers.start);
+        let altup = bind_altup(&mut loader, weights);
         let loaded = loader.load(&mut *device, model.gguf().mapping())?;
         let mut model = DeviceModel {
             config: config.clone(),
@@ -194,6 +209,8 @@ impl Runner {
             output,
             weights: loaded,
             state_end,
+            inputs,
+            altup,
         };
         model.take_norms_apart();
         let first_gain = match model.first_gain() {
@@ -240,19 +257,23 @@ impl Runner {
         let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
         let row_floats = batch * size_of::<Row>() / 4;
         let part_floats = batch * size_of::<Part>() / 4;
+        // Where the device makes the embeddings, rows of floats may still take
+        // the place of some, which the CPU writes.
         let upload_sizes = [
             row_floats,
             batch,
             rope_floats,
-            when(!embeds, batch * d),
-            when(!embeds, few * d),
+            batch * d,
+            few * d,
             when(!layout.is_empty(), part_floats),
+            batch * given_inputs(&model),
         ];
         let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
         blocks.push(upload);
-        let [rows, tokens, tables, written, gained, parts] = cut(&upload, upload_sizes);
+        let [rows, tokens, tables, written, gained, parts, embedded] = cut(&upload, upload_sizes);
         (scratch.rows, scratch.tokens, scratch.rope) = (rows, tokens, tables);
-        scratch.parts = parts;
+        (scratch.parts, scratch.embedded) = (parts, embedded);
+        scratch.layer_rows = batch;
         let copied = embeds || !device.upload_is_local();
         match copied {
             false => (scratch.x, scratch.gained) = (written, gained),
@@ -340,17 +361,20 @@ impl Runner {
                 heads: layer.spec.n_head_kv,
                 head_dim: layer.spec.head_dim,
                 window: widest_window(&self.model.config, layer.index),
+                values: layer.spec.mla.is_none(),
             })
             .collect();
         let n_layer = self.model.config.n_layer;
         DeviceCache::new(&self.device, n_layer, &shapes, &self.layout)
     }
 
-    /// Runs the layers on a batch of rows.
+    /// Runs the layers on a batch of rows. `per_layer` has what the CPU gives
+    /// for the inputs that layers have of their own, row after row, in a
+    /// model that has them (`given_inputs`).
     pub fn forward(
         &mut self,
         parts: &mut [Rows<'_>],
-        input: Input<'_>,
+        (input, per_layer): (Input<'_>, &[f32]),
         rope: &RopeTables,
         goal: Goal<'_>,
     ) -> Result<()> {
@@ -365,6 +389,7 @@ impl Runner {
             single: parts.iter().all(|part| part.tokens.len() == 1),
             whole: parts.len() == 1,
             layers: true,
+            given: self.embeds() && matches!(input, Input::Rows(_)),
             wanted: match &goal {
                 Goal::State => Wanted::State,
                 Goal::Logits(rows, _) => Wanted::Logits(count - rows..count),
@@ -378,6 +403,7 @@ impl Runner {
             let mut device = lock(&self.device);
             device.wait()?;
             self.write_batch(&**device, parts, input, rope);
+            self.write_inputs(&**device, per_layer, count);
             device.submit(compiled)?;
             device.wait()?;
         }
@@ -424,6 +450,7 @@ impl Runner {
                 single: false,
                 whole: false,
                 layers: false,
+                given: false,
                 wanted: Wanted::Logits(first..first + count),
             };
             let compiled = self.program(&shape)?;
@@ -493,6 +520,7 @@ impl Runner {
         for part in parts {
             let (table, pages) = part.cache.table();
             let end = part.first_position + part.tokens.len();
+            let both_ways = part.together || !config.causal;
             let first = row;
             for (position, &token) in (part.first_position..end).zip(part.tokens) {
                 let temperature = config.temperature.map_or(1.0, |t| t.at(position));
@@ -500,7 +528,7 @@ impl Runner {
                     table,
                     stride: pages as u32,
                     position: position as u32,
-                    end: end as u32,
+                    end: if both_ways { end } else { position + 1 } as u32,
                     temperature,
                 };
                 let place = Part {
@@ -547,6 +575,25 @@ impl Runner {
         }
     }
 
+    /// Writes what the CPU gives for the inputs that layers have of their
+    /// own, for `count` rows, in rows padded to whole groups.
+    fn write_inputs(&self, device: &dyn Backend, per_layer: &[f32], count: usize) {
+        let stride = given_inputs(&self.model);
+        let Some(inputs) = self.model.inputs.as_ref().filter(|_| stride > 0) else {
+            return;
+        };
+        let width = self.model.config.n_layer * inputs.width;
+        assert!(per_layer.len() >= count * width, "inputs of every row");
+        let out: *mut f32 = device.mapped(&self.scratch.embedded).cast();
+        for (row, given) in per_layer.chunks_exact(width).take(count).enumerate() {
+            // SAFETY: the buffer has room for a batch of padded rows, and the
+            // device is idle.
+            unsafe {
+                std::ptr::copy_nonoverlapping(given.as_ptr(), out.add(row * stride), width);
+            }
+        }
+    }
+
     /// The program for batches of `shape`, recorded if there is none.
     fn program(&mut self, shape: &Shape) -> Result<Compiled> {
         self.clock += 1;
@@ -586,7 +633,7 @@ impl Runner {
             single: false,
             whole: false,
         };
-        if self.copied && shape.layers {
+        if (self.copied || shape.given) && shape.layers {
             let [x, gained] = self.written;
             let floats = shape.rows * padded(self.model.config.n_embd);
             recorder.program.copy(x.floats(0, floats), self.scratch.x);
@@ -626,6 +673,19 @@ impl Drop for Runner {
     }
 }
 
+/// Floats of each row that the CPU gives for the inputs that layers have of
+/// their own: each row's own embeddings for all layers, or the inputs whole.
+/// None for a model without them, and for one whose inputs are only the
+/// device's projection.
+fn given_inputs(model: &DeviceModel) -> usize {
+    match &model.inputs {
+        Some(inputs) if inputs.embedded || inputs.projection.is_none() => {
+            padded(model.config.n_layer * inputs.width)
+        }
+        _ => 0,
+    }
+}
+
 /// Whether the embeddings of a model are rows of its output matrix, times a
 /// factor at most.
 fn embeds_tokens(config: &Config, weights: &Weights) -> bool {
@@ -642,7 +702,7 @@ fn embeds_tokens(config: &Config, weights: &Weights) -> bool {
 /// The sizes of the buffers that layers work in, in floats.
 pub struct Sizes {
     /// Those that hold something all along.
-    common: [usize; 8],
+    common: [usize; 13],
     /// Those of attention, and those of the network after it, with those of
     /// experts. They are in the same place.
     attention: [usize; 6],
@@ -659,6 +719,7 @@ impl Sizes {
         let config = &model.config;
         let (mut q_dim, mut kv_dim, mut n_ff, mut n_gates) = (0, 0, 0, 0);
         let mut post_norms = false;
+        let mut latent = false;
         // The widest rows of each buffer of the other mixers.
         let mut mixed = [0; 7];
         let mut widen = |widths: [usize; 7]| {
@@ -708,12 +769,38 @@ impl Sizes {
                     let dim = w.shape.heads * w.shape.width;
                     widen([3 * dim, dim, 0, 0, 0, dim, dim]);
                 }
+                // The rows of the cache, the compressed queries and their
+                // norm, the queries, and each head's part that does not
+                // rotate and its value, as `latent.rs` places them.
+                DeviceMixer::Latent(w) => {
+                    let (spec, shape) = (&layer.spec, w.shape);
+                    let heads = spec.n_head;
+                    let rank = w
+                        .compressed
+                        .map_or(0, |(map, _)| model.weights.matrix(map).rows);
+                    let queries = heads * (shape.nope_dims + shape.shared_dims);
+                    let rest = heads * shape.nope_dims;
+                    let values = heads * shape.value_dims;
+                    widen([spec.head_dim, rank, rank, queries, rest, values, 0]);
+                    latent = true;
+                }
                 DeviceMixer::None => {}
             }
             if let Some(w) = &layer.beside {
                 widen(mamba(w));
             }
             post_norms |= layer.attn_post_norm.is_some() || layer.ffn_post_norm.is_some();
+        }
+        // The inputs that layers have of their own: their gates go where
+        // those of networks do, and the projection they are made of where
+        // the up projections do.
+        let mut per_layer = 0;
+        if let Some(inputs) = &model.inputs {
+            per_layer = config.n_layer * batch * padded(inputs.width);
+            n_ff = n_ff.max(padded(inputs.width));
+            if inputs.projection.is_some() {
+                n_ff = n_ff.max(padded(config.n_layer * inputs.width));
+            }
         }
         let d = padded(config.n_embd);
         // The matrix units take the rows of whole workgroups, as half floats.
@@ -726,10 +813,32 @@ impl Sizes {
             false => rows * width,
         };
         let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
-        let update = match matrices {
+        // Latent attention keeps its queries, keys and results as rows of
+        // floats, also for many rows.
+        let floats = |width: usize| match latent {
+            true => each(width).max(batch * width),
+            false => each(width),
+        };
+        let mut update = match matrices {
             true => RANGES * each(d),
             false => when(post_norms, rows * d),
         };
+        // Gemma 3n's streams, their predictions, and LAuReL. The predictions'
+        // place has the products that the streams are made of first, as
+        // tiles for many rows.
+        let (mut streams, mut predicted, mut laurel, mut low) = (0, 0, 0, 0);
+        if let Some(altup) = &model.altup {
+            streams = (altup.streams - 1) * batch * d;
+            predicted = altup.streams * rows * d;
+            laurel = each(d);
+            for layer in &model.layers {
+                if let Some(w) = &layer.altup {
+                    low = low.max(each(padded(model.weights.matrix(w.laurel_down).rows)));
+                }
+            }
+            // Updates of the streams are rows of floats for a few rows.
+            update = update.max(rows * d);
+        }
         Sizes {
             common: [
                 each(d),
@@ -740,14 +849,19 @@ impl Sizes {
                 batch,
                 batch,
                 batch,
+                per_layer,
+                streams,
+                predicted,
+                laurel,
+                low,
             ],
             attention: [
-                each(q_dim),
-                each(kv_dim),
-                each(kv_dim),
+                floats(q_dim),
+                floats(kv_dim),
+                floats(kv_dim),
                 each(n_gates),
                 when(matrices, each(q_dim)),
-                each(q_dim),
+                floats(q_dim),
             ],
             network: experts_sizes(model, batch, matrices, each(n_ff)),
             // Convolutions and scans give rows of floats for every row.
@@ -787,6 +901,11 @@ impl Sizes {
             update: a[2],
             beside: a[3],
             scales: [a[4], a[5], a[6], a[7]],
+            per_layer: a[8],
+            streams: a[9],
+            predicted: a[10],
+            laurel: a[11],
+            low: a[12],
             q: b[0],
             k: b[1],
             v: b[2],

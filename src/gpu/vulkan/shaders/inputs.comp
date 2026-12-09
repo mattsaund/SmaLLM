@@ -1,0 +1,83 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "tiles.glsl"
+
+// The inputs that every layer has of its own (Gemma 4 and Gemma 3n). A
+// projection of a row's embedding has a part for each layer, which is
+// normalized on its own. The row's own embedding for each layer, which the
+// CPU looked up, joins it:
+//
+//     out = (norm(projected) * gain + embedded * scale) * factor
+//
+// Where the CPU made the inputs whole, they are copied: `out = embedded`.
+// A workgroup makes one layer's part of one row. What it makes is rows of
+// floats, the rows of one layer after those of the layer before it, so that
+// a layer's inputs are rows like those of the products they meet.
+
+layout(local_size_x = 128) in;
+// 1: there is a projection to normalize. 2: it is tiles. 4: there are
+// embeddings to add.
+layout(constant_id = 1) const uint PARTS = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer VecsOut {
+    vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Vecs projected;
+    Vecs embedded;
+    Vecs gain;
+    VecsOut result;
+    // Elements of a layer's part.
+    uint width;
+    // Groups of four from one row of the projection, and of the embeddings,
+    // to the next.
+    uint row_quads;
+    // Groups of four from one layer's rows of the result to the next one's,
+    // and the first layer.
+    uint layer_quads;
+    uint first_layer;
+    float eps;
+    float scale;
+    float factor;
+};
+
+// Group `i` of four elements of the projection of a row.
+vec4 projection(uint row, uint i) {
+    if ((PARTS & 2) != 0) {
+        return 16.0 * halves4(Pairs(projected).at[tile_of_four(row, i, 4 * row_quads)]);
+    }
+    return projected.at[row * row_quads + i];
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint layer = first_layer + gl_WorkGroupID.y;
+    uint count = width / 4;
+    uint from = layer * count;
+    uint to = layer * layer_quads + row * count;
+    float norm = 1.0;
+    if ((PARTS & 1) != 0) {
+        float sum = 0.0;
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+            vec4 value = projection(row, from + i);
+            sum += dot(value, value);
+        }
+        norm = inversesqrt(workgroup_add(sum) / float(width) + eps);
+    }
+    for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
+        vec4 value = vec4(0.0);
+        if ((PARTS & 1) != 0) {
+            value = projection(row, from + i) * norm * gain.at[i];
+        }
+        if ((PARTS & 4) != 0) {
+            value += embedded.at[row * row_quads + from + i] * scale;
+        }
+        result.at[to + i] = value * factor;
+    }
+}

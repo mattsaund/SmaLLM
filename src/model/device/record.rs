@@ -24,8 +24,10 @@
 
 use std::ops::Range;
 
+pub use super::latent::DeviceLatent;
 use super::load::{DeviceMatrix, Loaded, Weights};
 use super::mixers::{DeviceConv, DeviceDelta, DeviceLightning, DeviceMamba, MixerOut, Source};
+pub use super::streams::{DeviceAltup, DeviceAltupLayer};
 use crate::gpu::program::{CONSTANTS, Dispatch, Groups, Kernel, Program, Push, Span};
 use crate::model::config::{Activation, Config, Gating, LayerSpec, Rope, Temperature};
 
@@ -123,6 +125,28 @@ impl DeviceFfn {
     }
 }
 
+/// How a block takes the input it has of its own, after its network (Gemma
+/// 4): a gate made of the hidden state, through a GELU and times the input,
+/// is projected back up and joins the hidden state behind a norm.
+pub struct DevicePerLayer {
+    pub gate: Loaded,
+    pub proj: Loaded,
+    pub post_norm: Loaded,
+}
+
+/// How the inputs that each layer has of its own are made.
+pub struct DeviceInputs {
+    /// Elements of each layer's input.
+    pub width: usize,
+    /// The projection of the embeddings, and the gains of the norm of each
+    /// layer's part of it, where the device makes the inputs. `None` where
+    /// the CPU makes them whole, because it runs the first layers.
+    pub projection: Option<(Loaded, Loaded)>,
+    /// Whether the CPU gives each row's own embeddings for the inputs. Not
+    /// in a model without them (EmbeddingGemma 2).
+    pub embedded: bool,
+}
+
 /// What a block mixes positions with.
 pub enum DeviceMixer {
     Attention(DeviceAttention),
@@ -130,6 +154,8 @@ pub enum DeviceMixer {
     Mamba(DeviceMamba),
     Delta(DeviceDelta),
     Lightning(DeviceLightning),
+    /// Latent attention (DeepSeek V2 and V3).
+    Latent(Box<DeviceLatent>),
     /// Nothing: the block is its network alone (Nemotron-H).
     None,
 }
@@ -155,13 +181,23 @@ pub struct DeviceLayer {
     pub ffn_apart: Option<Loaded>,
     /// Where its state starts among a conversation's, in floats.
     pub state: usize,
+    /// What it does with the input it has of its own (Gemma 4).
+    pub per_layer: Option<DevicePerLayer>,
+    /// What the hidden state is multiplied by at its end (Gemma 4).
+    pub output_scale: Option<f32>,
+    /// What it has for the residual streams of Gemma 3n.
+    pub altup: Option<DeviceAltupLayer>,
+    /// What a control vector adds to its output.
+    pub direction: Option<Loaded>,
 }
 
 impl DeviceLayer {
-    /// Its attention, in a block that has it.
+    /// Its attention, in a block that has it. That of latent attention reads
+    /// the cache as attention of one wide head does.
     pub fn attention(&self) -> &DeviceAttention {
         match &self.mixer {
             DeviceMixer::Attention(w) => w,
+            DeviceMixer::Latent(w) => &w.attention,
             _ => unreachable!("only attention blocks attend"),
         }
     }
@@ -206,6 +242,11 @@ pub struct DeviceModel {
     pub weights: Weights,
     /// One past the last block that keeps something for later tokens.
     pub state_end: usize,
+    /// How the inputs of each layer are made, in a model whose layers have
+    /// inputs of their own.
+    pub inputs: Option<DeviceInputs>,
+    /// The residual streams of Gemma 3n, whose layers all run on one device.
+    pub altup: Option<DeviceAltup>,
 }
 
 /// Buffers for a batch, in device memory. Rows are padded to whole groups.
@@ -269,6 +310,20 @@ pub struct Scratch {
     /// experts, and the logits of its gate.
     pub shared_out: Span,
     pub shared_gates: Span,
+    /// The inputs that layers have of their own, the rows of one layer after
+    /// those of the layer before it, and what the CPU gives for them: each
+    /// row's own embeddings for every layer, or the inputs whole, row after
+    /// row.
+    pub per_layer: Span,
+    pub embedded: Span,
+    /// Rows of each layer's inputs there: those of a whole batch.
+    pub layer_rows: usize,
+    /// Gemma 3n's residual streams other than the active one, the
+    /// predictions of all of them, LAuReL's output and its low-rank form.
+    pub streams: Span,
+    pub predicted: Span,
+    pub laurel: Span,
+    pub low: Span,
 }
 
 /// Width of a row of `width` floats with its padding.
@@ -348,6 +403,9 @@ pub struct Shape {
     /// Whether the layers run. Otherwise what an earlier program left goes
     /// through the output.
     pub layers: bool,
+    /// Whether the CPU gives the first layer's input where the device makes
+    /// embeddings otherwise: rows of floats take the place of some.
+    pub given: bool,
     pub wanted: Wanted,
 }
 
@@ -395,14 +453,17 @@ pub struct Pending {
     pub(super) rows: Range<usize>,
     pub(super) post_norm: Option<Loaded>,
     pub(super) parts: Parts,
+    /// What the hidden state is multiplied by once the output joins it, at
+    /// the end of a block of Gemma 4.
+    pub(super) scale: Option<f32>,
 }
 
 /// The results of a matrix whose columns were split into ranges.
 #[derive(Clone, Copy)]
 pub(super) struct Parts {
-    ranges: usize,
+    pub(super) ranges: usize,
     /// Groups of four elements from one range's results to the next one's.
-    region: usize,
+    pub(super) region: usize,
 }
 
 /// What a matrix is multiplied by.
@@ -473,7 +534,7 @@ fn activation_code(activation: Activation) -> (u32, [f32; 4]) {
 
 /// How attention is computed.
 #[derive(Clone, Copy)]
-enum Route {
+pub(super) enum Route {
     /// A few rows, whose own keys and values come straight from their
     /// projections. No two of them may be of the same conversation.
     Fused { single: bool },
@@ -503,6 +564,8 @@ mod flag {
     pub const HALVES: u32 = 32768;
     pub const TILED: u32 = 65536;
     pub const OWN_GAINS: u32 = 131072;
+    pub const VALUES_ARE_KEYS: u32 = 262144;
+    pub const ALIBI: u32 = 524288;
 }
 
 impl Recorder<'_> {
@@ -546,24 +609,76 @@ impl Recorder<'_> {
 
     /// The embeddings, when the device makes them, and the layers.
     fn layers(&mut self, shape: &Shape) {
-        if let Some(embedding) = &self.model.embedding {
+        if let Some(embedding) = self.model.embedding.as_ref().filter(|_| !shape.given) {
             self.embed(embedding, shape.rows);
+        }
+        if let Some(inputs) = &self.model.inputs {
+            self.layer_inputs_of(inputs, shape.rows);
+        }
+        if let Some(altup) = &self.model.altup {
+            self.streams_start(altup, shape.rows);
         }
         let many = shape.rows > FEW && self.matrices;
         for layer in &self.model.layers {
             let (inputs, active) = self.rows_of(layer, shape);
+            let steered = active.clone();
             if !matches!(layer.mixer, DeviceMixer::Attention(_)) {
                 self.hybrid(layer, inputs, active, shape);
-                continue;
+            } else {
+                // The wanted rows are all of them, or a few.
+                match many && inputs.len() > FEW && (active.is_empty() || active.len() > FEW) {
+                    true if active.is_empty() => self.layer_of_many(layer, inputs, active, shape),
+                    true => self.layer_of_many(layer, 0..shape.rows, 0..shape.rows, shape),
+                    false => self.layer(layer, inputs, active, shape),
+                }
             }
-            // The wanted rows are all of them, or a few.
-            match many && inputs.len() > FEW && (active.is_empty() || active.len() > FEW) {
-                true if active.is_empty() => self.layer_of_many(layer, inputs, active, shape),
-                true => self.layer_of_many(layer, 0..shape.rows, 0..shape.rows, shape),
-                false => self.layer(layer, inputs, active, shape),
+            if let Some(direction) = layer.direction {
+                self.steer(direction, steered);
             }
         }
         self.add_pending();
+        if let Some(altup) = &self.model.altup {
+            self.streams_end(altup, shape.wanted.rows(shape.rows));
+        }
+    }
+
+    /// Adds what a control vector has for a block to its output, in rows
+    /// `rows` of the hidden state: the same vector to each row, as an update
+    /// one row long that the norm's kernel adds.
+    fn steer(&mut self, direction: Loaded, rows: Range<usize>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.add_pending();
+        let (model, config) = (self.model, &self.model.config);
+        let d = padded(config.n_embd);
+        let x = self.scratch.x.floats(rows.start * d, rows.len() * d);
+        let update = model.weights.span(direction);
+        let mut constants = [0; CONSTANTS];
+        constants[1] = 1;
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Norm,
+            constants,
+            push: Push::new()
+                .span(&x)
+                .span(&update)
+                .span(&update)
+                .span(&x)
+                .span(&update)
+                .span(&update)
+                .u32(config.n_embd)
+                .u32(d / 4)
+                .u32(0)
+                .u32(d / 4)
+                .u32(0)
+                .f32(1.0)
+                .f32(config.norm_eps)
+                .f32(config.norm_eps)
+                .f32(1.0),
+            groups: Groups([rows.len() as u32, 1, 1]),
+            reads: vec![update],
+            writes: vec![x],
+        });
     }
 
     /// The hidden state of `count` rows, from their tokens.
@@ -664,6 +779,10 @@ impl Recorder<'_> {
         if inputs.is_empty() {
             return;
         }
+        if let Some(w) = &layer.altup {
+            self.add_pending();
+            self.predict(w, inputs.clone());
+        }
         let few = shape.rows <= FEW;
         let all = layer.spec.owns_kv() && active.len() == shape.rows;
         let route = match self.matrices && inputs.len() > FEW {
@@ -691,6 +810,11 @@ impl Recorder<'_> {
             _ => None,
         };
         let read = self.attention(layer, &inputs, &active, few, route);
+        if let (Some(w), Input::Plain(h)) = (&layer.altup, read) {
+            if !active.is_empty() {
+                self.laurel_few(w, h, active.clone());
+            }
+        }
         let Some(ffn) = layer.ffn.as_ref().filter(|_| !active.is_empty()) else {
             return;
         };
@@ -709,7 +833,12 @@ impl Recorder<'_> {
                 (Input::Plain(x), None)
             }
         };
-        self.network(layer, ffn, input, scales, few, active);
+        self.network(layer, ffn, input, scales, few, active.clone());
+        match (&layer.altup, &layer.per_layer) {
+            (Some(w), Some(per_layer)) => self.correct_few(layer, w, per_layer, active),
+            (None, Some(w)) => self.per_layer_few(layer, w, active, few),
+            _ => {}
+        }
     }
 
     /// The input of a projection behind a norm. Where the norm is taken apart,
@@ -818,6 +947,9 @@ impl Recorder<'_> {
             }
         }
         let attended = scratch.attended.floats(0, count * q_dim);
+        // The shaders find a row's scale by its place in the batch, which is
+        // not its place among `own` in a layer that reads another's cache.
+        let scales = scales.map(|_| scratch.scales[0]);
         self.attend(
             layer,
             &scales,
@@ -858,7 +990,7 @@ impl Recorder<'_> {
 
     /// The steps from projections to what attention puts out: norms over all
     /// heads, the cache, and attention.
-    fn attend(
+    pub(super) fn attend(
         &mut self,
         layer: &DeviceLayer,
         scales: &Option<Span>,
@@ -892,6 +1024,9 @@ impl Recorder<'_> {
         set(config.clamp_qkv > 0.0, flag::CLAMP);
         set(config.value_norm, flag::VALUE_NORM);
         set(config.norm_after_rotation, flag::NORM_AFTER);
+        // The cache of latent attention keeps keys only, which are the values.
+        let latent = matches!(layer.mixer, DeviceMixer::Latent(_));
+        set(latent, flag::VALUES_ARE_KEYS);
         let norm_flag = |norm: &Option<(Loaded, NormKind)>| match norm {
             Some((_, NormKind::Head)) => flag::HEAD_NORM,
             Some((_, NormKind::OwnGains)) => flag::HEAD_NORM | flag::OWN_GAINS,
@@ -934,6 +1069,7 @@ impl Recorder<'_> {
         set(fused, flag::FUSED);
         set(many, flag::TILED | flag::HALVES);
         set(config.attention_softcap > 0.0, flag::SOFTCAP);
+        set(config.alibi > 0.0, flag::ALIBI);
         set(w.sinks.is_some(), flag::SINKS);
         set(!config.causal, flag::BOTH_WAYS);
         set(config.chunked, flag::CHUNKED);
@@ -1060,6 +1196,10 @@ impl Recorder<'_> {
                 None
             }
         };
+        if layer.spec.sparsity != 0.0 {
+            let width = model.weights.matrix(w.up).rows;
+            self.sparsify(gate, (count, width, n_ff), layer.spec.sparsity, false);
+        }
         let down = model.weights.matrix(w.down);
         // Applied on the way, the activation is computed for every few rows
         // of the matrix. That is cheaper than a step of its own up to a size.
@@ -1079,8 +1219,19 @@ impl Recorder<'_> {
         if let Some(to) = to {
             return self.multiply(down, input, Output::Write(to), count, d);
         }
-        let next = self.next_gains(layer, few);
-        self.add_block(down, input, layer.ffn_post_norm, next, x, rows);
+        let (next, scale) = self.network_end(layer, few);
+        let post = (layer.ffn_post_norm, scale);
+        self.add_scaled(down, input, post, next, x, rows);
+    }
+
+    /// What the add of a block's network leads to: the gains of the next
+    /// norm, where a few rows take it apart, and what the hidden state is
+    /// then multiplied by. Neither where the block's own input follows.
+    fn network_end(&self, layer: &DeviceLayer, few: bool) -> (Option<Loaded>, Option<f32>) {
+        match layer.per_layer {
+            Some(_) => (None, None),
+            None => (self.next_gains(layer, few), layer.output_scale),
+        }
     }
 
     /// A block's network on a few rows, or on rows that are not tiles. It adds
@@ -1137,23 +1288,42 @@ impl Recorder<'_> {
         x: Span,
         rows: Range<usize>,
     ) {
+        self.add_scaled(matrix, input, (post_norm, None), next, x, rows);
+    }
+
+    /// The same, where the hidden state may be multiplied by `scale` once
+    /// the result joins it, at the end of a block of Gemma 4. That takes a
+    /// step of the norm's kernel, even without a norm.
+    pub(super) fn add_scaled(
+        &mut self,
+        matrix: &DeviceMatrix,
+        input: Input,
+        (post_norm, scale): (Option<Loaded>, Option<f32>),
+        next: Option<Loaded>,
+        x: Span,
+        rows: Range<usize>,
+    ) {
         let (model, config) = (self.model, &self.model.config);
         let d = padded(config.n_embd);
         let count = rows.len();
         let factor = config.residual_scale;
         let next = next.map(|gain| model.weights.span(gain));
-        let Some(gain) = post_norm else {
+        if post_norm.is_none() && scale.is_none() {
             return self.multiply(matrix, input, Output::Add(x, factor, next), count, d);
-        };
+        }
         let update = self.scratch.update.floats(0, count * d);
         self.multiply(matrix, input, Output::Write(update), count, d);
-        let gain = model.weights.span(gain);
+        let gain = post_norm.map(|gain| model.weights.span(gain));
         let mut constants = [0; CONSTANTS];
-        constants[1] = 1 | 2 | if next.is_some() { 4 | 32 | 64 } else { 0 };
+        constants[1] = 1
+            | if gain.is_some() { 2 } else { 0 }
+            | if next.is_some() { 4 | 32 | 64 } else { 0 }
+            | if scale.is_some() { 512 } else { 0 };
         let gained = match next {
             Some(_) => self.scratch.gained.floats(rows.start * d, count * d),
             None => x,
         };
+        let gain = gain.unwrap_or(update);
         self.program.dispatch(Dispatch {
             kernel: Kernel::Norm,
             constants,
@@ -1171,7 +1341,8 @@ impl Recorder<'_> {
                 .u32(0)
                 .f32(factor)
                 .f32(config.norm_eps)
-                .f32(config.post_eps()),
+                .f32(config.post_eps())
+                .f32(scale.unwrap_or(1.0)),
             groups: Groups([count as u32, 1, 1]),
             reads: vec![update],
             writes: vec![x, gained],
@@ -1267,6 +1438,33 @@ impl Recorder<'_> {
             groups: Groups([rows.len() as u32, 1, 1]),
             reads: vec![x],
             writes: vec![x],
+        });
+    }
+
+    /// Makes `count` rows of gates sparse, in place: only what stands more
+    /// than `spread` standard deviations above a row's mean passes, less
+    /// that bar (Gemma 3n). The rows are `width` wide and `stride` apart, or
+    /// tiles that wide.
+    fn sparsify(
+        &mut self,
+        gates: Span,
+        (count, width, stride): (usize, usize, usize),
+        spread: f32,
+        tiled: bool,
+    ) {
+        let mut constants = [0; CONSTANTS];
+        constants[1] = tiled.into();
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Sparse,
+            constants,
+            push: Push::new()
+                .span(&gates)
+                .u32(width)
+                .u32(stride / 4)
+                .f32(spread),
+            groups: Groups([count as u32, 1, 1]),
+            reads: vec![gates],
+            writes: vec![gates],
         });
     }
 
@@ -1476,6 +1674,10 @@ impl Recorder<'_> {
         let d = padded(config.n_embd);
         let (q_dim, kv_dim) = (padded(spec.q_dim()), padded(spec.kv_dim()));
         let (count, kept) = (active.len(), inputs.len());
+        if let Some(w) = &layer.altup {
+            self.add_pending();
+            self.predict(w, inputs.clone());
+        }
         // The projections.
         let h = scratch.h.floats(0, tiles(kept, d));
         self.normalize_many(layer.attn_norm.as_ref(), inputs.clone(), h);
@@ -1498,6 +1700,11 @@ impl Recorder<'_> {
                 self.many(matrix, h, out, count, width);
             }
         }
+        // LAuReL reads what attention does.
+        let laurel = match &layer.altup {
+            Some(w) if count > 0 => Some(self.laurel_many(w, h, count)),
+            _ => None,
+        };
         // A network beside attention reads the hidden state as it was.
         let beside = scratch.beside.floats(
             0,
@@ -1540,7 +1747,12 @@ impl Recorder<'_> {
             rows: active.clone(),
             post_norm: layer.attn_post_norm,
             parts,
+            scale: None,
         });
+        if let (Some(w), Some(laurel)) = (&layer.altup, laurel) {
+            self.add_pending();
+            self.join_laurel(w, (laurel, true), (h, true), active.clone());
+        }
         let Some(ffn) = &layer.ffn else {
             return;
         };
@@ -1556,7 +1768,12 @@ impl Recorder<'_> {
             }
         };
         self.add_pending();
-        self.network_of_many(layer, ffn, input, active);
+        self.network_of_many(layer, ffn, input, active.clone());
+        match (&layer.altup, &layer.per_layer) {
+            (Some(w), Some(per_layer)) => self.correct_many(layer, w, per_layer, active),
+            (None, Some(w)) => self.per_layer_many(layer, w, active),
+            _ => {}
+        }
     }
 
     /// A block's network on many rows, whose normalized input is `input` as
@@ -1573,24 +1790,222 @@ impl Recorder<'_> {
         match ffn {
             DeviceFfn::Dense(w) => {
                 self.keep_normalized(layer.ffn_norm.as_ref(), rows.clone());
-                let parts = self.dense_many(w, activation, input, rows.len(), None);
+                let sparse = (activation, layer.spec.sparsity);
+                let parts = self.dense_many(w, sparse, input, rows.len(), None);
+                let (_, scale) = self.network_end(layer, false);
                 self.pending = Some(Pending {
                     rows,
                     post_norm: layer.ffn_post_norm,
                     parts,
+                    scale,
                 });
             }
             DeviceFfn::Experts(w) => self.experts_many(layer, w, input, rows),
         }
     }
 
+    /// What a block does with the input it has of its own, after its
+    /// network, on a few rows or on rows that are not tiles. It adds to
+    /// those rows of the hidden state.
+    fn per_layer_few(
+        &mut self,
+        layer: &DeviceLayer,
+        w: &DevicePerLayer,
+        rows: Range<usize>,
+        few: bool,
+    ) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let d = padded(model.config.n_embd);
+        let count = rows.len();
+        let x = scratch.x.floats(rows.start * d, count * d);
+        let gate = model.weights.matrix(w.gate);
+        let width = padded(gate.rows);
+        let gates = scratch.gate.floats(0, count * width);
+        self.multiply(gate, Input::Plain(x), Output::Write(gates), count, width);
+        let inputs = self.layer_inputs(layer.index, rows.clone());
+        let proj = model.weights.matrix(w.proj);
+        // The activation on the way, as in a network.
+        let input = match count <= FEW && proj.rows * proj.cols <= self.fused_activation {
+            true => Input::Gated {
+                gate: gates,
+                up: Some(inputs),
+                scales: None,
+                activation: Activation::Gelu,
+            },
+            false => {
+                let act = scratch.act.floats(0, count * width);
+                let shape = (count, width, false);
+                self.gate(gates, Some(inputs), None, act, Activation::Gelu, shape);
+                Input::Plain(act)
+            }
+        };
+        let next = self.next_gains(layer, few);
+        let post = (Some(w.post_norm), layer.output_scale);
+        self.add_scaled(proj, input, post, next, x, rows);
+    }
+
+    /// The same on many rows of tiles. The network's output joins the hidden
+    /// state first, and what this puts out is pending.
+    fn per_layer_many(&mut self, layer: &DeviceLayer, w: &DevicePerLayer, rows: Range<usize>) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let d = padded(model.config.n_embd);
+        let count = rows.len();
+        let h = scratch.h.floats(0, tiles(count, d));
+        self.normalize_many(None, rows.clone(), h);
+        let gate = model.weights.matrix(w.gate);
+        let width = padded(gate.rows);
+        let gates = scratch.gate.floats(0, tiles(count, width));
+        self.many(gate, h, gates, count, width);
+        let act = scratch.act.floats(0, tiles(count, width));
+        let inputs = self.layer_inputs(layer.index, rows.clone());
+        self.gate_inputs(gates, inputs, act, (count, width));
+        let proj = model.weights.matrix(w.proj);
+        let parts = self.many_parts(proj, act, scratch.update, count, d, RANGES);
+        self.pending = Some(Pending {
+            rows,
+            post_norm: Some(w.post_norm),
+            parts,
+            scale: layer.output_scale,
+        });
+    }
+
+    /// The GELU of `count` rows of gates as tiles, `width` wide, times the
+    /// inputs of a layer, which are rows of floats, into `act` as tiles.
+    pub(super) fn gate_inputs(
+        &mut self,
+        gates: Span,
+        inputs: Span,
+        act: Span,
+        (count, width): (usize, usize),
+    ) {
+        let (kind, parameters) = activation_code(Activation::Gelu);
+        let mut constants = [0; CONSTANTS];
+        constants[1] = kind;
+        constants[2] = 1;
+        constants[4] = 1;
+        constants[5] = 1;
+        let mut push = Push::new()
+            .span(&gates)
+            .span(&inputs)
+            .span(&act)
+            .span(&gates);
+        for parameter in parameters {
+            push = push.f32(parameter);
+        }
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Gate,
+            constants,
+            push: push.u32(width / 4).u32(1),
+            groups: Groups([(width / 4).div_ceil(128) as u32, count as u32, 1]),
+            reads: vec![gates, inputs],
+            writes: vec![act],
+        });
+    }
+
+    /// Where the inputs of layer `index` for `rows` of the batch are, as
+    /// rows of floats.
+    pub(super) fn layer_inputs(&self, index: usize, rows: Range<usize>) -> Span {
+        let inputs = self
+            .model
+            .inputs
+            .as_ref()
+            .expect("a model with inputs per layer");
+        let width = padded(inputs.width);
+        let first = index * self.scratch.layer_rows + rows.start;
+        self.scratch
+            .per_layer
+            .floats(first * width, rows.len() * width)
+    }
+
+    /// The inputs that layers have of their own, of `count` rows: made of
+    /// the embeddings in the hidden state and of what the CPU looked up, or
+    /// copied from what the CPU made whole.
+    fn layer_inputs_of(&mut self, inputs: &DeviceInputs, count: usize) {
+        let (model, scratch) = (self.model, *self.scratch);
+        let config = &model.config;
+        let d = padded(config.n_embd);
+        let all = padded(config.n_layer * inputs.width);
+        let layers = &model.layers;
+        let first = layers.first().map_or(0, |layer| layer.index);
+        let embedded = scratch.embedded.floats(0, count * all);
+        let mut parts = 0;
+        let mut reads = Vec::new();
+        let (mut projected, mut gain) = (embedded, embedded);
+        if let Some((proj, norm)) = inputs.projection {
+            // The projection of the embeddings, before a layer adds to them.
+            let matrix = model.weights.matrix(proj);
+            let tiled = self.matrices && count > FEW;
+            projected = match tiled {
+                true => {
+                    let h = scratch.h.floats(0, tiles(count, d));
+                    self.normalize_many(None, 0..count, h);
+                    let out = scratch.up.floats(0, tiles(count, all));
+                    self.many(matrix, h, out, count, all);
+                    out
+                }
+                false => {
+                    let x = scratch.x.floats(0, count * d);
+                    let out = scratch.up.floats(0, count * all);
+                    self.multiply(matrix, Input::Plain(x), Output::Write(out), count, all);
+                    out
+                }
+            };
+            gain = model.weights.span(norm);
+            reads.push(projected);
+            parts |= 1 | if tiled { 2 } else { 0 };
+        }
+        if inputs.embedded || inputs.projection.is_none() {
+            reads.push(embedded);
+            parts |= 4;
+        }
+        // The CPU divides the projection by the square root of the width of
+        // the embeddings before its norm, which comes to a larger epsilon.
+        let (eps, scale, factor) = match inputs.projection {
+            Some(_) => {
+                let width = config.n_embd as f32;
+                let joined = inputs.embedded;
+                let factor = if joined {
+                    std::f32::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                let scale = (inputs.width as f32).sqrt();
+                (config.norm_eps * width, scale, factor)
+            }
+            None => (config.norm_eps, 1.0, 1.0),
+        };
+        let width = padded(inputs.width);
+        let out = scratch.per_layer;
+        let mut constants = [0; CONSTANTS];
+        constants[1] = parts;
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Inputs,
+            constants,
+            push: Push::new()
+                .span(&projected)
+                .span(&embedded)
+                .span(&gain)
+                .span(&out)
+                .u32(inputs.width)
+                .u32(all / 4)
+                .u32(scratch.layer_rows * width / 4)
+                .u32(first)
+                .f32(eps)
+                .f32(scale)
+                .f32(factor),
+            groups: Groups([count as u32, layers.len() as u32, 1]),
+            reads,
+            writes: vec![out],
+        });
+    }
+
     /// A feed-forward network on `count` rows of tiles. What it puts out
     /// goes to the hidden state's update, in ranges for what adds it, or as
-    /// tiles to `to`.
+    /// tiles to `to`. Its gates are sparse when `sparsity` is not zero.
     fn dense_many(
         &mut self,
         w: &DeviceDense,
-        activation: Activation,
+        (activation, sparsity): (Activation, f32),
         input: Span,
         count: usize,
         to: Option<Span>,
@@ -1611,6 +2026,10 @@ impl Recorder<'_> {
                 None
             }
         };
+        if sparsity != 0.0 {
+            let width = model.weights.matrix(w.up).rows;
+            self.sparsify(gate, (count, width, n_ff), sparsity, true);
+        }
         let act = scratch.act.floats(0, tiles(count, n_ff));
         self.gate(gate, up, None, act, activation, (count, n_ff, true));
         let matrix = model.weights.matrix(w.down);
@@ -1672,6 +2091,8 @@ impl Recorder<'_> {
         set(bias.is_some(), 16);
         set(gain.is_some(), 32);
         set(!norm, 64);
+        let scale = pending.as_ref().and_then(|pending| pending.scale);
+        set(scale.is_some(), 512);
         let mut constants = [0; CONSTANTS];
         constants[1] = parts;
         let mut reads = vec![x];
@@ -1706,7 +2127,8 @@ impl Recorder<'_> {
                 .u32(region)
                 .f32(config.residual_scale)
                 .f32(config.norm_eps)
-                .f32(config.post_eps()),
+                .f32(config.post_eps())
+                .f32(scale.unwrap_or(1.0)),
             groups: Groups([count as u32, 1, 1]),
             reads,
             writes,
@@ -1866,9 +2288,12 @@ impl Recorder<'_> {
         let mut constants = [0; CONSTANTS];
         constants[0] = self.subgroup;
         constants[1] = gating_code(routing.gating);
+        let grouped = routing.groups > 1;
         constants[2] = u32::from(routing.normalize)
             | if bias.is_some() { 2 } else { 0 }
-            | if norms.is_some() { 4 } else { 0 };
+            | if norms.is_some() { 4 } else { 0 }
+            | if grouped { 8 } else { 0 }
+            | if routing.by_scores { 16 } else { 0 };
         self.program.dispatch(Dispatch {
             kernel: Kernel::Choose,
             constants,
@@ -1882,7 +2307,9 @@ impl Recorder<'_> {
                 .u32(w.used)
                 .u32(stride)
                 .f32(routing.sum_eps)
-                .f32(routing.scale),
+                .f32(routing.scale)
+                .u32(routing.groups)
+                .u32(routing.groups_used),
             groups: Groups([count as u32, 1, 1]),
             reads: [Some(scores), norms].into_iter().flatten().collect(),
             writes: vec![ids, weights],
@@ -2092,7 +2519,7 @@ impl Recorder<'_> {
         if let Some((dense, gate)) = &w.shared {
             let out = scratch.shared_out.floats(0, tiles(count, d));
             let activation = layer.spec.activation.unwrap_or(config.activation);
-            self.dense_many(dense, activation, input, count, Some(out));
+            self.dense_many(dense, (activation, 0.0), input, count, Some(out));
             let gates = gate.map(|gate| {
                 let gates = scratch.shared_gates.floats(0, count);
                 let matrix = model.weights.matrix(gate);
@@ -2356,7 +2783,7 @@ impl Recorder<'_> {
         for span in [q_scales, k_scales, sinks, scratch.gates] {
             bytes.extend_from_slice(&span.address.to_le_bytes());
         }
-        for value in [config.clamp_qkv, config.attention_softcap] {
+        for value in [config.clamp_qkv, config.attention_softcap, config.alibi] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.resize(RARE, 0);
@@ -2401,8 +2828,11 @@ impl DeviceModel {
             ..
         } = self;
         // The residuals of MiniMax-01 join the normalized rows, which are
-        // computed whole for that.
-        if config.norm_residual.is_some() {
+        // computed whole for that. The blocks of Gemma 3n read predictions,
+        // which are made in a step of their own. A control vector joins the
+        // output of blocks after what would apply the next gains.
+        let steered = layers.iter().any(|layer| layer.direction.is_some());
+        if config.norm_residual.is_some() || self.altup.is_some() || steered {
             return;
         }
         let biased = |map: &Loaded| weights.matrix(*map).bias.is_some();

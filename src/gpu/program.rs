@@ -102,6 +102,15 @@ pub enum Kernel {
     DeltaMany,
     /// The gates and norms between a recurrent block and its output.
     Gated,
+    /// The inputs that each layer has of its own (Gemma 4, Gemma 3n).
+    Inputs,
+    /// Gemma 3n's residual streams: made, predicted, corrected and merged.
+    Streams,
+    /// Gates of a network of which only the largest pass (Gemma 3n).
+    Sparse,
+    /// What latent attention does between its products: the rows of the
+    /// cache, the norm of compressed queries, and the parts of queries.
+    Latent,
 }
 
 /// A program that a backend has translated. It can be run any number of

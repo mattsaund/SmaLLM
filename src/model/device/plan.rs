@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::bind::{bind_layer, bind_norm};
+use super::bind::{bind_inputs, bind_layer, bind_norm};
 use super::cache::LayerShape;
 use super::load::Loader;
 use super::mixers::mixer_width;
@@ -11,7 +11,7 @@ use super::runner::widest_window;
 use super::states::StateLayout;
 use super::support::{layer_lacks, model_lacks};
 use crate::error::{Error, Result};
-use crate::gpu::DeviceInfo;
+use crate::gpu::{self, DeviceInfo, Feature};
 use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::kv::CHUNK_POSITIONS;
@@ -69,14 +69,27 @@ pub fn plan(
     if let Some(what) = model_lacks(c, weights) {
         return Err(unsupported(what));
     }
+    // The inputs that layers have of their own are made where the first layer
+    // runs, and only that device would have them.
+    let devices = match weights.per_layer_inputs {
+        Some(_) => &devices[..devices.len().min(1)],
+        None => devices,
+    };
     if !model.adapters().is_empty() {
         return Err(unsupported("adapters"));
     }
     // The last layers, as far as the GPU knows them and a cut is possible.
+    let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
+    // A control vector adds to the output of blocks.
+    let adapters = model.adapters();
+    let steered = |index| adapters.direction(index).is_some() && !has(Feature::Steering);
     let mut first = c.n_layer;
     let mut lacks = None;
     for (index, layer) in weights.layers.iter().enumerate().rev() {
-        lacks = layer_lacks(c, layer, &c.layers[index]);
+        lacks = layer_lacks(c, layer, &c.layers[index], &has);
+        if steered(index) {
+            lacks = lacks.or(Some("control vectors, with Metal"));
+        }
         if lacks.is_some() {
             break;
         }
@@ -90,13 +103,16 @@ pub fn plan(
     }
     // Metal reads weights in the file's own formats.
     let native = devices.iter().any(|info| info.backend == "Metal");
-    let needs = needs(model, n_ctx, batch, rope, native);
+    let needs = needs(model, n_ctx, batch, rope, (native, &has));
     if let Some(wanted) = wanted {
         // The caller knows better than what is reckoned here.
         let cut = c.n_layer - wanted.min(c.n_layer - first);
         let cut = (cut..=c.n_layer)
             .find(|&cut| may_cut(c, cut))
             .unwrap_or(c.n_layer);
+        if c.altup && cut > 0 {
+            return Err(unsupported("residual streams in some of the layers"));
+        }
         return Ok(split(c, &needs, devices, cut..c.n_layer));
     }
     // What fits on one device runs on one: the hidden state does not have to
@@ -130,8 +146,13 @@ fn budget(info: &DeviceInfo) -> u64 {
 }
 
 /// Whether the layers from `cut` on can be on other devices than those before
-/// it. Not when one of them reads the cache of an earlier one.
+/// it. Not when one of them reads the cache of an earlier one, nor anywhere
+/// but at the ends in Gemma 3n, whose residual streams are made where the
+/// first layer runs.
 fn may_cut(config: &Config, cut: usize) -> bool {
+    if config.altup && cut != 0 && cut != config.n_layer {
+        return false;
+    }
     let after = config.layers.iter().skip(cut);
     after
         .flat_map(|layer| layer.kv_source)
@@ -174,8 +195,15 @@ fn split(
 }
 
 /// What the parts of a model take, on a device that reads weights in the
-/// file's own formats (`native`) or on one that reads them packed.
-fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, native: bool) -> Needs {
+/// file's own formats (`native`) or on one that reads them packed, which
+/// have the features that `has` says.
+fn needs(
+    model: &Model,
+    n_ctx: usize,
+    batch: usize,
+    rope: &RopeTables,
+    (native, has): (bool, &dyn Fn(Feature) -> bool),
+) -> Needs {
     let (config, weights) = (model.config(), model.weights());
     let chunks = n_ctx.div_ceil(CHUNK_POSITIONS).max(1) as u64;
     let rows = batch.next_multiple_of(256);
@@ -184,7 +212,7 @@ fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, native: b
     let states = StateLayout::new(config, 0..config.n_layer);
     let layers = weights.layers.iter().enumerate().map(|(index, layer)| {
         let spec = &config.layers[index];
-        if layer_lacks(config, layer, spec).is_some() {
+        if layer_lacks(config, layer, spec, has).is_some() {
             return 0;
         }
         if let FeedForward::Experts(w) = &layer.ffn {
@@ -201,6 +229,7 @@ fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, native: b
             heads: spec.n_head_kv,
             head_dim: spec.head_dim,
             window: widest_window(config, index),
+            values: spec.mla.is_none(),
         };
         let cache = match spec.owns_kv() {
             true => shape.bytes() * chunks,
@@ -213,6 +242,10 @@ fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, native: b
     let mut loader = Loader::default();
     bind_norm(&mut loader, &weights.output_norm);
     loader.matrix(&weights.output);
+    // The projection that the inputs of layers are made of, and those inputs.
+    let mut inputs = Loader::default();
+    bind_inputs(&mut inputs, config, weights, 0);
+    let per_layer = config.per_layer_embd * config.n_layer;
     // The buffers of a batch, reckoned from the widest rows.
     let width = config
         .n_embd
@@ -223,11 +256,12 @@ fn needs(model: &Model, n_ctx: usize, batch: usize, rope: &RopeTables, native: b
         .iter()
         .map(|layer| layer.n_ff)
         .max()
-        .unwrap_or(0);
-    let floats = rows * (10 * width + 3 * wide / 2) + 16 * config.n_vocab + experts;
+        .unwrap_or(0)
+        .max(per_layer);
+    let floats = rows * (10 * width + 3 * wide / 2 + 2 * per_layer) + 16 * config.n_vocab + experts;
     Needs {
         layers,
         output: loader.total(BLOCK, native),
-        buffers: 4 * floats as u64 + (16 << 20),
+        buffers: 4 * floats as u64 + inputs.total(BLOCK, native) + (16 << 20),
     }
 }

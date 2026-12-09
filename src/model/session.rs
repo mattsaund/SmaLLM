@@ -440,6 +440,14 @@ impl Session {
         worker.devices().map_or(Vec::new(), Devices::places)
     }
 
+    /// Whether rows of floats may take the place of the embeddings of some
+    /// tokens where the layers run: always on the CPU, and on GPUs whose
+    /// backend has what that takes.
+    fn takes_rows(&self) -> bool {
+        let worker = self.shared.worker();
+        worker.devices().is_none_or(Devices::takes_rows)
+    }
+
     /// Bytes of device memory that the model takes there, and that this
     /// session's context does.
     pub fn device_bytes(&self) -> (u64, u64) {
@@ -698,8 +706,9 @@ impl Session {
     /// in a model that rotates that way (M-RoPE), and an image takes as many
     /// positions there as its longer side. The rows of media that attend to
     /// each other both ways (Gemma 3's images) are read in one batch, for
-    /// which the buffers grow if they have to. Media cannot run on GPUs yet,
-    /// nor with a draft model.
+    /// which the buffers grow if they have to. On a GPU, whose buffers do not
+    /// grow, they have to fit into a batch. Media cannot run with a draft
+    /// model, nor on Metal's GPUs yet.
     pub fn eval_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
         if from >= prompt.len() {
             return Err(Error::invalid("nothing to evaluate"));
@@ -747,8 +756,15 @@ impl Session {
         if !self.model.takes_embeddings() || config.t5.is_some() {
             return Err(Error::unsupported("media as this model's input"));
         }
-        if !self.places().is_empty() {
-            return Err(Error::unsupported("media on a GPU"));
+        if !self.takes_rows() {
+            return Err(Error::unsupported("media, with Metal"));
+        }
+        // Rows that see each other are one batch, whose buffers on a GPU were
+        // made for a size.
+        if media.is_together() && media.len() > self.batch && !self.places().is_empty() {
+            return Err(Error::unsupported(
+                "media of more rows than a batch, on a GPU",
+            ));
         }
         if self.drafter.is_some() {
             return Err(Error::unsupported("media with a draft model"));
@@ -968,11 +984,13 @@ impl Session {
                 if !self.model.takes_embeddings() {
                     return Err(Error::unsupported("embeddings as this model's input"));
                 }
-                if !self.places().is_empty() {
-                    return Err(Error::unsupported("embeddings as input, on a GPU"));
+                if !self.takes_rows() {
+                    return Err(Error::unsupported("embeddings as input, with Metal"));
                 }
                 let count = input.positions(self.model.config().n_embd)?;
                 self.check_room(count)?;
+                let needed = self.tokens().len() + count;
+                self.context_mut().kv.reserve_devices(needed)?;
                 self.run_batches(&vec![NO_TOKEN; count], rows, goal, true);
             }
         }
