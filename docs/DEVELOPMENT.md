@@ -385,6 +385,35 @@ MB/s, in 300 seconds for both. 14 of the 15 device tests pass on its GPU
 (below). The last, `the_gpu_computes_what_the_cpu_does`, runs for more than
 15 minutes there, and was cut off twice before it ended.
 
+### Against llama.cpp and Ollama
+
+SmaLLM 0.7.3's published static program, which the installer gives a Pi,
+against llama.cpp b12870's `ubuntu-arm64` release (its `armv8.2_2` CPU
+variant) and Ollama 0.40.18, with `tools/reference/speed.py`: a 128-token
+prompt and 64 tokens generated after it, the engines in turns, each run
+started under 60°C, best of three. On all four cores with 4 threads, tokens
+per second, prompt / generation:
+
+| Model | SmaLLM | llama.cpp | llama.cpp, tuned | Ollama |
+|---|---|---|---|---|
+| SmolLM2 135M | **902** / **100** | 277 / 92.9 | 277 / 92.9 | 300 / 92.5 |
+| Qwen3 0.6B | **229** / **27.5** | 153 / 25.0 | 153 / 25.3 | 182 / 25.0 |
+| Qwen3.5 0.8B | **176** / **18.8** | 111 / 15.9 | 111 / 16.0 | 126 / 15.5 |
+| Llama 3.2 1B | **126** / **14.6** | 76.6 / 14.0 | 76.6 / 13.9 | 101 / 14.1 |
+
+SmaLLM reads prompts 1.5 to 3.3 times as fast as llama.cpp and 1.2 to 3.0
+times as fast as Ollama. It generates 4 to 18 percent faster than llama.cpp
+and 3 to 21 percent faster than Ollama. Tuning llama.cpp's threads changes it
+by 1.2 percent at most here.
+
+The board's power supply cut the rest short. It negotiates 3 A
+(`/proc/device-tree/chosen/power/max_current`), where a Pi 5 asks for 5 A.
+Under four threads the 5 V input falls from 5.00 V to 4.76 V, and the board
+dropped off the network twice, about 10 and 5 minutes into four-thread runs,
+the second time while LFM2.5 350M ran. Its system log lives in memory, so
+nothing of either drop survived the restart. LFM2.5 350M and Granite 4.0 H
+350M on four threads, and the runs on two threads, are still to measure.
+
 ### Its GPU
 
 The VideoCore VII is a V3D 7.1.7 (16 QPUs in 4 slices, 4 TMUs, 960 MHz),

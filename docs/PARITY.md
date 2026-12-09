@@ -9,7 +9,7 @@ State as of SmaLLM 0.7.3 (2026-12-06), against llama.cpp b12870 and Ollama
 0.40.18. The GPU tables of mixtures of experts and hybrids are 0.7.2's on the
 RTX 5060 Ti and 0.7.3's on the M4, Gemma's on the RTX 3060 those of 0.7.8 before
 its release, the other GPU tables 0.7.0's. The CPU tables below are 0.6.1's, against llama.cpp
-b12858. 0.7.0's CPU
+b12858, except the Raspberry Pi 5's, which is 0.7.3's against b12870. 0.7.0's CPU
 speed was compared with 0.6.1's on twelve models on the desktop and four on the
 board. It is the same within noise, except that Qwen3 0.6B's prompts are about 2
 percent slower on the desktop and Granite 3.1's 4 percent faster. Features of llama.cpp are counted from its source (see "Keeping this
@@ -135,6 +135,21 @@ near its ceiling on every engine.
 
 On 0.7.0, Llama 3.2 1B holds 24 MB of its own in a server on this board and
 llama.cpp's 1,370 MB after one request.
+
+Raspberry Pi 5 (4 Cortex-A76 at 2.4 GHz, dot product, no i8mm, 8 GB), on all
+four cores with 4 threads. SmaLLM 0.7.3's published static program against
+llama.cpp b12870 and Ollama 0.40.18, the same method, each run started below
+60°C, best of three. llama.cpp is the same within 1.2 percent with its threads
+tuned. The board dropped off twice under four threads on its 3 A power
+supply, so two models and the runs on two threads are still to come
+([DEVELOPMENT.md](DEVELOPMENT.md)).
+
+| Model | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
+|---|---|---|---|---|---|---|
+| SmolLM2 135M | **902** | 277 | 300 | **100** | 92.9 | 92.5 |
+| Qwen3 0.6B | **229** | 153 | 182 | **27.5** | 25.0 | 25.0 |
+| Qwen3.5 0.8B | **176** | 111 | 126 | **18.8** | 15.9 | 15.5 |
+| Llama 3.2 1B | **126** | 76.6 | 101 | **14.6** | 14.0 | 14.1 |
 
 ## Measured on GPUs
 
@@ -312,13 +327,13 @@ server), and prompts. Those are 1.4 to 1.5 times as fast on average on x86, and
 best llama.cpp build on 14 of 16 measurements of plain models, on 8 of 11
 mixtures of experts and hybrids on NVIDIA's cards and on all 6 on the M4, and
 of Ollama on all 12 it was measured on.
-Generation is ahead of llama.cpp's release on 28 of 29 models and formats on x86
-and on 13 of 14 on ARM, and with four clients. On the M4 it is ahead on all
-four models, by 1 to 37 percent.
+Generation is ahead of llama.cpp's release on 28 of 29 models and formats on x86,
+on 13 of 14 on the A733 and on all 4 on the Raspberry Pi 5, and with four
+clients. On the M4 it is ahead on all four models, by 1 to 37 percent.
 
 **At parity:** generation against Ollama and a tuned llama.cpp (1.03 to 1.04
-times as fast on average on x86, ahead of Ollama on 21 of 29 there and on 9 of
-9 on ARM). Generation on NVIDIA's cards against CUDA (ahead on 6 of 12
+times as fast on average on x86, ahead of Ollama on 21 of 29 there and on 13 of
+13 on ARM). Generation on NVIDIA's cards against CUDA (ahead on 6 of 12
 measurements, level on 1, and 1 to 4 percent behind on 5). Architectures (181 of
 183 names), every common weight format, tokenizers, chat templates, tools,
 grammars and JSON schemas, samplers, speculative decoding, LoRA and control
