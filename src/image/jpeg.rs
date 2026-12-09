@@ -94,10 +94,11 @@ impl Huffman {
             code <<= 1;
         }
         table.max_code[17] = u32::MAX;
-        for index in 0..k {
-            let size = u32::from(table.sizes[index]);
+        let sizes = &table.sizes[..k];
+        for (index, (&size, &bits)) in sizes.iter().zip(&codes[..k]).enumerate() {
+            let size = u32::from(size);
             if size <= FAST_BITS {
-                let first = (u32::from(codes[index]) << (FAST_BITS - size)) as usize;
+                let first = (u32::from(bits) << (FAST_BITS - size)) as usize;
                 let count = 1 << (FAST_BITS - size);
                 table.fast[first..first + count].fill(index as u8);
             }
