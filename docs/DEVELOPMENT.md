@@ -390,8 +390,8 @@ MB/s, in 300 seconds for both. 14 of the 15 device tests pass on its GPU
 The VideoCore VII is a V3D 7.1.7 (16 QPUs in 4 slices, 4 TMUs, 960 MHz),
 which Mesa's V3DV 26.2.8 drives with Vulkan 1.3. It has what SmaLLM's shaders
 need: subgroups of 16 with arithmetic, buffer device addresses, scalar layouts,
-and 8- and 16-bit storage. It lacks 64-bit integers and matrix units, so
-prompts go through the matrix-vector shader eight rows at a time. Its 32 KB of
+and 8- and 16-bit storage. It lacks 64-bit integers. It has no matrix units,
+so prompts go through the matrix-vector shader eight rows at a time. Its 32 KB of
 shared memory is main memory that the TMUs reach, and an allocation may have
 up to 1 GB, in a heap of 4 GB. Vulkan counts it as device 0
 (`SMALLM_TEST_GPU=0`), and `smallm devices` lists it as 1 (`--device 1`).
