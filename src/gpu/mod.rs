@@ -182,6 +182,57 @@ pub(crate) trait Backend: Send {
     /// for up to four vectors. For more it is half of that.
     fn rows_at_once(&self) -> u32;
 
+    /// The same for one vector, whose product waits for memory more than it
+    /// computes, so that more workgroups are better.
+    fn rows_alone(&self) -> u32 {
+        self.rows_at_once()
+    }
+
+    /// The most subgroups that a workgroup of
+    /// [`MatVec`](program::Kernel::MatVec) may have, which take parts of the
+    /// columns of its rows.
+    fn matvec_subgroups(&self) -> u32 {
+        1
+    }
+
+    /// Whether the kernels of convolutions and recurrent blocks save the
+    /// steps of a few rows: [`Conv`](program::Kernel::Conv),
+    /// [`Scan`](program::Kernel::Scan), [`Delta`](program::Kernel::Delta)
+    /// and [`Gated`](program::Kernel::Gated) apply what a norm taken apart
+    /// scales each row by, a delta net's scan convolves a single row's inputs
+    /// itself, and `Gated` makes small groups of a norm one subgroup each.
+    /// Metal's kernels do not have these modes yet, so its blocks are
+    /// recorded as they were before.
+    fn fuses_recurrent(&self) -> bool {
+        false
+    }
+
+    /// Whether [`MatVec`](program::Kernel::MatVec) adds up what the experts
+    /// of each row put out, each times its weight, as its last projection
+    /// of a few rows computes them, so that
+    /// [`Mix`](program::Kernel::Mix) is no step of its own. Metal's does not
+    /// yet.
+    fn mixes_experts(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Gate`](program::Kernel::Gate) adds the biases of experts'
+    /// gate and up projections to tiles of sorted pairs, and
+    /// [`Mix`](program::Kernel::Mix) those of their last projections to what
+    /// they put out (gpt-oss), so that [`Bias`](program::Kernel::Bias) is no
+    /// step after each product. Metal's kernels do not yet.
+    fn adds_expert_biases(&self) -> bool {
+        false
+    }
+
+    /// Whether one dispatch of [`MatVec`](program::Kernel::MatVec) takes
+    /// several chunks of up to eight vectors, one for each workgroup row of
+    /// the grid, so that a product with many vectors is one step. Metal's
+    /// kernel takes one chunk.
+    fn batches_vectors(&self) -> bool {
+        false
+    }
+
     /// How many workgroups keep the device busy.
     fn at_once(&self) -> usize;
 

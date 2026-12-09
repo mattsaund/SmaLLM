@@ -163,30 +163,32 @@ slows loading.
 | Phi-4-mini 3.8B | **4,272** | 3,623 | 3,448 | Not measured | **94.0** | 88.1 | 82.9 | Not measured |
 
 Mixtures of experts and hybrids on the RTX 5060 Ti, new in 0.7.1 and measured
-on 0.7.2. Every engine
-generates after the 512-token prompt here, llama.cpp with `-d 512`, so its
-cache is as full as SmaLLM's. llama.cpp's Vulkan build runs Mamba 1 on the CPU.
+for 0.7.8, the best of two rounds of five runs. Every engine generates after
+the 512-token prompt here, llama.cpp with `-d 512`, so its cache is as full as
+SmaLLM's. The Vulkan build was measured on 0.7.2, and runs Mamba 1 on the CPU.
 Ollama was not measured.
 
 | NVIDIA RTX 5060 Ti | Prompt: SmaLLM | CUDA | Vulkan | Generation: SmaLLM | CUDA | Vulkan |
 |---|---|---|---|---|---|---|
-| LFM2.5 350M | **76,321** | 46,470 | 38,442 | 719 | **757** | 599 |
-| LFM3 1.7B | **17,859** | 13,602 | 11,871 | 245 | **260** | 222 |
-| Granite 4.0 H 350M | **33,831** | 24,571 | 19,495 | 470 | **487** | 348 |
-| Granite 4.0 H 1B | **13,127** | 10,436 | 7,576 | 226 | **254** | 197 |
-| Falcon-H1 0.5B | **20,126** | 18,946 | 13,717 | 372 | **394** | 308 |
-| Mamba 2 130M (Q8_0) | 45,071 | **49,473** | 30,847 | **1,021** | 922 | 640 |
-| Mamba 370M (Q8_0) | **28,945** | 19,095 | 401 | **458** | 426 | 28.4 |
-| Qwen3.5 0.8B | **23,693** | 20,695 | 17,734 | 277 | **308** | 240 |
-| Granite 3.1 1B A400M (MoE) | **26,829** | 26,052 | 19,219 | 520 | **554** | 409 |
-| LFM2 8B A1B (MoE) | 9,072 | **10,183** | 7,227 | 279 | **311** | 253 |
-| gpt-oss-20b (MoE, MXFP4) | 3,695 | **5,704** | 2,954 | **123** | 120 | 110 |
+| LFM2.5 350M | **74,120** | 46,381 | 38,442 | 744 | **757** | 599 |
+| LFM3 1.7B | **17,531** | 13,427 | 11,871 | 234 | **260** | 222 |
+| Granite 4.0 H 350M | **33,987** | 24,474 | 19,495 | **522** | 485 | 348 |
+| Granite 4.0 H 1B | **13,077** | 10,417 | 7,576 | 244 | **253** | 197 |
+| Falcon-H1 0.5B | **20,262** | 18,815 | 13,717 | **450** | 394 | 308 |
+| Mamba 2 130M (Q8_0) | 44,648 | **49,578** | 30,847 | **1,088** | 920 | 640 |
+| Mamba 370M (Q8_0) | **28,883** | 19,210 | 401 | **504** | 426 | 28.4 |
+| Qwen3.5 0.8B | **24,156** | 20,664 | 17,734 | **310** | 307 | 240 |
+| Granite 3.1 1B A400M (MoE) | **28,743** | 26,441 | 19,219 | 536 | **554** | 409 |
+| LFM2 8B A1B (MoE) | 9,437 | **10,153** | 7,227 | 274 | **312** | 253 |
+| gpt-oss-20b (MoE, MXFP4) | 3,878 | **5,681** | 2,954 | **126** | 119 | 110 |
 
-Prompts are ahead of CUDA on 8 of these 11 models and of the Vulkan build on
-all. Generation is 4 to 11 percent behind CUDA's on the hybrids with attention
-or convolutions and on two of the mixtures, since a recurrent block is more
-steps that wait for each other than attention is, and their norms are not taken
-apart yet. gpt-oss's prompts are behind because the experts' tiles are about 70
+Prompts are ahead of CUDA on 9 of these 11 models and of the Vulkan build on
+all. Generation is ahead of CUDA on six. The machine had other work while these
+ran, and the card's clocks follow its warmth, so a model's runs spread by up to
+10 percent: LFM3 took the same GPU time a token as in 0.7.3 (4.13 against 4.10
+ms, by timestamps), though the best runs differ more. The mixtures trail by 3 to
+12 percent in generation, where each layer chooses its experts in a step of its
+own. gpt-oss's prompts are behind because the experts' tiles are about 70
 percent full and CUDA multiplies 8-bit integers where the matrix units here
 multiply half floats ([DEVELOPMENT.md](DEVELOPMENT.md)).
 

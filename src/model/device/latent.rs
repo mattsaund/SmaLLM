@@ -160,6 +160,7 @@ impl Recorder<'_> {
                 let source = match source {
                     Source::Plain(_) => Source::Plain(normalized),
                     Source::Tiles(_) => Source::Tiles(normalized),
+                    Source::Apart(..) => unreachable!("latent attention keeps its norm whole"),
                 };
                 (source, count, 0)
             }
@@ -254,7 +255,7 @@ impl Recorder<'_> {
 
         // Pairs of a vector and an expert, which read inputs of their own,
         // and whose expert is their place among their vector's pairs.
-        let output = 16 | 32 | 128;
+        let output = 16 | 32 | 256;
         let constants: [u32; CONSTANTS] = [
             self.subgroup,
             matrix.format as u32,

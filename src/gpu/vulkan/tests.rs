@@ -154,14 +154,24 @@ fn matvec_speed() {
     let local = number("LOCAL", vulkan.subgroup() as usize);
     let groups = cols / 32;
     // Quads per row, as the shader reads them.
-    let row_quads = match format {
-        4 => groups / 8 * 9,
-        5 => groups / 8 * 13 + (groups / 8).div_ceil(8),
-        2 => groups + groups.div_ceil(8),
-        3 => 2 * groups + groups.div_ceil(8),
-        1 => 4 * groups,
-        _ => 8 * groups,
-    };
+    let row_quads = [
+        Format::F32,
+        Format::F16,
+        Format::Q4_0,
+        Format::Q8_0,
+        Format::Q4K,
+        Format::Q6K,
+        Format::Q5K,
+        Format::Q3K,
+        Format::Q2K,
+        Format::Q4_1,
+        Format::Q5_0,
+        Format::Q5_1,
+        Format::Bf16,
+        Format::Wide,
+        Format::Mxfp4,
+    ][format]
+        .row_quads(cols);
     let bytes = (rows * row_quads * 16) as u64;
     let matrices = (number("MB", 800) as u64 * 1_000_000 / bytes).max(1) as usize;
     let weights = vulkan
@@ -212,6 +222,7 @@ fn matvec_speed() {
                 .span(&x)
                 .span(&x)
                 .span(&out)
+                .span(&x)
                 .span(&x)
                 .span(&x)
                 .span(&x)

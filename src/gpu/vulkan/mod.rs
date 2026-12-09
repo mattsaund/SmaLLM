@@ -972,6 +972,30 @@ impl Backend for Vulkan {
         4
     }
 
+    fn rows_alone(&self) -> u32 {
+        2
+    }
+
+    fn matvec_subgroups(&self) -> u32 {
+        4
+    }
+
+    fn fuses_recurrent(&self) -> bool {
+        true
+    }
+
+    fn mixes_experts(&self) -> bool {
+        true
+    }
+
+    fn adds_expert_biases(&self) -> bool {
+        true
+    }
+
+    fn batches_vectors(&self) -> bool {
+        true
+    }
+
     fn at_once(&self) -> usize {
         // Two or three workgroups of two subgroups on each core.
         (9 * self.description.cores as usize) / 4

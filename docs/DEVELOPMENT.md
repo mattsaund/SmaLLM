@@ -500,15 +500,20 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   of its own would be needed, and even those could at best match the CPU (see
   "Its GPU" under "Raspberry Pi 5" above). The RK3588 has a Mali GPU, which
   Vulkan may reach. NPUs have no backend yet ([TODO.md](TODO.md)).
-- **Generating with hybrids on GPUs** trails llama.cpp's CUDA build by 5 to 11
-  percent, since a recurrent block is more steps that wait for each other than
-  attention is. Their norms are not taken apart yet: the convolution, the scan
-  and the gate would apply the norm's scale, as attention's preparation does.
-  A single row could also be convolved inside the scan.
-- **gpt-oss's prompts on GPUs** run at about 65 percent of llama.cpp's CUDA
-  build. The experts' tiles of 64 rows are about 70 percent full, the matrix
-  units multiply half floats where llama.cpp's multiply 8-bit integers, and
-  the biases of the experts are steps of their own.
+- **Generating with mixtures of experts on GPUs** trails llama.cpp's CUDA
+  build by 3 to 12 percent (Granite 3.1 1B A400M, LFM2 8B A1B), and LFM3 by
+  about 10: their layers are more steps that wait for each other. Two ways to
+  save a step were tried on Vulkan and lost: the gate and norm of a recurrent
+  block computed in its output projection (each workgroup reads three times
+  the input), and Choose computing the router's scores, with the last
+  workgroup choosing (the atomic count and one workgroup's choice cost as much
+  as the step). Metal has none of 0.7.8's paths for few rows yet (the
+  capabilities in `src/gpu/mod.rs`).
+- **gpt-oss's prompts on GPUs** run at about 68 percent of llama.cpp's CUDA
+  build. The experts' tiles of 64 rows are about 70 percent full, and the
+  matrix units multiply half floats where llama.cpp's multiply 8-bit integers.
+  Tiles of 32 rows were 20 percent slower, since each weight is unpacked for
+  half as many rows.
 - **LFM2's accuracy with the CPU's default kernels.** Their 8-bit activations
   move LFM2's logits far more than other models' (a divergence of about 0.1
   from exact math, where a GPU's single rows give 1e-7). LFM2.5 350M's

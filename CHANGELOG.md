@@ -75,6 +75,25 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   memory in programs that ran again, and the kernel refused them. Programs are
   recorded again after a free on that GPU now. It computes right, but far
   slower than the board's CPU, so `--device auto` still leaves it alone.
+- **Hybrids generate faster on Vulkan GPUs.** For a few rows, the norm before
+  a short convolution, a Mamba block or a delta net is taken apart as
+  attention's was: the shaders that read the block's projections apply its
+  scale, so the norm is no step of its own. A delta net's scan convolves a
+  single row's inputs itself and normalizes each head in a subgroup, products
+  with one row are spread over more workgroups, and attention beside a Mamba
+  block (Falcon-H1) runs beside the block's convolution and scan. On an RTX
+  5060 Ti, against 0.7.3 and llama.cpp b12870's CUDA build: Falcon-H1 0.5B
+  generates 450 tokens per second (368, CUDA 394), Granite 4.0 H 350M 522
+  (465, 485), Qwen3.5 0.8B 310 (272, 307), Mamba 2 130M 1,088 (1,020, 920),
+  Mamba 370M 504 (455, 426) and LFM2.5 350M 744 (712, 757).
+- **Mixtures of experts are faster on Vulkan GPUs.** A product with many rows
+  is one step, which makes prompts of 512 tokens 6 to 9 percent faster:
+  Granite 3.1 1B A400M reads 28,743 tokens per second (26,422 in 0.7.3, CUDA
+  26,441) and LFM2 8B A1B 9,437 (8,963, 10,153). gpt-oss's experts add their
+  biases in the activation and in the sum of what they put out, no longer in
+  steps of their own: its prompts are 6 percent faster (3,878, 3,668, 5,681).
+  For a few rows, the experts' last projection adds what they put out to the
+  rows itself.
 
 ## 0.7.3 - 2026-12-06
 
