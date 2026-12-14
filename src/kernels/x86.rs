@@ -1819,8 +1819,11 @@ fn row_float4(ty: TensorType) -> Option<DotFloat4> {
 }
 
 /// [`dot`] of two vectors with one row: its four sums of each, in its
-/// order, so each result is the bits of a call of [`dot`].
+/// order, so each result is the bits of a call of [`dot`]. Inlined into
+/// [`row_f32_4`], which release builds' small threshold would not do for
+/// two calls without the hint.
 #[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
 unsafe fn dot2(a: *const f32, b: [*const f32; 2], n: usize) -> [f32; 2] {
     let mut acc = [[_mm256_setzero_ps(); 4]; 2];
     let mut i = 0;
