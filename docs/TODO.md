@@ -49,6 +49,10 @@ The leads in speed, memory and size have to hold. These come first:
       Rows meet its Q8_0 maps as floats: rounded to 8 bits, as llama.cpp and every other encoder here round them,
       a few rows of SAM's fall under 0.7 (0.62 in one photo). That costs 40 percent of its time, and it still
       encodes 1.3 times as fast as llama.cpp.
+- [x] DeepSeek-OCR 2's: the same SAM with tiles of 768, and a Qwen2 whose learned queries read its places through a
+      mask of their own. Its rows match DeepSeek's code to 1.000000, llama.cpp's to 0.998 (one row of a tiled image
+      at 0.89), and it encodes 1.06 to 1.09 times as fast. Its Qwen2 with rows rounded to 8 bits would take 10
+      percent less time, at 0.9994.
 - [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's meet theirs. InternVL3's tiles take 1.7 times as
       long that way and Gemma 4's 1.3 times, so it would need to buy them more than it costs.
 - [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's and 4.7's (their merger inside the encoder),

@@ -228,7 +228,7 @@ Q8_0 weights llama.cpp rounds the rows to 8 bits before each product, which
 moves a few of SAM's rows far (to 0.62). JPEG decoders differ by a little in
 the pixels, which moves the rows by as much. So prepared, the patched build
 matches DeepSeek's code run in double precision to 1.0000000, and so does
-SmaLLM.
+SmaLLM. DeepSeek-OCR 2 shares its SAM and markup, and so the same changes.
 
 Build it beside the release's libraries and point the harness at it:
 

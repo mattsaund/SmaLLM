@@ -386,7 +386,7 @@ impl Qwen {
             windows: Some((&ranges, &whole)),
             taps: &taps,
             rope_parts: 1,
-            rope_pairs: false,
+            ..Pass::default()
         };
         let merged_rows = order.len();
         let mut deep: Vec<Vec<f32>> = Vec::new();

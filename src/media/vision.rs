@@ -23,8 +23,8 @@
 //! - **InternVL**: InternViT on tiles of 448 pixels and the whole image, in
 //!   `internvl.rs`.
 //! - **DeepSeek-OCR**: SAM's ViT-B, whose output stands in for the patches
-//!   of a CLIP ViT-L, on tiles of 640 pixels and the whole image, in
-//!   `deepseekocr.rs`.
+//!   of a CLIP ViT-L, or for DeepSeek-OCR 2 is read by a Qwen2 with learned
+//!   queries, on tiles and the whole image, in `deepseekocr.rs`.
 
 use std::sync::Arc;
 
@@ -107,7 +107,9 @@ impl Vision {
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
             }
-            "deepseekocr" => Ok(Vision::DeepseekOcr(Box::new(DeepseekOcr::bind(projector)?))),
+            "deepseekocr" | "deepseekocr2" => {
+                Ok(Vision::DeepseekOcr(Box::new(DeepseekOcr::bind(projector)?)))
+            }
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }

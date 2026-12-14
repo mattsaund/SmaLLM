@@ -965,6 +965,8 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    turn: SAM's ViT-B, whose blocks add positions relative to the query to
    their scores, then a CLIP ViT-L that reads SAM's output in place of
    patches. The two are mapped side by side (`media/deepseekocr.rs`).
+   DeepSeek-OCR 2 reads SAM's output with a Qwen2 instead, whose learned
+   queries are what come out.
 
 Matrices of floats meet the thousands of patches of an image as a matrix
 multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16

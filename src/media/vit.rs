@@ -167,6 +167,10 @@ pub(crate) struct Pass<'a> {
     /// then gives the angles of a head's pairs in turn, and the parts do not
     /// matter.
     pub rope_pairs: bool,
+    /// What to add to each query's scores before the softmax, where it is
+    /// given ([`attend_biased`]): DeepSeek-OCR 2's mask, which lets its
+    /// queries see only the queries before them.
+    pub bias: Option<Bias<'a>>,
 }
 
 impl Vit {
@@ -415,7 +419,7 @@ impl Vit {
                 }
                 false => (&k[..], &v[..]),
             };
-            attend(
+            attend_biased(
                 projector,
                 &q,
                 keys,
@@ -423,6 +427,7 @@ impl Vit {
                 self.heads,
                 windows,
                 scale,
+                pass.bias,
                 &mut attended,
             );
             self.clamped(

@@ -1,0 +1,7 @@
+model deepseek-ocr-2-Q4_K_M.gguf
+mmproj mmproj-DeepSeek-OCR-2-Q8_0.gguf
+image text.png
+text 0
+media 257
+text 201 21431 126041 16 223
+greedy 21330 3699 49 223 17934 223 20541 13755 47 201 223 54414 262 939 24 1

@@ -675,6 +675,13 @@ fn deepseek_ocr_reads() {
     check_seeing("DeepSeek-OCR");
 }
 
+/// DeepSeek-OCR 2: SAM again, and a Qwen2 whose learned queries read its
+/// places, reading the text of `text.png`.
+#[test]
+fn deepseek_ocr_2_reads() {
+    check_seeing("DeepSeek-OCR-2");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

@@ -69,7 +69,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   first one (llama.cpp resizes the table along the wrong axes), SAM's GELU is
   exact, and the whole image is padded as Pillow pads it. Its rows match
   DeepSeek's code in double precision to 1.000000, and come 1.3 times as
-  fast as llama.cpp's, which match it to 0.989.
+  fast as llama.cpp's, which match it to 0.989. DeepSeek-OCR 2 reads too:
+  the same SAM, read by a Qwen2 whose learned queries see SAM's places and
+  the queries before them. Its rows match DeepSeek's code to 1.000000 as
+  well, and come 1.06 to 1.09 times as fast as llama.cpp's.
 - **MiniCPM-OCR 1.0 reads.** Its encoder is MiniCPM-V's SigLIP and slices,
   in sides of whole squares of 2 by 2 patches, and a merger of each square:
   a layer norm and a GELU network. Its processor stretches the slices'

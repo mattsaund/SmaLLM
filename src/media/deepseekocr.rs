@@ -1,5 +1,5 @@
-//! DeepSeek-OCR's encoder of images (`deepseekocr`), as DeepSeek's own code
-//! runs it.
+//! DeepSeek-OCR's encoders of images (`deepseekocr`, `deepseekocr2`), as
+//! DeepSeek's own code runs them.
 //!
 //! An image is read whole, fitted into a square of 1,024 pixels and padded
 //! with gray. When a side is longer than 640 pixels it is also read in
@@ -20,6 +20,13 @@
 //! The tiles come first, a line of patches across the whole grid at a time,
 //! each line ending in a learned newline row. The whole image follows the
 //! same way, and a learned separator ends it. No text goes around them.
+//!
+//! DeepSeek-OCR 2's (`deepseekocr2`) has the same SAM, with tiles of 768
+//! pixels, two to six of them. A Qwen2 of 24 blocks reads SAM's places in
+//! its stead: as many learned queries follow them, the places attend to
+//! each other and each query to the places and the queries up to itself,
+//! and only the queries come out, to be mapped. Its tiles' rows follow each
+//! other without newlines.
 //!
 //! llama.cpp departs from DeepSeek's code in four ways, and this follows
 //! DeepSeek's. The tables of positions are resized for the tiles with
@@ -48,14 +55,12 @@ use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::model::{Layout, Linear, Media, Norm};
 
-/// The side of the whole image and of a tile, in pixels: DeepSeek's mode
-/// for documents ("Gundam").
+/// The side of the whole image in pixels, in DeepSeek's mode for documents
+/// ("Gundam"). Its tiles are 640 pixels, or 768 for DeepSeek-OCR 2.
 const BASE: usize = 1024;
-const TILE: usize = 640;
 
-/// The fewest and the most tiles.
+/// The fewest tiles.
 const MIN_TILES: usize = 2;
-const MAX_TILES: usize = 9;
 
 /// SAM's patches are 16 pixels a side.
 const SAM_PATCH: usize = 16;
@@ -504,12 +509,12 @@ fn convolve(
 /// nine tiles, fewer tiles first, it takes the one whose shape is nearest
 /// the image's. Of two as near, it takes the larger where the image covers
 /// more than half of it. In double precision, as Python computes it.
-fn tile_grid(width: usize, height: usize) -> (usize, usize) {
+fn tile_grid(width: usize, height: usize, tile: usize, max_tiles: usize) -> (usize, usize) {
     let mut grids = Vec::new();
-    for n in MIN_TILES..=MAX_TILES {
+    for n in MIN_TILES..=max_tiles {
         for across in 1..=n {
             for down in 1..=n {
-                let fits = (MIN_TILES..=MAX_TILES).contains(&(across * down));
+                let fits = (MIN_TILES..=max_tiles).contains(&(across * down));
                 if fits && !grids.contains(&(across, down)) {
                     grids.push((across, down));
                 }
@@ -524,26 +529,50 @@ fn tile_grid(width: usize, height: usize) -> (usize, usize) {
         let distance = (aspect - across as f64 / down as f64).abs();
         if distance < nearest {
             (best, nearest) = ((across, down), distance);
-        } else if distance == nearest && area > 0.5 * (TILE * TILE * across * down) as f64 {
+        } else if distance == nearest && area > 0.5 * (tile * tile * across * down) as f64 {
             best = (across, down);
         }
     }
     best
 }
 
-/// DeepSeek-OCR's encoder of images.
+/// What reads SAM's places after it.
+enum Second {
+    /// DeepSeek-OCR's CLIP ViT-L: its class row first, its learned
+    /// positions (the class row's, then a square of `side` by `side`), and
+    /// each of its rows mapped beside the SAM place it came from. Each line
+    /// of patches ends in a learned newline row.
+    Clip {
+        vit: Vit,
+        class: Vec<f32>,
+        positions: Linear,
+        side: usize,
+        newline: Vec<f32>,
+    },
+    /// DeepSeek-OCR 2's Qwen2: as many learned queries as SAM has places
+    /// follow them, and only the queries come out. The places see each
+    /// other, and each query sees the places and the queries up to itself.
+    Qwen2 {
+        vit: Vit,
+        /// The queries for each number of places, in the file.
+        queries: Vec<Linear>,
+    },
+}
+
+/// The base of the rotary angles of DeepSeek-OCR 2's Qwen2.
+const QWEN2_ROPE_BASE: f64 = 1_000_000.0;
+
+/// DeepSeek-OCR's encoder of images, and DeepSeek-OCR 2's.
 pub(crate) struct DeepseekOcr {
     common: Common,
     sam: Sam,
-    clip: Vit,
-    class: Vec<f32>,
-    /// CLIP's learned positions, in the file: the class row's, then a
-    /// square of `side` by `side` for the patches.
-    positions: Linear,
-    side: usize,
+    second: Second,
     projection: Linear,
-    newline: Vec<f32>,
     separator: Vec<f32>,
+    /// The side of a tile, and the most tiles: 640 and nine for DeepSeek-OCR,
+    /// 768 and six for DeepSeek-OCR 2.
+    tile: usize,
+    max_tiles: usize,
 }
 
 impl DeepseekOcr {
@@ -554,45 +583,98 @@ impl DeepseekOcr {
         let common = Common::read(projector)?;
         let file = projector.gguf();
         let width = settings.width;
-        // CLIP's norms take 1e-5, though the file gives SAM's 1e-6.
-        let mut clip = Vit::bind(
-            projector,
-            settings.layers,
-            width,
-            settings.n_ff,
-            settings.heads,
-            CLIP_EPS,
-            Activation::GeluQuick,
-        )?;
-        clip.float_rows = true;
         let sam = Sam::bind(projector)?;
         if sam.output() != width {
-            return Err(Error::format("SAM's places are not as wide as CLIP's rows"));
-        }
-        let count = file
-            .tensor("v.position_embd.weight")
-            .map(|tensor| tensor.n_elements() / width)
-            .ok_or_else(|| Error::format("missing tensor: v.position_embd.weight"))?;
-        let side = (count.saturating_sub(1) as f64).sqrt() as usize;
-        if side == 0 || side * side + 1 != count {
             return Err(Error::format(
-                "CLIP's positions are not a square and a class row",
+                "SAM's places are not as wide as the rows after it",
             ));
         }
-        let output = file
+        let second = match settings.projector.as_str() {
+            "deepseekocr2" => {
+                let mut vit = Vit::bind(
+                    projector,
+                    settings.layers,
+                    width,
+                    settings.n_ff,
+                    settings.heads,
+                    settings.eps,
+                    Activation::Silu,
+                )?;
+                vit.rms = true;
+                vit.float_rows = true;
+                if vit.head_dim % 2 != 0 {
+                    return Err(Error::format("a head is not whole pairs"));
+                }
+                let mut queries = Vec::new();
+                for size in [768, 1024] {
+                    let name = format!("v.resample_query_{size}.weight");
+                    let count = file
+                        .tensor(&name)
+                        .map(|tensor| tensor.n_elements() / width)
+                        .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
+                    queries.push(vit::matrix_of(projector, &name, count)?);
+                }
+                Second::Qwen2 { vit, queries }
+            }
+            _ => {
+                // CLIP's norms take 1e-5, though the file gives SAM's 1e-6.
+                let mut vit = Vit::bind(
+                    projector,
+                    settings.layers,
+                    width,
+                    settings.n_ff,
+                    settings.heads,
+                    CLIP_EPS,
+                    Activation::GeluQuick,
+                )?;
+                vit.float_rows = true;
+                let count = file
+                    .tensor("v.position_embd.weight")
+                    .map(|tensor| tensor.n_elements() / width)
+                    .ok_or_else(|| Error::format("missing tensor: v.position_embd.weight"))?;
+                let side = (count.saturating_sub(1) as f64).sqrt() as usize;
+                if side == 0 || side * side + 1 != count {
+                    return Err(Error::format(
+                        "CLIP's positions are not a square and a class row",
+                    ));
+                }
+                let output = file
+                    .tensor("mm.model.fc.weight")
+                    .map(|tensor| tensor.rows())
+                    .unwrap_or(0);
+                Second::Clip {
+                    vit,
+                    class: projector.vector("v.class_embd", width)?,
+                    positions: vit::matrix_of(projector, "v.position_embd.weight", count)?,
+                    side,
+                    newline: projector.vector("v.image_newline", output)?,
+                }
+            }
+        };
+        let (output, inputs) = file
             .tensor("mm.model.fc.weight")
-            .map(|tensor| tensor.rows())
+            .map(|tensor| (tensor.rows(), tensor.cols()))
             .ok_or_else(|| Error::format("missing tensor: mm.model.fc.weight"))?;
+        // CLIP's rows go into the map beside SAM's places, Qwen2's alone.
+        let expected = match second {
+            Second::Clip { .. } => 2 * width,
+            Second::Qwen2 { .. } => width,
+        };
+        if inputs != expected {
+            return Err(Error::format("the projector reads rows of another width"));
+        }
+        let (tile, max_tiles) = match second {
+            Second::Clip { .. } => (640, 9),
+            Second::Qwen2 { .. } => (768, 6),
+        };
         Ok(DeepseekOcr {
             common,
-            clip,
-            class: projector.vector("v.class_embd", width)?,
-            positions: vit::matrix_of(projector, "v.position_embd.weight", count)?,
-            side,
-            projection: projector.linear("mm.model.fc", output, 2 * width)?,
-            newline: projector.vector("v.image_newline", output)?,
-            separator: projector.vector("v.view_seperator", output)?,
             sam,
+            second,
+            projection: projector.linear("mm.model.fc", output, inputs)?,
+            separator: projector.vector("v.view_seperator", output)?,
+            tile,
+            max_tiles,
         })
     }
 
@@ -601,9 +683,10 @@ impl DeepseekOcr {
         self.projection.rows
     }
 
-    /// The pieces of an image: a line of its tiles in each, where it is
-    /// larger than one, and then the whole image with the separator, as
-    /// llama.cpp hands them to the model.
+    /// The pieces of an image, as llama.cpp hands them to the model: the
+    /// tiles where it is larger than one, DeepSeek-OCR's a line of them in
+    /// each piece and DeepSeek-OCR 2's one in each, and then the whole image
+    /// with the separator.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let (width, height) = (image.width(), image.height());
         let d = self.projection.rows;
@@ -619,95 +702,177 @@ impl DeepseekOcr {
                 id,
             )?)))
         };
+        let tile = self.tile;
         let mut pieces = Vec::new();
-        if width > TILE || height > TILE {
-            let (across, down) = tile_grid(width, height);
-            let resized = resize::resize(image, TILE * across, TILE * down, Filter::Bicubic);
+        if width > tile || height > tile {
+            let (across, down) = tile_grid(width, height, tile, self.max_tiles);
+            let resized = resize::resize(image, tile * across, tile * down, Filter::Bicubic);
             for tile_line in 0..down {
                 let tiles: Vec<(Vec<f32>, usize)> = (0..across)
                     .map(|column| {
-                        let (x, y) = (column * TILE, tile_line * TILE);
-                        self.view(projector, &resize::crop(&resized, x, y, TILE, TILE))
+                        let (x, y) = (column * tile, tile_line * tile);
+                        self.view(projector, &resize::crop(&resized, x, y, tile, tile))
                     })
                     .collect();
-                // A line of patches across every tile, then the newline.
-                let side = tiles[0].1;
-                let mut rows = Vec::with_capacity((across * side + 1) * side * d);
-                for line in 0..side {
-                    for (tile, _) in &tiles {
-                        rows.extend_from_slice(&tile[line * side * d..(line + 1) * side * d]);
+                match &self.second {
+                    // A line of patches across every tile, then the newline.
+                    Second::Clip { newline, .. } => {
+                        let side = tiles[0].1;
+                        let mut rows = Vec::with_capacity((across * side + 1) * side * d);
+                        for line in 0..side {
+                            for (tile, _) in &tiles {
+                                rows.extend_from_slice(
+                                    &tile[line * side * d..(line + 1) * side * d],
+                                );
+                            }
+                            rows.extend_from_slice(newline);
+                        }
+                        pieces.push(piece(rows, 1 + tile_line)?);
                     }
-                    rows.extend_from_slice(&self.newline);
+                    Second::Qwen2 { .. } => {
+                        for (column, (rows, _)) in tiles.into_iter().enumerate() {
+                            pieces.push(piece(rows, 1 + tile_line * across + column)?);
+                        }
+                    }
                 }
-                pieces.push(piece(rows, 1 + tile_line)?);
             }
         }
         let whole = resize::pillow_pad(image, BASE, BASE, Filter::Bicubic, GRAY);
         let (overview, side) = self.view(projector, &whole);
-        let mut rows = Vec::with_capacity(((side + 1) * side + 1) * d);
-        for line in overview.chunks(side * d) {
-            rows.extend_from_slice(line);
-            rows.extend_from_slice(&self.newline);
+        let mut rows = Vec::with_capacity(overview.len() + (side + 1) * d);
+        match &self.second {
+            Second::Clip { newline, .. } => {
+                for line in overview.chunks(side * d) {
+                    rows.extend_from_slice(line);
+                    rows.extend_from_slice(newline);
+                }
+            }
+            Second::Qwen2 { .. } => rows.extend_from_slice(&overview),
         }
         rows.extend_from_slice(&self.separator);
         pieces.push(piece(rows, 0)?);
         Ok(pieces)
     }
 
-    /// The rows of one square, the whole image or a tile: SAM, then CLIP,
-    /// then the map of both. Returns them, line by line, and their side.
+    /// The rows of one square, the whole image or a tile: SAM, then what
+    /// reads its places, then the map. Returns them and the side of SAM's
+    /// places.
     fn view(&self, projector: &Projector, square: &Image) -> (Vec<f32>, usize) {
         let planes = resize::normalize(square, self.common.mean, self.common.std);
         let (places, side) = self.sam.run(projector, &planes, square.width());
         drop(planes);
-        let d = self.clip.width;
         let n = side * side;
-        // CLIP's rows: the class row first, then SAM's places, each with its
-        // position.
-        let mut x = vec![0.0f32; (n + 1) * d];
-        x[..d].copy_from_slice(&self.class);
-        x[d..].copy_from_slice(&places);
-        vit::add(&mut x, &self.clip_positions(projector, side));
-        self.clip
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))
-            .expect("nothing is tapped");
-        // Each CLIP row but the class row, beside the SAM place it came
-        // from, mapped to the language model's width.
-        let mut joined = vec![0.0f32; n * 2 * d];
-        for (index, row) in joined.chunks_mut(2 * d).enumerate() {
-            row[..d].copy_from_slice(&x[(index + 1) * d..(index + 2) * d]);
-            row[d..].copy_from_slice(&places[index * d..(index + 1) * d]);
-        }
-        drop((x, places));
-        let mut rows = vec![0.0f32; n * self.projection.rows];
+        let joined = match &self.second {
+            Second::Clip {
+                vit,
+                class,
+                positions,
+                side: table_side,
+                ..
+            } => {
+                // CLIP's rows: the class row first, then SAM's places, each
+                // with its position.
+                let d = vit.width;
+                let mut x = vec![0.0f32; (n + 1) * d];
+                x[..d].copy_from_slice(class);
+                x[d..].copy_from_slice(&places);
+                let table = clip_positions(projector, positions, *table_side, d, side);
+                vit::add(&mut x, &table);
+                vit.run(projector, &mut x, &Pass::default(), |_, _| Ok(()))
+                    .expect("nothing is tapped");
+                // Each CLIP row but the class row, beside the SAM place it
+                // came from.
+                let mut joined = vec![0.0f32; n * 2 * d];
+                for (index, row) in joined.chunks_mut(2 * d).enumerate() {
+                    row[..d].copy_from_slice(&x[(index + 1) * d..(index + 2) * d]);
+                    row[d..].copy_from_slice(&places[index * d..(index + 1) * d]);
+                }
+                joined
+            }
+            Second::Qwen2 { vit, queries } => {
+                let d = vit.width;
+                let mut x = places;
+                // The queries for this many places: a file without them
+                // reads none, and the map gets no rows.
+                let Some(table) = queries.iter().find(|table| table.rows == n) else {
+                    return (Vec::new(), side);
+                };
+                let map = projector.gguf().mapping();
+                let mut row = vec![0.0f32; d];
+                for index in 0..n {
+                    read_row(map, &table.matrix, index, &mut row);
+                    x.extend_from_slice(&row);
+                }
+                let rope = line_angles(2 * n, vit.head_dim, QWEN2_ROPE_BASE);
+                // The places see each other, and each query the places and
+                // the queries up to itself.
+                let mask = |_: usize, _: usize, row: usize, scores: &mut [f32]| {
+                    let from = if row < n { n } else { row + 1 };
+                    scores[from..].fill(f32::NEG_INFINITY);
+                };
+                let pass = Pass {
+                    rope: Some(&rope),
+                    rope_parts: 1,
+                    bias: Some(&mask),
+                    ..Pass::default()
+                };
+                vit.run(projector, &mut x, &pass, |_, _| Ok(()))
+                    .expect("nothing is tapped");
+                x.split_off(n * d)
+            }
+        };
+        let cols = self.projection.matrix.cols;
+        let count = joined.len() / cols;
+        let mut rows = vec![0.0f32; count * self.projection.rows];
         vit::multiply_floats(
             projector,
             &joined,
-            2 * d,
+            cols,
             &mut [(&self.projection, &mut rows)],
         );
         (rows, side)
     }
+}
 
-    /// CLIP's positions for a square of `side` by `side` places: the class
-    /// row's first, then the patches', resized from the table's square where
-    /// it has another side.
-    fn clip_positions(&self, projector: &Projector, side: usize) -> Vec<f32> {
-        let d = self.clip.width;
-        let mut table = vec![0.0f32; self.positions.rows * d];
-        let map = projector.gguf().mapping();
-        for (index, row) in table.chunks_mut(d).enumerate() {
-            read_row(map, &self.positions.matrix, index, row);
-        }
-        if side == self.side {
-            return table;
-        }
-        let sides = (self.side, self.side);
-        let patches = resize::resize_floats(&table[d..], sides, d, (side, side), Filter::Bicubic);
-        table.truncate(d);
-        table.extend_from_slice(&patches);
-        table
+/// CLIP's positions for a square of `side` by `side` places: the class row's
+/// first, then the patches', resized from the table's square of
+/// `table_side` where it has another side.
+fn clip_positions(
+    projector: &Projector,
+    positions: &Linear,
+    table_side: usize,
+    d: usize,
+    side: usize,
+) -> Vec<f32> {
+    let mut table = vec![0.0f32; positions.rows * d];
+    let map = projector.gguf().mapping();
+    for (index, row) in table.chunks_mut(d).enumerate() {
+        read_row(map, &positions.matrix, index, row);
     }
+    if side == table_side {
+        return table;
+    }
+    let sides = (table_side, table_side);
+    let patches = resize::resize_floats(&table[d..], sides, d, (side, side), Filter::Bicubic);
+    table.truncate(d);
+    table.extend_from_slice(&patches);
+    table
+}
+
+/// The rotary angles of rows `0..count` of a line, as Qwen2 turns them
+/// (NEOX's layout, over the whole head): a `(cos, sin)` pair for each of a
+/// head's pairs, in each row. In double precision, then rounded.
+fn line_angles(count: usize, head_dim: usize, base: f64) -> Vec<f32> {
+    let half = head_dim / 2;
+    let mut out = Vec::with_capacity(count * head_dim);
+    for position in 0..count {
+        for pair in 0..half {
+            let frequency = base.powf(-((2 * pair) as f64) / head_dim as f64);
+            let angle = position as f64 * frequency;
+            out.extend([angle.cos() as f32, angle.sin() as f32]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -730,7 +895,11 @@ mod tests {
             ((3000, 1000), (3, 1)),
         ];
         for ((width, height), expected) in cases {
-            assert_eq!(tile_grid(width, height), expected, "{width} by {height}");
+            assert_eq!(
+                tile_grid(width, height, 640, 9),
+                expected,
+                "{width} by {height}"
+            );
         }
     }
 
