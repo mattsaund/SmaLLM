@@ -1,0 +1,4 @@
+<start_of_turn>user
+Instruction: Please transcribe this speech.
+Follow the text instruction based on the following audio: <SpeechHere><__media__><end_of_turn>
+<start_of_turn>model

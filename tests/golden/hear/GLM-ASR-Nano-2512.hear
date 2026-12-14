@@ -1,0 +1,7 @@
+model GLM-ASR-Nano-1.6B-2512-Q4_K.gguf
+mmproj mmproj-GLM-ASR-Nano-2512-Q8_0.gguf
+sound jfk.wav
+text 59253 10
+media 377
+text 14215 1700 8091 643 14812 1636 2815 59254 10
+greedy 4805 1076 44 1506 20728 15248 44 4313 706 46 59253

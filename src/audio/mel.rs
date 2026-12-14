@@ -146,6 +146,62 @@ impl LogMel {
 }
 
 impl LogMel {
+    /// The spectrograms of pieces of `seconds` of `samples`, as
+    /// `Dots3NoteFeatureExtractor` makes them for Higgs Audio and llama.cpp
+    /// follows: each piece mirrored by 200 samples before it, and after it
+    /// too where it is whole, its own frames (one every 160 samples of it),
+    /// and Whisper's scaling over them. Each is band after band, a row of
+    /// its frames each, with the count of frames. Pieces shorter than a
+    /// frame are left out.
+    pub fn pieces(&self, samples: &[f32], seconds: usize) -> Vec<(Vec<f32>, usize)> {
+        let size = (seconds * SAMPLE_RATE as usize).max(HOP);
+        let pad = FRAME / 2;
+        let log10 = |power: f32| power.max(FLOOR).ln() * std::f32::consts::LOG10_E;
+        let mut out = Vec::new();
+        let mut frame = vec![0.0; FRAME];
+        let mut spectrum = vec![Complex::default(); FRAME / 2 + 1];
+        let mut power = vec![0.0; FRAME / 2 + 1];
+        for piece in samples.chunks(size) {
+            let n = piece.len();
+            let frames = n / HOP;
+            if frames == 0 {
+                continue;
+            }
+            let mut padded = vec![0.0f32; n + 2 * pad];
+            for (i, value) in padded.iter_mut().take(pad).enumerate() {
+                *value = piece.get(pad - i).copied().unwrap_or(0.0);
+            }
+            padded[pad..pad + n].copy_from_slice(piece);
+            if n == size {
+                for i in 0..pad {
+                    padded[n + pad + i] = n.checked_sub(2 + i).map_or(0.0, |at| piece[at]);
+                }
+            }
+            let mut logs = vec![0.0f32; frames * self.bands];
+            for index in 0..frames {
+                let start = index * HOP;
+                for (j, value) in frame.iter_mut().enumerate() {
+                    *value = padded.get(start + j).copied().unwrap_or(0.0) * self.window[j];
+                }
+                self.fft.forward(&frame, &mut spectrum);
+                for (power, bin) in power.iter_mut().zip(&spectrum) {
+                    *power = bin.norm();
+                }
+                for (band, (first, weights)) in self.filters.iter().enumerate() {
+                    let bins = &power[*first..*first + weights.len()];
+                    let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
+                    logs[band * frames + index] = log10(sum);
+                }
+            }
+            let top = logs.iter().fold(-1e20f64, |top, &v| top.max(f64::from(v))) - 8.0;
+            for value in &mut logs {
+                *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
+            }
+            out.push((logs, frames));
+        }
+        out
+    }
+
     /// The spectrogram that Qwen3-ASR reads, as `WhisperFeatureExtractor`
     /// makes it without truncation and llama.cpp follows: 200 samples
     /// mirrored before the sound and after it, a frame every 160 samples

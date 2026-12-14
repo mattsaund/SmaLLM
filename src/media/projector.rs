@@ -344,6 +344,8 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Sound, "qwen2a" | "qwen2.5o") => ("<|audio_bos|>", "<|audio_eos|>"),
         (Kind::Sound, "qwen3a") => ("<|audio_start|>", "<|audio_end|>"),
         (Kind::Sound, "voxtral") => ("[BEGIN_AUDIO]", ""),
+        (Kind::Sound, "musicflamingo") => ("<sound>", ""),
+        (Kind::Sound, "higgs_audio") => ("<|audio_bos|>", "<|audio_eos|>"),
         (Kind::Sound, "gemma4a" | "gemma4ua") => ("<|audio>", "<audio|>"),
         _ => ("", ""),
     }

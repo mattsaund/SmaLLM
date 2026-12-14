@@ -59,6 +59,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **GLM-ASR, Higgs Audio, MERaLiON and Music Flamingo hear,** through
+  Whisper's encoder and their own projectors. Higgs Audio reads 4 seconds at
+  a time, each with its own spectrogram, and downsamples with a depthwise
+  convolution. GLM-ASR puts its own first and last rows around a stacked
+  GELU network, and MERaLiON has a gated network over stacks of 15 rows.
+  Their rows agree with llama.cpp's to 0.9996 and better, and GLM-ASR, Higgs
+  Audio and MERaLiON write down what they hear as llama.cpp does.
 - **Nemotron sees.** Its encoder of images is a ViT with ten register rows
   before the patches, a merge of squares of 2 by 2 rows and a network of
   squared ReLU. Its rows agree with llama.cpp's to 0.9996 and better, and a

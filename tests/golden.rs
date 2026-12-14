@@ -538,6 +538,25 @@ fn lfm2_5_audio_1_5b_hears() {
     check_hearing("LFM2.5-Audio-1.5B");
 }
 
+/// Whisper's encoder with GLM-ASR's projector and its own first and last
+/// rows.
+#[test]
+fn glm_asr_nano_hears() {
+    check_hearing("GLM-ASR-Nano-2512");
+}
+
+/// Whisper's encoder on pieces of 4 seconds, with Higgs Audio's projector.
+#[test]
+fn higgs_audio_v3_stt_hears() {
+    check_hearing("higgs-audio-v3-stt");
+}
+
+/// Whisper's encoder with MERaLiON's stacks and gated projector.
+#[test]
+fn meralion_2_3b_hears() {
+    check_hearing("MERaLiON-2-3B");
+}
+
 /// Gemma 4's Conformer, with local attention and relative positions.
 #[test]
 fn gemma_4_e2b_hears() {

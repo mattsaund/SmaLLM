@@ -44,6 +44,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] LFM3's encoder of sounds: a downsampler, causal short convolutions and attention in a window of 32 rows.
 - [x] Parakeet, Nemotron's encoder of sounds: the FastConformer with the file's filters, a running batch norm and
       attention to a window past 8,192 rows.
+- [x] The projectors of GLM-ASR, Higgs Audio (pieces of 4 seconds), MERaLiON and Music Flamingo on Whisper's encoder.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in
       llama.cpp but has no graph there.
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
