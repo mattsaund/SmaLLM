@@ -61,6 +61,7 @@ pub(crate) enum Vision {
     Lfm3(Box<Lfm3Vision>),
     Nemotron(Box<NemotronVision>),
     Kimi(Box<KimiVision>),
+    Janus(Box<Janus>),
     Paddle(Box<PaddleVision>),
 }
 
@@ -85,6 +86,7 @@ impl Vision {
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
             "kimivl" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
+            "janus_pro" => Ok(Vision::Janus(Box::new(Janus::bind(projector)?))),
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
             }
@@ -112,6 +114,7 @@ impl Vision {
             Vision::Lfm3(lfm3) => lfm3.width(),
             Vision::Nemotron(nemotron) => nemotron.width(),
             Vision::Kimi(kimi) => kimi.width(),
+            Vision::Janus(janus) => janus.width(),
             Vision::Paddle(paddle) => paddle.width(),
         }
     }
@@ -142,6 +145,7 @@ impl Vision {
                 pieces.push(Piece::Media(nemotron.encode(projector, image)?))
             }
             Vision::Kimi(kimi) => pieces.push(Piece::Media(kimi.encode(projector, image)?)),
+            Vision::Janus(janus) => pieces.push(Piece::Media(janus.encode(projector, image)?)),
             Vision::Paddle(paddle) => pieces.push(Piece::Media(paddle.encode(projector, image)?)),
         }
         if !end.is_empty() {
@@ -352,6 +356,64 @@ impl Siglip {
         self.vit
             .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
         Ok(x)
+    }
+}
+
+/// Janus Pro's encoder (`janus_pro`): SigLIP on the image padded to a
+/// square of gray, and a GELU network.
+pub(crate) struct Janus {
+    siglip: Siglip,
+    up: Linear,
+    down: Linear,
+}
+
+impl Janus {
+    fn bind(projector: &Projector) -> Result<Janus> {
+        let siglip = Siglip::bind(projector)?;
+        let file = projector.gguf();
+        let rows = |name: &str| -> Result<usize> {
+            file.tensor(name)
+                .map(|tensor| tensor.rows())
+                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
+        };
+        let width = siglip.vit.width;
+        let hidden = rows("mm.0.weight")?;
+        let output = rows("mm.1.weight")?;
+        Ok(Janus {
+            up: projector.linear("mm.0", hidden, width)?,
+            down: projector.linear("mm.1", output, hidden)?,
+            siglip,
+        })
+    }
+
+    /// The width of the rows it makes.
+    pub fn width(&self) -> usize {
+        self.down.rows
+    }
+
+    /// The rows of an image: one for each of its patches.
+    fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
+        let size = self.siglip.common.image_size;
+        let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, [127, 127, 127]);
+        let x = self.siglip.rows(projector, &square)?;
+        let width = self.siglip.vit.width;
+        let n = x.len() / width;
+        let hidden = self.up.rows;
+        let mut up = vec![0.0f32; n * hidden];
+        vit::multiply(projector, &x, width, &mut [(&self.up, &mut up)]);
+        let ones = vec![1.0f32; hidden];
+        for row in up.chunks_mut(hidden) {
+            projector.kernels().gelu_mul(row, &ones);
+        }
+        let mut rows = vec![0.0f32; n * self.down.rows];
+        vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
+        let side = self.siglip.side();
+        let layout = Layout::Grid {
+            width: side,
+            height: side,
+        };
+        let media = Media::new(rows, self.down.rows, layout, media_id(projector, image))?;
+        Ok(Arc::new(media))
     }
 }
 

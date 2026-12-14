@@ -59,6 +59,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Janus Pro sees.** SigLIP reads the image padded to a square of gray,
+  and a GELU network maps its rows. They agree with llama.cpp's to 0.998,
+  as close as llama.cpp's rows with and without flash attention agree with
+  each other, and Janus Pro 1B answers about the photo as llama.cpp does.
 - **D1-Omni sees and hears.** Its images are read as LFM2-VL's, without
   the text that names the tiles and with an exact GELU, and its sounds by
   the FastConformer with a residual network after the projector, at most 30

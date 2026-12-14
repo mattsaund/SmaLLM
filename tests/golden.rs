@@ -600,6 +600,12 @@ fn gemma_3n_e2b_sees() {
     check_seeing("gemma-3n-E2B-it");
 }
 
+/// Janus Pro's SigLIP and GELU network on a square of gray.
+#[test]
+fn janus_pro_1b_sees() {
+    check_seeing("Janus-Pro-1B");
+}
+
 /// LLaVA's graph with CLIP's class row and MobileVLM V2's projector.
 #[test]
 fn mobilevlm_v2_1_7b_sees() {
