@@ -59,6 +59,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Ling 3 VL sees.** Its encoder is Qwen3-VL's without the deepstack, with a
+  layer norm of each patch before the merger. Its rows agree with
+  llama.cpp's to 0.9992 on the tiles and to 0.997 on the photo against
+  llama.cpp without flash attention. The encoder is that sensitive to
+  rounding: llama.cpp's rows with and without flash attention agree only to
+  0.990.
 - **EXAONE 4.5 sees.** Its encoder is Qwen2.5-VL's with 8 heads of keys and
   values for 32 of queries. Its rows agree with llama.cpp's to 1.000000, and
   SmaLLM makes them in 5.0 and 16.6 seconds where llama.cpp takes 7.7 and

@@ -58,6 +58,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Kimi K2.5's encoder: Kimi-VL's with its own sizing, bicubic positions and an exact GELU.
 - [x] Kimi K3.1's: Kimi K2.5's with RMS norms, wider heads, bilinear positions and a normed projector.
 - [x] EXAONE 4.5's: Qwen2.5-VL's with fewer heads of keys and values.
+- [x] Ling 3 VL's: Qwen3-VL's without the deepstack, a norm of each patch before the merger.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in

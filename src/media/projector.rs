@@ -327,9 +327,10 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
 fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
     match (kind, projector) {
         (Kind::Image, "gemma3" | "gemma3nv") => ("<start_of_image>", "<end_of_image>"),
-        (Kind::Image, "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o") => {
-            ("<|vision_start|>", "<|vision_end|>")
-        }
+        (
+            Kind::Image,
+            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "ling3vl",
+        ) => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "lfm3vl") => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "paddleocr") => ("<|IMAGE_START|>", "<|IMAGE_END|>"),

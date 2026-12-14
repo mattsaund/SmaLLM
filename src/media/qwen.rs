@@ -17,6 +17,8 @@
 //!   side by side, which the first blocks of the model add in.
 //! - **EXAONE 4.5** is Qwen2.5-VL's encoder with fewer heads of keys and
 //!   values than of queries (8 of 32).
+//! - **Ling 3 VL** (`ling3vl`) is Qwen3-VL's without the deepstack, with a
+//!   layer norm of each patch (`mm.input_norm`) before the merger.
 //! - **GLM-4V** (`glm4v`, GLM-4.1V to GLM-4.6V) pads the image to keep its
 //!   shape, normalizes the patches with an RMS norm before its learned
 //!   positions, which are resized with a bicubic filter, and has RMS norms
@@ -74,6 +76,8 @@ pub(crate) struct Qwen {
     /// normalized (`embed_norm`), and bicubic positions.
     glm: bool,
     embed_norm: Option<Vec<f32>>,
+    /// The norm of each patch's row before the merger (Ling 3 VL).
+    merger_norm: Option<Norm>,
 }
 
 /// What joins each square of four rows into one of the language model's.
@@ -246,10 +250,16 @@ impl Qwen {
         let merged = width * MERGE * MERGE;
         let merger = match glm {
             true => Merger::Glm(Box::new(GlmMerger::bind(projector, width)?)),
-            false => Merger::Mlp {
-                up: projector.linear("mm.0", merged, merged)?,
-                down: projector.linear("mm.2", settings.output, merged)?,
-            },
+            false => {
+                // As wide as the four rows it reads, but for Ling 3 VL's.
+                let hidden = file
+                    .tensor("mm.0.weight")
+                    .map_or(merged, |tensor| tensor.rows());
+                Merger::Mlp {
+                    up: projector.linear("mm.0", hidden, merged)?,
+                    down: projector.linear("mm.2", settings.output, hidden)?,
+                }
+            }
         };
         let embed_norm = match file.tensor("v.norm_embd.weight") {
             Some(_) if glm => Some(projector.vector("v.norm_embd.weight", width)?),
@@ -277,6 +287,10 @@ impl Qwen {
             max_pixels: max_pixels.max(area),
             glm,
             embed_norm,
+            merger_norm: match kind {
+                "ling3vl" => Some(projector.norm("mm.input_norm", width)?),
+                _ => None,
+            },
         })
     }
 
@@ -384,6 +398,10 @@ impl Qwen {
             deep.push(self.merge(projector, &normed, &stack.fc1, &stack.fc2));
             Ok(())
         })?;
+        if let Some(norm) = &self.merger_norm {
+            let input = x.clone();
+            vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut x);
+        }
         let main = match &self.merger {
             Merger::Mlp { up, down } => self.merge(projector, &x, up, down),
             Merger::Glm(glm) => glm.run(projector, &x, d),
