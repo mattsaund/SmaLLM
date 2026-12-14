@@ -36,7 +36,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] MobileVLM's first projector (`ldp`): two blocks of MobileNet with squeeze and excitation.
 - [x] Llama 4's encoder: tiles of 336, a ViT with a 2D rope and the class row last, and a pixel shuffle.
 - [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
-- [ ] The other encoders of images that llama.cpp has: MiniCPM-V's, Inkling 2's and the rest.
+- [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.
+- [x] Granite Vision 4.1: SigLIP, eight Q-Former streams, and the deepstack the language model adds them with.
+- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
@@ -398,8 +400,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
       attention takes 29 percent of generation time at 3,000 tokens. Rows past 256 are taken in blocks of 256 now,
       each with a softmax of its own, merged in order, and threads share a generated token's blocks: MiniCPM3 4B
-      generates 3 percent faster at 2,048 tokens and 6 at 4,096 (i7-14700K, 4 threads). A token's result is the
-      same to the bit in any batch and on any number of threads.
+      generates 3 percent faster at 2,048 tokens and 6 at 4,096 (i7-14700K, 4 threads), and 25 percent faster at
+      4,096 and 47 at 8,192 on 8 threads (best of two runs each, prompts unchanged). A token's result is the same
+      to the bit in any batch and on any number of threads.
 - [x] Mamba 1's scan on x86, whose exponentials ran on plain x86-64's four lanes. The step is a kernel now, built for
       AVX2: the scan and convolution went from 594 to 425 microseconds per prompt token of Mamba 370M, and prompts
       are about 20 percent faster (i7-14700K, 4 threads).

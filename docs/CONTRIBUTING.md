@@ -223,6 +223,8 @@ SmaLLM/
 │   │   ├── pixtral.rs       Pixtral's and LightOnOCR's, with a 2D rope
 │   │   ├── llama4.rs        Llama 4's ViT with a 2D rope and a pixel shuffle
 │   │   ├── llava.rs         LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite Vision
+│   │   ├── minicpmv.rs      MiniCPM-V's slices and resampler
+│   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
 │   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── nemotron.rs      Nemotron's, a ViT with registers

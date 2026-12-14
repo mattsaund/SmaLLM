@@ -969,6 +969,13 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             if arch == "graniteswitch" {
                 config.switch = Some(meta.switch(config.n_vocab)?);
             }
+            // Granite Vision 4.1: rows of media carry rows that blocks add
+            // after them, and only tokens are scaled, as llama.cpp does it.
+            if let Some((map, count)) = meta.deepstack_mapping(config.n_layer)? {
+                config.deepstack = count;
+                config.deepstack_map = map;
+                config.scales_tokens = true;
+            }
             // Attention rotates only when the file says the model was
             // trained with rotation, as llama.cpp reads it.
             let rotates = meta.bool("rope.scaling.finetuned").unwrap_or(true);

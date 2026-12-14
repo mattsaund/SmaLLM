@@ -1524,17 +1524,22 @@ impl Pass<'_, '_> {
     }
 
     /// Adds what rows of media bring to the output of block `layer`, in a
-    /// model with deepstack blocks (Qwen3-VL): the part of each row after
-    /// the embedding and `layer` others. `x` holds the rows of the batch
-    /// from `first` on. Tokens bring nothing, as their rows are only the
-    /// embedding.
+    /// model with deepstack blocks: for Qwen3-VL, the part of each row after
+    /// the embedding and `layer` others, and for Granite Vision 4.1 the part
+    /// its file names. `x` holds the rows of the batch from `first` on.
+    /// Tokens bring nothing, as their rows are only the embedding.
     fn deepstack(&self, layer: usize, first: usize, x: &mut [f32]) {
         let (d, width) = (self.config.n_embd, self.config.media_width());
-        if layer >= self.config.deepstack {
+        let stream = match self.config.deepstack_map.is_empty() {
+            true if layer < self.config.deepstack => layer + 1,
+            true => 0,
+            false => self.config.deepstack_map.get(layer).copied().unwrap_or(0),
+        };
+        if stream == 0 {
             return;
         }
         let end = first + x.len() / d;
-        let added = (layer + 1) * d..(layer + 2) * d;
+        let added = stream * d..(stream + 1) * d;
         for part in self.parts.iter() {
             if part.embeddings.len() != part.tokens.len() * width {
                 continue;

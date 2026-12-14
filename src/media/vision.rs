@@ -27,12 +27,14 @@ use std::sync::Arc;
 
 use super::gemm;
 use super::gemma4::Gemma4;
+use super::granite4v::Granite4Vision;
 use super::internvl::InternVl;
 use super::kimi::KimiVision;
 use super::lfm2::Lfm2;
 use super::lfm3vl::Lfm3Vision;
 use super::llama4::Llama4;
 use super::llava::Llava;
+use super::minicpmv::MiniCpmV;
 use super::mobilenet::MobileNet;
 use super::nemotron::NemotronVision;
 use super::paddle::PaddleVision;
@@ -63,6 +65,8 @@ pub(crate) enum Vision {
     Nemotron(Box<NemotronVision>),
     Kimi(Box<KimiVision>),
     Llama4(Box<Llama4>),
+    Granite4(Box<Granite4Vision>),
+    MiniCpm(Box<MiniCpmV>),
     Janus(Box<Janus>),
     Paddle(Box<PaddleVision>),
 }
@@ -89,6 +93,8 @@ impl Vision {
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
             "kimivl" | "kimik25" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
             "llama4" => Ok(Vision::Llama4(Box::new(Llama4::bind(projector)?))),
+            "granite4_vision" => Ok(Vision::Granite4(Box::new(Granite4Vision::bind(projector)?))),
+            "resampler" => Ok(Vision::MiniCpm(Box::new(MiniCpmV::bind(projector)?))),
             "janus_pro" => Ok(Vision::Janus(Box::new(Janus::bind(projector)?))),
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
@@ -118,6 +124,8 @@ impl Vision {
             Vision::Nemotron(nemotron) => nemotron.width(),
             Vision::Kimi(kimi) => kimi.width(),
             Vision::Llama4(llama4) => llama4.width(),
+            Vision::Granite4(granite) => granite.width(),
+            Vision::MiniCpm(minicpm) => minicpm.width(),
             Vision::Janus(janus) => janus.width(),
             Vision::Paddle(paddle) => paddle.width(),
         }
@@ -150,6 +158,10 @@ impl Vision {
             }
             Vision::Kimi(kimi) => pieces.push(Piece::Media(kimi.encode(projector, image)?)),
             Vision::Llama4(llama4) => pieces.extend(llama4.encode(projector, image)?),
+            Vision::Granite4(granite) => {
+                pieces.push(Piece::Media(granite.encode(projector, image)?))
+            }
+            Vision::MiniCpm(minicpm) => pieces.extend(minicpm.encode(projector, image)?),
             Vision::Janus(janus) => pieces.push(Piece::Media(janus.encode(projector, image)?)),
             Vision::Paddle(paddle) => pieces.push(Piece::Media(paddle.encode(projector, image)?)),
         }

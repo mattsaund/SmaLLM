@@ -607,6 +607,13 @@ fn gemma_3n_e2b_sees() {
     check_seeing("gemma-3n-E2B-it");
 }
 
+/// Granite Vision 4.1: SigLIP, eight Q-Former streams, and the language
+/// model's deepstack, which adds seven of them before its blocks.
+#[test]
+fn granite_vision_4_1_sees() {
+    check_seeing("granite-vision-4.1-4b");
+}
+
 /// Janus Pro's SigLIP and GELU network on a square of gray.
 #[test]
 fn janus_pro_1b_sees() {
