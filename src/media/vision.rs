@@ -28,6 +28,7 @@ use std::sync::Arc;
 use super::gemm;
 use super::gemma4::Gemma4;
 use super::internvl::InternVl;
+use super::kimi::KimiVision;
 use super::lfm2::Lfm2;
 use super::lfm3vl::Lfm3Vision;
 use super::llava::Llava;
@@ -58,6 +59,7 @@ pub(crate) enum Vision {
     MobileNet(Box<MobileNet>),
     Lfm3(Box<Lfm3Vision>),
     Nemotron(Box<NemotronVision>),
+    Kimi(Box<KimiVision>),
 }
 
 impl Vision {
@@ -80,6 +82,7 @@ impl Vision {
             "gemma3nv" => Ok(Vision::MobileNet(Box::new(MobileNet::bind(projector)?))),
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
+            "kimivl" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -103,6 +106,7 @@ impl Vision {
             Vision::MobileNet(mobilenet) => mobilenet.width(),
             Vision::Lfm3(lfm3) => lfm3.width(),
             Vision::Nemotron(nemotron) => nemotron.width(),
+            Vision::Kimi(kimi) => kimi.width(),
         }
     }
 
@@ -131,6 +135,7 @@ impl Vision {
             Vision::Nemotron(nemotron) => {
                 pieces.push(Piece::Media(nemotron.encode(projector, image)?))
             }
+            Vision::Kimi(kimi) => pieces.push(Piece::Media(kimi.encode(projector, image)?)),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -577,6 +582,58 @@ pub(crate) fn merge_patches(
                     square[at..at + width].copy_from_slice(&x[patch * width..(patch + 1) * width]);
                 }
             }
+        }
+    }
+    out
+}
+
+/// A table of `side` by `side` learned positions, rows of `d`, resized to a
+/// grid of `across` by `down` patches as ggml interpolates them by default:
+/// bilinear, widened when it shrinks (`GGML_SCALE_FLAG_ANTIALIAS`), in
+/// single precision and in its order, so the sums are its own.
+pub(crate) fn resize_positions(
+    table: &[f32],
+    side: usize,
+    d: usize,
+    across: usize,
+    down: usize,
+) -> Vec<f32> {
+    if across == side && down == side {
+        return table[..side * side * d].to_vec();
+    }
+    let triangle = |x: f32| (1.0 - x.abs()).max(0.0);
+    let (scale_x, scale_y) = (across as f32 / side as f32, down as f32 / side as f32);
+    let (support_x, support_y) = ((1.0 / scale_x).max(1.0), (1.0 / scale_y).max(1.0));
+    let (inverse_x, inverse_y) = (1.0 / support_x, 1.0 / support_y);
+    let mut out = vec![0.0f32; across * down * d];
+    let mut sum = vec![0.0f32; d];
+    for (index, row) in out.chunks_mut(d).enumerate() {
+        let (i0, i1) = (index % across, index / across);
+        let y = (i1 as f32 + 0.5) / scale_y;
+        let x = (i0 as f32 + 0.5) / scale_x;
+        let x_min = ((x - support_x + 0.5) as i64).max(0) as usize;
+        let x_max = ((x + support_x + 0.5) as i64).min(side as i64) as usize;
+        let y_min = ((y - support_y + 0.5) as i64).max(0) as usize;
+        let y_max = ((y + support_y + 0.5) as i64).min(side as i64) as usize;
+        sum.fill(0.0);
+        let mut total = 0.0f32;
+        for sy in y_min..y_max {
+            let weight_y = triangle((sy as f32 - y + 0.5) * inverse_y);
+            for sx in x_min..x_max {
+                let weight_x = triangle((sx as f32 - x + 0.5) * inverse_x);
+                let weight = weight_x * weight_y;
+                if weight <= 0.0 {
+                    continue;
+                }
+                let source = &table[(sy * side + sx) * d..(sy * side + sx + 1) * d];
+                for (sum, value) in sum.iter_mut().zip(source) {
+                    *sum += value * weight;
+                }
+                total += weight;
+            }
+        }
+        for (out, sum) in row.iter_mut().zip(&sum) {
+            *out = if total > 0.0 { sum / total } else { *sum };
         }
     }
     out

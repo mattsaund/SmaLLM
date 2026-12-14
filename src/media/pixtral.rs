@@ -199,7 +199,7 @@ impl Pixtral {
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);
         let d = self.vit.width;
-        let rope = rope_angles(across, down, d / self.vit.heads);
+        let rope = two_axis_angles(across, down, d / self.vit.heads, ROPE_BASE, false);
         let pass = Pass {
             rope: Some(&rope),
             rope_pairs: true,
@@ -276,17 +276,29 @@ impl Pixtral {
     }
 }
 
-/// The angles of each patch's rope, as ggml computes them in single
-/// precision: the first half of a head's pairs turn by the patch's line and
-/// the second by its column, at the frequencies between the first half's.
-fn rope_angles(across: usize, down: usize, head_dim: usize) -> Vec<f32> {
+/// The angles of each patch's rope in two halves, pairs next to each other,
+/// as ggml's `build_rope_2d` computes them in single precision. Pixtral's
+/// first half turns by the patch's line and the second by its column, at the
+/// frequencies between the first half's. Kimi-VL's (`kimi`) first half
+/// turns by the column and the second by the line, at the same frequencies.
+pub(crate) fn two_axis_angles(
+    across: usize,
+    down: usize,
+    head_dim: usize,
+    base: f32,
+    kimi: bool,
+) -> Vec<f32> {
     let pairs = head_dim / 4;
-    let step = ROPE_BASE.powf(-2.0 / (head_dim / 2) as f32);
-    let odd = ROPE_BASE.powf(-2.0 / head_dim as f32);
+    let step = base.powf(-2.0 / (head_dim / 2) as f32);
+    let odd = base.powf(-2.0 / head_dim as f32);
     let mut out = Vec::with_capacity(across * down * head_dim);
     for index in 0..across * down {
         let (line, column) = ((index / across) as f32, (index % across) as f32);
-        for (position, scale) in [(line, 1.0f32), (column, odd)] {
+        let halves = match kimi {
+            true => [(column, 1.0f32), (line, 1.0f32)],
+            false => [(line, 1.0f32), (column, odd)],
+        };
+        for (position, scale) in halves {
             let mut theta = position;
             for _ in 0..pairs {
                 let angle = scale * theta;

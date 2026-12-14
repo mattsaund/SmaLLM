@@ -26,6 +26,7 @@
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
 //! | `nemotron.rs`  | Nemotron's, a ViT with registers.                    |
+//! | `kimi.rs`      | Kimi-VL's MoonViT, with a 2D rope.                   |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
 //! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
@@ -40,6 +41,7 @@ mod gemm;
 mod gemma4;
 mod gemma4a;
 mod internvl;
+mod kimi;
 mod lfm2;
 mod lfm3a;
 mod lfm3vl;
