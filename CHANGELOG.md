@@ -23,6 +23,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   guesses of guessing ahead, take 22 to 56 percent less time per weight in
   them on x86 and 25 to 53 percent less on a Cortex-A76. Rows of floats do
   this in prompts too: RWKV-7 reads prompts 5 to 10 percent faster.
+- Latent attention (DeepSeek, Kimi, MiniCPM3) takes rows past 256 in blocks,
+  each with a softmax of its own, merged in order, so that threads share a
+  generated token's rows instead of each reading all of them: MiniCPM3 4B
+  generates 6 percent faster at 4,096 tokens on 4 threads. Results are the
+  same in any batch and on any number of threads.
 - Mamba 1 (Mamba, Jamba, Falcon Mamba) reads prompts about 20 percent faster
   on x86: its scan's exponentials run on AVX2's eight lanes, where they ran
   on plain x86-64's four.

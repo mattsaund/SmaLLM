@@ -277,7 +277,14 @@ impl Pass<'_, '_> {
             sinks: w.sinks.as_deref(),
             sources: &[(source, seen)],
         };
-        attend_rows(&self.engine, self.parts, &query, &a.slots, attended);
+        attend_rows(
+            &self.engine,
+            self.parts,
+            &query,
+            &a.slots,
+            &mut a.partials,
+            attended,
+        );
         self.lap(Phase::Attention);
 
         // Each head's value is its attended latent through the value half of

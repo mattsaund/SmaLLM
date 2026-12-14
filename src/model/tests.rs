@@ -3206,6 +3206,10 @@ fn a_long_context_crosses_cache_chunks() {
         let error = relative_error(&got, &expected);
         assert!(error < 5e-4, "{arch}: error {error}");
         assert_eq!(logits(&model, &tokens, 2, 7), got, "{arch}");
+        // One token at a time on more threads than tokens: threads take the
+        // blocks of a long row of latent attention apart, and the result
+        // has to be the same to the bit.
+        assert_eq!(logits(&model, &tokens, 4, 1), got, "{arch} one by one");
     }
 }
 

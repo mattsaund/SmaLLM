@@ -361,9 +361,11 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       10 on four, and 10 percent on the A733's two A76 cores (318 to 349 tokens per second). A matrix multiply that
       keeps its sums in registers made them 8 to 11 percent faster on x86, but adds in another order, which would let
       a token's results depend on its batch.
-- [ ] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
-      attention takes 29 percent of generation time at 3,000 tokens. Splitting by position, with partial softmaxes
-      merged at the end, would fix it.
+- [x] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
+      attention takes 29 percent of generation time at 3,000 tokens. Rows past 256 are taken in blocks of 256 now,
+      each with a softmax of its own, merged in order, and threads share a generated token's blocks: MiniCPM3 4B
+      generates 3 percent faster at 2,048 tokens and 6 at 4,096 (i7-14700K, 4 threads). A token's result is the
+      same to the bit in any batch and on any number of threads.
 - [x] Mamba 1's scan on x86, whose exponentials ran on plain x86-64's four lanes. The step is a kernel now, built for
       AVX2: the scan and convolution went from 594 to 425 microseconds per prompt token of Mamba 370M, and prompts
       are about 20 percent faster (i7-14700K, 4 threads).

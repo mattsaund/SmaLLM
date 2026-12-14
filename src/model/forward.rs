@@ -382,6 +382,9 @@ struct AttentionScratch {
     values: ValueScratch,
     /// Attention scores and a scaled query, one pair per thread slot.
     slots: Slots,
+    /// What the blocks of a long row of shared attention give each head,
+    /// when threads take them apart (`forward/rows.rs`). Empty until then.
+    partials: Vec<f32>,
     /// For models with an indexer, which chooses what is attended to.
     index: IndexerScratch,
 }
@@ -633,6 +636,7 @@ impl Scratch {
                         .map(|_| UnsafeCell::new((Vec::new(), Vec::new())))
                         .collect(),
                 ),
+                partials: Vec::new(),
                 index: IndexerScratch::new(c.indexer_for(n_ctx)),
             },
             conv: conv_scratch,

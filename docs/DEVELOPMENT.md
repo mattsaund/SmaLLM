@@ -537,10 +537,12 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
 - **Row kernels for four vectors** exist for Q4_K and Q6_K. The other formats
   unpack a row once per vector when several requests run together.
 - **32-bit ARM and RISC-V** run portable code only.
-- **Long contexts with latent attention** (DeepSeek). Each unit of work
-  reads a layer's whole latent cache, eight times over during generation.
-  Splitting long contexts by position, with partial softmaxes merged at the
-  end, would fix it.
+- **Long contexts with latent attention** (DeepSeek). A token that sees
+  more than 256 rows takes them in blocks of 256, each with a softmax of its
+  own, merged in order, and threads share the blocks of a generated token
+  (`forward/rows.rs`). MiniCPM3 4B generates 3 percent faster at 2,048
+  tokens and 6 at 4,096 on 4 threads. Still to measure on 8 threads, where
+  each unit read the whole cache before.
 - **RWKV's low-rank maps** take about 13 percent of single-threaded prompt
   time, because their rows are short floats that the engine's float route
   handles one dot product at a time.
