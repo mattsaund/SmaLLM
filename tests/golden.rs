@@ -557,6 +557,12 @@ fn internvl3_1b_sees() {
     check_seeing("InternVL3-1B-Instruct");
 }
 
+/// MobileNetV5, a convolutional network with attention in its last stages.
+#[test]
+fn gemma_3n_e2b_sees() {
+    check_seeing("gemma-3n-E2B-it");
+}
+
 /// LLaVA's graph with CLIP's class row and MobileVLM V2's projector.
 #[test]
 fn mobilevlm_v2_1_7b_sees() {

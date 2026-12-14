@@ -23,6 +23,7 @@
 //! | `internvl.rs`  | InternVL's, on tiles and the whole image.            |
 //! | `pixtral.rs`   | Pixtral's and LightOnOCR's, with a 2D rope.          |
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
+//! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
 //! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
@@ -36,6 +37,7 @@ mod gemma4a;
 mod internvl;
 mod lfm2;
 mod llava;
+mod mobilenet;
 mod pixtral;
 mod projector;
 mod qwen;

@@ -26,6 +26,8 @@ The leads in speed, memory and size have to hold. These come first:
       LightOnOCR: a 2D rope by line and column, and `[IMG_BREAK]` after each line.
 - [x] LLaVA's graph: CLIP or SigLIP, LLaVA 1.6's tiles, Granite Vision's layers side by side, and the projectors of
       LLaVA, Yi-VL, MobileVLM V2 and GLM-Edge.
+- [x] Gemma 3n's encoder of images: MobileNetV5, with edge and inverted residual blocks, multi-query attention and
+      the fusion of two stages.
 - [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, MobileVLM V1's, Inkling 2's and the
       rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.

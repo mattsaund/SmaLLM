@@ -44,6 +44,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **Gemma 3n sees.** Its encoder is MobileNetV5, a convolutional network:
+  a stem, edge and inverted residual blocks with depthwise convolutions,
+  multi-query attention in the last two stages, and the third and fourth
+  stages joined and pooled to 256 rows. Its rows agree with llama.cpp's to
+  0.99999, the logits after them to 0.9999, and it encodes a photo in 4.7
+  seconds where llama.cpp takes 7.7 on the same four cores.
 - **Gemma 4 hears.** Its encoder of sounds is a Conformer: a spectrogram of
   magnitudes on HTK's mel scale, two convolutions that make a row of four
   frames, and blocks of half networks, attention to the 11 rows before each
