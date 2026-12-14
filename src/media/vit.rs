@@ -119,6 +119,11 @@ const DOWN: usize = 6;
 pub(crate) struct Vit {
     pub width: usize,
     pub heads: usize,
+    /// The width of a head, the width over the heads unless the file says
+    /// (Kimi K3.1's heads are wider), and the heads of keys and values,
+    /// fewer than those of queries in some files (EXAONE 4.5).
+    pub head_dim: usize,
+    pub kv_heads: usize,
     pub eps: f32,
     pub blocks: Vec<Block>,
     /// The norms before the first block and after the last, where there
@@ -188,10 +193,29 @@ impl Vit {
         eps: f32,
         activation: Activation,
     ) -> Result<Vit> {
-        if heads == 0 || width % heads != 0 {
-            return Err(Error::format("the encoder's heads do not divide its width"));
-        }
         let file = projector.gguf();
+        let kind = match prefix {
+            "a" => "audio",
+            _ => "vision",
+        };
+        let head_dim = match file.get_usize(&format!("clip.{kind}.attention.head_dim")) {
+            Some(dim) if dim > 0 => dim,
+            _ if heads == 0 || width % heads != 0 => {
+                return Err(Error::format("the encoder's heads do not divide its width"));
+            }
+            _ => width / heads,
+        };
+        let kv_heads = file
+            .get_usize(&format!("clip.{kind}.attention.head_count_kv"))
+            .filter(|&count| count > 0)
+            .unwrap_or(heads);
+        if heads == 0 || heads % kv_heads != 0 {
+            return Err(Error::format(
+                "the heads of keys do not divide those of queries",
+            ));
+        }
+        // The widths of the queries, and of the keys and the values.
+        let (inner, kv_inner) = (heads * head_dim, kv_heads * head_dim);
         let mut blocks = Vec::with_capacity(layers);
         for index in 0..layers {
             let name = |part: &str| format!("{prefix}.blk.{index}.{part}");
@@ -206,17 +230,17 @@ impl Vit {
             };
             let (q, k, v) = match file.tensor(&name("attn_qkv.weight")) {
                 Some(_) => {
-                    let qkv = projector.linear(&name("attn_qkv"), 3 * width, width)?;
+                    let qkv = projector.linear(&name("attn_qkv"), inner + 2 * kv_inner, width)?;
                     (
-                        qkv.part(0, width),
-                        qkv.part(width, width),
-                        qkv.part(2 * width, width),
+                        qkv.part(0, inner),
+                        qkv.part(inner, kv_inner),
+                        qkv.part(inner + kv_inner, kv_inner),
                     )
                 }
                 None => (
-                    projector.linear(&name("attn_q"), width, width)?,
-                    projector.linear(&name("attn_k"), width, width)?,
-                    projector.linear(&name("attn_v"), width, width)?,
+                    projector.linear(&name("attn_q"), inner, width)?,
+                    projector.linear(&name("attn_k"), kv_inner, width)?,
+                    projector.linear(&name("attn_v"), kv_inner, width)?,
                 ),
             };
             // Some files name the two maps of the network the wrong way
@@ -268,7 +292,7 @@ impl Vit {
                 q,
                 k,
                 v,
-                out: projector.linear(&name("attn_out"), width, width)?,
+                out: projector.linear(&name("attn_out"), width, inner)?,
                 up: projector.linear(&up_name, n_ff, width)?,
                 gate,
                 down: projector.linear(&down_name, width, n_ff)?,
@@ -284,6 +308,8 @@ impl Vit {
         Ok(Vit {
             width,
             heads,
+            head_dim,
+            kv_heads,
             eps,
             blocks,
             pre_norm: optional_norm("pre_ln")?,
@@ -307,12 +333,24 @@ impl Vit {
     ) -> Result<()> {
         let d = self.width;
         let n = x.len() / d;
+        let head_dim = self.head_dim;
+        let (inner, kv_inner) = (self.heads * head_dim, self.kv_heads * head_dim);
         let mut h = vec![0.0f32; x.len()];
-        let (mut q, mut k, mut v) = (vec![0.0; x.len()], vec![0.0; x.len()], vec![0.0; x.len()]);
-        let mut attended = vec![0.0f32; x.len()];
+        let (mut q, mut k, mut v) = (
+            vec![0.0; n * inner],
+            vec![0.0; n * kv_inner],
+            vec![0.0; n * kv_inner],
+        );
+        let mut attended = vec![0.0f32; n * inner];
+        // Keys and values repeated for each query head that shares them,
+        // where there are fewer of them.
+        let grouped = self.kv_heads < self.heads;
+        let (mut wide_k, mut wide_v) = match grouped {
+            true => (vec![0.0f32; n * inner], vec![0.0f32; n * inner]),
+            false => (Vec::new(), Vec::new()),
+        };
         // The window of blocks that see the whole image.
         let whole_image = 0..n;
-        let head_dim = d / self.heads;
         let scale = self.score_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
         if let Some(norm) = &self.pre_norm {
             let input = x.to_vec();
@@ -363,11 +401,20 @@ impl Vit {
                 Some((windows, whole)) if !whole[index] => windows,
                 _ => all,
             };
+            let (keys, values) = match grouped {
+                true => {
+                    let group = self.heads / self.kv_heads;
+                    widen(&k, &mut wide_k, head_dim, self.kv_heads, group);
+                    widen(&v, &mut wide_v, head_dim, self.kv_heads, group);
+                    (&wide_k[..], &wide_v[..])
+                }
+                false => (&k[..], &v[..]),
+            };
             attend(
                 projector,
                 &q,
-                &k,
-                &v,
+                keys,
+                values,
                 self.heads,
                 windows,
                 scale,
@@ -376,7 +423,7 @@ impl Vit {
             clamped(
                 projector,
                 &attended,
-                d,
+                inner,
                 &block.out,
                 extras.clamps[OUT],
                 &mut h,
@@ -887,4 +934,18 @@ pub(crate) fn matrix_of(projector: &Projector, name: &str, rows: usize) -> Resul
         rows,
         bias: None,
     })
+}
+
+/// Rows of `kv_heads` heads of `head_dim` in `rows`, each head repeated
+/// `group` times into `out`, for the query heads that share it.
+fn widen(rows: &[f32], out: &mut [f32], head_dim: usize, kv_heads: usize, group: usize) {
+    let width = kv_heads * head_dim;
+    for (row, wide) in rows.chunks(width).zip(out.chunks_mut(width * group)) {
+        for (head, values) in row.chunks(head_dim).enumerate() {
+            for copy in 0..group {
+                let at = (head * group + copy) * head_dim;
+                wide[at..at + head_dim].copy_from_slice(values);
+            }
+        }
+    }
 }

@@ -56,6 +56,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] D1-Omni's encoders: LFM2-VL's tiles without their names and the FastConformer with a residual network.
 - [x] Janus Pro's encoder: SigLIP on a square of gray and a GELU network.
 - [x] Kimi K2.5's encoder: Kimi-VL's with its own sizing, bicubic positions and an exact GELU.
+- [x] Kimi K3.1's: Kimi K2.5's with RMS norms, wider heads, bilinear positions and a normed projector.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in

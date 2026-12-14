@@ -59,6 +59,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Kimi K3.1 sees.** Its encoder is Kimi K2.5's with RMS norms, heads of
+  128 on rows of 1,024, its positions resized with ggml's plain bilinear
+  filter, and a projector with an RMS norm after it, with the image's size
+  in the text before its rows. The encoders' blocks can have heads of a
+  width of their own and fewer heads of keys and values now. Its rows agree
+  with llama.cpp's to 0.99996, and SmaLLM makes them in 2.3 and 11.3
+  seconds where llama.cpp takes 3.4 and 15.3 on eight cores.
 - **MiniCPM-V sees,** from 2.5 to 4.5, and MiniCPM-o 2.6. An image is read
   as MiniCPM-V's own processor reads it: whole, and in slices where it
   covers more than one slice of 448 pixels, with the image's number and

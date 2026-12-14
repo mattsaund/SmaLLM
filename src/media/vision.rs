@@ -91,7 +91,9 @@ impl Vision {
             "gemma3nv" => Ok(Vision::MobileNet(Box::new(MobileNet::bind(projector)?))),
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
-            "kimivl" | "kimik25" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
+            "kimivl" | "kimik25" | "kimik31" => {
+                Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?)))
+            }
             "llama4" => Ok(Vision::Llama4(Box::new(Llama4::bind(projector)?))),
             "granite4_vision" => Ok(Vision::Granite4(Box::new(Granite4Vision::bind(projector)?))),
             "resampler" => Ok(Vision::MiniCpm(Box::new(MiniCpmV::bind(projector)?))),
@@ -156,7 +158,7 @@ impl Vision {
             Vision::Nemotron(nemotron) => {
                 pieces.push(Piece::Media(nemotron.encode(projector, image)?))
             }
-            Vision::Kimi(kimi) => pieces.push(Piece::Media(kimi.encode(projector, image)?)),
+            Vision::Kimi(kimi) => pieces.extend(kimi.encode(projector, image)?),
             Vision::Llama4(llama4) => pieces.extend(llama4.encode(projector, image)?),
             Vision::Granite4(granite) => {
                 pieces.push(Piece::Media(granite.encode(projector, image)?))
@@ -738,6 +740,53 @@ pub(crate) fn resize_positions(
         }
         for (out, sum) in row.iter_mut().zip(&sum) {
             *out = if total > 0.0 { sum / total } else { *sum };
+        }
+    }
+    out
+}
+
+/// The learned positions, a table of `side` by `side`, resized to `across`
+/// by `down` as ggml's plain bilinear filter resizes: the four nearest
+/// places, half a place in from the edges, with no smoothing when it
+/// shrinks. Kimi K3.1 resizes its table so.
+pub(crate) fn bilinear_positions(
+    table: &[f32],
+    side: usize,
+    d: usize,
+    across: usize,
+    down: usize,
+) -> Vec<f32> {
+    if across == side && down == side {
+        return table[..side * side * d].to_vec();
+    }
+    // The two places and the weight of the second, for each place of an
+    // axis of `count`, in single precision as ggml computes them.
+    let taps = |count: usize| -> Vec<(usize, usize, f32)> {
+        let scale = count as f32 / side as f32;
+        (0..count)
+            .map(|i| {
+                let x = (i as f32 + 0.5) / scale - 0.5;
+                let first = x.floor() as i64;
+                let last = side as i64 - 1;
+                let (x0, x1) = (first.clamp(0, last), (first + 1).clamp(0, last));
+                let dx = (x - x0 as f32).clamp(0.0, 1.0);
+                (x0 as usize, x1 as usize, dx)
+            })
+            .collect()
+    };
+    let (lines, columns) = (taps(down), taps(across));
+    let mut out = vec![0.0f32; across * down * d];
+    for (index, row) in out.chunks_mut(d).enumerate() {
+        // ggml's first axis is the line here, and its second the column.
+        let (h0, h1, dh) = lines[index / across];
+        let (w0, w1, dw) = columns[index % across];
+        let at = |line: usize, column: usize| &table[(line * side + column) * d..][..d];
+        let (a, b, c, e) = (at(h0, w0), at(h1, w0), at(h0, w1), at(h1, w1));
+        for (i, out) in row.iter_mut().enumerate() {
+            *out = a[i] * (1.0 - dh) * (1.0 - dw)
+                + b[i] * dh * (1.0 - dw)
+                + c[i] * (1.0 - dh) * dw
+                + e[i] * dh * dw;
         }
     }
     out

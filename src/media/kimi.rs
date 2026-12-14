@@ -12,6 +12,12 @@
 //! by side, each row of them normalized, and a GELU network makes the
 //! language model's rows, between `<|media_start|>` and `<|media_end|>`.
 //!
+//! Kimi K3.1's (`kimik31`) is Kimi K2.5's with RMS norms, heads wider than
+//! the rows' width over their number, the table resized with ggml's plain
+//! bilinear filter, and a projector of two maps with an exact GELU between
+//! them and an RMS norm after, without biases. Its rows follow the text
+//! `image WxH<|media_content|>` with the image's own size.
+//!
 //! Kimi K2.5's (`kimik25`) is the same encoder with three changes, as
 //! llama.cpp runs it. The image is shrunk only to fit its limits and padded
 //! with black at the right and bottom to whole squares. The table of
@@ -23,10 +29,11 @@ use std::sync::Arc;
 use super::pixtral::two_axis_angles;
 use super::resize::{self, Filter};
 use super::vision::{
-    Common, PatchEmbedding, bicubic_positions, media_id, merge_patches, read_row, resize_positions,
+    Common, PatchEmbedding, bicubic_positions, bilinear_positions, media_id, merge_patches,
+    read_row, resize_positions,
 };
 use super::vit::{self, Activation, Pass, Vit};
-use super::{Kind, Projector};
+use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::model::{Layout, Linear, Media, Norm};
@@ -48,8 +55,11 @@ pub(crate) struct KimiVision {
     down: Linear,
     min_pixels: usize,
     max_pixels: usize,
-    /// Kimi K2.5's encoder rather than Kimi-VL's.
+    /// Kimi K2.5's encoder rather than Kimi-VL's, or Kimi K3.1's, whose
+    /// projector has an RMS norm after it (`post_norm`) and none before.
     k25: bool,
+    k31: bool,
+    post_norm: Option<Vec<f32>>,
 }
 
 /// Kimi K2.5 keeps at most 512 patches a side.
@@ -68,7 +78,7 @@ impl KimiVision {
             _ if file.get_bool("clip.use_silu") == Some(true) => Activation::Silu,
             _ => Activation::GeluQuick,
         };
-        let vit = Vit::bind(
+        let mut vit = Vit::bind(
             projector,
             settings.layers,
             width,
@@ -77,7 +87,9 @@ impl KimiVision {
             settings.eps,
             activation,
         )?;
-        if (width / settings.heads) % 4 != 0 {
+        let k31 = settings.projector == "kimik31";
+        vit.rms = k31;
+        if vit.head_dim % 4 != 0 {
             return Err(Error::format("a head is not two halves of pairs"));
         }
         let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
@@ -109,7 +121,8 @@ impl KimiVision {
         let hidden = rows("mm.1.weight")?;
         let output = rows("mm.2.weight")?;
         let area = common.patch_size * common.patch_size * merge * merge;
-        let k25 = settings.projector == "kimik25";
+        // Kimi K3.1 reads images as Kimi K2.5 does.
+        let k25 = settings.projector == "kimik25" || k31;
         // Kimi K2.5's limits are in the file, or 2 to 4,096 merged squares.
         let (min_pixels, max_pixels) = match (
             k25,
@@ -120,9 +133,21 @@ impl KimiVision {
             (true, _, _) => (2 * area, 4096 * area),
             (false, _, _) => (8 * area, 1024 * area),
         };
+        let (norm, post_norm) = match k31 {
+            true => (
+                Norm {
+                    gain: Vec::new(),
+                    bias: Vec::new(),
+                },
+                Some(projector.vector("mm.post_norm.weight", output)?),
+            ),
+            false => (projector.norm("mm.input_norm", width)?, None),
+        };
         Ok(KimiVision {
             k25,
-            norm: projector.norm("mm.input_norm", width)?,
+            k31,
+            post_norm,
+            norm,
             up: projector.linear("mm.1", hidden, merged)?,
             down: projector.linear("mm.2", output, hidden)?,
             min_pixels,
@@ -186,8 +211,24 @@ impl KimiVision {
         canvas
     }
 
+    /// The pieces of an image: its rows, after the text that gives its size
+    /// for Kimi K3.1.
+    pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
+        let mut pieces = Vec::with_capacity(2);
+        if self.k31 {
+            let size = format!(
+                "image {}x{}<|media_content|>",
+                image.width(),
+                image.height()
+            );
+            pieces.push(Piece::Markup(size));
+        }
+        pieces.push(Piece::Media(self.rows(projector, image)?));
+        Ok(pieces)
+    }
+
     /// The rows of an image.
-    pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
+    fn rows(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let patch = self.common.patch_size;
         let resized = self.prepare(image);
         let (width, height) = (resized.width(), resized.height());
@@ -195,12 +236,13 @@ impl KimiVision {
         let mut x = self.patches.apply(projector, &planes, width, height);
         let d = self.vit.width;
         let (across, down) = (width / patch, height / patch);
-        let positions = match self.k25 {
-            true => bicubic_positions(&self.positions, self.side, d, across, down),
-            false => resize_positions(&self.positions, self.side, d, across, down),
+        let positions = match (self.k31, self.k25) {
+            (true, _) => bilinear_positions(&self.positions, self.side, d, across, down),
+            (false, true) => bicubic_positions(&self.positions, self.side, d, across, down),
+            (false, false) => resize_positions(&self.positions, self.side, d, across, down),
         };
         vit::add(&mut x, &positions);
-        let rope = two_axis_angles(across, down, d / self.vit.heads, ROPE_BASE, true);
+        let rope = two_axis_angles(across, down, self.vit.head_dim, ROPE_BASE, true);
         let pass = Pass {
             rope: Some(&rope),
             rope_pairs: true,
@@ -208,9 +250,12 @@ impl KimiVision {
         };
         self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
         let mut merged = merge_patches(&x, d, across, down, self.merge);
-        // Each patch's row of the squares normalized on its own.
-        let input = merged.clone();
-        vit::layer_norm_rows(projector, &input, &self.norm, 1e-5, &mut merged);
+        // Each patch's row of the squares normalized on its own, but for
+        // Kimi K3.1's, which has its norm after the projector.
+        if !self.k31 {
+            let input = merged.clone();
+            vit::layer_norm_rows(projector, &input, &self.norm, 1e-5, &mut merged);
+        }
         let cols = d * self.merge * self.merge;
         let count = merged.len() / cols;
         let hidden = self.up.rows;
@@ -227,6 +272,11 @@ impl KimiVision {
         }
         let mut rows = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
+        if let Some(gains) = &self.post_norm {
+            for row in rows.chunks_mut(gains.len()) {
+                vit::rms_norm(row, gains, 1e-5);
+            }
+        }
         let layout = Layout::Grid {
             width: across.div_ceil(self.merge),
             height: down.div_ceil(self.merge),
