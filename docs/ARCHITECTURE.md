@@ -956,10 +956,12 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    through a GELU network and puts `[IMG_BREAK]` after each line. Mistral
    Small 3.1, Ministral 3 and LightOnOCR merge squares of 2 by 2 patches
    first (`media/pixtral.rs`). LLaVA's family maps every patch through a
-   GELU network. As llama.cpp runs CLIP, the class row goes after the
-   patches and takes the last position, and the rows from the second on
-   are kept. MobileVLM V2 averages squares of 2 by 2 rows and adds a
-   depthwise convolution of them (`media/llava.rs`).
+   GELU network. CLIP's class row goes first, at the first position, as
+   CLIP was trained, all the blocks of the file run, and the patches' rows
+   are kept. llama.cpp puts the class row after the patches and runs one
+   block fewer than the file has, and SmaLLM does not follow it there.
+   MobileVLM V2 averages squares of 2 by 2 rows and adds a depthwise
+   convolution of them (`media/llava.rs`).
 
 Matrices of floats meet the thousands of patches of an image as a matrix
 multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16

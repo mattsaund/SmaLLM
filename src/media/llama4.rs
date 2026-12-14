@@ -3,17 +3,19 @@
 //! An image larger than a tile of 336 pixels is cut into tiles: resized to
 //! fit the best grid of up to 3 by 3 tiles with its shape kept, padded with
 //! black, and cut. The whole image, stretched to one tile, comes after the
-//! tiles, and llama.cpp writes no text between them. Each tile's patches go
-//! through a ViT with the class row last, learned positions, layer norms
-//! before and after the blocks, and a 2D rope: the first half of each head
-//! turns by the patch's column and the second by its line, both counted
-//! from one, and the class row's by nothing. Squares of 2 by 2 patches are
-//! put side by side, and two GELU maps and a projection make the language
-//! model's rows.
+//! tiles. Between them goes the text of Llama 4's processor: a separator
+//! between the tiles of a line, another after each line, and `<|image|>`
+//! before the whole image. Each tile's patches go through a ViT with the
+//! class row last, learned positions, layer norms before and after the
+//! blocks, and a 2D rope: the first half of each head turns by the patch's
+//! column and the second by its line, both counted from one, and the class
+//! row's by nothing. Squares of 2 by 2 patches are put side by side, line
+//! by line, and two GELU maps and a projection make the language model's
+//! rows.
 //!
-//! llama.cpp leaves out the last turn of the pixel shuffle that Llama 4's
-//! own code has, so its rows read the squares down each column, one column
-//! after another. SmaLLM gives the rows in its order.
+//! llama.cpp leaves out the separators and the last turn of Llama 4's pixel
+//! shuffle, so its rows read the squares down each column. SmaLLM reads the
+//! image as the model learned it.
 
 use std::sync::Arc;
 
@@ -131,6 +133,7 @@ impl Llama4 {
         let size = self.common.image_size;
         let id = media_id(projector, image);
         let mut pieces = Vec::new();
+        let markup = |text: &str| Piece::Markup(text.to_string());
         if image.width() > size || image.height() > size {
             let (width, height) =
                 resize::best_resolution(image.width(), image.height(), &self.resolutions);
@@ -141,9 +144,14 @@ impl Llama4 {
                     let part = resize::crop(&refined, x * size, y * size, size, size);
                     let index = 1 + y * across + x;
                     pieces.push(Piece::Media(self.tile(projector, &part, id, index)?));
+                    if x + 1 < across {
+                        pieces.push(markup("<|tile_x_separator|>"));
+                    }
                 }
+                pieces.push(markup("<|tile_y_separator|>"));
             }
         }
+        pieces.push(markup("<|image|>"));
         let overview = resize::resize(image, size, size, Filter::Bicubic);
         pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));
         Ok(pieces)
@@ -173,15 +181,15 @@ impl Llama4 {
         };
         self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
         x.truncate(patches * d);
-        // Squares of patches side by side, the squares down each column
-        // and the columns one after another, as llama.cpp orders them.
+        // Squares of patches side by side, line by line, as Llama 4's pixel
+        // shuffle orders them.
         let m = self.merge;
         let half = side / m;
         let cols = d * m * m;
         let mut merged = vec![0.0f32; patches * d];
-        for column in 0..half {
-            for line in 0..half {
-                let out = &mut merged[(column * half + line) * cols..][..cols];
+        for line in 0..half {
+            for column in 0..half {
+                let out = &mut merged[(line * half + column) * cols..][..cols];
                 for dy in 0..m {
                     for dx in 0..m {
                         let patch = (line * m + dy) * side + column * m + dx;

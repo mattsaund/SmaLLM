@@ -9,13 +9,16 @@
 //! each tile of it, and read the whole image stretched to a square after
 //! them, with nothing between.
 //!
-//! A CLIP or SigLIP encoder makes a row of each patch. As llama.cpp runs it,
-//! CLIP's class row goes after the patches, each row takes the learned
-//! position of its place, and the rows from the second on are kept, the
-//! class row last. That is not how CLIP was trained, which puts the class
-//! row first, but it is what llama.cpp's answers come from. The blocks run
-//! up to the second to last, or to the deepest of the layers that Granite
-//! Vision puts side by side.
+//! A CLIP or SigLIP encoder makes a row of each patch. CLIP's class row goes
+//! first, as CLIP was trained, each row takes the learned position of its
+//! place, and the patches' rows are kept. llama.cpp puts the class row after
+//! the patches instead, so its patches take their neighbors' positions and
+//! it keeps the class row in place of the first patch. SmaLLM reads the
+//! image as the model learned it. The blocks run up to the deepest of the
+//! layers that Granite Vision puts side by side, or all of those of CLIP's
+//! files, from which llama.cpp's converter left out CLIP's last layer (the
+//! layer LLaVA reads is its second to last). llama.cpp runs one block fewer
+//! there, and so reads the layer before.
 //!
 //! The projector maps each row into the language model's embeddings: a GELU
 //! network (LLaVA), the same with layer norms (Yi-VL), or MobileVLM V2's,
@@ -139,10 +142,15 @@ impl Llava {
         };
         layers.sort_unstable();
         layers.dedup();
-        // The blocks that run: all but the last, or up to the deepest layer,
-        // or all of them for GLM-Edge.
+        // The blocks that run: up to the deepest layer the file names, or
+        // all of them for GLM-Edge, or all but the last. llama.cpp's
+        // converter already left CLIP's last layer out of the files of
+        // LLaVA's family with a class row, so their blocks are the layers
+        // LLaVA reads (its second to last) and all of them run. llama.cpp
+        // runs one fewer there, as if the file held the whole encoder.
         let glm = settings.projector == "adapter";
-        let all_but_last = settings.layers - usize::from(!glm);
+        let whole = glm || file.tensor("v.class_embd").is_some();
+        let all_but_last = settings.layers - usize::from(!whole);
         let depth = layers.last().copied().unwrap_or(all_but_last);
         if depth == 0 {
             return Err(Error::format("the encoder runs no blocks"));
@@ -368,8 +376,12 @@ impl Llava {
         let mut x = self.patches.apply(projector, &planes, size, size);
         let d = self.vit.width;
         let patches = x.len() / d;
+        // CLIP's class row before the patches, at the first position.
         if let Some(class) = &self.class {
-            x.extend_from_slice(class);
+            let mut rows = Vec::with_capacity(x.len() + d);
+            rows.extend_from_slice(class);
+            rows.extend_from_slice(&x);
+            x = rows;
         }
         for (row, position) in x.chunks_mut(d).zip(self.positions.chunks(d)) {
             vit::add(row, position);
@@ -414,7 +426,7 @@ impl Llava {
                 (joined, cols)
             }
         };
-        // The rows from the second on where there is a class row.
+        // The patches' rows, after the class row where there is one.
         let first = usize::from(self.class.is_some());
         let x = &x[first * cols..(first + patches) * cols];
         let side = size / self.common.patch_size;

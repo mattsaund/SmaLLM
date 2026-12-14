@@ -15,6 +15,7 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `standard.patch` | Two of llama.cpp's encoders as the models were trained: CLIP's class row and depth, and Llama 4's pixel shuffle. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -197,6 +198,34 @@ The first prints the prompt and the greedy tokens as the `context` and
 `greedy` lines of a golden file, and writes the wave of their codes. The
 second writes the wave of the codes in a file, without the quiet start.
 `tests/golden/speech` holds both for one text, and 48 of its codes.
+
+## Where llama.cpp departs from the models
+
+`standard.patch` changes two of llama.cpp's encoders where they differ from
+how the models were trained, and SmaLLM's encoders of those models are
+compared with a build that has it. In the LLaVA graph, CLIP's class row goes
+first, at the first position, as CLIP has it. llama.cpp puts it after the
+patches, so each patch takes its neighbor's learned position and the class
+row takes the place of the first patch. And all the blocks of such a file
+run: llama.cpp's converter already left out CLIP's last layer, and llama.cpp
+runs one block fewer still, which reads the layer before the one LLaVA was
+trained on (LLaVA, BakLLaVA, Yi-VL and MobileVLM). Llama 4's pixel shuffle
+gets the last turn that llama.cpp leaves out, so the squares of patches go
+line by line. Build it beside the release's
+libraries and point the harness at it:
+
+```sh
+cd llama.cpp && patch -p1 < ../SmaLLM/tools/reference/standard.patch
+cmake -S . -B build-standard -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON \
+    -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-standard --config Release -j --target mtmd ggml-cpu
+export LD_LIBRARY_PATH=build-standard/bin
+export REF_CPU_BACKEND=build-standard/bin/libggml-cpu.so
+```
+
+The separators that Llama 4's processor writes between tiles are not in the
+patch, as they change no rows. llama.cpp writes none, and SmaLLM writes
+them.
 
 ## Compare images and sounds
 

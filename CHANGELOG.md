@@ -84,11 +84,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   pixels with the whole image after them, and each tile goes through a ViT
   with the class row last and a 2D rope, then a pixel shuffle and three
   maps. llama.cpp leaves out the last turn of Llama 4's pixel shuffle, so
-  its rows read the squares of patches down each column. SmaLLM gives them
-  in the same order. They agree with llama.cpp's to 0.99998 on one tile and
-  0.9997 on five, about as close as llama.cpp's own rows with and without
-  flash attention agree (0.9999), and SmaLLM makes them in 13.0 seconds
-  where llama.cpp takes 19.2 on four cores.
+  its rows read the squares of patches down each column, and the separators
+  that Llama 4's processor writes between tiles. SmaLLM keeps both, as the
+  model learned them. Its rows agree with those of llama.cpp with the
+  shuffle fixed to 0.99998 on one tile and 0.9997 on five, about as close
+  as llama.cpp's own rows with and without flash attention agree (0.9999),
+  and SmaLLM makes them in 13.0 seconds where llama.cpp takes 19.2 on four
+  cores.
 - **GLM-4.1V to GLM-4.6V see.** Their encoder is built as Qwen's, with
   RMS norms and gated SiLU networks, a norm of the patches before learned
   positions resized with a bicubic filter, the image padded to keep its
@@ -174,11 +176,20 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   moondream2, Granite Vision and GLM-Edge.** One encoder follows llama.cpp's
   LLaVA graph: CLIP or SigLIP, LLaVA 1.6's tiles of the resolution that
   keeps most of an image, Granite Vision's four layers side by side, and the
-  projectors of LLaVA, Yi-VL, MobileVLM V2 and GLM-Edge. MobileVLM V2's logits agree
-  with llama.cpp's to 0.999999, and the rows of the others to 0.9995 and
-  better, Yi-VL's to 0.99 as llama.cpp's agree with themselves. LLaVA 1.5's
-  and Yi-VL's older files, which have no projector type and which llama.cpp
-  no longer loads, are read as `mlp`.
+  projectors of LLaVA, Yi-VL, MobileVLM V2 and GLM-Edge. CLIP is read as it
+  was trained where llama.cpp departs from it. Its class row goes first, at
+  the first position, where llama.cpp puts it after the patches, so that
+  each patch takes its neighbor's position and the class row takes the
+  place of the first patch. And all the blocks of CLIP's files run, since
+  llama.cpp's converter already left out CLIP's last layer, where llama.cpp
+  runs one fewer and so reads the layer before the one LLaVA learned on.
+  MobileVLM V2's rows of the photo move to 0.81 from llama.cpp's. Against
+  llama.cpp with both fixed (`tools/reference/standard.patch`), the rows
+  agree to 0.9999 and better (Yi-VL's to 0.99, as llama.cpp's agree with
+  themselves), LLaVA 1.5's and 1.6's agree with exact math in double
+  precision to 1.000000, and MobileVLM V2 answers about the photo as that
+  build does. LLaVA 1.5's and Yi-VL's older files, which have no projector
+  type and which llama.cpp no longer loads, are read as `mlp`.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.
