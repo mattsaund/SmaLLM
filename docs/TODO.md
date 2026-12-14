@@ -33,8 +33,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Kimi-VL's MoonViT: resized learned positions and a 2D rope by column and line.
 - [x] PaddleOCR-VL's encoder: SigLIP with resized positions and a 2D rope, for its M-RoPE model.
 - [x] dots.ocr's encoder: 42 blocks with RMS norms and a 2D rope, a stretched image, an exact GELU.
-- [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, MobileVLM V1's, Inkling 2's and the
-      rest.
+- [x] MobileVLM's first projector (`ldp`): two blocks of MobileNet with squeeze and excitation.
+- [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.

@@ -1,6 +1,7 @@
-//! The encoders that llama.cpp's LLaVA graph runs (`mlp`, `mlp_norm`,
+//! The encoders that llama.cpp's LLaVA graph runs (`mlp`, `mlp_norm`, `ldp`,
 //! `ldpv2`, `adapter`): LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, moondream2,
-//! MobileVLM V2, Granite Vision, GLM-Edge and others built the same way.
+//! MobileVLM and MobileVLM V2, Granite Vision, GLM-Edge and others built the
+//! same way.
 //!
 //! The image is padded to a square with LLaVA's gray and resized to the
 //! encoder's size. Files that list resolutions (LLaVA 1.6, Granite Vision)
@@ -58,6 +59,29 @@ enum Projection {
     },
     /// GLM-Edge's adapter, boxed for its size.
     GlmEdge(Box<Adapter>),
+    /// MobileVLM's (`ldp`): a GELU network, then two blocks of MobileNet,
+    /// the second of stride two, boxed for their size.
+    Ldp(Box<Ldp>),
+}
+
+/// MobileVLM's projector after its GELU network.
+struct Ldp {
+    up: Linear,
+    down: Linear,
+    blocks: [MobileBlock; 2],
+}
+
+/// A block of MobileNet over the grid of rows: a depthwise convolution of
+/// 3 by 3, a layer norm of each place's channels, hardswish, a squeeze and
+/// excitation of the channels, a map of 1 by 1 and a layer norm.
+struct MobileBlock {
+    /// Nine weights a channel, line by line.
+    depthwise: Vec<f32>,
+    first_norm: Norm,
+    squeeze: Linear,
+    excite: Linear,
+    map: Linear,
+    second_norm: Norm,
 }
 
 /// GLM-Edge's adapter: a convolution of 2 by 2 and stride 2, a map, a
@@ -180,6 +204,35 @@ impl Llava {
                     bias: projector.vector("mm.model.peg.0.bias", output)?,
                 }
             }
+            "ldp" => {
+                let hidden = hidden_of("mm.model.mlp.1.weight")?;
+                let output = hidden_of("mm.model.mlp.3.weight")?;
+                let block = |index: usize| -> Result<MobileBlock> {
+                    let name = |part: &str| format!("mm.model.mb_block.{index}.block.{part}");
+                    let kernels = vit::matrix_of(projector, &name("0.0.weight"), output)?;
+                    if kernels.matrix.cols != 9 {
+                        return Err(Error::format("MobileVLM's convolution is not 3 by 3"));
+                    }
+                    let mut depthwise = vec![0.0f32; output * 9];
+                    for (index, row) in depthwise.chunks_mut(9).enumerate() {
+                        read_row(file.mapping(), &kernels.matrix, index, row);
+                    }
+                    let squeezed = hidden_of(&name("1.fc1.weight"))?;
+                    Ok(MobileBlock {
+                        depthwise,
+                        first_norm: projector.norm(&name("0.1"), output)?,
+                        squeeze: projector.linear(&name("1.fc1"), squeezed, output)?,
+                        excite: projector.linear(&name("1.fc2"), output, squeezed)?,
+                        map: vit::matrix_of(projector, &name("2.0.weight"), output)?,
+                        second_norm: projector.norm(&name("2.1"), output)?,
+                    })
+                };
+                Projection::Ldp(Box::new(Ldp {
+                    up: projector.linear("mm.model.mlp.1", hidden, features)?,
+                    down: projector.linear("mm.model.mlp.3", output, hidden)?,
+                    blocks: [block(1)?, block(2)?],
+                }))
+            }
             "adapter" => {
                 let output = hidden_of("adapter.conv.weight")
                     .ok()
@@ -270,6 +323,7 @@ impl Llava {
             Projection::Mlp { down, .. }
             | Projection::MlpNorm { down, .. }
             | Projection::Ldpv2 { down, .. } => down.rows,
+            Projection::Ldp(ldp) => ldp.down.rows,
             Projection::GlmEdge(adapter) => adapter.down.rows,
         }
     }
@@ -457,6 +511,25 @@ impl Llava {
                 }
                 (out, grid(half))
             }
+            Projection::Ldp(ldp) => {
+                let mut hidden = vec![0.0f32; n * ldp.up.rows];
+                vit::multiply(projector, x, cols, &mut [(&ldp.up, &mut hidden)]);
+                gelu(&mut hidden, ldp.up.rows);
+                let c = ldp.down.rows;
+                let mut mapped = vec![0.0f32; n * c];
+                vit::multiply(
+                    projector,
+                    &hidden,
+                    ldp.up.rows,
+                    &mut [(&ldp.down, &mut mapped)],
+                );
+                let eps = self.vit.eps;
+                let (first, _) = mobile_block(projector, &ldp.blocks[0], &mapped, side, 1, eps);
+                let mut x = first;
+                vit::add(&mut x, &mapped);
+                let (out, out_side) = mobile_block(projector, &ldp.blocks[1], &x, side, 2, eps);
+                (out, grid(out_side))
+            }
             Projection::GlmEdge(adapter) => {
                 let Adapter {
                     conv,
@@ -510,6 +583,80 @@ impl Llava {
             }
         }
     }
+}
+
+/// A block of MobileNet over a square grid of `side` places, `stride`
+/// apart: the rows of the grid out, and its side.
+fn mobile_block(
+    projector: &Projector,
+    block: &MobileBlock,
+    x: &[f32],
+    side: usize,
+    stride: usize,
+    eps: f32,
+) -> (Vec<f32>, usize) {
+    let c = block.map.rows;
+    let out_side = (side - 1) / stride + 1;
+    let places = out_side * out_side;
+    // The depthwise convolution of 3 by 3, zeros past the edges.
+    let mut y = vec![0.0f32; places * c];
+    for oy in 0..out_side {
+        for ox in 0..out_side {
+            let out = &mut y[(oy * out_side + ox) * c..][..c];
+            for ky in 0..3 {
+                let iy = (oy * stride + ky).wrapping_sub(1);
+                if iy >= side {
+                    continue;
+                }
+                for kx in 0..3 {
+                    let ix = (ox * stride + kx).wrapping_sub(1);
+                    if ix >= side {
+                        continue;
+                    }
+                    let input = &x[(iy * side + ix) * c..][..c];
+                    let tap = ky * 3 + kx;
+                    for (channel, (out, value)) in out.iter_mut().zip(input).enumerate() {
+                        *out += block.depthwise[channel * 9 + tap] * value;
+                    }
+                }
+            }
+        }
+    }
+    let hard_sigmoid = |x: f32| ((x + 3.0) / 6.0).clamp(0.0, 1.0);
+    let mut normed = vec![0.0f32; y.len()];
+    vit::layer_norm_rows(projector, &y, &block.first_norm, eps, &mut normed);
+    normed
+        .iter_mut()
+        .for_each(|value| *value *= hard_sigmoid(*value));
+    // The squeeze and excitation: the channels' averages through a ReLU
+    // network scale the channels.
+    let mut mean = vec![0.0f32; c];
+    for place in normed.chunks(c) {
+        vit::add(&mut mean, place);
+    }
+    mean.iter_mut().for_each(|value| *value /= places as f32);
+    let mut squeezed = vec![0.0f32; block.squeeze.rows];
+    vit::multiply(projector, &mean, c, &mut [(&block.squeeze, &mut squeezed)]);
+    squeezed
+        .iter_mut()
+        .for_each(|value| *value = value.max(0.0));
+    let mut scale = vec![0.0f32; c];
+    vit::multiply(
+        projector,
+        &squeezed,
+        block.squeeze.rows,
+        &mut [(&block.excite, &mut scale)],
+    );
+    for place in normed.chunks_mut(c) {
+        for (value, scale) in place.iter_mut().zip(&scale) {
+            *value *= hard_sigmoid(*scale);
+        }
+    }
+    let mut mapped = vec![0.0f32; places * c];
+    vit::multiply(projector, &normed, c, &mut [(&block.map, &mut mapped)]);
+    let mut out = vec![0.0f32; mapped.len()];
+    vit::layer_norm_rows(projector, &mapped, &block.second_norm, eps, &mut out);
+    (out, out_side)
 }
 
 /// The layout of a square of `side` rows a side.

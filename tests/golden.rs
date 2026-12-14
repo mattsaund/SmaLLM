@@ -606,6 +606,12 @@ fn janus_pro_1b_sees() {
     check_seeing("Janus-Pro-1B");
 }
 
+/// LLaVA's graph with MobileVLM's first projector: blocks of MobileNet.
+#[test]
+fn mobilevlm_1_7b_sees() {
+    check_seeing("MobileVLM-1.7B");
+}
+
 /// LLaVA's graph with CLIP's class row and MobileVLM V2's projector.
 #[test]
 fn mobilevlm_v2_1_7b_sees() {

@@ -90,7 +90,7 @@ impl Vision {
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
             }
-            "mlp" | "mlp_norm" | "ldpv2" | "adapter" => {
+            "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
             other => Err(Error::unsupported(format!(

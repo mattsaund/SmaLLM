@@ -59,6 +59,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **MobileVLM sees,** the first one as well as V2. Its projector after the
+  GELU network is two blocks of MobileNet: a depthwise convolution, a norm,
+  hardswish, a squeeze and excitation of the channels and a map, the second
+  at stride two. Its rows agree with llama.cpp's to 0.99995 and better, and
+  MobileVLM 1.7B answers about the photo as llama.cpp does.
 - **Janus Pro sees.** SigLIP reads the image padded to a square of gray,
   and a GELU network maps its rows. They agree with llama.cpp's to 0.998,
   as close as llama.cpp's rows with and without flash attention agree with
