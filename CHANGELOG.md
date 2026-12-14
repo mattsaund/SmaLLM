@@ -52,6 +52,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   logits agree with llama.cpp's to 0.9996 and better. A few rows of these
   deep encoders differ more, as llama.cpp's own rows with and without flash
   attention differ: those rows are sensitive to rounding.
+- **The LLaVA family sees: LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM V2,
+  moondream2 and Granite Vision.** One encoder follows llama.cpp's LLaVA
+  graph: CLIP or SigLIP, LLaVA 1.6's tiles of the resolution that keeps
+  most of an image, Granite Vision's four layers side by side, and the
+  projectors of LLaVA, Yi-VL and MobileVLM V2. MobileVLM V2's logits agree
+  with llama.cpp's to 0.999999, and the rows of the others to 0.9995 and
+  better, Yi-VL's to 0.99 as llama.cpp's agree with themselves. LLaVA 1.5's
+  and Yi-VL's older files, which have no projector type and which llama.cpp
+  no longer loads, are read as `mlp`.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.

@@ -178,9 +178,10 @@ GPT-J, which it names but cannot run:
 - Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
   encoder in llama.cpp's `mmproj` files, and Qwen3-ASR through its own.
 - Seeing: Gemma 3, Gemma 4, SmolVLM, Qwen2-VL, Qwen2.5-VL, Qwen3-VL,
-  Qwen2.5-Omni, LFM2-VL, InternVL, Pixtral, Mistral Small 3.1, Ministral 3
-  and LightOnOCR, through their encoders in llama.cpp's `mmproj` files, with
-  images read from PNG and JPEG files without a library.
+  Qwen2.5-Omni, LFM2-VL, InternVL, Pixtral, Mistral Small 3.1, Ministral 3,
+  LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM V2, moondream2
+  and Granite Vision, through their encoders in llama.cpp's `mmproj` files,
+  with images read from PNG and JPEG files without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.

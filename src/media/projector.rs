@@ -61,7 +61,8 @@ pub struct Settings {
     /// The epsilon of its norms.
     pub eps: f32,
     /// The width of what the projector puts out: the language model's
-    /// embeddings.
+    /// embeddings. Zero where the file does not say, and the encoder takes
+    /// it from its last map.
     pub output: usize,
 }
 
@@ -277,13 +278,17 @@ impl Projector {
 }
 
 /// Reads the settings of the encoder of `kind`. The projector's name is
-/// `clip.projector_type`, or the kind's own in a file with both.
+/// `clip.projector_type`, or the kind's own in a file with both. Files of
+/// LLaVA's projector made before the name was written have none, and are
+/// read as `mlp`, as llama.cpp read them then.
 fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
     let prefix = kind.prefix();
     let key = |name: &str| format!("clip.{prefix}.{name}");
+    let llava = kind == Kind::Image && file.get_bool("clip.has_llava_projector") == Some(true);
     let projector = file
         .get_str("clip.projector_type")
         .or_else(|| file.get_str(&key("projector_type")))
+        .or(llava.then_some("mlp"))
         .ok_or_else(|| Error::format(format!("the {} encoder has no projector", kind.name())))?;
     let number = |name: &str| {
         let key = key(name);
@@ -302,7 +307,12 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
         eps: eps
             .filter(|eps| eps.is_finite() && *eps >= 0.0)
             .unwrap_or(1e-6),
-        output: number("projection_dim")?,
+        // Zero where the file leaves it to the projector's last map, as
+        // Granite Vision's does.
+        output: file
+            .get_usize(&key("projection_dim"))
+            .filter(|&value| value <= 1 << 20)
+            .unwrap_or(0),
     })
 }
 

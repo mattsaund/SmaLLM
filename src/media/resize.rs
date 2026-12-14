@@ -207,6 +207,30 @@ fn limited(
     (w_bar, h_bar)
 }
 
+/// Of `candidates`, sizes in pixels, the one that an image of `width` by
+/// `height` fitted into keeps the most of, and then wastes the least of, as
+/// llama.cpp's `select_best_resolution` picks it in single precision. The
+/// first candidate where there are none better.
+pub(crate) fn best_resolution(
+    width: usize,
+    height: usize,
+    candidates: &[(usize, usize)],
+) -> (usize, usize) {
+    let mut best = candidates.first().copied().unwrap_or((width, height));
+    let (mut most_kept, mut least_wasted) = (0, usize::MAX);
+    for &(cw, ch) in candidates {
+        let scale = (cw as f32 / width as f32).min(ch as f32 / height as f32);
+        let tw = (width as f32 * scale) as usize;
+        let th = (height as f32 * scale) as usize;
+        let kept = (tw * th).min(width * height);
+        let wasted = (cw * ch).saturating_sub(kept);
+        if kept > most_kept || (kept == most_kept && wasted < least_wasted) {
+            (best, most_kept, least_wasted) = ((cw, ch), kept, wasted);
+        }
+    }
+    best
+}
+
 /// `image` resized to `width` by `height` with `filter`: across, then down.
 pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
     resize_with(image, width, height, filter, false)

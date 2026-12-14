@@ -16,7 +16,6 @@ use super::{Projector, gemm};
 use crate::error::{Error, Result};
 use crate::kernels::{GEMM_COLS, GEMM_ROWS};
 use crate::model::{Linear, Norm};
-use crate::tensor::TensorType;
 
 /// Rows multiplied together. A batch of an image has thousands, which
 /// would not stay in a cache.
@@ -847,7 +846,8 @@ fn attend(
 }
 
 /// A matrix of the file whose stored shape is not the one the multiply
-/// reads: a convolution's kernel, `rows` of everything else.
+/// reads: a convolution's kernel, `rows` of everything else. A quantized
+/// one must have rows of whole blocks, as Yi-VL's positions have.
 pub(crate) fn matrix_of(projector: &Projector, name: &str, rows: usize) -> Result<Linear> {
     let file = projector.gguf();
     let tensor = file
@@ -860,7 +860,7 @@ pub(crate) fn matrix_of(projector: &Projector, name: &str, rows: usize) -> Resul
         ))
     })?;
     let elements = tensor.n_elements();
-    if rows == 0 || elements % rows != 0 || !matches!(ty, TensorType::F32 | TensorType::F16) {
+    if rows == 0 || elements % rows != 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}",
             tensor.dims

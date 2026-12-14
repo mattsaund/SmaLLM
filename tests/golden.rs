@@ -551,6 +551,12 @@ fn internvl3_1b_sees() {
     check_seeing("InternVL3-1B-Instruct");
 }
 
+/// LLaVA's graph with CLIP's class row and MobileVLM V2's projector.
+#[test]
+fn mobilevlm_v2_1_7b_sees() {
+    check_seeing("MobileVLM_V2-1.7B");
+}
+
 /// Pixtral's encoder, with Mistral Small 3.1's merge of patches, under an
 /// OCR model that reads the text of `text.png`.
 #[test]

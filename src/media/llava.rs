@@ -1,0 +1,417 @@
+//! The encoders that llama.cpp's LLaVA graph runs (`mlp`, `mlp_norm`,
+//! `ldpv2`): LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, moondream2, MobileVLM V2,
+//! Granite Vision and others built the same way.
+//!
+//! The image is padded to a square with LLaVA's gray and resized to the
+//! encoder's size. Files that list resolutions (LLaVA 1.6, Granite Vision)
+//! fit an image larger than that into the one that keeps most of it, read
+//! each tile of it, and read the whole image stretched to a square after
+//! them, with nothing between.
+//!
+//! A CLIP or SigLIP encoder makes a row of each patch. As llama.cpp runs it,
+//! CLIP's class row goes after the patches, each row takes the learned
+//! position of its place, and the rows from the second on are kept, the
+//! class row last. That is not how CLIP was trained, which puts the class
+//! row first, but it is what llama.cpp's answers come from. The blocks run
+//! up to the second to last, or to the deepest of the layers that Granite
+//! Vision puts side by side.
+//!
+//! The projector maps each row into the language model's embeddings: a GELU
+//! network (LLaVA), the same with layer norms (Yi-VL), or MobileVLM V2's,
+//! which then averages squares of 2 by 2 rows and adds a depthwise
+//! convolution of 3 by 3 of them.
+
+use std::sync::Arc;
+
+use super::resize::{self, Filter};
+use super::vision::{Common, PatchEmbedding, media_id, read_row};
+use super::vit::{self, Activation, Pass, Vit};
+use super::{Kind, Piece, Projector};
+use crate::error::{Error, Result};
+use crate::image::Image;
+use crate::model::{Layout, Linear, Media, Norm, hash_bytes};
+
+/// The gray an image is padded with, LLaVA's mean color.
+const GRAY: [u8; 3] = [122, 116, 104];
+
+/// The projectors after the encoder.
+enum Projection {
+    /// `mm.0`, GELU, `mm.2`.
+    Mlp { up: Linear, down: Linear },
+    /// `mm.0`, a layer norm, GELU, `mm.3` and a layer norm (Yi-VL).
+    MlpNorm {
+        up: Linear,
+        first: Norm,
+        down: Linear,
+        second: Norm,
+    },
+    /// MobileVLM V2's: `mlp.0`, GELU, `mlp.2`, squares of 2 by 2 rows
+    /// averaged, and a depthwise convolution of 3 by 3 of those added to
+    /// them. The kernels are nine floats a channel, line by line.
+    Ldpv2 {
+        up: Linear,
+        down: Linear,
+        kernels: Vec<f32>,
+        bias: Vec<f32>,
+    },
+}
+
+/// An encoder of the LLaVA graph.
+pub(crate) struct Llava {
+    common: Common,
+    patches: PatchEmbedding,
+    /// CLIP's class row, where the encoder has one.
+    class: Option<Vec<f32>>,
+    /// A learned position for each row.
+    positions: Vec<f32>,
+    /// The blocks that run, and the norm after them where there is one.
+    vit: Vit,
+    /// The norm before the blocks, where there is one.
+    pre_norm: Option<Norm>,
+    /// The layers put side by side, by the number of blocks before each,
+    /// lowest first. Empty where only the last is read.
+    layers: Vec<usize>,
+    projection: Projection,
+    /// The sizes an image larger than the encoder's is fitted to, where the
+    /// file lists them.
+    resolutions: Vec<(usize, usize)>,
+}
+
+impl Llava {
+    pub fn bind(projector: &Projector) -> Result<Llava> {
+        let settings = projector
+            .settings(Kind::Image)
+            .expect("checked by the caller");
+        let common = Common::read(projector)?;
+        let file = projector.gguf();
+        let width = settings.width;
+        let mut layers: Vec<usize> = match file.get_array("clip.vision.feature_layer") {
+            Some(array) => (0..array.len())
+                .filter_map(|index| array.number(index))
+                .filter(|&layer| layer >= 0.0 && layer <= settings.layers as f64)
+                .map(|layer| layer as usize)
+                .collect(),
+            None => Vec::new(),
+        };
+        layers.sort_unstable();
+        layers.dedup();
+        // The blocks that run: all but the last, or up to the deepest layer.
+        let depth = layers.last().copied().unwrap_or(settings.layers - 1);
+        if depth == 0 {
+            return Err(Error::format("the encoder runs no blocks"));
+        }
+        let activation = match () {
+            _ if file.get_bool("clip.use_gelu") == Some(true) => Activation::Gelu,
+            _ if file.get_bool("clip.use_silu") == Some(true) => Activation::Silu,
+            _ => Activation::GeluQuick,
+        };
+        let mut vit = Vit::bind(
+            projector,
+            depth,
+            width,
+            settings.n_ff,
+            settings.heads,
+            settings.eps,
+            activation,
+        )?;
+        let pre_norm = vit.pre_norm.take();
+        let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
+        let class = match file.tensor("v.class_embd") {
+            Some(_) => Some(projector.vector("v.class_embd", width)?),
+            None => None,
+        };
+        let side = common.image_size / common.patch_size;
+        let rows = side * side + usize::from(class.is_some());
+        let table = file
+            .tensor("v.position_embd.weight")
+            .map(|tensor| tensor.n_elements() / width.max(1))
+            .filter(|&count| count >= rows)
+            .ok_or_else(|| Error::format("the positions are missing or too few"))?;
+        let matrix = vit::matrix_of(projector, "v.position_embd.weight", table)?.matrix;
+        let mut positions = vec![0.0f32; rows * width];
+        for (index, row) in positions.chunks_mut(width).enumerate() {
+            read_row(file.mapping(), &matrix, index, row);
+        }
+        let features = width * layers.len().max(1);
+        let hidden_of = |name: &str| -> Result<usize> {
+            file.tensor(name)
+                .map(|tensor| tensor.rows())
+                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
+        };
+        let projection = match settings.projector.as_str() {
+            "ldpv2" => {
+                let hidden = hidden_of("mm.model.mlp.0.weight")?;
+                let output = hidden_of("mm.model.mlp.2.weight")?;
+                let kernels = vit::matrix_of(projector, "mm.model.peg.0.weight", output)?;
+                if kernels.matrix.cols != 9 {
+                    return Err(Error::format("MobileVLM's convolution is not 3 by 3"));
+                }
+                let mut flat = vec![0.0f32; output * 9];
+                for (index, row) in flat.chunks_mut(9).enumerate() {
+                    read_row(file.mapping(), &kernels.matrix, index, row);
+                }
+                Projection::Ldpv2 {
+                    up: projector.linear("mm.model.mlp.0", hidden, features)?,
+                    down: projector.linear("mm.model.mlp.2", output, hidden)?,
+                    kernels: flat,
+                    bias: projector.vector("mm.model.peg.0.bias", output)?,
+                }
+            }
+            // llama.cpp reads `mlp` files with the normed maps as `mlp_norm`.
+            "mlp" | "mlp_norm" if file.tensor("mm.3.weight").is_some() => {
+                let hidden = hidden_of("mm.0.weight")?;
+                let output = hidden_of("mm.3.weight")?;
+                Projection::MlpNorm {
+                    up: projector.linear("mm.0", hidden, features)?,
+                    first: projector.norm("mm.1", hidden)?,
+                    down: projector.linear("mm.3", output, hidden)?,
+                    second: projector.norm("mm.4", output)?,
+                }
+            }
+            "mlp" => {
+                let hidden = hidden_of("mm.0.weight")?;
+                let output = hidden_of("mm.2.weight")?;
+                Projection::Mlp {
+                    up: projector.linear("mm.0", hidden, features)?,
+                    down: projector.linear("mm.2", output, hidden)?,
+                }
+            }
+            other => {
+                return Err(Error::unsupported(format!(
+                    "the '{other}' projector of the LLaVA graph"
+                )));
+            }
+        };
+        let resolutions = match file.get_array("clip.vision.image_grid_pinpoints") {
+            Some(array) => {
+                let numbers: Vec<usize> = (0..array.len())
+                    .filter_map(|index| array.number(index))
+                    .map(|number| number.max(0.0) as usize)
+                    .collect();
+                let size = common.image_size;
+                let pairs: Vec<(usize, usize)> = numbers
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0], pair[1]))
+                    .collect();
+                if pairs
+                    .iter()
+                    .any(|&(w, h)| w == 0 || h == 0 || w % size != 0 || h % size != 0)
+                {
+                    return Err(Error::format("a listed resolution is not whole tiles"));
+                }
+                pairs
+            }
+            None => Vec::new(),
+        };
+        Ok(Llava {
+            common,
+            patches,
+            class,
+            positions,
+            vit,
+            pre_norm,
+            layers,
+            projection,
+            resolutions,
+        })
+    }
+
+    /// The width of the rows it makes.
+    pub fn width(&self) -> usize {
+        match &self.projection {
+            Projection::Mlp { down, .. }
+            | Projection::MlpNorm { down, .. }
+            | Projection::Ldpv2 { down, .. } => down.rows,
+        }
+    }
+
+    /// The pieces of an image: one, or its tiles and then the whole image.
+    pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
+        let size = self.common.image_size;
+        let id = media_id(projector, image);
+        if self.resolutions.is_empty() {
+            let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, GRAY);
+            return Ok(vec![Piece::Media(self.tile(projector, &square, id, 0)?)]);
+        }
+        let mut pieces = Vec::new();
+        if image.width() > size || image.height() > size {
+            let (width, height) =
+                resize::best_resolution(image.width(), image.height(), &self.resolutions);
+            let refined = resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]);
+            let across = width / size;
+            for y in 0..height / size {
+                for x in 0..across {
+                    let part = resize::crop(&refined, x * size, y * size, size, size);
+                    let index = 1 + y * across + x;
+                    pieces.push(Piece::Media(self.tile(projector, &part, id, index)?));
+                }
+            }
+        }
+        let overview = resize::resize(image, size, size, Filter::Bicubic);
+        pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));
+        Ok(pieces)
+    }
+
+    /// The rows of one square of the encoder's size, after the projector.
+    fn tile(
+        &self,
+        projector: &Projector,
+        image: &Image,
+        id: u64,
+        index: usize,
+    ) -> Result<Arc<Media>> {
+        let size = self.common.image_size;
+        let planes = resize::normalize(image, self.common.mean, self.common.std);
+        let mut x = self.patches.apply(projector, &planes, size, size);
+        let d = self.vit.width;
+        let patches = x.len() / d;
+        if let Some(class) = &self.class {
+            x.extend_from_slice(class);
+        }
+        for (row, position) in x.chunks_mut(d).zip(self.positions.chunks(d)) {
+            vit::add(row, position);
+        }
+        if let Some(norm) = &self.pre_norm {
+            let input = x.clone();
+            vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut x);
+        }
+        // The layers put side by side: the input of each block named, and
+        // the output of the last block that runs.
+        let depth = self.vit.blocks.len();
+        let mut stack: Vec<Vec<f32>> = Vec::new();
+        if self.layers.first() == Some(&0) {
+            stack.push(x.clone());
+        }
+        let taps: Vec<usize> = self
+            .layers
+            .iter()
+            .filter(|&&layer| layer > 0 && layer < depth)
+            .map(|&layer| layer - 1)
+            .collect();
+        let pass = Pass {
+            taps: &taps,
+            ..Pass::default()
+        };
+        self.vit.run(projector, &mut x, &pass, |_, rows| {
+            stack.push(rows.to_vec());
+            Ok(())
+        })?;
+        let (x, cols) = match self.layers.is_empty() {
+            true => (x, d),
+            false => {
+                stack.push(x);
+                let cols = d * stack.len();
+                let rows = stack[0].len() / d;
+                let mut joined = Vec::with_capacity(rows * cols);
+                for row in 0..rows {
+                    for layer in &stack {
+                        joined.extend_from_slice(&layer[row * d..(row + 1) * d]);
+                    }
+                }
+                (joined, cols)
+            }
+        };
+        // The rows from the second on where there is a class row.
+        let first = usize::from(self.class.is_some());
+        let x = &x[first * cols..(first + patches) * cols];
+        let side = size / self.common.patch_size;
+        let (rows, grid) = self.project(projector, x, cols, side);
+        let layout = Layout::Grid {
+            width: grid,
+            height: grid,
+        };
+        let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
+        Ok(Arc::new(Media::new(rows, self.width(), layout, id)?))
+    }
+
+    /// The projector over `x`, rows of `cols` of a square of `side` patches a
+    /// side: the rows, and the side of the square they make.
+    fn project(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        cols: usize,
+        side: usize,
+    ) -> (Vec<f32>, usize) {
+        let n = x.len() / cols;
+        let gelu = |rows: &mut [f32], width: usize| {
+            let ones = vec![1.0f32; width];
+            for row in rows.chunks_mut(width) {
+                projector.kernels().gelu_mul(row, &ones);
+            }
+        };
+        match &self.projection {
+            Projection::Mlp { up, down } => {
+                let mut hidden = vec![0.0f32; n * up.rows];
+                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
+                gelu(&mut hidden, up.rows);
+                let mut out = vec![0.0f32; n * down.rows];
+                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
+                (out, side)
+            }
+            Projection::MlpNorm {
+                up,
+                first,
+                down,
+                second,
+            } => {
+                let eps = self.vit.eps;
+                let mut hidden = vec![0.0f32; n * up.rows];
+                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
+                let input = hidden.clone();
+                vit::layer_norm_rows(projector, &input, first, eps, &mut hidden);
+                gelu(&mut hidden, up.rows);
+                let mut out = vec![0.0f32; n * down.rows];
+                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
+                let input = out.clone();
+                vit::layer_norm_rows(projector, &input, second, eps, &mut out);
+                (out, side)
+            }
+            Projection::Ldpv2 {
+                up,
+                down,
+                kernels,
+                bias,
+            } => {
+                let mut hidden = vec![0.0f32; n * up.rows];
+                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
+                gelu(&mut hidden, up.rows);
+                let c = down.rows;
+                let mut mapped = vec![0.0f32; n * c];
+                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut mapped)]);
+                // Squares of 2 by 2 rows averaged.
+                let half = side / 2;
+                let mut pooled = vec![0.0f32; half * half * c];
+                for (index, out) in pooled.chunks_mut(c).enumerate() {
+                    let (px, py) = (index % half, index / half);
+                    for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        let at = ((2 * py + dy) * side + 2 * px + dx) * c;
+                        vit::add(out, &mapped[at..at + c]);
+                    }
+                    out.iter_mut().for_each(|value| *value *= 0.25);
+                }
+                // Each channel's 3 by 3 neighborhood, zeros past the edges,
+                // plus the bias and the average itself.
+                let mut out = vec![0.0f32; pooled.len()];
+                for (index, row) in out.chunks_mut(c).enumerate() {
+                    let (px, py) = ((index % half) as isize, (index / half) as isize);
+                    for (channel, value) in row.iter_mut().enumerate() {
+                        let mut sum = 0.0f32;
+                        for ky in 0..3isize {
+                            for kx in 0..3isize {
+                                let (y, x) = (py + ky - 1, px + kx - 1);
+                                if y < 0 || x < 0 || y >= half as isize || x >= half as isize {
+                                    continue;
+                                }
+                                let at = (y as usize * half + x as usize) * c + channel;
+                                sum += kernels[channel * 9 + (ky * 3 + kx) as usize] * pooled[at];
+                            }
+                        }
+                        *value = sum + bias[channel] + pooled[index * c + channel];
+                    }
+                }
+                (out, half)
+            }
+        }
+    }
+}

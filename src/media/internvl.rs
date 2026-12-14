@@ -151,21 +151,13 @@ impl InternVl {
     /// that wastes least, as llava-1.6's `select_best_resolution` picks it.
     fn best_grid(&self, width: usize, height: usize) -> (usize, usize) {
         let tile = self.common.image_size;
-        let (mut best, mut most_kept, mut least_wasted) = ((1, 1), 0, usize::MAX);
-        for &(a, b) in &self.grids {
-            let (cw, ch) = (a * tile, b * tile);
-            let scale = (cw as f32 / width as f32).min(ch as f32 / height as f32);
-            let (tw, th) = (
-                (width as f32 * scale) as usize,
-                (height as f32 * scale) as usize,
-            );
-            let kept = (tw * th).min(width * height);
-            let wasted = (cw * ch).saturating_sub(kept);
-            if kept > most_kept || (kept == most_kept && wasted < least_wasted) {
-                (best, most_kept, least_wasted) = ((a, b), kept, wasted);
-            }
-        }
-        best
+        let sizes: Vec<(usize, usize)> = self
+            .grids
+            .iter()
+            .map(|&(a, b)| (a * tile, b * tile))
+            .collect();
+        let (w, h) = resize::best_resolution(width, height, &sizes);
+        (w / tile, h / tile)
     }
 
     /// The rows of one tile, after the projection.

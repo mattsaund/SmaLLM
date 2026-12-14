@@ -29,6 +29,7 @@ use super::gemm;
 use super::gemma4::Gemma4;
 use super::internvl::InternVl;
 use super::lfm2::Lfm2;
+use super::llava::Llava;
 use super::pixtral::Pixtral;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
@@ -50,6 +51,7 @@ pub(crate) enum Vision {
     Gemma4(Gemma4),
     InternVl(InternVl),
     Pixtral(Pixtral),
+    Llava(Llava),
 }
 
 impl Vision {
@@ -69,6 +71,7 @@ impl Vision {
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
             "pixtral" | "lightonocr" => Ok(Vision::Pixtral(Pixtral::bind(projector)?)),
+            "mlp" | "mlp_norm" | "ldpv2" => Ok(Vision::Llava(Llava::bind(projector)?)),
             other => Err(Error::unsupported(format!(
                 "images through the projector {other}"
             ))),
@@ -85,6 +88,7 @@ impl Vision {
             Vision::Gemma4(gemma) => gemma.width(),
             Vision::InternVl(internvl) => internvl.width(),
             Vision::Pixtral(pixtral) => pixtral.width(),
+            Vision::Llava(llava) => llava.width(),
         }
     }
 
@@ -105,6 +109,7 @@ impl Vision {
             Vision::Pixtral(pixtral) => {
                 pieces.push(Piece::Media(pixtral.encode(projector, image)?))
             }
+            Vision::Llava(llava) => pieces.extend(llava.encode(projector, image)?),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
