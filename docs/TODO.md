@@ -42,7 +42,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
 - [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.
 - [x] Granite Vision 4.1: SigLIP, eight Q-Former streams, and the deepstack the language model adds them with.
-- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's, Inkling 2's and the rest.
+- [x] MiniCPM-OCR 1.0's: MiniCPM-V's SigLIP and slices with a merger of 2 by 2 patches.
+- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's and 4.7's (their merger inside the encoder),
+      Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.

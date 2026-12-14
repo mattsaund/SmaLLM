@@ -213,7 +213,8 @@ trained on (LLaVA, BakLLaVA, Yi-VL and MobileVLM). Llama 4's pixel shuffle
 gets the last turn that llama.cpp leaves out, so the squares of patches go
 line by line. MiniCPM-V 2.5 to 4.5 slice their images as their processor
 does, with the slicer llama.cpp has for 4.6, the slices' image stretched
-rather than padded, and the image's number before it from 2.6 on. Build it beside the release's
+rather than padded, and the image's number before it from 2.6 on. MiniCPM-V
+4.6 and 4.7 and MiniCPM-OCR stretch their slices' image as well. Build it beside the release's
 libraries and point the harness at it:
 
 ```sh

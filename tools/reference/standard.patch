@@ -62,6 +62,15 @@
                      } break;
                  case PROJECTOR_TYPE_MINICPMV4_6:
                  case PROJECTOR_TYPE_MINICPMV4_7:
+@@ -331,6 +333,8 @@
+                         // MiniCPM-V 4.6/4.7 unified merger projector
+                         // ViT merger 2x2 + final merger 2x2 = 4x spatial merge per dimension
+                         hparams.n_merge = 4;
++                        // the processors stretch the image of the slices to its size
++                        hparams.image_pad_rf = PAD_NONE;
+                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                         GGML_ASSERT(hparams.n_merge == 2 || hparams.n_merge == 4);
+ 
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
 @@ -1096,7 +1096,9 @@

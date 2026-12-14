@@ -646,6 +646,13 @@ fn dots_ocr_reads() {
     check_seeing("dots.ocr");
 }
 
+/// MiniCPM-OCR 1.0: MiniCPM-V's SigLIP and slices, and a merger of 2 by 2
+/// patches, reading the text of `text.png`.
+#[test]
+fn minicpm_ocr_1_0_reads() {
+    check_seeing("MiniCPM-OCR-1.0");
+}
+
 /// PaddleOCR-VL's SigLIP with a 2D rope, under its M-RoPE model, reading
 /// the text of `text.png`.
 #[test]

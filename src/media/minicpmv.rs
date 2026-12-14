@@ -1,5 +1,8 @@
 //! MiniCPM-V's encoder of images with its resampler (`resampler`), as
-//! llama.cpp's `mtmd` runs it: MiniCPM-V 2.5 to 4.5 and MiniCPM-o 2.6.
+//! llama.cpp's `mtmd` runs it: MiniCPM-V 2.5 to 4.5 and MiniCPM-o 2.6, and
+//! MiniCPM-OCR 1.0's (`minicpm_ocr_1_0`), whose pieces go through a merger of
+//! 2 by 2 patches instead (a layer norm and a GELU network), in sides of
+//! whole squares of them.
 //!
 //! An image is read as MiniCPM-V's own processor reads it. One that covers
 //! no more than a slice of 448 by 448 pixels is resized to about that area
@@ -27,7 +30,7 @@
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, read_row};
+use super::vision::{Common, PatchEmbedding, media_id, merge_patches, read_row};
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
@@ -47,7 +50,33 @@ pub(crate) struct MiniCpmV {
     vit: Vit,
     /// The learned positions, `BUCKETS` by `BUCKETS`, in the file.
     positions: Matrix,
-    /// The resampler's queries, already normalized.
+    projection: Projection,
+    /// The sides of the pieces are whole multiples of this: a patch, or a
+    /// square of 2 by 2 of them for MiniCPM-OCR's merger.
+    align: usize,
+    /// MiniCPM-V 2.5's text around the slices rather than 2.6's, which also
+    /// puts the image's number first.
+    old_slices: bool,
+    max_slices: usize,
+}
+
+/// What makes the language model's rows of a piece's patches.
+enum Projection {
+    /// MiniCPM-V 2.5 to 4.5's resampler, boxed for its size.
+    Resampler(Box<Resampler>),
+    /// MiniCPM-OCR's: squares of 2 by 2 patches side by side, a layer norm
+    /// and a GELU network (`mm.input_norm`, `mm.up`, `mm.down`).
+    Merger {
+        norm: Norm,
+        up: Linear,
+        down: Linear,
+    },
+}
+
+/// The resampler: learned queries read the patches in one attention whose
+/// keys carry 2D sine positions, then a norm and a map.
+struct Resampler {
+    /// The queries, already normalized.
     queries: Vec<f32>,
     kv: Linear,
     kv_norm: Norm,
@@ -59,10 +88,6 @@ pub(crate) struct MiniCpmV {
     projection: Linear,
     /// The frequencies of the keys' sine positions, a quarter of a row.
     omega: Vec<f32>,
-    /// MiniCPM-V 2.5's text around the slices rather than 2.6's, which also
-    /// puts the image's number first.
-    old_slices: bool,
-    max_slices: usize,
 }
 
 impl MiniCpmV {
@@ -91,46 +116,48 @@ impl MiniCpmV {
         if positions.matrix.cols != width {
             return Err(Error::format("the positions have another width"));
         }
+        let ocr = settings.projector == "minicpm_ocr_1_0";
         let version = file.get_usize("clip.minicpmv_version").unwrap_or(2);
-        if !matches!(version, 2..=6 | 100_045) {
+        if !ocr && !matches!(version, 2..=6 | 100_045) {
             return Err(Error::unsupported(format!("MiniCPM-V's version {version}")));
         }
-        let output = file
-            .tensor("resampler.proj.weight")
-            .map(|tensor| tensor.rows())
-            .ok_or_else(|| Error::format("missing tensor: resampler.proj.weight"))?;
-        if output % HEAD_DIM != 0 || output % 4 != 0 {
-            return Err(Error::format(
-                "the resampler's heads do not divide its rows",
-            ));
-        }
-        let count = file
-            .tensor("resampler.query")
-            .map(|tensor| tensor.n_elements() / output)
-            .ok_or_else(|| Error::format("missing tensor: resampler.query"))?;
-        let raw = projector.vector("resampler.query", count * output)?;
-        let mut queries = vec![0.0f32; raw.len()];
-        let query_norm = projector.norm("resampler.ln_q", output)?;
-        vit::layer_norm_rows(projector, &raw, &query_norm, settings.eps, &mut queries);
-        // In single precision, as llama.cpp fills them in.
-        let quarter = output / 4;
-        let omega = (0..quarter)
-            .map(|i| 1.0 / 10_000f32.powf(i as f32 / quarter as f32))
-            .collect();
-        let linear = |name: &str, rows: usize, cols: usize| projector.linear(name, rows, cols);
+        let (projection, align) = match ocr {
+            true => {
+                // Only the merger at the end ("4x"): the files of 16x merge
+                // within the encoder as well.
+                let merge = file
+                    .get_usize("clip.vision.projector.scale_factor")
+                    .unwrap_or(4);
+                if merge != 2 {
+                    return Err(Error::unsupported(
+                        "MiniCPM-OCR files that merge within the encoder",
+                    ));
+                }
+                let merged = width * 4;
+                let rows = |name: &str| -> Result<usize> {
+                    file.tensor(name)
+                        .map(|tensor| tensor.rows())
+                        .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
+                };
+                let hidden = rows("mm.up.weight")?;
+                let output = rows("mm.down.weight")?;
+                let projection = Projection::Merger {
+                    norm: projector.norm("mm.input_norm", merged)?,
+                    up: projector.linear("mm.up", hidden, merged)?,
+                    down: projector.linear("mm.down", output, hidden)?,
+                };
+                (projection, common.patch_size * 2)
+            }
+            false => (
+                Projection::Resampler(Box::new(Resampler::bind(projector, width, settings.eps)?)),
+                common.patch_size,
+            ),
+        };
         Ok(MiniCpmV {
-            kv: linear("resampler.kv", output, width)?,
-            kv_norm: projector.norm("resampler.ln_kv", output)?,
-            q: linear("resampler.attn.q", output, output)?,
-            k: linear("resampler.attn.k", output, output)?,
-            v: linear("resampler.attn.v", output, output)?,
-            out: linear("resampler.attn.out", output, output)?,
-            post_norm: projector.norm("resampler.ln_post", output)?,
-            projection: linear("resampler.proj", output, output)?,
             positions: positions.matrix,
-            queries,
-            omega,
-            old_slices: version == 2,
+            projection,
+            align,
+            old_slices: !ocr && version == 2,
             max_slices: file
                 .get_usize("clip.vision.max_slice_nums")
                 .unwrap_or(9)
@@ -143,13 +170,16 @@ impl MiniCpmV {
 
     /// The width of the rows it makes.
     pub fn width(&self) -> usize {
-        self.projection.rows
+        match &self.projection {
+            Projection::Resampler(resampler) => resampler.projection.rows,
+            Projection::Merger { down, .. } => down.rows,
+        }
     }
 
     /// The pieces of an image: the whole of it, then its slices where it
     /// covers more than one, with MiniCPM-V's text around them.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
-        let (size, patch) = (self.common.image_size, self.common.patch_size);
+        let (size, align) = (self.common.image_size, self.align);
         let (width, height) = (image.width(), image.height());
         let id = media_id(projector, image);
         let markup = |text: &str| Piece::Markup(text.to_string());
@@ -159,7 +189,7 @@ impl MiniCpmV {
             pieces.push(Piece::ImageId);
         }
         let (overview_width, overview_height) =
-            best_resize(width as f64, height as f64, size, patch, grid.is_none());
+            best_resize(width as f64, height as f64, size, align, grid.is_none());
         let overview = resize::resize(image, overview_width, overview_height, Filter::Bicubic);
         pieces.push(markup("<image>"));
         pieces.push(Piece::Media(self.piece(projector, &overview, id, 0)?));
@@ -168,7 +198,7 @@ impl MiniCpmV {
             return Ok(pieces);
         };
         let (refined_width, refined_height) =
-            refine_size(width, height, (across, down), size, patch);
+            refine_size(width, height, (across, down), size, align);
         let refined = resize::resize(image, refined_width, refined_height, Filter::Bicubic);
         let (slice_width, slice_height) = (refined_width / across, refined_height / down);
         if self.old_slices {
@@ -231,20 +261,79 @@ impl MiniCpmV {
         }
         self.vit
             .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
-        let rows = self.resample(projector, &x, across);
+        let rows = match &self.projection {
+            Projection::Resampler(resampler) => {
+                resampler.run(projector, &x, d, across, self.vit.eps)
+            }
+            Projection::Merger { norm, up, down } => {
+                let merged = merge_patches(&x, d, across, down_of(x.len() / d, across), 2);
+                let cols = d * 4;
+                let mut normed = vec![0.0f32; merged.len()];
+                vit::layer_norm_rows(projector, &merged, norm, self.vit.eps, &mut normed);
+                let count = merged.len() / cols;
+                let mut hidden = vec![0.0f32; count * up.rows];
+                vit::multiply(projector, &normed, cols, &mut [(up, &mut hidden)]);
+                hidden
+                    .iter_mut()
+                    .for_each(|value| *value = super::whisper::gelu_exact(*value));
+                let mut rows = vec![0.0f32; count * down.rows];
+                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut rows)]);
+                rows
+            }
+        };
         let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
         Ok(Arc::new(Media::new(rows, self.width(), Layout::Line, id)?))
     }
+}
 
-    /// The resampler over the rows of the patches, `across` a line.
-    fn resample(&self, projector: &Projector, x: &[f32], across: usize) -> Vec<f32> {
-        let d = self.vit.width;
+impl Resampler {
+    fn bind(projector: &Projector, width: usize, eps: f32) -> Result<Resampler> {
+        let file = projector.gguf();
+        let output = file
+            .tensor("resampler.proj.weight")
+            .map(|tensor| tensor.rows())
+            .ok_or_else(|| Error::format("missing tensor: resampler.proj.weight"))?;
+        if output % HEAD_DIM != 0 || output % 4 != 0 {
+            return Err(Error::format(
+                "the resampler's heads do not divide its rows",
+            ));
+        }
+        let count = file
+            .tensor("resampler.query")
+            .map(|tensor| tensor.n_elements() / output)
+            .ok_or_else(|| Error::format("missing tensor: resampler.query"))?;
+        let raw = projector.vector("resampler.query", count * output)?;
+        let mut queries = vec![0.0f32; raw.len()];
+        let query_norm = projector.norm("resampler.ln_q", output)?;
+        vit::layer_norm_rows(projector, &raw, &query_norm, eps, &mut queries);
+        // In single precision, as llama.cpp fills them in.
+        let quarter = output / 4;
+        let omega = (0..quarter)
+            .map(|i| 1.0 / 10_000f32.powf(i as f32 / quarter as f32))
+            .collect();
+        let linear = |name: &str, rows: usize, cols: usize| projector.linear(name, rows, cols);
+        Ok(Resampler {
+            queries,
+            kv: linear("resampler.kv", output, width)?,
+            kv_norm: projector.norm("resampler.ln_kv", output)?,
+            q: linear("resampler.attn.q", output, output)?,
+            k: linear("resampler.attn.k", output, output)?,
+            v: linear("resampler.attn.v", output, output)?,
+            out: linear("resampler.attn.out", output, output)?,
+            post_norm: projector.norm("resampler.ln_post", output)?,
+            projection: linear("resampler.proj", output, output)?,
+            omega,
+        })
+    }
+
+    /// The rows of the patches `x`, rows of `d`, `across` a line.
+    fn run(&self, projector: &Projector, x: &[f32], d: usize, across: usize, eps: f32) -> Vec<f32> {
         let n = x.len() / d;
         let out_width = self.projection.rows;
         let mut mapped = vec![0.0f32; n * out_width];
         vit::multiply(projector, x, d, &mut [(&self.kv, &mut mapped)]);
         let mut values = vec![0.0f32; mapped.len()];
-        vit::layer_norm_rows(projector, &mapped, &self.kv_norm, self.vit.eps, &mut values);
+        vit::layer_norm_rows(projector, &mapped, &self.kv_norm, eps, &mut values);
         // The keys' inputs: the values with each patch's sine position, the
         // sines and cosines of its column and then of its line.
         let quarter = self.omega.len();
@@ -303,7 +392,7 @@ impl MiniCpmV {
             &mut [(&self.out, &mut outs)],
         );
         let mut normed = vec![0.0f32; outs.len()];
-        vit::layer_norm_rows(projector, &outs, &self.post_norm, self.vit.eps, &mut normed);
+        vit::layer_norm_rows(projector, &outs, &self.post_norm, eps, &mut normed);
         let mut rows = vec![0.0f32; count * out_width];
         vit::multiply(
             projector,
@@ -313,6 +402,11 @@ impl MiniCpmV {
         );
         rows
     }
+}
+
+/// The lines of a grid of `count` places, `across` a line.
+fn down_of(count: usize, across: usize) -> usize {
+    count / across.max(1)
 }
 
 /// `length` rounded to the nearest whole multiple of `align`, halves to

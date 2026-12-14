@@ -59,6 +59,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **MiniCPM-OCR 1.0 reads.** Its encoder is MiniCPM-V's SigLIP and slices,
+  in sides of whole squares of 2 by 2 patches, and a merger of each square:
+  a layer norm and a GELU network. Its processor stretches the slices'
+  image, where llama.cpp pads it. Its rows agree with llama.cpp's with that
+  fixed to 0.99998 on the tiles and the text and 0.9995 on the photo, where
+  llama.cpp's own rows with and without flash attention agree to 0.9992 (its
+  weights are in bfloat16), and it reads `text.png` as that build does.
 - **Ling 3 VL sees.** Its encoder is Qwen3-VL's without the deepstack, with a
   layer norm of each patch before the merger. Its rows agree with
   llama.cpp's to 0.9992 on the tiles and to 0.997 on the photo against
