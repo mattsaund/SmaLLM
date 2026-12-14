@@ -350,7 +350,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       four single calls on the i7-14700K, and 25 to 53 percent less on an A76, with the same results to the bit.
 - [ ] The same for Q5_K, the low-bit formats, IQ4_XS, NVFP4, the ternary ones, Q1_0 and Q2_0.
 - [ ] IQ1_M generation, 10 percent behind llama.cpp, and IQ3 on NEON, whose words are put together in general
-      registers.
+      registers. IQ3_S takes 379 picoseconds per weight on an A76 and IQ3_XXS 272, Q4_K 88, so generating with them
+      waits on the arithmetic there, not on memory. Reading a run's eight index bytes in one load instead of eight
+      changed it by 3 percent on the A76 and made x86 15 percent slower: the loads are not what it waits on.
 - [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
       while one thread works between the multiplies and while loops start. The other threads could fetch what the
       next multiply reads: at most 10 percent for Qwen3 0.6B and 7 for Llama 3.2 1B.
