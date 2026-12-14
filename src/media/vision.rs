@@ -31,6 +31,7 @@ use super::internvl::InternVl;
 use super::kimi::KimiVision;
 use super::lfm2::Lfm2;
 use super::lfm3vl::Lfm3Vision;
+use super::llama4::Llama4;
 use super::llava::Llava;
 use super::mobilenet::MobileNet;
 use super::nemotron::NemotronVision;
@@ -61,6 +62,7 @@ pub(crate) enum Vision {
     Lfm3(Box<Lfm3Vision>),
     Nemotron(Box<NemotronVision>),
     Kimi(Box<KimiVision>),
+    Llama4(Box<Llama4>),
     Janus(Box<Janus>),
     Paddle(Box<PaddleVision>),
 }
@@ -86,6 +88,7 @@ impl Vision {
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
             "kimivl" | "kimik25" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
+            "llama4" => Ok(Vision::Llama4(Box::new(Llama4::bind(projector)?))),
             "janus_pro" => Ok(Vision::Janus(Box::new(Janus::bind(projector)?))),
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
@@ -114,6 +117,7 @@ impl Vision {
             Vision::Lfm3(lfm3) => lfm3.width(),
             Vision::Nemotron(nemotron) => nemotron.width(),
             Vision::Kimi(kimi) => kimi.width(),
+            Vision::Llama4(llama4) => llama4.width(),
             Vision::Janus(janus) => janus.width(),
             Vision::Paddle(paddle) => paddle.width(),
         }
@@ -145,6 +149,7 @@ impl Vision {
                 pieces.push(Piece::Media(nemotron.encode(projector, image)?))
             }
             Vision::Kimi(kimi) => pieces.push(Piece::Media(kimi.encode(projector, image)?)),
+            Vision::Llama4(llama4) => pieces.extend(llama4.encode(projector, image)?),
             Vision::Janus(janus) => pieces.push(Piece::Media(janus.encode(projector, image)?)),
             Vision::Paddle(paddle) => pieces.push(Piece::Media(paddle.encode(projector, image)?)),
         }

@@ -59,6 +59,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Llama 4 sees.** Its images are cut into up to 3 by 3 tiles of 336
+  pixels with the whole image after them, and each tile goes through a ViT
+  with the class row last and a 2D rope, then a pixel shuffle and three
+  maps. llama.cpp leaves out the last turn of Llama 4's pixel shuffle, so
+  its rows read the squares of patches down each column. SmaLLM gives them
+  in the same order. They agree with llama.cpp's to 0.99998 on one tile and
+  0.9997 on five, about as close as llama.cpp's own rows with and without
+  flash attention agree (0.9999), and SmaLLM makes them in 13.0 seconds
+  where llama.cpp takes 19.2 on four cores.
 - **GLM-4.1V to GLM-4.6V see.** Their encoder is built as Qwen's, with
   RMS norms and gated SiLU networks, a norm of the patches before learned
   positions resized with a bicubic filter, the image padded to keep its

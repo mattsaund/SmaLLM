@@ -22,6 +22,7 @@
 //! | `gemma4.rs`    | Gemma 4's, with positions by column and line.        |
 //! | `internvl.rs`  | InternVL's, on tiles and the whole image.            |
 //! | `pixtral.rs`   | Pixtral's and LightOnOCR's, with a 2D rope.          |
+//! | `llama4.rs`    | Llama 4's ViT with a 2D rope and a pixel shuffle.    |
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
@@ -46,6 +47,7 @@ mod kimi;
 mod lfm2;
 mod lfm3a;
 mod lfm3vl;
+mod llama4;
 mod llava;
 mod mobilenet;
 mod nemotron;
