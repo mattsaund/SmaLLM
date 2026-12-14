@@ -44,6 +44,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **Pixtral sees, and so do Mistral Small 3.1, Ministral 3 and
+  LightOnOCR.** Pixtral's encoder keeps the image's shape, turns queries and
+  keys by each patch's line and column, and puts `[IMG_BREAK]` after every
+  line of the image. Mistral's later encoders merge squares of 2 by 2
+  patches. LightOnOCR reads the text of an image as llama.cpp does, and its
+  logits agree with llama.cpp's to 0.9996 and better. A few rows of these
+  deep encoders differ more, as llama.cpp's own rows with and without flash
+  attention differ: those rows are sensitive to rounding.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.

@@ -122,7 +122,9 @@ pub(crate) struct Vit {
     pub heads: usize,
     pub eps: f32,
     pub blocks: Vec<Block>,
-    /// The norm after the last block, where there is one.
+    /// The norms before the first block and after the last, where there
+    /// are ones (`pre_ln`, `post_ln`).
+    pub pre_norm: Option<Norm>,
     pub post_norm: Option<Norm>,
     pub activation: Activation,
     /// Whether the norms are RMS norms rather than LayerNorm.
@@ -152,6 +154,11 @@ pub(crate) struct Pass<'a> {
     /// for the whole head (Qwen), two for its halves (Gemma 4, where the
     /// first turns by the column and the second by the line). Zero is one.
     pub rope_parts: usize,
+    /// Whether the two numbers that turn together are next to each other,
+    /// in GPT-J's layout, rather than half a part apart (Pixtral). The rope
+    /// then gives the angles of a head's pairs in turn, and the parts do not
+    /// matter.
+    pub rope_pairs: bool,
 }
 
 impl Vit {
@@ -269,16 +276,19 @@ impl Vit {
                 extras,
             });
         }
-        let post_norm = match file.tensor(&format!("{prefix}.post_ln.weight")) {
-            Some(_) => Some(projector.norm(&format!("{prefix}.post_ln"), width)?),
-            None => None,
+        let optional_norm = |name: &str| -> Result<Option<Norm>> {
+            match file.tensor(&format!("{prefix}.{name}.weight")) {
+                Some(_) => Ok(Some(projector.norm(&format!("{prefix}.{name}"), width)?)),
+                None => Ok(None),
+            }
         };
         Ok(Vit {
             width,
             heads,
             eps,
             blocks,
-            post_norm,
+            pre_norm: optional_norm("pre_ln")?,
+            post_norm: optional_norm("post_ln")?,
             activation,
             rms: false,
             score_scale: None,
@@ -305,6 +315,10 @@ impl Vit {
         let whole_image = 0..n;
         let head_dim = d / self.heads;
         let scale = self.score_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
+        if let Some(norm) = &self.pre_norm {
+            let input = x.to_vec();
+            self.norm(projector, &input, norm, x);
+        }
         for (index, block) in self.blocks.iter().enumerate() {
             let extras = &block.extras;
             self.norm(projector, x, &block.norm1, &mut h);
@@ -332,8 +346,13 @@ impl Vit {
                 }
             }
             if let Some(rope) = pass.rope {
-                rotate_rows(&mut q, rope, head_dim, pass.rope_parts.max(1));
-                rotate_rows(&mut k, rope, head_dim, pass.rope_parts.max(1));
+                if pass.rope_pairs {
+                    rotate_pairs(&mut q, rope, head_dim);
+                    rotate_pairs(&mut k, rope, head_dim);
+                } else {
+                    rotate_rows(&mut q, rope, head_dim, pass.rope_parts.max(1));
+                    rotate_rows(&mut k, rope, head_dim, pass.rope_parts.max(1));
+                }
             }
             if self.value_norm {
                 for head in v.chunks_mut(head_dim) {
@@ -598,6 +617,22 @@ fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, parts: usize) {
                     *a = x0 * angle[0] - x1 * angle[1];
                     *b = x0 * angle[1] + x1 * angle[0];
                 }
+            }
+        }
+    }
+}
+
+/// [`rotate_rows`] for heads whose pairs are next to each other: the angles
+/// of each row are those of a head's pairs in turn.
+fn rotate_pairs(rows: &mut [f32], rope: &[f32], head_dim: usize) {
+    let n = rope.len() / head_dim;
+    let width = rows.len() / n;
+    for (row, angles) in rows.chunks_mut(width).zip(rope.chunks(head_dim)) {
+        for head in row.chunks_mut(head_dim) {
+            for (pair, angle) in head.chunks_exact_mut(2).zip(angles.chunks(2)) {
+                let (x0, x1) = (pair[0], pair[1]);
+                pair[0] = x0 * angle[0] - x1 * angle[1];
+                pair[1] = x0 * angle[1] + x1 * angle[0];
             }
         }
     }

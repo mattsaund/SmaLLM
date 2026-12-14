@@ -551,6 +551,13 @@ fn internvl3_1b_sees() {
     check_seeing("InternVL3-1B-Instruct");
 }
 
+/// Pixtral's encoder, with Mistral Small 3.1's merge of patches, under an
+/// OCR model that reads the text of `text.png`.
+#[test]
+fn lightonocr_2_1b_reads() {
+    check_seeing("LightOnOCR-2-1B");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

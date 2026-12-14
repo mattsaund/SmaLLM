@@ -215,7 +215,10 @@ prints the pieces of a prompt, the ids of each run of text and the rows of
 each piece of media, and the greedy tokens after it. `logits` writes the
 logits after the prompt. The prompt's text has `<__media__>` where the
 image or sound goes. `tests/compare.rs` holds SmaLLM's encoders of images
-to the first and the last, by hand. Each file in
+to the first and the last, by hand. `REF_FLASH=0` runs the encoders
+without flash attention, which mtmd turns on by default. Its keys and values
+of 16 bits move a few rows of deep encoders, which shows how far llama.cpp
+is from itself there. Each file in
 `tests/golden/hear` is three lines that name the model, the encoders and
 the sound, followed by what `greedy` printed. Give llama.cpp the sound at
 16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of

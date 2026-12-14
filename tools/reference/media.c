@@ -25,7 +25,9 @@
 // (README.md): -Illama.cpp/tools/mtmd and -lmtmd.
 //
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, and
-// REF_THREADS the threads (8 by default).
+// REF_THREADS the threads (8 by default). REF_FLASH=0 turns off flash
+// attention in the encoders, which mtmd turns on where it can. It rounds
+// the keys and values to 16 bits, which moves some rows of deep encoders.
 #include "llama.h"
 #include "ggml-backend.h"
 #include "mtmd.h"
@@ -100,6 +102,8 @@ int main(int argc, char ** argv) {
     params.print_timings = false;
     params.n_threads = threads;
     params.warmup = false;
+    const char * flash = getenv("REF_FLASH");
+    if (flash && strcmp(flash, "0") == 0) params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     mtmd_context * ctx = mtmd_init_from_file(argv[3], model, params);
     if (!ctx) { fprintf(stderr, "cannot load the encoder\n"); return 1; }
     struct mtmd_helper_bitmap_wrapper media =

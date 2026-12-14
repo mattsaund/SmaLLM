@@ -29,6 +29,7 @@ use super::gemm;
 use super::gemma4::Gemma4;
 use super::internvl::InternVl;
 use super::lfm2::Lfm2;
+use super::pixtral::Pixtral;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
 use super::vit::{self, Activation, Pass, Vit};
@@ -48,6 +49,7 @@ pub(crate) enum Vision {
     Lfm2(Lfm2),
     Gemma4(Gemma4),
     InternVl(InternVl),
+    Pixtral(Pixtral),
 }
 
 impl Vision {
@@ -66,6 +68,7 @@ impl Vision {
             "lfm2" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
+            "pixtral" | "lightonocr" => Ok(Vision::Pixtral(Pixtral::bind(projector)?)),
             other => Err(Error::unsupported(format!(
                 "images through the projector {other}"
             ))),
@@ -81,6 +84,7 @@ impl Vision {
             Vision::Lfm2(lfm2) => lfm2.width(),
             Vision::Gemma4(gemma) => gemma.width(),
             Vision::InternVl(internvl) => internvl.width(),
+            Vision::Pixtral(pixtral) => pixtral.width(),
         }
     }
 
@@ -98,6 +102,9 @@ impl Vision {
             Vision::Lfm2(lfm2) => pieces.extend(lfm2.encode(projector, image)?),
             Vision::Gemma4(gemma) => pieces.push(Piece::Media(gemma.encode(projector, image)?)),
             Vision::InternVl(internvl) => pieces.extend(internvl.encode(projector, image)?),
+            Vision::Pixtral(pixtral) => {
+                pieces.push(Piece::Media(pixtral.encode(projector, image)?))
+            }
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));

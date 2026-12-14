@@ -22,8 +22,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Gemma 4's encoder of images: positions by column and line, blocks with norms around attention and the network,
       clamped maps, and squares of 3 by 3 patches pooled.
 - [x] InternVL's encoder: InternViT on the tiles of the grid that keeps most of the image, and on the whole image.
-- [ ] The other encoders of images that llama.cpp has: Llama 4's, Pixtral's,
-      MiniCPM-V's, Inkling 2's and the rest.
+- [x] Pixtral's encoder, with Mistral Small 3.1's merge of patches, for Pixtral, Mistral Small, Ministral 3 and
+      LightOnOCR: a 2D rope by line and column, and `[IMG_BREAK]` after each line.
+- [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.

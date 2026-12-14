@@ -158,11 +158,43 @@ pub(crate) fn kept_shape(
         let q = x / f;
         (if even { q.round_ties_even() } else { q.round() }) as usize * factor
     };
+    let (w, h) = (width as f32, height as f32);
+    let (w_bar, h_bar) = (factor.max(round(w)), factor.max(round(h)));
+    limited(w, h, factor, (w_bar, h_bar), min, max)
+}
+
+/// [`kept_shape`] for an image scaled so that its longer side is `edge`,
+/// each side rounded up to whole multiples of `factor`, as
+/// `calc_size_preserved_ratio` does when it is given the longest edge.
+pub(crate) fn edge_shape(
+    width: usize,
+    height: usize,
+    factor: usize,
+    edge: usize,
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let f = factor as f32;
+    let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
+    let (w, h) = (width as f32, height as f32);
+    let scale = (edge as f32 / w).min(edge as f32 / h);
+    limited(w, h, factor, (ceil(w * scale), ceil(h * scale)), min, max)
+}
+
+/// The sides `bars` of an image of `w` by `h`, brought back between `min`
+/// and `max` pixels where they fall outside, as `calc_size_preserved_ratio`
+/// does last.
+fn limited(
+    w: f32,
+    h: f32,
+    factor: usize,
+    (mut w_bar, mut h_bar): (usize, usize),
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let f = factor as f32;
     let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
     let floor = |x: f32| ((x / f).floor() as usize) * factor;
-    let (w, h) = (width as f32, height as f32);
-    let mut w_bar = factor.max(round(w));
-    let mut h_bar = factor.max(round(h));
     if max > 0 && h_bar * w_bar > max {
         let beta = (h * w / max as f32).sqrt();
         h_bar = factor.max(floor(h / beta));

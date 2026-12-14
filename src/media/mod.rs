@@ -21,6 +21,7 @@
 //! | `lfm2.rs`      | LFM2-VL's, at the image's own size and in tiles.     |
 //! | `gemma4.rs`    | Gemma 4's, with positions by column and line.        |
 //! | `internvl.rs`  | InternVL's, on tiles and the whole image.            |
+//! | `pixtral.rs`   | Pixtral's and LightOnOCR's, with a 2D rope.          |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
 //! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
@@ -31,6 +32,7 @@ mod gemm;
 mod gemma4;
 mod internvl;
 mod lfm2;
+mod pixtral;
 mod projector;
 mod qwen;
 mod qwen3a;
