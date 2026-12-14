@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 
 use super::conformer::{self, Conformer};
 use super::gemma4a::{self, Gemma4Audio};
+use super::lfm3a::{self, Lfm3Audio};
 use super::qwen3a::{self, Qwen3Audio};
 use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
@@ -122,6 +123,9 @@ impl Projector {
         } else if self.sound_projector() == Some("lfm2a") {
             let encoder = Conformer::bind(self)?;
             pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("lfm3a") {
+            let encoder = Lfm3Audio::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
         } else {
             let encoder = Encoder::bind(self)?;
             let mel = LogMel::new(encoder.bands);
@@ -155,6 +159,9 @@ impl Projector {
         }
         if self.sound_projector() == Some("lfm2a") {
             return Ok(conformer::rows_for(samples));
+        }
+        if self.sound_projector() == Some("lfm3a") {
+            return Ok(lfm3a::rows_for(samples));
         }
         if self.is_qwen3_audio() {
             // A frame every 160 samples, the windows of 800 of them apart.

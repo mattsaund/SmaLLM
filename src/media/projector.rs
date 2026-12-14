@@ -199,6 +199,11 @@ impl Projector {
     /// expects none.
     pub fn marks(&self, kind: Kind) -> (&'static str, &'static str) {
         match self.settings(kind) {
+            // LFM3-Omni wraps its sounds as it wraps its images, and
+            // LFM3-Audio, which has no encoder of images, puts them bare.
+            Some(settings) if settings.projector == "lfm3a" && self.image.is_some() => {
+                marks(Kind::Image, "lfm3vl")
+            }
             Some(settings) => marks(kind, &settings.projector),
             None => ("", ""),
         }

@@ -311,6 +311,8 @@ pub struct MagnitudeMel {
     /// added to each where `add_floor` is set (`mel_floor_add`).
     floor: f32,
     add_floor: bool,
+    /// Whether the logs are natural ones, or of ten.
+    natural: bool,
 }
 
 impl MagnitudeMel {
@@ -337,6 +339,7 @@ impl MagnitudeMel {
             magnitude: true,
             floor,
             add_floor: false,
+            natural: true,
         }
     }
 
@@ -363,7 +366,22 @@ impl MagnitudeMel {
             magnitude: false,
             floor,
             add_floor: true,
+            natural: true,
         }
+    }
+
+    /// The same, with the floor the least of the values rather than added
+    /// to them.
+    pub fn clamped(mut self) -> MagnitudeMel {
+        self.add_floor = false;
+        self
+    }
+
+    /// The same, with logs of ten, as llama.cpp takes them: the natural
+    /// log times one over the natural log of ten, in single precision.
+    pub fn log10(mut self) -> MagnitudeMel {
+        self.natural = false;
+        self
     }
 
     /// The log-mel values of the first `frames` frames of `samples`, band
@@ -395,7 +413,10 @@ impl MagnitudeMel {
                     true => sum + self.floor,
                     false => sum.max(self.floor),
                 };
-                out[band * frames + index] = floored.ln();
+                out[band * frames + index] = match self.natural {
+                    true => floored.ln(),
+                    false => floored.ln() * (1.0 / 10f32.ln()),
+                };
             }
         }
         out

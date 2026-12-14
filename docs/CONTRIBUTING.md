@@ -231,7 +231,8 @@ SmaLLM/
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds
 │   │   ├── gemma4a.rs       Gemma 4's encoder of sounds, a Conformer
-│   │   └── conformer.rs     NVIDIA's FastConformer, LFM2-Audio's encoder of sounds
+│   │   ├── conformer.rs     NVIDIA's FastConformer, LFM2-Audio's encoder of sounds
+│   │   └── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

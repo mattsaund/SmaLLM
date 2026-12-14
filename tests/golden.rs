@@ -526,6 +526,12 @@ fn qwen3_asr_0_6b_hears() {
     check_hearing("Qwen3-ASR-0.6B");
 }
 
+/// LFM3's encoder of sounds, wrapped as LFM3-Omni wraps its images.
+#[test]
+fn lfm3_omni_2b_hears() {
+    check_hearing("LFM3-Omni-2B");
+}
+
 /// NVIDIA's FastConformer, with relative positions, under LFM2.5-Audio.
 #[test]
 fn lfm2_5_audio_1_5b_hears() {

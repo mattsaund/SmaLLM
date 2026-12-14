@@ -32,6 +32,7 @@
 //! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
 //! | `gemma4a.rs`   | Gemma 4's encoder of sounds, a Conformer.            |
 //! | `conformer.rs` | NVIDIA's FastConformer, LFM2-Audio's encoder.        |
+//! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
 
 mod conformer;
 mod gemm;
@@ -39,6 +40,7 @@ mod gemma4;
 mod gemma4a;
 mod internvl;
 mod lfm2;
+mod lfm3a;
 mod lfm3vl;
 mod llava;
 mod mobilenet;

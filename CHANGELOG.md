@@ -44,6 +44,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **LFM3 hears.** Its encoder of sounds is built like LFM2's layers:
+  causal short convolutions and attention to the 31 rows before each, after
+  a downsampler of eight frames to a row. Its rows agree with llama.cpp's to
+  0.99985, and LFM3-Omni writes down what it hears as llama.cpp does.
 - **LFM3 sees.** Its encoder takes turns between gated convolutions, a
   depthwise one of 3 by 3 over the image between two products, and
   attention with grouped keys and values, norms of the heads and a 2D rope.
