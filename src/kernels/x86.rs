@@ -2123,21 +2123,25 @@ unsafe fn load_q5_1(p: *const u8) -> OffsetBlock {
     }
 }
 
-/// Defines the row kernel of a format whose blocks unpack to signed
-/// weights and a scale.
+/// Defines the row kernels of a format whose blocks unpack to signed
+/// weights and a scale: `$rows` for `V` vectors, which share each unpacked
+/// block, and `$name` and `$name4` for one and four. Each vector takes the
+/// same operations for any `V`, so four give the bits of four single calls.
 ///
 /// The dot product of one block is `scale * act_scale * sum(w * a)`. Blocks
 /// alternate between two accumulators so consecutive blocks do not wait on
 /// each other.
 macro_rules! signed_block_row {
-    ($name:ident, $load:ident, $block_bytes:expr) => {
+    ($name:ident, $name4:ident, $rows:ident, $load:ident, $block_bytes:expr) => {
         #[target_feature(enable = "avx2,fma,f16c")]
-        unsafe fn $name(row: *const u8, n: usize, act: ActRef) -> f32 {
+        #[inline]
+        unsafe fn $rows<const V: usize>(row: *const u8, n: usize, acts: &[ActRef; V]) -> [f32; V] {
             let blocks = n / 32;
-            let mut acc = [_mm256_setzero_ps(), _mm256_setzero_ps()];
+            let mut acc = [[_mm256_setzero_ps(); 2]; V];
+            let mut out = [0.0; V];
             let mut b = 0;
             // SAFETY: the caller guarantees `row` holds `blocks` blocks and
-            // `act` describes `n` quantized activations.
+            // each of `acts` describes `n` quantized activations.
             unsafe {
                 while b < blocks {
                     for lane in 0..2 {
@@ -2146,35 +2150,58 @@ macro_rules! signed_block_row {
                         }
                         let index = b + lane;
                         let block = $load(row.add(index * $block_bytes));
-                        let acts = _mm256_loadu_si256(act.q.add(index * 32) as *const __m256i);
-                        let scale = _mm256_mul_ps(block.scale, broadcast(act.scale.add(index)));
-                        acc[lane] =
-                            _mm256_fmadd_ps(scale, dot_signed(block.weights, acts), acc[lane]);
+                        for (acc, act) in acc.iter_mut().zip(acts) {
+                            let values =
+                                _mm256_loadu_si256(act.q.add(index * 32) as *const __m256i);
+                            let scale = _mm256_mul_ps(block.scale, broadcast(act.scale.add(index)));
+                            acc[lane] = _mm256_fmadd_ps(
+                                scale,
+                                dot_signed(block.weights, values),
+                                acc[lane],
+                            );
+                        }
                     }
                     b += 2;
                 }
-                hsum(_mm256_add_ps(acc[0], acc[1]))
+                for (out, acc) in out.iter_mut().zip(acc) {
+                    *out = hsum(_mm256_add_ps(acc[0], acc[1]));
+                }
             }
+            out
+        }
+
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $name(row: *const u8, n: usize, act: ActRef) -> f32 {
+            // SAFETY: forwarded contract.
+            unsafe { $rows(row, n, &[act])[0] }
+        }
+
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $name4(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+            // SAFETY: forwarded contract.
+            unsafe { $rows(row, n, acts) }
         }
     };
 }
 
-/// Defines the row kernel of a format whose blocks unpack to unsigned
-/// weights with a scale and an offset.
+/// Defines the row kernels of a format whose blocks unpack to unsigned
+/// weights with a scale and an offset, as [`signed_block_row`] does.
 ///
 /// The dot product of one block is
 /// `scale * act_scale * sum(w * a) + offset * act_scale * sum(a)`.
 /// The last factor is precomputed per block as `act.wsum`.
 macro_rules! offset_block_row {
-    ($name:ident, $load:ident, $block_bytes:expr) => {
+    ($name:ident, $name4:ident, $rows:ident, $load:ident, $block_bytes:expr) => {
         #[target_feature(enable = "avx2,fma,f16c")]
-        unsafe fn $name(row: *const u8, n: usize, act: ActRef) -> f32 {
+        #[inline]
+        unsafe fn $rows<const V: usize>(row: *const u8, n: usize, acts: &[ActRef; V]) -> [f32; V] {
             let blocks = n / 32;
-            let mut acc = [_mm256_setzero_ps(), _mm256_setzero_ps()];
-            let mut correction = [0.0f32, 0.0];
+            let mut acc = [[_mm256_setzero_ps(); 2]; V];
+            let mut correction = [[0.0f32; 2]; V];
+            let mut out = [0.0; V];
             let mut b = 0;
             // SAFETY: the caller guarantees `row` holds `blocks` blocks and
-            // `act` describes `n` quantized activations.
+            // each of `acts` describes `n` quantized activations.
             unsafe {
                 while b < blocks {
                     for lane in 0..2 {
@@ -2183,16 +2210,38 @@ macro_rules! offset_block_row {
                         }
                         let index = b + lane;
                         let block = $load(row.add(index * $block_bytes));
-                        let acts = _mm256_loadu_si256(act.q.add(index * 32) as *const __m256i);
-                        let scale = _mm256_mul_ps(block.scale, broadcast(act.scale.add(index)));
-                        acc[lane] =
-                            _mm256_fmadd_ps(scale, dot_unsigned(block.weights, acts), acc[lane]);
-                        correction[lane] += block.offset * *act.wsum.add(index);
+                        let sums = acc.iter_mut().zip(&mut correction);
+                        for ((acc, correction), act) in sums.zip(acts) {
+                            let values =
+                                _mm256_loadu_si256(act.q.add(index * 32) as *const __m256i);
+                            let scale = _mm256_mul_ps(block.scale, broadcast(act.scale.add(index)));
+                            acc[lane] = _mm256_fmadd_ps(
+                                scale,
+                                dot_unsigned(block.weights, values),
+                                acc[lane],
+                            );
+                            correction[lane] += block.offset * *act.wsum.add(index);
+                        }
                     }
                     b += 2;
                 }
-                hsum(_mm256_add_ps(acc[0], acc[1])) + (correction[0] + correction[1])
+                for ((out, acc), correction) in out.iter_mut().zip(acc).zip(correction) {
+                    *out = hsum(_mm256_add_ps(acc[0], acc[1])) + (correction[0] + correction[1]);
+                }
             }
+            out
+        }
+
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $name(row: *const u8, n: usize, act: ActRef) -> f32 {
+            // SAFETY: forwarded contract.
+            unsafe { $rows(row, n, &[act])[0] }
+        }
+
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $name4(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+            // SAFETY: forwarded contract.
+            unsafe { $rows(row, n, acts) }
         }
     };
 }
@@ -2234,13 +2283,13 @@ unsafe fn load_mxfp4(p: *const u8) -> SignedBlock {
     }
 }
 
-signed_block_row!(row_q4_0, load_q4_0, 18);
-signed_block_row!(row_q5_0, load_q5_0, 22);
-signed_block_row!(row_q8_0, load_q8_0, 34);
-signed_block_row!(row_iq4_nl, load_iq4_nl, 18);
-signed_block_row!(row_mxfp4, load_mxfp4, 17);
-offset_block_row!(row_q4_1, load_q4_1, 20);
-offset_block_row!(row_q5_1, load_q5_1, 24);
+signed_block_row!(row_q4_0, row4_q4_0, q4_0_rows, load_q4_0, 18);
+signed_block_row!(row_q5_0, row4_q5_0, q5_0_rows, load_q5_0, 22);
+signed_block_row!(row_q8_0, row4_q8_0, q8_0_rows, load_q8_0, 34);
+signed_block_row!(row_iq4_nl, row4_iq4_nl, iq4_nl_rows, load_iq4_nl, 18);
+signed_block_row!(row_mxfp4, row4_mxfp4, mxfp4_rows, load_mxfp4, 17);
+offset_block_row!(row_q4_1, row4_q4_1, q4_1_rows, load_q4_1, 20);
+offset_block_row!(row_q5_1, row4_q5_1, q5_1_rows, load_q5_1, 24);
 
 // ---------------------------------------------------------------------------
 // Formats with 64-weight blocks
@@ -2682,6 +2731,13 @@ unsafe fn q6_k_rows<const V: usize>(row: *const u8, n: usize, acts: &[ActRef; V]
 /// The row kernels for four vectors. See [`DotQuant4`].
 fn row_quant4(ty: TensorType) -> Option<DotQuant4> {
     match ty {
+        TensorType::Q4_0 => Some(row4_q4_0),
+        TensorType::Q4_1 => Some(row4_q4_1),
+        TensorType::Q5_0 => Some(row4_q5_0),
+        TensorType::Q5_1 => Some(row4_q5_1),
+        TensorType::Q8_0 => Some(row4_q8_0),
+        TensorType::Iq4Nl => Some(row4_iq4_nl),
+        TensorType::Mxfp4 => Some(row4_mxfp4),
         TensorType::Q4K => Some(row4_q4_k),
         TensorType::Q6K => Some(row4_q6_k),
         _ => None,

@@ -17,9 +17,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   That is 182 of the 183 architectures that llama.cpp b12870 names.
 - `tools/reference/hf.py` compares SmaLLM with transformers on the
   architectures that llama.cpp cannot run.
-- Rows of floats meet four tokens at once, as Q4_K and Q6_K rows did, with
-  the same results to the bit: RWKV-7 reads prompts 5 to 10 percent faster,
-  and four requests at once go faster through any matrix of floats.
+- Rows of floats and of the 32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1,
+  Q8_0, IQ4_NL and MXFP4) meet four tokens at once, as Q4_K and Q6_K rows
+  did, with the same results to the bit. Four requests at once, and the
+  guesses of guessing ahead, take 22 to 56 percent less time per weight in
+  them on x86 and 25 to 53 percent less on a Cortex-A76. Rows of floats do
+  this in prompts too: RWKV-7 reads prompts 5 to 10 percent faster.
 - Mamba 1 (Mamba, Jamba, Falcon Mamba) reads prompts about 20 percent faster
   on x86: its scan's exponentials run on AVX2's eight lanes, where they ran
   on plain x86-64's four.

@@ -2023,6 +2023,117 @@ unsafe fn four_blocks<F: Block32, D: ByteDot>(
     }
 }
 
+/// [`block_row`] for `V` vectors, which share each unpacked block. Every
+/// vector takes the operations of [`block_row`] in its order, so four give
+/// the bits of four single calls.
+#[inline(always)]
+unsafe fn block_rows<F: Block32, D: ByteDot, const V: usize>(
+    row: *const u8,
+    n: usize,
+    acts: &[ActRef; V],
+) -> [f32; V] {
+    let blocks = n / 32;
+    let mut out = [0.0f32; V];
+    // SAFETY: the caller guarantees `row` holds `blocks` blocks and each of
+    // `acts` describes `n` quantized activations, with a sum for every 16.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; V];
+        let mut correction = [[vdupq_n_f32(0.0); 2]; V];
+        let mut index = 0;
+        while index + 8 <= blocks {
+            four_blocks_rows::<F, D, V>(row, acts, index, 0, &mut acc, &mut correction);
+            four_blocks_rows::<F, D, V>(row, acts, index + 4, 1, &mut acc, &mut correction);
+            index += 8;
+        }
+        if index + 4 <= blocks {
+            four_blocks_rows::<F, D, V>(row, acts, index, 0, &mut acc, &mut correction);
+            index += 4;
+        }
+        let mut tail = [vdupq_n_f32(0.0); V];
+        let mut tail_correction = [0.0f32; V];
+        while index < blocks {
+            let block = F::load(row.add(index * F::BYTES));
+            for v in 0..V {
+                let values = acts[v].q.add(index * 32);
+                let products = D::add_products(vdupq_n_s32(0), block.low, vld1q_s8(values));
+                let products = D::add_products(products, block.high, vld1q_s8(values.add(16)));
+                let scale = block.scale * *acts[v].scale.add(index);
+                tail[v] = vfmaq_n_f32(tail[v], vcvtq_f32_s32(products), scale);
+                if F::HAS_OFFSET {
+                    tail_correction[v] += block.offset * *acts[v].wsum.add(index);
+                }
+            }
+            index += 1;
+        }
+        for v in 0..V {
+            let sums = vaddq_f32(acc[v][0], acc[v][1]);
+            let offsets = vaddq_f32(correction[v][0], correction[v][1]);
+            out[v] = vaddvq_f32(vaddq_f32(vaddq_f32(sums, offsets), tail[v])) + tail_correction[v];
+        }
+    }
+    out
+}
+
+/// [`four_blocks`] for `V` vectors: the blocks are unpacked once, and each
+/// vector's sums of them go to its accumulators of `group`.
+#[inline(always)]
+unsafe fn four_blocks_rows<F: Block32, D: ByteDot, const V: usize>(
+    row: *const u8,
+    acts: &[ActRef; V],
+    index: usize,
+    group: usize,
+    acc: &mut [[float32x4_t; 2]; V],
+    correction: &mut [[float32x4_t; 2]; V],
+) {
+    // SAFETY: the caller guarantees the four blocks, their activations and
+    // the activations' sums.
+    unsafe {
+        let at = [0, 1, 2, 3].map(|k| row.add((index + k) * F::BYTES));
+        let blocks = [
+            F::load_raw(at[0]),
+            F::load_raw(at[1]),
+            F::load_raw(at[2]),
+            F::load_raw(at[3]),
+        ];
+        let weight_scales = if F::HALF_SCALE {
+            halves4(at)
+        } else {
+            let scales = [
+                blocks[0].scale,
+                blocks[1].scale,
+                blocks[2].scale,
+                blocks[3].scale,
+            ];
+            vld1q_f32(scales.as_ptr())
+        };
+        let offsets = if F::HAS_OFFSET {
+            halves4(at.map(|p| p.add(2)))
+        } else {
+            vdupq_n_f32(0.0)
+        };
+        for v in 0..V {
+            let act = &acts[v];
+            let mut sums = [vdupq_n_s32(0); 4];
+            for (k, block) in blocks.iter().enumerate() {
+                let values = act.q.add((index + k) * 32);
+                let low = D::add_products(vdupq_n_s32(0), block.low, vld1q_s8(values));
+                sums[k] = D::add_products(low, block.high, vld1q_s8(values.add(16)));
+            }
+            let mut total = vpaddq_s32(vpaddq_s32(sums[0], sums[1]), vpaddq_s32(sums[2], sums[3]));
+            if F::BIAS != 0 {
+                let act_sums = vpaddlq_s16(vld1q_s16(act.sums.add(index * 2)));
+                total = vmlsq_n_s32(total, act_sums, i32::from(F::BIAS));
+            }
+            let scales = vmulq_f32(weight_scales, vld1q_f32(act.scale.add(index)));
+            acc[v][group] = vfmaq_f32(acc[v][group], vcvtq_f32_s32(total), scales);
+            if F::HAS_OFFSET {
+                let wsums = vld1q_f32(act.wsum.add(index));
+                correction[v][group] = vfmaq_f32(correction[v][group], offsets, wsums);
+            }
+        }
+    }
+}
+
 /// The half-precision floats at four addresses, converted together.
 ///
 /// The four are loaded into general registers and combined there, then
@@ -2578,11 +2689,38 @@ unsafe fn q6_k_rows<D: ByteDot, const V: usize>(
 /// The row kernels for four vectors. See [`DotQuant4`].
 fn row_quant4(ty: TensorType) -> Option<DotQuant4> {
     match ty {
+        TensorType::Q4_0 => Some(row4_q4_0),
+        TensorType::Q4_1 => Some(row4_q4_1),
+        TensorType::Q5_0 => Some(row4_q5_0),
+        TensorType::Q5_1 => Some(row4_q5_1),
+        TensorType::Q8_0 => Some(row4_q8_0),
+        TensorType::Iq4Nl => Some(row4_iq4_nl),
+        TensorType::Mxfp4 => Some(row4_mxfp4),
         TensorType::Q4K => Some(row4_q4_k),
         TensorType::Q6K => Some(row4_q6_k),
         _ => None,
     }
 }
+
+/// Defines the kernel of a 32-weight block format for four vectors, on
+/// CPUs with the dot product extension. See [`block_rows`].
+macro_rules! four_blocks_variant {
+    ($name4:ident, $format:ty) => {
+        #[target_feature(enable = "dotprod")]
+        unsafe fn $name4(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+            // SAFETY: forwarded contract.
+            unsafe { block_rows::<$format, Sdot, 4>(row, n, acts) }
+        }
+    };
+}
+
+four_blocks_variant!(row4_q4_0, Q4_0);
+four_blocks_variant!(row4_q4_1, Q4_1);
+four_blocks_variant!(row4_q5_0, Q5_0);
+four_blocks_variant!(row4_q5_1, Q5_1);
+four_blocks_variant!(row4_q8_0, Q8_0);
+four_blocks_variant!(row4_iq4_nl, Iq4Nl);
+four_blocks_variant!(row4_mxfp4, Mxfp4);
 
 /// [`q4_k_rows`] for four vectors.
 #[target_feature(enable = "dotprod")]

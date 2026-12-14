@@ -345,7 +345,10 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Row kernels for four vectors (Q4_K and Q6_K, x86 and NEON), which unpack a row once for several requests or
       guesses: 40 percent less time per vector on x86 and 32 on an A76. Four clients of Llama 3.2 1B get 183 tokens
       per second together (164 before, llama.cpp 169 to 177, Ollama 177), and 18.3 on the A733 (13.9, 17.8).
-- [ ] The same for the other formats.
+- [x] The same for rows of floats (F32, F16, BF16) and the 32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+      IQ4_NL, MXFP4), on x86 and NEON. Four vectors take 22 to 56 percent less time per weight and vector than
+      four single calls on the i7-14700K, and 25 to 53 percent less on an A76, with the same results to the bit.
+- [ ] The same for Q5_K, the low-bit formats, IQ4_XS, NVFP4, the ternary ones, Q1_0 and Q2_0.
 - [ ] IQ1_M generation, 10 percent behind llama.cpp, and IQ3 on NEON, whose words are put together in general
       registers.
 - [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
