@@ -108,6 +108,15 @@ impl Vit {
         let mut blocks = Vec::with_capacity(layers);
         for index in 0..layers {
             let name = |part: &str| format!("v.blk.{index}.{part}");
+            // The width of the block's network, from its tensors, as
+            // llama.cpp takes them: Qwen2.5-Omni's files say 1280 for 3420.
+            let up = file.tensor(&name("ffn_up.weight"));
+            let n_ff = match (file.tensor(&name("ffn_gate.weight")), up) {
+                (Some(gate), _) => gate.rows(),
+                (None, Some(up)) if up.cols() == width => up.rows(),
+                (None, Some(up)) if up.rows() == width => up.cols(),
+                _ => n_ff,
+            };
             let (q, k, v) = match file.tensor(&name("attn_qkv.weight")) {
                 Some(_) => {
                     let qkv = projector.linear(&name("attn_qkv"), 3 * width, width)?;

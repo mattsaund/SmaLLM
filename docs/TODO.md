@@ -16,7 +16,10 @@ The leads in speed, memory and size have to hold. These come first:
 
 - [x] Images as input through the encoders of Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, with PNG and JPEG read
       without a library: `smallm run --image`, the chat's `/image`, `image_url` parts and Ollama's `images`.
-- [ ] The other encoders of images that llama.cpp has: LFM2-VL's, Gemma 4's, Llama 4's, Pixtral's,
+- [x] LFM2-VL's encoder: SigLIP 2 at the image's own size, resized as torchvision resizes, with its learned positions
+      resized to the image, and in tiles of 512 pixels with a thumbnail when large. Qwen2.5-Omni's images too, whose
+      files misstate the width of the encoder's networks.
+- [ ] The other encoders of images that llama.cpp has: Gemma 4's, Llama 4's, Pixtral's,
       InternVL's, MiniCPM-V's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,

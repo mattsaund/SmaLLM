@@ -15,6 +15,18 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   some tensors as Hugging Face does, and are read as they are. GPT-J adds no
   token at the start of a text unless its file says to, as it was trained.
   That is 182 of the 183 architectures that llama.cpp b12870 names.
+- **LFM2-VL sees.** Its encoder is SigLIP 2 at the image's own size, which
+  is found as `Lfm2VlImageProcessor` finds it and resized as torchvision
+  resizes, with the learned positions resized to the image. A large image is
+  also cut into tiles of 512 pixels, each after the text that names its row
+  and column, and a thumbnail of the whole. The prompt is llama.cpp's to the
+  token, and the logits after it agree with llama.cpp's to a cosine of
+  0.9997. Qwen2.5-Omni sees too: its files misstate the width of the
+  encoder's networks, which are now taken from the tensors.
+- `smallm info` describes a file of encoders, an `mmproj` file: each kind by
+  its projector and shape, and whether SmaLLM reads it. `smallm run` says
+  what such a file is for where a model was expected.
+- Golden tests of seeing (`tests/golden/see`), as those of hearing.
 - `tools/reference/hf.py` compares SmaLLM with transformers on the
   architectures that llama.cpp cannot run.
 - Rows of floats and of the 32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1,

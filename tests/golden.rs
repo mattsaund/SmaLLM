@@ -521,12 +521,38 @@ fn voxtral_mini_3b_2507_hears() {
     check_hearing("Voxtral-Mini-3B-2507");
 }
 
+/// What a model answers about an image, as [`check_hearing`] replays a
+/// sound: the files in `golden/see` come from `tools/reference/media.c
+/// greedy`. They share two images: a photo from llama.cpp's tests of mtmd,
+/// and a picture of 1,100 by 900 pixels, which encoders that cut large
+/// images into tiles cut.
+#[test]
+fn lfm2_vl_450m_sees() {
+    check_seeing("LFM2-VL-450M");
+}
+
+#[test]
+fn lfm2_vl_450m_sees_tiles() {
+    check_seeing("LFM2-VL-450M-tiles");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
+    check_media("hear", name);
+}
+
+/// Replays a golden file of seeing against the engine.
+fn check_seeing(name: &str) {
+    check_media("see", name);
+}
+
+/// Replays a golden file of `golden/{kind}`, `hear` or `see`, against the
+/// engine: the pieces of the prompt, and the answer step by step.
+fn check_media(kind: &str, name: &str) {
     use smallm::media::{Attachment, Projector};
     use smallm::model::is_media;
-    let folder = golden_dir().join("hear");
-    let path = folder.join(format!("{name}.hear"));
+    let folder = golden_dir().join(kind);
+    let path = folder.join(format!("{name}.{kind}"));
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let field = |prefix: &str| {
@@ -541,9 +567,17 @@ fn check_hearing(name: &str) {
     };
     let model = Arc::new(Model::load(&model_path).unwrap());
     let projector = Projector::open(&projector_path).unwrap();
-    let sound = std::fs::read(folder.join(field("sound "))).unwrap();
-    let sound = wav::read(&sound).unwrap();
-    let attachment = Attachment::new(projector.hear(&sound).unwrap());
+    let attachment = match kind {
+        "hear" => {
+            let sound = std::fs::read(folder.join(field("sound "))).unwrap();
+            let sound = wav::read(&sound).unwrap();
+            Attachment::new(projector.hear(&sound).unwrap())
+        }
+        _ => {
+            let image = smallm::image::open(folder.join(field("image "))).unwrap();
+            projector.attach_image(&image).unwrap()
+        }
+    };
     let prompt = std::fs::read_to_string(folder.join(format!("{name}.prompt"))).unwrap();
     let prompt = prompt.replace("<__media__>", attachment.marker());
     let prompt = smallm::generate::text_prompt(model.tokenizer(), &prompt, &[attachment]);

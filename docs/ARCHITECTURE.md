@@ -930,7 +930,10 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    pixels, padded to keep the shape, SmolVLM's tiles of 512 pixels and the
    whole image in one more, or for the Qwen VL models the nearest size in
    whole squares of 28 or 32 pixels, between a least and a most number of
-   them. The pixels are normalized by the file's means and deviations.
+   them. LFM2-VL's sizes are found the same way, as torchvision resizes, and
+   a large image is also cut into tiles of 512 pixels with the whole after
+   them (`media/lfm2.rs`). The pixels are normalized by the file's means and
+   deviations.
 3. **Encoder.** A convolution turns each patch of 14 or 16 pixels into a row,
    and blocks of attention and networks follow (`media/vit.rs`). Gemma 3's
    patches have learned positions. The Qwen models turn queries and keys by
@@ -942,7 +945,10 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    side and projects them: 64 rows a tile, with text before each that names
    its row and column. The Qwen models merge squares of 2 by 2 patches
    into a row: a photo of 640 by 480 pixels is 300 rows. Qwen3-VL passes the
-   rows of three of its blocks on beside the merger's (deepstack).
+   rows of three of its blocks on beside the merger's (deepstack). LFM2-VL
+   resizes its learned positions to the image, merges squares of 2 by 2
+   patches side by side, and normalizes and projects them through a GELU
+   network.
 
 Matrices of floats meet the thousands of patches of an image as a matrix
 multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16

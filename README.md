@@ -177,9 +177,9 @@ GPT-J, which it names but cannot run:
   llama.cpp's former `tts` tool did.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
   encoder in llama.cpp's `mmproj` files.
-- Seeing: Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, through their
-  encoders in llama.cpp's `mmproj` files, with images read from PNG and JPEG
-  files without a library.
+- Seeing: Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni and
+  LFM2-VL, through their encoders in llama.cpp's `mmproj` files, with images
+  read from PNG and JPEG files without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.

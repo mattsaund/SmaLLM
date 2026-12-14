@@ -217,9 +217,11 @@ SmaLLM/
 │   │   ├── vision.rs        the encoders of images by the kind of projector: SigLIP's,
 │   │   │                    Gemma 3's and SmolVLM's
 │   │   ├── qwen.rs          those of Qwen2-VL, Qwen2.5-VL and Qwen3-VL
+│   │   ├── lfm2.rs          LFM2-VL's, at the image's own size and in tiles
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
 │   │   ├── gemm.rs          many rows times a matrix of floats, as encoders multiply
-│   │   ├── resize.rs        images made the size an encoder reads, as Pillow resizes
+│   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
+│   │   │                    torchvision resize
 │   │   └── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does

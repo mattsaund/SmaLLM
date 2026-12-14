@@ -158,6 +158,12 @@ impl Projector {
         vision.encode(self, image)
     }
 
+    /// Why the file's encoder of images is not read, where it has one that
+    /// this engine does not run but also one of sounds that it does.
+    pub fn unseen(&self) -> Option<&str> {
+        self.unseen.as_deref()
+    }
+
     /// The settings of the encoder of `kind`, if the file has one.
     pub fn settings(&self, kind: Kind) -> Option<&Settings> {
         match kind {

@@ -6,6 +6,10 @@
 //! each in fixed point with 22 bits after the point, and rounded to bytes
 //! in between, as Pillow and `mtmd` do it. An image that has to keep its
 //! shape is resized to fit and padded around.
+//!
+//! [`resize_torch`] is torchvision's resize, which `mtmd` follows for the
+//! models trained with it (LFM2-VL): the same, but for weights rounded to 16
+//! bits, with as many bits after the point as the largest weight leaves.
 
 use crate::image::Image;
 
@@ -76,8 +80,8 @@ struct Weights {
 
 impl Weights {
     /// The weights of a resize from `input` to `output` pixels, as Pillow
-    /// computes them.
-    fn new(input: usize, output: usize, filter: Filter) -> Weights {
+    /// computes them, or torchvision where `torch` is set.
+    fn new(input: usize, output: usize, filter: Filter, torch: bool) -> Weights {
         let scale = input as f64 / output as f64;
         let filter_scale = scale.max(1.0);
         let support = filter.support() * filter_scale;
@@ -91,6 +95,7 @@ impl Weights {
             width,
         };
         let mut row = vec![0f64; width];
+        let mut all = vec![0f64; output * width];
         for x in 0..output {
             let center = (x as f64 + 0.5) * scale;
             // Truncated toward zero, as C casts.
@@ -106,14 +111,25 @@ impl Weights {
             if total != 0.0 {
                 row.iter_mut().for_each(|weight| *weight /= total);
             }
-            let one = f64::from(1u32 << PRECISION);
-            for (k, weight) in row.iter().enumerate() {
-                // Pillow adds a half away from zero and truncates.
-                let half = if *weight < 0.0 { -0.5 } else { 0.5 };
-                out.weights[x * width + k] = (weight * one + half) as i32;
-            }
+            all[x * width..(x + 1) * width].copy_from_slice(&row);
             out.first.push(min);
             out.count.push(count);
+        }
+        // torchvision rounds to 16 bits, with as many after the point as the
+        // largest weight of the whole resize leaves, and the passes below
+        // then give what its own do.
+        let mut precision = PRECISION;
+        if torch {
+            let largest = all.iter().copied().fold(f64::MIN, f64::max);
+            precision = (0..PRECISION)
+                .find(|&bits| (0.5 + largest * f64::from(1u32 << (bits + 1))) as i64 >= 1 << 15)
+                .unwrap_or(PRECISION);
+        }
+        let one = f64::from(1u32 << precision);
+        for (slot, weight) in out.weights.iter_mut().zip(&all) {
+            // Pillow adds a half away from zero and truncates.
+            let half = if *weight < 0.0 { -0.5 } else { 0.5 };
+            *slot = ((weight * one + half) as i32) << (PRECISION - precision);
         }
         out
     }
@@ -126,6 +142,16 @@ fn to_byte(sum: i32) -> u8 {
 
 /// `image` resized to `width` by `height` with `filter`: across, then down.
 pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
+    resize_with(image, width, height, filter, false)
+}
+
+/// [`resize`] as torchvision does it, with weights of 16 bits.
+pub(crate) fn resize_torch(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
+    resize_with(image, width, height, filter, true)
+}
+
+/// [`resize`], with torchvision's weights where `torch` is set.
+fn resize_with(image: &Image, width: usize, height: usize, filter: Filter, torch: bool) -> Image {
     let (in_width, in_height) = (image.width(), image.height());
     if (width, height) == (in_width, in_height) {
         return image.clone();
@@ -133,7 +159,7 @@ pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter)
     let mut pixels = image.pixels().to_vec();
     let mut current = in_width;
     if width != in_width {
-        let weights = Weights::new(in_width, width, filter);
+        let weights = Weights::new(in_width, width, filter, torch);
         let mut out = vec![0u8; width * in_height * 3];
         for y in 0..in_height {
             let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
@@ -157,7 +183,7 @@ pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter)
         current = width;
     }
     if height != in_height {
-        let weights = Weights::new(in_height, height, filter);
+        let weights = Weights::new(in_height, height, filter, torch);
         let row_len = current * 3;
         let mut out = vec![0u8; row_len * height];
         let mut sums = vec![0i32; row_len];
@@ -275,7 +301,7 @@ mod tests {
     fn the_weights_are_pillows() {
         // Halving a row averages pairs: Pillow's bilinear filter widens to
         // two pixels either side and weighs them 1/8, 3/8, 3/8, 1/8.
-        let weights = Weights::new(8, 4, Filter::Bilinear);
+        let weights = Weights::new(8, 4, Filter::Bilinear, false);
         assert_eq!(weights.first[1], 1);
         let one = (1 << PRECISION) as f64;
         let row: Vec<f64> = weights.weights[weights.width..weights.width + 4]

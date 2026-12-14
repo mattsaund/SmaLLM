@@ -16,10 +16,13 @@
 //!   by side, and projected: 64 rows a tile, with text that says which
 //!   tile each is.
 //! - **Qwen2-VL, Qwen2.5-VL and Qwen3-VL**: in `qwen.rs`.
+//! - **LFM2-VL**: SigLIP 2 at the image's own size, in tiles when large, in
+//!   `lfm2.rs`.
 
 use std::sync::Arc;
 
 use super::gemm;
+use super::lfm2::Lfm2;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
 use super::vit::{self, Activation, Pass, Vit};
@@ -36,6 +39,7 @@ pub(crate) enum Vision {
     Gemma3(Gemma3),
     Idefics3(Idefics3),
     Qwen(Qwen),
+    Lfm2(Lfm2),
 }
 
 impl Vision {
@@ -51,6 +55,7 @@ impl Vision {
             "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" => {
                 Ok(Vision::Qwen(Qwen::bind(projector)?))
             }
+            "lfm2" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
             other => Err(Error::unsupported(format!(
                 "images through the projector {other}"
             ))),
@@ -63,6 +68,7 @@ impl Vision {
             Vision::Gemma3(gemma) => gemma.output,
             Vision::Idefics3(idefics) => idefics.projection.rows,
             Vision::Qwen(qwen) => qwen.output(),
+            Vision::Lfm2(lfm2) => lfm2.width(),
         }
     }
 
@@ -77,6 +83,7 @@ impl Vision {
             Vision::Gemma3(gemma) => pieces.push(Piece::Media(gemma.encode(projector, image)?)),
             Vision::Idefics3(idefics) => pieces.extend(idefics.encode(projector, image)?),
             Vision::Qwen(qwen) => pieces.push(Piece::Media(qwen.encode(projector, image)?)),
+            Vision::Lfm2(lfm2) => pieces.extend(lfm2.encode(projector, image)?),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -123,13 +130,13 @@ impl Common {
 
 /// The convolution that turns patches into rows: a weight per output,
 /// channel and pixel of a patch, and a bias.
-struct PatchEmbedding {
+pub(crate) struct PatchEmbedding {
     kernel: Linear,
     patch: usize,
 }
 
 impl PatchEmbedding {
-    fn bind(projector: &Projector, width: usize, patch: usize) -> Result<PatchEmbedding> {
+    pub fn bind(projector: &Projector, width: usize, patch: usize) -> Result<PatchEmbedding> {
         let mut kernel = vit::matrix_of(projector, "v.patch_embd.weight", width)?;
         if kernel.matrix.cols != 3 * patch * patch {
             return Err(Error::format("the patch convolution has another size"));
@@ -140,7 +147,7 @@ impl PatchEmbedding {
 
     /// The rows of the patches of planes of `width` by `height` floats, one
     /// plane per channel: patch after patch, a row of patches at a time.
-    fn apply(
+    pub fn apply(
         &self,
         projector: &Projector,
         planes: &[f32],
@@ -492,7 +499,7 @@ pub(crate) fn merge_patches(
 }
 
 /// Row `row` of a matrix of the file, as floats.
-fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
+pub(crate) fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
     let start = matrix.offset + row * matrix.row_bytes;
     let bytes = &map.as_slice()[start..start + matrix.row_bytes];
     crate::tensor::quant::dequantize_row(matrix.ty, bytes, out);
