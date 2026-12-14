@@ -392,10 +392,15 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       IQ4_NL, MXFP4), on x86 and NEON. Four vectors take 22 to 56 percent less time per weight and vector than
       four single calls on the i7-14700K, and 25 to 53 percent less on an A76, with the same results to the bit.
 - [ ] The same for Q5_K, the low-bit formats, IQ4_XS, NVFP4, the ternary ones, Q1_0 and Q2_0.
-- [ ] IQ1_M generation, 10 percent behind llama.cpp, and IQ3 on NEON, whose words are put together in general
-      registers. IQ3_S takes 379 picoseconds per weight on an A76 and IQ3_XXS 272, Q4_K 88, so generating with them
-      waits on the arithmetic there, not on memory. Reading a run's eight index bytes in one load instead of eight
-      changed it by 3 percent on the A76 and made x86 15 percent slower: the loads are not what it waits on.
+- [ ] IQ1_M generation, 10 percent behind llama.cpp.
+- [x] IQ3 on NEON, whose words were put together in general registers. Each grid word now loads straight into its
+      lane, signs multiply by a table of ones, and a run's halves are summed before they are scaled. On an A76
+      IQ3_S takes 367 picoseconds per weight (379 before) and IQ3_XXS 263 (272), IQ2_XXS 205 (218) and IQ1_S 207
+      (217), against 88 for Q4_K, so generating with them still waits on the arithmetic, not on memory. Llama 3.2
+      1B in IQ3_M on the A733's two A76 cores: 4.9 tokens per second, llama.cpp 4.96, and prompts at 48.1 (47.2
+      before) against llama.cpp's 7.2. Reading a run's eight index bytes in one load instead of eight made IQ3_S 1
+      percent and IQ3_XXS 4 percent slower on the A76, and x86 15 percent slower: the loads are not what it
+      waits on. The rest is the instructions that join each run's sixteen words.
 - [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
       while one thread works between the multiplies and while loops start. The other threads could fetch what the
       next multiply reads: at most 10 percent for Qwen3 0.6B and 7 for Llama 3.2 1B.

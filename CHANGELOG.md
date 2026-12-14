@@ -245,6 +245,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   decision models) takes four vectors a step: 1.7 times as fast on a
   Cortex-A76, where it was slower than the compiler's own loop, and up to 1.5
   times on x86.
+- The i-quants on NEON load each grid word straight into its vector lane,
+  apply signs by multiplying with a table of ones, and sum a run's two halves
+  before scaling them. On a Cortex-A76 a row of IQ3_S takes 3 percent less
+  time, IQ3_XXS 3 percent, IQ2_XXS 6 percent and IQ1_S 4.5 percent, and
+  Llama 3.2 1B in IQ3_M reads prompts 2 percent faster on its two A76 cores.
+  It generates as fast as llama.cpp there (4.9 tokens per second against
+  4.96) and reads prompts 6.7 times as fast (48.1 against 7.2).
 
 ## 0.7.8 - 2026-12-09
 

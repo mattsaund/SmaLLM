@@ -3352,11 +3352,13 @@ unsafe fn low_run<const F: u8>(
             }
             low::IQ3_XXS => {
                 let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
-                negated(eight_words(low::iq3_words::<F>(block, run)), signs)
+                let (places, grid) = low::iq3_places::<F>(block, run);
+                signed(eight_lanes(grid, places), signs)
             }
             low::IQ3_S => {
                 let signs = masks_of(low::sign_bits::<F>(block, run));
-                negated(eight_words(low::iq3_words::<F>(block, run)), signs)
+                let (places, grid) = low::iq3_places::<F>(block, run);
+                negated(eight_lanes(grid, places), signs)
             }
             low::IQ2_S => {
                 let weights = four_entries(tables.grid, low::places::<F>(block, run));
@@ -3365,7 +3367,7 @@ unsafe fn low_run<const F: u8>(
             _ => {
                 let weights = four_entries(tables.grid, low::places::<F>(block, run));
                 let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
-                negated(weights, signs)
+                signed(weights, signs)
             }
         }
     }
@@ -3388,20 +3390,16 @@ unsafe fn four_entries(table: *const u64, places: [usize; 4]) -> [uint8x16_t; 2]
     }
 }
 
-/// Eight words side by side, without a trip through memory: a load that
-/// covers several fresh stores waits for all of them.
+/// Eight words of a table side by side, each loaded straight into a lane of
+/// its own and joined there, without a trip through the general registers.
 #[inline(always)]
-unsafe fn eight_words(words: [u32; 8]) -> [uint8x16_t; 2] {
-    // SAFETY: NEON is part of the AArch64 baseline.
+unsafe fn eight_lanes(table: *const u32, places: [usize; 8]) -> [uint8x16_t; 2] {
+    // SAFETY: the caller guarantees the places lie inside the table.
     unsafe {
-        let pair = |first: u32, second: u32| first as u64 | (second as u64) << 32;
-        let four = |first: u64, second: u64| {
-            vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(first), vcreate_u64(second)))
-        };
-        [
-            four(pair(words[0], words[1]), pair(words[2], words[3])),
-            four(pair(words[4], words[5]), pair(words[6], words[7])),
-        ]
+        let one = |at: usize| vset_lane_u32::<0>(*table.add(places[at]), vdup_n_u32(0));
+        let pair = |first: usize| vzip1_u32(one(first), one(first + 1));
+        let four = |first: usize| vreinterpretq_u8_u32(vcombine_u32(pair(first), pair(first + 2)));
+        [four(0), four(4)]
     }
 }
 
@@ -3434,6 +3432,21 @@ unsafe fn masks_of(bits: u32) -> [uint8x16_t; 2] {
         let places = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
         let [first, second] = eight_of_each(bits);
         [vtstq_u8(first, places), vtstq_u8(second, places)]
+    }
+}
+
+/// The magnitudes times the factors of the table of signs, one or minus one.
+#[inline(always)]
+unsafe fn signed(magnitudes: [uint8x16_t; 2], signs: [uint8x16_t; 2]) -> [int8x16_t; 2] {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe {
+        let times = |half: usize| {
+            vmulq_s8(
+                vreinterpretq_s8_u8(magnitudes[half]),
+                vreinterpretq_s8_u8(signs[half]),
+            )
+        };
+        [times(0), times(1)]
     }
 }
 
@@ -3472,13 +3485,28 @@ unsafe fn low_row<const F: u8, D: ByteDot>(row: *const u8, n: usize, act: ActRef
                 let [w0, w1] = low_run::<F>(tables, block, 2 * four);
                 let [w2, w3] = low_run::<F>(tables, block, 2 * four + 1);
                 let acts = acts.add(four * 64);
-                let dot = |weights, sub: usize| {
-                    D::add_products(vdupq_n_s32(0), weights, vld1q_s8(acts.add(sub * 16)))
+                let act = |sub: usize| vld1q_s8(acts.add(sub * 16));
+                let factors = vmovl_s16(vld1_s16(scales.factors.as_ptr().add(four * 4)));
+                let sums = match low::per_run(F) {
+                    // One factor for each run of 32, twice: both halves of a
+                    // run go into one sum, whose two pairs of lanes take it.
+                    true => {
+                        let run = |first, second, sub: usize| {
+                            let half = D::add_products(vdupq_n_s32(0), first, act(sub));
+                            D::add_products(half, second, act(sub + 1))
+                        };
+                        vpaddq_s32(run(w0, w1, 0), run(w2, w3, 2))
+                    }
+                    false => {
+                        let dot = |weights, sub: usize| {
+                            D::add_products(vdupq_n_s32(0), weights, act(sub))
+                        };
+                        let first = vpaddq_s32(dot(w0, 0), dot(w1, 1));
+                        let second = vpaddq_s32(dot(w2, 2), dot(w3, 3));
+                        vpaddq_s32(first, second)
+                    }
                 };
-                let first = vpaddq_s32(dot(w0, 0), dot(w1, 1));
-                let second = vpaddq_s32(dot(w2, 2), dot(w3, 3));
-                let factors = vld1_s16(scales.factors.as_ptr().add(four * 4));
-                sum = vmlaq_s32(sum, vpaddq_s32(first, second), vmovl_s16(factors));
+                sum = vmlaq_s32(sum, sums, factors);
             }
             let mut value = scales.scale * vaddvq_s32(sum) as f32;
             if F == low::Q2_K {

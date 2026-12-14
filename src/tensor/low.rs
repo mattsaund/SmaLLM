@@ -64,12 +64,17 @@ pub(crate) struct Tables {
     pub signs: *const u64,
 }
 
-/// What the table of signs holds for plus and for minus: a factor on x86,
-/// which has an instruction that applies one, and a mask elsewhere.
-const SIGN: [u8; 2] = match cfg!(target_arch = "x86_64") {
-    true => [1, 0xff],
-    false => [0, 0xff],
-};
+/// What the table of signs holds for plus and for minus: a factor of one or
+/// minus one, which x86 applies with an instruction of its own and ARM with
+/// a multiply, one instruction instead of the two a mask takes.
+const SIGN: [u8; 2] = [1, 0xff];
+
+/// Whether format `F` has one factor for each run of 32 weights, stored for
+/// both of its sub-blocks of 16 ([`Scales::factors`]).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const fn per_run(format: u8) -> bool {
+    matches!(format, IQ1_S | IQ2_XXS | IQ3_XXS | IQ3_S)
+}
 
 /// The tables of format `F`.
 pub(crate) fn tables<const F: u8>() -> Tables {
@@ -350,6 +355,7 @@ pub(crate) unsafe fn sign_bits<const F: u8>(block: *const u8, run: usize) -> u32
 /// # Safety
 ///
 /// As for [`places`].
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) unsafe fn iq3_words<const F: u8>(block: *const u8, run: usize) -> [u32; 8] {
     // SAFETY: guaranteed by the caller.
@@ -365,6 +371,40 @@ pub(crate) unsafe fn iq3_words<const F: u8>(block: *const u8, run: usize) -> [u3
             };
         }
         words
+    }
+}
+
+/// Where the magnitudes of a run of IQ3_XXS or IQ3_S lie in their grid, a
+/// word of four for each place, and the grid.
+///
+/// # Safety
+///
+/// As for [`places`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn iq3_places<const F: u8>(
+    block: *const u8,
+    run: usize,
+) -> ([usize; 8], *const u32) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        // A load for each byte: one load of all eight takes longer to take
+        // apart than the loads it saves.
+        let mut places = [0; 8];
+        for (k, place) in places.iter_mut().enumerate() {
+            let byte = *block.add(2 + 8 * run + k) as usize;
+            *place = if F == IQ3_XXS {
+                byte
+            } else {
+                let high = (*block.add(66 + run) as usize) << 8;
+                byte | high >> k & 0x100
+            };
+        }
+        let grid = match F {
+            IQ3_XXS => IQ3XXS_GRID.as_ptr(),
+            _ => IQ3S_GRID.as_ptr(),
+        };
+        (places, grid)
     }
 }
 
