@@ -46,6 +46,8 @@ pub(crate) enum Activation {
     GeluQuick,
     /// SiLU, `x * sigmoid(x)`.
     Silu,
+    /// GELU with the error function (`gelu_erf`).
+    GeluErf,
 }
 
 /// The limits of a clamped linear map (Gemma 4's `Gemma4ClippableLinear`):
@@ -164,13 +166,29 @@ impl Vit {
         eps: f32,
         activation: Activation,
     ) -> Result<Vit> {
+        Vit::bind_in(projector, "v", layers, width, n_ff, heads, eps, activation)
+    }
+
+    /// [`bind`](Self::bind) for the blocks under `{prefix}.blk.`: `a` for
+    /// the encoders of sounds that are built the same way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_in(
+        projector: &Projector,
+        prefix: &str,
+        layers: usize,
+        width: usize,
+        n_ff: usize,
+        heads: usize,
+        eps: f32,
+        activation: Activation,
+    ) -> Result<Vit> {
         if heads == 0 || width % heads != 0 {
             return Err(Error::format("the encoder's heads do not divide its width"));
         }
         let file = projector.gguf();
         let mut blocks = Vec::with_capacity(layers);
         for index in 0..layers {
-            let name = |part: &str| format!("v.blk.{index}.{part}");
+            let name = |part: &str| format!("{prefix}.blk.{index}.{part}");
             // The width of the block's network, from its tensors, as
             // llama.cpp takes them: Qwen2.5-Omni's files say 1280 for 3420.
             let up = file.tensor(&name("ffn_up.weight"));
@@ -251,8 +269,8 @@ impl Vit {
                 extras,
             });
         }
-        let post_norm = match file.tensor("v.post_ln.weight") {
-            Some(_) => Some(projector.norm("v.post_ln", width)?),
+        let post_norm = match file.tensor(&format!("{prefix}.post_ln.weight")) {
+            Some(_) => Some(projector.norm(&format!("{prefix}.post_ln"), width)?),
             None => None,
         };
         Ok(Vit {
@@ -449,6 +467,11 @@ impl Vit {
                         Activation::GeluQuick => {
                             for (value, by) in row.iter_mut().zip(by) {
                                 *value = *value / (1.0 + (-1.702 * *value).exp()) * by;
+                            }
+                        }
+                        Activation::GeluErf => {
+                            for (value, by) in row.iter_mut().zip(by) {
+                                *value = super::whisper::gelu_exact(*value) * by;
                             }
                         }
                     }

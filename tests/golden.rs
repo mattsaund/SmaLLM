@@ -521,6 +521,11 @@ fn voxtral_mini_3b_2507_hears() {
     check_hearing("Voxtral-Mini-3B-2507");
 }
 
+#[test]
+fn qwen3_asr_0_6b_hears() {
+    check_hearing("Qwen3-ASR-0.6B");
+}
+
 /// What a model answers about an image, as [`check_hearing`] replays a
 /// sound: the files in `golden/see` come from `tools/reference/media.c
 /// greedy`. They share two images: a photo from llama.cpp's tests of mtmd,

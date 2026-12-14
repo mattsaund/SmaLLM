@@ -39,6 +39,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   it, and the tiles and the whole image are read by InternViT, whose blocks
   have layer scales. The logits after a prompt with an image agree with
   llama.cpp's to 0.999, the same top token.
+- **Qwen3-ASR hears.** Its spectrogram is Whisper's, centered and without
+  the silence after the sound, read 800 frames at a time. Three convolutions
+  over chunks of 100 frames, positions that start again in every chunk, and
+  the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
+  0.9998, and it writes down what it hears as llama.cpp does.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.

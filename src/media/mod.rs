@@ -25,6 +25,7 @@
 //! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
+//! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
 
 mod gemm;
 mod gemma4;
@@ -32,6 +33,7 @@ mod internvl;
 mod lfm2;
 mod projector;
 mod qwen;
+mod qwen3a;
 mod resize;
 mod vision;
 mod vit;

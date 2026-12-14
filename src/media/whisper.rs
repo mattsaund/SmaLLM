@@ -30,6 +30,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::qwen3a::{self, Qwen3Audio};
 use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::audio::wav::Sound;
@@ -87,7 +88,6 @@ impl Projector {
     /// embeddings for every 30 seconds, between the text that the model
     /// expects around them. The sound is resampled to 16 kHz first.
     pub fn hear(&self, sound: &Sound) -> Result<Vec<Piece>> {
-        let encoder = Encoder::bind(self)?;
         if sound.rate == 0 {
             return Err(Error::invalid("the sound has no rate"));
         }
@@ -109,13 +109,20 @@ impl Projector {
         if !begin.is_empty() {
             pieces.push(Piece::Markup(begin.to_string()));
         }
-        let mel = LogMel::new(encoder.bands);
-        for (index, chunk) in mel.chunks(samples).iter().enumerate() {
-            let rows = encoder.encode(self, chunk);
-            // Each chunk is media of its own, told apart by its place.
-            let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let media = Media::new(rows, encoder.output(), Layout::Line, id)?;
-            pieces.push(Piece::Media(Arc::new(media)));
+        if self.is_qwen3_audio() {
+            let encoder = Qwen3Audio::bind(self)?;
+            let media = encoder.encode(self, samples, id)?;
+            pieces.extend(media.into_iter().map(Piece::Media));
+        } else {
+            let encoder = Encoder::bind(self)?;
+            let mel = LogMel::new(encoder.bands);
+            for (index, chunk) in mel.chunks(samples).iter().enumerate() {
+                let rows = encoder.encode(self, chunk);
+                // Each chunk is media of its own, told apart by its place.
+                let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let media = Media::new(rows, encoder.output(), Layout::Line, id)?;
+                pieces.push(Piece::Media(Arc::new(media)));
+            }
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -127,15 +134,29 @@ impl Projector {
     /// without making them, so that a sound too long for a context is
     /// refused before the work.
     pub fn heard_rows(&self, sound: &Sound) -> Result<usize> {
-        let (projection, stack) = projection(self)?;
         if sound.rate == 0 {
             return Err(Error::invalid("the sound has no rate"));
         }
         // As many samples as the resampled sound has.
         let rate = SAMPLE_RATE as u64;
         let samples = (sound.samples.len() as u64 * rate).div_ceil(sound.rate as u64);
-        let chunks = LogMel::chunk_count(samples.min(usize::MAX as u64) as usize);
+        let samples = samples.min(usize::MAX as u64) as usize;
+        if self.is_qwen3_audio() {
+            // A frame every 160 samples, the windows of 800 of them apart.
+            let frames = (samples / 160).max(1);
+            let windows = (0..frames).step_by(qwen3a::WINDOW);
+            let rows = windows.map(|first| qwen3a::rows_for(qwen3a::WINDOW.min(frames - first)));
+            return Ok(rows.sum());
+        }
+        let (projection, stack) = projection(self)?;
+        let chunks = LogMel::chunk_count(samples);
         Ok(chunks.saturating_mul(projection.rows(stack)))
+    }
+
+    /// Whether the file's encoder of sounds is Qwen3-ASR's (`qwen3a.rs`).
+    fn is_qwen3_audio(&self) -> bool {
+        self.settings(Kind::Sound)
+            .is_some_and(|settings| settings.projector == "qwen3a")
     }
 }
 
@@ -528,7 +549,7 @@ fn gelu(projector: &Projector, x: &mut [f32]) {
 
 /// GELU with the error function, by the approximation of Abramowitz and
 /// Stegun, which is good to 1.5e-7, as the engine computes it elsewhere.
-fn gelu_exact(x: f32) -> f32 {
+pub(crate) fn gelu_exact(x: f32) -> f32 {
     let z = (x as f64) / std::f64::consts::SQRT_2;
     let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
     let poly = t

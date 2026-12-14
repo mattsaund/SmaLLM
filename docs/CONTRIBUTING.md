@@ -224,7 +224,8 @@ SmaLLM/
 │   │   ├── gemm.rs          many rows times a matrix of floats, as encoders multiply
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
 │   │   │                    torchvision resize
-│   │   └── whisper.rs       Whisper's encoder of sounds, and the projectors after it
+│   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
+│   │   └── qwen3a.rs        Qwen3-ASR's encoder of sounds
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

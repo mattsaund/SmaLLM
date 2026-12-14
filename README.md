@@ -176,7 +176,7 @@ GPT-J, which it names but cannot run:
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
-  encoder in llama.cpp's `mmproj` files.
+  encoder in llama.cpp's `mmproj` files, and Qwen3-ASR through its own.
 - Seeing: Gemma 3, Gemma 4, SmolVLM, Qwen2-VL, Qwen2.5-VL, Qwen3-VL,
   Qwen2.5-Omni, LFM2-VL and InternVL, through their encoders in llama.cpp's `mmproj` files, with images
   read from PNG and JPEG files without a library.

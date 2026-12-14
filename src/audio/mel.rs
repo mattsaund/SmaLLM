@@ -145,6 +145,67 @@ impl LogMel {
     }
 }
 
+impl LogMel {
+    /// The spectrogram that Qwen3-ASR reads, as `WhisperFeatureExtractor`
+    /// makes it without truncation and llama.cpp follows: 200 samples
+    /// mirrored before the sound and after it, a frame every 160 samples
+    /// with the last one left out, and Whisper's scaling over the frames
+    /// kept, in double precision. Band after band, a row of `frames` each.
+    pub fn centered(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        let n = samples.len();
+        let pad = FRAME / 2;
+        // The padded sound: the start and the end mirrored, without their
+        // first and last samples, and silence where a short sound has none.
+        let at = |index: usize| -> f32 {
+            if index < pad {
+                samples.get(pad - index).copied().unwrap_or(0.0)
+            } else if index < pad + n {
+                samples[index - pad]
+            } else {
+                let back = index - pad - n + 2;
+                n.checked_sub(back)
+                    .and_then(|i| samples.get(i))
+                    .copied()
+                    .unwrap_or(0.0)
+            }
+        };
+        let total = n + 2 * pad;
+        let all = if total >= FRAME {
+            (total - FRAME) / HOP + 1
+        } else {
+            0
+        };
+        let frames = (n / HOP).min(all.saturating_sub(1)).max(1);
+        let log10 = |power: f32| power.max(FLOOR).ln() * std::f32::consts::LOG10_E;
+        let mut logs = vec![log10(0.0); frames * self.bands];
+        let mut frame = vec![0.0; FRAME];
+        let mut spectrum = vec![Complex::default(); FRAME / 2 + 1];
+        let mut power = vec![0.0; FRAME / 2 + 1];
+        for index in 0..frames.min(all) {
+            for (j, value) in frame.iter_mut().enumerate() {
+                *value = at(index * HOP + j) * self.window[j];
+            }
+            self.fft.forward(&frame, &mut spectrum);
+            for (power, bin) in power.iter_mut().zip(&spectrum) {
+                *power = bin.norm();
+            }
+            for (band, (first, weights)) in self.filters.iter().enumerate() {
+                let bins = &power[*first..*first + weights.len()];
+                let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
+                logs[band * frames + index] = log10(sum);
+            }
+        }
+        let top = logs
+            .iter()
+            .fold(f64::MIN, |top, &value| top.max(f64::from(value)))
+            - 8.0;
+        for value in &mut logs {
+            *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
+        }
+        (logs, frames)
+    }
+}
+
 /// The mel filters of `bands` bands over the 201 bins of a frame of 400
 /// samples at 16 kHz: triangles from one band's center to the next one's,
 /// on Slaney's mel scale, each scaled so that its area is the same.
