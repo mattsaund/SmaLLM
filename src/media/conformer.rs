@@ -1,5 +1,5 @@
-//! NVIDIA's FastConformer, the encoder of sounds of LFM2-Audio (`lfm2a`), as
-//! llama.cpp's `mtmd` runs it.
+//! NVIDIA's FastConformer, the encoder of sounds of LFM2-Audio (`lfm2a`) and
+//! of Nemotron's models (`parakeet`), as llama.cpp's `mtmd` runs it.
 //!
 //! The sound's spectrogram is NeMo's: 256 samples of silence at each end, a
 //! first difference that lifts the highs (pre-emphasis), frames of 512
@@ -25,6 +25,12 @@
 //! with a learned bias on the queries. The depthwise convolution reads 4
 //! rows either side. A layer norm and a GELU network map the rows into the
 //! language model's embeddings.
+//!
+//! Parakeet's files bring their own filters and window, keep the deviations
+//! of every frame, have no biases in the blocks, a batch norm of running
+//! means and variances, sines and cosines as wide as the encoder, and
+//! attention to the 128 rows either side past 8,192 rows. An RMS norm and a
+//! network of squared ReLU make its language model's rows.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -44,8 +50,48 @@ const HOP: usize = 160;
 /// The epsilon of the layer norms.
 const EPS: f32 = 1e-5;
 
-/// The width of the relative positions' sines, which llama.cpp fixes.
+/// The width of LFM2-Audio's sines of the distances, which llama.cpp fixes.
 const POSITIONS: usize = 512;
+
+/// The rows past which Parakeet attends to a window, and how far either side.
+const LOCAL_FROM: usize = 8192;
+const LOCAL_REACH: usize = 128;
+
+/// Whose FastConformer it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flavor {
+    Lfm2,
+    Parakeet,
+}
+
+/// The batch norm after the depthwise convolution.
+enum BatchNorm {
+    /// Folded into a scale and a shift a channel (LFM2-Audio).
+    Folded { scale: Vec<f32>, shift: Vec<f32> },
+    /// Running means and deviations, then gains and biases (Parakeet).
+    Running {
+        mean: Vec<f32>,
+        deviation: Vec<f32>,
+        gain: Vec<f32>,
+        bias: Vec<f32>,
+    },
+}
+
+/// The network after the encoder.
+enum Adapter {
+    /// A layer norm, a map, GELU and a map (LFM2-Audio).
+    Gelu {
+        norm: Norm,
+        up: Linear,
+        down: Linear,
+    },
+    /// An RMS norm, a map, squared ReLU and a map (Parakeet).
+    ReluSquared {
+        gains: Vec<f32>,
+        up: Linear,
+        down: Linear,
+    },
+}
 
 /// A depthwise convolution of 3 by 3 with a bias: nine weights a channel,
 /// a line of the kernel after another.
@@ -78,11 +124,9 @@ struct Block {
     pw1: Linear,
     /// The depthwise kernel: `taps` weights a channel, and its bias.
     depthwise: Vec<f32>,
-    depthwise_bias: Vec<f32>,
+    depthwise_bias: Option<Vec<f32>>,
     taps: usize,
-    /// The folded batch norm after it: a scale and a shift a channel.
-    scale: Vec<f32>,
-    shift: Vec<f32>,
+    batch_norm: BatchNorm,
     pw2: Linear,
     second: Half,
     out_norm: Norm,
@@ -101,9 +145,8 @@ pub(crate) struct Conformer {
     blocks: Vec<Block>,
     width: usize,
     heads: usize,
-    adapter_norm: Norm,
-    adapter_up: Linear,
-    adapter_down: Linear,
+    flavor: Flavor,
+    adapter: Adapter,
 }
 
 /// The rows a spectrogram of `frames` frames makes: three halvings.
@@ -124,9 +167,28 @@ impl Conformer {
         let file = projector.gguf();
         let bands = file.get_usize("clip.audio.num_mel_bins").unwrap_or(128);
         let (width, heads) = (settings.width, settings.heads);
-        if heads == 0 || width % heads != 0 {
+        if heads == 0 || width % heads != 0 || width % 2 != 0 {
             return Err(Error::format("the heads do not divide the width"));
         }
+        let flavor = match settings.projector.as_str() {
+            "parakeet" => Flavor::Parakeet,
+            _ => Flavor::Lfm2,
+        };
+        // Parakeet's maps in the blocks have no biases, as llama.cpp reads
+        // them.
+        let map = |name: &str, rows: usize, cols: usize| -> Result<Linear> {
+            let mut linear = projector.linear(name, rows, cols)?;
+            if flavor == Flavor::Parakeet {
+                linear.bias = None;
+            }
+            Ok(linear)
+        };
+        let optional = |name: &str| -> Result<Option<Vec<f32>>> {
+            match file.tensor(name) {
+                Some(_) => Ok(Some(projector.vector(name, width)?)),
+                None => Ok(None),
+            }
+        };
         let rows = |name: &str| -> Result<usize> {
             file.tensor(name)
                 .map(|tensor| tensor.rows())
@@ -176,8 +238,8 @@ impl Conformer {
                 let n_ff = rows(&format!("{up}.weight"))?;
                 Ok(Half {
                     norm: projector.norm(&name(&format!("ffn_norm{suffix}")), width)?,
-                    up: projector.linear(&up, n_ff, width)?,
-                    down: projector.linear(&name(&format!("ffn_down{suffix}")), width, n_ff)?,
+                    up: map(&up, n_ff, width)?,
+                    down: map(&name(&format!("ffn_down{suffix}")), width, n_ff)?,
                 })
             };
             let dw_name = name("conv_dw.weight");
@@ -190,33 +252,83 @@ impl Conformer {
             for (channel, row) in kernel.chunks_mut(taps).enumerate() {
                 read_row(file.mapping(), &matrix, channel, row);
             }
+            let batch_norm = match flavor {
+                Flavor::Lfm2 => BatchNorm::Folded {
+                    scale: projector.vector(&name("conv_norm.weight"), width)?,
+                    shift: projector.vector(&name("conv_norm.bias"), width)?,
+                },
+                Flavor::Parakeet => BatchNorm::Running {
+                    mean: projector.vector(&name("conv_norm_mean"), width)?,
+                    deviation: projector
+                        .vector(&name("conv_norm_var"), width)?
+                        .iter()
+                        .map(|variance| variance.sqrt())
+                        .collect(),
+                    gain: projector.vector(&name("conv_norm.weight"), width)?,
+                    bias: projector.vector(&name("conv_norm.bias"), width)?,
+                },
+            };
+            let positions = match flavor {
+                Flavor::Lfm2 => POSITIONS,
+                Flavor::Parakeet => width,
+            };
             blocks.push(Block {
                 first: half("")?,
                 attention_norm: projector.norm(&name("ln1"), width)?,
-                q: projector.linear(&name("attn_q"), width, width)?,
-                k: projector.linear(&name("attn_k"), width, width)?,
-                v: projector.linear(&name("attn_v"), width, width)?,
-                out: projector.linear(&name("attn_out"), width, width)?,
+                q: map(&name("attn_q"), width, width)?,
+                k: map(&name("attn_k"), width, width)?,
+                v: map(&name("attn_v"), width, width)?,
+                out: map(&name("attn_out"), width, width)?,
                 bias_u: projector.vector(&name("pos_bias_u"), width)?,
                 bias_v: projector.vector(&name("pos_bias_v"), width)?,
-                position: projector.linear(&name("linear_pos"), width, POSITIONS)?,
+                position: projector.linear(&name("linear_pos"), width, positions)?,
                 conv_norm: projector.norm(&name("norm_conv"), width)?,
-                pw1: projector.linear(&name("conv_pw1"), 2 * width, width)?,
+                pw1: map(&name("conv_pw1"), 2 * width, width)?,
                 depthwise: kernel,
-                depthwise_bias: projector.vector(&name("conv_dw.bias"), width)?,
+                depthwise_bias: optional(&name("conv_dw.bias"))?,
                 taps,
-                scale: projector.vector(&name("conv_norm.weight"), width)?,
-                shift: projector.vector(&name("conv_norm.bias"), width)?,
-                pw2: projector.linear(&name("conv_pw2"), width, width)?,
+                batch_norm,
+                pw2: map(&name("conv_pw2"), width, width)?,
                 second: half("_1")?,
                 out_norm: projector.norm(&name("ln2"), width)?,
             });
         }
         let hidden = rows("mm.a.mlp.1.weight")?;
-        let output = rows("mm.a.mlp.3.weight")?;
-        let filters = mel_filters(bands, FFT, 16_000, Scale::Slaney, true);
+        let (filters, window, adapter) = match flavor {
+            Flavor::Lfm2 => {
+                let output = rows("mm.a.mlp.3.weight")?;
+                let adapter = Adapter::Gelu {
+                    norm: projector.norm("mm.a.mlp.0", width)?,
+                    up: projector.linear("mm.a.mlp.1", hidden, width)?,
+                    down: projector.linear("mm.a.mlp.3", output, hidden)?,
+                };
+                let filters = mel_filters(bands, FFT, 16_000, Scale::Slaney, true);
+                (filters, hann(WINDOW, false), adapter)
+            }
+            Flavor::Parakeet => {
+                let output = rows("mm.a.mlp.2.weight")?;
+                let adapter = Adapter::ReluSquared {
+                    gains: projector.vector("mm.a.norm_pre.weight", width)?,
+                    up: map("mm.a.mlp.1", hidden, width)?,
+                    down: map("mm.a.mlp.2", output, hidden)?,
+                };
+                // The file's own filters, a band of every bin after
+                // another, and its window.
+                let bins = FFT / 2 + 1;
+                let dense = projector.vector("a.mel_filters", bands * bins)?;
+                let filters = dense
+                    .chunks(bins)
+                    .map(|band| {
+                        let first = band.iter().position(|&w| w != 0.0).unwrap_or(0);
+                        let last = band.iter().rposition(|&w| w != 0.0).unwrap_or(first);
+                        (first, band[first..=last].to_vec())
+                    })
+                    .collect();
+                (filters, projector.vector("a.window", WINDOW)?, adapter)
+            }
+        };
         Ok(Conformer {
-            mel: MagnitudeMel::of_power(FFT, &hann(WINDOW, false), HOP, filters, 5.960_464_5e-8),
+            mel: MagnitudeMel::of_power(FFT, &window, HOP, filters, 5.960_464_5e-8),
             bands,
             first,
             channels,
@@ -225,15 +337,16 @@ impl Conformer {
             blocks,
             width,
             heads,
-            adapter_norm: projector.norm("mm.a.mlp.0", width)?,
-            adapter_up: projector.linear("mm.a.mlp.1", hidden, width)?,
-            adapter_down: projector.linear("mm.a.mlp.3", output, hidden)?,
+            flavor,
+            adapter,
         })
     }
 
     /// The width of the rows it makes.
     pub fn output(&self) -> usize {
-        self.adapter_down.rows
+        match &self.adapter {
+            Adapter::Gelu { down, .. } | Adapter::ReluSquared { down, .. } => down.rows,
+        }
     }
 
     /// The media of a sound at 16 kHz: all of it at once.
@@ -253,7 +366,8 @@ impl Conformer {
         let frames = n / HOP + 1;
         let mut mel = self.mel.frames(&padded, frames);
         // Each band to a mean of nothing and a deviation of one over the
-        // frames of the sound, and nothing after them.
+        // frames of the sound, and nothing after them, where Parakeet keeps
+        // the frames after them as they come out.
         for band in mel.chunks_mut(frames) {
             let mean = band[..kept].iter().map(|&v| f64::from(v)).sum::<f64>() / kept as f64;
             let var = band[..kept]
@@ -263,7 +377,7 @@ impl Conformer {
                 / (kept - 1) as f64;
             let deviation = var.sqrt() + 1e-5;
             for (index, value) in band.iter_mut().enumerate() {
-                *value = match index < kept {
+                *value = match index < kept || self.flavor == Flavor::Parakeet {
                     true => ((f64::from(*value) - mean) / deviation) as f32,
                     false => 0.0,
                 };
@@ -346,28 +460,47 @@ impl Conformer {
         let n = time;
         let mut h = vec![0.0f32; n * d];
         vit::multiply(projector, &flat, features, &mut [(&self.input, &mut h)]);
-        let sines = sines(n);
+        // Parakeet attends to a window of rows either side of each past
+        // 8,192 rows, and to every row before.
+        let reach = match self.flavor == Flavor::Parakeet && n > LOCAL_FROM {
+            true => LOCAL_REACH,
+            false => n - 1,
+        };
+        let sines = sines(self.flavor, reach, self.width);
         for block in &self.blocks {
             self.half(projector, &block.first, &mut h);
-            self.attend(projector, block, &sines, &mut h, n);
+            self.attend(projector, block, &sines, reach, &mut h, n);
             self.convolve(projector, block, &mut h, n);
             self.half(projector, &block.second, &mut h);
             let input = h.clone();
             vit::layer_norm_rows(projector, &input, &block.out_norm, EPS, &mut h);
         }
-        let mut normed = vec![0.0f32; h.len()];
-        vit::layer_norm_rows(projector, &h, &self.adapter_norm, EPS, &mut normed);
-        let hidden = self.adapter_up.rows;
+        let (normed, up_map, down_map) = match &self.adapter {
+            Adapter::Gelu { norm, up, down } => {
+                let mut normed = vec![0.0f32; h.len()];
+                vit::layer_norm_rows(projector, &h, norm, EPS, &mut normed);
+                (normed, up, down)
+            }
+            Adapter::ReluSquared { gains, up, down } => {
+                let mut normed = h;
+                for row in normed.chunks_mut(d) {
+                    vit::rms_norm(row, gains, 1e-6);
+                }
+                (normed, up, down)
+            }
+        };
+        let hidden = up_map.rows;
         let mut up = vec![0.0f32; n * hidden];
-        vit::multiply(projector, &normed, d, &mut [(&self.adapter_up, &mut up)]);
-        up.iter_mut().for_each(|value| *value = gelu_exact(*value));
-        let mut out = vec![0.0f32; n * self.adapter_down.rows];
-        vit::multiply(
-            projector,
-            &up,
-            hidden,
-            &mut [(&self.adapter_down, &mut out)],
-        );
+        vit::multiply(projector, &normed, d, &mut [(up_map, &mut up)]);
+        match self.adapter {
+            Adapter::Gelu { .. } => up.iter_mut().for_each(|value| *value = gelu_exact(*value)),
+            Adapter::ReluSquared { .. } => up.iter_mut().for_each(|value| {
+                let relu = value.max(0.0);
+                *value = relu * relu;
+            }),
+        }
+        let mut out = vec![0.0f32; n * down_map.rows];
+        vit::multiply(projector, &up, hidden, &mut [(down_map, &mut out)]);
         out
     }
 
@@ -388,7 +521,15 @@ impl Conformer {
     }
 
     /// Attention of every row to every row, with relative positions.
-    fn attend(&self, projector: &Projector, block: &Block, sines: &[f32], x: &mut [f32], n: usize) {
+    fn attend(
+        &self,
+        projector: &Projector,
+        block: &Block,
+        sines: &[f32],
+        reach: usize,
+        x: &mut [f32],
+        n: usize,
+    ) {
         let d = self.width;
         let heads = self.heads;
         let head_dim = d / heads;
@@ -405,13 +546,14 @@ impl Conformer {
             d,
             &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
         );
-        // The keys of the distances: row `r` for a distance of `n - 1 - r`.
-        let distances = 2 * n - 1;
+        // The keys of the distances: row `r` for a distance of `reach - r`.
+        let distances = 2 * reach + 1;
+        let positions = block.position.matrix.cols;
         let mut p = vec![0.0f32; distances * d];
         vit::multiply(
             projector,
             sines,
-            POSITIONS,
+            positions,
             &mut [(&block.position, &mut p)],
         );
         let scale = 1.0 / (head_dim as f32).sqrt();
@@ -430,10 +572,12 @@ impl Conformer {
                         with_u[i] = qh[i] + block.bias_u[at + i];
                         with_v[i] = qh[i] + block.bias_v[at + i];
                     }
+                    let keys = query.saturating_sub(reach)..(query + reach + 1).min(n);
+                    let scores = &mut scores[..keys.len()];
                     let mut top = f32::NEG_INFINITY;
-                    for (key, score) in scores.iter_mut().enumerate() {
+                    for (score, key) in scores.iter_mut().zip(keys.clone()) {
                         let kh = &k[key * d + at..][..head_dim];
-                        let ph = &p[(n - 1 - query + key) * d + at..][..head_dim];
+                        let ph = &p[(reach + key - query) * d + at..][..head_dim];
                         let ac: f32 = with_u.iter().zip(kh).map(|(a, b)| a * b).sum();
                         let bd: f32 = with_v.iter().zip(ph).map(|(a, b)| a * b).sum();
                         *score = (ac + bd) * scale;
@@ -446,7 +590,7 @@ impl Conformer {
                     }
                     // SAFETY: each query's head is written by one thread.
                     let row = unsafe { out.slice(query * d + at, head_dim) };
-                    for (key, &score) in scores.iter().enumerate() {
+                    for (&score, key) in scores.iter().zip(keys) {
                         let weight = score / sum;
                         let vh = &v[key * d + at..][..head_dim];
                         row.iter_mut()
@@ -488,7 +632,16 @@ impl Conformer {
                         sum += weight * glu[at * d + c];
                     }
                 }
-                let value = (sum + block.depthwise_bias[c]) * block.scale[c] + block.shift[c];
+                let sum = sum + block.depthwise_bias.as_ref().map_or(0.0, |bias| bias[c]);
+                let value = match &block.batch_norm {
+                    BatchNorm::Folded { scale, shift } => sum * scale[c] + shift[c],
+                    BatchNorm::Running {
+                        mean,
+                        deviation,
+                        gain,
+                        bias,
+                    } => (sum - mean[c]) / deviation[c] * gain[c] + bias[c],
+                };
                 y[t * d + c] = value / (1.0 + (-value).exp());
             }
         }
@@ -498,23 +651,46 @@ impl Conformer {
     }
 }
 
-/// The sines and cosines of the distances `n - 1` down to `1 - n`, a row of
-/// 512 each, pairs of a sine and a cosine, as llama.cpp computes them.
-fn sines(n: usize) -> Vec<f32> {
-    let half = POSITIONS / 2;
-    let step = -(10_000f64.ln() / POSITIONS as f32 as f64);
-    let frequencies: Vec<f64> = (0..half)
-        .map(|i| (step * f64::from(2.0f32 * i as f32)).exp())
-        .collect();
-    let rows = 2 * n - 1;
-    let mut out = vec![0.0f32; rows * POSITIONS];
-    for (row, values) in out.chunks_mut(POSITIONS).enumerate() {
-        let distance = n as f64 - row as f64 - 1.0;
-        for (i, frequency) in frequencies.iter().enumerate() {
-            let angle = (distance * frequency) as f32;
-            values[2 * i] = angle.sin();
-            values[2 * i + 1] = angle.cos();
+/// The sines and cosines of the distances `reach` down to `-reach`, pairs of
+/// a sine and a cosine, as llama.cpp computes them: for LFM2-Audio a row of
+/// 512, in double precision until the angle, and for Parakeet a row of the
+/// encoder's `width`, in single precision.
+fn sines(flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
+    let rows = 2 * reach + 1;
+    match flavor {
+        Flavor::Lfm2 => {
+            let half = POSITIONS / 2;
+            let step = -(10_000f64.ln() / POSITIONS as f32 as f64);
+            let frequencies: Vec<f64> = (0..half)
+                .map(|i| (step * f64::from(2.0f32 * i as f32)).exp())
+                .collect();
+            let mut out = vec![0.0f32; rows * POSITIONS];
+            for (row, values) in out.chunks_mut(POSITIONS).enumerate() {
+                let distance = reach as f64 - row as f64;
+                for (i, frequency) in frequencies.iter().enumerate() {
+                    let angle = (distance * frequency) as f32;
+                    values[2 * i] = angle.sin();
+                    values[2 * i + 1] = angle.cos();
+                }
+            }
+            out
+        }
+        Flavor::Parakeet => {
+            let half = width / 2;
+            let log = 10_000f32.ln();
+            let frequencies: Vec<f32> = (0..half)
+                .map(|k| (-((2 * k) as f32 * log / width as f32)).exp())
+                .collect();
+            let mut out = vec![0.0f32; rows * width];
+            for (row, values) in out.chunks_mut(width).enumerate() {
+                let distance = reach as f32 - row as f32;
+                for (i, frequency) in frequencies.iter().enumerate() {
+                    let angle = frequency * distance;
+                    values[2 * i] = angle.sin();
+                    values[2 * i + 1] = angle.cos();
+                }
+            }
+            out
         }
     }
-    out
 }

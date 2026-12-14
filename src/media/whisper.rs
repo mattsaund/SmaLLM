@@ -120,7 +120,7 @@ impl Projector {
             let encoder = Gemma4Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
-        } else if self.sound_projector() == Some("lfm2a") {
+        } else if matches!(self.sound_projector(), Some("lfm2a" | "parakeet")) {
             let encoder = Conformer::bind(self)?;
             pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
         } else if self.sound_projector() == Some("lfm3a") {
@@ -157,7 +157,7 @@ impl Projector {
         if self.sound_projector() == Some("gemma4a") {
             return Ok(gemma4a::rows_for(samples));
         }
-        if self.sound_projector() == Some("lfm2a") {
+        if matches!(self.sound_projector(), Some("lfm2a" | "parakeet")) {
             return Ok(conformer::rows_for(samples));
         }
         if self.sound_projector() == Some("lfm3a") {

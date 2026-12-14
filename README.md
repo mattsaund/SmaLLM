@@ -177,7 +177,7 @@ GPT-J, which it names but cannot run:
   llama.cpp's former `tts` tool did.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
   encoder in llama.cpp's `mmproj` files, and Qwen3-ASR, Gemma 4,
-  LFM2.5-Audio and LFM3 through their own.
+  LFM2.5-Audio, LFM3 and Nemotron's Parakeet through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Qwen2-VL, Qwen2.5-VL,
   Qwen3-VL, Qwen2.5-Omni, LFM2-VL, LFM3, InternVL, Pixtral, Mistral Small
   3.1, Ministral 3, LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM

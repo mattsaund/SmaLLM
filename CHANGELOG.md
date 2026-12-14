@@ -44,6 +44,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **Nemotron's Parakeet hears.** The FastConformer of LFM2-Audio reads
+  Parakeet's files too: their own filters and window, deviations kept on
+  every frame, a batch norm of running means and variances, no biases in
+  the blocks, attention to 128 rows either side past 8,192 rows, and a
+  network of squared ReLU. Its rows agree with llama.cpp's to 0.9997.
 - **LFM3 hears.** Its encoder of sounds is built like LFM2's layers:
   causal short convolutions and attention to the 31 rows before each, after
   a downsampler of eight frames to a row. Its rows agree with llama.cpp's to
