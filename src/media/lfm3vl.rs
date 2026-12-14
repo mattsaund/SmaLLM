@@ -225,7 +225,7 @@ impl Lfm3Vision {
             vit::rms_norm(row, &self.embedding_norm, self.eps);
         }
         let (across, down) = (width / patch, height / patch);
-        let rope = rope_angles(across, down, d / self.heads);
+        let rope = vision_rope_angles(across, down, d / self.heads, ROPE_BASE);
         for block in &self.blocks {
             let mut h = rms_rows(&x, &block.first_norm, self.eps);
             h = match &block.mixer {
@@ -488,11 +488,17 @@ fn smart_size(
 }
 
 /// The angles of each patch's rope, as ggml's vision rope computes them in
-/// single precision: the first half of a head's pairs turn by the patch's
-/// line and the second by its column, each half from the first frequency.
-fn rope_angles(across: usize, down: usize, head_dim: usize) -> Vec<f32> {
+/// single precision at `base`: the first half of a head's pairs turn by the
+/// patch's line and the second by its column, each half from the first
+/// frequency, in NEOX's layout over the whole head.
+pub(crate) fn vision_rope_angles(
+    across: usize,
+    down: usize,
+    head_dim: usize,
+    base: f32,
+) -> Vec<f32> {
     let pairs = head_dim / 2;
-    let scale = ROPE_BASE.powf(-2.0 / pairs as f32);
+    let scale = base.powf(-2.0 / pairs as f32);
     let mut out = Vec::with_capacity(across * down * head_dim);
     for index in 0..across * down {
         let (column, line) = ((index % across) as f32, (index / across) as f32);

@@ -34,6 +34,7 @@ use super::lfm3vl::Lfm3Vision;
 use super::llava::Llava;
 use super::mobilenet::MobileNet;
 use super::nemotron::NemotronVision;
+use super::paddle::PaddleVision;
 use super::pixtral::Pixtral;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
@@ -60,6 +61,7 @@ pub(crate) enum Vision {
     Lfm3(Box<Lfm3Vision>),
     Nemotron(Box<NemotronVision>),
     Kimi(Box<KimiVision>),
+    Paddle(Box<PaddleVision>),
 }
 
 impl Vision {
@@ -83,6 +85,7 @@ impl Vision {
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
             "kimivl" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
+            "paddleocr" => Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -107,6 +110,7 @@ impl Vision {
             Vision::Lfm3(lfm3) => lfm3.width(),
             Vision::Nemotron(nemotron) => nemotron.width(),
             Vision::Kimi(kimi) => kimi.width(),
+            Vision::Paddle(paddle) => paddle.width(),
         }
     }
 
@@ -136,6 +140,7 @@ impl Vision {
                 pieces.push(Piece::Media(nemotron.encode(projector, image)?))
             }
             Vision::Kimi(kimi) => pieces.push(Piece::Media(kimi.encode(projector, image)?)),
+            Vision::Paddle(paddle) => pieces.push(Piece::Media(paddle.encode(projector, image)?)),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));

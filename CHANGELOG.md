@@ -44,6 +44,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **PaddleOCR-VL reads.** Its encoder is SigLIP with resized learned
+  positions and a 2D rope, and a layer norm and a merge of squares of 2 by 2
+  rows before its network. Its rows agree with llama.cpp's to 0.9993 and
+  better, in about three quarters of llama.cpp's time, and it reads the text
+  of an image as llama.cpp does.
 - **Kimi-VL sees.** MoonViT resizes its learned positions to the image as
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993

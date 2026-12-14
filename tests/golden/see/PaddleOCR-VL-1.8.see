@@ -1,0 +1,7 @@
+model PaddleOCR-VL-1.8.gguf
+mmproj mmproj-PaddleOCR-VL-1.8.gguf
+image text.png
+text 100273 2969 93963 93919 101305
+media 156
+text 101306 93972 2497 93963 23 92267 93963 23
+greedy 42132 1315 9798 69660 93971 18533 93919 5 3 5 9 2

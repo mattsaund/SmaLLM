@@ -587,6 +587,13 @@ fn mobilevlm_v2_1_7b_sees() {
     check_seeing("MobileVLM_V2-1.7B");
 }
 
+/// PaddleOCR-VL's SigLIP with a 2D rope, under its M-RoPE model, reading
+/// the text of `text.png`.
+#[test]
+fn paddleocr_vl_1_8_reads() {
+    check_seeing("PaddleOCR-VL-1.8");
+}
+
 /// Pixtral's encoder, with Mistral Small 3.1's merge of patches, under an
 /// OCR model that reads the text of `text.png`.
 #[test]
