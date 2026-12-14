@@ -53,7 +53,12 @@ The leads in speed, memory and size have to hold. These come first:
       mask of their own. Its rows match DeepSeek's code to 1.000000, llama.cpp's to 0.998 (one row of a tiled image
       at 0.89), and it encodes 1.06 to 1.09 times as fast. Its Qwen2 with rows rounded to 8 bits would take 10
       percent less time, at 0.9994.
-- [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's meet theirs. InternVL3's tiles take 1.7 times as
+- [x] HunyuanOCR's: a ViT with its positions resized as Tencent's code resizes them, a projector of convolutions
+      with a newline after each line and learned rows around, placed by the model by column and line (XD-RoPE).
+      Tencent's code resizes images with a bicubic filter and has exact GELUs, where llama.cpp uses Lanczos and
+      tanh. Its rows match Tencent's code to 1.000000 with float rows (0.9992 rounded to 8 bits), llama.cpp's to
+      0.996 (a photo's worst row 0.84), and it encodes 1.2 times as fast.
+- [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's and HunyuanOCR's meet theirs. InternVL3's tiles take 1.7 times as
       long that way and Gemma 4's 1.3 times, so it would need to buy them more than it costs.
 - [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's and 4.7's (their merger inside the encoder),
       Inkling 2's and the rest.

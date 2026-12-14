@@ -26,6 +26,7 @@
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
 //! | `minicpmv.rs`  | MiniCPM-V's slices and resampler.                    |
 //! | `deepseekocr.rs` | DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2. |
+//! | `hunyuan.rs`   | HunyuanOCR's ViT and convolution projector.          |
 //! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
@@ -49,6 +50,7 @@ mod gemma4;
 mod gemma4a;
 mod granite;
 mod granite4v;
+mod hunyuan;
 mod internvl;
 mod kimi;
 mod lfm2;

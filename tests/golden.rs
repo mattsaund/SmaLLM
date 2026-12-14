@@ -682,6 +682,14 @@ fn deepseek_ocr_2_reads() {
     check_seeing("DeepSeek-OCR-2");
 }
 
+/// HunyuanOCR: a ViT with resized positions and a projector of
+/// convolutions, whose rows its model places by column and line, reading
+/// the text of `text.png`.
+#[test]
+fn hunyuan_ocr_reads() {
+    check_seeing("HunyuanOCR");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

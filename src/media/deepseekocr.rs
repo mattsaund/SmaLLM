@@ -48,7 +48,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, read_row};
+use super::vision::{Common, Conv, PatchEmbedding, convolve, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
@@ -81,9 +81,6 @@ const GRAY: [u8; 3] = [127, 127, 127];
 /// Rows that SAM's network takes at once, so that its middle stays small.
 const NETWORK_ROWS: usize = 1024;
 
-/// Floats of patches that a convolution gathers at once.
-const PATCH_FLOATS: usize = 1 << 21;
-
 /// One of SAM's blocks.
 struct SamBlock {
     norm1: Norm,
@@ -99,36 +96,6 @@ struct SamBlock {
     norm2: Norm,
     up: Linear,
     down: Linear,
-}
-
-/// A convolution: the kernel of each output as a row of the matrix, each
-/// input channel's square in turn, line by line.
-struct Conv {
-    kernels: Linear,
-    size: usize,
-    inputs: usize,
-}
-
-impl Conv {
-    fn bind(projector: &Projector, name: &str, size: usize) -> Result<Conv> {
-        let outputs = projector
-            .gguf()
-            .tensor(name)
-            .and_then(|tensor| tensor.dims.last().copied())
-            .ok_or_else(|| Error::format(format!("the encoder has no {name}")))?;
-        let kernels = vit::matrix_of(projector, name, outputs)?;
-        let inputs = kernels.matrix.cols / (size * size);
-        if inputs == 0 || inputs * size * size != kernels.matrix.cols {
-            return Err(Error::format(format!(
-                "{name} is not a {size} by {size} kernel"
-            )));
-        }
-        Ok(Conv {
-            kernels,
-            size,
-            inputs,
-        })
-    }
 }
 
 /// SAM's ViT-B and the convolutions after it.
@@ -210,12 +177,12 @@ impl Sam {
                 down: projector.linear(&name("mlp.lin2"), width, n_ff)?,
             });
         }
-        let neck = Conv::bind(projector, "v.sam.neck.0.weight", 1)?;
+        let neck = Conv::bind(projector, "v.sam.neck.0", 1)?;
         let channels = neck.kernels.rows;
-        let neck_conv = Conv::bind(projector, "v.sam.neck.2.weight", 3)?;
+        let neck_conv = Conv::bind(projector, "v.sam.neck.2", 3)?;
         let shrink = [
-            Conv::bind(projector, "v.sam.net_2.weight", 3)?,
-            Conv::bind(projector, "v.sam.net_3.weight", 3)?,
+            Conv::bind(projector, "v.sam.net_2", 3)?,
+            Conv::bind(projector, "v.sam.net_3", 3)?,
         ];
         let chained = neck.inputs == width
             && neck_conv.inputs == channels
@@ -274,10 +241,11 @@ impl Sam {
         drop(x);
         let mut normed = vec![0.0f32; y.len()];
         vit::layer_norm_rows(projector, &y, &self.neck_norm1, SAM_EPS, &mut normed);
-        let (y, _) = convolve(projector, &normed, grid, &self.neck_conv, 1, 1);
+        let (y, _) = convolve(projector, &normed, (grid, grid), &self.neck_conv, 1, 1);
         vit::layer_norm_rows(projector, &y, &self.neck_norm2, SAM_EPS, &mut normed);
-        let (y, half) = convolve(projector, &normed, grid, &self.shrink[0], 2, 1);
-        convolve(projector, &y, half, &self.shrink[1], 2, 1)
+        let (y, (half, _)) = convolve(projector, &normed, (grid, grid), &self.shrink[0], 2, 1);
+        let (y, (quarter, _)) = convolve(projector, &y, (half, half), &self.shrink[1], 2, 1);
+        (y, quarter)
     }
 
     /// One block over the rows of a square of `grid` by `grid` patches, in
@@ -454,54 +422,6 @@ fn relative_table(table: &[f32], head_dim: usize, len: usize) -> Cow<'_, [f32]> 
         }
     }
     Cow::Owned(out)
-}
-
-/// A convolution of `conv.size` by `conv.size` over every channel of `x`,
-/// `side` by `side` places of `conv.inputs` channels each, with `pad` zeros
-/// around it and a step of `stride`, as PyTorch's `Conv2d` computes it. The
-/// patches are gathered a band of lines at a time, so they stay small.
-/// Returns the places out and their side.
-fn convolve(
-    projector: &Projector,
-    x: &[f32],
-    side: usize,
-    conv: &Conv,
-    stride: usize,
-    pad: usize,
-) -> (Vec<f32>, usize) {
-    let (k, inputs, outputs) = (conv.size, conv.inputs, conv.kernels.rows);
-    let out_side = (side + 2 * pad - k) / stride + 1;
-    let cols = inputs * k * k;
-    let band = (PATCH_FLOATS / (out_side * cols)).clamp(1, out_side);
-    let mut out = vec![0.0f32; out_side * out_side * outputs];
-    let mut patches = Vec::new();
-    for first in (0..out_side).step_by(band) {
-        let lines = band.min(out_side - first);
-        patches.clear();
-        patches.resize(lines * out_side * cols, 0.0);
-        for (index, patch) in patches.chunks_mut(cols).enumerate() {
-            let (oy, ox) = (first + index / out_side, index % out_side);
-            for ky in 0..k {
-                let y = (oy * stride + ky).wrapping_sub(pad);
-                if y >= side {
-                    continue;
-                }
-                for kx in 0..k {
-                    let column = (ox * stride + kx).wrapping_sub(pad);
-                    if column >= side {
-                        continue;
-                    }
-                    let place = &x[(y * side + column) * inputs..][..inputs];
-                    for (channel, &value) in place.iter().enumerate() {
-                        patch[(channel * k + ky) * k + kx] = value;
-                    }
-                }
-            }
-        }
-        let rows = &mut out[first * out_side * outputs..(first + lines) * out_side * outputs];
-        vit::multiply(projector, &patches, cols, &mut [(&conv.kernels, rows)]);
-    }
-    (out, out_side)
 }
 
 /// The grid of tiles for an image of `width` by `height`, tiles across and

@@ -32,6 +32,7 @@ use super::deepseekocr::DeepseekOcr;
 use super::gemm;
 use super::gemma4::Gemma4;
 use super::granite4v::Granite4Vision;
+use super::hunyuan::HunyuanOcr;
 use super::internvl::InternVl;
 use super::kimi::KimiVision;
 use super::lfm2::Lfm2;
@@ -74,6 +75,7 @@ pub(crate) enum Vision {
     Janus(Box<Janus>),
     Paddle(Box<PaddleVision>),
     DeepseekOcr(Box<DeepseekOcr>),
+    Hunyuan(Box<HunyuanOcr>),
 }
 
 impl Vision {
@@ -110,6 +112,7 @@ impl Vision {
             "deepseekocr" | "deepseekocr2" => {
                 Ok(Vision::DeepseekOcr(Box::new(DeepseekOcr::bind(projector)?)))
             }
+            "hunyuanvl" => Ok(Vision::Hunyuan(Box::new(HunyuanOcr::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -140,6 +143,7 @@ impl Vision {
             Vision::Janus(janus) => janus.width(),
             Vision::Paddle(paddle) => paddle.width(),
             Vision::DeepseekOcr(deepseek) => deepseek.width(),
+            Vision::Hunyuan(hunyuan) => hunyuan.width(),
         }
     }
 
@@ -177,6 +181,9 @@ impl Vision {
             Vision::Janus(janus) => pieces.push(Piece::Media(janus.encode(projector, image)?)),
             Vision::Paddle(paddle) => pieces.push(Piece::Media(paddle.encode(projector, image)?)),
             Vision::DeepseekOcr(deepseek) => pieces.extend(deepseek.encode(projector, image)?),
+            Vision::Hunyuan(hunyuan) => {
+                pieces.push(Piece::Media(hunyuan.encode(projector, image)?))
+            }
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -334,6 +341,96 @@ impl PatchEmbedding {
         }
         rows
     }
+}
+
+/// A convolution: the kernel of each output as a row of the matrix, each
+/// input channel's square in turn, line by line, with a bias where the file
+/// has one.
+pub(crate) struct Conv {
+    pub kernels: Linear,
+    pub size: usize,
+    pub inputs: usize,
+}
+
+impl Conv {
+    /// The convolution `{name}.weight` of the file, `size` by `size`, with
+    /// the bias `{name}.bias` where there is one.
+    pub fn bind(projector: &Projector, name: &str, size: usize) -> Result<Conv> {
+        let weight = format!("{name}.weight");
+        let outputs = projector
+            .gguf()
+            .tensor(&weight)
+            .and_then(|tensor| tensor.dims.last().copied())
+            .ok_or_else(|| Error::format(format!("the encoder has no {weight}")))?;
+        let mut kernels = vit::matrix_of(projector, &weight, outputs)?;
+        let inputs = kernels.matrix.cols / (size * size);
+        if inputs == 0 || inputs * size * size != kernels.matrix.cols {
+            return Err(Error::format(format!(
+                "{weight} is not a {size} by {size} kernel"
+            )));
+        }
+        let bias = format!("{name}.bias");
+        if projector.gguf().tensor(&bias).is_some() {
+            kernels.bias = Some(projector.vector(&bias, outputs)?);
+        }
+        Ok(Conv {
+            kernels,
+            size,
+            inputs,
+        })
+    }
+}
+
+/// Floats of patches that a convolution gathers at once.
+const PATCH_FLOATS: usize = 1 << 21;
+
+/// A convolution of `conv.size` by `conv.size` over every channel of `x`,
+/// `width` by `height` places of `conv.inputs` channels each, line by line,
+/// with `pad` zeros around it and a step of `stride`, as PyTorch's `Conv2d`
+/// computes it. The patches are gathered a band of lines at a time, so they
+/// stay small. Returns the places out and their sides.
+pub(crate) fn convolve(
+    projector: &Projector,
+    x: &[f32],
+    (width, height): (usize, usize),
+    conv: &Conv,
+    stride: usize,
+    pad: usize,
+) -> (Vec<f32>, (usize, usize)) {
+    let (k, inputs, outputs) = (conv.size, conv.inputs, conv.kernels.rows);
+    let out_w = (width + 2 * pad - k) / stride + 1;
+    let out_h = (height + 2 * pad - k) / stride + 1;
+    let cols = inputs * k * k;
+    let band = (PATCH_FLOATS / (out_w * cols)).clamp(1, out_h);
+    let mut out = vec![0.0f32; out_w * out_h * outputs];
+    let mut patches = Vec::new();
+    for first in (0..out_h).step_by(band) {
+        let lines = band.min(out_h - first);
+        patches.clear();
+        patches.resize(lines * out_w * cols, 0.0);
+        for (index, patch) in patches.chunks_mut(cols).enumerate() {
+            let (oy, ox) = (first + index / out_w, index % out_w);
+            for ky in 0..k {
+                let y = (oy * stride + ky).wrapping_sub(pad);
+                if y >= height {
+                    continue;
+                }
+                for kx in 0..k {
+                    let column = (ox * stride + kx).wrapping_sub(pad);
+                    if column >= width {
+                        continue;
+                    }
+                    let place = &x[(y * width + column) * inputs..][..inputs];
+                    for (channel, &value) in place.iter().enumerate() {
+                        patch[(channel * k + ky) * k + kx] = value;
+                    }
+                }
+            }
+        }
+        let rows = &mut out[first * out_w * outputs..(first + lines) * out_w * outputs];
+        vit::multiply(projector, &patches, cols, &mut [(&conv.kernels, rows)]);
+    }
+    (out, (out_w, out_h))
 }
 
 /// What the encoders of SigLIP share: square images in patches with

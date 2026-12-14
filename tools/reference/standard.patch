@@ -71,6 +71,20 @@
                          get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
                          GGML_ASSERT(hparams.n_merge == 2 || hparams.n_merge == 4);
  
+@@ -1254,9 +1258,11 @@
+                 case PROJECTOR_TYPE_HUNYUANVL:
+                     {
+                         hparams.n_merge = 2;
+-                        hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
++                        // Tencent's processor resizes with Pillow's default, bicubic,
++                        // though its settings name Lanczos, and its GELUs are exact
++                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                         hparams.image_resize_pad = PAD_NONE;
+-                        hparams.ffn_op = FFN_GELU;
++                        hparams.ffn_op = FFN_GELU_ERF;
+                         hparams.set_limit_image_tokens(256, 16384);
+                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
 @@ -1096,7 +1096,9 @@
@@ -258,3 +272,14 @@
      } else if (mode == GGML_SCALE_MODE_BILINEAR) {
          for (int64_t i3 = 0; i3 < ne3; i3++) {
              const int64_t i03 = i3 / sf3;
+--- a/tools/mtmd/models/hunyuanvl.cpp
++++ b/tools/mtmd/models/hunyuanvl.cpp
+@@ -27,7 +27,7 @@
+     if (model.mm_0_b) {
+         cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_0_b, 1, 1, model.mm_0_b->ne[0]));
+     }
+-    cur = ggml_gelu(ctx0, cur);
++    cur = ggml_gelu_erf(ctx0, cur);
+     cur = ggml_conv_2d(ctx0, model.mm_1_w, cur, 1, 1, 0, 0, 1, 1);
+     if (model.mm_1_b) {
+         cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_1_b, 1, 1, model.mm_1_b->ne[0]));

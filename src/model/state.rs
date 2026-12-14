@@ -302,6 +302,7 @@ fn save_media(out: &mut Writer<'_>, span: &Span) -> Result<()> {
     let (kind, width, height) = match media.layout() {
         Layout::Line => (0, media.len(), 1),
         Layout::Grid { width, height } => (1, width, height),
+        Layout::Framed { width, height } => (2, width, height),
     };
     out.u32(kind)?;
     out.u64(width as u64)?;
@@ -328,6 +329,7 @@ fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<
     let layout = match kind {
         0 if height == 1 && width == len => Layout::Line,
         1 => Layout::Grid { width, height },
+        2 => Layout::Framed { width, height },
         _ => return Err(damaged()),
     };
     let mut rows = vec![0.0; len * row_width];

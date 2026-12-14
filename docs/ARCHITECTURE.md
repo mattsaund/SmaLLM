@@ -966,7 +966,10 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    their scores, then a CLIP ViT-L that reads SAM's output in place of
    patches. The two are mapped side by side (`media/deepseekocr.rs`).
    DeepSeek-OCR 2 reads SAM's output with a Qwen2 instead, whose learned
-   queries are what come out.
+   queries are what come out. HunyuanOCR merges squares of 2 by 2 patches
+   with a convolution and puts a newline row after each line and a learned
+   row before and after the image, and its model places the rows between by
+   column and line (`media/hunyuan.rs`).
 
 Matrices of floats meet the thousands of patches of an image as a matrix
 multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16

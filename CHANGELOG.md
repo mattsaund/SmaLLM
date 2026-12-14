@@ -59,6 +59,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **HunyuanOCR reads.** Its encoder is a ViT whose learned positions are
+  resized as Tencent's code resizes them, and a projector of two
+  convolutions with a newline row after each line and a learned row before
+  and after the image. Its language model places the rows by column and line
+  as well as in order (HunYuan's XD-RoPE), a new layout of media. It follows
+  Tencent's code where llama.cpp departs from it: a bicubic resize, though
+  the file's settings name Lanczos, and exact GELUs. Its rows match
+  Tencent's code in double precision to 1.000000, and come 1.2 times as fast
+  as llama.cpp's, which match it to 0.996.
 - **DeepSeek-OCR reads.** Its encoder is SAM's ViT-B, whose blocks attend in
   windows of 14 by 14 patches but for four that see the whole image, with
   positions relative to the query added to the scores. Its output stands in
