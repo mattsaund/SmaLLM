@@ -12,8 +12,11 @@ side of that comparison.
 | `stbi.c` | Decodes images with llama.cpp's `stb_image`, for `tests/golden/images`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
+| `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
+| `standard.patch` | Five of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, DeepSeek-OCR's positions, GELU and padding, and HunyuanOCR's resize and GELUs. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -161,6 +164,15 @@ The weights are 32-bit floats, so the engines should agree to about four
 digits. The last column is llama.cpp against SmaLLM in exact float math with
 a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
 
+llama.cpp names GPT-J but cannot run it. `hf.py` writes the same kind of
+random model and compares SmaLLM with Hugging Face's transformers on it.
+Unlike the rest of this folder it needs packages, in a venv of their own:
+
+```sh
+python3 -m venv venv && venv/bin/pip install torch transformers
+venv/bin/python tools/reference/hf.py hf
+```
+
 ## Compare accuracy
 
 `ref ids` and `ref logits` write the raw logits llama.cpp computes. Set
@@ -188,6 +200,57 @@ The first prints the prompt and the greedy tokens as the `context` and
 second writes the wave of the codes in a file, without the quiet start.
 `tests/golden/speech` holds both for one text, and 48 of its codes.
 
+## Where llama.cpp departs from the models
+
+`standard.patch` changes five of llama.cpp's encoders where they differ
+from how the models were trained, and SmaLLM's encoders of those models are
+compared with a build that has it. In the LLaVA graph, CLIP's class row goes
+first, at the first position, as CLIP has it. llama.cpp puts it after the
+patches, so each patch takes its neighbor's learned position and the class
+row takes the place of the first patch. And all the blocks of such a file
+run: llama.cpp's converter already left out CLIP's last layer, and llama.cpp
+runs one block fewer still, which reads the layer before the one LLaVA was
+trained on (LLaVA, BakLLaVA, Yi-VL and MobileVLM). Llama 4's pixel shuffle
+gets the last turn that llama.cpp leaves out, so the squares of patches go
+line by line. MiniCPM-V 2.5 to 4.5 slice their images as their processor
+does, with the slicer llama.cpp has for 4.6, the slices' image stretched
+rather than padded, and the image's number before it from 2.6 on. MiniCPM-V
+4.6 and 4.7 and MiniCPM-OCR stretch their slices' image as well.
+
+DeepSeek-OCR follows DeepSeek's own code. Its learned positions are resized
+for the tiles with smoothing, as `F.interpolate(antialias=True)` resizes
+them, which the patch adds to ggml's bicubic filter. CLIP's table keeps the
+class row's position first and is resized along its own square (llama.cpp
+resizes the table of 1,024 by 257 as if it were the image). SAM's GELU is
+exact, the whole image is padded as Pillow's `ImageOps.pad` pads it, halves
+rounded to even, and no newline follows the image. Its comparisons also want
+the encoder's file in 32-bit floats (`to_f32.py`), `REF_FLASH=0`, and a PNG
+image. With Q8_0 weights llama.cpp rounds the rows to 8 bits before each
+product, which moves a few of SAM's rows far (to 0.62). JPEG decoders differ
+by a little in the pixels, which moves the rows by as much. So prepared, the
+patched build matches DeepSeek's code run in double precision to 1.0000000,
+and so does SmaLLM. DeepSeek-OCR 2 shares its SAM and markup, and so the same
+changes.
+
+HunyuanOCR follows Tencent's code: its images are resized with Pillow's
+bicubic filter, its default, though the processor's settings name Lanczos,
+and its two GELUs are exact.
+
+Build it beside the release's libraries and point the harness at it:
+
+```sh
+cd llama.cpp && patch -p1 < ../SmaLLM/tools/reference/standard.patch
+cmake -S . -B build-standard -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON \
+    -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-standard --config Release -j --target mtmd ggml-cpu
+export LD_LIBRARY_PATH=build-standard/bin
+export REF_CPU_BACKEND=build-standard/bin/libggml-cpu.so
+```
+
+The separators that Llama 4's processor writes between tiles are not in the
+patch, as they change no rows. llama.cpp writes none, and SmaLLM writes
+them.
+
 ## Compare images and sounds
 
 `media.c` gives an image or a sound to a model through the encoders of its
@@ -205,9 +268,23 @@ prints the pieces of a prompt, the ids of each run of text and the rows of
 each piece of media, and the greedy tokens after it. `logits` writes the
 logits after the prompt. The prompt's text has `<__media__>` where the
 image or sound goes. `tests/compare.rs` holds SmaLLM's encoders of images
-to the first and the last, by hand. Each file in
+to the first and the last, by hand. `REF_FLASH=0` runs the encoders
+without flash attention, which mtmd turns on by default. Its keys and values
+of 16 bits move a few rows of deep encoders, which shows how far llama.cpp
+is from itself there. Each file in
 `tests/golden/hear` is three lines that name the model, the encoders and
 the sound, followed by what `greedy` printed. Give llama.cpp the sound at
 16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of
 its own, which makes rows that differ a little.
+
+SmaLLM's encoders keep their rows as floats against quantized weights.
+llama.cpp rounds them to 8 bits for a quantized `mmproj` file, which leaves
+some rows of most encoders far from what floats give. To compare the same
+arithmetic, give llama.cpp a copy of the file in floats, which `to_f32.py`
+writes with llama.cpp's `gguf-py`, and SmaLLM the original:
+
+```sh
+python3 to_f32.py llama.cpp/gguf-py mmproj-X-Q8_0.gguf mmproj-X-f32.gguf
+REF_FLASH=0 ./media rows model.gguf mmproj-X-f32.gguf photo.jpg rows.bin
+```
 

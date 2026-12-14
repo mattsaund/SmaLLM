@@ -171,7 +171,14 @@ impl Pass<'_, '_> {
             sources: &sources[..used],
         };
         let attended = &mut a.attended[..n_active * n_head * width];
-        attend_rows(&self.engine, self.parts, &query, &a.slots, attended);
+        attend_rows(
+            &self.engine,
+            self.parts,
+            &query,
+            &a.slots,
+            &mut a.partials,
+            attended,
+        );
         let rows = attended.chunks_exact_mut(n_head * width);
         for (row, token) in rows.zip(run.active.clone()) {
             let angles = rope.row(run.index, token);

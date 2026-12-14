@@ -37,6 +37,13 @@ pub enum Layout {
     /// Models that rotate positions by the place in an image (M-RoPE) give
     /// each row its line and column. Others count the rows as a line.
     Grid { width: usize, height: usize },
+    /// A first and a last row placed as text, and between them `height`
+    /// lines of `width` rows each: HunyuanOCR's image, whose lines end in a
+    /// newline row. Models that rotate positions by the place in an image
+    /// give the rows between their place in the sequence, their column and
+    /// their line (HunYuan's XD-RoPE). Every row takes a place of the
+    /// sequence.
+    Framed { width: usize, height: usize },
 }
 
 /// A piece of media as a model reads it: rows of embeddings.
@@ -65,12 +72,23 @@ impl Media {
             )));
         }
         let count = rows.len() / width;
-        if let Layout::Grid { width, height } = layout {
-            if width.checked_mul(height) != Some(count) {
+        let framed = |width: usize, height: usize| {
+            width
+                .checked_mul(height)
+                .and_then(|inner| inner.checked_add(2))
+        };
+        match layout {
+            Layout::Grid { width, height } if width.checked_mul(height) != Some(count) => {
                 return Err(Error::invalid(format!(
                     "{count} rows are not a grid of {width} by {height}"
                 )));
             }
+            Layout::Framed { width, height } if framed(width, height) != Some(count) => {
+                return Err(Error::invalid(format!(
+                    "{count} rows are not a grid of {width} by {height} and two more"
+                )));
+            }
+            _ => {}
         }
         Ok(Media {
             rows,
@@ -141,16 +159,30 @@ impl Media {
     /// the line, the column and a fourth number. An image's rows share the
     /// time and count lines and columns from it, with a fourth number of
     /// zero. A sound's rows count up in all four, as llama.cpp places them.
+    /// A framed image's first and last rows count up in all four, and the
+    /// rows between count up in the first and give their column, their line
+    /// and zero, in the order of HunYuan's sections.
     pub(crate) fn axes(&self, first: usize) -> Vec<[u32; 4]> {
         let first = first as u32;
+        let len = self.len();
         match self.layout {
-            Layout::Grid { width, .. } => (0..self.len())
+            Layout::Grid { width, .. } => (0..len)
                 .map(|row| {
                     let (line, column) = ((row / width) as u32, (row % width) as u32);
                     [first, first + line, first + column, 0]
                 })
                 .collect(),
-            Layout::Line => (0..self.len()).map(|row| [first + row as u32; 4]).collect(),
+            Layout::Framed { width, .. } => (0..len)
+                .map(|row| {
+                    let at = first + row as u32;
+                    if row == 0 || row == len - 1 {
+                        return [at; 4];
+                    }
+                    let place = row - 1;
+                    [at, (place % width) as u32, (place / width) as u32, 0]
+                })
+                .collect(),
+            Layout::Line => (0..len).map(|row| [first + row as u32; 4]).collect(),
         }
     }
 }
@@ -404,6 +436,26 @@ mod tests {
         let sound = Media::new(vec![0.0; 3], 1, Layout::Line, 0).unwrap();
         assert_eq!(sound.positions(true), 3);
         assert_eq!(sound.axes(10)[2], [12; 4]);
+    }
+
+    #[test]
+    fn a_framed_image_is_placed_as_hunyuan_places_it() {
+        // Two lines of three rows (two squares and a newline), between a
+        // first and a last row: eight rows, each a place of the sequence.
+        let framed = Layout::Framed {
+            width: 3,
+            height: 2,
+        };
+        assert!(Media::new(vec![0.0; 7], 1, framed, 0).is_err());
+        let image = Media::new(vec![0.0; 8], 1, framed, 0).unwrap();
+        assert_eq!(image.positions(true), 8);
+        let axes = image.axes(10);
+        // The first and last rows count up in all four, as text does.
+        assert_eq!((axes[0], axes[7]), ([10; 4], [17; 4]));
+        // The rows between: their place, their column, their line, zero.
+        assert_eq!(axes[1], [11, 0, 0, 0]);
+        assert_eq!(axes[3], [13, 2, 0, 0]);
+        assert_eq!(axes[5], [15, 1, 1, 0]);
     }
 
     #[test]

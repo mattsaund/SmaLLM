@@ -1,0 +1,285 @@
+--- a/tools/mtmd/models/llava.cpp
++++ b/tools/mtmd/models/llava.cpp
+@@ -15,7 +15,8 @@
+         int il_last = hparams.n_layer - 1;
+         int deepest_feature_layer = -1;
+ 
+-        if (proj_type == PROJECTOR_TYPE_MINICPMV || proj_type == PROJECTOR_TYPE_GLM_EDGE) {
++        // the converter already left CLIP's last layer out of the LLaVA files with a class row
++        if (proj_type == PROJECTOR_TYPE_MINICPMV || proj_type == PROJECTOR_TYPE_GLM_EDGE || model.class_embedding) {
+             il_last += 1;
+         }
+ 
+@@ -33,7 +34,8 @@
+ 
+     // concat class_embeddings and patch_embeddings
+     if (model.class_embedding) {
+-        inp = ggml_concat(ctx0, inp, model.class_embedding, 1);
++        // the class row first, at position 0, as CLIP was trained
++        inp = ggml_concat(ctx0, model.class_embedding, inp, 1);
+     }
+ 
+     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
+--- a/tools/mtmd/models/llama4.cpp
++++ b/tools/mtmd/models/llama4.cpp
+@@ -68,7 +68,8 @@
+             n_patches_x / scale_factor,
+             n_patches_y / scale_factor,
+             bsz);
+-        //cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
++        // the last turn of Llama 4's pixel shuffle: squares line by line
++        cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
+         // flatten to 2D
+         cur = ggml_cont_2d(ctx0, cur,
+             n_embd * scale_factor * scale_factor,
+--- a/tools/mtmd/mtmd-image.h
++++ b/tools/mtmd/mtmd-image.h
+@@ -232,6 +232,16 @@
+     }
+ };
+ 
++// MiniCPM-V 2.5 to 4.5 (resampler): the processor's slicing, aligned to a patch
++struct mtmd_image_preprocessor_minicpmv_resampler : mtmd_image_preprocessor_minicpmv {
++    using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
++
++protected:
++    int get_slice_align() const override {
++        return hparams.patch_size;
++    }
++};
++
+ // MiniCPM-OCR 1.0: find_best_resize aligns to patch_size * n_merge (28 in 4x).
+ struct mtmd_image_preprocessor_minicpm_ocr_1_0 : mtmd_image_preprocessor_minicpmv {
+     using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -323,6 +323,8 @@
+                         if (hparams.minicpmv_version == 0) {
+                             hparams.minicpmv_version = 2; // default to 2 if not set
+                         }
++                        // the processor stretches the image of the slices to its size
++                        hparams.image_pad_rf = PAD_NONE;
+                     } break;
+                 case PROJECTOR_TYPE_MINICPMV4_6:
+                 case PROJECTOR_TYPE_MINICPMV4_7:
+@@ -331,6 +333,8 @@
+                         // MiniCPM-V 4.6/4.7 unified merger projector
+                         // ViT merger 2x2 + final merger 2x2 = 4x spatial merge per dimension
+                         hparams.n_merge = 4;
++                        // the processors stretch the image of the slices to its size
++                        hparams.image_pad_rf = PAD_NONE;
+                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                         GGML_ASSERT(hparams.n_merge == 2 || hparams.n_merge == 4);
+ 
+@@ -1254,9 +1258,11 @@
+                 case PROJECTOR_TYPE_HUNYUANVL:
+                     {
+                         hparams.n_merge = 2;
+-                        hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
++                        // Tencent's processor resizes with Pillow's default, bicubic,
++                        // though its settings name Lanczos, and its GELUs are exact
++                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                         hparams.image_resize_pad = PAD_NONE;
+-                        hparams.ffn_op = FFN_GELU;
++                        hparams.ffn_op = FFN_GELU_ERF;
+                         hparams.set_limit_image_tokens(256, 16384);
+                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1096,7 +1096,9 @@
+                     } else if (minicpmv_version != 0) {
+                         throw std::runtime_error(mtmd_format("unsupported minicpmv version: %d\n", minicpmv_version));
+                     }
+-                    image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(models.v.get());
++                    // the processor's slicing and the image's number, from 2.6 on
++                    has_prompt_img_id = minicpmv_version != 2;
++                    image_preproc = std::make_unique<mtmd_image_preprocessor_minicpmv_resampler>(models.v.get());
+                 } break;
+             case PROJECTOR_TYPE_MINICPMV4_6:
+             case PROJECTOR_TYPE_MINICPMV4_7:
+@@ -1386,7 +1388,8 @@
+             case PROJECTOR_TYPE_DEEPSEEKOCR:
+             case PROJECTOR_TYPE_DEEPSEEKOCR2:
+                 {
+-                    img_end = "\n"; // prevent empty batch on llama-server
++                    // DeepSeek's code puts no text after the image
++                    img_end = "";
+                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
+                     ov_img_first = false;
+                 } break;
+--- a/tools/mtmd/models/deepseekocr.cpp
++++ b/tools/mtmd/models/deepseekocr.cpp
+@@ -139,8 +139,9 @@
+     if (str_size != tgt_size) {
+         ggml_tensor * old_pos_embed = nullptr;
+         old_pos_embed               = ggml_cont(ctx0, ggml_permute(ctx0, model.pos_embed, 2, 0, 1, 3));
++        // smoothed as it shrinks, as DeepSeek's F.interpolate(antialias=True)
+         ggml_tensor * new_pos_embed =
+-            ggml_interpolate(ctx0, old_pos_embed, tgt_size, tgt_size, n_embd, 1, GGML_SCALE_MODE_BICUBIC);
++            ggml_interpolate(ctx0, old_pos_embed, tgt_size, tgt_size, n_embd, 1, GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ANTIALIAS);
+         new_pos_embed = ggml_cont(ctx0, ggml_permute(ctx0, new_pos_embed, 1, 2, 0, 3));
+         cur           = ggml_add(ctx0, inpL, new_pos_embed);
+     } else {
+@@ -236,8 +237,9 @@
+         cur = build_norm(inpFF, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, sam_eps, il);
+ 
+         // ffn
++        // SAM's GELU is exact (nn.GELU)
+         cur = build_ffn(cur, layer.ff_up_w, layer.ff_up_b, nullptr, nullptr, layer.ff_down_w, layer.ff_down_b,
+-                        hparams.ffn_op, il);
++                        FFN_GELU_ERF, il);
+ 
+         // residual 2
+         cur = ggml_add(ctx0, cur, inpFF);
+@@ -328,14 +330,18 @@
+             ggml_tensor * old_pos_embd;
+             ggml_tensor * cls_tok;
+ 
+-            old_pos_embd = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], src_size * src_size,
+-                                        ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]), 0);
+-            cls_tok      = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], 1,
+-                                        ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]), src_size * src_size);
+-            new_pos_embd = ggml_interpolate(ctx0, old_pos_embd, tgt_size, tgt_size, new_pos_embd->ne[0], 1,
+-                                            GGML_SCALE_MODE_BICUBIC);
++            // the class row's position is the first row and the patches' follow it, a square
++            // resized along its own sides and smoothed as it shrinks, as DeepSeek's get_abs_pos does
++            const size_t row = ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]);
++            old_pos_embd = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], src_size * src_size, row, row);
++            cls_tok      = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], 1, row, 0);
++            old_pos_embd = ggml_reshape_3d(ctx0, ggml_cont(ctx0, old_pos_embd), n_embd, src_size, src_size);
++            old_pos_embd = ggml_cont(ctx0, ggml_permute(ctx0, old_pos_embd, 2, 0, 1, 3));
++            new_pos_embd = ggml_interpolate(ctx0, old_pos_embd, tgt_size, tgt_size, n_embd, 1,
++                                            GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ANTIALIAS);
++            new_pos_embd = ggml_cont(ctx0, ggml_permute(ctx0, new_pos_embd, 1, 2, 0, 3));
+             new_pos_embd = ggml_reshape_3d(ctx0, new_pos_embd, n_embd, tgt_size * tgt_size, 1);
+-            new_pos_embd = ggml_concat(ctx0, new_pos_embd, cls_tok, 1);
++            new_pos_embd = ggml_concat(ctx0, cls_tok, new_pos_embd, 1);
+             n_pos        = tgt_size * tgt_size + 1;
+         }
+ 
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -68,8 +68,17 @@
+ 
+             int new_width, new_height;
+             if (padding == PAD_NEAREST) {
+-                new_width  = std::min(static_cast<int>(std::round(src.get_size().width * scale)), target_resolution.width);
+-                new_height = std::min(static_cast<int>(std::round(src.get_size().height * scale)), target_resolution.height);
++                // as Pillow's ImageOps.pad: the side that does not fill its target keeps the
++                // shape, rounded half to even in double precision, as Python rounds
++                const double w = src.get_size().width, h = src.get_size().height;
++                const double tw = target_resolution.width, th = target_resolution.height;
++                new_width  = target_resolution.width;
++                new_height = target_resolution.height;
++                if (w / h > tw / th) {
++                    new_height = std::max(1, static_cast<int>(std::nearbyint(h / w * tw)));
++                } else if (w / h < tw / th) {
++                    new_width  = std::max(1, static_cast<int>(std::nearbyint(w / h * th)));
++                }
+             } else {
+                 new_width  = std::min(static_cast<int>(std::ceil(src.get_size().width * scale)), target_resolution.width);
+                 new_height = std::min(static_cast<int>(std::ceil(src.get_size().height * scale)), target_resolution.height);
+@@ -82,8 +91,8 @@
+ 
+             int offset_x, offset_y;
+             if (padding == PAD_NEAREST) {
+-                offset_x = static_cast<int>(std::round((target_resolution.width  - new_width)  / 2.0f));
+-                offset_y = static_cast<int>(std::round((target_resolution.height - new_height) / 2.0f));
++                offset_x = static_cast<int>(std::nearbyint((target_resolution.width  - new_width)  * 0.5));
++                offset_y = static_cast<int>(std::nearbyint((target_resolution.height - new_height) * 0.5));
+             } else {
+                 offset_x = (target_resolution.width  - new_width)  / 2;
+                 offset_y = (target_resolution.height - new_height) / 2;
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5195,8 +5195,8 @@
+         int64_t               ne3,
+         uint32_t              mode) {
+     GGML_ASSERT((mode & 0xFF) < GGML_SCALE_MODE_COUNT);
+-    // TODO: implement antialias for modes other than bilinear
+-    GGML_ASSERT(!(mode & GGML_SCALE_FLAG_ANTIALIAS) || (mode & 0xFF) == GGML_SCALE_MODE_BILINEAR);
++    // antialias for bilinear and bicubic
++    GGML_ASSERT(!(mode & GGML_SCALE_FLAG_ANTIALIAS) || (mode & 0xFF) == GGML_SCALE_MODE_BILINEAR || (mode & 0xFF) == GGML_SCALE_MODE_BICUBIC);
+     GGML_ASSERT(a->type == GGML_TYPE_F32);
+ 
+     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, a->type, ne0, ne1, ne2, ne3);
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -8429,6 +8429,65 @@
+                 }
+             }
+         }
++    } else if (mode == GGML_SCALE_MODE_BICUBIC && (mode_flags & GGML_SCALE_FLAG_ANTIALIAS)) {
++        // F.interpolate(..., mode="bicubic", align_corners=False, antialias=True):
++        // Keys' cubic with a = -0.5, widened by the factor it shrinks by
++        auto cubic_filter = [](float x) -> float {
++            const float a = -0.5f;
++            x = fabsf(x);
++            if (x < 1.0f) {
++                return ((a + 2.0f) * x - (a + 3.0f)) * x * x + 1.0f;
++            }
++            if (x < 2.0f) {
++                return (((x - 5.0f) * x + 8.0f) * x - 4.0f) * a;
++            }
++            return 0.0f;
++        };
++
++        const float support1  = 2.0f * std::max(1.0f, 1.0f / sf1);
++        const float invscale1 = 1.0f / std::max(1.0f, 1.0f / sf1);
++        const float support0  = 2.0f * std::max(1.0f, 1.0f / sf0);
++        const float invscale0 = 1.0f / std::max(1.0f, 1.0f / sf0);
++
++        for (int64_t i3 = 0; i3 < ne3; i3++) {
++            const int64_t i03 = i3 / sf3;
++            for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
++                const int64_t i02 = i2 / sf2;
++                for (int64_t i1 = 0; i1 < ne1; i1++) {
++                    const float y = ((float) i1 + 0.5f) / sf1;
++                    for (int64_t i0 = 0; i0 < ne0; i0++) {
++                        const float x = ((float) i0 + 0.5f) / sf0;
++
++                        const int64_t x_min = std::max<int64_t>(x - support0 + 0.5f, 0);
++                        const int64_t x_max = std::min<int64_t>(x + support0 + 0.5f, ne00);
++                        const int64_t y_min = std::max<int64_t>(y - support1 + 0.5f, 0);
++                        const int64_t y_max = std::min<int64_t>(y + support1 + 0.5f, ne01);
++
++                        // the weights of each axis, normalized apart as PyTorch does
++                        float total_x = 0.0f, total_y = 0.0f;
++                        for (int64_t sx = x_min; sx < x_max; sx++) {
++                            total_x += cubic_filter((sx - x + 0.5f) * invscale0);
++                        }
++                        for (int64_t sy = y_min; sy < y_max; sy++) {
++                            total_y += cubic_filter((sy - y + 0.5f) * invscale1);
++                        }
++
++                        float val = 0.0f;
++                        for (int64_t sy = y_min; sy < y_max; sy++) {
++                            const float weight_y = cubic_filter((sy - y + 0.5f) * invscale1) / total_y;
++                            for (int64_t sx = x_min; sx < x_max; sx++) {
++                                const float weight_x = cubic_filter((sx - x + 0.5f) * invscale0) / total_x;
++                                const float pixel = *(const float *)((const char *)src0->data + sx*nb00 + sy*nb01 + i02*nb02 + i03*nb03);
++                                val += pixel * weight_x * weight_y;
++                            }
++                        }
++
++                        float * dst_ptr = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++                        *dst_ptr = val;
++                    }
++                }
++            }
++        }
+     } else if (mode == GGML_SCALE_MODE_BILINEAR) {
+         for (int64_t i3 = 0; i3 < ne3; i3++) {
+             const int64_t i03 = i3 / sf3;
+--- a/tools/mtmd/models/hunyuanvl.cpp
++++ b/tools/mtmd/models/hunyuanvl.cpp
+@@ -27,7 +27,7 @@
+     if (model.mm_0_b) {
+         cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_0_b, 1, 1, model.mm_0_b->ne[0]));
+     }
+-    cur = ggml_gelu(ctx0, cur);
++    cur = ggml_gelu_erf(ctx0, cur);
+     cur = ggml_conv_2d(ctx0, model.mm_1_w, cur, 1, 1, 0, 0, 1, 1);
+     if (model.mm_1_b) {
+         cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_1_b, 1, 1, model.mm_1_b->ne[0]));

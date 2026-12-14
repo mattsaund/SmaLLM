@@ -145,31 +145,193 @@ impl LogMel {
     }
 }
 
+impl LogMel {
+    /// The spectrograms of pieces of `seconds` of `samples`, as
+    /// `Dots3NoteFeatureExtractor` makes them for Higgs Audio and llama.cpp
+    /// follows: each piece mirrored by 200 samples before it, and after it
+    /// too where it is whole, its own frames (one every 160 samples of it),
+    /// and Whisper's scaling over them. Each is band after band, a row of
+    /// its frames each, with the count of frames. Pieces shorter than a
+    /// frame are left out.
+    pub fn pieces(&self, samples: &[f32], seconds: usize) -> Vec<(Vec<f32>, usize)> {
+        let size = (seconds * SAMPLE_RATE as usize).max(HOP);
+        let pad = FRAME / 2;
+        let log10 = |power: f32| power.max(FLOOR).ln() * std::f32::consts::LOG10_E;
+        let mut out = Vec::new();
+        let mut frame = vec![0.0; FRAME];
+        let mut spectrum = vec![Complex::default(); FRAME / 2 + 1];
+        let mut power = vec![0.0; FRAME / 2 + 1];
+        for piece in samples.chunks(size) {
+            let n = piece.len();
+            let frames = n / HOP;
+            if frames == 0 {
+                continue;
+            }
+            let mut padded = vec![0.0f32; n + 2 * pad];
+            for (i, value) in padded.iter_mut().take(pad).enumerate() {
+                *value = piece.get(pad - i).copied().unwrap_or(0.0);
+            }
+            padded[pad..pad + n].copy_from_slice(piece);
+            if n == size {
+                for i in 0..pad {
+                    padded[n + pad + i] = n.checked_sub(2 + i).map_or(0.0, |at| piece[at]);
+                }
+            }
+            let mut logs = vec![0.0f32; frames * self.bands];
+            for index in 0..frames {
+                let start = index * HOP;
+                for (j, value) in frame.iter_mut().enumerate() {
+                    *value = padded.get(start + j).copied().unwrap_or(0.0) * self.window[j];
+                }
+                self.fft.forward(&frame, &mut spectrum);
+                for (power, bin) in power.iter_mut().zip(&spectrum) {
+                    *power = bin.norm();
+                }
+                for (band, (first, weights)) in self.filters.iter().enumerate() {
+                    let bins = &power[*first..*first + weights.len()];
+                    let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
+                    logs[band * frames + index] = log10(sum);
+                }
+            }
+            let top = logs.iter().fold(-1e20f64, |top, &v| top.max(f64::from(v))) - 8.0;
+            for value in &mut logs {
+                *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
+            }
+            out.push((logs, frames));
+        }
+        out
+    }
+
+    /// The spectrogram that Qwen3-ASR reads, as `WhisperFeatureExtractor`
+    /// makes it without truncation and llama.cpp follows: 200 samples
+    /// mirrored before the sound and after it, a frame every 160 samples
+    /// with the last one left out, and Whisper's scaling over the frames
+    /// kept, in double precision. Band after band, a row of `frames` each.
+    pub fn centered(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        let n = samples.len();
+        let pad = FRAME / 2;
+        // The padded sound: the start and the end mirrored, without their
+        // first and last samples, and silence where a short sound has none.
+        let at = |index: usize| -> f32 {
+            if index < pad {
+                samples.get(pad - index).copied().unwrap_or(0.0)
+            } else if index < pad + n {
+                samples[index - pad]
+            } else {
+                let back = index - pad - n + 2;
+                n.checked_sub(back)
+                    .and_then(|i| samples.get(i))
+                    .copied()
+                    .unwrap_or(0.0)
+            }
+        };
+        let total = n + 2 * pad;
+        let all = if total >= FRAME {
+            (total - FRAME) / HOP + 1
+        } else {
+            0
+        };
+        let frames = (n / HOP).min(all.saturating_sub(1)).max(1);
+        let log10 = |power: f32| power.max(FLOOR).ln() * std::f32::consts::LOG10_E;
+        let mut logs = vec![log10(0.0); frames * self.bands];
+        let mut frame = vec![0.0; FRAME];
+        let mut spectrum = vec![Complex::default(); FRAME / 2 + 1];
+        let mut power = vec![0.0; FRAME / 2 + 1];
+        for index in 0..frames.min(all) {
+            for (j, value) in frame.iter_mut().enumerate() {
+                *value = at(index * HOP + j) * self.window[j];
+            }
+            self.fft.forward(&frame, &mut spectrum);
+            for (power, bin) in power.iter_mut().zip(&spectrum) {
+                *power = bin.norm();
+            }
+            for (band, (first, weights)) in self.filters.iter().enumerate() {
+                let bins = &power[*first..*first + weights.len()];
+                let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
+                logs[band * frames + index] = log10(sum);
+            }
+        }
+        let top = logs
+            .iter()
+            .fold(f64::MIN, |top, &value| top.max(f64::from(value)))
+            - 8.0;
+        for value in &mut logs {
+            *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
+        }
+        (logs, frames)
+    }
+}
+
 /// The mel filters of `bands` bands over the 201 bins of a frame of 400
 /// samples at 16 kHz: triangles from one band's center to the next one's,
 /// on Slaney's mel scale, each scaled so that its area is the same.
 fn filters(bands: usize) -> Vec<(usize, Vec<f32>)> {
+    mel_filters(bands, FRAME, SAMPLE_RATE, Scale::Slaney, true)
+}
+
+/// A Hann window of `length` samples as llama.cpp's `fill_hann_window`
+/// makes it: periodic, or symmetric as NeMo's.
+pub fn hann(length: usize, periodic: bool) -> Vec<f32> {
+    let span = match periodic {
+        true => length,
+        false => length.saturating_sub(1).max(1),
+    };
+    (0..length)
+        .map(|i| {
+            let angle = (2.0 * PI * i as f64 / span as f64) as f32;
+            (0.5 * (1.0 - f64::from(angle.cos()))) as f32
+        })
+        .collect()
+}
+
+/// How a mel scale measures a frequency.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scale {
+    /// Slaney's, as librosa has it: linear below 1 kHz, logarithmic above.
+    Slaney,
+    /// HTK's: `2595 log10(1 + hz / 700)`.
+    Htk,
+}
+
+/// The mel filters of `bands` bands over the `fft / 2 + 1` bins of a frame
+/// of `fft` samples at `rate`, from nothing to half the rate, as llama.cpp's
+/// `fill_mel_filterbank_matrix` makes them in double precision: triangles
+/// from one band's center to the next one's, scaled so that their areas
+/// are the same where `equal_area` is set. Each band is the first bin it
+/// weighs and its weights from there on.
+pub fn mel_filters(
+    bands: usize,
+    fft: usize,
+    rate: u32,
+    scale: Scale,
+    equal_area: bool,
+) -> Vec<(usize, Vec<f32>)> {
     const MIN_LOG_HZ: f64 = 1000.0;
     const LINEAR: f64 = 3.0 / 200.0;
     let min_log_mel = MIN_LOG_HZ * LINEAR;
     let log_step = 6.4f64.ln() / 27.0;
-    let to_mel = |hz: f64| match hz < MIN_LOG_HZ {
-        true => hz * LINEAR,
-        false => min_log_mel + (hz / MIN_LOG_HZ).ln() / log_step,
+    let to_mel = |hz: f64| match (scale, hz < MIN_LOG_HZ) {
+        (Scale::Htk, _) => 2595.0 * (1.0 + hz / 700.0).log10(),
+        (Scale::Slaney, true) => hz * LINEAR,
+        (Scale::Slaney, false) => min_log_mel + (hz / MIN_LOG_HZ).ln() / log_step,
     };
-    let to_hz = |mel: f64| match mel < min_log_mel {
-        true => mel / LINEAR,
-        false => MIN_LOG_HZ * ((mel - min_log_mel) * log_step).exp(),
+    let to_hz = |mel: f64| match (scale, mel < min_log_mel) {
+        (Scale::Htk, _) => 700.0 * (10f64.powf(mel / 2595.0) - 1.0),
+        (Scale::Slaney, true) => mel / LINEAR,
+        (Scale::Slaney, false) => MIN_LOG_HZ * ((mel - min_log_mel) * log_step).exp(),
     };
-    let top = to_mel(SAMPLE_RATE as f64 / 2.0);
+    let top = to_mel(rate as f64 / 2.0);
     let edges: Vec<f64> = (0..bands + 2)
         .map(|i| to_hz(top * i as f64 / (bands + 1) as f64))
         .collect();
-    let step = SAMPLE_RATE as f64 / FRAME as f64;
+    let step = rate as f64 / fft as f64;
     (0..bands)
         .map(|band| {
             let (left, center, right) = (edges[band], edges[band + 1], edges[band + 2]);
-            let area = 2.0 / (right - left).max(1e-30);
+            let area = match equal_area {
+                true => 2.0 / (right - left).max(1e-30),
+                false => 1.0,
+            };
             let weight = |bin: usize| {
                 let hz = bin as f64 * step;
                 let rise = (hz - left) / (center - left).max(1e-30);
@@ -181,12 +343,140 @@ fn filters(bands: usize) -> Vec<(usize, Vec<f32>)> {
                 };
                 (w * area) as f32
             };
-            let bins = 0..=FRAME / 2;
+            let bins = 0..=fft / 2;
             let first = bins.clone().find(|&bin| weight(bin) != 0.0).unwrap_or(0);
             let last = bins.rev().find(|&bin| weight(bin) != 0.0).unwrap_or(first);
             (first, (first..=last).map(weight).collect())
         })
         .collect()
+}
+
+/// A spectrogram on a mel scale, its natural log taken, as llama.cpp's
+/// `log_mel_spectrogram` makes it with `use_natural_log`: frames of `fft`
+/// samples, `hop` apart, weighed by a window as long, of powers or of
+/// magnitudes, floored before the log.
+pub struct MagnitudeMel {
+    fft: RealFft,
+    window: Vec<f32>,
+    hop: usize,
+    filters: Vec<(usize, Vec<f32>)>,
+    /// Whether the magnitudes are summed into the bands, rather than the
+    /// powers (`use_magnitude`).
+    magnitude: bool,
+    /// The floor of the values whose log is taken: the least of them, or
+    /// added to each where `add_floor` is set (`mel_floor_add`).
+    floor: f32,
+    add_floor: bool,
+    /// Whether the logs are natural ones, or of ten.
+    natural: bool,
+}
+
+impl MagnitudeMel {
+    /// Frames of `fft` samples with a periodic Hann window of `window`
+    /// samples at their start, as llama.cpp computes it for Gemma 4 in
+    /// single precision, of magnitudes floored at `floor`.
+    pub fn new(
+        fft: usize,
+        window: usize,
+        hop: usize,
+        filters: Vec<(usize, Vec<f32>)>,
+        floor: f32,
+    ) -> MagnitudeMel {
+        let mut weights = vec![0.0f32; fft];
+        for (i, weight) in weights.iter_mut().take(window).enumerate() {
+            let angle = (2.0 * std::f32::consts::PI * i as f32) / window as f32;
+            *weight = 0.5 - 0.5 * angle.cos();
+        }
+        MagnitudeMel {
+            fft: RealFft::new(fft),
+            window: weights,
+            hop: hop.max(1),
+            filters,
+            magnitude: true,
+            floor,
+            add_floor: false,
+            natural: true,
+        }
+    }
+
+    /// Frames of `fft` samples of powers, weighed by `window` in their
+    /// middle, with `floor` added before the log: NeMo's spectrogram, as
+    /// llama.cpp's Conformer reads it.
+    pub fn of_power(
+        fft: usize,
+        window: &[f32],
+        hop: usize,
+        filters: Vec<(usize, Vec<f32>)>,
+        floor: f32,
+    ) -> MagnitudeMel {
+        let mut weights = vec![0.0f32; fft];
+        let start = fft.saturating_sub(window.len()) / 2;
+        for (weight, &value) in weights[start..].iter_mut().zip(window) {
+            *weight = value;
+        }
+        MagnitudeMel {
+            fft: RealFft::new(fft),
+            window: weights,
+            hop: hop.max(1),
+            filters,
+            magnitude: false,
+            floor,
+            add_floor: true,
+            natural: true,
+        }
+    }
+
+    /// The same, with the floor the least of the values rather than added
+    /// to them.
+    pub fn clamped(mut self) -> MagnitudeMel {
+        self.add_floor = false;
+        self
+    }
+
+    /// The same, with logs of ten, as llama.cpp takes them: the natural
+    /// log times one over the natural log of ten, in single precision.
+    pub fn log10(mut self) -> MagnitudeMel {
+        self.natural = false;
+        self
+    }
+
+    /// The log-mel values of the first `frames` frames of `samples`, band
+    /// after band, a row of `frames` each. Frames past the samples read
+    /// zeros.
+    pub fn frames(&self, samples: &[f32], frames: usize) -> Vec<f32> {
+        let n = self.fft.size();
+        let bands = self.filters.len();
+        let mut out = vec![0.0f32; bands * frames];
+        let mut frame = vec![0.0f32; n];
+        let mut spectrum = vec![Complex::default(); n / 2 + 1];
+        let mut magnitude = vec![0.0f32; n / 2 + 1];
+        for index in 0..frames {
+            let start = index * self.hop;
+            for (j, value) in frame.iter_mut().enumerate() {
+                *value = samples.get(start + j).copied().unwrap_or(0.0) * self.window[j];
+            }
+            self.fft.forward(&frame, &mut spectrum);
+            for (value, bin) in magnitude.iter_mut().zip(&spectrum) {
+                *value = match self.magnitude {
+                    true => bin.norm().sqrt(),
+                    false => bin.norm(),
+                };
+            }
+            for (band, (first, weights)) in self.filters.iter().enumerate() {
+                let bins = &magnitude[*first..*first + weights.len()];
+                let sum: f32 = bins.iter().zip(weights).map(|(m, w)| m * w).sum();
+                let floored = match self.add_floor {
+                    true => sum + self.floor,
+                    false => sum.max(self.floor),
+                };
+                out[band * frames + index] = match self.natural {
+                    true => floored.ln(),
+                    false => floored.ln() * (1.0 / 10f32.ln()),
+                };
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

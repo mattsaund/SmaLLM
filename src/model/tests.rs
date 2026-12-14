@@ -20,7 +20,7 @@ use crate::tensor::TensorType;
 use crate::testing::{MIXTURES, Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 81] = [
+const ARCHS: [&str; 82] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -54,6 +54,7 @@ const ARCHS: [&str; 81] = [
     "cohere2",
     "stablelm",
     "gptneox",
+    "gptj",
     "gpt2",
     "starcoder2",
     "nemotron",
@@ -3205,6 +3206,10 @@ fn a_long_context_crosses_cache_chunks() {
         let error = relative_error(&got, &expected);
         assert!(error < 5e-4, "{arch}: error {error}");
         assert_eq!(logits(&model, &tokens, 2, 7), got, "{arch}");
+        // One token at a time on more threads than tokens: threads take the
+        // blocks of a long row of latent attention apart, and the result
+        // has to be the same to the bit.
+        assert_eq!(logits(&model, &tokens, 4, 1), got, "{arch} one by one");
     }
 }
 
@@ -3321,7 +3326,7 @@ fn broken_models_fail_to_load() {
 
     // An architecture this engine does not run.
     let mut spec = TinyModel::new("llama", TensorType::F32);
-    spec.arch = "gptj";
+    spec.arch = "nope";
     assert!(matches!(
         Model::from_bytes(spec.build()),
         Err(Error::Unsupported(_))

@@ -21,7 +21,9 @@ use std::arch::aarch64::*;
 use std::arch::asm;
 
 use super::scalar;
-use super::{ActRef, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4};
+use super::{
+    ActRef, DotFloat4, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4,
+};
 use crate::tensor::TensorType;
 use crate::tensor::low;
 use crate::tensor::quant::{self, Tile};
@@ -65,6 +67,7 @@ const fn kernels(
         // take little of the time.
         sum_squares: scalar::sum_squares,
         decay_row: scalar::decay_row,
+        selective_step: scalar::selective_step,
         to_half: scalar::to_half,
         dot_rows,
         mix_rows,
@@ -82,6 +85,7 @@ const fn kernels(
         row_bf16,
         row_quant,
         row_quant4,
+        row_float4,
         tile_rows: 4,
         // `sdot` multiplies signed bytes, so zero points come off the
         // weights at fill time instead of costing an offset pass.
@@ -188,11 +192,27 @@ unsafe fn dot(a: *const f32, b: *const f32, n: usize) -> f32 {
 }
 
 /// `y += alpha * x`.
+///
+/// Four vectors a step, all loaded before any is stored. One vector a step
+/// was 30 percent slower than the compiler's own loop on a Cortex-A76: each
+/// store came before the loads of the next step, which may not pass it.
 unsafe fn axpy(alpha: f32, x: *const f32, y: *mut f32, n: usize) {
     // SAFETY: the caller guarantees `x` is valid for `n` reads and `y` for
     // `n` writes.
     unsafe {
         let mut i = 0;
+        while i + 16 <= n {
+            let xs = vld1q_f32_x4(x.add(i));
+            let ys = vld1q_f32_x4(y.add(i));
+            let sums = float32x4x4_t(
+                vfmaq_n_f32(ys.0, xs.0, alpha),
+                vfmaq_n_f32(ys.1, xs.1, alpha),
+                vfmaq_n_f32(ys.2, xs.2, alpha),
+                vfmaq_n_f32(ys.3, xs.3, alpha),
+            );
+            vst1q_f32_x4(y.add(i), sums);
+            i += 16;
+        }
         while i + 4 <= n {
             vst1q_f32(
                 y.add(i),
@@ -1023,6 +1043,111 @@ unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
             i += 1;
         }
         sum
+    }
+}
+
+/// The four-vector kernels of the float rows. See [`DotFloat4`].
+fn row_float4(ty: TensorType) -> Option<DotFloat4> {
+    match ty {
+        TensorType::F32 => Some(row_f32_4),
+        TensorType::F16 => Some(row_f16_4),
+        TensorType::BF16 => Some(row_bf16_4),
+        _ => None,
+    }
+}
+
+/// Four vectors against a row of f32 bytes: the four sums of [`dot`] for
+/// each, in its order. Thirty-two registers hold all sixteen.
+unsafe fn row_f32_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    let a = row as *const f32;
+    // SAFETY: the caller guarantees `row` holds `n` floats and every vector
+    // is valid for `n` reads.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        let mut i = 0;
+        while i + 16 <= n {
+            let w = [
+                vld1q_f32(a.add(i)),
+                vld1q_f32(a.add(i + 4)),
+                vld1q_f32(a.add(i + 8)),
+                vld1q_f32(a.add(i + 12)),
+            ];
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                for (k, (acc, w)) in acc.iter_mut().zip(w).enumerate() {
+                    *acc = vfmaq_f32(*acc, w, vld1q_f32(x.add(i + 4 * k)));
+                }
+            }
+            i += 16;
+        }
+        while i + 4 <= n {
+            let w = vld1q_f32(a.add(i));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                acc[0] = vfmaq_f32(acc[0], w, vld1q_f32(x.add(i)));
+            }
+            i += 4;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            let [a0, a1, a2, a3] = acc;
+            *sum = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+            for t in i..n {
+                *sum += a.add(t).read_unaligned() * x.add(t).read_unaligned();
+            }
+        }
+        sums
+    }
+}
+
+/// Four vectors against a row of half floats, each widened once: the two
+/// sums of [`row_f16`] for each vector, in its order.
+unsafe fn row_f16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    // SAFETY: as in `row_f32_4`, for a row of `n` halves.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
+        let mut i = 0;
+        while i + 8 <= n {
+            let (w0, w1) = (halves(row.add(i * 2)), halves(row.add(i * 2 + 8)));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                acc[0] = vfmaq_f32(acc[0], w0, vld1q_f32(x.add(i)));
+                acc[1] = vfmaq_f32(acc[1], w1, vld1q_f32(x.add(i + 4)));
+            }
+            i += 8;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            *sum = vaddvq_f32(vaddq_f32(acc[0], acc[1]));
+            for t in i..n {
+                *sum += half(row.add(t * 2)) * *x.add(t);
+            }
+        }
+        sums
+    }
+}
+
+/// Four vectors against a row of brain floats, each widened once, in the
+/// order of [`row_bf16`].
+unsafe fn row_bf16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    // SAFETY: as in `row_f16_4`.
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        while i + 4 <= n {
+            let halves = vld1_u16(row.add(i * 2) as *const u16);
+            let w = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(halves)));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                *acc = vfmaq_f32(*acc, w, vld1q_f32(x.add(i)));
+            }
+            i += 4;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            *sum = vaddvq_f32(acc);
+            for t in i..n {
+                let half = u16::from_le((row.add(t * 2) as *const u16).read_unaligned());
+                *sum += f32::from_bits((half as u32) << 16) * *x.add(t);
+            }
+        }
+        sums
     }
 }
 
@@ -1898,6 +2023,117 @@ unsafe fn four_blocks<F: Block32, D: ByteDot>(
     }
 }
 
+/// [`block_row`] for `V` vectors, which share each unpacked block. Every
+/// vector takes the operations of [`block_row`] in its order, so four give
+/// the bits of four single calls.
+#[inline(always)]
+unsafe fn block_rows<F: Block32, D: ByteDot, const V: usize>(
+    row: *const u8,
+    n: usize,
+    acts: &[ActRef; V],
+) -> [f32; V] {
+    let blocks = n / 32;
+    let mut out = [0.0f32; V];
+    // SAFETY: the caller guarantees `row` holds `blocks` blocks and each of
+    // `acts` describes `n` quantized activations, with a sum for every 16.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; V];
+        let mut correction = [[vdupq_n_f32(0.0); 2]; V];
+        let mut index = 0;
+        while index + 8 <= blocks {
+            four_blocks_rows::<F, D, V>(row, acts, index, 0, &mut acc, &mut correction);
+            four_blocks_rows::<F, D, V>(row, acts, index + 4, 1, &mut acc, &mut correction);
+            index += 8;
+        }
+        if index + 4 <= blocks {
+            four_blocks_rows::<F, D, V>(row, acts, index, 0, &mut acc, &mut correction);
+            index += 4;
+        }
+        let mut tail = [vdupq_n_f32(0.0); V];
+        let mut tail_correction = [0.0f32; V];
+        while index < blocks {
+            let block = F::load(row.add(index * F::BYTES));
+            for v in 0..V {
+                let values = acts[v].q.add(index * 32);
+                let products = D::add_products(vdupq_n_s32(0), block.low, vld1q_s8(values));
+                let products = D::add_products(products, block.high, vld1q_s8(values.add(16)));
+                let scale = block.scale * *acts[v].scale.add(index);
+                tail[v] = vfmaq_n_f32(tail[v], vcvtq_f32_s32(products), scale);
+                if F::HAS_OFFSET {
+                    tail_correction[v] += block.offset * *acts[v].wsum.add(index);
+                }
+            }
+            index += 1;
+        }
+        for v in 0..V {
+            let sums = vaddq_f32(acc[v][0], acc[v][1]);
+            let offsets = vaddq_f32(correction[v][0], correction[v][1]);
+            out[v] = vaddvq_f32(vaddq_f32(vaddq_f32(sums, offsets), tail[v])) + tail_correction[v];
+        }
+    }
+    out
+}
+
+/// [`four_blocks`] for `V` vectors: the blocks are unpacked once, and each
+/// vector's sums of them go to its accumulators of `group`.
+#[inline(always)]
+unsafe fn four_blocks_rows<F: Block32, D: ByteDot, const V: usize>(
+    row: *const u8,
+    acts: &[ActRef; V],
+    index: usize,
+    group: usize,
+    acc: &mut [[float32x4_t; 2]; V],
+    correction: &mut [[float32x4_t; 2]; V],
+) {
+    // SAFETY: the caller guarantees the four blocks, their activations and
+    // the activations' sums.
+    unsafe {
+        let at = [0, 1, 2, 3].map(|k| row.add((index + k) * F::BYTES));
+        let blocks = [
+            F::load_raw(at[0]),
+            F::load_raw(at[1]),
+            F::load_raw(at[2]),
+            F::load_raw(at[3]),
+        ];
+        let weight_scales = if F::HALF_SCALE {
+            halves4(at)
+        } else {
+            let scales = [
+                blocks[0].scale,
+                blocks[1].scale,
+                blocks[2].scale,
+                blocks[3].scale,
+            ];
+            vld1q_f32(scales.as_ptr())
+        };
+        let offsets = if F::HAS_OFFSET {
+            halves4(at.map(|p| p.add(2)))
+        } else {
+            vdupq_n_f32(0.0)
+        };
+        for v in 0..V {
+            let act = &acts[v];
+            let mut sums = [vdupq_n_s32(0); 4];
+            for (k, block) in blocks.iter().enumerate() {
+                let values = act.q.add((index + k) * 32);
+                let low = D::add_products(vdupq_n_s32(0), block.low, vld1q_s8(values));
+                sums[k] = D::add_products(low, block.high, vld1q_s8(values.add(16)));
+            }
+            let mut total = vpaddq_s32(vpaddq_s32(sums[0], sums[1]), vpaddq_s32(sums[2], sums[3]));
+            if F::BIAS != 0 {
+                let act_sums = vpaddlq_s16(vld1q_s16(act.sums.add(index * 2)));
+                total = vmlsq_n_s32(total, act_sums, i32::from(F::BIAS));
+            }
+            let scales = vmulq_f32(weight_scales, vld1q_f32(act.scale.add(index)));
+            acc[v][group] = vfmaq_f32(acc[v][group], vcvtq_f32_s32(total), scales);
+            if F::HAS_OFFSET {
+                let wsums = vld1q_f32(act.wsum.add(index));
+                correction[v][group] = vfmaq_f32(correction[v][group], offsets, wsums);
+            }
+        }
+    }
+}
+
 /// The half-precision floats at four addresses, converted together.
 ///
 /// The four are loaded into general registers and combined there, then
@@ -2453,11 +2689,38 @@ unsafe fn q6_k_rows<D: ByteDot, const V: usize>(
 /// The row kernels for four vectors. See [`DotQuant4`].
 fn row_quant4(ty: TensorType) -> Option<DotQuant4> {
     match ty {
+        TensorType::Q4_0 => Some(row4_q4_0),
+        TensorType::Q4_1 => Some(row4_q4_1),
+        TensorType::Q5_0 => Some(row4_q5_0),
+        TensorType::Q5_1 => Some(row4_q5_1),
+        TensorType::Q8_0 => Some(row4_q8_0),
+        TensorType::Iq4Nl => Some(row4_iq4_nl),
+        TensorType::Mxfp4 => Some(row4_mxfp4),
         TensorType::Q4K => Some(row4_q4_k),
         TensorType::Q6K => Some(row4_q6_k),
         _ => None,
     }
 }
+
+/// Defines the kernel of a 32-weight block format for four vectors, on
+/// CPUs with the dot product extension. See [`block_rows`].
+macro_rules! four_blocks_variant {
+    ($name4:ident, $format:ty) => {
+        #[target_feature(enable = "dotprod")]
+        unsafe fn $name4(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4] {
+            // SAFETY: forwarded contract.
+            unsafe { block_rows::<$format, Sdot, 4>(row, n, acts) }
+        }
+    };
+}
+
+four_blocks_variant!(row4_q4_0, Q4_0);
+four_blocks_variant!(row4_q4_1, Q4_1);
+four_blocks_variant!(row4_q5_0, Q5_0);
+four_blocks_variant!(row4_q5_1, Q5_1);
+four_blocks_variant!(row4_q8_0, Q8_0);
+four_blocks_variant!(row4_iq4_nl, Iq4Nl);
+four_blocks_variant!(row4_mxfp4, Mxfp4);
 
 /// [`q4_k_rows`] for four vectors.
 #[target_feature(enable = "dotprod")]
@@ -3089,11 +3352,13 @@ unsafe fn low_run<const F: u8>(
             }
             low::IQ3_XXS => {
                 let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
-                negated(eight_words(low::iq3_words::<F>(block, run)), signs)
+                let (places, grid) = low::iq3_places::<F>(block, run);
+                signed(eight_lanes(grid, places), signs)
             }
             low::IQ3_S => {
                 let signs = masks_of(low::sign_bits::<F>(block, run));
-                negated(eight_words(low::iq3_words::<F>(block, run)), signs)
+                let (places, grid) = low::iq3_places::<F>(block, run);
+                negated(eight_lanes(grid, places), signs)
             }
             low::IQ2_S => {
                 let weights = four_entries(tables.grid, low::places::<F>(block, run));
@@ -3102,7 +3367,7 @@ unsafe fn low_run<const F: u8>(
             _ => {
                 let weights = four_entries(tables.grid, low::places::<F>(block, run));
                 let signs = four_entries(tables.signs, low::sign_places::<F>(block, run));
-                negated(weights, signs)
+                signed(weights, signs)
             }
         }
     }
@@ -3125,20 +3390,16 @@ unsafe fn four_entries(table: *const u64, places: [usize; 4]) -> [uint8x16_t; 2]
     }
 }
 
-/// Eight words side by side, without a trip through memory: a load that
-/// covers several fresh stores waits for all of them.
+/// Eight words of a table side by side, each loaded straight into a lane of
+/// its own and joined there, without a trip through the general registers.
 #[inline(always)]
-unsafe fn eight_words(words: [u32; 8]) -> [uint8x16_t; 2] {
-    // SAFETY: NEON is part of the AArch64 baseline.
+unsafe fn eight_lanes(table: *const u32, places: [usize; 8]) -> [uint8x16_t; 2] {
+    // SAFETY: the caller guarantees the places lie inside the table.
     unsafe {
-        let pair = |first: u32, second: u32| first as u64 | (second as u64) << 32;
-        let four = |first: u64, second: u64| {
-            vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(first), vcreate_u64(second)))
-        };
-        [
-            four(pair(words[0], words[1]), pair(words[2], words[3])),
-            four(pair(words[4], words[5]), pair(words[6], words[7])),
-        ]
+        let one = |at: usize| vset_lane_u32::<0>(*table.add(places[at]), vdup_n_u32(0));
+        let pair = |first: usize| vzip1_u32(one(first), one(first + 1));
+        let four = |first: usize| vreinterpretq_u8_u32(vcombine_u32(pair(first), pair(first + 2)));
+        [four(0), four(4)]
     }
 }
 
@@ -3171,6 +3432,21 @@ unsafe fn masks_of(bits: u32) -> [uint8x16_t; 2] {
         let places = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
         let [first, second] = eight_of_each(bits);
         [vtstq_u8(first, places), vtstq_u8(second, places)]
+    }
+}
+
+/// The magnitudes times the factors of the table of signs, one or minus one.
+#[inline(always)]
+unsafe fn signed(magnitudes: [uint8x16_t; 2], signs: [uint8x16_t; 2]) -> [int8x16_t; 2] {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe {
+        let times = |half: usize| {
+            vmulq_s8(
+                vreinterpretq_s8_u8(magnitudes[half]),
+                vreinterpretq_s8_u8(signs[half]),
+            )
+        };
+        [times(0), times(1)]
     }
 }
 
@@ -3209,13 +3485,28 @@ unsafe fn low_row<const F: u8, D: ByteDot>(row: *const u8, n: usize, act: ActRef
                 let [w0, w1] = low_run::<F>(tables, block, 2 * four);
                 let [w2, w3] = low_run::<F>(tables, block, 2 * four + 1);
                 let acts = acts.add(four * 64);
-                let dot = |weights, sub: usize| {
-                    D::add_products(vdupq_n_s32(0), weights, vld1q_s8(acts.add(sub * 16)))
+                let act = |sub: usize| vld1q_s8(acts.add(sub * 16));
+                let factors = vmovl_s16(vld1_s16(scales.factors.as_ptr().add(four * 4)));
+                let sums = match low::per_run(F) {
+                    // One factor for each run of 32, twice: both halves of a
+                    // run go into one sum, whose two pairs of lanes take it.
+                    true => {
+                        let run = |first, second, sub: usize| {
+                            let half = D::add_products(vdupq_n_s32(0), first, act(sub));
+                            D::add_products(half, second, act(sub + 1))
+                        };
+                        vpaddq_s32(run(w0, w1, 0), run(w2, w3, 2))
+                    }
+                    false => {
+                        let dot = |weights, sub: usize| {
+                            D::add_products(vdupq_n_s32(0), weights, act(sub))
+                        };
+                        let first = vpaddq_s32(dot(w0, 0), dot(w1, 1));
+                        let second = vpaddq_s32(dot(w2, 2), dot(w3, 3));
+                        vpaddq_s32(first, second)
+                    }
                 };
-                let first = vpaddq_s32(dot(w0, 0), dot(w1, 1));
-                let second = vpaddq_s32(dot(w2, 2), dot(w3, 3));
-                let factors = vld1_s16(scales.factors.as_ptr().add(four * 4));
-                sum = vmlaq_s32(sum, vpaddq_s32(first, second), vmovl_s16(factors));
+                sum = vmlaq_s32(sum, sums, factors);
             }
             let mut value = scales.scale * vaddvq_s32(sum) as f32;
             if F == low::Q2_K {

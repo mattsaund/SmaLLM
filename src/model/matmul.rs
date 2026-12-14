@@ -25,7 +25,7 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use crate::gguf::Mapping;
-use crate::kernels::{self, ActRef, DotQuant4, Kernels, RowDot};
+use crate::kernels::{self, ActRef, DotFloat4, DotQuant4, Kernels, RowDot};
 use crate::tensor::quant::{self, Tile};
 use crate::tensor::{Family, TensorType};
 use crate::threads::ThreadPool;
@@ -297,6 +297,8 @@ struct Plan {
     dot: RowDot,
     /// The kernel for four vectors at once, if there is one.
     dot4: Option<DotQuant4>,
+    /// The same for a row of floats.
+    float4: Option<DotFloat4>,
     ty: TensorType,
     family: Family,
     /// True when the rows take the tile route.
@@ -478,6 +480,18 @@ impl Job<'_> {
                             first += 4;
                         }
                     }
+                    // Rows of floats need no quantized vectors.
+                    if let Some(dot4) = plan.float4 {
+                        while first + 4 <= plan.vectors {
+                            let index = plan.first_vector + first;
+                            let x = |k: usize| self.x.add((index + k) * self.cols);
+                            let values = dot4(weights, &[x(0), x(1), x(2), x(3)], self.cols);
+                            for (k, value) in values.into_iter().enumerate() {
+                                *plan.out.add((first + k) * plan.rows + row) = value;
+                            }
+                            first += 4;
+                        }
+                    }
                     let inputs = plan.first_vector + first..plan.first_vector + plan.vectors;
                     for (slot, index) in (first..).zip(inputs) {
                         let value = match plan.dot {
@@ -588,6 +602,7 @@ impl Engine<'_> {
             *plan = Some(Plan {
                 dot: self.kernels.row_dot(matrix.ty),
                 dot4: self.kernels.row_dot4(matrix.ty).filter(|_| !exact),
+                float4: self.kernels.row_float4(matrix.ty).filter(|_| !exact),
                 ty: matrix.ty,
                 family: matrix.ty.family(),
                 tiled: tiles(target),

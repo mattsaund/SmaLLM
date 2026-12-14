@@ -521,12 +521,206 @@ fn voxtral_mini_3b_2507_hears() {
     check_hearing("Voxtral-Mini-3B-2507");
 }
 
+#[test]
+fn qwen3_asr_0_6b_hears() {
+    check_hearing("Qwen3-ASR-0.6B");
+}
+
+/// LFM3's encoder of sounds, wrapped as LFM3-Omni wraps its images.
+#[test]
+fn lfm3_omni_2b_hears() {
+    check_hearing("LFM3-Omni-2B");
+}
+
+/// NVIDIA's FastConformer, with relative positions, under LFM2.5-Audio.
+#[test]
+fn lfm2_5_audio_1_5b_hears() {
+    check_hearing("LFM2.5-Audio-1.5B");
+}
+
+/// Granite Speech's Conformer with Shaw's relative positions, a CTC head
+/// in the middle and a Q-Former.
+#[test]
+fn granite_speech_hears() {
+    check_hearing("granite-speech-4.1-2b");
+}
+
+/// Whisper's encoder with GLM-ASR's projector and its own first and last
+/// rows.
+#[test]
+fn glm_asr_nano_hears() {
+    check_hearing("GLM-ASR-Nano-2512");
+}
+
+/// Whisper's encoder on pieces of 4 seconds, with Higgs Audio's projector.
+#[test]
+fn higgs_audio_v3_stt_hears() {
+    check_hearing("higgs-audio-v3-stt");
+}
+
+/// Whisper's encoder with MERaLiON's stacks and gated projector.
+#[test]
+fn meralion_2_3b_hears() {
+    check_hearing("MERaLiON-2-3B");
+}
+
+/// Gemma 4's Conformer, with local attention and relative positions.
+#[test]
+fn gemma_4_e2b_hears() {
+    check_hearing("gemma-4-E2B-it");
+}
+
+/// What a model answers about an image, as [`check_hearing`] replays a
+/// sound: the files in `golden/see` come from `tools/reference/media.c
+/// greedy`. They share two images: a photo from llama.cpp's tests of mtmd,
+/// and a picture of 1,100 by 900 pixels, which encoders that cut large
+/// images into tiles cut.
+#[test]
+fn lfm2_vl_450m_sees() {
+    check_seeing("LFM2-VL-450M");
+}
+
+#[test]
+fn lfm2_vl_450m_sees_tiles() {
+    check_seeing("LFM2-VL-450M-tiles");
+}
+
+#[test]
+fn gemma_4_e2b_sees() {
+    check_seeing("gemma-4-E2B-it");
+}
+
+#[test]
+fn internvl3_1b_sees() {
+    check_seeing("InternVL3-1B-Instruct");
+}
+
+/// LFM3's encoder of images: gated convolutions and attention in turn.
+#[test]
+fn lfm3_omni_2b_sees() {
+    check_seeing("LFM3-Omni-2B");
+}
+
+/// MobileNetV5, a convolutional network with attention in its last stages.
+#[test]
+fn gemma_3n_e2b_sees() {
+    check_seeing("gemma-3n-E2B-it");
+}
+
+/// Granite Vision 4.1: SigLIP, eight Q-Former streams, and the language
+/// model's deepstack, which adds seven of them before its blocks.
+#[test]
+fn granite_vision_4_1_sees() {
+    check_seeing("granite-vision-4.1-4b");
+}
+
+/// MiniCPM-V 4's slices and resampler, as its own processor cuts them,
+/// with the image's number before it.
+#[test]
+fn minicpm_v_4_sees() {
+    check_seeing("MiniCPM-V-4");
+}
+
+/// Janus Pro's SigLIP and GELU network on a square of gray.
+#[test]
+fn janus_pro_1b_sees() {
+    check_seeing("Janus-Pro-1B");
+}
+
+/// LLaVA's graph with MobileVLM's first projector: blocks of MobileNet.
+#[test]
+fn mobilevlm_1_7b_sees() {
+    check_seeing("MobileVLM-1.7B");
+}
+
+/// LLaVA's graph with CLIP's class row and MobileVLM V2's projector.
+#[test]
+fn mobilevlm_v2_1_7b_sees() {
+    check_seeing("MobileVLM_V2-1.7B");
+}
+
+/// dots.ocr's encoder of 42 blocks with RMS norms and a 2D rope, reading
+/// the text of `text.png`.
+#[test]
+fn dots_ocr_reads() {
+    check_seeing("dots.ocr");
+}
+
+/// MiniCPM-OCR 1.0: MiniCPM-V's SigLIP and slices, and a merger of 2 by 2
+/// patches, reading the text of `text.png`.
+#[test]
+fn minicpm_ocr_1_0_reads() {
+    check_seeing("MiniCPM-OCR-1.0");
+}
+
+/// PaddleOCR-VL's SigLIP with a 2D rope, under its M-RoPE model, reading
+/// the text of `text.png`.
+#[test]
+fn paddleocr_vl_1_8_reads() {
+    check_seeing("PaddleOCR-VL-1.8");
+}
+
+/// Pixtral's encoder, with Mistral Small 3.1's merge of patches, under an
+/// OCR model that reads the text of `text.png`.
+#[test]
+fn lightonocr_2_1b_reads() {
+    check_seeing("LightOnOCR-2-1B");
+}
+
+/// DeepSeek-OCR: SAM's ViT-B with relative positions, whose places stand
+/// in for the patches of a CLIP ViT-L, on four tiles and the whole image,
+/// reading the text of `text.png`.
+#[test]
+fn deepseek_ocr_reads() {
+    check_seeing("DeepSeek-OCR");
+}
+
+/// DeepSeek-OCR 2: SAM again, and a Qwen2 whose learned queries read its
+/// places, reading the text of `text.png`.
+#[test]
+fn deepseek_ocr_2_reads() {
+    check_seeing("DeepSeek-OCR-2");
+}
+
+/// HunyuanOCR: a ViT with resized positions and a projector of
+/// convolutions, whose rows its model places by column and line, reading
+/// the text of `text.png`.
+#[test]
+fn hunyuan_ocr_reads() {
+    check_seeing("HunyuanOCR");
+}
+
+/// MiniCPM-V 4.6: SigLIP with a merger of 2 by 2 patches within it and
+/// another after it, reading the text of `text.png`.
+#[test]
+fn minicpm_v_4_6_reads() {
+    check_seeing("MiniCPM-V-4.6");
+}
+
+/// Mage-VL: a ViT whose pairs turn by two angles each, read in squares of 2
+/// by 2 patches, reading the text of `text.png`.
+#[test]
+fn mage_vl_reads() {
+    check_seeing("Mage-VL");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
+    check_media("hear", name);
+}
+
+/// Replays a golden file of seeing against the engine.
+fn check_seeing(name: &str) {
+    check_media("see", name);
+}
+
+/// Replays a golden file of `golden/{kind}`, `hear` or `see`, against the
+/// engine: the pieces of the prompt, and the answer step by step.
+fn check_media(kind: &str, name: &str) {
     use smallm::media::{Attachment, Projector};
     use smallm::model::is_media;
-    let folder = golden_dir().join("hear");
-    let path = folder.join(format!("{name}.hear"));
+    let folder = golden_dir().join(kind);
+    let path = folder.join(format!("{name}.{kind}"));
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let field = |prefix: &str| {
@@ -541,19 +735,32 @@ fn check_hearing(name: &str) {
     };
     let model = Arc::new(Model::load(&model_path).unwrap());
     let projector = Projector::open(&projector_path).unwrap();
-    let sound = std::fs::read(folder.join(field("sound "))).unwrap();
-    let sound = wav::read(&sound).unwrap();
-    let attachment = Attachment::new(projector.hear(&sound).unwrap());
+    let attachment = match kind {
+        "hear" => {
+            let sound = std::fs::read(folder.join(field("sound "))).unwrap();
+            let sound = wav::read(&sound).unwrap();
+            Attachment::new(projector.hear(&sound).unwrap())
+        }
+        _ => {
+            let image = smallm::image::open(folder.join(field("image "))).unwrap();
+            projector.attach_image(&image).unwrap()
+        }
+    };
     let prompt = std::fs::read_to_string(folder.join(format!("{name}.prompt"))).unwrap();
     let prompt = prompt.replace("<__media__>", attachment.marker());
     let prompt = smallm::generate::text_prompt(model.tokenizer(), &prompt, &[attachment]);
 
-    // The pieces of the prompt: runs of text, and the rows of media.
+    // The pieces of the prompt: runs of text, and the rows of each piece of
+    // media, which may follow each other (InternVL's tiles).
+    let starts: Vec<usize> = prompt.media().iter().map(|placed| placed.start).collect();
     let mut pieces: Vec<String> = Vec::new();
-    for &token in prompt.tokens() {
+    for (place, &token) in prompt.tokens().iter().enumerate() {
         let media = is_media(token);
         let last = pieces.last_mut();
-        match last.filter(|piece| piece.starts_with("media") == media) {
+        let joins = |piece: &&mut String| {
+            piece.starts_with("media") == media && !(media && starts.contains(&place))
+        };
+        match last.filter(joins) {
             Some(piece) if media => {
                 let rows: usize = piece["media ".len()..].parse().unwrap();
                 *piece = format!("media {}", rows + 1);

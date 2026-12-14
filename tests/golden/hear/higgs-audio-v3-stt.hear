@@ -1,0 +1,8 @@
+model higgs-audio-v3-stt-Q4_K_M.gguf
+mmproj mmproj-higgs-audio-v3-stt-Q8_0.gguf
+sound jfk.wav
+text 151644 872 198 151669
+media 50
+media 5
+text 151670 3167 3114 279 7699 13 151645 198 151644 77091 198 151667 271 151668 271
+greedy 437 773 11 847 12357 8877 11 2548 537 151645

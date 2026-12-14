@@ -6,7 +6,12 @@
 //! each in fixed point with 22 bits after the point, and rounded to bytes
 //! in between, as Pillow and `mtmd` do it. An image that has to keep its
 //! shape is resized to fit and padded around.
+//!
+//! [`resize_torch`] is torchvision's resize, which `mtmd` follows for the
+//! models trained with it (LFM2-VL): the same, but for weights rounded to 16
+//! bits, with as many bits after the point as the largest weight leaves.
 
+use crate::error::{Error, Result};
 use crate::image::Image;
 
 /// The filter of a resize.
@@ -64,6 +69,53 @@ fn sinc(x: f64) -> f64 {
 /// Bits after the point of the weights.
 const PRECISION: u32 = 22;
 
+/// The weights of a resize along one side before they are rounded: for
+/// each output, the first input it reads, how many it reads, and `width`
+/// weights, as Pillow computes them in double precision. PyTorch's
+/// `F.interpolate(antialias=True)` computes the same.
+struct Exact {
+    first: Vec<usize>,
+    count: Vec<usize>,
+    weights: Vec<f64>,
+    width: usize,
+}
+
+impl Exact {
+    /// The weights of a resize from `input` to `output` places.
+    fn new(input: usize, output: usize, filter: Filter) -> Exact {
+        let scale = input as f64 / output as f64;
+        let filter_scale = scale.max(1.0);
+        let support = filter.support() * filter_scale;
+        // Pillow multiplies by the inverse, which rounds unlike a division.
+        let inverse = 1.0 / filter_scale;
+        let width = support.ceil() as usize * 2 + 1;
+        let mut out = Exact {
+            first: Vec::with_capacity(output),
+            count: Vec::with_capacity(output),
+            weights: vec![0.0; output * width],
+            width,
+        };
+        for (x, row) in out.weights.chunks_mut(width).enumerate() {
+            let center = (x as f64 + 0.5) * scale;
+            // Truncated toward zero, as C casts.
+            let min = ((center - support + 0.5) as i64).max(0) as usize;
+            let max = ((center + support + 0.5) as i64).min(input as i64) as usize;
+            let count = max.saturating_sub(min);
+            let mut total = 0.0;
+            for (k, weight) in row.iter_mut().enumerate().take(count) {
+                *weight = filter.weight((k as f64 + min as f64 - center + 0.5) * inverse);
+                total += *weight;
+            }
+            if total != 0.0 {
+                row.iter_mut().for_each(|weight| *weight /= total);
+            }
+            out.first.push(min);
+            out.count.push(count);
+        }
+        out
+    }
+}
+
 /// The weights of a resize along one side: for each output pixel, the first
 /// input pixel it reads and its weights, in fixed point.
 struct Weights {
@@ -76,44 +128,31 @@ struct Weights {
 
 impl Weights {
     /// The weights of a resize from `input` to `output` pixels, as Pillow
-    /// computes them.
-    fn new(input: usize, output: usize, filter: Filter) -> Weights {
-        let scale = input as f64 / output as f64;
-        let filter_scale = scale.max(1.0);
-        let support = filter.support() * filter_scale;
-        // Pillow multiplies by the inverse, which rounds unlike a division.
-        let inverse = 1.0 / filter_scale;
-        let width = support.ceil() as usize * 2 + 1;
+    /// computes them, or torchvision where `torch` is set.
+    fn new(input: usize, output: usize, filter: Filter, torch: bool) -> Weights {
+        let exact = Exact::new(input, output, filter);
+        let all = &exact.weights;
         let mut out = Weights {
-            first: Vec::with_capacity(output),
-            count: Vec::with_capacity(output),
-            weights: vec![0; output * width],
-            width,
+            first: exact.first.clone(),
+            count: exact.count.clone(),
+            weights: vec![0; all.len()],
+            width: exact.width,
         };
-        let mut row = vec![0f64; width];
-        for x in 0..output {
-            let center = (x as f64 + 0.5) * scale;
-            // Truncated toward zero, as C casts.
-            let min = ((center - support + 0.5) as i64).max(0) as usize;
-            let max = ((center + support + 0.5) as i64).min(input as i64) as usize;
-            let count = max.saturating_sub(min);
-            let mut total = 0.0;
-            row.fill(0.0);
-            for (k, weight) in row.iter_mut().enumerate().take(count) {
-                *weight = filter.weight((k as f64 + min as f64 - center + 0.5) * inverse);
-                total += *weight;
-            }
-            if total != 0.0 {
-                row.iter_mut().for_each(|weight| *weight /= total);
-            }
-            let one = f64::from(1u32 << PRECISION);
-            for (k, weight) in row.iter().enumerate() {
-                // Pillow adds a half away from zero and truncates.
-                let half = if *weight < 0.0 { -0.5 } else { 0.5 };
-                out.weights[x * width + k] = (weight * one + half) as i32;
-            }
-            out.first.push(min);
-            out.count.push(count);
+        // torchvision rounds to 16 bits, with as many after the point as the
+        // largest weight of the whole resize leaves, and the passes below
+        // then give what its own do.
+        let mut precision = PRECISION;
+        if torch {
+            let largest = all.iter().copied().fold(f64::MIN, f64::max);
+            precision = (0..PRECISION)
+                .find(|&bits| (0.5 + largest * f64::from(1u32 << (bits + 1))) as i64 >= 1 << 15)
+                .unwrap_or(PRECISION);
+        }
+        let one = f64::from(1u32 << precision);
+        for (slot, weight) in out.weights.iter_mut().zip(all) {
+            // Pillow adds a half away from zero and truncates.
+            let half = if *weight < 0.0 { -0.5 } else { 0.5 };
+            *slot = ((weight * one + half) as i32) << (PRECISION - precision);
         }
         out
     }
@@ -124,8 +163,109 @@ fn to_byte(sum: i32) -> u8 {
     (sum >> PRECISION).clamp(0, 255) as u8
 }
 
+/// The size an image is resized to: its shape kept, each side whole
+/// multiples of `factor`, and between `min` and `max` pixels in all, as
+/// llama.cpp's `calc_size_preserved_ratio` computes it in single precision.
+/// Halves round to even where `even` is set, as Python rounds, and away
+/// from zero otherwise, as C rounds.
+pub(crate) fn kept_shape(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min: usize,
+    max: usize,
+    even: bool,
+) -> (usize, usize) {
+    let f = factor as f32;
+    let round = |x: f32| {
+        let q = x / f;
+        (if even { q.round_ties_even() } else { q.round() }) as usize * factor
+    };
+    let (w, h) = (width as f32, height as f32);
+    let (w_bar, h_bar) = (factor.max(round(w)), factor.max(round(h)));
+    limited(w, h, factor, (w_bar, h_bar), min, max)
+}
+
+/// [`kept_shape`] for an image scaled so that its longer side is `edge`,
+/// each side rounded up to whole multiples of `factor`, as
+/// `calc_size_preserved_ratio` does when it is given the longest edge.
+pub(crate) fn edge_shape(
+    width: usize,
+    height: usize,
+    factor: usize,
+    edge: usize,
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let f = factor as f32;
+    let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
+    let (w, h) = (width as f32, height as f32);
+    let scale = (edge as f32 / w).min(edge as f32 / h);
+    limited(w, h, factor, (ceil(w * scale), ceil(h * scale)), min, max)
+}
+
+/// The sides `bars` of an image of `w` by `h`, brought back between `min`
+/// and `max` pixels where they fall outside, as `calc_size_preserved_ratio`
+/// does last.
+fn limited(
+    w: f32,
+    h: f32,
+    factor: usize,
+    (mut w_bar, mut h_bar): (usize, usize),
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let f = factor as f32;
+    let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
+    let floor = |x: f32| ((x / f).floor() as usize) * factor;
+    if max > 0 && h_bar * w_bar > max {
+        let beta = (h * w / max as f32).sqrt();
+        h_bar = factor.max(floor(h / beta));
+        w_bar = factor.max(floor(w / beta));
+    } else if min > 0 && h_bar * w_bar < min {
+        let beta = (min as f32 / (h * w)).sqrt();
+        h_bar = ceil(h * beta);
+        w_bar = ceil(w * beta);
+    }
+    (w_bar, h_bar)
+}
+
+/// Of `candidates`, sizes in pixels, the one that an image of `width` by
+/// `height` fitted into keeps the most of, and then wastes the least of, as
+/// llama.cpp's `select_best_resolution` picks it in single precision. The
+/// first candidate where there are none better.
+pub(crate) fn best_resolution(
+    width: usize,
+    height: usize,
+    candidates: &[(usize, usize)],
+) -> (usize, usize) {
+    let mut best = candidates.first().copied().unwrap_or((width, height));
+    let (mut most_kept, mut least_wasted) = (0, usize::MAX);
+    for &(cw, ch) in candidates {
+        let scale = (cw as f32 / width as f32).min(ch as f32 / height as f32);
+        let tw = (width as f32 * scale) as usize;
+        let th = (height as f32 * scale) as usize;
+        let kept = (tw * th).min(width * height);
+        let wasted = (cw * ch).saturating_sub(kept);
+        if kept > most_kept || (kept == most_kept && wasted < least_wasted) {
+            (best, most_kept, least_wasted) = ((cw, ch), kept, wasted);
+        }
+    }
+    best
+}
+
 /// `image` resized to `width` by `height` with `filter`: across, then down.
 pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
+    resize_with(image, width, height, filter, false)
+}
+
+/// [`resize`] as torchvision does it, with weights of 16 bits.
+pub(crate) fn resize_torch(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
+    resize_with(image, width, height, filter, true)
+}
+
+/// [`resize`], with torchvision's weights where `torch` is set.
+fn resize_with(image: &Image, width: usize, height: usize, filter: Filter, torch: bool) -> Image {
     let (in_width, in_height) = (image.width(), image.height());
     if (width, height) == (in_width, in_height) {
         return image.clone();
@@ -133,7 +273,7 @@ pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter)
     let mut pixels = image.pixels().to_vec();
     let mut current = in_width;
     if width != in_width {
-        let weights = Weights::new(in_width, width, filter);
+        let weights = Weights::new(in_width, width, filter, torch);
         let mut out = vec![0u8; width * in_height * 3];
         for y in 0..in_height {
             let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
@@ -157,7 +297,7 @@ pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter)
         current = width;
     }
     if height != in_height {
-        let weights = Weights::new(in_height, height, filter);
+        let weights = Weights::new(in_height, height, filter, torch);
         let row_len = current * 3;
         let mut out = vec![0u8; row_len * height];
         let mut sums = vec![0i32; row_len];
@@ -179,6 +319,40 @@ pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter)
         pixels = out;
     }
     Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// The size an image of `width` by `height` is resized to, as the
+/// `smart_resize` of transformers' Qwen2-VL processor finds it in double
+/// precision, which HunyuanOCR's and Mage-VL's processors share: each side
+/// the nearest whole multiple of `factor`, halves to even, then shrunk or
+/// grown to keep its shape within `min_pixels` and `max_pixels`. An image
+/// more than 200 times as wide as tall, or as tall as wide, is refused.
+pub(crate) fn smart_size(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> Result<(usize, usize)> {
+    let factor = factor as f64;
+    let (w, h) = (width as f64, height as f64);
+    if w.max(h) / w.min(h) > 200.0 {
+        return Err(Error::invalid(format!(
+            "an image of {width} by {height} is too narrow"
+        )));
+    }
+    let whole = |side: f64| (side / factor).round_ties_even() * factor;
+    let (mut w_bar, mut h_bar) = (whole(w), whole(h));
+    if w_bar * h_bar > max_pixels as f64 {
+        let beta = (w * h / max_pixels as f64).sqrt();
+        w_bar = factor.max((w / beta / factor).floor() * factor);
+        h_bar = factor.max((h / beta / factor).floor() * factor);
+    } else if w_bar * h_bar < min_pixels as f64 {
+        let beta = (min_pixels as f64 / (w * h)).sqrt();
+        w_bar = (w * beta / factor).ceil() * factor;
+        h_bar = (h * beta / factor).ceil() * factor;
+    }
+    Ok((w_bar as usize, h_bar as usize))
 }
 
 /// `image` resized to fit inside `width` by `height` with its shape kept,
@@ -214,6 +388,98 @@ pub(crate) fn fit_and_pad(
         pixels[at..at + fitted_w * 3].copy_from_slice(from);
     }
     Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// `image` resized to fit inside `width` by `height` with its shape kept,
+/// and padded with `color` to that size, centered, as Pillow's
+/// `ImageOps.pad` makes it: the fitted side and the margin before it
+/// rounded half to even, in double precision as Python computes them.
+pub(crate) fn pillow_pad(
+    image: &Image,
+    width: usize,
+    height: usize,
+    filter: Filter,
+    color: [u8; 3],
+) -> Image {
+    let (w, h) = (image.width() as f64, image.height() as f64);
+    let (ratio, target) = (w / h, width as f64 / height as f64);
+    // The side that does not fill its target keeps the shape. An image too
+    // thin for a pixel keeps one, where Pillow would keep none.
+    let (fitted_w, fitted_h) = match () {
+        _ if ratio > target => (
+            width,
+            ((h / w * width as f64).round_ties_even() as usize).max(1),
+        ),
+        _ if ratio < target => (
+            ((w / h * height as f64).round_ties_even() as usize).max(1),
+            height,
+        ),
+        _ => (width, height),
+    };
+    let fitted = resize(image, fitted_w, fitted_h, filter);
+    if (fitted_w, fitted_h) == (width, height) {
+        return fitted;
+    }
+    let margin = |room: usize| (room as f64 * 0.5).round_ties_even() as usize;
+    let (left, top) = (margin(width - fitted_w), margin(height - fitted_h));
+    let mut pixels: Vec<u8> = color
+        .iter()
+        .copied()
+        .cycle()
+        .take(width * height * 3)
+        .collect();
+    for y in 0..fitted_h {
+        let from = &fitted.pixels()[y * fitted_w * 3..(y + 1) * fitted_w * 3];
+        let at = ((top + y) * width + left) * 3;
+        pixels[at..at + fitted_w * 3].copy_from_slice(from);
+    }
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// A grid of `width` by `height` places of `d` floats each, line by line,
+/// resized to `new_width` by `new_height` with Pillow's weights, across and
+/// then down, without rounding: what PyTorch's
+/// `F.interpolate(antialias=True)` does to a table of positions
+/// (DeepSeek-OCR's). The sums are in double precision.
+pub(crate) fn resize_floats(
+    values: &[f32],
+    (width, height): (usize, usize),
+    d: usize,
+    (new_width, new_height): (usize, usize),
+    filter: Filter,
+) -> Vec<f32> {
+    let across = Exact::new(width, new_width, filter);
+    let mut wide = vec![0f64; height * new_width * d];
+    for y in 0..height {
+        for x in 0..new_width {
+            let out = &mut wide[(y * new_width + x) * d..][..d];
+            let weights = &across.weights[x * across.width..][..across.count[x]];
+            for (k, &weight) in weights.iter().enumerate() {
+                let place = &values[(y * width + across.first[x] + k) * d..][..d];
+                for (sum, &value) in out.iter_mut().zip(place) {
+                    *sum += weight * f64::from(value);
+                }
+            }
+        }
+    }
+    let down = Exact::new(height, new_height, filter);
+    let line = new_width * d;
+    let mut out = vec![0f32; new_height * line];
+    let mut sums = vec![0f64; line];
+    for (y, row) in out.chunks_mut(line).enumerate() {
+        sums.fill(0.0);
+        let weights = &down.weights[y * down.width..][..down.count[y]];
+        for (k, &weight) in weights.iter().enumerate() {
+            let from = &wide[(down.first[y] + k) * line..][..line];
+            for (sum, &value) in sums.iter_mut().zip(from) {
+                *sum += weight * value;
+            }
+        }
+        for (value, &sum) in row.iter_mut().zip(&sums) {
+            *value = sum as f32;
+        }
+    }
+    out
 }
 
 /// The part of `image` of `width` by `height` pixels whose top left corner
@@ -275,7 +541,7 @@ mod tests {
     fn the_weights_are_pillows() {
         // Halving a row averages pairs: Pillow's bilinear filter widens to
         // two pixels either side and weighs them 1/8, 3/8, 3/8, 1/8.
-        let weights = Weights::new(8, 4, Filter::Bilinear);
+        let weights = Weights::new(8, 4, Filter::Bilinear, false);
         assert_eq!(weights.first[1], 1);
         let one = (1 << PRECISION) as f64;
         let row: Vec<f64> = weights.weights[weights.width..weights.width + 4]
@@ -296,5 +562,67 @@ mod tests {
         assert_eq!(rows, [0, 255, 255, 0]);
         let planes = normalize(&out, [0.5; 3], [0.5; 3]);
         assert_eq!((planes[0], planes[4]), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn pillows_pad_rounds_halves_to_even() {
+        // Where Pillow's ImageOps.pad puts a white image of each size in a
+        // gray square of 1,024: left, top, width and height.
+        let cases = [
+            ((640, 488), (0, 122, 1024, 781)),
+            ((1000, 667), (0, 170, 1024, 683)),
+            ((667, 1000), (170, 0, 683, 1024)),
+            ((1023, 1024), (0, 0, 1023, 1024)),
+            ((300, 1100), (372, 0, 279, 1024)),
+        ];
+        for ((width, height), (left, top, w, h)) in cases {
+            let image = Image::new(width, height, vec![255; width * height * 3]).unwrap();
+            let out = pillow_pad(&image, 1024, 1024, Filter::Bicubic, [127; 3]);
+            let white = |x: usize, y: usize| out.pixels()[(y * 1024 + x) * 3] > 200;
+            let (xs, ys): (Vec<usize>, Vec<usize>) = (0..1024 * 1024)
+                .map(|at| (at % 1024, at / 1024))
+                .filter(|&(x, y)| white(x, y))
+                .unzip();
+            let (min_x, min_y) = (*xs.iter().min().unwrap(), *ys.iter().min().unwrap());
+            let (max_x, max_y) = (*xs.iter().max().unwrap(), *ys.iter().max().unwrap());
+            let found = (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1);
+            assert_eq!(found, (left, top, w, h), "{width} by {height}");
+        }
+    }
+
+    #[test]
+    fn floats_resize_as_pytorch_smooths_them() {
+        // F.interpolate(mode="bicubic", antialias=True) of a grid of 5 by 4
+        // places of two floats, x * x / 7 for the x-th float, to 3 by 2.
+        let values: Vec<f32> = (0..40).map(|x| (x * x) as f32 / 7.0).collect();
+        let out = resize_floats(&values, (5, 4), 2, (3, 2), Filter::Bicubic);
+        let expected: [f64; 12] = [
+            9.901807, 11.923368, 17.722018, 20.684237, 28.466225, 32.369104, 91.871111, 99.111089,
+            116.871958, 125.052596, 144.796803, 153.9181,
+        ];
+        for (got, want) in out.iter().zip(expected) {
+            assert!((f64::from(*got) - want).abs() < 1e-4, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn images_are_sized_as_qwen2_vls_processor_sizes_them() {
+        // From Tencent's smart_resize (Qwen2-VL's), with a factor of 32 and
+        // 512 by 512 to 2,048 by 2,048 pixels.
+        let cases = [
+            ((654, 150), (1088, 256)),
+            ((640, 488), (640, 480)),
+            ((1100, 900), (1088, 896)),
+            ((4000, 3000), (2336, 1760)),
+            ((300, 1100), (288, 1088)),
+            ((2049, 31), (4192, 64)),
+            ((1000, 1000), (992, 992)),
+            ((3000, 1000), (3008, 992)),
+        ];
+        for ((width, height), expected) in cases {
+            let got = smart_size(width, height, 32, 512 * 512, 2048 * 2048).unwrap();
+            assert_eq!(got, expected, "{width} by {height}");
+        }
+        assert!(smart_size(4000, 10, 32, 512 * 512, 2048 * 2048).is_err());
     }
 }

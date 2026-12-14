@@ -19,7 +19,7 @@ pub const MAX_RUNS: usize = 512;
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 172] = [
+pub const ARCHITECTURES: [&str; 173] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -27,7 +27,7 @@ pub const ARCHITECTURES: [&str; 172] = [
     "gemma", "olmo", "olmo2", "mistral3", "mistral4", "internlm2", "minicpm",
     "exaone", "exaone4", "seed_oss", "glm4", "glm4moe", "chatglm", "ernie4_5",
     "ernie4_5-moe", "hunyuan-dense", "hunyuan-moe", "hy_v3", "command-r",
-     "cohere2", "stablelm", "gptneox", "starcoder", "starcoder2",
+     "cohere2", "stablelm", "gptneox", "gptj", "starcoder", "starcoder2",
     "gpt2", "falcon", "nemotron", "arcee", "apertus", "qwen", "qwen2vl",
     "qwen3vl", "qwen3vlmoe", "bailingmoe", "bailingmoe2", "dots1", "phimoe",
     "minimax-m2", "mellum", "orion", "xverse", "baichuan", "codeshell",
@@ -50,6 +50,33 @@ pub const ARCHITECTURES: [&str; 172] = [
     "vllm-decision2", "qwen3tts", "moshi", "pockettts", "zonos3", "eagle3",
     "dflash", "gemma4-assistant",
 ];
+
+/// Gives the tensors of files that name them their own way the names that
+/// the rules look for, beside their own. GPT-J's files were made in 2023 for
+/// a fork of llama.cpp, which never had GPT-J itself, and keep Hugging
+/// Face's names for the queries, keys and values (`blk.0.attn.q_proj.weight`).
+pub(crate) fn own_names(file: &mut crate::gguf::Gguf) {
+    const GPTJ: [(&str, &str); 3] = [
+        (".attn.q_proj.", ".attn_q."),
+        (".attn.k_proj.", ".attn_k."),
+        (".attn.v_proj.", ".attn_v."),
+    ];
+    if file.get_str("general.architecture") != Some("gptj") {
+        return;
+    }
+    let renamed: Vec<(String, String)> = file
+        .tensors()
+        .iter()
+        .filter_map(|tensor| {
+            let name = &tensor.name;
+            let (theirs, ours) = GPTJ.iter().find(|(theirs, _)| name.contains(theirs))?;
+            Some((name.clone(), name.replacen(theirs, ours, 1)))
+        })
+        .collect();
+    for (name, alias) in renamed {
+        file.alias(&name, alias);
+    }
+}
 
 /// What the rules choose from: the file's metadata, and the settings every
 /// file may have.
@@ -941,6 +968,13 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             // part of the model.
             if arch == "graniteswitch" {
                 config.switch = Some(meta.switch(config.n_vocab)?);
+            }
+            // Granite Vision 4.1: rows of media carry rows that blocks add
+            // after them, and only tokens are scaled, as llama.cpp does it.
+            if let Some((map, count)) = meta.deepstack_mapping(config.n_layer)? {
+                config.deepstack = count;
+                config.deepstack_map = map;
+                config.scales_tokens = true;
             }
             // Attention rotates only when the file says the model was
             // trained with rotation, as llama.cpp reads it.
@@ -1879,6 +1913,16 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             use_layer_norm(config, meta);
             use_ungated(config, Activation::Gelu);
             config.parallel = meta.bool("use_parallel_residual").unwrap_or(true);
+        }
+        // GPT-J: attention and an ungated GELU network side by side behind
+        // one LayerNorm, the first dimensions of each head rotated in pairs.
+        // Its attention has no biases, its network and output matrix have.
+        // Files leave out the network's width, which its tensors give.
+        "gptj" => {
+            config.rope = Rope::Pairs;
+            use_layer_norm(config, meta);
+            use_ungated(config, Activation::Gelu);
+            config.parallel = true;
         }
         // Falcon: side by side, behind one norm or two.
         "falcon" => {

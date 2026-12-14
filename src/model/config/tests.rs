@@ -56,6 +56,55 @@ fn qwen_rotates_halves() {
     assert_eq!(config(&base("qwen3")).unwrap().rope, Rope::Halves);
 }
 
+/// GPT-J rotates the first dimensions of each head in pairs. Its files name
+/// no key/value heads and no feed-forward width.
+#[test]
+fn gptj_rotates_part_of_each_head_in_pairs() {
+    let mut builder = Builder::new();
+    builder
+        .string("general.architecture", "gptj")
+        .u32("gptj.context_length", 2048)
+        .u32("gptj.embedding_length", 64)
+        .u32("gptj.block_count", 2)
+        .u32("gptj.attention.head_count", 4)
+        .u32("gptj.rope.dimension_count", 4)
+        .f32("gptj.attention.layer_norm_epsilon", 1e-5);
+    let c = config(&builder).unwrap();
+    let layer = &c.layers[0];
+    assert_eq!(
+        (c.rope, layer.rope_dims, layer.n_head_kv),
+        (Rope::Pairs, 4, 4)
+    );
+    assert!(c.parallel && c.ungated && c.layer_norm);
+    assert_eq!(c.activation, Activation::Gelu);
+}
+
+/// The GPT-J files made for a fork of llama.cpp keep Hugging Face's names
+/// for queries, keys and values. They are found under the usual ones too.
+#[test]
+fn gptj_files_keep_their_own_names() {
+    let mut builder = Builder::new();
+    builder.string("general.architecture", "gptj");
+    builder.tensor_f32("blk.0.attn.q_proj.weight", &[2, 2], &[0.0; 4]);
+    builder.tensor_f32("blk.0.attn.v_proj.weight", &[2, 2], &[0.0; 4]);
+    builder.tensor_f32("blk.0.attn_k.weight", &[2, 2], &[0.0; 4]);
+    let mut file = Gguf::from_bytes(builder.build()).unwrap();
+    own_names(&mut file);
+    for name in ["attn_q", "attn.q_proj", "attn_v", "attn_k"] {
+        assert!(
+            file.tensor(&format!("blk.0.{name}.weight")).is_some(),
+            "{name}"
+        );
+    }
+    // Other architectures keep the names they have.
+    let mut builder = Builder::new();
+    builder.string("general.architecture", "llama");
+    builder.tensor_f32("blk.0.attn.q_proj.weight", &[2, 2], &[0.0; 4]);
+    let mut file = Gguf::from_bytes(builder.build()).unwrap();
+    own_names(&mut file);
+    assert!(file.tensor("blk.0.attn_q.weight").is_none());
+}
+
 #[test]
 fn gemma3_switches() {
     let mut builder = base("gemma3");
@@ -594,8 +643,8 @@ fn gemma4_layers_differ_by_kind_and_share_caches() {
 
 #[test]
 fn unsupported_models_are_named() {
-    let error = config(&base("gptj")).unwrap_err().to_string();
-    assert!(error.contains("gptj") && error.contains("qwen2"), "{error}");
+    let error = config(&base("nope")).unwrap_err().to_string();
+    assert!(error.contains("nope") && error.contains("qwen2"), "{error}");
 
     let mut builder = base("llama");
     builder.u32("llama.expert_count", 8);

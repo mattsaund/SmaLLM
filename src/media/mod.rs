@@ -17,15 +17,57 @@
 //! |----------------|------------------------------------------------------|
 //! | `projector.rs` | The files of encoders, and what each kind expects.   |
 //! | `vision.rs`    | The encoders of images, by the kind of projector.    |
-//! | `qwen.rs`      | Those of the Qwen VL models.                         |
+//! | `qwen.rs`      | Qwen VL's, GLM-4V's, EXAONE 4.5's and Ling 3 VL's.   |
+//! | `lfm2.rs`      | LFM2-VL's, at the image's own size and in tiles.     |
+//! | `gemma4.rs`    | Gemma 4's, with positions by column and line.        |
+//! | `internvl.rs`  | InternVL's, on tiles and the whole image.            |
+//! | `pixtral.rs`   | Pixtral's and LightOnOCR's, with a 2D rope.          |
+//! | `llama4.rs`    | Llama 4's ViT with a 2D rope and a pixel shuffle.    |
+//! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
+//! | `minicpmv.rs`  | MiniCPM-V's slices, resampler and mergers.           |
+//! | `deepseekocr.rs` | DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2. |
+//! | `hunyuan.rs`   | HunyuanOCR's ViT and convolution projector.          |
+//! | `magevl.rs`    | Mage-VL's ViT, whose pairs turn by two angles.       |
+//! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |
+//! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
+//! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
+//! | `nemotron.rs`  | Nemotron's, a ViT with registers.                    |
+//! | `kimi.rs`      | Kimi-VL's, K2.5's and K3.1's MoonViT, a 2D rope.     |
+//! | `paddle.rs`    | PaddleOCR-VL's and dots.ocr's, with a 2D rope.       |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
-//! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
+//! | `gemm.rs`      | Many rows times a matrix, the rows kept as floats.   |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
+//! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
+//! | `gemma4a.rs`   | Gemma 4's encoder of sounds, a Conformer.            |
+//! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
+//! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
+//! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
 
+mod conformer;
+mod deepseekocr;
 mod gemm;
+mod gemma4;
+mod gemma4a;
+mod granite;
+mod granite4v;
+mod hunyuan;
+mod internvl;
+mod kimi;
+mod lfm2;
+mod lfm3a;
+mod lfm3vl;
+mod llama4;
+mod llava;
+mod magevl;
+mod minicpmv;
+mod mobilenet;
+mod nemotron;
+mod paddle;
+mod pixtral;
 mod projector;
 mod qwen;
+mod qwen3a;
 mod resize;
 mod vision;
 mod vit;
@@ -49,6 +91,9 @@ pub enum Piece {
     Token(u32),
     /// Rows of embeddings.
     Media(Arc<Media>),
+    /// The number of the image among those of the prompt, from zero, as the
+    /// text `<image_id>N</image_id>` (MiniCPM-V). Only the prompt knows it.
+    ImageId,
 }
 
 /// An image or a sound in a conversation: the marker that stands for it in
@@ -143,6 +188,8 @@ pub fn prompt_of(
     // The parts of the run of text since the last marker.
     let mut run: Vec<(&str, bool)> = Vec::new();
     let mut first = true;
+    // The images numbered so far.
+    let mut images = 0usize;
     let flush = |run: &mut Vec<(&str, bool)>, prompt: &mut Prompt, first: &mut bool| {
         let tokens = tokenizer.encode_parts(run, add_special && *first);
         prompt.push_tokens(&tokens);
@@ -162,6 +209,12 @@ pub fn prompt_of(
                     }
                     Piece::Token(token) => prompt.push_tokens(&[*token]),
                     Piece::Media(media) => prompt.push_media(Arc::clone(media)),
+                    Piece::ImageId => {
+                        let text = format!("<image_id>{images}</image_id>");
+                        let tokens = tokenizer.encode_parts(&[(text.as_str(), true)], false);
+                        prompt.push_tokens(&tokens);
+                        images += 1;
+                    }
                 }
             }
             rest = &rest[at + attachment.marker.len()..];

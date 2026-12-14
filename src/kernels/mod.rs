@@ -61,6 +61,12 @@ pub type DotQuant4 = unsafe fn(row: *const u8, n: usize, acts: &[ActRef; 4]) -> 
 /// Dot product of a float weight row, stored as bytes, and float activations.
 pub type DotFloat = unsafe fn(row: *const u8, x: *const f32, n: usize) -> f32;
 
+/// [`DotFloat`] for four activation vectors, whose results it returns. As
+/// with [`DotQuant4`], it gives exactly what four calls of the backend's
+/// [`DotFloat`] give: the row is read and widened once, and each vector's
+/// sums are made in the same order as alone.
+pub type DotFloat4 = unsafe fn(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4];
+
 /// Reduces every row of a [`Tile`] against one quantized activation vector:
 ///
 /// ```text
@@ -109,6 +115,7 @@ pub struct Kernels {
     axpy: unsafe fn(alpha: f32, x: *const f32, y: *mut f32, n: usize),
     scan_row: ScanRowFn,
     decay_row: DecayRowFn,
+    selective_step: SelectiveStepFn,
     sum_squares: unsafe fn(x: *const f32, n: usize) -> f32,
     dot_rows: RowsFn,
     mix_rows: RowsFn,
@@ -127,6 +134,7 @@ pub struct Kernels {
     row_bf16: DotFloat,
     row_quant: fn(TensorType) -> DotQuant,
     row_quant4: fn(TensorType) -> Option<DotQuant4>,
+    row_float4: fn(TensorType) -> Option<DotFloat4>,
     /// Rows this backend multiplies at once in the batched route. Zero when
     /// it has no kernel worth using for that.
     tile_rows: usize,
@@ -164,6 +172,17 @@ type ScanRowFn =
 
 /// See [`Kernels::decay_row`].
 type DecayRowFn = unsafe fn(row: *mut f32, decays: *const f32, x: *const f32, n: usize) -> f32;
+
+/// See [`Kernels::selective_step`]. `bc` holds the element's `b` and `c`.
+type SelectiveStepFn = unsafe fn(
+    state: *mut f32,
+    rates: *const f32,
+    deltas: *const f32,
+    inputs: *const f32,
+    sums: *mut f32,
+    bc: [f32; 2],
+    n: usize,
+);
 
 /// The shape shared by the two attention kernels: `n_queries` vectors on one
 /// side, `n` rows on the other, all `len` floats long. `stride` is the
@@ -338,6 +357,37 @@ impl Kernels {
         // SAFETY: `row` is valid for `n` writes, `decays` and `x` for `n`
         // reads.
         unsafe { (self.decay_row)(row.as_mut_ptr(), decays.as_ptr(), x.as_ptr(), n) }
+    }
+
+    /// One element of Mamba 1's state over a block of channels, each of
+    /// which decays at a rate of its own: `state = state * exp(delta *
+    /// rate) + b * input`, and `sums += state * c`, where `bc` is `[b, c]`.
+    /// The exponential is `scalar::exp_approx`'s, on as many lanes as there are.
+    #[inline]
+    pub fn selective_step(
+        &self,
+        state: &mut [f32],
+        rates: &[f32],
+        deltas: &[f32],
+        inputs: &[f32],
+        sums: &mut [f32],
+        bc: [f32; 2],
+    ) {
+        let n = state.len().min(rates.len()).min(deltas.len());
+        let n = n.min(inputs.len()).min(sums.len());
+        // SAFETY: every slice holds `n` values or more, and the two that are
+        // written are borrowed mutably, so they overlap nothing.
+        unsafe {
+            (self.selective_step)(
+                state.as_mut_ptr(),
+                rates.as_ptr(),
+                deltas.as_ptr(),
+                inputs.as_ptr(),
+                sums.as_mut_ptr(),
+                bc,
+                n,
+            )
+        }
     }
 
     /// Sum of the squares of `x`.
@@ -650,6 +700,11 @@ impl Kernels {
     /// the backend has a kernel for that.
     pub fn row_dot4(&self, ty: TensorType) -> Option<DotQuant4> {
         (self.row_quant4)(ty)
+    }
+
+    /// The same for a row of floats, `F32`, `F16` or `BF16`.
+    pub fn row_float4(&self, ty: TensorType) -> Option<DotFloat4> {
+        (self.row_float4)(ty)
     }
 }
 

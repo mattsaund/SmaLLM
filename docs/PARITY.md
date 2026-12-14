@@ -5,14 +5,16 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.7.8 (2026-12-09), against llama.cpp b12870 and Ollama
-0.40.18. Every table was measured again for 0.7.8 on a quiet machine, but for
-the rows of files that were not kept (Llama 3.2 1B in the low-bit formats, and
-LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's against b12858, the
-Raspberry Pi 5's table, which is 0.7.3's (the board was off), and Ollama on the
-M4, which is 0.7.0's. Features of llama.cpp are counted from its source (see
-"Keeping this page current" below). Ollama's were tried on 0.40.18 or read in
-its release notes where that was possible. The rest is what is known of it.
+State as of SmaLLM 0.8.0 (2026-12-14), against llama.cpp b12870 and Ollama
+0.40.18. The sizes and the encoders of images and sounds are 0.8.0's. The
+tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
+machine, but for the rows of files that were not kept (Llama 3.2 1B in the
+low-bit formats, and LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's
+against b12858, the Raspberry Pi 5's table, which is 0.7.3's (the board was
+off), and Ollama on the M4, which is 0.7.0's. Features of llama.cpp are
+counted from its source (see "Keeping this page current" below). Ollama's were
+tried on 0.40.18 or read in its release notes where that was possible. The
+rest is what is known of it.
 
 ## Measured
 
@@ -27,7 +29,7 @@ llama.cpp with `OMP_WAIT_POLICY=active`, `OMP_PROC_BIND=true` and
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 1.76 to 3.30 MB (Linux x86-64 2.73, with GPUs 3.09, ARM64 2.15), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
+| Binary size | 2.15 to 4.04 MB (Linux x86-64 3.44, with GPUs 3.81, ARM64 2.67), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
 | A server's own memory, Llama 3.2 1B | 29 MB | 695 MB | 1,041 MB |
 | A server's own memory, gpt-oss-20b | 64 MB | 9,957 MB | 11,810 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.55 times as fast on average, 1.53 times tuned | SmaLLM is 1.60 times as fast |
@@ -287,10 +289,10 @@ seconds (llama.cpp 1.3 and 2.3).
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 181 of llama.cpp's 183 names. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, SmolVLM and Qwen-VL without their encoders | 183 names, including vision, audio and TTS | Most popular families |
-| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, `clip` and `gptj` (llama.cpp has no text graph for these two) | Has them, except those two | Has some |
-| Image input | Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, PNG and JPEG, on the CPU. Encoding an image: 1.6 to 1.7 times as fast as llama.cpp's CPU build with SmolVLM's and Qwen's encoders, 1.15 times with Gemma 3's in 16-bit floats | Those, and LFM2-VL, Pixtral, InternVL, MiniCPM-V, Gemma 4, LLaVA and others, on GPUs too | For some models |
-| Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni. Encoding a sound: 1.4 times as fast as llama.cpp's CPU build with Voxtral's and Ultravox's encoders | Those, and the encoders of Gemma 4, Qwen3-ASR, Granite Speech, LFM and others | For some models |
+| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Qwen-VL, Qwen2.5-Omni, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral, LightOnOCR and the LLaVA family without their encoders | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
+| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, and the encoders of `clip` files but those of the families above | Has them, but GPT-J | Has some |
+| Image input | Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, GLM-4V, MiniCPM-V 2.5 to 4.6, MiniCPM-OCR 1.0, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral (with Mistral Small 3.1 and Ministral 3), LightOnOCR and LLaVA's graph (LLaVA 1.5 and 1.6, Yi-VL, MobileVLM and MobileVLM V2, moondream2, Granite Vision, GLM-Edge), Granite Vision 4.1, Nemotron, Kimi-VL, Kimi K2.5 and K3.1, PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2, HunyuanOCR, Mage-VL, Janus Pro, PNG and JPEG, on the CPU. LLaVA 1.5's and Yi-VL's older files, which llama.cpp no longer loads, are read too. CLIP's class row and depth (LLaVA, Yi-VL, MobileVLM), MiniCPM-V's and MiniCPM-OCR's slices, Llama 4's pixel shuffle and tile separators, and DeepSeek-OCR's positions, GELU and padding follow the models and their processors, where llama.cpp departs from them. DeepSeek-OCR's rows match its own code in double precision to 1.000000, llama.cpp's 0.989, and come 1.3 times as fast. DeepSeek-OCR 2's match it to 1.000000 too, llama.cpp's 0.998, and come 1.06 to 1.09 times as fast. HunyuanOCR's match Tencent's code to 1.000000, llama.cpp's 0.996, and come 1.2 times as fast. Encoders keep their rows as floats against quantized weights, where llama.cpp rounds them to 8 bits: that way 31 of 51 encoders tried in Q8_0 leave a row of a photo or a sound under 0.95 of the float row. Encoding an image: 1.3 to 1.7 times as fast as llama.cpp's CPU build computing in floats from the same weights (SmolVLM 1.5, Qwen2.5-VL 1.7, Qwen3-VL 1.3). Against its 8-bit rows SmaLLM takes the same time with SmolVLM's encoder, 12 percent less with Qwen2.5-VL's and 28 percent more with Qwen3-VL's. With Gemma 3's in 16-bit floats it is 1.15 times as fast | Those, and MiniCPM-V and others, on GPUs too | For some models |
+| Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio, MERaLiON and Music Flamingo. Qwen3-ASR, Gemma 4 (a Conformer), LFM2.5-Audio, D1-Omni, Granite Speech and Nemotron (NVIDIA's FastConformer and Parakeet) and LFM3 through their own. Encoding a sound: 1.4 times as fast as llama.cpp's CPU build with Ultravox's encoder in 16-bit floats, and with Voxtral's in Q8_0 1.4 times as fast as llama.cpp computing in floats, 15 percent slower than its 8-bit rows | Those, and the encoders of Gemma 3n, Granite Speech, LFM and others | For some models |
 | Text to speech | OuteTTS 0.2 and 0.3, through the WavTokenizer vocoder | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
@@ -353,7 +355,7 @@ mixtures.
 
 **At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
 1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on
-one, and on 13 of 13 on ARM). Architectures (181 of 183 names), every common
+one, and on 13 of 13 on ARM). Architectures (182 of 183 names), every common
 weight format, tokenizers, chat templates, tools, grammars and JSON schemas,
 samplers, speculative decoding, LoRA and control vectors, the OpenAI, Anthropic
 and Ollama APIs, requests at the same time, several models in one server,

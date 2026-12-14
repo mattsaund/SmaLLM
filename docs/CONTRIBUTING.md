@@ -216,11 +216,34 @@ SmaLLM/
 │   │   ├── projector.rs     llama.cpp's mmproj files of encoders
 │   │   ├── vision.rs        the encoders of images by the kind of projector: SigLIP's,
 │   │   │                    Gemma 3's and SmolVLM's
-│   │   ├── qwen.rs          those of Qwen2-VL, Qwen2.5-VL and Qwen3-VL
+│   │   ├── qwen.rs          Qwen2-VL's, Qwen2.5-VL's, Qwen3-VL's, GLM-4V's, EXAONE 4.5's and
+│   │   │                    Ling 3 VL's
+│   │   ├── lfm2.rs          LFM2-VL's, at the image's own size and in tiles
+│   │   ├── gemma4.rs        Gemma 4's, with positions by column and line
+│   │   ├── internvl.rs      InternVL's, on tiles and the whole image
+│   │   ├── pixtral.rs       Pixtral's and LightOnOCR's, with a 2D rope
+│   │   ├── llama4.rs        Llama 4's ViT with a 2D rope and a pixel shuffle
+│   │   ├── llava.rs         LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite Vision
+│   │   ├── minicpmv.rs      MiniCPM-V's slices, resampler and mergers
+│   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
+│   │   ├── deepseekocr.rs   DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2
+│   │   ├── hunyuan.rs       HunyuanOCR's ViT and convolution projector
+│   │   ├── magevl.rs        Mage-VL's ViT, whose pairs turn by two angles
+│   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
+│   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
+│   │   ├── nemotron.rs      Nemotron's, a ViT with registers
+│   │   ├── kimi.rs          Kimi-VL's, K2.5's and K3.1's MoonViT, with a 2D rope
+│   │   ├── paddle.rs        PaddleOCR-VL's and dots.ocr's, with a 2D rope
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
-│   │   ├── gemm.rs          many rows times a matrix of floats, as encoders multiply
-│   │   ├── resize.rs        images made the size an encoder reads, as Pillow resizes
-│   │   └── whisper.rs       Whisper's encoder of sounds, and the projectors after it
+│   │   ├── gemm.rs          many rows times a matrix of any format, the rows kept as floats
+│   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
+│   │   │                    torchvision resize
+│   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
+│   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds
+│   │   ├── gemma4a.rs       Gemma 4's encoder of sounds, a Conformer
+│   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
+│   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
+│   │   └── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -345,9 +368,12 @@ SmaLLM/
 │       ├── jinja.py         renders chat templates with Python's jinja2
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
+│       ├── hf.py            the same against transformers, for what llama.cpp
+│       │                    cannot run (GPT-J)
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs
+│       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image
 ├── docs/

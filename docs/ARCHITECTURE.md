@@ -930,7 +930,10 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    pixels, padded to keep the shape, SmolVLM's tiles of 512 pixels and the
    whole image in one more, or for the Qwen VL models the nearest size in
    whole squares of 28 or 32 pixels, between a least and a most number of
-   them. The pixels are normalized by the file's means and deviations.
+   them. LFM2-VL's sizes are found the same way, as torchvision resizes, and
+   a large image is also cut into tiles of 512 pixels with the whole after
+   them (`media/lfm2.rs`). The pixels are normalized by the file's means and
+   deviations.
 3. **Encoder.** A convolution turns each patch of 14 or 16 pixels into a row,
    and blocks of attention and networks follow (`media/vit.rs`). Gemma 3's
    patches have learned positions. The Qwen models turn queries and keys by
@@ -942,14 +945,45 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    side and projects them: 64 rows a tile, with text before each that names
    its row and column. The Qwen models merge squares of 2 by 2 patches
    into a row: a photo of 640 by 480 pixels is 300 rows. Qwen3-VL passes the
-   rows of three of its blocks on beside the merger's (deepstack).
+   rows of three of its blocks on beside the merger's (deepstack). LFM2-VL
+   resizes its learned positions to the image, merges squares of 2 by 2
+   patches side by side, and normalizes and projects them through a GELU
+   network. Gemma 4 averages squares of 3 by 3 patches, scales and
+   normalizes them, and projects them (`media/gemma4.rs`). InternVL reads
+   tiles of 448 pixels, the grid that keeps most of the image, then the whole
+   image, and merges squares of 2 by 2 patches (`media/internvl.rs`).
+   Pixtral turns queries and keys by line and column, maps every patch
+   through a GELU network and puts `[IMG_BREAK]` after each line. Mistral
+   Small 3.1, Ministral 3 and LightOnOCR merge squares of 2 by 2 patches
+   first (`media/pixtral.rs`). LLaVA's family maps every patch through a
+   GELU network. CLIP's class row goes first, at the first position, as
+   CLIP was trained, all the blocks of the file run, and the patches' rows
+   are kept. llama.cpp puts the class row after the patches and runs one
+   block fewer than the file has, and SmaLLM does not follow it there.
+   MobileVLM V2 averages squares of 2 by 2 rows and adds a depthwise
+   convolution of them (`media/llava.rs`). DeepSeek-OCR runs two encoders in
+   turn: SAM's ViT-B, whose blocks add positions relative to the query to
+   their scores, then a CLIP ViT-L that reads SAM's output in place of
+   patches. The two are mapped side by side (`media/deepseekocr.rs`).
+   DeepSeek-OCR 2 reads SAM's output with a Qwen2 instead, whose learned
+   queries are what come out. HunyuanOCR merges squares of 2 by 2 patches
+   with a convolution and puts a newline row after each line and a learned
+   row before and after the image, and its model places the rows between by
+   column and line (`media/hunyuan.rs`).
 
-Matrices of floats meet the thousands of patches of an image as a matrix
-multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16
-rows of a matrix, packed so that one step of its depth holds a float of
-each, meets six patches at a time (`Kernels::gemm`). Attention takes the
-same steps, against keys and values packed the same way. Quantized weights
-take the tiles of the engine's multiply.
+The maps of an encoder meet the thousands of patches of an image as a
+matrix multiply that keeps its sums in registers (`media/gemm.rs`): a panel
+of 16 rows of a matrix, packed so that one step of its depth holds a float
+of each, meets six patches at a time (`Kernels::gemm`). Quantized weights
+are turned into floats as they are packed, so the rows stay floats. The
+engine's multiply would round the rows to 8 bits first, as llama.cpp does
+for an encoder's quantized weights, and that leaves some rows of most
+encoders far from what floats give: of 51 encoders tried in Q8_0, 31 had a
+row of a photo or a sound under 0.95 of the float row, LLaVA 1.5's at
+-0.02. Ollama keeps the weights of encoders unquantized for the same
+reason, in files twice the size. Floats take about twice the time of 8-bit
+rows. Attention takes the same steps as the maps, against keys and values
+packed the same way.
 
 `tests/compare.rs` holds the encoders to llama.cpp's, with
 `tools/reference/media.c`: the rows of an image, and the logits after a

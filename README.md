@@ -2,18 +2,18 @@
 
 SmaLLM is an inference engine for language models in GGUF format, the format
 llama.cpp and Ollama use. It targets single-board computers, mini PCs and old
-laptops, and uses GPUs where there are some. One binary of 1.8 to 3.3 MB, no
+laptops, and uses GPUs where there are some. One binary of 2.2 to 4.0 MB, no
 dependencies, no required configuration. Anonymous memory beyond the mapped
 model file is a few MB.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-2.73 MB Linux (x86_64), 2.15 MB Linux (arm64)\
-3.09 MB and 2.51 MB for the same with GPUs\
-2.18 MB Linux (armv7), 1.76 MB Linux (riscv64)\
-2.88 MB macOS (Intel), 2.36 MB macOS (Apple silicon)\
-3.30 MB Windows (x86_64), 2.68 MB Windows (arm64)
+3.44 MB Linux (x86_64), 2.67 MB Linux (arm64)\
+3.81 MB and 3.03 MB for the same with GPUs\
+2.66 MB Linux (armv7), 2.15 MB Linux (riscv64)\
+3.59 MB macOS (Intel), 2.94 MB macOS (Apple silicon)\
+4.04 MB Windows (x86_64), 3.21 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB. llama.cpp b12870: 637 MB. [Memory](#memory) has the method and the
@@ -139,7 +139,9 @@ photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
 `/image photo.jpg` shows one with the next message. `smallm serve` sees the
 images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
 `images`. Images on the web are not fetched. Images and sounds are read on
-the CPU, and the model with them unless `--device` names a GPU. A server
+the CPU, and the model with them unless `--device` names a GPU. Encoders keep
+their rows as floats against quantized weights, where llama.cpp rounds them
+to 8 bits and loses some rows of most encoders that way. A server
 that only finds a model's encoders, without `--mmproj`, keeps the model on
 its GPU and leaves them unused there.
 
@@ -151,13 +153,14 @@ line wins over the file.
 
 ## What it runs
 
-**Models.** 181 of the 183 architectures that llama.cpp b12870 names:
+**Models.** 182 of the 183 architectures that llama.cpp b12870 names, and
+GPT-J, which it names but cannot run:
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
   OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
   Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
-  Falcon, GPT-NeoX (Pythia), GPT-2, BLOOM, MPT, T5, BitNet and more.
+  Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
   GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
   MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX, MiMo V2, Hunyuan V4,
@@ -174,11 +177,20 @@ line wins over the file.
   speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did.
-- Hearing: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni, through Whisper's
-  encoder in llama.cpp's `mmproj` files.
-- Seeing: Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, through their
-  encoders in llama.cpp's `mmproj` files, with images read from PNG and JPEG
-  files without a library.
+- Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs
+  Audio, MERaLiON and Music Flamingo, through Whisper's encoder in
+  llama.cpp's `mmproj` files, and Qwen3-ASR, Gemma 4, LFM2.5-Audio, LFM3,
+  D1-Omni, Granite Speech and Nemotron's Parakeet through their own.
+- Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL,
+  Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, GLM-4.1V to
+  GLM-4.6V, MiniCPM-V 2.5 to 4.6, MiniCPM-o 2.6, MiniCPM-OCR 1.0, LFM2-VL,
+  LFM3, D1-Omni, InternVL, Pixtral, Mistral Small 3.1, Ministral 3,
+  LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and MobileVLM
+  V2, moondream2, Granite Vision 3 and 4.1, GLM-Edge, Nemotron, Kimi-VL,
+  Kimi K2.5 and K3.1, PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2,
+  HunyuanOCR, Mage-VL and Janus Pro, through their encoders in llama.cpp's
+  `mmproj` files, with images read from PNG and JPEG files without a
+  library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.
@@ -352,8 +364,8 @@ llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.76 to 3.30 MB depending on the
-platform. The engine as a shared library is 1.84 to 2.59 MB. llama.cpp
+The program (chat, server, downloader) is 2.15 to 4.04 MB depending on the
+platform. The engine as a shared library is 1.88 to 2.62 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -362,7 +374,7 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-3.9 MB.
+4.7 MB.
 
 ## Context
 
@@ -455,7 +467,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.7.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

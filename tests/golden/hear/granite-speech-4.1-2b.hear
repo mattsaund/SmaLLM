@@ -1,0 +1,7 @@
+model granite-speech-4.1-2b-Q4_K_M.gguf
+mmproj mmproj-granite-speech-4.1-2b-f16.gguf
+sound jfk.wav
+text 6584 25 220
+media 45
+text 4919 499 1380 3191 279 8982 1139 264 5439 3645 30 198 36660 3931 2891 25
+greedy 438 779 856 12637 66879 598 2610 539 100257

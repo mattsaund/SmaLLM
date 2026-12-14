@@ -42,6 +42,36 @@ impl Meta<'_> {
             .collect()
     }
 
+    /// Granite Vision 4.1's deepstack: for each block, which of the rows a
+    /// row of media carries after its embedding the block adds after it
+    /// (the file names the one added before each block, as llama.cpp reads
+    /// it), zero for none, and how many there are. `None` when the file has
+    /// no mapping.
+    pub(super) fn deepstack_mapping(&self, n_layer: usize) -> Result<Option<(Vec<usize>, usize)>> {
+        let Some(array) = self.file.get_array(&self.key("deepstack_mapping")) else {
+            return Ok(None);
+        };
+        let mut after = vec![0usize; n_layer];
+        let mut streams = std::collections::BTreeSet::new();
+        for layer in 0..array.len().min(n_layer) {
+            let value = array.number(layer).unwrap_or(-1.0);
+            if value < 0.0 {
+                continue;
+            }
+            let stream = value as usize;
+            streams.insert(stream);
+            // Before the first block, the embedding itself is the input.
+            if layer > 0 {
+                after[layer - 1] = stream;
+            }
+        }
+        let count = streams.len();
+        if streams.iter().any(|&stream| stream > count) {
+            return Err(Error::format("a deepstack row past the others"));
+        }
+        Ok(Some((after, count)))
+    }
+
     /// An array of integers, exactly, when the file has one.
     pub(super) fn u64s(&self, suffix: &str) -> Option<Vec<u64>> {
         let array = self.file.get_array(&self.key(suffix))?;

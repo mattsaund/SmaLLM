@@ -18,6 +18,7 @@ use crate::gguf::{Gguf, Mapping};
 use crate::image::Image;
 use crate::kernels::{self, Kernels};
 use crate::model::{self, ActScratch, Adapters, Engine, Linear, Norm, Target};
+use crate::tensor::Family;
 use crate::threads::{ThreadPool, default_batch_threads};
 
 /// The kinds of media.
@@ -61,7 +62,8 @@ pub struct Settings {
     /// The epsilon of its norms.
     pub eps: f32,
     /// The width of what the projector puts out: the language model's
-    /// embeddings.
+    /// embeddings. Zero where the file does not say, and the encoder takes
+    /// it from its last map.
     pub output: usize,
 }
 
@@ -158,6 +160,12 @@ impl Projector {
         vision.encode(self, image)
     }
 
+    /// Why the file's encoder of images is not read, where it has one that
+    /// this engine does not run but also one of sounds that it does.
+    pub fn unseen(&self) -> Option<&str> {
+        self.unseen.as_deref()
+    }
+
     /// The settings of the encoder of `kind`, if the file has one.
     pub fn settings(&self, kind: Kind) -> Option<&Settings> {
         match kind {
@@ -192,6 +200,11 @@ impl Projector {
     /// expects none.
     pub fn marks(&self, kind: Kind) -> (&'static str, &'static str) {
         match self.settings(kind) {
+            // LFM3-Omni wraps its sounds as it wraps its images, and
+            // LFM3-Audio, which has no encoder of images, puts them bare.
+            Some(settings) if settings.projector == "lfm3a" && self.image.is_some() => {
+                marks(Kind::Image, "lfm3vl")
+            }
             Some(settings) => marks(kind, &settings.projector),
             None => ("", ""),
         }
@@ -245,6 +258,18 @@ impl Projector {
 
     /// [`multiply`](Self::multiply) by maps whose rows are in `map`, a file
     /// or memory of the encoder's own.
+    ///
+    /// Maps of quantized weights take the matrix multiply of `gemm.rs`, which
+    /// turns their blocks into floats as it packs them, so the rows meet them
+    /// as floats. The engine's multiply would round the rows to 8 bits first,
+    /// as llama.cpp does. That is faster, but it leaves rows of most encoders
+    /// far from what floats give, as errors grow through the blocks: one row
+    /// of a photo ends at -0.02 of the float row through LLaVA 1.5's Q8_0
+    /// encoder, -0.04 through Pixtral's and 0.08 through Llama 4's, and 31
+    /// of 51 encoders tried had a row under 0.95. Ollama keeps the weights
+    /// of encoders unquantized for the same reason, at twice the size. Maps
+    /// of floats stay with the engine, which keeps the rows as floats for
+    /// them.
     pub fn multiply_in(
         &self,
         map: &Mapping,
@@ -252,13 +277,23 @@ impl Projector {
         cols: usize,
         targets: &mut [(&Linear, &mut [f32])],
     ) {
+        let mut floats: Vec<(&Linear, &mut [f32])> = Vec::with_capacity(targets.len());
+        for (linear, out) in targets.iter_mut() {
+            match linear.matrix.ty.family() {
+                Family::Float => floats.push((*linear, &mut **out)),
+                _ => super::gemm::multiply(self, map, x, cols, linear, out),
+            }
+        }
+        if floats.is_empty() {
+            return;
+        }
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
             map,
             adapters: &self.adapters,
         };
-        let mut targets: Vec<Target<'_>> = targets
+        let mut targets: Vec<Target<'_>> = floats
             .iter_mut()
             .map(|(linear, out)| Target::new(linear, out))
             .collect();
@@ -271,13 +306,17 @@ impl Projector {
 }
 
 /// Reads the settings of the encoder of `kind`. The projector's name is
-/// `clip.projector_type`, or the kind's own in a file with both.
+/// `clip.projector_type`, or the kind's own in a file with both. Files of
+/// LLaVA's projector made before the name was written have none, and are
+/// read as `mlp`, as llama.cpp read them then.
 fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
     let prefix = kind.prefix();
     let key = |name: &str| format!("clip.{prefix}.{name}");
+    let llava = kind == Kind::Image && file.get_bool("clip.has_llava_projector") == Some(true);
     let projector = file
         .get_str("clip.projector_type")
         .or_else(|| file.get_str(&key("projector_type")))
+        .or(llava.then_some("mlp"))
         .ok_or_else(|| Error::format(format!("the {} encoder has no projector", kind.name())))?;
     let number = |name: &str| {
         let key = key(name);
@@ -296,7 +335,12 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
         eps: eps
             .filter(|eps| eps.is_finite() && *eps >= 0.0)
             .unwrap_or(1e-6),
-        output: number("projection_dim")?,
+        // Zero where the file leaves it to the projector's last map, as
+        // Granite Vision's does.
+        output: file
+            .get_usize(&key("projection_dim"))
+            .filter(|&value| value <= 1 << 20)
+            .unwrap_or(0),
     })
 }
 
@@ -306,18 +350,34 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
 fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
     match (kind, projector) {
         (Kind::Image, "gemma3" | "gemma3nv") => ("<start_of_image>", "<end_of_image>"),
-        (Kind::Image, "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o") => {
-            ("<|vision_start|>", "<|vision_end|>")
-        }
+        (
+            Kind::Image,
+            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "ling3vl"
+            | "magevl",
+        ) => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "lfm3vl") => ("<|vision_start|>", "<|vision_end|>"),
+        (Kind::Image, "paddleocr") => ("<|IMAGE_START|>", "<|IMAGE_END|>"),
+        (Kind::Image, "dots_ocr") => ("<|img|>", "<|endofimg|>"),
+        (Kind::Image, "gemma4v" | "gemma4uv") => ("<|image>", "<image|>"),
         (Kind::Image, "pixtral") => ("", "[IMG_END]"),
+        (Kind::Image, "lightonocr") => ("<|im_start|>", "<|im_end|>"),
         (Kind::Image, "internvl") => ("<img>", "</img>"),
         (Kind::Image, "llama4") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "kimivl") => ("<|media_start|>", "<|media_end|>"),
+        (Kind::Image, "kimik25" | "kimik31") => ("<|media_begin|>", "<|media_end|>"),
+        (Kind::Image, "exaone4_5") => ("<vision>", "</vision>"),
+        (Kind::Image, "granite4_vision") => ("", "\n"),
         (Kind::Image, "glm4v") => ("<|begin_of_image|>", "<|end_of_image|>"),
+        (Kind::Image, "hunyuanvl") => (
+            "<｜hy_place▁holder▁no▁100｜>",
+            "<｜hy_place▁holder▁no▁101｜>",
+        ),
         (Kind::Sound, "qwen2a" | "qwen2.5o") => ("<|audio_bos|>", "<|audio_eos|>"),
         (Kind::Sound, "qwen3a") => ("<|audio_start|>", "<|audio_end|>"),
         (Kind::Sound, "voxtral") => ("[BEGIN_AUDIO]", ""),
+        (Kind::Sound, "musicflamingo") => ("<sound>", ""),
+        (Kind::Sound, "higgs_audio") => ("<|audio_bos|>", "<|audio_eos|>"),
         (Kind::Sound, "gemma4a" | "gemma4ua") => ("<|audio>", "<audio|>"),
         _ => ("", ""),
     }
@@ -436,6 +496,7 @@ pub(crate) mod tests {
             Piece::Markup(text) => text.clone(),
             Piece::Media(media) => format!("{} rows of {}", media.len(), media.width()),
             Piece::Token(token) => format!("token {token}"),
+            Piece::ImageId => "the image's number".to_string(),
         };
         let pieces: Vec<String> = pieces.iter().map(text).collect();
         let tile = "4 rows of 12";
@@ -533,6 +594,63 @@ pub(crate) mod tests {
             &mut [(&linear, &mut out)],
         );
         assert_eq!(out, [4.5, 9.5, 2.5, 4.5]);
+    }
+
+    /// Rows meet quantized maps as floats. Rounded to 8 bits in groups of
+    /// 32, as llama.cpp rounds them, a group with one value far above the
+    /// rest would lose the rest: here each is a few hundredths of the
+    /// largest one's step. Both routes are tried, the engine's for a few
+    /// rows and the ViT's matrix multiply for many.
+    #[test]
+    fn rows_meet_quantized_maps_as_floats() {
+        use crate::tensor::f16::{f16_to_f32, f32_to_f16};
+        let (cols, outputs) = (64, 3);
+        let value = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 64.0;
+        let weights: Vec<f32> = (0..outputs * cols).map(value).collect();
+        // Q8_0: a scale in half precision and 32 signed bytes a block. The
+        // weights the blocks hold are what the products are checked with.
+        let (mut bytes, mut held) = (Vec::new(), Vec::new());
+        for block in weights.chunks(32) {
+            let max = block.iter().fold(0.0f32, |max, w| max.max(w.abs()));
+            let scale = f32_to_f16(max / 127.0);
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            for &weight in block {
+                let q = (weight / f16_to_f32(scale)).round().clamp(-127.0, 127.0) as i8;
+                bytes.push(q as u8);
+                held.push(f32::from(q) * f16_to_f32(scale));
+            }
+        }
+        let projector = file(|builder| {
+            vision(builder);
+            builder.tensor("mm.q.weight", &[cols as u64, outputs as u64], 8, bytes);
+        })
+        .unwrap();
+        let linear = projector.linear("mm.q", outputs, cols).unwrap();
+        for n in [3, 40] {
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| match i % 32 {
+                    0 => 1000.0,
+                    _ => value(i * 3 + 1) / 4.0,
+                })
+                .collect();
+            let (mut engine, mut vit) = (vec![0.0; n * outputs], vec![0.0; n * outputs]);
+            projector.multiply(&x, cols, &mut [(&linear, &mut engine)]);
+            super::super::vit::multiply(&projector, &x, cols, &mut [(&linear, &mut vit)]);
+            for r in 0..n {
+                for o in 0..outputs {
+                    let terms = (0..cols)
+                        .map(|i| f64::from(x[r * cols + i]) * f64::from(held[o * cols + i]));
+                    let expected: f64 = terms.clone().sum();
+                    // What floats can be off by. The small values lost to 8
+                    // bits come to tenths, many times this.
+                    let allowed = 1e-5 * terms.map(f64::abs).sum::<f64>();
+                    for got in [engine[r * outputs + o], vit[r * outputs + o]] {
+                        let error = (f64::from(got) - expected).abs();
+                        assert!(error < allowed, "{n} rows: {got} for {expected}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

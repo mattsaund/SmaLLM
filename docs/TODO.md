@@ -16,12 +16,85 @@ The leads in speed, memory and size have to hold. These come first:
 
 - [x] Images as input through the encoders of Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, with PNG and JPEG read
       without a library: `smallm run --image`, the chat's `/image`, `image_url` parts and Ollama's `images`.
-- [ ] The other encoders of images that llama.cpp has: LFM2-VL's, Gemma 4's, Llama 4's, Pixtral's,
-      InternVL's, MiniCPM-V's, Inkling 2's and the rest.
+- [x] LFM2-VL's encoder: SigLIP 2 at the image's own size, resized as torchvision resizes, with its learned positions
+      resized to the image, and in tiles of 512 pixels with a thumbnail when large. Qwen2.5-Omni's images too, whose
+      files misstate the width of the encoder's networks.
+- [x] Gemma 4's encoder of images: positions by column and line, blocks with norms around attention and the network,
+      clamped maps, and squares of 3 by 3 patches pooled.
+- [x] InternVL's encoder: InternViT on the tiles of the grid that keeps most of the image, and on the whole image.
+- [x] Pixtral's encoder, with Mistral Small 3.1's merge of patches, for Pixtral, Mistral Small, Ministral 3 and
+      LightOnOCR: a 2D rope by line and column, and `[IMG_BREAK]` after each line.
+- [x] LLaVA's graph: CLIP or SigLIP, LLaVA 1.6's tiles, Granite Vision's layers side by side, and the projectors of
+      LLaVA, Yi-VL, MobileVLM V2 and GLM-Edge.
+- [x] Gemma 3n's encoder of images: MobileNetV5, with edge and inverted residual blocks, multi-query attention and
+      the fusion of two stages.
+- [x] LFM3's encoder of images: gated depthwise convolutions and attention with grouped keys in turn, a 2D rope.
+- [x] Nemotron's encoder of images (`nemotron_v2_vl`): a ViT with registers, a 2 by 2 merge, squared ReLU.
+- [x] Kimi-VL's MoonViT: resized learned positions and a 2D rope by column and line.
+- [x] PaddleOCR-VL's encoder: SigLIP with resized positions and a 2D rope, for its M-RoPE model.
+- [x] dots.ocr's encoder: 42 blocks with RMS norms and a 2D rope, a stretched image, an exact GELU.
+- [x] MobileVLM's first projector (`ldp`): two blocks of MobileNet with squeeze and excitation.
+- [x] Llama 4's encoder: tiles of 336, a ViT with a 2D rope and the class row last, and a pixel shuffle.
+- [x] CLIP's class row first, all the blocks of CLIP's files, Llama 4's pixel shuffle and separators, and MiniCPM-V's
+      slices and image numbers as the models and their processors have them, where llama.cpp departs from them
+      (`tools/reference/standard.patch` for the comparisons).
+- [ ] Check Llama 4's tiles against Meta's own processor. llama.cpp cuts them as it cuts LLaVA 1.6's.
+- [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
+- [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.
+- [x] Granite Vision 4.1: SigLIP, eight Q-Former streams, and the deepstack the language model adds them with.
+- [x] MiniCPM-OCR 1.0's: MiniCPM-V's SigLIP and slices with a merger of 2 by 2 patches.
+- [x] DeepSeek-OCR's: SAM's ViT-B with windows and relative positions, whose places stand in for the patches of a
+      CLIP ViT-L, on tiles of 640 and the whole image. Its rows match DeepSeek's own code in double precision to
+      1.000000 on PNG images, where llama.cpp's come to 0.989 on the whole image and scramble the tiles' positions.
+      Rows meet its Q8_0 maps as floats: rounded to 8 bits, as llama.cpp rounds them, a few rows of SAM's fall
+      under 0.7 (0.62 in one photo). That costs 40 percent of its time, and it still encodes 1.3 times as fast as
+      llama.cpp.
+- [x] DeepSeek-OCR 2's: the same SAM with tiles of 768, and a Qwen2 whose learned queries read its places through a
+      mask of their own. Its rows match DeepSeek's code to 1.000000, llama.cpp's to 0.998 (one row of a tiled image
+      at 0.89), and it encodes 1.06 to 1.09 times as fast. Its Qwen2 with rows rounded to 8 bits would take 10
+      percent less time, at 0.9994.
+- [x] HunyuanOCR's: a ViT with its positions resized as Tencent's code resizes them, a projector of convolutions
+      with a newline after each line and learned rows around, placed by the model by column and line (XD-RoPE).
+      Tencent's code resizes images with a bicubic filter and has exact GELUs, where llama.cpp uses Lanczos and
+      tanh. Its rows match Tencent's code to 1.000000 with float rows (0.9992 rounded to 8 bits), llama.cpp's to
+      0.996 (a photo's worst row 0.84), and it encodes 1.2 times as fast.
+- [x] Rows as floats for every encoder (decided 2026-12-14). Of 51 encoders tried in Q8_0 (27 files of their own
+      and Q8_0 copies of 24 more), 31 had a row of a photo or a sound under 0.95 of the float row with 8-bit rows,
+      as llama.cpp rounds them: LLaVA 1.5's at -0.02, Pixtral's at -0.04, Llama 4's at 0.08. Floats only for the
+      rows with outliers did not do (Pixtral stayed at 0.96 with 85 percent of its rows in floats), nor floats
+      for only some kinds of maps. Floats take 1.4 to 3.3 times as long as 8-bit rows on x86, about 2 for images.
+- [ ] On ARM, try a second 8-bit pass over what rounding leaves out, in place of floats. It came within 0.9998 of
+      floats on x86 but took longer there. 8-bit dot products are four times the float rate on a Cortex-A76.
+- [ ] Measure the encoders again on the Orange Pi with float rows.
+- [x] MiniCPM-V 4.6's: SigLIP with a merger of 2 by 2 patches inside it, after the block the file names, and
+      MiniCPM-OCR's merger after it. Its rows agree with llama.cpp's to 0.999999 on the same weights in floats.
+      Rounded to 8 bits its rows end 0.9994 from exact on the text, one row of the photo at 0.89.
+- [x] Mage-VL's: a ViT whose pairs turn by two angles each (Microsoft's interleaved rotation over angles laid out
+      for halves), read in squares of 2 by 2 patches. With float rows it matches llama.cpp computing in floats to
+      1.000000, where 8-bit rows end 0.985 from exact on a small image (one row 0.71). It encodes a photo 1.2 times as
+      fast as llama.cpp, and a small image about as fast.
+- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.7's (4.6's with a 2D canvas of positions in its
+      model), Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
-- [ ] The other encoders of sounds that llama.cpp has: Gemma 4's, Qwen3-ASR's, Granite Speech's, LFM's and the rest.
+- [x] Qwen3-ASR's encoder of sounds: windows of 800 frames, convolutions over chunks of 100, positions per chunk.
+- [x] Gemma 4's encoder of sounds: a Conformer with local attention, relative positions and a causal convolution.
+- [x] LFM2-Audio's encoder of sounds: NVIDIA's FastConformer, with NeMo's spectrogram and relative positions.
+- [x] LFM3's encoder of sounds: a downsampler, causal short convolutions and attention in a window of 32 rows.
+- [x] Parakeet, Nemotron's encoder of sounds: the FastConformer with the file's filters, a running batch norm and
+      attention to a window past 8,192 rows.
+- [x] The projectors of GLM-ASR, Higgs Audio (pieces of 4 seconds), MERaLiON and Music Flamingo on Whisper's encoder.
+- [x] D1-Omni's encoders: LFM2-VL's tiles without their names and the FastConformer with a residual network.
+- [x] Janus Pro's encoder: SigLIP on a square of gray and a GELU network.
+- [x] Kimi K2.5's encoder: Kimi-VL's with its own sizing, bicubic positions and an exact GELU.
+- [x] Kimi K3.1's: Kimi K2.5's with RMS norms, wider heads, bilinear positions and a normed projector.
+- [x] EXAONE 4.5's: Qwen2.5-VL's with fewer heads of keys and values.
+- [x] Ling 3 VL's: Qwen3-VL's without the deepstack, a norm of each patch before the merger.
+- [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
+      convolution merger.
+- [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in
+      llama.cpp but has no graph there.
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.
@@ -90,7 +163,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       attention without spills, fewer dispatches), and could then at best match the CPU and keep it free
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
-- [ ] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76.
+- [x] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76. Four vectors a step, all loaded before any
+      is stored: 287 to 169 picoseconds per element on an A76 (the compiler's loop takes 218), and 51 to 45 on the
+      i7-14700K, 62 to 41 for rows of 64.
 - [ ] LFM2's accuracy with the CPU's default kernels, whose 8-bit activations move its logits far more than other
       models' ([DEVELOPMENT.md](DEVELOPMENT.md)).
 
@@ -98,12 +173,15 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 - [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
       residual streams.
-- [ ] `clip` and `gptj`, the two of llama.cpp's 183 names it has no text graph for.
+- [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
+      transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
+- [ ] `clip`: llama.cpp's encoders of images and sounds. 0.8.0 takes the twelve families most used, the rest the
+      releases after it (see "Planned next").
 
 ## Done
 
 - [x] GGUF loading by memory map, with every read bounds-checked
-- [x] 181 of llama.cpp's 183 architectures: mixtures of experts, hybrids, the state-space and RWKV families, sparse
+- [x] 182 of llama.cpp's 183 architectures, and GPT-J, which it names but cannot run: mixtures of experts, hybrids, the state-space and RWKV families, sparse
       attention, hyper-connections, diffusion, decision, draft and speech models
 - [x] GPUs: Vulkan and Metal, several at once, and models split between GPUs and the CPU, without a dependency
 - [x] The numbers of llama.cpp's Vulkan, CUDA and Metal builds and of Ollama, on the same GPUs, in PARITY.md
@@ -128,7 +206,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.7.8
+- [x] Tagged releases, the latest 0.8.0
 
 ## Fixes from board testing
 
@@ -340,19 +418,38 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Row kernels for four vectors (Q4_K and Q6_K, x86 and NEON), which unpack a row once for several requests or
       guesses: 40 percent less time per vector on x86 and 32 on an A76. Four clients of Llama 3.2 1B get 183 tokens
       per second together (164 before, llama.cpp 169 to 177, Ollama 177), and 18.3 on the A733 (13.9, 17.8).
-- [ ] The same for the other formats.
-- [ ] IQ1_M generation, 10 percent behind llama.cpp, and IQ3 on NEON, whose words are put together in general
-      registers.
+- [x] The same for rows of floats (F32, F16, BF16) and the 32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+      IQ4_NL, MXFP4), on x86 and NEON. Four vectors take 22 to 56 percent less time per weight and vector than
+      four single calls on the i7-14700K, and 25 to 53 percent less on an A76, with the same results to the bit.
+- [ ] The same for Q5_K, the low-bit formats, IQ4_XS, NVFP4, the ternary ones, Q1_0 and Q2_0.
+- [ ] IQ1_M generation, 10 percent behind llama.cpp.
+- [x] IQ3 on NEON, whose words were put together in general registers. Each grid word now loads straight into its
+      lane, signs multiply by a table of ones, and a run's halves are summed before they are scaled. On an A76
+      IQ3_S takes 367 picoseconds per weight (379 before) and IQ3_XXS 263 (272), IQ2_XXS 205 (218) and IQ1_S 207
+      (217), against 88 for Q4_K, so generating with them still waits on the arithmetic, not on memory. Llama 3.2
+      1B in IQ3_M on the A733's two A76 cores: 4.9 tokens per second, llama.cpp 4.96, and prompts at 48.1 (47.2
+      before) against llama.cpp's 7.2. Reading a run's eight index bytes in one load instead of eight made IQ3_S 1
+      percent and IQ3_XXS 4 percent slower on the A76, and x86 15 percent slower: the loads are not what it
+      waits on. The rest is the instructions that join each run's sixteen words.
 - [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
       while one thread works between the multiplies and while loops start. The other threads could fetch what the
       next multiply reads: at most 10 percent for Qwen3 0.6B and 7 for Llama 3.2 1B.
 - [ ] The prompt batch for expert models on ARM boards, not measured yet (no expert model on the A733).
-- [ ] RWKV-7's low-rank maps, about 13 percent of single-threaded prompt time, because the float route handles
-      their short rows one dot product at a time.
-- [ ] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
-      attention takes 29 percent of generation time at 3,000 tokens. Splitting by position, with partial softmaxes
-      merged at the end, would fix it.
-- [ ] Mamba 1's scan on x86: an AVX2 exponential would halve its share of the prompt time.
+- [x] RWKV-7's low-rank maps, about 13 percent of single-threaded prompt time, because the float route handles
+      their short rows one dot product at a time. Rows of floats meet four vectors at once now, each widened once and
+      every vector's sums made in the order of a single one: prompts 5 percent faster on one thread of the i7-14700K,
+      10 on four, and 10 percent on the A733's two A76 cores (318 to 349 tokens per second). A matrix multiply that
+      keeps its sums in registers made them 8 to 11 percent faster on x86, but adds in another order, which would let
+      a token's results depend on its batch.
+- [x] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
+      attention takes 29 percent of generation time at 3,000 tokens. Rows past 256 are taken in blocks of 256 now,
+      each with a softmax of its own, merged in order, and threads share a generated token's blocks: MiniCPM3 4B
+      generates 3 percent faster at 2,048 tokens and 6 at 4,096 (i7-14700K, 4 threads), and 25 percent faster at
+      4,096 and 47 at 8,192 on 8 threads (best of two runs each, prompts unchanged). A token's result is the same
+      to the bit in any batch and on any number of threads.
+- [x] Mamba 1's scan on x86, whose exponentials ran on plain x86-64's four lanes. The step is a kernel now, built for
+      AVX2: the scan and convolution went from 594 to 425 microseconds per prompt token of Mamba 370M, and prompts
+      are about 20 percent faster (i7-14700K, 4 threads).
 
 ## Server
 

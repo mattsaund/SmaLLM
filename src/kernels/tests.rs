@@ -262,6 +262,68 @@ fn float_kernels_match_the_definition() {
             }
             let expected: f64 = new.iter().zip(&reader).map(|(x, y)| x * *y as f64).sum();
             assert_close(read, expected, n as f64, kernels.name);
+
+            // Mamba 1's step: rates below zero, deltas above.
+            let mut state = b.clone();
+            let rates = rng.floats(n, -8.0, -0.1);
+            let deltas = rng.floats(n, 0.0, 2.0);
+            let mut sums = rng.floats(n, -1.0, 1.0);
+            let before = sums.clone();
+            let (bc, inputs) = ([0.7, -1.3], &a);
+            kernels.selective_step(&mut state, &rates, &deltas, inputs, &mut sums, bc);
+            for i in 0..n {
+                let decay = (deltas[i] as f64 * rates[i] as f64).exp();
+                let new = b[i] as f64 * decay + 0.7 * inputs[i] as f64;
+                assert_close(state[i], new, 4.0, kernels.name);
+                assert_close(sums[i], before[i] as f64 - 1.3 * new, 4.0, kernels.name);
+            }
+        }
+    }
+}
+
+/// The four-vector kernels of float rows give the bits of four single
+/// calls, so that a token's results never depend on its batch.
+#[test]
+fn float_rows_of_four_vectors_are_four_single_ones() {
+    let mut rng = Rng(29);
+    for kernels in available() {
+        for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+            let Some(dot4) = kernels.row_float4(ty) else {
+                continue;
+            };
+            let RowDot::Float(dot) = kernels.row_dot(ty) else {
+                panic!("{ty:?} is a float type");
+            };
+            for n in [
+                1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 64, 100, 128, 300,
+            ] {
+                let weights = rng.floats(n, -2.0, 2.0);
+                let row: Vec<u8> = match ty {
+                    TensorType::F32 => weights.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    TensorType::F16 => weights
+                        .iter()
+                        .flat_map(|&w| f32_to_f16(w).to_le_bytes())
+                        .collect(),
+                    _ => weights
+                        .iter()
+                        .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
+                        .collect(),
+                };
+                let x: Vec<Vec<f32>> = (0..4).map(|_| rng.floats(n, -2.0, 2.0)).collect();
+                let pointers = [x[0].as_ptr(), x[1].as_ptr(), x[2].as_ptr(), x[3].as_ptr()];
+                // SAFETY: the row holds `n` values and each vector `n` floats.
+                let four = unsafe { dot4(row.as_ptr(), &pointers, n) };
+                for (got, x) in four.iter().zip(&x) {
+                    // SAFETY: as above.
+                    let one = unsafe { dot(row.as_ptr(), x.as_ptr(), n) };
+                    assert_eq!(
+                        got.to_bits(),
+                        one.to_bits(),
+                        "{} {ty:?} n={n}",
+                        kernels.name
+                    );
+                }
+            }
         }
     }
 }
@@ -896,6 +958,45 @@ fn float_rows_match_the_definition() {
                 );
             }
         }
+    }
+}
+
+/// A microbenchmark of the float kernels, not a check. Run it with:
+/// `cargo test --release --lib float_speed -- --ignored --nocapture`
+///
+/// Prints picoseconds per element of `axpy` and `scan_row` for each backend,
+/// the portable one being the compiler's own vectors. Pin it to one core of
+/// the kind to measure (`taskset -c 6` on the A733's Cortex-A76).
+#[test]
+#[ignore = "a benchmark, run on request"]
+fn float_speed() {
+    let mut rng = Rng(23);
+    println!("picoseconds per element:");
+    for n in [64, 256, 2048] {
+        let x = rng.floats(n, -1.0, 1.0);
+        let z = rng.floats(n, -1.0, 1.0);
+        let mut y = rng.floats(n, -1.0, 1.0);
+        let rounds = (1 << 25) / n;
+        let mut axpy = format!("  axpy     n={n:<5}");
+        let mut scan = format!("  scan_row n={n:<5}");
+        for kernels in available() {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                kernels.axpy(1e-7, std::hint::black_box(&x), &mut y);
+            }
+            std::hint::black_box(&mut y);
+            let picos = start.elapsed().as_secs_f64() * 1e12 / (rounds * n) as f64;
+            axpy.push_str(&format!("  {} {picos:>5.1}", kernels.name));
+            let mut sink = 0.0;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                sink += kernels.scan_row(&mut y, std::hint::black_box(&x), &z, 0.999, 1e-3);
+            }
+            std::hint::black_box(sink);
+            let picos = start.elapsed().as_secs_f64() * 1e12 / (rounds * n) as f64;
+            scan.push_str(&format!("  {} {picos:>5.1}", kernels.name));
+        }
+        println!("{axpy}\n{scan}");
     }
 }
 

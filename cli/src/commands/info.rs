@@ -1,13 +1,13 @@
 //! `smallm info` and `smallm tokenize`: look inside a model.
 
 use smallm::chat::Template;
-use smallm::gguf::{Value, ValueType};
+use smallm::gguf::{Gguf, Value, ValueType};
 use smallm::model::{DeltaKind, LayerSpec, Mixer, Passes};
 use smallm::tokenizer::Kind;
 
 use super::{describe, human_count, load_model, main_weight_type};
 use crate::args::{self, Args, Spec, switch};
-use crate::models::human_bytes;
+use crate::models::{self, human_bytes};
 
 const INFO_SPECS: [Spec; 2] = [
     switch(
@@ -25,7 +25,8 @@ const INFO_SPECS: [Spec; 2] = [
 pub fn help() -> String {
     format!(
         "Usage: smallm info <model> [options]\n\n\
-         Shows what a model is: its size, shape, format and tokenizer.\n\n\
+         Shows what a model is: its size, shape, format and tokenizer, or the\n\
+         encoders of a file of them (an mmproj file).\n\n\
          Options:\n{}",
         args::describe(&INFO_SPECS)
     )
@@ -36,6 +37,14 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let name = args
         .positional(0)
         .ok_or("which model? Usage: smallm info <model>")?;
+    let path = models::resolve(name)?;
+    let file = Gguf::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if file.get_str("general.architecture") == Some("clip") {
+        describe_encoders(&path, &file);
+        list_entries(&file, &args);
+        return Ok(());
+    }
+    drop(file);
     let loaded = load_model(name, &args)?;
     let model = &loaded.model;
     let (config, file, tokenizer) = (model.config(), model.gguf(), model.tokenizer());
@@ -288,6 +297,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         format!("{:.1} ms", loaded.load_time.as_secs_f64() * 1e3),
     );
 
+    list_entries(file, &args);
+    Ok(())
+}
+
+/// The metadata and the tensors of a file, where the options ask for them.
+fn list_entries(file: &Gguf, args: &Args) {
     if args.has("metadata") {
         println!("\nmetadata (GGUF version {}):", file.version());
         for (key, value) in file.entries() {
@@ -306,7 +321,80 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             );
         }
     }
-    Ok(())
+}
+
+/// What a file of encoders holds (llama.cpp's `clip` files, made for
+/// `--mmproj`): each kind of encoder by its projector and shape, and
+/// whether this engine reads it.
+fn describe_encoders(path: &std::path::Path, file: &Gguf) {
+    use smallm::media::Projector;
+    let row = |label: &str, value: String| println!("{label:<14}{value}");
+    let name = file.get_str("general.name").unwrap_or("unnamed");
+    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let weights: usize = file
+        .tensors()
+        .iter()
+        .map(|tensor| tensor.n_elements())
+        .sum();
+    row(
+        "encoders",
+        format!(
+            "{name} ({} parameters, {})",
+            human_count(weights as u64),
+            human_bytes(size)
+        ),
+    );
+    let shared = file.get_str("clip.projector_type");
+    for (kind, label, has) in [
+        ("vision", "images", "clip.has_vision_encoder"),
+        ("audio", "sounds", "clip.has_audio_encoder"),
+    ] {
+        if file.get_bool(has) != Some(true) {
+            continue;
+        }
+        let key = |suffix: &str| format!("clip.{kind}.{suffix}");
+        let number = |suffix: &str| file.get_usize(&key(suffix)).unwrap_or(0);
+        let projector = file
+            .get_str(&key("projector_type"))
+            .or(shared)
+            .unwrap_or("unknown");
+        let mut shape = format!(
+            "{projector}: {} blocks of {}, {} heads",
+            number("block_count"),
+            number("embedding_length"),
+            number("attention.head_count")
+        );
+        if kind == "vision" && number("patch_size") > 0 {
+            shape.push_str(&format!(", patches of {}", number("patch_size")));
+        }
+        shape.push_str(&format!(
+            ", rows of {} for the model",
+            number("projection_dim")
+        ));
+        row(label, shape);
+    }
+    let read = match Projector::open(path) {
+        Ok(projector) => {
+            let kinds: Vec<&str> = [
+                (smallm::media::Kind::Image, "images"),
+                (smallm::media::Kind::Sound, "sounds"),
+            ]
+            .into_iter()
+            .filter(|(kind, _)| projector.reads(*kind))
+            .map(|(_, label)| label)
+            .collect();
+            let mut read = format!(
+                "{}, with --mmproj beside the model they were made for",
+                kinds.join(" and ")
+            );
+            if let Some(why) = projector.unseen() {
+                read.push_str(&format!(". Not its images: {why}"));
+            }
+            read
+        }
+        Err(error) => format!("not by this engine yet: {error}"),
+    };
+    row("read", read);
 }
 
 /// Shows a per-layer size: one number when every layer agrees, otherwise

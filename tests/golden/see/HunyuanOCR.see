@@ -1,0 +1,7 @@
+model HunyuanOCR-Q8_0.gguf
+mmproj mmproj-HunyuanOCR-Q8_0.gguf
+image text.png
+text 120000 120118
+media 282
+text 120119 1868 12161 12858 1843 9738 2525 292 120006
+greedy 12858 1843 8433 78405 504 93892 5112 15326 65025 44 120007
