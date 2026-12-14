@@ -56,19 +56,22 @@ enum Projection {
         kernels: Vec<f32>,
         bias: Vec<f32>,
     },
-    /// GLM-Edge's adapter: a convolution of 2 by 2 and stride 2, a map, a
-    /// layer norm, GELU and a SwiGLU network, with the embeddings that open
-    /// and close the image around the rows.
-    GlmEdge {
-        conv: Linear,
-        linear: Linear,
-        norm: Norm,
-        up: Linear,
-        gate: Linear,
-        down: Linear,
-        open: Vec<f32>,
-        close: Vec<f32>,
-    },
+    /// GLM-Edge's adapter, boxed for its size.
+    GlmEdge(Box<Adapter>),
+}
+
+/// GLM-Edge's adapter: a convolution of 2 by 2 and stride 2, a map, a
+/// layer norm, GELU and a SwiGLU network, with the embeddings that open and
+/// close the image around the rows.
+struct Adapter {
+    conv: Linear,
+    linear: Linear,
+    norm: Norm,
+    up: Linear,
+    gate: Linear,
+    down: Linear,
+    open: Vec<f32>,
+    close: Vec<f32>,
 }
 
 /// An encoder of the LLaVA graph.
@@ -189,7 +192,7 @@ impl Llava {
                 }
                 conv.bias = Some(projector.vector("adapter.conv.bias", output)?);
                 let hidden = hidden_of("adapter.linear.dense_h_to_4h.weight")?;
-                Projection::GlmEdge {
+                Projection::GlmEdge(Box::new(Adapter {
                     conv,
                     linear: projector.linear("adapter.linear.linear", output, output)?,
                     norm: projector.norm("adapter.linear.norm1", output)?,
@@ -198,7 +201,7 @@ impl Llava {
                     down: projector.linear("adapter.linear.dense_4h_to_h", output, hidden)?,
                     open: projector.vector("adapter.boi", output)?,
                     close: projector.vector("adapter.eoi", output)?,
-                }
+                }))
             }
             // llama.cpp reads `mlp` files with the normed maps as `mlp_norm`.
             "mlp" | "mlp_norm" if file.tensor("mm.3.weight").is_some() => {
@@ -266,8 +269,8 @@ impl Llava {
         match &self.projection {
             Projection::Mlp { down, .. }
             | Projection::MlpNorm { down, .. }
-            | Projection::Ldpv2 { down, .. }
-            | Projection::GlmEdge { down, .. } => down.rows,
+            | Projection::Ldpv2 { down, .. } => down.rows,
+            Projection::GlmEdge(adapter) => adapter.down.rows,
         }
     }
 
@@ -454,16 +457,17 @@ impl Llava {
                 }
                 (out, grid(half))
             }
-            Projection::GlmEdge {
-                conv,
-                linear,
-                norm,
-                up,
-                gate,
-                down,
-                open,
-                close,
-            } => {
+            Projection::GlmEdge(adapter) => {
+                let Adapter {
+                    conv,
+                    linear,
+                    norm,
+                    up,
+                    gate,
+                    down,
+                    open,
+                    close,
+                } = &**adapter;
                 // Squares of 2 by 2 rows, each channel's square in turn,
                 // line by line, as the convolution reads them.
                 let half = side / 2;

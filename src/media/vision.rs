@@ -51,7 +51,7 @@ pub(crate) enum Vision {
     Gemma4(Gemma4),
     InternVl(InternVl),
     Pixtral(Pixtral),
-    Llava(Llava),
+    Llava(Box<Llava>),
 }
 
 impl Vision {
@@ -71,7 +71,9 @@ impl Vision {
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
             "pixtral" | "lightonocr" => Ok(Vision::Pixtral(Pixtral::bind(projector)?)),
-            "mlp" | "mlp_norm" | "ldpv2" | "adapter" => Ok(Vision::Llava(Llava::bind(projector)?)),
+            "mlp" | "mlp_norm" | "ldpv2" | "adapter" => {
+                Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
+            }
             other => Err(Error::unsupported(format!(
                 "images through the projector {other}"
             ))),
