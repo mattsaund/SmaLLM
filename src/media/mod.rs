@@ -28,9 +28,11 @@
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 //! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
+//! | `gemma4a.rs`   | Gemma 4's encoder of sounds, a Conformer.            |
 
 mod gemm;
 mod gemma4;
+mod gemma4a;
 mod internvl;
 mod lfm2;
 mod llava;

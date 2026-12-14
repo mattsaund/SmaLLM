@@ -32,7 +32,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
 - [x] Qwen3-ASR's encoder of sounds: windows of 800 frames, convolutions over chunks of 100, positions per chunk.
-- [ ] The other encoders of sounds that llama.cpp has: Gemma 4's, Granite Speech's, LFM's and the rest.
+- [x] Gemma 4's encoder of sounds: a Conformer with local attention, relative positions and a causal convolution.
+- [ ] The other encoders of sounds that llama.cpp has: Gemma 3n's, Granite Speech's, LFM's and the rest.
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.

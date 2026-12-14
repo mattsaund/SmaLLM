@@ -526,6 +526,12 @@ fn qwen3_asr_0_6b_hears() {
     check_hearing("Qwen3-ASR-0.6B");
 }
 
+/// Gemma 4's Conformer, with local attention and relative positions.
+#[test]
+fn gemma_4_e2b_hears() {
+    check_hearing("gemma-4-E2B-it");
+}
+
 /// What a model answers about an image, as [`check_hearing`] replays a
 /// sound: the files in `golden/see` come from `tools/reference/media.c
 /// greedy`. They share two images: a photo from llama.cpp's tests of mtmd,

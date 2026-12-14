@@ -30,6 +30,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::gemma4a::{self, Gemma4Audio};
 use super::qwen3a::{self, Qwen3Audio};
 use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
@@ -113,6 +114,10 @@ impl Projector {
             let encoder = Qwen3Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
+        } else if self.sound_projector() == Some("gemma4a") {
+            let encoder = Gemma4Audio::bind(self)?;
+            let media = encoder.encode(self, samples, id)?;
+            pieces.extend(media.into_iter().map(Piece::Media));
         } else {
             let encoder = Encoder::bind(self)?;
             let mel = LogMel::new(encoder.bands);
@@ -141,6 +146,9 @@ impl Projector {
         let rate = SAMPLE_RATE as u64;
         let samples = (sound.samples.len() as u64 * rate).div_ceil(sound.rate as u64);
         let samples = samples.min(usize::MAX as u64) as usize;
+        if self.sound_projector() == Some("gemma4a") {
+            return Ok(gemma4a::rows_for(samples));
+        }
         if self.is_qwen3_audio() {
             // A frame every 160 samples, the windows of 800 of them apart.
             let frames = (samples / 160).max(1);
@@ -155,8 +163,13 @@ impl Projector {
 
     /// Whether the file's encoder of sounds is Qwen3-ASR's (`qwen3a.rs`).
     fn is_qwen3_audio(&self) -> bool {
+        self.sound_projector() == Some("qwen3a")
+    }
+
+    /// The name of the projector of the file's encoder of sounds.
+    fn sound_projector(&self) -> Option<&str> {
         self.settings(Kind::Sound)
-            .is_some_and(|settings| settings.projector == "qwen3a")
+            .map(|settings| settings.projector.as_str())
     }
 }
 

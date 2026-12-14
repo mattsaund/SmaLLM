@@ -44,6 +44,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **Gemma 4 hears.** Its encoder of sounds is a Conformer: a spectrogram of
+  magnitudes on HTK's mel scale, two convolutions that make a row of four
+  frames, and blocks of half networks, attention to the 11 rows before each
+  with relative positions and capped scores, and a causal depthwise
+  convolution. Its rows agree with llama.cpp's to 0.99993, and the logits
+  after them to 0.9994, as close as with llama.cpp's own rows.
 - **Pixtral sees, and so do Mistral Small 3.1, Ministral 3 and
   LightOnOCR.** Pixtral's encoder keeps the image's shape, turns queries and
   keys by each patch's line and column, and puts `[IMG_BREAK]` after every

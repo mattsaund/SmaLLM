@@ -264,7 +264,7 @@ fn image_rows_match_the_reference() {
 /// A sixth path, the rows that `media rows` wrote of the same image, puts
 /// llama.cpp's rows in the place of this encoder's as well. How far those
 /// logits are from the reference is the language model's share of the
-/// difference.
+/// difference. A `.wav` file in the place of the image is heard instead.
 #[test]
 #[ignore = "needs a model, an encoder and a reference file, see above"]
 fn image_prompts_match_the_reference() {
@@ -280,8 +280,18 @@ fn image_prompts_match_the_reference() {
     };
     let model = Arc::new(Model::load(model).expect("model loads"));
     let projector = Projector::open(projector).expect("the encoder loads");
-    let image = smallm::image::open(image).expect("the image decodes");
-    let attachment = projector.attach_image(&image).expect("the image encodes");
+    // A `.wav` file is heard, anything else seen.
+    let attachment = match image.ends_with(".wav") {
+        true => {
+            let bytes = std::fs::read(image).expect("the sound reads");
+            let sound = smallm::audio::wav::read(&bytes).expect("the sound decodes");
+            Attachment::new(projector.hear(&sound).expect("the sound encodes"))
+        }
+        false => {
+            let image = smallm::image::open(image).expect("the image decodes");
+            projector.attach_image(&image).expect("the image encodes")
+        }
+    };
     let text = std::fs::read_to_string(prompt).expect("a prompt");
     let reference = floats(reference);
     // The same attachment with other rows: the pieces of media take theirs
