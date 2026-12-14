@@ -223,6 +223,7 @@ SmaLLM/
 │   │   ├── pixtral.rs       Pixtral's and LightOnOCR's, with a 2D rope
 │   │   ├── llava.rs         LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite Vision
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
+│   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
 │   │   ├── gemm.rs          many rows times a matrix of floats, as encoders multiply
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and

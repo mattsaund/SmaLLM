@@ -29,6 +29,7 @@ use super::gemm;
 use super::gemma4::Gemma4;
 use super::internvl::InternVl;
 use super::lfm2::Lfm2;
+use super::lfm3vl::Lfm3Vision;
 use super::llava::Llava;
 use super::mobilenet::MobileNet;
 use super::pixtral::Pixtral;
@@ -54,6 +55,7 @@ pub(crate) enum Vision {
     Pixtral(Pixtral),
     Llava(Box<Llava>),
     MobileNet(Box<MobileNet>),
+    Lfm3(Box<Lfm3Vision>),
 }
 
 impl Vision {
@@ -74,6 +76,7 @@ impl Vision {
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
             "pixtral" | "lightonocr" => Ok(Vision::Pixtral(Pixtral::bind(projector)?)),
             "gemma3nv" => Ok(Vision::MobileNet(Box::new(MobileNet::bind(projector)?))),
+            "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -95,6 +98,7 @@ impl Vision {
             Vision::Pixtral(pixtral) => pixtral.width(),
             Vision::Llava(llava) => llava.width(),
             Vision::MobileNet(mobilenet) => mobilenet.width(),
+            Vision::Lfm3(lfm3) => lfm3.width(),
         }
     }
 
@@ -119,6 +123,7 @@ impl Vision {
             Vision::MobileNet(mobilenet) => {
                 pieces.push(Piece::Media(mobilenet.encode(projector, image)?))
             }
+            Vision::Lfm3(lfm3) => pieces.push(Piece::Media(lfm3.encode(projector, image)?)),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -167,6 +172,9 @@ impl Common {
 /// channel and pixel of a patch, and a bias.
 pub(crate) struct PatchEmbedding {
     kernel: Linear,
+    /// The kernel of the second frame of a video, which a still image
+    /// reads as well, where the encoder asks for it (LFM3-VL).
+    second: Option<Linear>,
     patch: usize,
 }
 
@@ -180,7 +188,26 @@ impl PatchEmbedding {
         if projector.gguf().tensor("v.patch_embd.bias").is_some() {
             kernel.bias = Some(projector.vector("v.patch_embd.bias", width)?);
         }
-        Ok(PatchEmbedding { kernel, patch })
+        Ok(PatchEmbedding {
+            kernel,
+            second: None,
+            patch,
+        })
+    }
+
+    /// The same, with the kernel of the second frame of a video added to
+    /// each patch's row, `v.patch_embd.weight.1`, as llama.cpp reads a
+    /// still image through both.
+    pub fn with_second_frame(mut self, projector: &Projector) -> Result<PatchEmbedding> {
+        let rows = self.kernel.rows;
+        let second = vit::matrix_of(projector, "v.patch_embd.weight.1", rows)?;
+        if second.matrix.cols != self.kernel.matrix.cols {
+            return Err(Error::format(
+                "the second patch convolution has another size",
+            ));
+        }
+        self.second = Some(second);
+        Ok(self)
     }
 
     /// The rows of the patches of planes of `width` by `height` floats, one
@@ -208,7 +235,19 @@ impl PatchEmbedding {
             }
         }
         let mut rows = vec![0.0f32; across * down * self.kernel.rows];
-        vit::multiply(projector, &patches, cols, &mut [(&self.kernel, &mut rows)]);
+        match &self.second {
+            Some(second) => {
+                let mut other = vec![0.0f32; rows.len()];
+                vit::multiply(
+                    projector,
+                    &patches,
+                    cols,
+                    &mut [(&self.kernel, &mut rows), (second, &mut other)],
+                );
+                vit::add(&mut rows, &other);
+            }
+            None => vit::multiply(projector, &patches, cols, &mut [(&self.kernel, &mut rows)]),
+        }
         rows
     }
 }

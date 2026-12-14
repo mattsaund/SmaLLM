@@ -44,6 +44,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **LFM3 sees.** Its encoder takes turns between gated convolutions, a
+  depthwise one of 3 by 3 over the image between two products, and
+  attention with grouped keys and values, norms of the heads and a 2D rope.
+  Its rows are closer to a computation in double precision than llama.cpp's
+  are (0.9987 against 0.9979 on a photo), it answers about the photo as
+  llama.cpp does, and it encodes the larger test image in 3.4 seconds where
+  llama.cpp takes 5.0.
 - **LFM2.5-Audio hears.** Its encoder is NVIDIA's FastConformer: NeMo's
   spectrogram with pre-emphasis and each band normalized, convolutions that
   make a row of eight frames, and blocks with attention of every row to

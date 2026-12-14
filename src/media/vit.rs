@@ -717,7 +717,7 @@ const KEYS_AT_ONCE: usize = 256;
 ///
 /// [`Kernels::gemm`]: crate::kernels::Kernels::gemm
 #[allow(clippy::too_many_arguments)]
-fn attend(
+pub(crate) fn attend(
     projector: &Projector,
     q: &[f32],
     k: &[f32],

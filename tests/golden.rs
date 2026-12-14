@@ -563,6 +563,12 @@ fn internvl3_1b_sees() {
     check_seeing("InternVL3-1B-Instruct");
 }
 
+/// LFM3's encoder of images: gated convolutions and attention in turn.
+#[test]
+fn lfm3_omni_2b_sees() {
+    check_seeing("LFM3-Omni-2B");
+}
+
 /// MobileNetV5, a convolutional network with attention in its last stages.
 #[test]
 fn gemma_3n_e2b_sees() {
