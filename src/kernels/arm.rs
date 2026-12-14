@@ -21,7 +21,9 @@ use std::arch::aarch64::*;
 use std::arch::asm;
 
 use super::scalar;
-use super::{ActRef, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4};
+use super::{
+    ActRef, DotFloat4, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4,
+};
 use crate::tensor::TensorType;
 use crate::tensor::low;
 use crate::tensor::quant::{self, Tile};
@@ -83,6 +85,7 @@ const fn kernels(
         row_bf16,
         row_quant,
         row_quant4,
+        row_float4,
         tile_rows: 4,
         // `sdot` multiplies signed bytes, so zero points come off the
         // weights at fill time instead of costing an offset pass.
@@ -1040,6 +1043,111 @@ unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
             i += 1;
         }
         sum
+    }
+}
+
+/// The four-vector kernels of the float rows. See [`DotFloat4`].
+fn row_float4(ty: TensorType) -> Option<DotFloat4> {
+    match ty {
+        TensorType::F32 => Some(row_f32_4),
+        TensorType::F16 => Some(row_f16_4),
+        TensorType::BF16 => Some(row_bf16_4),
+        _ => None,
+    }
+}
+
+/// Four vectors against a row of f32 bytes: the four sums of [`dot`] for
+/// each, in its order. Thirty-two registers hold all sixteen.
+unsafe fn row_f32_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    let a = row as *const f32;
+    // SAFETY: the caller guarantees `row` holds `n` floats and every vector
+    // is valid for `n` reads.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        let mut i = 0;
+        while i + 16 <= n {
+            let w = [
+                vld1q_f32(a.add(i)),
+                vld1q_f32(a.add(i + 4)),
+                vld1q_f32(a.add(i + 8)),
+                vld1q_f32(a.add(i + 12)),
+            ];
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                for (k, (acc, w)) in acc.iter_mut().zip(w).enumerate() {
+                    *acc = vfmaq_f32(*acc, w, vld1q_f32(x.add(i + 4 * k)));
+                }
+            }
+            i += 16;
+        }
+        while i + 4 <= n {
+            let w = vld1q_f32(a.add(i));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                acc[0] = vfmaq_f32(acc[0], w, vld1q_f32(x.add(i)));
+            }
+            i += 4;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            let [a0, a1, a2, a3] = acc;
+            *sum = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+            for t in i..n {
+                *sum += a.add(t).read_unaligned() * x.add(t).read_unaligned();
+            }
+        }
+        sums
+    }
+}
+
+/// Four vectors against a row of half floats, each widened once: the two
+/// sums of [`row_f16`] for each vector, in its order.
+unsafe fn row_f16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    // SAFETY: as in `row_f32_4`, for a row of `n` halves.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
+        let mut i = 0;
+        while i + 8 <= n {
+            let (w0, w1) = (halves(row.add(i * 2)), halves(row.add(i * 2 + 8)));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                acc[0] = vfmaq_f32(acc[0], w0, vld1q_f32(x.add(i)));
+                acc[1] = vfmaq_f32(acc[1], w1, vld1q_f32(x.add(i + 4)));
+            }
+            i += 8;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            *sum = vaddvq_f32(vaddq_f32(acc[0], acc[1]));
+            for t in i..n {
+                *sum += half(row.add(t * 2)) * *x.add(t);
+            }
+        }
+        sums
+    }
+}
+
+/// Four vectors against a row of brain floats, each widened once, in the
+/// order of [`row_bf16`].
+unsafe fn row_bf16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    // SAFETY: as in `row_f16_4`.
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        while i + 4 <= n {
+            let halves = vld1_u16(row.add(i * 2) as *const u16);
+            let w = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(halves)));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                *acc = vfmaq_f32(*acc, w, vld1q_f32(x.add(i)));
+            }
+            i += 4;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            *sum = vaddvq_f32(acc);
+            for t in i..n {
+                let half = u16::from_le((row.add(t * 2) as *const u16).read_unaligned());
+                *sum += f32::from_bits((half as u32) << 16) * *x.add(t);
+            }
+        }
+        sums
     }
 }
 

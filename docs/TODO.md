@@ -352,8 +352,12 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       while one thread works between the multiplies and while loops start. The other threads could fetch what the
       next multiply reads: at most 10 percent for Qwen3 0.6B and 7 for Llama 3.2 1B.
 - [ ] The prompt batch for expert models on ARM boards, not measured yet (no expert model on the A733).
-- [ ] RWKV-7's low-rank maps, about 13 percent of single-threaded prompt time, because the float route handles
-      their short rows one dot product at a time.
+- [x] RWKV-7's low-rank maps, about 13 percent of single-threaded prompt time, because the float route handles
+      their short rows one dot product at a time. Rows of floats meet four vectors at once now, each widened once and
+      every vector's sums made in the order of a single one: prompts 5 percent faster on one thread of the i7-14700K,
+      10 on four, and 10 percent on the A733's two A76 cores (318 to 349 tokens per second). A matrix multiply that
+      keeps its sums in registers made them 8 to 11 percent faster on x86, but adds in another order, which would let
+      a token's results depend on its batch.
 - [ ] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
       attention takes 29 percent of generation time at 3,000 tokens. Splitting by position, with partial softmaxes
       merged at the end, would fix it.

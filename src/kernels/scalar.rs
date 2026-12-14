@@ -39,6 +39,7 @@ pub static KERNELS: Kernels = Kernels {
     row_bf16,
     row_quant,
     row_quant4: |_| None,
+    row_float4: |_| None,
     // The portable tile kernel is the definition, not a fast path.
     tile_rows: 0,
     signed_tiles: false,
@@ -77,6 +78,7 @@ pub static EXACT: Kernels = Kernels {
     row_bf16,
     row_quant: exact::row_quant,
     row_quant4: |_| None,
+    row_float4: |_| None,
     tile_rows: 0,
     signed_tiles: false,
     tile_dot,

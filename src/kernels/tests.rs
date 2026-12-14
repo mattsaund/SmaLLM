@@ -281,6 +281,53 @@ fn float_kernels_match_the_definition() {
     }
 }
 
+/// The four-vector kernels of float rows give the bits of four single
+/// calls, so that a token's results never depend on its batch.
+#[test]
+fn float_rows_of_four_vectors_are_four_single_ones() {
+    let mut rng = Rng(29);
+    for kernels in available() {
+        for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+            let Some(dot4) = kernels.row_float4(ty) else {
+                continue;
+            };
+            let RowDot::Float(dot) = kernels.row_dot(ty) else {
+                panic!("{ty:?} is a float type");
+            };
+            for n in [
+                1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 64, 100, 128, 300,
+            ] {
+                let weights = rng.floats(n, -2.0, 2.0);
+                let row: Vec<u8> = match ty {
+                    TensorType::F32 => weights.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    TensorType::F16 => weights
+                        .iter()
+                        .flat_map(|&w| f32_to_f16(w).to_le_bytes())
+                        .collect(),
+                    _ => weights
+                        .iter()
+                        .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
+                        .collect(),
+                };
+                let x: Vec<Vec<f32>> = (0..4).map(|_| rng.floats(n, -2.0, 2.0)).collect();
+                let pointers = [x[0].as_ptr(), x[1].as_ptr(), x[2].as_ptr(), x[3].as_ptr()];
+                // SAFETY: the row holds `n` values and each vector `n` floats.
+                let four = unsafe { dot4(row.as_ptr(), &pointers, n) };
+                for (got, x) in four.iter().zip(&x) {
+                    // SAFETY: as above.
+                    let one = unsafe { dot(row.as_ptr(), x.as_ptr(), n) };
+                    assert_eq!(
+                        got.to_bits(),
+                        one.to_bits(),
+                        "{} {ty:?} n={n}",
+                        kernels.name
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn attention_kernels_match_the_definition() {
     let mut rng = Rng(21);

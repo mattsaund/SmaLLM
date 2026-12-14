@@ -61,6 +61,12 @@ pub type DotQuant4 = unsafe fn(row: *const u8, n: usize, acts: &[ActRef; 4]) -> 
 /// Dot product of a float weight row, stored as bytes, and float activations.
 pub type DotFloat = unsafe fn(row: *const u8, x: *const f32, n: usize) -> f32;
 
+/// [`DotFloat`] for four activation vectors, whose results it returns. As
+/// with [`DotQuant4`], it gives exactly what four calls of the backend's
+/// [`DotFloat`] give: the row is read and widened once, and each vector's
+/// sums are made in the same order as alone.
+pub type DotFloat4 = unsafe fn(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4];
+
 /// Reduces every row of a [`Tile`] against one quantized activation vector:
 ///
 /// ```text
@@ -128,6 +134,7 @@ pub struct Kernels {
     row_bf16: DotFloat,
     row_quant: fn(TensorType) -> DotQuant,
     row_quant4: fn(TensorType) -> Option<DotQuant4>,
+    row_float4: fn(TensorType) -> Option<DotFloat4>,
     /// Rows this backend multiplies at once in the batched route. Zero when
     /// it has no kernel worth using for that.
     tile_rows: usize,
@@ -693,6 +700,11 @@ impl Kernels {
     /// the backend has a kernel for that.
     pub fn row_dot4(&self, ty: TensorType) -> Option<DotQuant4> {
         (self.row_quant4)(ty)
+    }
+
+    /// The same for a row of floats, `F32`, `F16` or `BF16`.
+    pub fn row_float4(&self, ty: TensorType) -> Option<DotFloat4> {
+        (self.row_float4)(ty)
     }
 }
 

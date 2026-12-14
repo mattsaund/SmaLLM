@@ -20,7 +20,7 @@ use std::arch::x86_64::*;
 use std::slice;
 
 use super::scalar;
-use super::{ActRef, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
+use super::{ActRef, DotFloat4, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::low;
@@ -62,6 +62,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         row_bf16,
         row_quant,
         row_quant4,
+        row_float4,
         tile_rows: 8,
         signed_tiles: false,
         tile_dot,
@@ -1804,6 +1805,127 @@ unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
             i += 1;
         }
         sum
+    }
+}
+
+/// The four-vector kernels of the float rows. See [`DotFloat4`].
+fn row_float4(ty: TensorType) -> Option<DotFloat4> {
+    match ty {
+        TensorType::F32 => Some(row_f32_4),
+        TensorType::F16 => Some(row_f16_4),
+        TensorType::BF16 => Some(row_bf16_4),
+        _ => None,
+    }
+}
+
+/// [`dot`] of two vectors with one row: its four sums of each, in its
+/// order, so each result is the bits of a call of [`dot`].
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot2(a: *const f32, b: [*const f32; 2], n: usize) -> [f32; 2] {
+    let mut acc = [[_mm256_setzero_ps(); 4]; 2];
+    let mut i = 0;
+    // SAFETY: the caller guarantees every pointer is valid for `n` reads,
+    // and every access below stays under `n`.
+    unsafe {
+        while i + 32 <= n {
+            // Not an array's `map`: its closure would not have AVX2.
+            let w = [
+                _mm256_loadu_ps(a.add(i)),
+                _mm256_loadu_ps(a.add(i + 8)),
+                _mm256_loadu_ps(a.add(i + 16)),
+                _mm256_loadu_ps(a.add(i + 24)),
+            ];
+            for (acc, b) in acc.iter_mut().zip(b) {
+                for (k, (acc, w)) in acc.iter_mut().zip(w).enumerate() {
+                    *acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(b.add(i + 8 * k)), *acc);
+                }
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
+            let w = _mm256_loadu_ps(a.add(i));
+            for (acc, b) in acc.iter_mut().zip(b) {
+                acc[0] = _mm256_fmadd_ps(w, _mm256_loadu_ps(b.add(i)), acc[0]);
+            }
+            i += 8;
+        }
+        let mut sums = [0.0; 2];
+        for ((sum, acc), b) in sums.iter_mut().zip(acc).zip(b) {
+            let [a0, a1, a2, a3] = acc;
+            *sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+            for t in i..n {
+                *sum += a.add(t).read_unaligned() * b.add(t).read_unaligned();
+            }
+        }
+        sums
+    }
+}
+
+/// Four vectors against a row of f32 bytes, two at a time: [`dot`] keeps
+/// four sums of each, and sixteen would not leave registers for the row.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_f32_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    let row = row as *const f32;
+    // SAFETY: forwarded contract.
+    let ([s0, s1], [s2, s3]) = unsafe { (dot2(row, [x[0], x[1]], n), dot2(row, [x[2], x[3]], n)) };
+    [s0, s1, s2, s3]
+}
+
+/// Four vectors against a row of half floats, each widened once: the two
+/// sums of [`row_f16`] for each vector, in its order.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_f16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+    let mut i = 0;
+    // SAFETY: the caller guarantees `row` holds `n` halves and every vector
+    // is valid for `n` reads.
+    unsafe {
+        while i + 16 <= n {
+            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2) as *const __m128i));
+            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2 + 16) as *const __m128i));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                acc[0] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x.add(i)), acc[0]);
+                acc[1] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x.add(i + 8)), acc[1]);
+            }
+            i += 16;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            *sum = hsum(_mm256_add_ps(acc[0], acc[1]));
+            for t in i..n {
+                let half = (row.add(t * 2) as *const u16).read_unaligned();
+                *sum += f16_to_f32(half) * *x.add(t);
+            }
+        }
+        sums
+    }
+}
+
+/// Four vectors against a row of brain floats, each widened once, in the
+/// order of [`row_bf16`].
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_bf16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    // SAFETY: as in `row_f16_4`.
+    unsafe {
+        while i + 8 <= n {
+            let halves = _mm_loadu_si128(row.add(i * 2) as *const __m128i);
+            let w = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(halves)));
+            for (acc, &x) in acc.iter_mut().zip(x) {
+                *acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x.add(i)), *acc);
+            }
+            i += 8;
+        }
+        let mut sums = [0.0; 4];
+        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
+            *sum = hsum(acc);
+            for t in i..n {
+                let half = (row.add(t * 2) as *const u16).read_unaligned();
+                *sum += f32::from_bits((half as u32) << 16) * *x.add(t);
+            }
+        }
+        sums
     }
 }
 
