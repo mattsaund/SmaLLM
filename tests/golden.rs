@@ -536,6 +536,11 @@ fn lfm2_vl_450m_sees_tiles() {
     check_seeing("LFM2-VL-450M-tiles");
 }
 
+#[test]
+fn gemma_4_e2b_sees() {
+    check_seeing("gemma-4-E2B-it");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

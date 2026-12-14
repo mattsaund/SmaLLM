@@ -23,6 +23,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   token, and the logits after it agree with llama.cpp's to a cosine of
   0.9997. Qwen2.5-Omni sees too: its files misstate the width of the
   encoder's networks, which are now taken from the tensors.
+- **Gemma 4 sees.** Its encoder keeps the image's shape, between 70 and
+  1,120 squares of 3 by 3 patches, and gives each patch a learned position
+  for its column and one for its line. Its blocks have RMS norms around
+  attention and the network, norms of queries and keys, values normalized
+  without gains, unscaled scores, and every map clamped to the limits the
+  file gives, and the queries and keys turn by column in one half of a head
+  and by line in the other. The logits after a prompt with an image agree
+  with llama.cpp's to a cosine of 0.9994. The vision transformer that the
+  encoders share has these parts for any file that has them, as llama.cpp's
+  `build_vit` does: norms of queries and keys, norms after attention and the
+  network, layer scales, and clamps.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.

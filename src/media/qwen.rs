@@ -209,6 +209,7 @@ impl Qwen {
             rope: Some(&rope),
             windows: Some((&ranges, &whole)),
             taps: &taps,
+            rope_parts: 1,
         };
         let merged_rows = order.len();
         let mut deep: Vec<Vec<f32>> = Vec::new();
@@ -341,10 +342,8 @@ fn square_order(order: &[usize], blocks_x: usize) -> Vec<(usize, usize)> {
     patches
 }
 
-/// The size an image is resized to: its shape kept, each side whole
-/// multiples of `factor`, and between `min` and `max` pixels in all, as
-/// llama.cpp's `smart_resize` computes it, in single precision with
-/// Python's rounding of halves to even.
+/// The size Qwen's encoders resize an image to, with Python's rounding of
+/// halves to even (see [`resize::kept_shape`]).
 fn smart_size(
     width: usize,
     height: usize,
@@ -352,23 +351,7 @@ fn smart_size(
     min: usize,
     max: usize,
 ) -> (usize, usize) {
-    let f = factor as f32;
-    let round = |x: f32| ((x / f).round_ties_even() as usize) * factor;
-    let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
-    let floor = |x: f32| ((x / f).floor() as usize) * factor;
-    let (w, h) = (width as f32, height as f32);
-    let mut w_bar = factor.max(round(w));
-    let mut h_bar = factor.max(round(h));
-    if h_bar * w_bar > max {
-        let beta = (h * w / max as f32).sqrt();
-        h_bar = factor.max(floor(h / beta));
-        w_bar = factor.max(floor(w / beta));
-    } else if h_bar * w_bar < min {
-        let beta = (min as f32 / (h * w)).sqrt();
-        h_bar = ceil(h * beta);
-        w_bar = ceil(w * beta);
-    }
-    (w_bar, h_bar)
+    resize::kept_shape(width, height, factor, min, max, true)
 }
 
 /// The angles of each patch's 2D rope: for a head of `head_dim`, half its

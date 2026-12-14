@@ -140,6 +140,41 @@ fn to_byte(sum: i32) -> u8 {
     (sum >> PRECISION).clamp(0, 255) as u8
 }
 
+/// The size an image is resized to: its shape kept, each side whole
+/// multiples of `factor`, and between `min` and `max` pixels in all, as
+/// llama.cpp's `calc_size_preserved_ratio` computes it in single precision.
+/// Halves round to even where `even` is set, as Python rounds, and away
+/// from zero otherwise, as C rounds.
+pub(crate) fn kept_shape(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min: usize,
+    max: usize,
+    even: bool,
+) -> (usize, usize) {
+    let f = factor as f32;
+    let round = |x: f32| {
+        let q = x / f;
+        (if even { q.round_ties_even() } else { q.round() }) as usize * factor
+    };
+    let ceil = |x: f32| ((x / f).ceil() as usize) * factor;
+    let floor = |x: f32| ((x / f).floor() as usize) * factor;
+    let (w, h) = (width as f32, height as f32);
+    let mut w_bar = factor.max(round(w));
+    let mut h_bar = factor.max(round(h));
+    if max > 0 && h_bar * w_bar > max {
+        let beta = (h * w / max as f32).sqrt();
+        h_bar = factor.max(floor(h / beta));
+        w_bar = factor.max(floor(w / beta));
+    } else if min > 0 && h_bar * w_bar < min {
+        let beta = (min as f32 / (h * w)).sqrt();
+        h_bar = ceil(h * beta);
+        w_bar = ceil(w * beta);
+    }
+    (w_bar, h_bar)
+}
+
 /// `image` resized to `width` by `height` with `filter`: across, then down.
 pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
     resize_with(image, width, height, filter, false)

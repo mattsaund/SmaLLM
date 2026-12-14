@@ -287,9 +287,9 @@ seconds (llama.cpp 1.3 and 2.3).
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, SmolVLM, Qwen-VL, Qwen2.5-Omni and LFM2-VL without their encoders | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
+| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, Gemma 4, SmolVLM, Qwen-VL, Qwen2.5-Omni and LFM2-VL without their encoders | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
 | Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, and the encoders of `clip` files but those of the families above | Has them, but GPT-J | Has some |
-| Image input | Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni and LFM2-VL, PNG and JPEG, on the CPU. Encoding an image: 1.6 to 1.7 times as fast as llama.cpp's CPU build with SmolVLM's and Qwen's encoders, 1.15 times with Gemma 3's in 16-bit floats | Those, and Pixtral, InternVL, MiniCPM-V, Gemma 4, LLaVA and others, on GPUs too | For some models |
+| Image input | Gemma 3, Gemma 4, SmolVLM, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni and LFM2-VL, PNG and JPEG, on the CPU. Encoding an image: 1.6 to 1.7 times as fast as llama.cpp's CPU build with SmolVLM's and Qwen's encoders, 1.15 times with Gemma 3's in 16-bit floats | Those, and Pixtral, InternVL, MiniCPM-V, LLaVA and others, on GPUs too | For some models |
 | Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni. Encoding a sound: 1.4 times as fast as llama.cpp's CPU build with Voxtral's and Ultravox's encoders | Those, and the encoders of Gemma 4, Qwen3-ASR, Granite Speech, LFM and others | For some models |
 | Text to speech | OuteTTS 0.2 and 0.3, through the WavTokenizer vocoder | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |

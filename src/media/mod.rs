@@ -19,12 +19,14 @@
 //! | `vision.rs`    | The encoders of images, by the kind of projector.    |
 //! | `qwen.rs`      | Those of the Qwen VL models.                         |
 //! | `lfm2.rs`      | LFM2-VL's, at the image's own size and in tiles.     |
+//! | `gemma4.rs`    | Gemma 4's, with positions by column and line.        |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
 //! | `gemm.rs`      | Many rows times a matrix of floats, as encoders multiply. |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 
 mod gemm;
+mod gemma4;
 mod lfm2;
 mod projector;
 mod qwen;

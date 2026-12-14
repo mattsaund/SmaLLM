@@ -48,6 +48,49 @@ pub(crate) enum Activation {
     Silu,
 }
 
+/// The limits of a clamped linear map (Gemma 4's `Gemma4ClippableLinear`):
+/// its input is clamped to the first before the product, and its output to
+/// the second after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Clamp {
+    input: (f32, f32),
+    output: (f32, f32),
+}
+
+impl Clamp {
+    /// `x` clamped to the limits of the input.
+    pub fn input(self, x: &[f32]) -> Vec<f32> {
+        x.iter()
+            .map(|v| v.clamp(self.input.0, self.input.1))
+            .collect()
+    }
+
+    /// `x` clamped to the limits of the output, in place.
+    pub fn output(self, x: &mut [f32]) {
+        x.iter_mut()
+            .for_each(|v| *v = v.clamp(self.output.0, self.output.1));
+    }
+}
+
+/// The parts of a block that some encoders have: llama.cpp's `build_vit`
+/// applies each where the file has it.
+#[derive(Default)]
+pub(crate) struct Extras {
+    /// Norms of each head's query and key, or of the whole rows.
+    q_norm: Option<Norm>,
+    k_norm: Option<Norm>,
+    /// Norms of what attention and the network put out (Gemma 4).
+    attn_post_norm: Option<Norm>,
+    ffn_post_norm: Option<Norm>,
+    /// Scales of what attention and the network put out, and of the block's
+    /// output.
+    ls1: Option<Vec<f32>>,
+    ls2: Option<Vec<f32>>,
+    ls_out: Option<Vec<f32>>,
+    /// The clamps of the query, key, value, output, up, gate and down maps.
+    clamps: [Option<Clamp>; 7],
+}
+
 /// One block's weights.
 pub(crate) struct Block {
     norm1: Norm,
@@ -59,7 +102,17 @@ pub(crate) struct Block {
     up: Linear,
     gate: Option<Linear>,
     down: Linear,
+    extras: Extras,
 }
+
+/// Where the clamps of a block's maps are in [`Extras::clamps`].
+const Q: usize = 0;
+const K: usize = 1;
+const V: usize = 2;
+const OUT: usize = 3;
+const UP: usize = 4;
+const GATE: usize = 5;
+const DOWN: usize = 6;
 
 /// The blocks of an encoder, and how they run.
 pub(crate) struct Vit {
@@ -72,6 +125,12 @@ pub(crate) struct Vit {
     pub activation: Activation,
     /// Whether the norms are RMS norms rather than LayerNorm.
     pub rms: bool,
+    /// The multiplier on the scores, where it is not one over the root of a
+    /// head's width (Gemma 4's is one).
+    pub score_scale: Option<f32>,
+    /// Whether each head's values are RMS-normalized, without gains, before
+    /// attention (Gemma 4).
+    pub value_norm: bool,
 }
 
 /// What a forward pass is given besides the rows.
@@ -87,6 +146,10 @@ pub(crate) struct Pass<'a> {
     /// Called with the rows after the blocks whose outputs are wanted
     /// (Qwen3-VL's deepstack), by the block's number.
     pub taps: &'a [usize],
+    /// The parts of a head that rotate apart, each in NEOX's layout: one
+    /// for the whole head (Qwen), two for its halves (Gemma 4, where the
+    /// first turns by the column and the second by the line). Zero is one.
+    pub rope_parts: usize,
 }
 
 impl Vit {
@@ -143,6 +206,38 @@ impl Vit {
                 Some(_) => Some(projector.linear(&name("ffn_gate"), n_ff, width)?),
                 None => None,
             };
+            let optional_norm = |part: &str| -> Result<Option<Norm>> {
+                match file.tensor(&name(&format!("{part}.weight"))) {
+                    Some(tensor) => Ok(Some(projector.norm(&name(part), tensor.cols())?)),
+                    None => Ok(None),
+                }
+            };
+            let optional_vector = |part: &str| -> Result<Option<Vec<f32>>> {
+                let part = name(part);
+                match file.tensor(&part) {
+                    Some(_) => Ok(Some(projector.vector(&part, width)?)),
+                    None => Ok(None),
+                }
+            };
+            let maps = [
+                name("attn_q"),
+                name("attn_k"),
+                name("attn_v"),
+                name("attn_out"),
+                up_name.clone(),
+                name("ffn_gate"),
+                down_name.clone(),
+            ];
+            let extras = Extras {
+                q_norm: optional_norm("attn_q_norm")?,
+                k_norm: optional_norm("attn_k_norm")?,
+                attn_post_norm: optional_norm("attn_post_norm")?,
+                ffn_post_norm: optional_norm("ffn_post_norm")?,
+                ls1: optional_vector("ls1.weight")?,
+                ls2: optional_vector("ls2.weight")?,
+                ls_out: optional_vector("out_scale.weight")?,
+                clamps: maps.map(|map| clamp_of(projector, &map)),
+            };
             blocks.push(Block {
                 norm1: projector.norm(&name("ln1"), width)?,
                 norm2: projector.norm(&name("ln2"), width)?,
@@ -153,6 +248,7 @@ impl Vit {
                 up: projector.linear(&up_name, n_ff, width)?,
                 gate,
                 down: projector.linear(&down_name, width, n_ff)?,
+                extras,
             });
         }
         let post_norm = match file.tensor("v.post_ln.weight") {
@@ -167,6 +263,8 @@ impl Vit {
             post_norm,
             activation,
             rms: false,
+            score_scale: None,
+            value_norm: false,
         })
     }
 
@@ -187,30 +285,87 @@ impl Vit {
         let mut attended = vec![0.0f32; x.len()];
         // The window of blocks that see the whole image.
         let whole_image = 0..n;
+        let head_dim = d / self.heads;
+        let scale = self.score_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
         for (index, block) in self.blocks.iter().enumerate() {
+            let extras = &block.extras;
             self.norm(projector, x, &block.norm1, &mut h);
-            multiply(
-                projector,
-                &h,
-                d,
-                &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
-            );
+            if [Q, K, V].iter().all(|&at| extras.clamps[at].is_none()) {
+                multiply(
+                    projector,
+                    &h,
+                    d,
+                    &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
+                );
+            } else {
+                let maps = [
+                    (&block.q, Q, &mut q),
+                    (&block.k, K, &mut k),
+                    (&block.v, V, &mut v),
+                ];
+                for (map, at, out) in maps {
+                    clamped(projector, &h, d, map, extras.clamps[at], out);
+                }
+            }
+            for (rows, norm) in [(&mut q, &extras.q_norm), (&mut k, &extras.k_norm)] {
+                if let Some(norm) = norm {
+                    let input = rows.clone();
+                    self.norm(projector, &input, norm, rows);
+                }
+            }
             if let Some(rope) = pass.rope {
-                let head_dim = d / self.heads;
-                rotate_rows(&mut q, rope, head_dim);
-                rotate_rows(&mut k, rope, head_dim);
+                rotate_rows(&mut q, rope, head_dim, pass.rope_parts.max(1));
+                rotate_rows(&mut k, rope, head_dim, pass.rope_parts.max(1));
+            }
+            if self.value_norm {
+                for head in v.chunks_mut(head_dim) {
+                    rms_norm_plain(head, self.eps);
+                }
             }
             let all = std::slice::from_ref(&whole_image);
             let windows: &[Range<usize>] = match pass.windows {
                 Some((windows, whole)) if !whole[index] => windows,
                 _ => all,
             };
-            attend(projector, &q, &k, &v, self.heads, windows, &mut attended);
-            multiply(projector, &attended, d, &mut [(&block.out, &mut h)]);
+            attend(
+                projector,
+                &q,
+                &k,
+                &v,
+                self.heads,
+                windows,
+                scale,
+                &mut attended,
+            );
+            clamped(
+                projector,
+                &attended,
+                d,
+                &block.out,
+                extras.clamps[OUT],
+                &mut h,
+            );
+            if let Some(scales) = &extras.ls1 {
+                scale_rows(&mut h, scales);
+            }
+            if let Some(norm) = &extras.attn_post_norm {
+                let input = h.clone();
+                self.norm(projector, &input, norm, &mut h);
+            }
             add(x, &h);
             self.norm(projector, x, &block.norm2, &mut h);
             self.network(projector, block, &mut h);
+            if let Some(norm) = &extras.ffn_post_norm {
+                let input = h.clone();
+                self.norm(projector, &input, norm, &mut h);
+            }
+            if let Some(scales) = &extras.ls2 {
+                scale_rows(&mut h, scales);
+            }
             add(x, &h);
+            if let Some(scales) = &extras.ls_out {
+                scale_rows(x, scales);
+            }
             if pass.taps.contains(&index) {
                 tap(index, x)?;
             }
@@ -254,8 +409,9 @@ impl Vit {
             let count = chunk.len() / d;
             let up = &mut up[..count * n_ff];
             // What the activation is taken of, and what it is multiplied by.
+            let clamps = &block.extras.clamps;
             let (active, by): (&mut [f32], &[f32]) = match &block.gate {
-                Some(gate_map) => {
+                Some(gate_map) if clamps[UP].is_none() && clamps[GATE].is_none() => {
                     let gate = &mut gate[..count * n_ff];
                     multiply(
                         projector,
@@ -265,8 +421,14 @@ impl Vit {
                     );
                     (gate, up)
                 }
+                Some(gate_map) => {
+                    let gate = &mut gate[..count * n_ff];
+                    clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
+                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    (gate, up)
+                }
                 None => {
-                    multiply(projector, chunk, d, &mut [(&block.up, &mut *up)]);
+                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
                     (up, &ones)
                 }
             };
@@ -296,7 +458,7 @@ impl Vit {
                 Some(_) => &gate[..count * n_ff],
                 None => &up[..count * n_ff],
             };
-            multiply(projector, out, n_ff, &mut [(&block.down, chunk)]);
+            clamped(projector, out, n_ff, &block.down, clamps[DOWN], chunk);
         }
     }
 }
@@ -397,20 +559,86 @@ pub(crate) fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
 
 /// Turns each head of each row of `rows` by its row's angles: NEOX's
 /// layout, the first half of a head paired with the second.
-fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize) {
+fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, parts: usize) {
     let n = rope.len() / head_dim;
     let width = rows.len() / n;
-    let half = head_dim / 2;
+    let part = head_dim / parts;
+    let half = part / 2;
     for (row, angles) in rows.chunks_mut(width).zip(rope.chunks(head_dim)) {
         for head in row.chunks_mut(head_dim) {
-            let (low, high) = head.split_at_mut(half);
-            for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks(2)) {
-                let (x0, x1) = (*a, *b);
-                *a = x0 * angle[0] - x1 * angle[1];
-                *b = x0 * angle[1] + x1 * angle[0];
+            // Each part's first half pairs with its second, by the angles of
+            // the part's pairs in turn.
+            for (piece, angles) in head.chunks_mut(part).zip(angles.chunks(part)) {
+                let (low, high) = piece.split_at_mut(half);
+                for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks(2)) {
+                    let (x0, x1) = (*a, *b);
+                    *a = x0 * angle[0] - x1 * angle[1];
+                    *b = x0 * angle[1] + x1 * angle[0];
+                }
             }
         }
     }
+}
+
+/// RMS norm of one row without gains.
+fn rms_norm_plain(x: &mut [f32], eps: f32) {
+    let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
+    let scale = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
+    x.iter_mut().for_each(|value| *value *= scale);
+}
+
+/// Each row of `x` times `scales`, element by element.
+fn scale_rows(x: &mut [f32], scales: &[f32]) {
+    for row in x.chunks_mut(scales.len()) {
+        row.iter_mut()
+            .zip(scales)
+            .for_each(|(value, scale)| *value *= scale);
+    }
+}
+
+/// The product of `x`, rows of `cols`, with `map` into `out`, with the
+/// input and output clamped where `clamp` says.
+fn clamped(
+    projector: &Projector,
+    x: &[f32],
+    cols: usize,
+    map: &Linear,
+    clamp: Option<Clamp>,
+    out: &mut [f32],
+) {
+    match clamp {
+        None => multiply(projector, x, cols, &mut [(map, out)]),
+        Some(clamp) => {
+            let input = clamp.input(x);
+            multiply(projector, &input, cols, &mut [(map, &mut *out)]);
+            clamp.output(out);
+        }
+    }
+}
+
+/// The clamps of the map `{name}.weight`, from the scalars beside it where
+/// the file has them, the missing ones as wide as floats go.
+pub(crate) fn clamp_of(projector: &Projector, name: &str) -> Option<Clamp> {
+    let file = projector.gguf();
+    let scalar = |part: &str, default: f32| {
+        let key = format!("{name}.{part}");
+        match file.tensor(&key) {
+            Some(_) => projector
+                .vector(&key, 1)
+                .map_or(default, |values| values[0]),
+            None => default,
+        }
+    };
+    let any = ["input_min", "input_max", "output_min", "output_max"]
+        .iter()
+        .any(|part| file.tensor(&format!("{name}.{part}")).is_some());
+    any.then(|| Clamp {
+        input: (scalar("input_min", f32::MIN), scalar("input_max", f32::MAX)),
+        output: (
+            scalar("output_min", f32::MIN),
+            scalar("output_max", f32::MAX),
+        ),
+    })
 }
 
 /// What a thread of [`attend`] keeps between its units: the scores of its
@@ -431,6 +659,7 @@ const KEYS_AT_ONCE: usize = 256;
 /// value panels.
 ///
 /// [`Kernels::gemm`]: crate::kernels::Kernels::gemm
+#[allow(clippy::too_many_arguments)]
 fn attend(
     projector: &Projector,
     q: &[f32],
@@ -438,12 +667,12 @@ fn attend(
     v: &[f32],
     heads: usize,
     windows: &[Range<usize>],
+    scale: f32,
     out: &mut [f32],
 ) {
     let n = windows.last().map_or(0, |window| window.end);
     let width = q.len() / n.max(1);
     let head_dim = width / heads;
-    let scale = 1.0 / (head_dim as f32).sqrt();
     let dim_panels = head_dim.div_ceil(GEMM_COLS);
     // Where the panels of each window start, for one head.
     let (mut key_at, mut value_at) = (Vec::new(), Vec::new());

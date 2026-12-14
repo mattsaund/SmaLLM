@@ -18,10 +18,13 @@
 //! - **Qwen2-VL, Qwen2.5-VL and Qwen3-VL**: in `qwen.rs`.
 //! - **LFM2-VL**: SigLIP 2 at the image's own size, in tiles when large, in
 //!   `lfm2.rs`.
+//! - **Gemma 4**: its own blocks, with positions by column and line, pooled
+//!   in squares of 3 by 3, in `gemma4.rs`.
 
 use std::sync::Arc;
 
 use super::gemm;
+use super::gemma4::Gemma4;
 use super::lfm2::Lfm2;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
@@ -40,6 +43,7 @@ pub(crate) enum Vision {
     Idefics3(Idefics3),
     Qwen(Qwen),
     Lfm2(Lfm2),
+    Gemma4(Gemma4),
 }
 
 impl Vision {
@@ -56,6 +60,7 @@ impl Vision {
                 Ok(Vision::Qwen(Qwen::bind(projector)?))
             }
             "lfm2" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
+            "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             other => Err(Error::unsupported(format!(
                 "images through the projector {other}"
             ))),
@@ -69,6 +74,7 @@ impl Vision {
             Vision::Idefics3(idefics) => idefics.projection.rows,
             Vision::Qwen(qwen) => qwen.output(),
             Vision::Lfm2(lfm2) => lfm2.width(),
+            Vision::Gemma4(gemma) => gemma.width(),
         }
     }
 
@@ -84,6 +90,7 @@ impl Vision {
             Vision::Idefics3(idefics) => pieces.extend(idefics.encode(projector, image)?),
             Vision::Qwen(qwen) => pieces.push(Piece::Media(qwen.encode(projector, image)?)),
             Vision::Lfm2(lfm2) => pieces.extend(lfm2.encode(projector, image)?),
+            Vision::Gemma4(gemma) => pieces.push(Piece::Media(gemma.encode(projector, image)?)),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -141,7 +148,10 @@ impl PatchEmbedding {
         if kernel.matrix.cols != 3 * patch * patch {
             return Err(Error::format("the patch convolution has another size"));
         }
-        kernel.bias = Some(projector.vector("v.patch_embd.bias", width)?);
+        // Gemma 4's convolution has no bias.
+        if projector.gguf().tensor("v.patch_embd.bias").is_some() {
+            kernel.bias = Some(projector.vector("v.patch_embd.bias", width)?);
+        }
         Ok(PatchEmbedding { kernel, patch })
     }
 

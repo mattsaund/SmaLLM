@@ -19,7 +19,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] LFM2-VL's encoder: SigLIP 2 at the image's own size, resized as torchvision resizes, with its learned positions
       resized to the image, and in tiles of 512 pixels with a thumbnail when large. Qwen2.5-Omni's images too, whose
       files misstate the width of the encoder's networks.
-- [ ] The other encoders of images that llama.cpp has: Gemma 4's, Llama 4's, Pixtral's,
+- [x] Gemma 4's encoder of images: positions by column and line, blocks with norms around attention and the network,
+      clamped maps, and squares of 3 by 3 patches pooled.
+- [ ] The other encoders of images that llama.cpp has: Llama 4's, Pixtral's,
       InternVL's, MiniCPM-V's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
