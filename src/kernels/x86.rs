@@ -43,6 +43,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         axpy,
         scan_row,
         decay_row,
+        selective_step,
         sum_squares,
         dot_rows,
         mix_rows,
@@ -1546,6 +1547,23 @@ unsafe fn to_half(x: *const f32, out: *mut u16, n: usize) {
 unsafe fn decay_row(row: *mut f32, decays: *const f32, x: *const f32, n: usize) -> f32 {
     // SAFETY: forwarded contract.
     unsafe { scalar::decay_row_impl(row, decays, x, n) }
+}
+
+/// The portable loop of [`Kernels::selective_step`] on eight lanes, with the
+/// exponential's polynomial in vectors: about twice as fast as on plain
+/// x86-64's four.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn selective_step(
+    state: *mut f32,
+    rates: *const f32,
+    deltas: *const f32,
+    inputs: *const f32,
+    sums: *mut f32,
+    bc: [f32; 2],
+    n: usize,
+) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::selective_step_impl(state, rates, deltas, inputs, sums, bc, n) }
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]

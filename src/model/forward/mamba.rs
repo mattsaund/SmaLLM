@@ -438,11 +438,8 @@ impl Scan<'_> {
                         // channels only, and the block lies inside a row.
                         let state = unsafe { states.slice(at, n) };
                         let rates = &self.a[at..at + n];
-                        let lanes = state.iter_mut().zip(rates).zip(&*deltas).zip(&*inputs);
-                        for ((((state, &rate), &delta), &input), sum) in lanes.zip(&mut *sums) {
-                            *state = *state * exp_approx(delta * rate) + b * input;
-                            *sum += *state * c;
-                        }
+                        let kernels = self.kernels;
+                        kernels.selective_step(state, rates, deltas, inputs, sums, [b, c]);
                     }
                     if self.active.contains(&token) {
                         let at = (token - self.active.start) * inner + first;

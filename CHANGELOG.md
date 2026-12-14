@@ -17,6 +17,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   That is 182 of the 183 architectures that llama.cpp b12870 names.
 - `tools/reference/hf.py` compares SmaLLM with transformers on the
   architectures that llama.cpp cannot run.
+- Mamba 1 (Mamba, Jamba, Falcon Mamba) reads prompts about 20 percent faster
+  on x86: its scan's exponentials run on AVX2's eight lanes, where they ran
+  on plain x86-64's four.
 - The kernel that adds a scaled row to another (latent attention, Metis,
   decision models) takes four vectors a step: 1.7 times as fast on a
   Cortex-A76, where it was slower than the compiler's own loop, and up to 1.5

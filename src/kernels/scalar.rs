@@ -20,6 +20,7 @@ pub static KERNELS: Kernels = Kernels {
     axpy,
     scan_row,
     decay_row,
+    selective_step,
     sum_squares,
     dot_rows,
     mix_rows,
@@ -57,6 +58,7 @@ pub static EXACT: Kernels = Kernels {
     axpy,
     scan_row,
     decay_row,
+    selective_step,
     sum_squares,
     dot_rows,
     mix_rows,
@@ -120,6 +122,37 @@ pub(super) unsafe fn axpy_impl(alpha: f32, x: *const f32, y: *mut f32, n: usize)
     let (x, y) = unsafe { (slice::from_raw_parts(x, n), slice::from_raw_parts_mut(y, n)) };
     for (out, value) in y.iter_mut().zip(x) {
         *out += alpha * value;
+    }
+}
+
+/// See [`Kernels::selective_step`]. One loop of plain arithmetic, which the
+/// compiler turns into vectors as wide as the target has: the x86 backend
+/// builds it for AVX2, eight lanes instead of plain x86-64's four.
+#[inline(always)]
+pub(super) unsafe fn selective_step_impl(
+    state: *mut f32,
+    rates: *const f32,
+    deltas: *const f32,
+    inputs: *const f32,
+    sums: *mut f32,
+    [b, c]: [f32; 2],
+    n: usize,
+) {
+    // SAFETY: the caller guarantees every pointer is valid for `n` values,
+    // `state` and `sums` for writes, and that those two overlap nothing.
+    let (state, rates, deltas, inputs, sums) = unsafe {
+        (
+            slice::from_raw_parts_mut(state, n),
+            slice::from_raw_parts(rates, n),
+            slice::from_raw_parts(deltas, n),
+            slice::from_raw_parts(inputs, n),
+            slice::from_raw_parts_mut(sums, n),
+        )
+    };
+    let lanes = state.iter_mut().zip(rates).zip(deltas).zip(inputs);
+    for ((((state, &rate), &delta), &input), sum) in lanes.zip(sums) {
+        *state = *state * exp_approx(delta * rate) + b * input;
+        *sum += *state * c;
     }
 }
 
@@ -745,6 +778,19 @@ pub(super) unsafe fn dot(a: *const f32, b: *const f32, n: usize) -> f32 {
 pub(super) unsafe fn axpy(alpha: f32, x: *const f32, y: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { axpy_impl(alpha, x, y, n) }
+}
+
+pub(super) unsafe fn selective_step(
+    state: *mut f32,
+    rates: *const f32,
+    deltas: *const f32,
+    inputs: *const f32,
+    sums: *mut f32,
+    bc: [f32; 2],
+    n: usize,
+) {
+    // SAFETY: forwarded contract.
+    unsafe { selective_step_impl(state, rates, deltas, inputs, sums, bc, n) }
 }
 
 pub(super) unsafe fn scan_row(

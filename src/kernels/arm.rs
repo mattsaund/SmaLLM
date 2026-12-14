@@ -65,6 +65,7 @@ const fn kernels(
         // take little of the time.
         sum_squares: scalar::sum_squares,
         decay_row: scalar::decay_row,
+        selective_step: scalar::selective_step,
         to_half: scalar::to_half,
         dot_rows,
         mix_rows,

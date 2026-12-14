@@ -357,7 +357,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] Long contexts with latent attention (DeepSeek). Each unit of work reads a layer's whole latent cache, and
       attention takes 29 percent of generation time at 3,000 tokens. Splitting by position, with partial softmaxes
       merged at the end, would fix it.
-- [ ] Mamba 1's scan on x86: an AVX2 exponential would halve its share of the prompt time.
+- [x] Mamba 1's scan on x86, whose exponentials ran on plain x86-64's four lanes. The step is a kernel now, built for
+      AVX2: the scan and convolution went from 594 to 425 microseconds per prompt token of Mamba 370M, and prompts
+      are about 20 percent faster (i7-14700K, 4 threads).
 
 ## Server
 

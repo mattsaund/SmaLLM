@@ -109,6 +109,7 @@ pub struct Kernels {
     axpy: unsafe fn(alpha: f32, x: *const f32, y: *mut f32, n: usize),
     scan_row: ScanRowFn,
     decay_row: DecayRowFn,
+    selective_step: SelectiveStepFn,
     sum_squares: unsafe fn(x: *const f32, n: usize) -> f32,
     dot_rows: RowsFn,
     mix_rows: RowsFn,
@@ -164,6 +165,17 @@ type ScanRowFn =
 
 /// See [`Kernels::decay_row`].
 type DecayRowFn = unsafe fn(row: *mut f32, decays: *const f32, x: *const f32, n: usize) -> f32;
+
+/// See [`Kernels::selective_step`]. `bc` holds the element's `b` and `c`.
+type SelectiveStepFn = unsafe fn(
+    state: *mut f32,
+    rates: *const f32,
+    deltas: *const f32,
+    inputs: *const f32,
+    sums: *mut f32,
+    bc: [f32; 2],
+    n: usize,
+);
 
 /// The shape shared by the two attention kernels: `n_queries` vectors on one
 /// side, `n` rows on the other, all `len` floats long. `stride` is the
@@ -338,6 +350,37 @@ impl Kernels {
         // SAFETY: `row` is valid for `n` writes, `decays` and `x` for `n`
         // reads.
         unsafe { (self.decay_row)(row.as_mut_ptr(), decays.as_ptr(), x.as_ptr(), n) }
+    }
+
+    /// One element of Mamba 1's state over a block of channels, each of
+    /// which decays at a rate of its own: `state = state * exp(delta *
+    /// rate) + b * input`, and `sums += state * c`, where `bc` is `[b, c]`.
+    /// The exponential is [`exp_approx`]'s, on as many lanes as there are.
+    #[inline]
+    pub fn selective_step(
+        &self,
+        state: &mut [f32],
+        rates: &[f32],
+        deltas: &[f32],
+        inputs: &[f32],
+        sums: &mut [f32],
+        bc: [f32; 2],
+    ) {
+        let n = state.len().min(rates.len()).min(deltas.len());
+        let n = n.min(inputs.len()).min(sums.len());
+        // SAFETY: every slice holds `n` values or more, and the two that are
+        // written are borrowed mutably, so they overlap nothing.
+        unsafe {
+            (self.selective_step)(
+                state.as_mut_ptr(),
+                rates.as_ptr(),
+                deltas.as_ptr(),
+                inputs.as_ptr(),
+                sums.as_mut_ptr(),
+                bc,
+                n,
+            )
+        }
     }
 
     /// Sum of the squares of `x`.

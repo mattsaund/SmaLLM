@@ -262,6 +262,21 @@ fn float_kernels_match_the_definition() {
             }
             let expected: f64 = new.iter().zip(&reader).map(|(x, y)| x * *y as f64).sum();
             assert_close(read, expected, n as f64, kernels.name);
+
+            // Mamba 1's step: rates below zero, deltas above.
+            let mut state = b.clone();
+            let rates = rng.floats(n, -8.0, -0.1);
+            let deltas = rng.floats(n, 0.0, 2.0);
+            let mut sums = rng.floats(n, -1.0, 1.0);
+            let before = sums.clone();
+            let (bc, inputs) = ([0.7, -1.3], &a);
+            kernels.selective_step(&mut state, &rates, &deltas, inputs, &mut sums, bc);
+            for i in 0..n {
+                let decay = (deltas[i] as f64 * rates[i] as f64).exp();
+                let new = b[i] as f64 * decay + 0.7 * inputs[i] as f64;
+                assert_close(state[i], new, 4.0, kernels.name);
+                assert_close(sums[i], before[i] as f64 - 1.3 * new, 4.0, kernels.name);
+            }
         }
     }
 }
