@@ -67,8 +67,8 @@ The leads in speed, memory and size have to hold. These come first:
       floats on x86 but took longer there. 8-bit dot products are four times the float rate on a Cortex-A76.
 - [ ] Measure the encoders again on the Orange Pi with float rows.
 - [x] MiniCPM-V 4.6's: SigLIP with a merger of 2 by 2 patches inside it, after the block the file names, and
-      MiniCPM-OCR's merger after it. Its rows agree with llama.cpp's to 0.999999 on the same weights in floats, and
-      it encodes 1.16 to 1.2 times as fast. Rounded to 8 bits its rows end 0.9994 from exact, none under 0.98.
+      MiniCPM-OCR's merger after it. Its rows agree with llama.cpp's to 0.999999 on the same weights in floats.
+      Rounded to 8 bits its rows end 0.9994 from exact on the text, one row of the photo at 0.89.
 - [x] Mage-VL's: a ViT whose pairs turn by two angles each (Microsoft's interleaved rotation over angles laid out
       for halves), read in squares of 2 by 2 patches. With float rows it matches llama.cpp computing in floats to
       1.000000, where 8-bit rows end 0.985 from exact on a small image (one row 0.71). It encodes a photo 1.2 times as
@@ -206,7 +206,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.7.8
+- [x] Tagged releases, the latest 0.8.0
 
 ## Fixes from board testing
 

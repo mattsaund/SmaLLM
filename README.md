@@ -467,7 +467,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.7.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

@@ -23,14 +23,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   float row: LLaVA 1.5's at -0.02, Pixtral's at -0.04, Llama 4's at 0.08
   and Qwen2.5-Omni's at 0.21. Ollama keeps the weights of encoders
   unquantized for the same reason, in files twice the size. Floats take
-  about twice the time of 8-bit rows on x86.
+  about twice the time of 8-bit rows, and SmaLLM still encodes 1.3 to 1.7
+  times as fast as llama.cpp computing in floats from the same weights.
+  Against llama.cpp's 8-bit rows it takes from 28 percent less time (Kimi
+  K2.5's tiles) to 36 percent more (Nemotron's photo), on eight cores.
 - **LFM2-VL sees.** Its encoder is SigLIP 2 at the image's own size, which
   is found as `Lfm2VlImageProcessor` finds it and resized as torchvision
   resizes, with the learned positions resized to the image. A large image is
   also cut into tiles of 512 pixels, each after the text that names its row
   and column, and a thumbnail of the whole. The prompt is llama.cpp's to the
   token, and the logits after it agree with llama.cpp's to a cosine of
-  0.9997. Qwen2.5-Omni sees too: its files misstate the width of the
+  0.9998. Qwen2.5-Omni sees too: its files misstate the width of the
   encoder's networks, which are now taken from the tensors.
 - **Gemma 4 sees.** Its encoder keeps the image's shape, between 70 and
   1,120 squares of 3 by 3 patches, and gives each patch a learned position
@@ -39,7 +42,7 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   without gains, unscaled scores, and every map clamped to the limits the
   file gives, and the queries and keys turn by column in one half of a head
   and by line in the other. The logits after a prompt with an image agree
-  with llama.cpp's to a cosine of 0.9994. The vision transformer that the
+  with llama.cpp's to a cosine of 0.9995. The vision transformer that the
   encoders share has these parts for any file that has them, as llama.cpp's
   `build_vit` does: norms of queries and keys, norms after attention and the
   network, layer scales, and clamps.
@@ -47,18 +50,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   the grid of one to twelve tiles that keeps most of it, as llama.cpp picks
   it, and the tiles and the whole image are read by InternViT, whose blocks
   have layer scales. The logits after a prompt with an image agree with
-  llama.cpp's to 0.999, the same top token.
+  llama.cpp's to 0.9995, the same top token.
 - **Qwen3-ASR hears.** Its spectrogram is Whisper's, centered and without
   the silence after the sound, read 800 frames at a time. Three convolutions
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
-  0.9998, and it writes down what it hears as llama.cpp does.
+  1.000000, and it writes down what it hears as llama.cpp does.
 - **dots.ocr reads.** Its encoder is read as PaddleOCR-VL's is, with a
   stretched image, RMS norms, no learned positions and an exact GELU. Its
-  rows agree with llama.cpp's to 0.997, and a computation in double
-  precision puts both engines at the same distance from exact math (0.989),
-  as its 42 blocks are that sensitive to rounding. It reads the text of an
-  image as llama.cpp does.
+  42 blocks are sensitive to rounding: with 8-bit rows both engines ended
+  0.989 from a computation in double precision. In floats its rows agree with
+  llama.cpp's to 0.99999. It reads the text of an image as llama.cpp does.
 - **PaddleOCR-VL reads.** Its encoder is SigLIP with resized learned
   positions and a 2D rope, and a layer norm and a merge of squares of 2 by 2
   rows before its network. Its rows agree with llama.cpp's to 0.9993 and
@@ -66,8 +68,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   of an image as llama.cpp does.
 - **Kimi-VL sees.** MoonViT resizes its learned positions to the image as
   LFM2-VL's are resized, turns queries and keys by column and line, and
-  merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
-  and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+  merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.99999,
+  in 2.1 and 6.8 seconds where llama.cpp takes 2.4 and 7.9 with its 8-bit
+  rows and 3.2 and 9.8 in floats.
 - **Mage-VL sees.** Its ViT turns queries and keys by a 3D rope in which the
   two numbers of a pair take angles of their own, as Microsoft's
   interleaved rotation meets its table of angles. Its rows match llama.cpp
@@ -77,7 +80,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   halfway through: each square attends to itself, and its four rows go
   through a network beside their mean, so the later blocks read a quarter
   of the rows. MiniCPM-OCR's merger follows. Its rows agree with llama.cpp's
-  to 0.999999 on the same weights, and come 1.2 times as fast.
+  to 0.99999, in 2.1 and 3.5 seconds where llama.cpp takes 1.9 and 3.2 with
+  its 8-bit rows and 2.7 and 4.6 in floats.
 - **HunyuanOCR reads.** Its encoder is a ViT whose learned positions are
   resized as Tencent's code resizes them, and a projector of two
   convolutions with a newline row after each line and a learned row before
@@ -110,10 +114,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   weights are in bfloat16), and it reads `text.png` as that build does.
 - **Ling 3 VL sees.** Its encoder is Qwen3-VL's without the deepstack, with a
   layer norm of each patch before the merger. Its rows agree with
-  llama.cpp's to 0.9992 on the tiles and to 0.997 on the photo against
-  llama.cpp without flash attention. The encoder is that sensitive to
-  rounding: llama.cpp's rows with and without flash attention agree only to
-  0.990.
+  llama.cpp's to 0.99998 on the tiles and 0.999995 on the photo, though the
+  encoder is sensitive to rounding: llama.cpp's own rows with and without
+  flash attention agree only to 0.990.
 - **EXAONE 4.5 sees.** Its encoder is Qwen2.5-VL's with 8 heads of keys and
   values for 32 of queries. Its rows agree with llama.cpp's to 1.000000, and
   SmaLLM makes them in 5.0 and 16.6 seconds where llama.cpp takes 7.7 and
@@ -175,22 +178,21 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   image is shrunk only to fit its limits and padded at the right and
   bottom, the table of positions is resized with ggml's bicubic filter, and
   the GELU of the network is exact. Its rows agree with llama.cpp's to
-  0.9995 and 0.9998, and SmaLLM makes them in 2.9 and 15.7 seconds where
-  llama.cpp takes 4.9 and 23.1 on four cores.
+  0.99999, and SmaLLM makes them in 2.1 and 9.9 seconds where llama.cpp
+  takes 2.5 and 13.7 with its 8-bit rows and 3.4 and 14.8 in floats.
 - **MobileVLM sees,** the first one as well as V2. Its projector after the
   GELU network is two blocks of MobileNet: a depthwise convolution, a norm,
   hardswish, a squeeze and excitation of the channels and a map, the second
   at stride two. Its rows agree with llama.cpp's to 0.99995 and better, and
   MobileVLM 1.7B answers about the photo as llama.cpp does.
 - **Janus Pro sees.** SigLIP reads the image padded to a square of gray,
-  and a GELU network maps its rows. They agree with llama.cpp's to 0.998,
-  as close as llama.cpp's rows with and without flash attention agree with
-  each other, and Janus Pro 1B answers about the photo as llama.cpp does.
+  and a GELU network maps its rows. They agree with llama.cpp's to
+  0.999995, and Janus Pro 1B answers about the photo as llama.cpp does.
 - **D1-Omni sees and hears.** Its images are read as LFM2-VL's, without
   the text that names the tiles and with an exact GELU, and its sounds by
   the FastConformer with a residual network after the projector, at most 30
   seconds at a time. The rows of ggml-org's test model agree with
-  llama.cpp's to 0.99999 and 0.9999.
+  llama.cpp's to 1.000000.
 - **GLM-ASR, Higgs Audio, MERaLiON and Music Flamingo hear,** through
   Whisper's encoder and their own projectors. Higgs Audio reads 4 seconds at
   a time, each with its own spectrogram, and downsamples with a depthwise
@@ -200,29 +202,29 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Audio and MERaLiON write down what they hear as llama.cpp does.
 - **Nemotron sees.** Its encoder of images is a ViT with ten register rows
   before the patches, a merge of squares of 2 by 2 rows and a network of
-  squared ReLU. Its rows agree with llama.cpp's to 0.9996 and better, and a
-  photo takes 3.8 seconds where llama.cpp takes 5.4.
+  squared ReLU. Its rows agree with llama.cpp's to 0.999999, and a photo
+  takes 2.5 seconds where llama.cpp takes 1.8 with its 8-bit rows and 3.1 in
+  floats.
 - **Nemotron's Parakeet hears.** The FastConformer of LFM2-Audio reads
   Parakeet's files too: their own filters and window, deviations kept on
   every frame, a batch norm of running means and variances, no biases in
   the blocks, attention to 128 rows either side past 8,192 rows, and a
-  network of squared ReLU. Its rows agree with llama.cpp's to 0.9997.
+  network of squared ReLU. Its rows agree with llama.cpp's to 0.999999.
 - **LFM3 hears.** Its encoder of sounds is built like LFM2's layers:
   causal short convolutions and attention to the 31 rows before each, after
   a downsampler of eight frames to a row. Its rows agree with llama.cpp's to
-  0.99985, and LFM3-Omni writes down what it hears as llama.cpp does.
+  1.000000, and LFM3-Omni writes down what it hears as llama.cpp does.
 - **LFM3 sees.** Its encoder takes turns between gated convolutions, a
   depthwise one of 3 by 3 over the image between two products, and
   attention with grouped keys and values, norms of the heads and a 2D rope.
-  Its rows are closer to a computation in double precision than llama.cpp's
-  are (0.9987 against 0.9979 on a photo), it answers about the photo as
-  llama.cpp does, and it encodes the larger test image in 3.4 seconds where
-  llama.cpp takes 5.0.
+  Its rows agree with llama.cpp's to 0.9999 and better, it answers about the
+  photo as llama.cpp does, and it encodes the larger test image in 2.2
+  seconds where llama.cpp takes 2.2 with its 8-bit rows and 3.2 in floats.
 - **LFM2.5-Audio hears.** Its encoder is NVIDIA's FastConformer: NeMo's
   spectrogram with pre-emphasis and each band normalized, convolutions that
   make a row of eight frames, and blocks with attention of every row to
   every row with relative positions, and a convolution of 9 rows. Its rows
-  agree with llama.cpp's to 0.99987, and it writes down what it hears as
+  agree with llama.cpp's to 1.000000, and it writes down what it hears as
   llama.cpp does.
 - **Gemma 3n sees.** Its encoder is MobileNetV5, a convolutional network:
   a stem, edge and inverted residual blocks with depthwise convolutions,
@@ -234,16 +236,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   magnitudes on HTK's mel scale, two convolutions that make a row of four
   frames, and blocks of half networks, attention to the 11 rows before each
   with relative positions and capped scores, and a causal depthwise
-  convolution. Its rows agree with llama.cpp's to 0.99993, and the logits
-  after them to 0.9994, as close as with llama.cpp's own rows.
+  convolution. Its rows agree with llama.cpp's to 0.999999, and the logits
+  after them to 0.999.
 - **Pixtral sees, and so do Mistral Small 3.1, Ministral 3 and
   LightOnOCR.** Pixtral's encoder keeps the image's shape, turns queries and
   keys by each patch's line and column, and puts `[IMG_BREAK]` after every
   line of the image. Mistral's later encoders merge squares of 2 by 2
   patches. LightOnOCR reads the text of an image as llama.cpp does, and its
-  logits agree with llama.cpp's to 0.9996 and better. A few rows of these
-  deep encoders differ more, as llama.cpp's own rows with and without flash
-  attention differ: those rows are sensitive to rounding.
+  logits agree with llama.cpp's to 0.99998. Pixtral's rows agree with
+  llama.cpp's to 0.999998, but for one of a photo's 998 rows at 0.98: a few
+  rows of these deep encoders are that sensitive to rounding.
 - **The LLaVA family sees: LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM V2,
   moondream2, Granite Vision and GLM-Edge.** One encoder follows llama.cpp's
   LLaVA graph: CLIP or SigLIP, LLaVA 1.6's tiles of the resolution that
@@ -257,11 +259,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   runs one fewer and so reads the layer before the one LLaVA learned on.
   MobileVLM V2's rows of the photo move to 0.81 from llama.cpp's. Against
   llama.cpp with both fixed (`tools/reference/standard.patch`), the rows
-  agree to 0.9999 and better (Yi-VL's to 0.99, as llama.cpp's agree with
-  themselves), LLaVA 1.5's and 1.6's agree with exact math in double
-  precision to 1.000000, and MobileVLM V2 answers about the photo as that
-  build does. LLaVA 1.5's and Yi-VL's older files, which have no projector
-  type and which llama.cpp no longer loads, are read as `mlp`.
+  agree to 0.9999 and better, LLaVA 1.5's and 1.6's agree with exact math in
+  double precision to 1.000000, and MobileVLM V2 answers about the photo as
+  that build does. LLaVA 1.5's and Yi-VL's older files, which have no
+  projector type and which llama.cpp no longer loads, are read as `mlp`.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.

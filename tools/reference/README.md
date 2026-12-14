@@ -224,12 +224,13 @@ class row's position first and is resized along its own square (llama.cpp
 resizes the table of 1,024 by 257 as if it were the image). SAM's GELU is
 exact, the whole image is padded as Pillow's `ImageOps.pad` pads it, halves
 rounded to even, and no newline follows the image. Its comparisons also want
-the encoder's file in 32-bit floats, `REF_FLASH=0`, and a PNG image. With
-Q8_0 weights llama.cpp rounds the rows to 8 bits before each product, which
-moves a few of SAM's rows far (to 0.62). JPEG decoders differ by a little in
-the pixels, which moves the rows by as much. So prepared, the patched build
-matches DeepSeek's code run in double precision to 1.0000000, and so does
-SmaLLM. DeepSeek-OCR 2 shares its SAM and markup, and so the same changes.
+the encoder's file in 32-bit floats (`to_f32.py`), `REF_FLASH=0`, and a PNG
+image. With Q8_0 weights llama.cpp rounds the rows to 8 bits before each
+product, which moves a few of SAM's rows far (to 0.62). JPEG decoders differ
+by a little in the pixels, which moves the rows by as much. So prepared, the
+patched build matches DeepSeek's code run in double precision to 1.0000000,
+and so does SmaLLM. DeepSeek-OCR 2 shares its SAM and markup, and so the same
+changes.
 
 HunyuanOCR follows Tencent's code: its images are resized with Pillow's
 bicubic filter, its default, though the processor's settings name Lanczos,

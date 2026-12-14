@@ -534,15 +534,23 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
 - **Formats without SIMD.** TQ1_0 and TQ2_0 have no NEON kernels, and the
   ternary formats, Q1_0, Q4_1 and Q5_1 use the portable tile fill on both
   backends.
-- **Row kernels for four vectors** exist for Q4_K and Q6_K. The other formats
-  unpack a row once per vector when several requests run together.
+- **Row kernels for four vectors** exist for floats, Q4_K, Q6_K and the
+  32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). The
+  other formats unpack a row once per vector when several requests run
+  together.
 - **32-bit ARM and RISC-V** run portable code only.
 - **Long contexts with latent attention** (DeepSeek). A token that sees
   more than 256 rows takes them in blocks of 256, each with a softmax of its
   own, merged in order, and threads share the blocks of a generated token
   (`forward/rows.rs`). MiniCPM3 4B generates 3 percent faster at 2,048
-  tokens and 6 at 4,096 on 4 threads. Still to measure on 8 threads, where
-  each unit read the whole cache before.
+  tokens and 6 at 4,096 on 4 threads, and on 8 threads 25 percent faster at
+  4,096 and 47 at 8,192. Still to measure on a board.
+- **Encoders on boards.** Since 0.8.0 the encoders of images and sounds keep
+  their rows as floats against quantized weights, which takes about twice
+  the time of 8-bit rows on x86, and likely more on a Cortex-A76, whose 8-bit
+  dot products run at four times its float rate. A second 8-bit pass over
+  what rounding leaves out came within 0.9998 of floats on x86 and may be
+  the faster way there. Not yet measured on a board.
 - **RWKV's low-rank maps** take about 13 percent of single-threaded prompt
   time, because their rows are short floats that the engine's float route
   handles one dot product at a time.
