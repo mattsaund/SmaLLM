@@ -25,6 +25,7 @@
 //! | `llama4.rs`    | Llama 4's ViT with a 2D rope and a pixel shuffle.    |
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
 //! | `minicpmv.rs`  | MiniCPM-V's slices and resampler.                    |
+//! | `deepseekocr.rs` | DeepSeek-OCR's SAM and CLIP, on tiles and the whole image. |
 //! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
@@ -42,6 +43,7 @@
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
 
 mod conformer;
+mod deepseekocr;
 mod gemm;
 mod gemma4;
 mod gemma4a;

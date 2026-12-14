@@ -43,6 +43,14 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.
 - [x] Granite Vision 4.1: SigLIP, eight Q-Former streams, and the deepstack the language model adds them with.
 - [x] MiniCPM-OCR 1.0's: MiniCPM-V's SigLIP and slices with a merger of 2 by 2 patches.
+- [x] DeepSeek-OCR's: SAM's ViT-B with windows and relative positions, whose places stand in for the patches of a
+      CLIP ViT-L, on tiles of 640 and the whole image. Its rows match DeepSeek's own code in double precision to
+      1.000000 on PNG images, where llama.cpp's come to 0.989 on the whole image and scramble the tiles' positions.
+      Rows meet its Q8_0 maps as floats: rounded to 8 bits, as llama.cpp and every other encoder here round them,
+      a few rows of SAM's fall under 0.7 (0.62 in one photo). That costs 40 percent of its time, and it still
+      encodes 1.3 times as fast as llama.cpp.
+- [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's meet theirs. InternVL3's tiles take 1.7 times as
+      long that way and Gemma 4's 1.3 times, so it would need to buy them more than it costs.
 - [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's and 4.7's (their merger inside the encoder),
       Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.

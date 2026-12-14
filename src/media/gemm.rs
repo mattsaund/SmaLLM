@@ -46,9 +46,18 @@ struct Scratch {
     row: Vec<f32>,
 }
 
-/// Whether [`multiply`] takes a matrix of this type: floats of 32 or 16 bits.
+/// Whether [`multiply`] takes a matrix of this type by default: floats of 32
+/// or 16 bits.
 pub(crate) fn takes(ty: TensorType) -> bool {
     matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16)
+}
+
+/// Whether [`multiply`] can read a matrix of this type: those it takes, and
+/// Q8_0, whose blocks of 32 it turns into floats as it packs them. The
+/// engine's own multiply rounds the rows of `x` to 8 bits for Q8_0, and is
+/// faster, but some encoders lose too much that way (DeepSeek-OCR's SAM).
+pub(crate) fn reads(ty: TensorType) -> bool {
+    takes(ty) || ty == TensorType::Q8_0
 }
 
 /// Multiplies the rows of `x`, `cols` wide, by `linear`, a matrix of floats
@@ -63,8 +72,10 @@ pub(crate) fn multiply(
     out: &mut [f32],
 ) {
     let (n, outputs, matrix) = (x.len() / cols, linear.rows, &linear.matrix);
-    assert!(takes(matrix.ty) && matrix.cols == cols && out.len() == n * outputs);
-    let value_bytes = matrix.row_bytes / cols;
+    assert!(reads(matrix.ty) && matrix.cols == cols && out.len() == n * outputs);
+    // Where the inputs from a place on start in a row, in bytes: a block of
+    // packed inputs is whole blocks of the format.
+    let bytes_of = |inputs: usize| matrix.ty.row_bytes(inputs).expect("whole blocks");
     let block = PANELS * GEMM_COLS;
     let (row_blocks, col_blocks) = (n.div_ceil(ROWS), outputs.div_ceil(block));
     let kernels = projector.kernels();
@@ -103,8 +114,8 @@ pub(crate) fn multiply(
                     let values = &mut row[..depth];
                     if output < count {
                         let index = linear.first_row + start + output;
-                        let at = matrix.offset + index * matrix.row_bytes + from * value_bytes;
-                        dequantize_row(matrix.ty, &bytes[at..at + depth * value_bytes], values);
+                        let at = matrix.offset + index * matrix.row_bytes + bytes_of(from);
+                        dequantize_row(matrix.ty, &bytes[at..at + bytes_of(depth)], values);
                     } else {
                         values.fill(0.0);
                     }

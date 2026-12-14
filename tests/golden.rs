@@ -667,6 +667,14 @@ fn lightonocr_2_1b_reads() {
     check_seeing("LightOnOCR-2-1B");
 }
 
+/// DeepSeek-OCR: SAM's ViT-B with relative positions, whose places stand
+/// in for the patches of a CLIP ViT-L, on four tiles and the whole image,
+/// reading the text of `text.png`.
+#[test]
+fn deepseek_ocr_reads() {
+    check_seeing("DeepSeek-OCR");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

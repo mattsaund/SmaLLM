@@ -139,6 +139,10 @@ pub(crate) struct Vit {
     /// Whether each head's values are RMS-normalized, without gains, before
     /// attention (Gemma 4).
     pub value_norm: bool,
+    /// Whether the rows meet Q8_0 maps as floats rather than rounded to 8
+    /// bits ([`multiply_floats`]): slower, for encoders that lose too much
+    /// otherwise (DeepSeek-OCR's CLIP).
+    pub float_rows: bool,
 }
 
 /// What a forward pass is given besides the rows.
@@ -318,6 +322,7 @@ impl Vit {
             rms: false,
             score_scale: None,
             value_norm: false,
+            float_rows: false,
         })
     }
 
@@ -360,7 +365,7 @@ impl Vit {
             let extras = &block.extras;
             self.norm(projector, x, &block.norm1, &mut h);
             if [Q, K, V].iter().all(|&at| extras.clamps[at].is_none()) {
-                multiply(
+                self.product(
                     projector,
                     &h,
                     d,
@@ -373,7 +378,7 @@ impl Vit {
                     (&block.v, V, &mut v),
                 ];
                 for (map, at, out) in maps {
-                    clamped(projector, &h, d, map, extras.clamps[at], out);
+                    self.clamped(projector, &h, d, map, extras.clamps[at], out);
                 }
             }
             for (rows, norm) in [(&mut q, &extras.q_norm), (&mut k, &extras.k_norm)] {
@@ -420,7 +425,7 @@ impl Vit {
                 scale,
                 &mut attended,
             );
-            clamped(
+            self.clamped(
                 projector,
                 &attended,
                 inner,
@@ -496,7 +501,7 @@ impl Vit {
             let (active, by): (&mut [f32], &[f32]) = match &block.gate {
                 Some(gate_map) if clamps[UP].is_none() && clamps[GATE].is_none() => {
                     let gate = &mut gate[..count * n_ff];
-                    multiply(
+                    self.product(
                         projector,
                         chunk,
                         d,
@@ -506,12 +511,12 @@ impl Vit {
                 }
                 Some(gate_map) => {
                     let gate = &mut gate[..count * n_ff];
-                    clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
-                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    self.clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
+                    self.clamped(projector, chunk, d, &block.up, clamps[UP], up);
                     (gate, up)
                 }
                 None => {
-                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    self.clamped(projector, chunk, d, &block.up, clamps[UP], up);
                     (up, &ones)
                 }
             };
@@ -546,7 +551,43 @@ impl Vit {
                 Some(_) => &gate[..count * n_ff],
                 None => &up[..count * n_ff],
             };
-            clamped(projector, out, n_ff, &block.down, clamps[DOWN], chunk);
+            self.clamped(projector, out, n_ff, &block.down, clamps[DOWN], chunk);
+        }
+    }
+
+    /// The product of the rows of `x` with each map of `targets`, as floats
+    /// where [`float_rows`](Self::float_rows) is set.
+    fn product(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        cols: usize,
+        targets: &mut [(&Linear, &mut [f32])],
+    ) {
+        match self.float_rows {
+            true => multiply_floats(projector, x, cols, targets),
+            false => multiply(projector, x, cols, targets),
+        }
+    }
+
+    /// The product of the rows of `x` with `map`, clamped where the map has
+    /// limits.
+    fn clamped(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        cols: usize,
+        map: &Linear,
+        clamp: Option<Clamp>,
+        out: &mut [f32],
+    ) {
+        match clamp {
+            None => self.product(projector, x, cols, &mut [(map, out)]),
+            Some(clamp) => {
+                let input = clamp.input(x);
+                self.product(projector, &input, cols, &mut [(map, &mut *out)]);
+                clamp.output(out);
+            }
         }
     }
 }
@@ -583,6 +624,32 @@ pub(crate) fn multiply(
             })
             .collect();
         projector.multiply(&x[start * cols..end * cols], cols, &mut parts);
+    }
+}
+
+/// [`multiply`] with the rows of `x` kept as floats for Q8_0 maps too, where
+/// the engine would round them to 8 bits, for encoders that lose too much
+/// that way. DeepSeek-OCR's SAM, whose rows meet twelve blocks of such
+/// maps, ends 0.996 from what its own code computes in double precision with
+/// rounded rows, a few rows of an image under 0.7, and 1.000000 with rows
+/// of floats. The engine's multiply of rounded rows is faster: InternVL3's
+/// tiles take 1.7 times as long with rows of floats.
+pub(crate) fn multiply_floats(
+    projector: &Projector,
+    x: &[f32],
+    cols: usize,
+    targets: &mut [(&Linear, &mut [f32])],
+) {
+    let n = x.len() / cols;
+    let readable = targets
+        .iter()
+        .all(|(linear, _)| gemm::reads(linear.matrix.ty));
+    if n < GEMM_FROM || !readable {
+        return multiply(projector, x, cols, targets);
+    }
+    let map = projector.gguf().mapping();
+    for (linear, out) in targets.iter_mut() {
+        gemm::multiply(projector, map, x, cols, linear, out);
     }
 }
 
@@ -705,26 +772,6 @@ fn scale_rows(x: &mut [f32], scales: &[f32]) {
     }
 }
 
-/// The product of `x`, rows of `cols`, with `map` into `out`, with the
-/// input and output clamped where `clamp` says.
-fn clamped(
-    projector: &Projector,
-    x: &[f32],
-    cols: usize,
-    map: &Linear,
-    clamp: Option<Clamp>,
-    out: &mut [f32],
-) {
-    match clamp {
-        None => multiply(projector, x, cols, &mut [(map, out)]),
-        Some(clamp) => {
-            let input = clamp.input(x);
-            multiply(projector, &input, cols, &mut [(map, &mut *out)]);
-            clamp.output(out);
-        }
-    }
-}
-
 /// The clamps of the map `{name}.weight`, from the scalars beside it where
 /// the file has them, the missing ones as wide as floats go.
 pub(crate) fn clamp_of(projector: &Projector, name: &str) -> Option<Clamp> {
@@ -777,6 +824,29 @@ pub(crate) fn attend(
     heads: usize,
     windows: &[Range<usize>],
     scale: f32,
+    out: &mut [f32],
+) {
+    attend_biased(projector, q, k, v, heads, windows, scale, None, out);
+}
+
+/// What [`attend_biased`] calls to add to the scores of a query: with the
+/// head, the window's number, the query's row and its scaled scores, one
+/// for each row of the window.
+pub(crate) type Bias<'a> = &'a (dyn Fn(usize, usize, usize, &mut [f32]) + Sync);
+
+/// [`attend`] with `bias` added to each query's scores after they are
+/// scaled and before the softmax, where it is given: SAM's positions
+/// relative to the query.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_biased(
+    projector: &Projector,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: usize,
+    windows: &[Range<usize>],
+    scale: f32,
+    bias: Option<Bias<'_>>,
     out: &mut [f32],
 ) {
     let n = windows.last().map_or(0, |window| window.end);
@@ -865,9 +935,12 @@ pub(crate) fn attend(
                 kernels.gemm(a, width, size, steps, c, padded, cols);
             }
         }
-        for row in scores.chunks_mut(padded) {
+        for (at, row) in scores.chunks_mut(padded).enumerate() {
             let row = &mut row[..len];
             row.iter_mut().for_each(|score| *score *= scale);
+            if let Some(bias) = bias {
+                bias(head, index, queries.start + at, row);
+            }
             kernels.softmax(row);
         }
         mixed.clear();

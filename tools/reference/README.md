@@ -15,7 +15,7 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
-| `standard.patch` | Three of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, and MiniCPM-V's slices. |
+| `standard.patch` | Four of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, and DeepSeek-OCR's positions, GELU and padding. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -201,7 +201,7 @@ second writes the wave of the codes in a file, without the quiet start.
 
 ## Where llama.cpp departs from the models
 
-`standard.patch` changes three of llama.cpp's encoders where they differ
+`standard.patch` changes four of llama.cpp's encoders where they differ
 from how the models were trained, and SmaLLM's encoders of those models are
 compared with a build that has it. In the LLaVA graph, CLIP's class row goes
 first, at the first position, as CLIP has it. llama.cpp puts it after the
@@ -214,8 +214,23 @@ gets the last turn that llama.cpp leaves out, so the squares of patches go
 line by line. MiniCPM-V 2.5 to 4.5 slice their images as their processor
 does, with the slicer llama.cpp has for 4.6, the slices' image stretched
 rather than padded, and the image's number before it from 2.6 on. MiniCPM-V
-4.6 and 4.7 and MiniCPM-OCR stretch their slices' image as well. Build it beside the release's
-libraries and point the harness at it:
+4.6 and 4.7 and MiniCPM-OCR stretch their slices' image as well.
+
+DeepSeek-OCR follows DeepSeek's own code. Its learned positions are resized
+for the tiles with smoothing, as `F.interpolate(antialias=True)` resizes
+them, which the patch adds to ggml's bicubic filter. CLIP's table keeps the
+class row's position first and is resized along its own square (llama.cpp
+resizes the table of 1,024 by 257 as if it were the image). SAM's GELU is
+exact, the whole image is padded as Pillow's `ImageOps.pad` pads it, halves
+rounded to even, and no newline follows the image. Its comparisons also want
+the encoder's file in 32-bit floats, `REF_FLASH=0`, and a PNG image. With
+Q8_0 weights llama.cpp rounds the rows to 8 bits before each product, which
+moves a few of SAM's rows far (to 0.62). JPEG decoders differ by a little in
+the pixels, which moves the rows by as much. So prepared, the patched build
+matches DeepSeek's code run in double precision to 1.0000000, and so does
+SmaLLM.
+
+Build it beside the release's libraries and point the harness at it:
 
 ```sh
 cd llama.cpp && patch -p1 < ../SmaLLM/tools/reference/standard.patch

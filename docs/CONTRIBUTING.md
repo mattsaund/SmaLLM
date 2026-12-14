@@ -226,6 +226,7 @@ SmaLLM/
 │   │   ├── llava.rs         LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite Vision
 │   │   ├── minicpmv.rs      MiniCPM-V's slices and resampler
 │   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
+│   │   ├── deepseekocr.rs   DeepSeek-OCR's SAM and CLIP, on tiles and the whole image
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
 │   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── nemotron.rs      Nemotron's, a ViT with registers

@@ -22,9 +22,13 @@
 //!   in squares of 3 by 3, in `gemma4.rs`.
 //! - **InternVL**: InternViT on tiles of 448 pixels and the whole image, in
 //!   `internvl.rs`.
+//! - **DeepSeek-OCR**: SAM's ViT-B, whose output stands in for the patches
+//!   of a CLIP ViT-L, on tiles of 640 pixels and the whole image, in
+//!   `deepseekocr.rs`.
 
 use std::sync::Arc;
 
+use super::deepseekocr::DeepseekOcr;
 use super::gemm;
 use super::gemma4::Gemma4;
 use super::granite4v::Granite4Vision;
@@ -69,6 +73,7 @@ pub(crate) enum Vision {
     MiniCpm(Box<MiniCpmV>),
     Janus(Box<Janus>),
     Paddle(Box<PaddleVision>),
+    DeepseekOcr(Box<DeepseekOcr>),
 }
 
 impl Vision {
@@ -102,6 +107,7 @@ impl Vision {
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
             }
+            "deepseekocr" => Ok(Vision::DeepseekOcr(Box::new(DeepseekOcr::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -131,6 +137,7 @@ impl Vision {
             Vision::MiniCpm(minicpm) => minicpm.width(),
             Vision::Janus(janus) => janus.width(),
             Vision::Paddle(paddle) => paddle.width(),
+            Vision::DeepseekOcr(deepseek) => deepseek.width(),
         }
     }
 
@@ -167,6 +174,7 @@ impl Vision {
             Vision::MiniCpm(minicpm) => pieces.extend(minicpm.encode(projector, image)?),
             Vision::Janus(janus) => pieces.push(Piece::Media(janus.encode(projector, image)?)),
             Vision::Paddle(paddle) => pieces.push(Piece::Media(paddle.encode(projector, image)?)),
+            Vision::DeepseekOcr(deepseek) => pieces.extend(deepseek.encode(projector, image)?),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -241,13 +249,26 @@ pub(crate) struct PatchEmbedding {
 
 impl PatchEmbedding {
     pub fn bind(projector: &Projector, width: usize, patch: usize) -> Result<PatchEmbedding> {
-        let mut kernel = vit::matrix_of(projector, "v.patch_embd.weight", width)?;
+        PatchEmbedding::bind_named(projector, "v.patch_embd", width, patch)
+    }
+
+    /// [`bind`](Self::bind) for the convolution `{name}.weight`, with the
+    /// bias `{name}.bias` where there is one: DeepSeek-OCR's SAM has its
+    /// own.
+    pub fn bind_named(
+        projector: &Projector,
+        name: &str,
+        width: usize,
+        patch: usize,
+    ) -> Result<PatchEmbedding> {
+        let mut kernel = vit::matrix_of(projector, &format!("{name}.weight"), width)?;
         if kernel.matrix.cols != 3 * patch * patch {
             return Err(Error::format("the patch convolution has another size"));
         }
         // Gemma 4's convolution has no bias.
-        if projector.gguf().tensor("v.patch_embd.bias").is_some() {
-            kernel.bias = Some(projector.vector("v.patch_embd.bias", width)?);
+        let bias = format!("{name}.bias");
+        if projector.gguf().tensor(&bias).is_some() {
+            kernel.bias = Some(projector.vector(&bias, width)?);
         }
         Ok(PatchEmbedding {
             kernel,

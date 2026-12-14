@@ -961,14 +961,20 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    are kept. llama.cpp puts the class row after the patches and runs one
    block fewer than the file has, and SmaLLM does not follow it there.
    MobileVLM V2 averages squares of 2 by 2 rows and adds a depthwise
-   convolution of them (`media/llava.rs`).
+   convolution of them (`media/llava.rs`). DeepSeek-OCR runs two encoders in
+   turn: SAM's ViT-B, whose blocks add positions relative to the query to
+   their scores, then a CLIP ViT-L that reads SAM's output in place of
+   patches. The two are mapped side by side (`media/deepseekocr.rs`).
 
 Matrices of floats meet the thousands of patches of an image as a matrix
 multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16
 rows of a matrix, packed so that one step of its depth holds a float of
 each, meets six patches at a time (`Kernels::gemm`). Attention takes the
 same steps, against keys and values packed the same way. Quantized weights
-take the tiles of the engine's multiply.
+take the tiles of the engine's multiply, which rounds the rows to 8 bits.
+DeepSeek-OCR's Q8_0 maps take the matrix multiply of floats instead, the
+weights turned into floats as they are packed, since its rows lose too much
+when rounded.
 
 `tests/compare.rs` holds the encoders to llama.cpp's, with
 `tools/reference/media.c`: the rows of an image, and the logits after a

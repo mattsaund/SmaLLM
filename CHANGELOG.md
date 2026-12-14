@@ -59,6 +59,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **DeepSeek-OCR reads.** Its encoder is SAM's ViT-B, whose blocks attend in
+  windows of 14 by 14 patches but for four that see the whole image, with
+  positions relative to the query added to the scores. Its output stands in
+  for the patches of a CLIP ViT-L, and both are mapped side by side. An image
+  larger than 640 pixels is read in two to nine tiles as well as whole. It
+  follows DeepSeek's own code where llama.cpp departs from it: the tiles'
+  learned positions are resized with smoothing and the class row keeps the
+  first one (llama.cpp resizes the table along the wrong axes), SAM's GELU is
+  exact, and the whole image is padded as Pillow pads it. Its rows match
+  DeepSeek's code in double precision to 1.000000, and come 1.3 times as
+  fast as llama.cpp's, which match it to 0.989.
 - **MiniCPM-OCR 1.0 reads.** Its encoder is MiniCPM-V's SigLIP and slices,
   in sides of whole squares of 2 by 2 patches, and a merger of each square:
   a layer norm and a GELU network. Its processor stretches the slices'
