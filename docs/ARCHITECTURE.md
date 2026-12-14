@@ -971,15 +971,19 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    row before and after the image, and its model places the rows between by
    column and line (`media/hunyuan.rs`).
 
-Matrices of floats meet the thousands of patches of an image as a matrix
-multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16
-rows of a matrix, packed so that one step of its depth holds a float of
-each, meets six patches at a time (`Kernels::gemm`). Attention takes the
-same steps, against keys and values packed the same way. Quantized weights
-take the tiles of the engine's multiply, which rounds the rows to 8 bits.
-DeepSeek-OCR's Q8_0 maps take the matrix multiply of floats instead, the
-weights turned into floats as they are packed, since its rows lose too much
-when rounded.
+The maps of an encoder meet the thousands of patches of an image as a
+matrix multiply that keeps its sums in registers (`media/gemm.rs`): a panel
+of 16 rows of a matrix, packed so that one step of its depth holds a float
+of each, meets six patches at a time (`Kernels::gemm`). Quantized weights
+are turned into floats as they are packed, so the rows stay floats. The
+engine's multiply would round the rows to 8 bits first, as llama.cpp does
+for an encoder's quantized weights, and that leaves some rows of most
+encoders far from what floats give: of 51 encoders tried in Q8_0, 31 had a
+row of a photo or a sound under 0.95 of the float row, LLaVA 1.5's at
+-0.02. Ollama keeps the weights of encoders unquantized for the same
+reason, in files twice the size. Floats take about twice the time of 8-bit
+rows. Attention takes the same steps as the maps, against keys and values
+packed the same way.
 
 `tests/compare.rs` holds the encoders to llama.cpp's, with
 `tools/reference/media.c`: the rows of an image, and the logits after a

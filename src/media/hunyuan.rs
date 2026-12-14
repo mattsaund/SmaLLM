@@ -23,11 +23,10 @@
 //! settings name Lanczos, which Tencent's code never used, and the GELUs
 //! are exact.
 //!
-//! The blocks' rows meet their Q8_0 maps as floats
-//! ([`vit::multiply_floats`]). Rounded to 8 bits, as llama.cpp rounds them,
-//! they end 0.9992 from what Tencent's code computes in double precision,
-//! some rows of a photo at 0.92. As floats they match it to 1.000000, for
-//! 30 percent more time.
+//! The rows meet the Q8_0 maps as floats, as every encoder's do
+//! ([`vit::multiply`]). Rounded to 8 bits, as llama.cpp rounds them, they
+//! end 0.9992 from what Tencent's code computes in double precision, some
+//! rows of a photo at 0.92. As floats they match it to 1.000000.
 
 use std::sync::Arc;
 
@@ -73,7 +72,7 @@ impl HunyuanOcr {
         let common = Common::read(projector)?;
         let file = projector.gguf();
         let width = settings.width;
-        let mut vit = Vit::bind(
+        let vit = Vit::bind(
             projector,
             settings.layers,
             width,
@@ -82,7 +81,6 @@ impl HunyuanOcr {
             settings.eps,
             Activation::GeluErf,
         )?;
-        vit.float_rows = true;
         let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
         let count = file
             .tensor("v.position_embd.weight")

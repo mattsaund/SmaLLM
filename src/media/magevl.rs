@@ -16,10 +16,11 @@
 //! Each square's four rows, normalized (`v.post_ln`, the merger's own norm),
 //! go side by side through a GELU network to the language model's width.
 //!
-//! The rows meet the Q8_0 maps as floats ([`vit::multiply_floats`]).
-//! Rounded to 8 bits, as llama.cpp rounds them, they end 0.985 from exact
-//! on a small image of text, one row at 0.71. As floats they match llama.cpp
-//! computing from the same weights in floats to 1.000000.
+//! The rows meet the Q8_0 maps as floats, as every encoder's do
+//! ([`vit::multiply`]). Rounded to 8 bits, as llama.cpp rounds them, they
+//! end 0.985 from exact on a small image of text, one row at 0.71. As
+//! floats they match llama.cpp computing from the same weights in floats
+//! to 1.000000.
 
 use std::sync::Arc;
 
@@ -61,7 +62,7 @@ impl MageVl {
         let common = Common::read(projector)?;
         let file = projector.gguf();
         let width = settings.width;
-        let mut vit = Vit::bind(
+        let vit = Vit::bind(
             projector,
             settings.layers,
             width,
@@ -70,7 +71,6 @@ impl MageVl {
             settings.eps,
             Activation::GeluErf,
         )?;
-        vit.float_rows = true;
         let half = vit.head_dim / 2;
         if half % 16 != 0 {
             return Err(Error::format(
@@ -163,13 +163,13 @@ impl MageVl {
         let cols = d * MERGE * MERGE;
         let count = x.len() / cols;
         let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply_floats(projector, &x, cols, &mut [(&self.up, &mut hidden)]);
+        vit::multiply(projector, &x, cols, &mut [(&self.up, &mut hidden)]);
         drop(x);
         hidden
             .iter_mut()
             .for_each(|value| *value = super::whisper::gelu_exact(*value));
         let mut rows = vec![0.0f32; count * self.down.rows];
-        vit::multiply_floats(
+        vit::multiply(
             projector,
             &hidden,
             self.up.rows,

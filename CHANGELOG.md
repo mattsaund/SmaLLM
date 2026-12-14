@@ -15,6 +15,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   some tensors as Hugging Face does, and are read as they are. GPT-J adds no
   token at the start of a text unless its file says to, as it was trained.
   That is 182 of the 183 architectures that llama.cpp b12870 names.
+- **Encoders keep their rows as floats.** The maps of every encoder of
+  images and sounds meet their rows as floats now, with quantized weights
+  turned into floats as they are packed. Rounded to 8 bits first, as
+  llama.cpp rounds them for a quantized encoder and as SmaLLM did, 31 of 51
+  encoders tried in Q8_0 had a row of a photo or a sound under 0.95 of the
+  float row: LLaVA 1.5's at -0.02, Pixtral's at -0.04, Llama 4's at 0.08
+  and Qwen2.5-Omni's at 0.21. Ollama keeps the weights of encoders
+  unquantized for the same reason, in files twice the size. Floats take
+  about twice the time of 8-bit rows on x86.
 - **LFM2-VL sees.** Its encoder is SigLIP 2 at the image's own size, which
   is found as `Lfm2VlImageProcessor` finds it and resized as torchvision
   resizes, with the learned positions resized to the image. A large image is
@@ -61,9 +70,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
 - **Mage-VL sees.** Its ViT turns queries and keys by a 3D rope in which the
   two numbers of a pair take angles of their own, as Microsoft's
-  interleaved rotation meets its table of angles. Its rows meet their maps
-  as floats, as DeepSeek-OCR's and HunyuanOCR's do: rounded to 8 bits, one
-  row of a small image ends at 0.71 of exact.
+  interleaved rotation meets its table of angles. Its rows match llama.cpp
+  computing from the same weights in floats to 1.000000, where 8-bit rows
+  leave one row of a small image at 0.71 of exact.
 - **MiniCPM-V 4.6 sees.** Its SigLIP merges squares of 2 by 2 patches
   halfway through: each square attends to itself, and its four rows go
   through a network beside their mean, so the later blocks read a quarter

@@ -18,6 +18,7 @@ use crate::gguf::{Gguf, Mapping};
 use crate::image::Image;
 use crate::kernels::{self, Kernels};
 use crate::model::{self, ActScratch, Adapters, Engine, Linear, Norm, Target};
+use crate::tensor::Family;
 use crate::threads::{ThreadPool, default_batch_threads};
 
 /// The kinds of media.
@@ -257,6 +258,18 @@ impl Projector {
 
     /// [`multiply`](Self::multiply) by maps whose rows are in `map`, a file
     /// or memory of the encoder's own.
+    ///
+    /// Maps of quantized weights take the matrix multiply of `gemm.rs`, which
+    /// turns their blocks into floats as it packs them, so the rows meet them
+    /// as floats. The engine's multiply would round the rows to 8 bits first,
+    /// as llama.cpp does. That is faster, but it leaves rows of most encoders
+    /// far from what floats give, as errors grow through the blocks: one row
+    /// of a photo ends at -0.02 of the float row through LLaVA 1.5's Q8_0
+    /// encoder, -0.04 through Pixtral's and 0.08 through Llama 4's, and 31
+    /// of 51 encoders tried had a row under 0.95. Ollama keeps the weights
+    /// of encoders unquantized for the same reason, at twice the size. Maps
+    /// of floats stay with the engine, which keeps the rows as floats for
+    /// them.
     pub fn multiply_in(
         &self,
         map: &Mapping,
@@ -264,13 +277,23 @@ impl Projector {
         cols: usize,
         targets: &mut [(&Linear, &mut [f32])],
     ) {
+        let mut floats: Vec<(&Linear, &mut [f32])> = Vec::with_capacity(targets.len());
+        for (linear, out) in targets.iter_mut() {
+            match linear.matrix.ty.family() {
+                Family::Float => floats.push((*linear, &mut **out)),
+                _ => super::gemm::multiply(self, map, x, cols, linear, out),
+            }
+        }
+        if floats.is_empty() {
+            return;
+        }
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
             map,
             adapters: &self.adapters,
         };
-        let mut targets: Vec<Target<'_>> = targets
+        let mut targets: Vec<Target<'_>> = floats
             .iter_mut()
             .map(|(linear, out)| Target::new(linear, out))
             .collect();
@@ -571,6 +594,63 @@ pub(crate) mod tests {
             &mut [(&linear, &mut out)],
         );
         assert_eq!(out, [4.5, 9.5, 2.5, 4.5]);
+    }
+
+    /// Rows meet quantized maps as floats. Rounded to 8 bits in groups of
+    /// 32, as llama.cpp rounds them, a group with one value far above the
+    /// rest would lose the rest: here each is a few hundredths of the
+    /// largest one's step. Both routes are tried, the engine's for a few
+    /// rows and the ViT's matrix multiply for many.
+    #[test]
+    fn rows_meet_quantized_maps_as_floats() {
+        use crate::tensor::f16::{f16_to_f32, f32_to_f16};
+        let (cols, outputs) = (64, 3);
+        let value = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 64.0;
+        let weights: Vec<f32> = (0..outputs * cols).map(value).collect();
+        // Q8_0: a scale in half precision and 32 signed bytes a block. The
+        // weights the blocks hold are what the products are checked with.
+        let (mut bytes, mut held) = (Vec::new(), Vec::new());
+        for block in weights.chunks(32) {
+            let max = block.iter().fold(0.0f32, |max, w| max.max(w.abs()));
+            let scale = f32_to_f16(max / 127.0);
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            for &weight in block {
+                let q = (weight / f16_to_f32(scale)).round().clamp(-127.0, 127.0) as i8;
+                bytes.push(q as u8);
+                held.push(f32::from(q) * f16_to_f32(scale));
+            }
+        }
+        let projector = file(|builder| {
+            vision(builder);
+            builder.tensor("mm.q.weight", &[cols as u64, outputs as u64], 8, bytes);
+        })
+        .unwrap();
+        let linear = projector.linear("mm.q", outputs, cols).unwrap();
+        for n in [3, 40] {
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| match i % 32 {
+                    0 => 1000.0,
+                    _ => value(i * 3 + 1) / 4.0,
+                })
+                .collect();
+            let (mut engine, mut vit) = (vec![0.0; n * outputs], vec![0.0; n * outputs]);
+            projector.multiply(&x, cols, &mut [(&linear, &mut engine)]);
+            super::super::vit::multiply(&projector, &x, cols, &mut [(&linear, &mut vit)]);
+            for r in 0..n {
+                for o in 0..outputs {
+                    let terms = (0..cols)
+                        .map(|i| f64::from(x[r * cols + i]) * f64::from(held[o * cols + i]));
+                    let expected: f64 = terms.clone().sum();
+                    // What floats can be off by. The small values lost to 8
+                    // bits come to tenths, many times this.
+                    let allowed = 1e-5 * terms.map(f64::abs).sum::<f64>();
+                    for got in [engine[r * outputs + o], vit[r * outputs + o]] {
+                        let error = (f64::from(got) - expected).abs();
+                        assert!(error < allowed, "{n} rows: {got} for {expected}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

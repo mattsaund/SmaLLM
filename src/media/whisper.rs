@@ -782,14 +782,10 @@ fn convolve(
 }
 
 /// Multiplies the rows of `x`, `cols` floats each, by the maps of
-/// `targets`, each into its output. Weights stored as floats take the
-/// matrix multiply of the encoders of images (`gemm.rs`), which keeps its
-/// sums in registers. The engine's multiply, which has tiles for them,
-/// takes the others.
+/// `targets`, each into its output, with the matrix multiply of the
+/// encoders of images (`gemm.rs`). It keeps its sums in registers, and the
+/// rows as floats whatever the weights are stored as.
 fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
-    if !targets.iter().all(|(map, _)| gemm::takes(map.matrix.ty)) {
-        return projector.multiply(x, cols, targets);
-    }
     let map = projector.gguf().mapping();
     for (linear, out) in targets.iter_mut() {
         gemm::multiply(projector, map, x, cols, linear, out);

@@ -15,6 +15,7 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
 | `standard.patch` | Five of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, DeepSeek-OCR's positions, GELU and padding, and HunyuanOCR's resize and GELUs. |
 
 The golden files are checked in, so running the tests needs none of this.
@@ -274,4 +275,15 @@ is from itself there. Each file in
 the sound, followed by what `greedy` printed. Give llama.cpp the sound at
 16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of
 its own, which makes rows that differ a little.
+
+SmaLLM's encoders keep their rows as floats against quantized weights.
+llama.cpp rounds them to 8 bits for a quantized `mmproj` file, which leaves
+some rows of most encoders far from what floats give. To compare the same
+arithmetic, give llama.cpp a copy of the file in floats, which `to_f32.py`
+writes with llama.cpp's `gguf-py`, and SmaLLM the original:
+
+```sh
+python3 to_f32.py llama.cpp/gguf-py mmproj-X-Q8_0.gguf mmproj-X-f32.gguf
+REF_FLASH=0 ./media rows model.gguf mmproj-X-f32.gguf photo.jpg rows.bin
+```
 

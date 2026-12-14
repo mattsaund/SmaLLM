@@ -1,5 +1,5 @@
-//! Many rows times a matrix of floats, as the encoders of images multiply:
-//! the thousands of patches of an image at once.
+//! Many rows times a matrix, as the encoders of images and sounds
+//! multiply: the thousands of patches of an image at once.
 //!
 //! The engine's multiply takes the dot product of a weight row with each
 //! row of a batch, which suits the tens of tokens of a prompt. Thousands of
@@ -8,6 +8,11 @@
 //! its rows, each packed a block of inputs at a time so that one step of
 //! the depth holds a float for each output, and each step's floats serve
 //! [`GEMM_ROWS`] rows of `x` at once.
+//!
+//! Quantized weights turn into floats as they are packed, so the rows of
+//! `x` meet every matrix as floats. The engine's multiply rounds the rows
+//! to 8 bits for quantized weights, as llama.cpp does, which is fast but
+//! leaves rows of most encoders far from what floats give.
 //!
 //! A unit of work is a block of rows of `x` and a block of panels. Its
 //! packed panels stay in the first-level cache while every row of the block
@@ -46,23 +51,22 @@ struct Scratch {
     row: Vec<f32>,
 }
 
-/// Whether [`multiply`] takes a matrix of this type by default: floats of 32
-/// or 16 bits.
+/// Whether a matrix of this type holds floats of 32 or 16 bits, which the
+/// engine's multiply keeps as floats too: a few rows meet it faster there.
 pub(crate) fn takes(ty: TensorType) -> bool {
     matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16)
 }
 
-/// Whether [`multiply`] can read a matrix of this type: those it takes, and
-/// Q8_0, whose blocks of 32 it turns into floats as it packs them. The
-/// engine's own multiply rounds the rows of `x` to 8 bits for Q8_0, and is
-/// faster, but some encoders lose too much that way (DeepSeek-OCR's SAM).
+/// Whether [`multiply`] can read a matrix of this type: one whose blocks
+/// fit whole in a block of packed inputs, which every format's do (blocks
+/// of 32, 64, 128 or 256).
 pub(crate) fn reads(ty: TensorType) -> bool {
-    takes(ty) || ty == TensorType::Q8_0
+    DEPTH % ty.block_len() == 0
 }
 
-/// Multiplies the rows of `x`, `cols` wide, by `linear`, a matrix of floats
-/// in `map`, into `out`: a row of `linear.rows` outputs for each row of
-/// `x`, with the bias added where there is one.
+/// Multiplies the rows of `x`, `cols` wide, by `linear`, a matrix of any
+/// format in `map`, into `out`: a row of `linear.rows` outputs for each row
+/// of `x`, with the bias added where there is one.
 pub(crate) fn multiply(
     projector: &Projector,
     map: &Mapping,

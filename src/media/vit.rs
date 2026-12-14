@@ -6,9 +6,10 @@
 //! llama.cpp's `mtmd` builds them in `build_vit`, and the names of the
 //! tensors here are its names.
 //!
-//! The multiplies are the engine's, in batches of [`CHUNK`] rows, which
-//! keeps the rows a weight meets in the nearest caches. Attention splits
-//! into units of a head and a few queries, one unit per thread at a time.
+//! The multiplies are the matrix multiply of `gemm.rs`, which keeps the
+//! rows as floats whatever the weights are stored as ([`multiply`]).
+//! Attention splits into units of a head and a few queries, one unit per
+//! thread at a time.
 
 use std::ops::Range;
 
@@ -16,10 +17,6 @@ use super::{Projector, gemm};
 use crate::error::{Error, Result};
 use crate::kernels::{GEMM_COLS, GEMM_ROWS};
 use crate::model::{Linear, Norm};
-
-/// Rows multiplied together. A batch of an image has thousands, which
-/// would not stay in a cache.
-const CHUNK: usize = 64;
 
 /// Queries that a unit of attention scores together: whole groups of the
 /// rows that the matrix multiply's step takes at once.
@@ -33,7 +30,8 @@ const QUERIES: usize = 8 * GEMM_ROWS;
 const NETWORK_ROWS: usize = 1152;
 
 /// Rows from which a matrix of floats takes the matrix multiply of
-/// `gemm.rs`. Fewer meet it row by row in the engine.
+/// `gemm.rs`. Fewer meet it row by row in the engine, which keeps them as
+/// floats for such a matrix.
 const GEMM_FROM: usize = 16;
 
 /// The activation of the networks of the blocks.
@@ -139,10 +137,6 @@ pub(crate) struct Vit {
     /// Whether each head's values are RMS-normalized, without gains, before
     /// attention (Gemma 4).
     pub value_norm: bool,
-    /// Whether the rows meet Q8_0 maps as floats rather than rounded to 8
-    /// bits ([`multiply_floats`]): slower, for encoders that lose too much
-    /// otherwise (DeepSeek-OCR's CLIP).
-    pub float_rows: bool,
 }
 
 /// What a forward pass is given besides the rows.
@@ -335,7 +329,6 @@ impl Vit {
             rms: false,
             score_scale: None,
             value_norm: false,
-            float_rows: false,
         })
     }
 
@@ -385,7 +378,7 @@ impl Vit {
             let extras = &block.extras;
             self.norm(projector, x, &block.norm1, &mut h);
             if [Q, K, V].iter().all(|&at| extras.clamps[at].is_none()) {
-                self.product(
+                multiply(
                     projector,
                     &h,
                     d,
@@ -398,7 +391,7 @@ impl Vit {
                     (&block.v, V, &mut v),
                 ];
                 for (map, at, out) in maps {
-                    self.clamped(projector, &h, d, map, extras.clamps[at], out);
+                    clamped(projector, &h, d, map, extras.clamps[at], out);
                 }
             }
             for (rows, norm) in [(&mut q, &extras.q_norm), (&mut k, &extras.k_norm)] {
@@ -449,7 +442,7 @@ impl Vit {
                 pass.bias,
                 &mut attended,
             );
-            self.clamped(
+            clamped(
                 projector,
                 &attended,
                 inner,
@@ -529,7 +522,7 @@ impl Vit {
             let (active, by): (&mut [f32], &[f32]) = match &block.gate {
                 Some(gate_map) if clamps[UP].is_none() && clamps[GATE].is_none() => {
                     let gate = &mut gate[..count * n_ff];
-                    self.product(
+                    multiply(
                         projector,
                         chunk,
                         d,
@@ -539,12 +532,12 @@ impl Vit {
                 }
                 Some(gate_map) => {
                     let gate = &mut gate[..count * n_ff];
-                    self.clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
-                    self.clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
+                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
                     (gate, up)
                 }
                 None => {
-                    self.clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
                     (up, &ones)
                 }
             };
@@ -579,51 +572,38 @@ impl Vit {
                 Some(_) => &gate[..count * n_ff],
                 None => &up[..count * n_ff],
             };
-            self.clamped(projector, out, n_ff, &block.down, clamps[DOWN], chunk);
-        }
-    }
-
-    /// The product of the rows of `x` with each map of `targets`, as floats
-    /// where [`float_rows`](Self::float_rows) is set.
-    fn product(
-        &self,
-        projector: &Projector,
-        x: &[f32],
-        cols: usize,
-        targets: &mut [(&Linear, &mut [f32])],
-    ) {
-        match self.float_rows {
-            true => multiply_floats(projector, x, cols, targets),
-            false => multiply(projector, x, cols, targets),
-        }
-    }
-
-    /// The product of the rows of `x` with `map`, clamped where the map has
-    /// limits.
-    fn clamped(
-        &self,
-        projector: &Projector,
-        x: &[f32],
-        cols: usize,
-        map: &Linear,
-        clamp: Option<Clamp>,
-        out: &mut [f32],
-    ) {
-        match clamp {
-            None => self.product(projector, x, cols, &mut [(map, out)]),
-            Some(clamp) => {
-                let input = clamp.input(x);
-                self.product(projector, &input, cols, &mut [(map, &mut *out)]);
-                clamp.output(out);
-            }
+            clamped(projector, out, n_ff, &block.down, clamps[DOWN], chunk);
         }
     }
 }
 
-/// Multiplies the rows of `x`, `cols` wide, by each map of `targets`.
-/// Matrices of floats take a matrix multiply of their own (`gemm.rs`) once
-/// there are a few rows. The engine multiplies the others, in chunks of
-/// [`CHUNK`] rows.
+/// The product of the rows of `x` with `map`, clamped where the map has
+/// limits.
+fn clamped(
+    projector: &Projector,
+    x: &[f32],
+    cols: usize,
+    map: &Linear,
+    clamp: Option<Clamp>,
+    out: &mut [f32],
+) {
+    match clamp {
+        None => multiply(projector, x, cols, &mut [(map, out)]),
+        Some(clamp) => {
+            let input = clamp.input(x);
+            multiply(projector, &input, cols, &mut [(map, &mut *out)]);
+            clamp.output(out);
+        }
+    }
+}
+
+/// Multiplies the rows of `x`, `cols` wide, by each map of `targets`, with
+/// the matrix multiply of `gemm.rs`. It turns quantized weights into floats
+/// as it packs them, so the rows meet every map as floats. The engine's
+/// multiply would round the rows to 8 bits for quantized weights, as
+/// llama.cpp does, which leaves rows of most encoders far from what floats
+/// give ([`Projector::multiply_in`]). A few rows of a matrix of floats go
+/// to the engine, which keeps them as floats and needs no packing.
 pub(crate) fn multiply(
     projector: &Projector,
     x: &[f32],
@@ -631,49 +611,11 @@ pub(crate) fn multiply(
     targets: &mut [(&Linear, &mut [f32])],
 ) {
     let n = x.len() / cols;
-    let map = projector.gguf().mapping();
-    if n >= GEMM_FROM
-        && targets
-            .iter()
-            .all(|(linear, _)| gemm::takes(linear.matrix.ty))
-    {
-        for (linear, out) in targets.iter_mut() {
-            gemm::multiply(projector, map, x, cols, linear, out);
-        }
-        return;
-    }
-    for start in (0..n).step_by(CHUNK) {
-        let end = (start + CHUNK).min(n);
-        let mut parts: Vec<(&Linear, &mut [f32])> = targets
-            .iter_mut()
-            .map(|(linear, out)| {
-                let rows = linear.rows;
-                (*linear, &mut out[start * rows..end * rows])
-            })
-            .collect();
-        projector.multiply(&x[start * cols..end * cols], cols, &mut parts);
-    }
-}
-
-/// [`multiply`] with the rows of `x` kept as floats for Q8_0 maps too, where
-/// the engine would round them to 8 bits, for encoders that lose too much
-/// that way. DeepSeek-OCR's SAM, whose rows meet twelve blocks of such
-/// maps, ends 0.996 from what its own code computes in double precision with
-/// rounded rows, a few rows of an image under 0.7, and 1.000000 with rows
-/// of floats. The engine's multiply of rounded rows is faster: InternVL3's
-/// tiles take 1.7 times as long with rows of floats.
-pub(crate) fn multiply_floats(
-    projector: &Projector,
-    x: &[f32],
-    cols: usize,
-    targets: &mut [(&Linear, &mut [f32])],
-) {
-    let n = x.len() / cols;
-    let readable = targets
+    let floats = targets
         .iter()
-        .all(|(linear, _)| gemm::reads(linear.matrix.ty));
-    if n < GEMM_FROM || !readable {
-        return multiply(projector, x, cols, targets);
+        .all(|(linear, _)| gemm::takes(linear.matrix.ty));
+    if n < GEMM_FROM && floats {
+        return projector.multiply(x, cols, targets);
     }
     let map = projector.gguf().mapping();
     for (linear, out) in targets.iter_mut() {

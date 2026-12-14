@@ -139,7 +139,9 @@ photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
 `/image photo.jpg` shows one with the next message. `smallm serve` sees the
 images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
 `images`. Images on the web are not fetched. Images and sounds are read on
-the CPU, and the model with them unless `--device` names a GPU. A server
+the CPU, and the model with them unless `--device` names a GPU. Encoders keep
+their rows as floats against quantized weights, where llama.cpp rounds them
+to 8 bits and loses some rows of most encoders that way. A server
 that only finds a model's encoders, without `--mmproj`, keeps the model on
 its GPU and leaves them unused there.
 

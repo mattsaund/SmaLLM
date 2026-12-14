@@ -37,11 +37,11 @@
 //! rounded to even. DeepSeek's code computes in bfloat16, and this in single
 //! precision.
 //!
-//! The rows meet the Q8_0 maps as floats ([`vit::multiply_floats`]), where
-//! the other encoders round them to 8 bits first, as llama.cpp does. SAM's
-//! rows lose too much that way: a few of a photo's end under 0.7 from what
+//! The rows meet the Q8_0 maps as floats, as every encoder's do
+//! ([`vit::multiply`]). Rounded to 8 bits first, as llama.cpp rounds them,
+//! SAM's rows lose too much: a few of a photo's end under 0.7 from what
 //! DeepSeek's code computes in double precision. As floats they match it to
-//! 1.000000, for 40 percent more time.
+//! 1.000000.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -279,7 +279,7 @@ impl Sam {
             vec![0.0f32; count * d],
             vec![0.0f32; count * d],
         );
-        vit::multiply_floats(
+        vit::multiply(
             projector,
             &rows,
             d,
@@ -327,7 +327,7 @@ impl Sam {
             false => unpartition(&attended, grid, side, d),
         };
         let mut out = vec![0.0f32; x.len()];
-        vit::multiply_floats(projector, &attended, d, &mut [(&block.out, &mut out)]);
+        vit::multiply(projector, &attended, d, &mut [(&block.out, &mut out)]);
         vit::add(x, &out);
         drop((attended, out));
         // The network, a few rows at a time.
@@ -343,9 +343,9 @@ impl Sam {
             let normed = &mut normed[..count * d];
             let (middle, out) = (&mut middle[..count * n_ff], &mut out[..count * d]);
             vit::layer_norm_rows(projector, chunk, &block.norm2, SAM_EPS, normed);
-            vit::multiply_floats(projector, normed, d, &mut [(&block.up, &mut *middle)]);
+            vit::multiply(projector, normed, d, &mut [(&block.up, &mut *middle)]);
             gelu(projector, middle, n_ff);
-            vit::multiply_floats(projector, middle, n_ff, &mut [(&block.down, &mut *out)]);
+            vit::multiply(projector, middle, n_ff, &mut [(&block.down, &mut *out)]);
             vit::add(chunk, out);
         }
     }
@@ -521,7 +521,6 @@ impl DeepseekOcr {
                     Activation::Silu,
                 )?;
                 vit.rms = true;
-                vit.float_rows = true;
                 if vit.head_dim % 2 != 0 {
                     return Err(Error::format("a head is not whole pairs"));
                 }
@@ -538,7 +537,7 @@ impl DeepseekOcr {
             }
             _ => {
                 // CLIP's norms take 1e-5, though the file gives SAM's 1e-6.
-                let mut vit = Vit::bind(
+                let vit = Vit::bind(
                     projector,
                     settings.layers,
                     width,
@@ -547,7 +546,6 @@ impl DeepseekOcr {
                     CLIP_EPS,
                     Activation::GeluQuick,
                 )?;
-                vit.float_rows = true;
                 let count = file
                     .tensor("v.position_embd.weight")
                     .map(|tensor| tensor.n_elements() / width)
@@ -744,7 +742,7 @@ impl DeepseekOcr {
         let cols = self.projection.matrix.cols;
         let count = joined.len() / cols;
         let mut rows = vec![0.0f32; count * self.projection.rows];
-        vit::multiply_floats(
+        vit::multiply(
             projector,
             &joined,
             cols,

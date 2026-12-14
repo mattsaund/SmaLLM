@@ -46,9 +46,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] DeepSeek-OCR's: SAM's ViT-B with windows and relative positions, whose places stand in for the patches of a
       CLIP ViT-L, on tiles of 640 and the whole image. Its rows match DeepSeek's own code in double precision to
       1.000000 on PNG images, where llama.cpp's come to 0.989 on the whole image and scramble the tiles' positions.
-      Rows meet its Q8_0 maps as floats: rounded to 8 bits, as llama.cpp and every other encoder here round them,
-      a few rows of SAM's fall under 0.7 (0.62 in one photo). That costs 40 percent of its time, and it still
-      encodes 1.3 times as fast as llama.cpp.
+      Rows meet its Q8_0 maps as floats: rounded to 8 bits, as llama.cpp rounds them, a few rows of SAM's fall
+      under 0.7 (0.62 in one photo). That costs 40 percent of its time, and it still encodes 1.3 times as fast as
+      llama.cpp.
 - [x] DeepSeek-OCR 2's: the same SAM with tiles of 768, and a Qwen2 whose learned queries read its places through a
       mask of their own. Its rows match DeepSeek's code to 1.000000, llama.cpp's to 0.998 (one row of a tiled image
       at 0.89), and it encodes 1.06 to 1.09 times as fast. Its Qwen2 with rows rounded to 8 bits would take 10
@@ -58,9 +58,14 @@ The leads in speed, memory and size have to hold. These come first:
       Tencent's code resizes images with a bicubic filter and has exact GELUs, where llama.cpp uses Lanczos and
       tanh. Its rows match Tencent's code to 1.000000 with float rows (0.9992 rounded to 8 bits), llama.cpp's to
       0.996 (a photo's worst row 0.84), and it encodes 1.2 times as fast.
-- [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's and HunyuanOCR's meet theirs: so far where 8-bit
-      rows leave some row under about 0.95 of exact (0.62 and 0.92 there, 0.71 for Mage-VL, 0.98 for MiniCPM-V 4.6). InternVL3's tiles take 1.7 times as
-      long that way and Gemma 4's 1.3 times, so it would need to buy them more than it costs.
+- [x] Rows as floats for every encoder (decided 2026-12-14). Of 51 encoders tried in Q8_0 (27 files of their own
+      and Q8_0 copies of 24 more), 31 had a row of a photo or a sound under 0.95 of the float row with 8-bit rows,
+      as llama.cpp rounds them: LLaVA 1.5's at -0.02, Pixtral's at -0.04, Llama 4's at 0.08. Floats only for the
+      rows with outliers did not do (Pixtral stayed at 0.96 with 85 percent of its rows in floats), nor floats
+      for only some kinds of maps. Floats take 1.4 to 3.3 times as long as 8-bit rows on x86, about 2 for images.
+- [ ] On ARM, try a second 8-bit pass over what rounding leaves out, in place of floats. It came within 0.9998 of
+      floats on x86 but took longer there. 8-bit dot products are four times the float rate on a Cortex-A76.
+- [ ] Measure the encoders again on the Orange Pi with float rows.
 - [x] MiniCPM-V 4.6's: SigLIP with a merger of 2 by 2 patches inside it, after the block the file names, and
       MiniCPM-OCR's merger after it. Its rows agree with llama.cpp's to 0.999999 on the same weights in floats, and
       it encodes 1.16 to 1.2 times as fast. Rounded to 8 bits its rows end 0.9994 from exact, none under 0.98.
