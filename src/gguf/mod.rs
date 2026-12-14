@@ -647,6 +647,19 @@ impl Gguf {
         &self.tensors
     }
 
+    /// Makes the tensor named `name` findable as `alias` as well, for files
+    /// that name some tensors their own way. A tensor that already has the
+    /// name `alias` keeps it. Returns whether `name` was there.
+    pub fn alias(&mut self, name: &str, alias: String) -> bool {
+        match self.tensor_index.get(name) {
+            Some(&index) => {
+                self.tensor_index.entry(alias).or_insert(index);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Looks up a tensor by name.
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensor_index

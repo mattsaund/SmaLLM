@@ -3,6 +3,21 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.0 - unreleased
+
+- **GPT-J.** llama.cpp names the architecture but has no graph for it, so
+  SmaLLM's follows Hugging Face's: attention and the network side by side
+  behind one LayerNorm, the first 64 dimensions of each head rotated in
+  pairs. Its logits match transformers' own GPT-J on a small random model to
+  a ten-thousandth, and the one GPT-J file in GGUF, AI BunCho's Japanese
+  novel model of 6B, writes the same text on the CPU and on GPUs (94 tokens a
+  second on an RTX 5060 Ti). Files made for a fork of llama.cpp in 2023 name
+  some tensors as Hugging Face does, and are read as they are. GPT-J adds no
+  token at the start of a text unless its file says to, as it was trained.
+  That is 182 of the 183 architectures that llama.cpp b12870 names.
+- `tools/reference/hf.py` compares SmaLLM with transformers on the
+  architectures that llama.cpp cannot run.
+
 ## 0.7.8 - 2026-12-09
 
 - **Speech.** `smallm speak model.gguf "Hello there."` says a text with

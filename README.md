@@ -151,13 +151,14 @@ line wins over the file.
 
 ## What it runs
 
-**Models.** 181 of the 183 architectures that llama.cpp b12870 names:
+**Models.** 182 of the 183 architectures that llama.cpp b12870 names, and
+GPT-J, which it names but cannot run:
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
   OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
   Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
-  Falcon, GPT-NeoX (Pythia), GPT-2, BLOOM, MPT, T5, BitNet and more.
+  Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
   GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
   MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX, MiMo V2, Hunyuan V4,

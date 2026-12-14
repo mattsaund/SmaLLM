@@ -12,6 +12,7 @@ side of that comparison.
 | `stbi.c` | Decodes images with llama.cpp's `stb_image`, for `tests/golden/images`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
+| `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
 
@@ -160,6 +161,15 @@ python3 tools/reference/tiny.py tiny --ref ./ref glm4 falcon
 The weights are 32-bit floats, so the engines should agree to about four
 digits. The last column is llama.cpp against SmaLLM in exact float math with
 a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
+
+llama.cpp names GPT-J but cannot run it. `hf.py` writes the same kind of
+random model and compares SmaLLM with Hugging Face's transformers on it.
+Unlike the rest of this folder it needs packages, in a venv of their own:
+
+```sh
+python3 -m venv venv && venv/bin/pip install torch transformers
+venv/bin/python tools/reference/hf.py hf
+```
 
 ## Compare accuracy
 

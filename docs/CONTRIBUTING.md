@@ -345,6 +345,8 @@ SmaLLM/
 │       ├── jinja.py         renders chat templates with Python's jinja2
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on
+│       ├── hf.py            the same against transformers, for what llama.cpp
+│       │                    cannot run (GPT-J)
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs

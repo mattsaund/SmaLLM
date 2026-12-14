@@ -79,6 +79,7 @@ fn models() -> Vec<(String, Tiny)> {
         "cohere2",
         "stablelm",
         "gptneox",
+        "gptj",
         "gpt2",
         "starcoder2",
         "nemotron",

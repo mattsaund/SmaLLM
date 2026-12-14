@@ -23,6 +23,7 @@ use crate::gguf::Gguf;
 use super::embed::Pooling;
 
 use arch::Settings;
+pub(crate) use arch::own_names;
 pub use arch::{ARCHITECTURES, MAX_RUNS};
 pub use blocks::{BlockRows, Candidates, Compress, POOL_FLOATS, RowSlot};
 pub use draft::{Draft, DraftKind};

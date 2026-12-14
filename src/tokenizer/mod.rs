@@ -273,7 +273,11 @@ impl Tokenizer {
         let mut eot = read_id("tokenizer.ggml.eot_token_id", None);
         let eom = read_id("tokenizer.ggml.eom_token_id", None);
 
-        let default_add_bos = matches!(kind, Kind::SentencePiece | Kind::WordPiece) || pre.add_bos;
+        // GPT-J was trained without one, also where its vocabulary has one
+        // (the Japanese novel model's AlbertTokenizer leaves out [CLS]).
+        let gptj = file.get_str("general.architecture") == Some("gptj");
+        let default_add_bos =
+            (matches!(kind, Kind::SentencePiece | Kind::WordPiece) || pre.add_bos) && !gptj;
         // Gemma 4 files can say not to add BOS, but the model needs it, so
         // llama.cpp adds it anyway.
         let add_bos = (file

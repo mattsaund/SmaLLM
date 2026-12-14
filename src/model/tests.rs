@@ -20,7 +20,7 @@ use crate::tensor::TensorType;
 use crate::testing::{MIXTURES, Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 81] = [
+const ARCHS: [&str; 82] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -54,6 +54,7 @@ const ARCHS: [&str; 81] = [
     "cohere2",
     "stablelm",
     "gptneox",
+    "gptj",
     "gpt2",
     "starcoder2",
     "nemotron",
@@ -3321,7 +3322,7 @@ fn broken_models_fail_to_load() {
 
     // An architecture this engine does not run.
     let mut spec = TinyModel::new("llama", TensorType::F32);
-    spec.arch = "gptj";
+    spec.arch = "nope";
     assert!(matches!(
         Model::from_bytes(spec.build()),
         Err(Error::Unsupported(_))

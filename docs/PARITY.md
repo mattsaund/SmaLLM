@@ -287,8 +287,8 @@ seconds (llama.cpp 1.3 and 2.3).
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 181 of llama.cpp's 183 names. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, SmolVLM and Qwen-VL without their encoders | 183 names, including vision, audio and TTS | Most popular families |
-| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, `clip` and `gptj` (llama.cpp has no text graph for these two) | Has them, except those two | Has some |
+| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. Speech models other than OuteTTS without their audio side, and image models other than Gemma 3, SmolVLM and Qwen-VL without their encoders | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
+| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, and the encoders of `clip` files but those of the families above | Has them, but GPT-J | Has some |
 | Image input | Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, PNG and JPEG, on the CPU. Encoding an image: 1.6 to 1.7 times as fast as llama.cpp's CPU build with SmolVLM's and Qwen's encoders, 1.15 times with Gemma 3's in 16-bit floats | Those, and LFM2-VL, Pixtral, InternVL, MiniCPM-V, Gemma 4, LLaVA and others, on GPUs too | For some models |
 | Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio and Qwen2.5-Omni. Encoding a sound: 1.4 times as fast as llama.cpp's CPU build with Voxtral's and Ultravox's encoders | Those, and the encoders of Gemma 4, Qwen3-ASR, Granite Speech, LFM and others | For some models |
 | Text to speech | OuteTTS 0.2 and 0.3, through the WavTokenizer vocoder | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
@@ -353,7 +353,7 @@ mixtures.
 
 **At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
 1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on
-one, and on 13 of 13 on ARM). Architectures (181 of 183 names), every common
+one, and on 13 of 13 on ARM). Architectures (182 of 183 names), every common
 weight format, tokenizers, chat templates, tools, grammars and JSON schemas,
 samplers, speculative decoding, LoRA and control vectors, the OpenAI, Anthropic
 and Ollama APIs, requests at the same time, several models in one server,

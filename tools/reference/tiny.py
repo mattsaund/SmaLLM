@@ -3144,4 +3144,5 @@ def main():
         sys.exit("%d of %d differ: %s" % (len(failed), len(runs), ", ".join(failed)))
 
 
-main()
+if __name__ == "__main__":
+    main()

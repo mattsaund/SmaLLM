@@ -98,12 +98,15 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 - [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
       residual streams.
-- [ ] `clip` and `gptj`, the two of llama.cpp's 183 names it has no text graph for.
+- [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
+      transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
+- [ ] `clip`: llama.cpp's encoders of images and sounds. 0.8.0 takes the twelve families most used, the rest the
+      releases after it (see "Planned next").
 
 ## Done
 
 - [x] GGUF loading by memory map, with every read bounds-checked
-- [x] 181 of llama.cpp's 183 architectures: mixtures of experts, hybrids, the state-space and RWKV families, sparse
+- [x] 182 of llama.cpp's 183 architectures, and GPT-J, which it names but cannot run: mixtures of experts, hybrids, the state-space and RWKV families, sparse
       attention, hyper-connections, diffusion, decision, draft and speech models
 - [x] GPUs: Vulkan and Metal, several at once, and models split between GPUs and the CPU, without a dependency
 - [x] The numbers of llama.cpp's Vulkan, CUDA and Metal builds and of Ollama, on the same GPUs, in PARITY.md

@@ -439,17 +439,24 @@ impl TinyModel {
             index_top: 0,
             gpt_oss: arch == "gpt-oss",
             pre_norms: !matches!(arch, "olmo2" | "exaone4"),
-            ffn_norm: !matches!(arch, "phi2" | "command-r" | "cohere2" | "plamo"),
+            ffn_norm: !matches!(arch, "phi2" | "gptj" | "command-r" | "cohere2" | "plamo"),
             gains: arch != "olmo",
             norm_bias: matches!(
                 arch,
-                "phi2" | "gptneox" | "gpt2" | "nemotron" | "starcoder2" | "stablelm"
+                "phi2" | "gptj" | "gptneox" | "gpt2" | "nemotron" | "starcoder2" | "stablelm"
             ),
             ungated: matches!(
                 arch,
-                "phi2" | "gptneox" | "gpt2" | "nemotron" | "starcoder2" | "arcee" | "apertus"
+                "phi2"
+                    | "gptj"
+                    | "gptneox"
+                    | "gpt2"
+                    | "nemotron"
+                    | "starcoder2"
+                    | "arcee"
+                    | "apertus"
             ),
-            out_bias: matches!(arch, "phi2" | "gptneox" | "gpt2" | "starcoder2"),
+            out_bias: matches!(arch, "phi2" | "gptj" | "gptneox" | "gpt2" | "starcoder2"),
             positions: arch == "gpt2",
             clamp: if arch == "olmo" { 0.4 } else { 0.0 },
             temperature: if arch == "mistral3" { 0.3 } else { 0.0 },
@@ -597,7 +604,7 @@ impl TinyModel {
             // with `up`.
             "phi3" => model.fused = true,
             // These rotate part of each head.
-            "phi2" | "gptneox" | "stablelm" | "nemotron" | "glm4" => {
+            "phi2" | "gptj" | "gptneox" | "stablelm" | "nemotron" | "glm4" => {
                 model.rope_dims = model.head_dim() / 2;
             }
             // Three of four layers are windowed. In Cohere 2 only those
@@ -1570,7 +1577,7 @@ impl TinyModel {
         if self.norm_bias {
             vector(&mut builder, "output_norm.bias", d, -0.2, 0.2);
         }
-        if arch == "phi2" {
+        if matches!(arch, "phi2" | "gptj") {
             vector(&mut builder, "output.bias", self.n_vocab, -0.2, 0.2);
         }
         if self.rope_factors {
@@ -1633,7 +1640,10 @@ impl TinyModel {
             }
             if self.out_bias {
                 let n_ff = self.layer_n_ff(layer);
-                vector(&mut builder, &name("attn_output.bias"), d, -0.2, 0.2);
+                // GPT-J's attention has no biases, its network has.
+                if arch != "gptj" {
+                    vector(&mut builder, &name("attn_output.bias"), d, -0.2, 0.2);
+                }
                 vector(&mut builder, &name("ffn_up.bias"), n_ff, -0.2, 0.2);
                 vector(&mut builder, &name("ffn_down.bias"), d, -0.2, 0.2);
             }

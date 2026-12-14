@@ -152,7 +152,8 @@ impl Model {
     }
 
     /// Builds a model from a parsed file.
-    pub fn from_gguf(file: Gguf) -> Result<Model> {
+    pub fn from_gguf(mut file: Gguf) -> Result<Model> {
+        config::own_names(&mut file);
         if Vocoder::is_in(&file) {
             return Err(Error::invalid(
                 "this is a vocoder, which makes spectrogram frames of codes. A Vocoder runs it, \
