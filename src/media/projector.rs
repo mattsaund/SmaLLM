@@ -341,6 +341,7 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "llama4") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "kimivl") => ("<|media_start|>", "<|media_end|>"),
         (Kind::Image, "kimik25" | "kimik31") => ("<|media_begin|>", "<|media_end|>"),
+        (Kind::Image, "exaone4_5") => ("<vision>", "</vision>"),
         (Kind::Image, "granite4_vision") => ("", "\n"),
         (Kind::Image, "glm4v") => ("<|begin_of_image|>", "<|end_of_image|>"),
         (Kind::Sound, "qwen2a" | "qwen2.5o") => ("<|audio_bos|>", "<|audio_eos|>"),

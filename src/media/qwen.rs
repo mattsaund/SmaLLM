@@ -1,5 +1,5 @@
 //! The encoders of the Qwen VL models: Qwen2-VL, Qwen2.5-VL and Qwen3-VL,
-//! and GLM-4V's, built the same way.
+//! and GLM-4V's and EXAONE 4.5's, built the same way.
 //!
 //! An image keeps its shape: it is resized to whole squares of two by two
 //! patches, between a least and a most number of them (`smart_resize`).
@@ -15,6 +15,8 @@
 //!   the rows of three blocks on to the language model beside the merger's
 //!   (deepstack): each row of the image is four rows of the model's width
 //!   side by side, which the first blocks of the model add in.
+//! - **EXAONE 4.5** is Qwen2.5-VL's encoder with fewer heads of keys and
+//!   values than of queries (8 of 32).
 //! - **GLM-4V** (`glm4v`, GLM-4.1V to GLM-4.6V) pads the image to keep its
 //!   shape, normalizes the patches with an RMS norm before its learned
 //!   positions, which are resized with a bicubic filter, and has RMS norms
@@ -203,10 +205,10 @@ impl Qwen {
         // Qwen2.5-VL, and Qwen2.5-Omni's encoder of images, attend in
         // windows and normalize with RMS norms. The others see the whole
         // image and use LayerNorm.
-        let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o");
+        let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o" | "exaone4_5");
         let glm = kind == "glm4v";
         vit.rms = windowed || glm;
-        if (width / settings.heads) % 4 != 0 {
+        if vit.head_dim % 4 != 0 {
             return Err(Error::format("the encoder's heads do not split into four"));
         }
         let (patches, patch_map) = patch_kernels(projector, width, common.patch_size)?;
@@ -352,7 +354,7 @@ impl Qwen {
                 );
             }
         }
-        let rope = rope_angles(&patches, d / self.vit.heads);
+        let rope = rope_angles(&patches, self.vit.head_dim);
         // Rows of each window together, four to a merged row.
         let mut ranges = Vec::with_capacity(windows.len());
         let mut at = 0;

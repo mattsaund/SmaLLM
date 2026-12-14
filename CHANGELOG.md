@@ -59,6 +59,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **EXAONE 4.5 sees.** Its encoder is Qwen2.5-VL's with 8 heads of keys and
+  values for 32 of queries. Its rows agree with llama.cpp's to 1.000000, and
+  SmaLLM makes them in 5.0 and 16.6 seconds where llama.cpp takes 7.7 and
+  25.9 on eight cores.
 - **Kimi K3.1 sees.** Its encoder is Kimi K2.5's with RMS norms, heads of
   128 on rows of 1,024, its positions resized with ggml's plain bilinear
   filter, and a projector with an RMS norm after it, with the image's size
