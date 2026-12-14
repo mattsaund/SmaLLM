@@ -949,7 +949,9 @@ An image reaches a model the way llama.cpp's `mtmd` takes it there:
    resizes its learned positions to the image, merges squares of 2 by 2
    patches side by side, and normalizes and projects them through a GELU
    network. Gemma 4 averages squares of 3 by 3 patches, scales and
-   normalizes them, and projects them (`media/gemma4.rs`).
+   normalizes them, and projects them (`media/gemma4.rs`). InternVL reads
+   tiles of 448 pixels, the grid that keeps most of the image, then the whole
+   image, and merges squares of 2 by 2 patches (`media/internvl.rs`).
 
 Matrices of floats meet the thousands of patches of an image as a matrix
 multiply that keeps its sums in registers (`media/gemm.rs`): a panel of 16

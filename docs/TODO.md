@@ -21,8 +21,9 @@ The leads in speed, memory and size have to hold. These come first:
       files misstate the width of the encoder's networks.
 - [x] Gemma 4's encoder of images: positions by column and line, blocks with norms around attention and the network,
       clamped maps, and squares of 3 by 3 patches pooled.
+- [x] InternVL's encoder: InternViT on the tiles of the grid that keeps most of the image, and on the whole image.
 - [ ] The other encoders of images that llama.cpp has: Llama 4's, Pixtral's,
-      InternVL's, MiniCPM-V's, Inkling 2's and the rest.
+      MiniCPM-V's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.

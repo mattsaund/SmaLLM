@@ -34,6 +34,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   encoders share has these parts for any file that has them, as llama.cpp's
   `build_vit` does: norms of queries and keys, norms after attention and the
   network, layer scales, and clamps.
+- **InternVL sees.** An image larger than a tile of 448 pixels is fitted into
+  the grid of one to twelve tiles that keeps most of it, as llama.cpp picks
+  it, and the tiles and the whole image are read by InternViT, whose blocks
+  have layer scales. The logits after a prompt with an image agree with
+  llama.cpp's to 0.999, the same top token.
 - `smallm info` describes a file of encoders, an `mmproj` file: each kind by
   its projector and shape, and whether SmaLLM reads it. `smallm run` says
   what such a file is for where a model was expected.

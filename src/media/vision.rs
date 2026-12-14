@@ -20,11 +20,14 @@
 //!   `lfm2.rs`.
 //! - **Gemma 4**: its own blocks, with positions by column and line, pooled
 //!   in squares of 3 by 3, in `gemma4.rs`.
+//! - **InternVL**: InternViT on tiles of 448 pixels and the whole image, in
+//!   `internvl.rs`.
 
 use std::sync::Arc;
 
 use super::gemm;
 use super::gemma4::Gemma4;
+use super::internvl::InternVl;
 use super::lfm2::Lfm2;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
@@ -44,6 +47,7 @@ pub(crate) enum Vision {
     Qwen(Qwen),
     Lfm2(Lfm2),
     Gemma4(Gemma4),
+    InternVl(InternVl),
 }
 
 impl Vision {
@@ -61,6 +65,7 @@ impl Vision {
             }
             "lfm2" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
+            "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
             other => Err(Error::unsupported(format!(
                 "images through the projector {other}"
             ))),
@@ -75,6 +80,7 @@ impl Vision {
             Vision::Qwen(qwen) => qwen.output(),
             Vision::Lfm2(lfm2) => lfm2.width(),
             Vision::Gemma4(gemma) => gemma.width(),
+            Vision::InternVl(internvl) => internvl.width(),
         }
     }
 
@@ -91,6 +97,7 @@ impl Vision {
             Vision::Qwen(qwen) => pieces.push(Piece::Media(qwen.encode(projector, image)?)),
             Vision::Lfm2(lfm2) => pieces.extend(lfm2.encode(projector, image)?),
             Vision::Gemma4(gemma) => pieces.push(Piece::Media(gemma.encode(projector, image)?)),
+            Vision::InternVl(internvl) => pieces.extend(internvl.encode(projector, image)?),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));

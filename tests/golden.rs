@@ -541,6 +541,11 @@ fn gemma_4_e2b_sees() {
     check_seeing("gemma-4-E2B-it");
 }
 
+#[test]
+fn internvl3_1b_sees() {
+    check_seeing("InternVL3-1B-Instruct");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);
@@ -587,12 +592,17 @@ fn check_media(kind: &str, name: &str) {
     let prompt = prompt.replace("<__media__>", attachment.marker());
     let prompt = smallm::generate::text_prompt(model.tokenizer(), &prompt, &[attachment]);
 
-    // The pieces of the prompt: runs of text, and the rows of media.
+    // The pieces of the prompt: runs of text, and the rows of each piece of
+    // media, which may follow each other (InternVL's tiles).
+    let starts: Vec<usize> = prompt.media().iter().map(|placed| placed.start).collect();
     let mut pieces: Vec<String> = Vec::new();
-    for &token in prompt.tokens() {
+    for (place, &token) in prompt.tokens().iter().enumerate() {
         let media = is_media(token);
         let last = pieces.last_mut();
-        match last.filter(|piece| piece.starts_with("media") == media) {
+        let joins = |piece: &&mut String| {
+            piece.starts_with("media") == media && !(media && starts.contains(&place))
+        };
+        match last.filter(joins) {
             Some(piece) if media => {
                 let rows: usize = piece["media ".len()..].parse().unwrap();
                 *piece = format!("media {}", rows + 1);
