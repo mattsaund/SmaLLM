@@ -1,6 +1,6 @@
 //! The encoders that llama.cpp's LLaVA graph runs (`mlp`, `mlp_norm`,
-//! `ldpv2`): LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, moondream2, MobileVLM V2,
-//! Granite Vision and others built the same way.
+//! `ldpv2`, `adapter`): LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, moondream2,
+//! MobileVLM V2, Granite Vision, GLM-Edge and others built the same way.
 //!
 //! The image is padded to a square with LLaVA's gray and resized to the
 //! encoder's size. Files that list resolutions (LLaVA 1.6, Granite Vision)
@@ -19,7 +19,9 @@
 //! The projector maps each row into the language model's embeddings: a GELU
 //! network (LLaVA), the same with layer norms (Yi-VL), or MobileVLM V2's,
 //! which then averages squares of 2 by 2 rows and adds a depthwise
-//! convolution of 3 by 3 of them.
+//! convolution of 3 by 3 of them. GLM-Edge's runs every block, pads with
+//! black, merges squares of 2 by 2 rows with a convolution and maps them
+//! through a SwiGLU network, between two embeddings of its own.
 
 use std::sync::Arc;
 
@@ -54,6 +56,19 @@ enum Projection {
         kernels: Vec<f32>,
         bias: Vec<f32>,
     },
+    /// GLM-Edge's adapter: a convolution of 2 by 2 and stride 2, a map, a
+    /// layer norm, GELU and a SwiGLU network, with the embeddings that open
+    /// and close the image around the rows.
+    GlmEdge {
+        conv: Linear,
+        linear: Linear,
+        norm: Norm,
+        up: Linear,
+        gate: Linear,
+        down: Linear,
+        open: Vec<f32>,
+        close: Vec<f32>,
+    },
 }
 
 /// An encoder of the LLaVA graph.
@@ -75,6 +90,8 @@ pub(crate) struct Llava {
     /// The sizes an image larger than the encoder's is fitted to, where the
     /// file lists them.
     resolutions: Vec<(usize, usize)>,
+    /// The color a square is padded with.
+    pad: [u8; 3],
 }
 
 impl Llava {
@@ -95,8 +112,11 @@ impl Llava {
         };
         layers.sort_unstable();
         layers.dedup();
-        // The blocks that run: all but the last, or up to the deepest layer.
-        let depth = layers.last().copied().unwrap_or(settings.layers - 1);
+        // The blocks that run: all but the last, or up to the deepest layer,
+        // or all of them for GLM-Edge.
+        let glm = settings.projector == "adapter";
+        let all_but_last = settings.layers - usize::from(!glm);
+        let depth = layers.last().copied().unwrap_or(all_but_last);
         if depth == 0 {
             return Err(Error::format("the encoder runs no blocks"));
         }
@@ -157,6 +177,29 @@ impl Llava {
                     bias: projector.vector("mm.model.peg.0.bias", output)?,
                 }
             }
+            "adapter" => {
+                let output = hidden_of("adapter.conv.weight")
+                    .ok()
+                    .and_then(|_| file.tensor("adapter.conv.bias"))
+                    .map(|tensor| tensor.n_elements())
+                    .ok_or_else(|| Error::format("missing tensor: adapter.conv.bias"))?;
+                let mut conv = vit::matrix_of(projector, "adapter.conv.weight", output)?;
+                if conv.matrix.cols != width * 4 {
+                    return Err(Error::format("GLM-Edge's convolution is not 2 by 2"));
+                }
+                conv.bias = Some(projector.vector("adapter.conv.bias", output)?);
+                let hidden = hidden_of("adapter.linear.dense_h_to_4h.weight")?;
+                Projection::GlmEdge {
+                    conv,
+                    linear: projector.linear("adapter.linear.linear", output, output)?,
+                    norm: projector.norm("adapter.linear.norm1", output)?,
+                    up: projector.linear("adapter.linear.dense_h_to_4h", hidden, output)?,
+                    gate: projector.linear("adapter.linear.gate", hidden, output)?,
+                    down: projector.linear("adapter.linear.dense_4h_to_h", output, hidden)?,
+                    open: projector.vector("adapter.boi", output)?,
+                    close: projector.vector("adapter.eoi", output)?,
+                }
+            }
             // llama.cpp reads `mlp` files with the normed maps as `mlp_norm`.
             "mlp" | "mlp_norm" if file.tensor("mm.3.weight").is_some() => {
                 let hidden = hidden_of("mm.0.weight")?;
@@ -213,6 +256,8 @@ impl Llava {
             layers,
             projection,
             resolutions,
+            // LLaVA's gray, where GLM-Edge keeps black.
+            pad: if glm { [0, 0, 0] } else { GRAY },
         })
     }
 
@@ -221,7 +266,8 @@ impl Llava {
         match &self.projection {
             Projection::Mlp { down, .. }
             | Projection::MlpNorm { down, .. }
-            | Projection::Ldpv2 { down, .. } => down.rows,
+            | Projection::Ldpv2 { down, .. }
+            | Projection::GlmEdge { down, .. } => down.rows,
         }
     }
 
@@ -230,7 +276,7 @@ impl Llava {
         let size = self.common.image_size;
         let id = media_id(projector, image);
         if self.resolutions.is_empty() {
-            let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, GRAY);
+            let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, self.pad);
             return Ok(vec![Piece::Media(self.tile(projector, &square, id, 0)?)]);
         }
         let mut pieces = Vec::new();
@@ -315,24 +361,20 @@ impl Llava {
         let first = usize::from(self.class.is_some());
         let x = &x[first * cols..(first + patches) * cols];
         let side = size / self.common.patch_size;
-        let (rows, grid) = self.project(projector, x, cols, side);
-        let layout = Layout::Grid {
-            width: grid,
-            height: grid,
-        };
+        let (rows, layout) = self.project(projector, x, cols, side);
         let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
         Ok(Arc::new(Media::new(rows, self.width(), layout, id)?))
     }
 
     /// The projector over `x`, rows of `cols` of a square of `side` patches a
-    /// side: the rows, and the side of the square they make.
+    /// side: the rows, and how they are laid out.
     fn project(
         &self,
         projector: &Projector,
         x: &[f32],
         cols: usize,
         side: usize,
-    ) -> (Vec<f32>, usize) {
+    ) -> (Vec<f32>, Layout) {
         let n = x.len() / cols;
         let gelu = |rows: &mut [f32], width: usize| {
             let ones = vec![1.0f32; width];
@@ -347,7 +389,7 @@ impl Llava {
                 gelu(&mut hidden, up.rows);
                 let mut out = vec![0.0f32; n * down.rows];
                 vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
-                (out, side)
+                (out, grid(side))
             }
             Projection::MlpNorm {
                 up,
@@ -365,7 +407,7 @@ impl Llava {
                 vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
                 let input = out.clone();
                 vit::layer_norm_rows(projector, &input, second, eps, &mut out);
-                (out, side)
+                (out, grid(side))
             }
             Projection::Ldpv2 {
                 up,
@@ -410,8 +452,66 @@ impl Llava {
                         *value = sum + bias[channel] + pooled[index * c + channel];
                     }
                 }
-                (out, half)
+                (out, grid(half))
+            }
+            Projection::GlmEdge {
+                conv,
+                linear,
+                norm,
+                up,
+                gate,
+                down,
+                open,
+                close,
+            } => {
+                // Squares of 2 by 2 rows, each channel's square in turn,
+                // line by line, as the convolution reads them.
+                let half = side / 2;
+                let wide = cols * 4;
+                let mut gathered = vec![0.0f32; half * half * wide];
+                for (index, out) in gathered.chunks_mut(wide).enumerate() {
+                    let (ox, oy) = (index % half, index / half);
+                    for ky in 0..2 {
+                        for kx in 0..2 {
+                            let at = ((2 * oy + ky) * side + 2 * ox + kx) * cols;
+                            for (channel, &value) in x[at..at + cols].iter().enumerate() {
+                                out[channel * 4 + ky * 2 + kx] = value;
+                            }
+                        }
+                    }
+                }
+                let m = half * half;
+                let c = conv.rows;
+                let mut merged = vec![0.0f32; m * c];
+                vit::multiply(projector, &gathered, wide, &mut [(conv, &mut merged)]);
+                let mut h = vec![0.0f32; m * c];
+                vit::multiply(projector, &merged, c, &mut [(linear, &mut h)]);
+                let input = h.clone();
+                vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut h);
+                gelu(&mut h, c);
+                let mut gates = vec![0.0f32; m * gate.rows];
+                let mut ups = vec![0.0f32; m * up.rows];
+                vit::multiply(projector, &h, c, &mut [(gate, &mut gates), (up, &mut ups)]);
+                for (row, by) in gates.chunks_mut(gate.rows).zip(ups.chunks(up.rows)) {
+                    projector.kernels().silu_mul(row, by);
+                }
+                let width = down.rows;
+                let mut out = vec![0.0f32; (m + 2) * width];
+                out[..width].copy_from_slice(open);
+                let gate_rows = gate.rows;
+                let middle = &mut out[width..(m + 1) * width];
+                vit::multiply(projector, &gates, gate_rows, &mut [(down, middle)]);
+                out[(m + 1) * width..].copy_from_slice(close);
+                (out, Layout::Line)
             }
         }
+    }
+}
+
+/// The layout of a square of `side` rows a side.
+fn grid(side: usize) -> Layout {
+    Layout::Grid {
+        width: side,
+        height: side,
     }
 }

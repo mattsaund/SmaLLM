@@ -25,9 +25,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Pixtral's encoder, with Mistral Small 3.1's merge of patches, for Pixtral, Mistral Small, Ministral 3 and
       LightOnOCR: a 2D rope by line and column, and `[IMG_BREAK]` after each line.
 - [x] LLaVA's graph: CLIP or SigLIP, LLaVA 1.6's tiles, Granite Vision's layers side by side, and the projectors of
-      LLaVA, Yi-VL and MobileVLM V2.
-- [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, MobileVLM V1's, GLM-Edge's,
-      Inkling 2's and the rest.
+      LLaVA, Yi-VL, MobileVLM V2 and GLM-Edge.
+- [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, MobileVLM V1's, Inkling 2's and the
+      rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
