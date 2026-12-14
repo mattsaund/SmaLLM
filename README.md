@@ -178,7 +178,7 @@ GPT-J, which it names but cannot run:
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs
   Audio, MERaLiON and Music Flamingo, through Whisper's encoder in
   llama.cpp's `mmproj` files, and Qwen3-ASR, Gemma 4, LFM2.5-Audio, LFM3,
-  D1-Omni and Nemotron's Parakeet through their own.
+  D1-Omni, Granite Speech and Nemotron's Parakeet through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL,
   Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, GLM-4.1V to GLM-4.6V, LFM2-VL, LFM3,
   D1-Omni, InternVL, Pixtral, Mistral Small 3.1, Ministral 3, LightOnOCR,

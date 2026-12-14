@@ -59,6 +59,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Granite Speech hears.** Its encoder is a Conformer whose attention, in
+  blocks of 200 rows, adds a learned row for each distance (Shaw's relative
+  positions), with a CTC head mapped back into the rows after the middle
+  block, and a Q-Former that reads windows of 15 rows with three queries
+  each. Its rows agree with llama.cpp's to 1.000000, SmaLLM makes them in
+  0.63 seconds where llama.cpp takes 0.88, and Granite Speech 4.1 2B
+  transcribes the sound as llama.cpp does.
 - **Llama 4 sees.** Its images are cut into up to 3 by 3 tiles of 336
   pixels with the whole image after them, and each tile goes through a ViT
   with the class row last and a 2D rope, then a pixel shuffle and three

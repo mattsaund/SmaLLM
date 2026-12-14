@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 
 use super::conformer::{self, Conformer};
 use super::gemma4a::{self, Gemma4Audio};
+use super::granite::{self, GraniteSpeech};
 use super::lfm3a::{self, Lfm3Audio};
 use super::qwen3a::{self, Qwen3Audio};
 use super::{Kind, Piece, Projector, gemm};
@@ -145,6 +146,9 @@ impl Projector {
             let encoder = Gemma4Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
+        } else if self.sound_projector() == Some("granite_speech") {
+            let encoder = GraniteSpeech::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
         } else if matches!(
             self.sound_projector(),
             Some("lfm2a" | "parakeet" | "d1omni_a")
@@ -192,6 +196,13 @@ impl Projector {
         let samples = samples.min(usize::MAX as u64) as usize;
         if self.sound_projector() == Some("gemma4a") {
             return Ok(gemma4a::rows_for(samples));
+        }
+        if self.sound_projector() == Some("granite_speech") {
+            let file = self.gguf();
+            let read = |key: &str| file.get_usize(key).unwrap_or(1).max(1);
+            let window = read("clip.audio.projector.window_size");
+            let count = window / read("clip.audio.projector.downsample_rate");
+            return Ok(granite::rows_for(samples, window, count));
         }
         if matches!(
             self.sound_projector(),

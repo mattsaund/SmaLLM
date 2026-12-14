@@ -35,6 +35,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] dots.ocr's encoder: 42 blocks with RMS norms and a 2D rope, a stretched image, an exact GELU.
 - [x] MobileVLM's first projector (`ldp`): two blocks of MobileNet with squeeze and excitation.
 - [x] Llama 4's encoder: tiles of 336, a ViT with a 2D rope and the class row last, and a pixel shuffle.
+- [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
 - [ ] The other encoders of images that llama.cpp has: MiniCPM-V's, Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,

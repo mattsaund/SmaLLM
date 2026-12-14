@@ -235,6 +235,7 @@ SmaLLM/
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds
 │   │   ├── gemma4a.rs       Gemma 4's encoder of sounds, a Conformer
+│   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
 │   │   └── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
 │   ├── gpu/                 GPUs, whatever a model asks of them

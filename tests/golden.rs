@@ -538,6 +538,13 @@ fn lfm2_5_audio_1_5b_hears() {
     check_hearing("LFM2.5-Audio-1.5B");
 }
 
+/// Granite Speech's Conformer with Shaw's relative positions, a CTC head
+/// in the middle and a Q-Former.
+#[test]
+fn granite_speech_hears() {
+    check_hearing("granite-speech-4.1-2b");
+}
+
 /// Whisper's encoder with GLM-ASR's projector and its own first and last
 /// rows.
 #[test]
