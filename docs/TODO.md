@@ -35,8 +35,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] dots.ocr's encoder: 42 blocks with RMS norms and a 2D rope, a stretched image, an exact GELU.
 - [x] MobileVLM's first projector (`ldp`): two blocks of MobileNet with squeeze and excitation.
 - [x] Llama 4's encoder: tiles of 336, a ViT with a 2D rope and the class row last, and a pixel shuffle.
-- [x] CLIP's class row first, all the blocks of CLIP's files, and Llama 4's pixel shuffle and separators as the models
-      learned them, where llama.cpp departs from them (`tools/reference/standard.patch` for the comparisons).
+- [x] CLIP's class row first, all the blocks of CLIP's files, Llama 4's pixel shuffle and separators, and MiniCPM-V's
+      slices and image numbers as the models and their processors have them, where llama.cpp departs from them
+      (`tools/reference/standard.patch` for the comparisons).
 - [ ] Check Llama 4's tiles against Meta's own processor. llama.cpp cuts them as it cuts LLaVA 1.6's.
 - [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
 - [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.

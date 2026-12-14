@@ -466,6 +466,7 @@ pub(crate) mod tests {
             Piece::Markup(text) => text.clone(),
             Piece::Media(media) => format!("{} rows of {}", media.len(), media.width()),
             Piece::Token(token) => format!("token {token}"),
+            Piece::ImageId => "the image's number".to_string(),
         };
         let pieces: Vec<String> = pieces.iter().map(text).collect();
         let tile = "4 rows of 12";

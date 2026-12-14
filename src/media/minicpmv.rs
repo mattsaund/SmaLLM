@@ -1,21 +1,28 @@
 //! MiniCPM-V's encoder of images with its resampler (`resampler`), as
 //! llama.cpp's `mtmd` runs it: MiniCPM-V 2.5 to 4.5 and MiniCPM-o 2.6.
 //!
-//! An image larger than a slice of 448 pixels is cut into slices: of the
-//! grids of about as many slices as the image covers, at most nine, the one
-//! whose shape is nearest the image's, and the image resized to whole
-//! patches of each slice. The whole image, resized to about one slice with
-//! its shape kept, comes first. Each piece goes through a SigLIP ViT whose
+//! An image is read as MiniCPM-V's own processor reads it. One that covers
+//! no more than a slice of 448 by 448 pixels is resized to about that area
+//! with its shape kept. A larger one is read whole at about that size, and
+//! in slices: of the grids of about as many slices as it covers, at most
+//! nine, the one whose shape is nearest its own, the image stretched to
+//! whole patches of each slice. Each piece goes through a SigLIP ViT whose
 //! learned positions come from a table of 70 by 70 that the piece's patches
 //! are spread over. A resampler then reads the patches with learned
 //! queries: one attention whose keys carry 2D sine positions, a norm and a
 //! map, a row for each query.
 //!
-//! The text around the pieces is MiniCPM-V's. The whole image goes between
-//! `<image>` and `</image>`, each slice between `<slice>` and `</slice>`,
-//! and a line break comes after each row of slices but the last. MiniCPM-V
-//! 2.5 puts all the slices between `<slice>` and `</slice>`, each between
-//! `<image>` and `</image>`.
+//! The text around the pieces is MiniCPM-V's. The image's number in the
+//! prompt goes first, `<image_id>N</image_id>`, from 2.6 on. The whole image
+//! goes between `<image>` and `</image>`, each slice between `<slice>` and
+//! `</slice>`, and a line break comes after each row of slices but the last.
+//! MiniCPM-V 2.5 puts all the slices between `<slice>` and `</slice>`, each
+//! between `<image>` and `</image>`.
+//!
+//! llama.cpp departs from the processor for these versions: it slices any
+//! image wider or taller than a slice, stretches a smaller one to a square,
+//! pads the slices' image instead of stretching it, rounds halves away from
+//! zero and leaves out the image's number. SmaLLM follows the processor.
 
 use std::sync::Arc;
 
@@ -52,7 +59,8 @@ pub(crate) struct MiniCpmV {
     projection: Linear,
     /// The frequencies of the keys' sine positions, a quarter of a row.
     omega: Vec<f32>,
-    /// MiniCPM-V 2.5's text around the slices rather than 2.6's.
+    /// MiniCPM-V 2.5's text around the slices rather than 2.6's, which also
+    /// puts the image's number first.
     old_slices: bool,
     max_slices: usize,
 }
@@ -138,41 +146,30 @@ impl MiniCpmV {
         self.projection.rows
     }
 
-    /// The pieces of an image: the whole of it, then its slices where it is
-    /// larger than one, with MiniCPM-V's text around them.
+    /// The pieces of an image: the whole of it, then its slices where it
+    /// covers more than one, with MiniCPM-V's text around them.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
-        let size = self.common.image_size;
-        let align = self.common.patch_size;
+        let (size, patch) = (self.common.image_size, self.common.patch_size);
         let (width, height) = (image.width(), image.height());
         let id = media_id(projector, image);
         let markup = |text: &str| Piece::Markup(text.to_string());
+        let grid = sliced_grid(width, height, size, self.max_slices);
         let mut pieces = Vec::new();
-        if width <= size && height <= size {
-            let overview = resize::resize(image, size, size, Filter::Bicubic);
-            pieces.push(markup("<image>"));
-            pieces.push(Piece::Media(self.piece(projector, &overview, id, 0)?));
-            pieces.push(markup("</image>"));
-            return Ok(pieces);
+        if !self.old_slices {
+            pieces.push(Piece::ImageId);
         }
-        let (overview_width, overview_height) = best_resize(width, height, size, align, false);
+        let (overview_width, overview_height) =
+            best_resize(width as f64, height as f64, size, patch, grid.is_none());
         let overview = resize::resize(image, overview_width, overview_height, Filter::Bicubic);
         pieces.push(markup("<image>"));
         pieces.push(Piece::Media(self.piece(projector, &overview, id, 0)?));
         pieces.push(markup("</image>"));
-        // In single precision, as llama.cpp computes them.
-        let log_ratio = (width as f32 / height as f32).ln();
-        let ratio = width as f32 * height as f32 / (size * size) as f32;
-        let multiple = ratio.ceil().min(self.max_slices as f32) as usize;
-        let (across, down) = best_grid(self.max_slices, multiple, log_ratio);
+        let Some((across, down)) = grid else {
+            return Ok(pieces);
+        };
         let (refined_width, refined_height) =
-            refine_size(width, height, (across, down), size, align);
-        let refined = resize::fit_and_pad(
-            image,
-            refined_width,
-            refined_height,
-            Filter::Bicubic,
-            [0, 0, 0],
-        );
+            refine_size(width, height, (across, down), size, patch);
+        let refined = resize::resize(image, refined_width, refined_height, Filter::Bicubic);
         let (slice_width, slice_height) = (refined_width / across, refined_height / down);
         if self.old_slices {
             pieces.push(markup("<slice>"));
@@ -318,51 +315,59 @@ impl MiniCpmV {
     }
 }
 
-/// `length` rounded to the nearest whole multiple of `align`, halves away
-/// from zero, and at least one.
-fn ensure_divide(length: usize, align: usize) -> usize {
-    ((length as f64 / align as f64).round() as usize * align).max(align)
+/// `length` rounded to the nearest whole multiple of `align`, halves to
+/// even as Python rounds them, and at least one.
+fn ensure_divide(length: f64, align: usize) -> usize {
+    ((length / align as f64).round_ties_even() as usize * align).max(align)
 }
 
 /// The size of about `size` by `size` pixels with the shape of `width` by
-/// `height`, in whole multiples of `align`, as llama.cpp's `get_best_resize`
-/// computes it in single precision. A smaller image keeps its size unless
-/// `upscale` is set.
+/// `height`, in whole multiples of `align`, as MiniCPM-V's processor's
+/// `find_best_resize` computes it in double precision. A smaller image
+/// keeps its size unless `upscale` is set.
 fn best_resize(
-    width: usize,
-    height: usize,
+    width: f64,
+    height: f64,
     size: usize,
     align: usize,
     upscale: bool,
 ) -> (usize, usize) {
     let (mut w, mut h) = (width, height);
-    if w * h > size * size || upscale {
-        let r = w as f32 / h as f32;
-        h = (size as f32 / r.sqrt()) as usize;
-        w = (h as f32 * r) as usize;
+    if w * h > (size * size) as f64 || upscale {
+        let r = w / h;
+        h = (size as f64 / r.sqrt()).trunc();
+        w = (h * r).trunc();
     }
     (ensure_divide(w, align), ensure_divide(h, align))
 }
 
-/// Of the grids of `multiple` slices and one more or fewer, never one nor
-/// more than `most`, the one whose shape is nearest `log_ratio`, the log of
-/// the image's width over its height. One by one where there are none.
-fn best_grid(most: usize, multiple: usize, log_ratio: f32) -> (usize, usize) {
+/// The grid of slices of an image of `width` by `height`, across and down,
+/// as the processor's `get_sliced_grid` picks it: none where it covers no
+/// more than one slice of `size`, and otherwise, of the grids of as many
+/// slices as it covers and one more or fewer, never one nor more than
+/// `most`, the one whose shape is nearest the image's.
+fn sliced_grid(width: usize, height: usize, size: usize, most: usize) -> Option<(usize, usize)> {
+    let log_ratio = (width as f64 / height as f64).ln();
+    let ratio = (width * height) as f64 / (size * size) as f64;
+    let multiple = (ratio.ceil() as usize).min(most);
+    if multiple <= 1 {
+        return None;
+    }
     let mut best = (1, 1);
-    let mut least = f32::INFINITY;
-    for count in [multiple.wrapping_sub(1), multiple, multiple + 1] {
+    let mut least = f64::INFINITY;
+    for count in [multiple - 1, multiple, multiple + 1] {
         if count == 1 || count > most {
             continue;
         }
         for across in (1..=count).filter(|across| count % across == 0) {
             let down = count / across;
-            let error = (f64::from(log_ratio) - (across as f64 / down as f64).ln()).abs() as f32;
+            let error = (log_ratio - (across as f64 / down as f64).ln()).abs();
             if error < least {
                 (best, least) = ((across, down), error);
             }
         }
     }
-    best
+    Some(best)
 }
 
 /// The size the image is resized to before it is cut into `grid` slices:
@@ -376,8 +381,53 @@ fn refine_size(
     align: usize,
 ) -> (usize, usize) {
     let (across, down) = grid;
-    let slice_width = ensure_divide(width, across) / across;
-    let slice_height = ensure_divide(height, down) / down;
+    let slice_width = ensure_divide(width as f64, across) as f64 / across as f64;
+    let slice_height = ensure_divide(height as f64, down) as f64 / down as f64;
     let (best_width, best_height) = best_resize(slice_width, slice_height, size, align, true);
     (best_width * across, best_height * down)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A size, as the processor gives it.
+    type Size = (usize, usize);
+
+    /// The overview's size, the grid and the slices' image's size.
+    type Sizes = (Size, Option<Size>, Option<Size>);
+
+    /// What MiniCPM-V 4's processor gives for each size of the test below,
+    /// from its Python code run on them.
+    const EXPECTED: [Sizes; 8] = [
+        ((518, 392), Some((2, 1)), Some((728, 560))),
+        ((490, 406), Some((2, 2)), Some((980, 812))),
+        ((448, 448), None, None),
+        ((630, 322), None, None),
+        ((518, 392), None, None),
+        ((448, 448), None, None),
+        ((1148, 168), Some((4, 1)), Some((2296, 350))),
+        ((518, 392), Some((2, 2)), Some((1036, 784))),
+    ];
+
+    #[test]
+    fn images_are_sliced_as_the_processor_slices_them() {
+        let cases = [
+            (640, 488),
+            (1100, 900),
+            (336, 336),
+            (600, 300),
+            (400, 300),
+            (448, 448),
+            (2000, 300),
+            (1023, 767),
+        ];
+        let expected = EXPECTED;
+        for (&(width, height), want) in cases.iter().zip(expected) {
+            let grid = sliced_grid(width, height, 448, 9);
+            let overview = best_resize(width as f64, height as f64, 448, 14, grid.is_none());
+            let refined = grid.map(|grid| refine_size(width, height, grid, 448, 14));
+            assert_eq!((overview, grid, refined), want, "{width} by {height}");
+        }
+    }
 }

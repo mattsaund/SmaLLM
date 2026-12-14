@@ -85,6 +85,9 @@ pub enum Piece {
     Token(u32),
     /// Rows of embeddings.
     Media(Arc<Media>),
+    /// The number of the image among those of the prompt, from zero, as the
+    /// text `<image_id>N</image_id>` (MiniCPM-V). Only the prompt knows it.
+    ImageId,
 }
 
 /// An image or a sound in a conversation: the marker that stands for it in
@@ -179,6 +182,8 @@ pub fn prompt_of(
     // The parts of the run of text since the last marker.
     let mut run: Vec<(&str, bool)> = Vec::new();
     let mut first = true;
+    // The images numbered so far.
+    let mut images = 0usize;
     let flush = |run: &mut Vec<(&str, bool)>, prompt: &mut Prompt, first: &mut bool| {
         let tokens = tokenizer.encode_parts(run, add_special && *first);
         prompt.push_tokens(&tokens);
@@ -198,6 +203,12 @@ pub fn prompt_of(
                     }
                     Piece::Token(token) => prompt.push_tokens(&[*token]),
                     Piece::Media(media) => prompt.push_media(Arc::clone(media)),
+                    Piece::ImageId => {
+                        let text = format!("<image_id>{images}</image_id>");
+                        let tokens = tokenizer.encode_parts(&[(text.as_str(), true)], false);
+                        prompt.push_tokens(&tokens);
+                        images += 1;
+                    }
                 }
             }
             rest = &rest[at + attachment.marker.len()..];

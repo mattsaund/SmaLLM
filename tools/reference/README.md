@@ -15,7 +15,7 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
-| `standard.patch` | Two of llama.cpp's encoders as the models were trained: CLIP's class row and depth, and Llama 4's pixel shuffle. |
+| `standard.patch` | Three of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, and MiniCPM-V's slices. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -201,8 +201,8 @@ second writes the wave of the codes in a file, without the quiet start.
 
 ## Where llama.cpp departs from the models
 
-`standard.patch` changes two of llama.cpp's encoders where they differ from
-how the models were trained, and SmaLLM's encoders of those models are
+`standard.patch` changes three of llama.cpp's encoders where they differ
+from how the models were trained, and SmaLLM's encoders of those models are
 compared with a build that has it. In the LLaVA graph, CLIP's class row goes
 first, at the first position, as CLIP has it. llama.cpp puts it after the
 patches, so each patch takes its neighbor's learned position and the class
@@ -211,7 +211,9 @@ run: llama.cpp's converter already left out CLIP's last layer, and llama.cpp
 runs one block fewer still, which reads the layer before the one LLaVA was
 trained on (LLaVA, BakLLaVA, Yi-VL and MobileVLM). Llama 4's pixel shuffle
 gets the last turn that llama.cpp leaves out, so the squares of patches go
-line by line. Build it beside the release's
+line by line. MiniCPM-V 2.5 to 4.5 slice their images as their processor
+does, with the slicer llama.cpp has for 4.6, the slices' image stretched
+rather than padded, and the image's number before it from 2.6 on. Build it beside the release's
 libraries and point the harness at it:
 
 ```sh

@@ -32,3 +32,46 @@
          // flatten to 2D
          cur = ggml_cont_2d(ctx0, cur,
              n_embd * scale_factor * scale_factor,
+--- a/tools/mtmd/mtmd-image.h
++++ b/tools/mtmd/mtmd-image.h
+@@ -232,6 +232,16 @@
+     }
+ };
+ 
++// MiniCPM-V 2.5 to 4.5 (resampler): the processor's slicing, aligned to a patch
++struct mtmd_image_preprocessor_minicpmv_resampler : mtmd_image_preprocessor_minicpmv {
++    using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
++
++protected:
++    int get_slice_align() const override {
++        return hparams.patch_size;
++    }
++};
++
+ // MiniCPM-OCR 1.0: find_best_resize aligns to patch_size * n_merge (28 in 4x).
+ struct mtmd_image_preprocessor_minicpm_ocr_1_0 : mtmd_image_preprocessor_minicpmv {
+     using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -323,6 +323,8 @@
+                         if (hparams.minicpmv_version == 0) {
+                             hparams.minicpmv_version = 2; // default to 2 if not set
+                         }
++                        // the processor stretches the image of the slices to its size
++                        hparams.image_pad_rf = PAD_NONE;
+                     } break;
+                 case PROJECTOR_TYPE_MINICPMV4_6:
+                 case PROJECTOR_TYPE_MINICPMV4_7:
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1096,7 +1096,9 @@
+                     } else if (minicpmv_version != 0) {
+                         throw std::runtime_error(mtmd_format("unsupported minicpmv version: %d\n", minicpmv_version));
+                     }
+-                    image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(models.v.get());
++                    // the processor's slicing and the image's number, from 2.6 on
++                    has_prompt_img_id = minicpmv_version != 2;
++                    image_preproc = std::make_unique<mtmd_image_preprocessor_minicpmv_resampler>(models.v.get());
+                 } break;
+             case PROJECTOR_TYPE_MINICPMV4_6:
+             case PROJECTOR_TYPE_MINICPMV4_7:

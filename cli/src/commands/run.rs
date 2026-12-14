@@ -256,6 +256,7 @@ impl Conversation {
             Piece::Media(media) => {
                 Json::object([("media", Json::string(format!("{:016x}", media.id())))])
             }
+            Piece::ImageId => Json::object([("image_id", Json::Bool(true))]),
         };
         let images = self.images.iter().map(|image| {
             let pieces = image.pieces().iter().map(piece).collect();
@@ -288,6 +289,9 @@ impl Conversation {
                 }
                 if let Some(token) = piece.get("token").and_then(Json::as_usize) {
                     return Some(Piece::Token(u32::try_from(token).ok()?));
+                }
+                if piece.get("image_id").is_some() {
+                    return Some(Piece::ImageId);
                 }
                 held(text("media")?).map(Piece::Media)
             };

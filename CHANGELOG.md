@@ -59,12 +59,18 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
-- **MiniCPM-V sees,** from 2.5 to 4.5, and MiniCPM-o 2.6. An image larger
-  than 448 pixels is read whole and in slices, as llama.cpp cuts them, with
-  MiniCPM-V's text around each. Each piece goes through SigLIP with
+- **MiniCPM-V sees,** from 2.5 to 4.5, and MiniCPM-o 2.6. An image is read
+  as MiniCPM-V's own processor reads it: whole, and in slices where it
+  covers more than one slice of 448 pixels, with the image's number and
+  MiniCPM-V's text around each piece. llama.cpp departs from the processor
+  there: it slices any image wider or taller than a slice, stretches a
+  smaller one to a square, pads the slices' image, rounds halves the other
+  way and leaves out the number. Each piece goes through SigLIP with
   positions spread over a table of 70 by 70, and a resampler reads it with
   64 learned queries whose keys carry 2D sine positions. The rows of
-  MiniCPM-V 2.6, 4 and 4.5 agree with llama.cpp's to 0.99998 and better.
+  MiniCPM-V 2.6, 4 and 4.5 agree with llama.cpp's to 0.99998 and better,
+  the sizes and grids with the processor's own code, and MiniCPM-V 4
+  answers about the photo as llama.cpp with the processor's slicing does.
 - **Granite Vision 4.1 sees.** Its encoder reads the whole image and the
   tiles of the best grid through SigLIP, and eight Q-Former streams read
   four of its blocks in windows of 8 by 8 patches with 4 by 4 queries each.

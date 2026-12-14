@@ -614,6 +614,13 @@ fn granite_vision_4_1_sees() {
     check_seeing("granite-vision-4.1-4b");
 }
 
+/// MiniCPM-V 4's slices and resampler, as its own processor cuts them,
+/// with the image's number before it.
+#[test]
+fn minicpm_v_4_sees() {
+    check_seeing("MiniCPM-V-4");
+}
+
 /// Janus Pro's SigLIP and GELU network on a square of gray.
 #[test]
 fn janus_pro_1b_sees() {
