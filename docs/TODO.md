@@ -90,7 +90,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       attention without spills, fewer dispatches), and could then at best match the CPU and keep it free
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] The matrix units of Apple's CPUs (SME) and the 8-bit matrix instructions (i8mm).
-- [ ] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76.
+- [x] The NEON `axpy` kernel, slower than a plain loop on a Cortex-A76. Four vectors a step, all loaded before any
+      is stored: 287 to 169 picoseconds per element on an A76 (the compiler's loop takes 218), and 51 to 45 on the
+      i7-14700K, 62 to 41 for rows of 64.
 - [ ] LFM2's accuracy with the CPU's default kernels, whose 8-bit activations move its logits far more than other
       models' ([DEVELOPMENT.md](DEVELOPMENT.md)).
 

@@ -899,6 +899,45 @@ fn float_rows_match_the_definition() {
     }
 }
 
+/// A microbenchmark of the float kernels, not a check. Run it with:
+/// `cargo test --release --lib float_speed -- --ignored --nocapture`
+///
+/// Prints picoseconds per element of `axpy` and `scan_row` for each backend,
+/// the portable one being the compiler's own vectors. Pin it to one core of
+/// the kind to measure (`taskset -c 6` on the A733's Cortex-A76).
+#[test]
+#[ignore = "a benchmark, run on request"]
+fn float_speed() {
+    let mut rng = Rng(23);
+    println!("picoseconds per element:");
+    for n in [64, 256, 2048] {
+        let x = rng.floats(n, -1.0, 1.0);
+        let z = rng.floats(n, -1.0, 1.0);
+        let mut y = rng.floats(n, -1.0, 1.0);
+        let rounds = (1 << 25) / n;
+        let mut axpy = format!("  axpy     n={n:<5}");
+        let mut scan = format!("  scan_row n={n:<5}");
+        for kernels in available() {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                kernels.axpy(1e-7, std::hint::black_box(&x), &mut y);
+            }
+            std::hint::black_box(&mut y);
+            let picos = start.elapsed().as_secs_f64() * 1e12 / (rounds * n) as f64;
+            axpy.push_str(&format!("  {} {picos:>5.1}", kernels.name));
+            let mut sink = 0.0;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                sink += kernels.scan_row(&mut y, std::hint::black_box(&x), &z, 0.999, 1e-3);
+            }
+            std::hint::black_box(sink);
+            let picos = start.elapsed().as_secs_f64() * 1e12 / (rounds * n) as f64;
+            scan.push_str(&format!("  {} {picos:>5.1}", kernels.name));
+        }
+        println!("{axpy}\n{scan}");
+    }
+}
+
 /// A microbenchmark, not a check. Run it with:
 /// `cargo test --release --lib kernel_speed -- --ignored --nocapture`
 ///

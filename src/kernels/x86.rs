@@ -975,6 +975,15 @@ unsafe fn axpy(alpha: f32, x: *const f32, y: *mut f32, n: usize) {
     // SAFETY: the caller guarantees `x` is valid for `n` reads and `y` for
     // `n` writes.
     unsafe {
+        // Four vectors a step, all loaded before any is stored, as on NEON.
+        while i + 32 <= n {
+            let load = |at: usize| (_mm256_loadu_ps(x.add(at)), _mm256_loadu_ps(y.add(at)));
+            let parts = [load(i), load(i + 8), load(i + 16), load(i + 24)];
+            for (k, (xs, ys)) in parts.into_iter().enumerate() {
+                _mm256_storeu_ps(y.add(i + 8 * k), _mm256_fmadd_ps(factor, xs, ys));
+            }
+            i += 32;
+        }
         while i + 8 <= n {
             let updated =
                 _mm256_fmadd_ps(factor, _mm256_loadu_ps(x.add(i)), _mm256_loadu_ps(y.add(i)));
