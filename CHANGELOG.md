@@ -59,6 +59,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **GLM-4.1V to GLM-4.6V see.** Their encoder is built as Qwen's, with
+  RMS norms and gated SiLU networks, a norm of the patches before learned
+  positions resized with a bicubic filter, the image padded to keep its
+  shape, and a merger that is a convolution of 2 by 2, a map, a layer norm,
+  an exact GELU and a gated SiLU network. Its rows agree with llama.cpp's
+  to 0.9996 and better, and with exact math in double precision to
+  1.000000 where llama.cpp's have a row at 0.73. SmaLLM makes them in 3.3
+  and 16.6 seconds where llama.cpp takes 6.2 and 27.5 on four cores.
 - **Kimi K2.5 sees.** Its encoder is Kimi-VL's with three changes: the
   image is shrunk only to fit its limits and padded at the right and
   bottom, the table of positions is resized with ggml's bicubic filter, and

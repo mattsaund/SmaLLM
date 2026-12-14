@@ -216,7 +216,7 @@ SmaLLM/
 │   │   ├── projector.rs     llama.cpp's mmproj files of encoders
 │   │   ├── vision.rs        the encoders of images by the kind of projector: SigLIP's,
 │   │   │                    Gemma 3's and SmolVLM's
-│   │   ├── qwen.rs          those of Qwen2-VL, Qwen2.5-VL and Qwen3-VL
+│   │   ├── qwen.rs          those of Qwen2-VL, Qwen2.5-VL, Qwen3-VL and GLM-4V
 │   │   ├── lfm2.rs          LFM2-VL's, at the image's own size and in tiles
 │   │   ├── gemma4.rs        Gemma 4's, with positions by column and line
 │   │   ├── internvl.rs      InternVL's, on tiles and the whole image

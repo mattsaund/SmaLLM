@@ -17,7 +17,7 @@
 //! |----------------|------------------------------------------------------|
 //! | `projector.rs` | The files of encoders, and what each kind expects.   |
 //! | `vision.rs`    | The encoders of images, by the kind of projector.    |
-//! | `qwen.rs`      | Those of the Qwen VL models.                         |
+//! | `qwen.rs`      | Those of the Qwen VL models and GLM-4V.              |
 //! | `lfm2.rs`      | LFM2-VL's, at the image's own size and in tiles.     |
 //! | `gemma4.rs`    | Gemma 4's, with positions by column and line.        |
 //! | `internvl.rs`  | InternVL's, on tiles and the whole image.            |

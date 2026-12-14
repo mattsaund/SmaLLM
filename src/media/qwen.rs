@@ -1,4 +1,5 @@
-//! The encoders of the Qwen VL models: Qwen2-VL, Qwen2.5-VL and Qwen3-VL.
+//! The encoders of the Qwen VL models: Qwen2-VL, Qwen2.5-VL and Qwen3-VL,
+//! and GLM-4V's, built the same way.
 //!
 //! An image keeps its shape: it is resized to whole squares of two by two
 //! patches, between a least and a most number of them (`smart_resize`).
@@ -14,12 +15,19 @@
 //!   the rows of three blocks on to the language model beside the merger's
 //!   (deepstack): each row of the image is four rows of the model's width
 //!   side by side, which the first blocks of the model add in.
+//! - **GLM-4V** (`glm4v`, GLM-4.1V to GLM-4.6V) pads the image to keep its
+//!   shape, normalizes the patches with an RMS norm before its learned
+//!   positions, which are resized with a bicubic filter, and has RMS norms
+//!   and gated SiLU networks in its blocks. Its merger is a convolution of
+//!   2 by 2 over each square, a map, a layer norm, an exact GELU and a
+//!   gated SiLU network.
 
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{Common, media_id};
+use super::vision::{Common, bicubic_positions, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
+use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
@@ -57,10 +65,117 @@ pub(crate) struct Qwen {
     /// The side of a window, in merged rows.
     window: usize,
     deepstack: Vec<Deepstack>,
-    merger_up: Linear,
-    merger_down: Linear,
+    merger: Merger,
     min_pixels: usize,
     max_pixels: usize,
+    /// GLM-4V's encoder: the image padded to keep its shape, the patches
+    /// normalized (`embed_norm`), and bicubic positions.
+    glm: bool,
+    embed_norm: Option<Vec<f32>>,
+}
+
+/// What joins each square of four rows into one of the language model's.
+enum Merger {
+    /// Qwen's: the four side by side, through two maps with GELU between.
+    Mlp { up: Linear, down: Linear },
+    /// GLM-4V's, boxed for its size.
+    Glm(Box<GlmMerger>),
+}
+
+/// GLM-4V's merger: a convolution of 2 by 2 over each square, a map, a
+/// layer norm, an exact GELU and a gated SiLU network.
+struct GlmMerger {
+    /// The convolution, its weights stored with a channel's four places
+    /// side by side, as the file keeps them.
+    conv: Linear,
+    fc: Linear,
+    norm: Norm,
+    up: Linear,
+    gate: Linear,
+    down: Linear,
+}
+
+impl Merger {
+    /// The width of the rows it makes.
+    fn width(&self) -> usize {
+        match self {
+            Merger::Mlp { down, .. } => down.rows,
+            Merger::Glm(glm) => glm.down.rows,
+        }
+    }
+}
+
+impl GlmMerger {
+    fn bind(projector: &Projector, width: usize) -> Result<GlmMerger> {
+        let file = projector.gguf();
+        let rows = |name: &str| -> Result<usize> {
+            file.tensor(name)
+                .map(|tensor| tensor.rows())
+                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
+        };
+        let merged = rows("mm.model.fc.weight")?;
+        let mut conv = vit::matrix_of(projector, "mm.patch_merger.weight", merged)?;
+        if conv.matrix.cols != width * MERGE * MERGE {
+            return Err(Error::format("GLM-4V's merger is not 2 by 2"));
+        }
+        conv.bias = Some(projector.vector("mm.patch_merger.bias", merged)?);
+        let hidden = rows("mm.up.weight")?;
+        let output = rows("mm.down.weight")?;
+        Ok(GlmMerger {
+            conv,
+            fc: projector.linear("mm.model.fc", merged, merged)?,
+            norm: projector.norm("mm.post_norm", merged)?,
+            up: projector.linear("mm.up", hidden, merged)?,
+            gate: projector.linear("mm.gate", hidden, merged)?,
+            down: projector.linear("mm.down", output, hidden)?,
+        })
+    }
+
+    /// The rows of the squares of `x`, four rows of `d` a square.
+    fn run(&self, projector: &Projector, x: &[f32], d: usize) -> Vec<f32> {
+        let group = MERGE * MERGE;
+        let count = x.len() / (d * group);
+        // Each square's channels with their four places side by side, as
+        // the convolution's weights are stored.
+        let mut squares = vec![0.0f32; x.len()];
+        for (square, out) in x.chunks(d * group).zip(squares.chunks_mut(d * group)) {
+            for (place, row) in square.chunks(d).enumerate() {
+                for (channel, &value) in row.iter().enumerate() {
+                    out[channel * group + place] = value;
+                }
+            }
+        }
+        let merged = self.conv.rows;
+        let mut joined = vec![0.0f32; count * merged];
+        vit::multiply(
+            projector,
+            &squares,
+            d * group,
+            &mut [(&self.conv, &mut joined)],
+        );
+        let mut mapped = vec![0.0f32; count * merged];
+        vit::multiply(projector, &joined, merged, &mut [(&self.fc, &mut mapped)]);
+        let mut normed = vec![0.0f32; mapped.len()];
+        vit::layer_norm_rows(projector, &mapped, &self.norm, 1e-5, &mut normed);
+        normed
+            .iter_mut()
+            .for_each(|value| *value = gelu_exact(*value));
+        let hidden = self.up.rows;
+        let (mut up, mut gate) = (vec![0.0f32; count * hidden], vec![0.0f32; count * hidden]);
+        vit::multiply(
+            projector,
+            &normed,
+            merged,
+            &mut [(&self.up, &mut up), (&self.gate, &mut gate)],
+        );
+        let kernels = projector.kernels();
+        for (gate, up) in gate.chunks_mut(hidden).zip(up.chunks(hidden)) {
+            kernels.silu_mul(gate, up);
+        }
+        let mut out = vec![0.0f32; count * self.down.rows];
+        vit::multiply(projector, &gate, hidden, &mut [(&self.down, &mut out)]);
+        out
+    }
 }
 
 impl Qwen {
@@ -89,7 +204,8 @@ impl Qwen {
         // windows and normalize with RMS norms. The others see the whole
         // image and use LayerNorm.
         let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o");
-        vit.rms = windowed;
+        let glm = kind == "glm4v";
+        vit.rms = windowed || glm;
         if (width / settings.heads) % 4 != 0 {
             return Err(Error::format("the encoder's heads do not split into four"));
         }
@@ -126,8 +242,17 @@ impl Qwen {
             }
         }
         let merged = width * MERGE * MERGE;
-        let merger_up = projector.linear("mm.0", merged, merged)?;
-        let merger_down = projector.linear("mm.2", settings.output, merged)?;
+        let merger = match glm {
+            true => Merger::Glm(Box::new(GlmMerger::bind(projector, width)?)),
+            false => Merger::Mlp {
+                up: projector.linear("mm.0", merged, merged)?,
+                down: projector.linear("mm.2", settings.output, merged)?,
+            },
+        };
+        let embed_norm = match file.tensor("v.norm_embd.weight") {
+            Some(_) if glm => Some(projector.vector("v.norm_embd.weight", width)?),
+            _ => None,
+        };
         // llama.cpp's limits: 8 to 4096 rows, unless the file says.
         let area = common.patch_size * common.patch_size * MERGE * MERGE;
         let min_pixels = file
@@ -145,30 +270,50 @@ impl Qwen {
             window_pattern,
             window,
             deepstack,
-            merger_up,
-            merger_down,
+            merger,
             min_pixels: min_pixels.max(area),
             max_pixels: max_pixels.max(area),
+            glm,
+            embed_norm,
         })
     }
 
     /// The width of a row of what comes out: the model's, side by side with
     /// those of the deepstack blocks.
     pub fn output(&self) -> usize {
-        self.merger_down.rows * (1 + self.deepstack.len())
+        self.merger.width() * (1 + self.deepstack.len())
     }
 
     /// The rows of an image: a grid of merged patches.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let factor = self.common.patch_size * MERGE;
-        let (width, height) = smart_size(
-            image.width(),
-            image.height(),
-            factor,
-            self.min_pixels,
-            self.max_pixels,
-        );
-        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        // Qwen's processor stretches the image to its size, rounding halves
+        // to even. GLM-4V's keeps its shape and pads, rounding them away.
+        let (width, height, resized) = match self.glm {
+            false => {
+                let (width, height) = smart_size(
+                    image.width(),
+                    image.height(),
+                    factor,
+                    self.min_pixels,
+                    self.max_pixels,
+                );
+                let resized = resize::resize(image, width, height, Filter::Bicubic);
+                (width, height, resized)
+            }
+            true => {
+                let (width, height) = resize::kept_shape(
+                    image.width(),
+                    image.height(),
+                    factor,
+                    self.min_pixels,
+                    self.max_pixels,
+                    false,
+                );
+                let resized = resize::fit_and_pad(image, width, height, Filter::Bicubic, [0; 3]);
+                (width, height, resized)
+            }
+        };
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let p = self.common.patch_size;
         let (across, down) = (width / p, height / p);
@@ -183,8 +328,23 @@ impl Qwen {
         let patches = square_order(&order, blocks_x);
         let d = self.vit.width;
         let mut x = self.embed(projector, &planes, width, height, &patches);
+        if let Some(gains) = &self.embed_norm {
+            for row in x.chunks_mut(d) {
+                vit::rms_norm(row, gains, self.vit.eps);
+            }
+        }
         if let Some((matrix, side)) = &self.positions {
-            let learned = resized_positions(projector, matrix, *side, d, across, down);
+            let learned = match self.glm {
+                true => {
+                    let map = projector.gguf().mapping();
+                    let mut table = vec![0.0f32; side * side * d];
+                    for (index, row) in table.chunks_mut(d).enumerate() {
+                        read_row(map, matrix, index, row);
+                    }
+                    bicubic_positions(&table, *side, d, across, down)
+                }
+                false => resized_positions(projector, matrix, *side, d, across, down),
+            };
             for (row, &(px, py)) in x.chunks_mut(d).zip(&patches) {
                 vit::add(
                     row,
@@ -222,10 +382,13 @@ impl Qwen {
             deep.push(self.merge(projector, &normed, &stack.fc1, &stack.fc2));
             Ok(())
         })?;
-        let main = self.merge(projector, &x, &self.merger_up, &self.merger_down);
+        let main = match &self.merger {
+            Merger::Mlp { up, down } => self.merge(projector, &x, up, down),
+            Merger::Glm(glm) => glm.run(projector, &x, d),
+        };
         // Back from the order of windows to that of the image, the model's
         // rows and the deepstack rows side by side.
-        let out_width = self.merger_down.rows;
+        let out_width = self.merger.width();
         let total = self.output();
         let mut rows = vec![0.0f32; merged_rows * total];
         for (at, &block) in order.iter().enumerate() {

@@ -75,7 +75,7 @@ impl Vision {
             "gemma3" => Ok(Vision::Gemma3(Gemma3::bind(projector)?)),
             "idefics3" => Ok(Vision::Idefics3(Idefics3::bind(projector)?)),
             // Qwen2.5-Omni's encoder of images is Qwen2.5-VL's.
-            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" => {
+            "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "glm4v" => {
                 Ok(Vision::Qwen(Qwen::bind(projector)?))
             }
             "lfm2" | "d1omni_v" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
@@ -721,6 +721,63 @@ pub(crate) fn resize_positions(
         }
         for (out, sum) in row.iter_mut().zip(&sum) {
             *out = if total > 0.0 { sum / total } else { *sum };
+        }
+    }
+    out
+}
+
+/// The learned positions, a table of `side` by `side`, resized to `across`
+/// by `down` as ggml's bicubic filter resizes: Keys' cubic (a = -0.75) on
+/// the four nearest places of each axis, with the edges repeated and no
+/// smoothing when it shrinks. Kimi K2.5 and GLM-4V resize their tables so.
+pub(crate) fn bicubic_positions(
+    table: &[f32],
+    side: usize,
+    d: usize,
+    across: usize,
+    down: usize,
+) -> Vec<f32> {
+    if across == side && down == side {
+        return table[..side * side * d].to_vec();
+    }
+    let a = -0.75f32;
+    let near = |x: f32| ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    let far = |x: f32| ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+    // The four places and weights of each place of an axis of `count`.
+    let taps = |count: usize| -> Vec<([usize; 4], [f32; 4])> {
+        let scale = count as f32 / side as f32;
+        (0..count)
+            .map(|i| {
+                let x = (i as f32 + 0.5) / scale - 0.5;
+                let first = x.floor();
+                let dx = x - first;
+                let at = |offset: i64| (first as i64 + offset).clamp(0, side as i64 - 1) as usize;
+                let places = [at(-1), at(0), at(1), at(2)];
+                (
+                    places,
+                    [far(dx + 1.0), near(dx), near(1.0 - dx), far(2.0 - dx)],
+                )
+            })
+            .collect()
+    };
+    let (lines, columns) = (taps(down), taps(across));
+    let mut out = vec![0.0f32; across * down * d];
+    let mut inner = vec![0.0f32; d];
+    for (index, row) in out.chunks_mut(d).enumerate() {
+        let (line_places, line_weights) = lines[index / across];
+        let (column_places, column_weights) = columns[index % across];
+        // Down the lines first, then across, in ggml's order.
+        for (column, column_weight) in column_places.iter().zip(column_weights) {
+            inner.fill(0.0);
+            for (line, line_weight) in line_places.iter().zip(line_weights) {
+                let from = &table[(line * side + column) * d..][..d];
+                for (sum, value) in inner.iter_mut().zip(from) {
+                    *sum += line_weight * value;
+                }
+            }
+            for (out, value) in row.iter_mut().zip(&inner) {
+                *out += column_weight * value;
+            }
         }
     }
     out
