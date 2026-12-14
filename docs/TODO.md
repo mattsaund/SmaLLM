@@ -32,6 +32,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Nemotron's encoder of images (`nemotron_v2_vl`): a ViT with registers, a 2 by 2 merge, squared ReLU.
 - [x] Kimi-VL's MoonViT: resized learned positions and a 2D rope by column and line.
 - [x] PaddleOCR-VL's encoder: SigLIP with resized positions and a 2D rope, for its M-RoPE model.
+- [x] dots.ocr's encoder: 42 blocks with RMS norms and a 2D rope, a stretched image, an exact GELU.
 - [ ] The other encoders of images that llama.cpp has: Llama 4's, MiniCPM-V's, MobileVLM V1's, Inkling 2's and the
       rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.

@@ -85,7 +85,9 @@ impl Vision {
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
             "kimivl" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
-            "paddleocr" => Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?))),
+            "paddleocr" | "dots_ocr" => {
+                Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
+            }
             "mlp" | "mlp_norm" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -159,6 +161,17 @@ pub(crate) struct Common {
 
 impl Common {
     pub fn read(projector: &Projector) -> Result<Common> {
+        Common::read_sized(projector, true)
+    }
+
+    /// [`read`](Self::read) for encoders that size each image themselves and
+    /// whose files may give no image size, as dots.ocr's give none: zero
+    /// then.
+    pub fn read_unsized(projector: &Projector) -> Result<Common> {
+        Common::read_sized(projector, false)
+    }
+
+    fn read_sized(projector: &Projector, sized: bool) -> Result<Common> {
         let file = projector.gguf();
         let number = |key: &str| {
             file.get_usize(key)
@@ -176,8 +189,15 @@ impl Common {
         if std.iter().any(|&s| s == 0.0 || !s.is_finite()) {
             return Err(Error::format("the image's deviations are not usable"));
         }
+        let image_size = match sized {
+            true => number("clip.vision.image_size")?,
+            false => file
+                .get_usize("clip.vision.image_size")
+                .filter(|&value| value <= 1 << 16)
+                .unwrap_or(0),
+        };
         Ok(Common {
-            image_size: number("clip.vision.image_size")?,
+            image_size,
             patch_size: number("clip.vision.patch_size")?,
             mean: triple("clip.vision.image_mean", 0.0),
             std,

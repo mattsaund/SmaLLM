@@ -587,6 +587,13 @@ fn mobilevlm_v2_1_7b_sees() {
     check_seeing("MobileVLM_V2-1.7B");
 }
 
+/// dots.ocr's encoder of 42 blocks with RMS norms and a 2D rope, reading
+/// the text of `text.png`.
+#[test]
+fn dots_ocr_reads() {
+    check_seeing("dots.ocr");
+}
+
 /// PaddleOCR-VL's SigLIP with a 2D rope, under its M-RoPE model, reading
 /// the text of `text.png`.
 #[test]

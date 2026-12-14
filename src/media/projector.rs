@@ -333,6 +333,7 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "lfm3vl") => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "paddleocr") => ("<|IMAGE_START|>", "<|IMAGE_END|>"),
+        (Kind::Image, "dots_ocr") => ("<|img|>", "<|endofimg|>"),
         (Kind::Image, "gemma4v" | "gemma4uv") => ("<|image>", "<image|>"),
         (Kind::Image, "pixtral") => ("", "[IMG_END]"),
         (Kind::Image, "lightonocr") => ("<|im_start|>", "<|im_end|>"),
