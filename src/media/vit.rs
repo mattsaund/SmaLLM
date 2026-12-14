@@ -554,6 +554,11 @@ pub(crate) fn layer_norm_rows(
     out: &mut [f32],
 ) {
     let d = norm.gain.len();
+    if d == 0 {
+        // No gains, no norm.
+        out.copy_from_slice(x);
+        return;
+    }
     let rows = x.len() / d;
     let out_at = super::SharedOut(out.as_mut_ptr());
     projector.pool().ranges(rows, 64, &|range: Range<usize>| {

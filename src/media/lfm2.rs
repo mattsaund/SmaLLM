@@ -54,6 +54,9 @@ pub(crate) struct Lfm2 {
     filter: Filter,
     /// Resized as torchvision resizes, as the model was trained.
     torch: bool,
+    /// D1-Omni's encoder (`d1omni_v`): the same tiles without the text
+    /// that names them, and an exact GELU in the projector.
+    d1: bool,
 }
 
 impl Lfm2 {
@@ -159,6 +162,7 @@ impl Lfm2 {
             max_pixels: 256.0 * area,
             filter,
             torch,
+            d1: settings.projector == "d1omni_v",
         })
     }
 
@@ -186,17 +190,21 @@ impl Lfm2 {
         let mut pieces = Vec::with_capacity(2 * across * down + 2);
         for y in 0..down {
             for x in 0..across {
-                pieces.push(Piece::Markup(format!(
-                    "<|img_row_{}_col_{}|>",
-                    y + 1,
-                    x + 1
-                )));
+                if !self.d1 {
+                    pieces.push(Piece::Markup(format!(
+                        "<|img_row_{}_col_{}|>",
+                        y + 1,
+                        x + 1
+                    )));
+                }
                 let part = resize::crop(&refined, x * tile, y * tile, tile, tile);
                 let index = 1 + y * across + x;
                 pieces.push(Piece::Media(self.picture(projector, &part, id, index)?));
             }
         }
-        pieces.push(Piece::Markup("<|img_thumbnail|>".to_string()));
+        if !self.d1 {
+            pieces.push(Piece::Markup("<|img_thumbnail|>".to_string()));
+        }
         pieces.push(Piece::Media(self.picture(projector, &overview, id, 0)?));
         Ok(pieces)
     }
@@ -299,15 +307,32 @@ impl Lfm2 {
             .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
         let merged = merge_patches(&x, d, across, down, self.scale);
         let cols = d * self.scale * self.scale;
+        // The norm where the file has one, as llama.cpp: the gains with it,
+        // and the bias where there is one.
         let mut normed = vec![0.0f32; merged.len()];
-        vit::layer_norm_rows(projector, &merged, &self.norm, 1e-5, &mut normed);
+        match self.norm.gain.is_empty() {
+            false => vit::layer_norm_rows(projector, &merged, &self.norm, 1e-5, &mut normed),
+            true => {
+                normed.copy_from_slice(&merged);
+                if !self.norm.bias.is_empty() {
+                    for row in normed.chunks_mut(self.norm.bias.len()) {
+                        vit::add(row, &self.norm.bias);
+                    }
+                }
+            }
+        }
         let count = merged.len() / cols;
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &normed, cols, &mut [(&self.up, &mut hidden)]);
         let ones = vec![1.0f32; self.up.rows];
         let kernels = projector.kernels();
         for row in hidden.chunks_mut(self.up.rows) {
-            kernels.gelu_mul(row, &ones);
+            match self.d1 {
+                true => row
+                    .iter_mut()
+                    .for_each(|value| *value = super::whisper::gelu_exact(*value)),
+                false => kernels.gelu_mul(row, &ones),
+            }
         }
         let mut rows = vec![0.0f32; count * self.down.rows];
         let width_in = self.up.rows;

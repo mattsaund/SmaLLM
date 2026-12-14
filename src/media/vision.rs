@@ -77,7 +77,7 @@ impl Vision {
             "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" => {
                 Ok(Vision::Qwen(Qwen::bind(projector)?))
             }
-            "lfm2" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
+            "lfm2" | "d1omni_v" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
             "pixtral" | "lightonocr" => Ok(Vision::Pixtral(Pixtral::bind(projector)?)),

@@ -59,6 +59,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **D1-Omni sees and hears.** Its images are read as LFM2-VL's, without
+  the text that names the tiles and with an exact GELU, and its sounds by
+  the FastConformer with a residual network after the projector, at most 30
+  seconds at a time. The rows of ggml-org's test model agree with
+  llama.cpp's to 0.99999 and 0.9999.
 - **GLM-ASR, Higgs Audio, MERaLiON and Music Flamingo hear,** through
   Whisper's encoder and their own projectors. Higgs Audio reads 4 seconds at
   a time, each with its own spectrogram, and downsamples with a depthwise

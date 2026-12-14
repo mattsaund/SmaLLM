@@ -147,16 +147,27 @@ pub(crate) struct Conformer {
     heads: usize,
     flavor: Flavor,
     adapter: Adapter,
+    /// D1-Omni's residual network after the adapter: a layer norm, a map,
+    /// an exact GELU and a map, added to the rows (`d1omni_a`).
+    residual: Option<(Norm, Linear, Linear)>,
 }
+
+/// D1-Omni reads at most 30 seconds, and at least half a second.
+const D1_MOST: usize = 30 * 16_000;
+const D1_LEAST: usize = 16_000 / 2;
 
 /// The rows a spectrogram of `frames` frames makes: three halvings.
 fn rows_of(frames: usize) -> usize {
     frames.div_ceil(2).div_ceil(2).div_ceil(2)
 }
 
-/// How many rows [`Conformer::encode`] makes of `samples` samples.
-pub(crate) fn rows_for(samples: usize) -> usize {
-    rows_of(samples / HOP + 1)
+/// How many rows [`Conformer::encode`] makes of `samples` samples: D1-Omni
+/// (`d1`) reads a frame for each hop of at most 30 seconds.
+pub(crate) fn rows_for(samples: usize, d1: bool) -> usize {
+    match d1 {
+        true => rows_of(samples.clamp(D1_LEAST, D1_MOST) / HOP),
+        false => rows_of(samples / HOP + 1),
+    }
 }
 
 impl Conformer {
@@ -327,7 +338,20 @@ impl Conformer {
                 (filters, projector.vector("a.window", WINDOW)?, adapter)
             }
         };
+        let residual = match settings.projector == "d1omni_a" {
+            true => {
+                let output = rows("mm.a.mlp.3.weight")?;
+                let inner = rows("mm.a.mlp.5.weight")?;
+                Some((
+                    projector.norm("mm.a.mlp.4", output)?,
+                    projector.linear("mm.a.mlp.5", inner, output)?,
+                    projector.linear("mm.a.mlp.6", output, inner)?,
+                ))
+            }
+            false => None,
+        };
         Ok(Conformer {
+            residual,
             mel: MagnitudeMel::of_power(FFT, &window, HOP, filters, 5.960_464_5e-8),
             bands,
             first,
@@ -351,6 +375,17 @@ impl Conformer {
 
     /// The media of a sound at 16 kHz: all of it at once.
     pub fn encode(&self, projector: &Projector, samples: &[f32], id: u64) -> Result<Arc<Media>> {
+        // D1-Omni cuts the sound at 30 seconds and pads it to half a second.
+        let padded_sound;
+        let samples = match self.residual.is_some() {
+            true => {
+                let mut sound = samples[..samples.len().min(D1_MOST)].to_vec();
+                sound.resize(sound.len().max(D1_LEAST), 0.0);
+                padded_sound = sound;
+                &padded_sound[..]
+            }
+            false => samples,
+        };
         let n = samples.len();
         let kept = n / HOP;
         if kept < 2 {
@@ -383,6 +418,18 @@ impl Conformer {
                 };
             }
         }
+        // D1-Omni reads a frame for each hop, without the last one of the
+        // centered padding (NeMo's sequence length).
+        let (mel, frames) = match self.residual.is_some() && frames > kept {
+            true => {
+                let trimmed: Vec<f32> = mel
+                    .chunks(frames)
+                    .flat_map(|band| band[..kept].iter().copied())
+                    .collect();
+                (trimmed, kept)
+            }
+            false => (mel, frames),
+        };
         let rows = self.rows(projector, &mel, frames);
         Ok(Arc::new(Media::new(rows, self.output(), Layout::Line, id)?))
     }
@@ -501,6 +548,18 @@ impl Conformer {
         }
         let mut out = vec![0.0f32; n * down_map.rows];
         vit::multiply(projector, &up, hidden, &mut [(down_map, &mut out)]);
+        if let Some((norm, up_map, down_map)) = &self.residual {
+            let width = down_map.rows;
+            let mut normed = vec![0.0f32; out.len()];
+            vit::layer_norm_rows(projector, &out, norm, EPS, &mut normed);
+            let inner = up_map.rows;
+            let mut h = vec![0.0f32; n * inner];
+            vit::multiply(projector, &normed, width, &mut [(up_map, &mut h)]);
+            h.iter_mut().for_each(|value| *value = gelu_exact(*value));
+            let mut added = vec![0.0f32; n * width];
+            vit::multiply(projector, &h, inner, &mut [(down_map, &mut added)]);
+            vit::add(&mut out, &added);
+        }
         out
     }
 
