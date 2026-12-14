@@ -362,7 +362,7 @@ impl Kernels {
     /// One element of Mamba 1's state over a block of channels, each of
     /// which decays at a rate of its own: `state = state * exp(delta *
     /// rate) + b * input`, and `sums += state * c`, where `bc` is `[b, c]`.
-    /// The exponential is [`exp_approx`]'s, on as many lanes as there are.
+    /// The exponential is `scalar::exp_approx`'s, on as many lanes as there are.
     #[inline]
     pub fn selective_step(
         &self,
