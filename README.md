@@ -2,18 +2,18 @@
 
 SmaLLM is an inference engine for language models in GGUF format, the format
 llama.cpp and Ollama use. It targets single-board computers, mini PCs and old
-laptops, and uses GPUs where there are some. One binary of 1.8 to 3.3 MB, no
+laptops, and uses GPUs where there are some. One binary of 2.2 to 4.0 MB, no
 dependencies, no required configuration. Anonymous memory beyond the mapped
 model file is a few MB.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-2.73 MB Linux (x86_64), 2.15 MB Linux (arm64)\
-3.09 MB and 2.51 MB for the same with GPUs\
-2.18 MB Linux (armv7), 1.76 MB Linux (riscv64)\
-2.88 MB macOS (Intel), 2.36 MB macOS (Apple silicon)\
-3.30 MB Windows (x86_64), 2.68 MB Windows (arm64)
+3.44 MB Linux (x86_64), 2.67 MB Linux (arm64)\
+3.81 MB and 3.03 MB for the same with GPUs\
+2.66 MB Linux (armv7), 2.15 MB Linux (riscv64)\
+3.59 MB macOS (Intel), 2.94 MB macOS (Apple silicon)\
+4.04 MB Windows (x86_64), 3.21 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB. llama.cpp b12870: 637 MB. [Memory](#memory) has the method and the
@@ -364,8 +364,8 @@ llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 1.76 to 3.30 MB depending on the
-platform. The engine as a shared library is 1.84 to 2.59 MB. llama.cpp
+The program (chat, server, downloader) is 2.15 to 4.04 MB depending on the
+platform. The engine as a shared library is 1.88 to 2.62 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -374,7 +374,7 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-3.9 MB.
+4.7 MB.
 
 ## Context
 

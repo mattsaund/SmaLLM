@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## 0.8.0 - unreleased
+## 0.8.0 - 2026-12-14
 
 - **GPT-J.** llama.cpp names the architecture but has no graph for it, so
   SmaLLM's follows Hugging Face's: attention and the network side by side
@@ -295,6 +295,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Llama 3.2 1B in IQ3_M reads prompts 2 percent faster on its two A76 cores.
   It generates as fast as llama.cpp there (4.9 tokens per second against
   4.96) and reads prompts 6.7 times as fast (48.1 against 7.2).
+- Programs are larger, 2.15 to 4.04 MB (1.76 to 3.30 in 0.7.8), for the
+  encoders of images and sounds. On Linux, x86-64 is 3.44 MB (2.73), 3.81 MB
+  with GPUs (3.09), and ARM64 2.67 MB (2.15). The library is 1.88 to 2.62 MB
+  (1.84 to 2.59).
 
 ## 0.7.8 - 2026-12-09
 
