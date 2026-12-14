@@ -690,6 +690,13 @@ fn hunyuan_ocr_reads() {
     check_seeing("HunyuanOCR");
 }
 
+/// MiniCPM-V 4.6: SigLIP with a merger of 2 by 2 patches within it and
+/// another after it, reading the text of `text.png`.
+#[test]
+fn minicpm_v_4_6_reads() {
+    check_seeing("MiniCPM-V-4.6");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

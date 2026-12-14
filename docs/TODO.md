@@ -58,10 +58,14 @@ The leads in speed, memory and size have to hold. These come first:
       Tencent's code resizes images with a bicubic filter and has exact GELUs, where llama.cpp uses Lanczos and
       tanh. Its rows match Tencent's code to 1.000000 with float rows (0.9992 rounded to 8 bits), llama.cpp's to
       0.996 (a photo's worst row 0.84), and it encodes 1.2 times as fast.
-- [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's and HunyuanOCR's meet theirs. InternVL3's tiles take 1.7 times as
+- [ ] Rows as floats for other Q8_0 encoders, as DeepSeek-OCR's and HunyuanOCR's meet theirs: so far where 8-bit
+      rows leave some row under about 0.95 of exact (0.62 and 0.92 there, 0.98 for MiniCPM-V 4.6). InternVL3's tiles take 1.7 times as
       long that way and Gemma 4's 1.3 times, so it would need to buy them more than it costs.
-- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.6's and 4.7's (their merger inside the encoder),
-      Inkling 2's and the rest.
+- [x] MiniCPM-V 4.6's: SigLIP with a merger of 2 by 2 patches inside it, after the block the file names, and
+      MiniCPM-OCR's merger after it. Its rows agree with llama.cpp's to 0.999999 on the same weights in floats, and
+      it encodes 1.16 to 1.2 times as fast. Rounded to 8 bits its rows end 0.9994 from exact, none under 0.98.
+- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.7's (4.6's with a 2D canvas of positions in its
+      model), Inkling 2's and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.

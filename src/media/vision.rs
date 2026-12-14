@@ -102,7 +102,7 @@ impl Vision {
             }
             "llama4" => Ok(Vision::Llama4(Box::new(Llama4::bind(projector)?))),
             "granite4_vision" => Ok(Vision::Granite4(Box::new(Granite4Vision::bind(projector)?))),
-            "resampler" | "minicpm_ocr_1_0" => {
+            "resampler" | "minicpm_ocr_1_0" | "minicpmv4_6" => {
                 Ok(Vision::MiniCpm(Box::new(MiniCpmV::bind(projector)?)))
             }
             "janus_pro" => Ok(Vision::Janus(Box::new(Janus::bind(projector)?))),

@@ -181,7 +181,7 @@ GPT-J, which it names but cannot run:
   D1-Omni, Granite Speech and Nemotron's Parakeet through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL,
   Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, GLM-4.1V to
-  GLM-4.6V, MiniCPM-V 2.5 to 4.5, MiniCPM-o 2.6, MiniCPM-OCR 1.0, LFM2-VL,
+  GLM-4.6V, MiniCPM-V 2.5 to 4.6, MiniCPM-o 2.6, MiniCPM-OCR 1.0, LFM2-VL,
   LFM3, D1-Omni, InternVL, Pixtral, Mistral Small 3.1, Ministral 3,
   LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and MobileVLM
   V2, moondream2, Granite Vision 3 and 4.1, GLM-Edge, Nemotron, Kimi-VL,

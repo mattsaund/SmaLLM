@@ -59,6 +59,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **MiniCPM-V 4.6 sees.** Its SigLIP merges squares of 2 by 2 patches
+  halfway through: each square attends to itself, and its four rows go
+  through a network beside their mean, so the later blocks read a quarter
+  of the rows. MiniCPM-OCR's merger follows. Its rows agree with llama.cpp's
+  to 0.999999 on the same weights, and come 1.2 times as fast.
 - **HunyuanOCR reads.** Its encoder is a ViT whose learned positions are
   resized as Tencent's code resizes them, and a projector of two
   convolutions with a newline row after each line and a learned row before

@@ -24,7 +24,7 @@
 //! | `pixtral.rs`   | Pixtral's and LightOnOCR's, with a 2D rope.          |
 //! | `llama4.rs`    | Llama 4's ViT with a 2D rope and a pixel shuffle.    |
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
-//! | `minicpmv.rs`  | MiniCPM-V's slices and resampler.                    |
+//! | `minicpmv.rs`  | MiniCPM-V's slices, resampler and mergers.           |
 //! | `deepseekocr.rs` | DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2. |
 //! | `hunyuan.rs`   | HunyuanOCR's ViT and convolution projector.          |
 //! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |

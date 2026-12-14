@@ -4,6 +4,13 @@
 //! 2 by 2 patches instead (a layer norm and a GELU network), in sides of
 //! whole squares of them.
 //!
+//! MiniCPM-V 4.6's (`minicpmv4_6`) has that merger, and another within the
+//! encoder, after the block the file names: each square of 2 by 2 patches
+//! attends to itself, and its four rows side by side, normalized, go
+//! through a GELU network (with tanh) and are added to their mean. The
+//! blocks after it read a quarter of the rows, and the pieces are whole
+//! squares of 4 by 4 patches.
+//!
 //! An image is read as MiniCPM-V's own processor reads it. One that covers
 //! no more than a slice of 448 by 448 pixels is resized to about that area
 //! with its shape kept. A larger one is read whole at about that size, and
@@ -58,6 +65,24 @@ pub(crate) struct MiniCpmV {
     /// puts the image's number first.
     old_slices: bool,
     max_slices: usize,
+    /// MiniCPM-V 4.6's merger within the encoder, where the file has one.
+    inner: Option<Box<InnerMerger>>,
+}
+
+/// MiniCPM-V 4.6's merger within the encoder, after block `after`: attention
+/// within each square of 2 by 2 patches, then the square's rows side by
+/// side, normalized, through a GELU network, plus their mean. The blocks
+/// after it read a quarter of the rows.
+struct InnerMerger {
+    after: usize,
+    norm: Norm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    square_norm: Norm,
+    up: Linear,
+    down: Linear,
 }
 
 /// What makes the language model's rows of a piece's patches.
@@ -117,21 +142,30 @@ impl MiniCpmV {
             return Err(Error::format("the positions have another width"));
         }
         let ocr = settings.projector == "minicpm_ocr_1_0";
+        let v46 = settings.projector == "minicpmv4_6";
         let version = file.get_usize("clip.minicpmv_version").unwrap_or(2);
-        if !ocr && !matches!(version, 2..=6 | 100_045) {
+        if !ocr && !v46 && !matches!(version, 2..=6 | 100_045) {
             return Err(Error::unsupported(format!("MiniCPM-V's version {version}")));
         }
-        let (projection, align) = match ocr {
+        let mut inner = None;
+        let (projection, align) = match ocr || v46 {
             true => {
-                // Only the merger at the end ("4x"): the files of 16x merge
-                // within the encoder as well.
+                // The merger at the end ("4x"), and for MiniCPM-V 4.6's
+                // files of 16x the one within the encoder before it.
                 let merge = file
                     .get_usize("clip.vision.projector.scale_factor")
                     .unwrap_or(4);
-                if merge != 2 {
-                    return Err(Error::unsupported(
-                        "MiniCPM-OCR files that merge within the encoder",
-                    ));
+                match (merge, v46) {
+                    (2, _) => {}
+                    (4, true) => {
+                        let merger = InnerMerger::bind(projector, width, settings.layers)?;
+                        inner = Some(Box::new(merger));
+                    }
+                    _ => {
+                        return Err(Error::unsupported(
+                            "MiniCPM-OCR files that merge within the encoder",
+                        ));
+                    }
                 }
                 let merged = width * 4;
                 let rows = |name: &str| -> Result<usize> {
@@ -146,7 +180,10 @@ impl MiniCpmV {
                     up: projector.linear("mm.up", hidden, merged)?,
                     down: projector.linear("mm.down", output, hidden)?,
                 };
-                (projection, common.patch_size * 2)
+                // MiniCPM-V 4.6's pieces are whole squares of 4 by 4
+                // patches, as its processor makes them, whichever merge.
+                let squares = if v46 { 4 } else { 2 };
+                (projection, common.patch_size * squares)
             }
             false => (
                 Projection::Resampler(Box::new(Resampler::bind(projector, width, settings.eps)?)),
@@ -157,7 +194,8 @@ impl MiniCpmV {
             positions: positions.matrix,
             projection,
             align,
-            old_slices: !ocr && version == 2,
+            old_slices: !ocr && !v46 && version == 2,
+            inner,
             max_slices: file
                 .get_usize("clip.vision.max_slice_nums")
                 .unwrap_or(9)
@@ -259,14 +297,35 @@ impl MiniCpmV {
             read_row(map, &self.positions, entry, &mut position);
             vit::add(row, &position);
         }
-        self.vit
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
+        // The blocks, and MiniCPM-V 4.6's merger within them, which halves
+        // the sides of the grid.
+        let (mut columns, mut lines) = (across, down);
+        match &self.inner {
+            Some(merger) => {
+                let blocks = self.vit.blocks.len();
+                let first = Pass {
+                    blocks: Some(0..merger.after + 1),
+                    ..Pass::default()
+                };
+                self.vit.run(projector, &mut x, &first, |_, _| Ok(()))?;
+                x = merger.run(projector, &x, (columns, lines), &self.vit);
+                (columns, lines) = (columns / 2, lines / 2);
+                let rest = Pass {
+                    blocks: Some(merger.after + 1..blocks),
+                    ..Pass::default()
+                };
+                self.vit.run(projector, &mut x, &rest, |_, _| Ok(()))?;
+            }
+            None => self
+                .vit
+                .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?,
+        }
         let rows = match &self.projection {
             Projection::Resampler(resampler) => {
-                resampler.run(projector, &x, d, across, self.vit.eps)
+                resampler.run(projector, &x, d, columns, self.vit.eps)
             }
             Projection::Merger { norm, up, down } => {
-                let merged = merge_patches(&x, d, across, down_of(x.len() / d, across), 2);
+                let merged = merge_patches(&x, d, columns, lines, 2);
                 let cols = d * 4;
                 let mut normed = vec![0.0f32; merged.len()];
                 vit::layer_norm_rows(projector, &merged, norm, self.vit.eps, &mut normed);
@@ -283,6 +342,127 @@ impl MiniCpmV {
         };
         let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
         Ok(Arc::new(Media::new(rows, self.width(), Layout::Line, id)?))
+    }
+}
+
+impl InnerMerger {
+    fn bind(projector: &Projector, width: usize, layers: usize) -> Result<InnerMerger> {
+        let file = projector.gguf();
+        let after = file
+            .get_array("clip.vision.wa_layer_indexes")
+            .and_then(|array| array.number(0))
+            .map(|value| value as usize)
+            .filter(|&after| after + 1 < layers)
+            .ok_or_else(|| Error::format("the merger within the encoder has no place"))?;
+        let name = |part: &str| format!("v.vit_merger.{part}");
+        let hidden = file
+            .tensor(&name("ds_ffn_up.weight"))
+            .map(|tensor| tensor.rows())
+            .ok_or_else(|| Error::format("missing tensor: v.vit_merger.ds_ffn_up.weight"))?;
+        Ok(InnerMerger {
+            after,
+            norm: projector.norm(&name("ln1"), width)?,
+            q: projector.linear(&name("attn_q"), width, width)?,
+            k: projector.linear(&name("attn_k"), width, width)?,
+            v: projector.linear(&name("attn_v"), width, width)?,
+            out: projector.linear(&name("attn_out"), width, width)?,
+            square_norm: projector.norm(&name("ds_ln"), 4 * width)?,
+            up: projector.linear(&name("ds_ffn_up"), hidden, 4 * width)?,
+            down: projector.linear(&name("ds_ffn_down"), width, hidden)?,
+        })
+    }
+
+    /// The rows of a grid of `across` by `down` patches merged into a
+    /// quarter of them, a grid of half the sides, line by line.
+    fn run(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        (across, down): (usize, usize),
+        vit: &Vit,
+    ) -> Vec<f32> {
+        let (d, heads, head_dim, eps) = (vit.width, vit.heads, vit.head_dim, vit.eps);
+        let n = across * down;
+        let mut h = vec![0.0f32; n * d];
+        vit::layer_norm_rows(projector, x, &self.norm, eps, &mut h);
+        let (mut q, mut k, mut v) = (
+            vec![0.0f32; n * d],
+            vec![0.0f32; n * d],
+            vec![0.0f32; n * d],
+        );
+        vit::multiply(
+            projector,
+            &h,
+            d,
+            &mut [(&self.q, &mut q), (&self.k, &mut k), (&self.v, &mut v)],
+        );
+        // Each row attends to the four of its square, a head at a time:
+        // sixteen scores, too few to share among threads.
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        for square in 0..n / 4 {
+            let (line, column) = (square / (across / 2), square % (across / 2));
+            let first = 2 * line * across + 2 * column;
+            let rows = [first, first + 1, first + across, first + across + 1];
+            for head in 0..heads {
+                let at = |values: &[f32], row: usize| -> Vec<f64> {
+                    values[row * d + head * head_dim..][..head_dim]
+                        .iter()
+                        .map(|&value| f64::from(value))
+                        .collect()
+                };
+                let keys: Vec<Vec<f64>> = rows.iter().map(|&row| at(&k, row)).collect();
+                let values: Vec<Vec<f64>> = rows.iter().map(|&row| at(&v, row)).collect();
+                for &row in &rows {
+                    let query = at(&q, row);
+                    let mut scores: Vec<f64> = keys
+                        .iter()
+                        .map(|key| query.iter().zip(key).map(|(a, b)| a * b).sum::<f64>() * scale)
+                        .collect();
+                    let most = scores.iter().copied().fold(f64::MIN, f64::max);
+                    scores
+                        .iter_mut()
+                        .for_each(|score| *score = (*score - most).exp());
+                    let total: f64 = scores.iter().sum();
+                    let out = &mut h[row * d + head * head_dim..][..head_dim];
+                    for (i, value) in out.iter_mut().enumerate() {
+                        let mixed: f64 = scores.iter().zip(&values).map(|(s, v)| s * v[i]).sum();
+                        *value = (mixed / total) as f32;
+                    }
+                }
+            }
+        }
+        let mut attended = vec![0.0f32; n * d];
+        vit::multiply(projector, &h, d, &mut [(&self.out, &mut attended)]);
+        drop((h, q, k, v));
+        vit::add(&mut attended, x);
+        // Each square's four rows side by side, normalized, through the
+        // network (GELU with tanh), plus their mean.
+        let merged = merge_patches(&attended, d, across, down, 2);
+        drop(attended);
+        let count = n / 4;
+        let mut normed = vec![0.0f32; merged.len()];
+        vit::layer_norm_rows(projector, &merged, &self.square_norm, eps, &mut normed);
+        let mut hidden = vec![0.0f32; count * self.up.rows];
+        vit::multiply(projector, &normed, 4 * d, &mut [(&self.up, &mut hidden)]);
+        drop(normed);
+        let ones = vec![1.0f32; self.up.rows];
+        for row in hidden.chunks_mut(self.up.rows) {
+            projector.kernels().gelu_mul(row, &ones);
+        }
+        let mut out = vec![0.0f32; count * d];
+        vit::multiply(
+            projector,
+            &hidden,
+            self.up.rows,
+            &mut [(&self.down, &mut out)],
+        );
+        for (row, square) in out.chunks_mut(d).zip(merged.chunks(4 * d)) {
+            for (c, value) in row.iter_mut().enumerate() {
+                let sum = square[c] + square[d + c] + square[2 * d + c] + square[3 * d + c];
+                *value += sum * 0.25;
+            }
+        }
+        out
     }
 }
 
@@ -402,11 +582,6 @@ impl Resampler {
         );
         rows
     }
-}
-
-/// The lines of a grid of `count` places, `across` a line.
-fn down_of(count: usize, across: usize) -> usize {
-    count / across.max(1)
 }
 
 /// `length` rounded to the nearest whole multiple of `align`, halves to

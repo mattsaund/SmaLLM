@@ -171,6 +171,10 @@ pub(crate) struct Pass<'a> {
     /// given ([`attend_biased`]): DeepSeek-OCR 2's mask, which lets its
     /// queries see only the queries before them.
     pub bias: Option<Bias<'a>>,
+    /// The blocks to run, where not all of them: MiniCPM-V 4.6 merges its
+    /// rows between two runs. The norm before the blocks comes with the
+    /// first, and the norm after them with the last.
+    pub blocks: Option<Range<usize>>,
 }
 
 impl Vit {
@@ -361,11 +365,18 @@ impl Vit {
         // The window of blocks that see the whole image.
         let whole_image = 0..n;
         let scale = self.score_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
-        if let Some(norm) = &self.pre_norm {
+        let range = pass.blocks.clone().unwrap_or(0..self.blocks.len());
+        if let Some(norm) = self.pre_norm.as_ref().filter(|_| range.start == 0) {
             let input = x.to_vec();
             self.norm(projector, &input, norm, x);
         }
-        for (index, block) in self.blocks.iter().enumerate() {
+        for (index, block) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .skip(range.start)
+            .take(range.len())
+        {
             let extras = &block.extras;
             self.norm(projector, x, &block.norm1, &mut h);
             if [Q, K, V].iter().all(|&at| extras.clamps[at].is_none()) {
@@ -463,7 +474,11 @@ impl Vit {
                 tap(index, x)?;
             }
         }
-        if let Some(norm) = &self.post_norm {
+        if let Some(norm) = self
+            .post_norm
+            .as_ref()
+            .filter(|_| range.end == self.blocks.len())
+        {
             let input = x.to_vec();
             self.norm(projector, &input, norm, x);
         }
