@@ -228,6 +228,7 @@ SmaLLM/
 │   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
 │   │   ├── deepseekocr.rs   DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2
 │   │   ├── hunyuan.rs       HunyuanOCR's ViT and convolution projector
+│   │   ├── magevl.rs        Mage-VL's ViT, whose pairs turn by two angles
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
 │   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── nemotron.rs      Nemotron's, a ViT with registers

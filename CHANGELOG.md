@@ -59,6 +59,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Mage-VL sees.** Its ViT turns queries and keys by a 3D rope in which the
+  two numbers of a pair take angles of their own, as Microsoft's
+  interleaved rotation meets its table of angles. Its rows meet their maps
+  as floats, as DeepSeek-OCR's and HunyuanOCR's do: rounded to 8 bits, one
+  row of a small image ends at 0.71 of exact.
 - **MiniCPM-V 4.6 sees.** Its SigLIP merges squares of 2 by 2 patches
   halfway through: each square attends to itself, and its four rows go
   through a network beside their mean, so the later blocks read a quarter

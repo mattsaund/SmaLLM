@@ -27,6 +27,7 @@
 //! | `minicpmv.rs`  | MiniCPM-V's slices, resampler and mergers.           |
 //! | `deepseekocr.rs` | DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2. |
 //! | `hunyuan.rs`   | HunyuanOCR's ViT and convolution projector.          |
+//! | `magevl.rs`    | Mage-VL's ViT, whose pairs turn by two angles.       |
 //! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
@@ -58,6 +59,7 @@ mod lfm3a;
 mod lfm3vl;
 mod llama4;
 mod llava;
+mod magevl;
 mod minicpmv;
 mod mobilenet;
 mod nemotron;

@@ -42,10 +42,6 @@ use crate::model::{Layout, Linear, Media};
 /// The epsilon of the projector's RMS norms.
 const EPS: f32 = 1e-5;
 
-/// The widest shape an image may have, one side over the other, as
-/// Tencent's processor allows.
-const MAX_RATIO: f64 = 200.0;
-
 /// HunyuanOCR's encoder of images.
 pub(crate) struct HunyuanOcr {
     common: Common,
@@ -198,7 +194,7 @@ impl HunyuanOcr {
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let patch = self.common.patch_size;
         let factor = patch * self.merge;
-        let (width, height) = smart_size(
+        let (width, height) = resize::smart_size(
             image.width(),
             image.height(),
             factor,
@@ -255,63 +251,5 @@ impl HunyuanOcr {
         };
         let media = Media::new(rows, d, layout, media_id(projector, image))?;
         Ok(Arc::new(media))
-    }
-}
-
-/// The size an image of `width` by `height` is resized to, as Tencent's
-/// `smart_resize` finds it in double precision: each side the nearest whole
-/// multiple of `factor`, halves to even, then shrunk or grown to keep its
-/// shape within `min_pixels` and `max_pixels`.
-fn smart_size(
-    width: usize,
-    height: usize,
-    factor: usize,
-    min_pixels: usize,
-    max_pixels: usize,
-) -> Result<(usize, usize)> {
-    let factor = factor as f64;
-    let (w, h) = (width as f64, height as f64);
-    if w.max(h) / w.min(h) > MAX_RATIO {
-        return Err(Error::invalid(format!(
-            "an image of {width} by {height} is too narrow"
-        )));
-    }
-    let whole = |side: f64| (side / factor).round_ties_even() * factor;
-    let (mut w_bar, mut h_bar) = (whole(w), whole(h));
-    if w_bar * h_bar > max_pixels as f64 {
-        let beta = (w * h / max_pixels as f64).sqrt();
-        w_bar = factor.max((w / beta / factor).floor() * factor);
-        h_bar = factor.max((h / beta / factor).floor() * factor);
-    } else if w_bar * h_bar < min_pixels as f64 {
-        let beta = (min_pixels as f64 / (w * h)).sqrt();
-        w_bar = (w * beta / factor).ceil() * factor;
-        h_bar = (h * beta / factor).ceil() * factor;
-    }
-    Ok((w_bar as usize, h_bar as usize))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn images_are_sized_as_tencents_processor_sizes_them() {
-        // From Tencent's smart_resize, with a factor of 32 and 512 by 512 to
-        // 2,048 by 2,048 pixels.
-        let cases = [
-            ((654, 150), (1088, 256)),
-            ((640, 488), (640, 480)),
-            ((1100, 900), (1088, 896)),
-            ((4000, 3000), (2336, 1760)),
-            ((300, 1100), (288, 1088)),
-            ((2049, 31), (4192, 64)),
-            ((1000, 1000), (992, 992)),
-            ((3000, 1000), (3008, 992)),
-        ];
-        for ((width, height), expected) in cases {
-            let got = smart_size(width, height, 32, 512 * 512, 2048 * 2048).unwrap();
-            assert_eq!(got, expected, "{width} by {height}");
-        }
-        assert!(smart_size(4000, 10, 32, 512 * 512, 2048 * 2048).is_err());
     }
 }

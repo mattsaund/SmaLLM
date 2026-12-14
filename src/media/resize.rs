@@ -11,6 +11,7 @@
 //! models trained with it (LFM2-VL): the same, but for weights rounded to 16
 //! bits, with as many bits after the point as the largest weight leaves.
 
+use crate::error::{Error, Result};
 use crate::image::Image;
 
 /// The filter of a resize.
@@ -320,6 +321,40 @@ fn resize_with(image: &Image, width: usize, height: usize, filter: Filter, torch
     Image::new(width, height, pixels).expect("the sizes were made for the pixels")
 }
 
+/// The size an image of `width` by `height` is resized to, as the
+/// `smart_resize` of transformers' Qwen2-VL processor finds it in double
+/// precision, which HunyuanOCR's and Mage-VL's processors share: each side
+/// the nearest whole multiple of `factor`, halves to even, then shrunk or
+/// grown to keep its shape within `min_pixels` and `max_pixels`. An image
+/// more than 200 times as wide as tall, or as tall as wide, is refused.
+pub(crate) fn smart_size(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> Result<(usize, usize)> {
+    let factor = factor as f64;
+    let (w, h) = (width as f64, height as f64);
+    if w.max(h) / w.min(h) > 200.0 {
+        return Err(Error::invalid(format!(
+            "an image of {width} by {height} is too narrow"
+        )));
+    }
+    let whole = |side: f64| (side / factor).round_ties_even() * factor;
+    let (mut w_bar, mut h_bar) = (whole(w), whole(h));
+    if w_bar * h_bar > max_pixels as f64 {
+        let beta = (w * h / max_pixels as f64).sqrt();
+        w_bar = factor.max((w / beta / factor).floor() * factor);
+        h_bar = factor.max((h / beta / factor).floor() * factor);
+    } else if w_bar * h_bar < min_pixels as f64 {
+        let beta = (min_pixels as f64 / (w * h)).sqrt();
+        w_bar = (w * beta / factor).ceil() * factor;
+        h_bar = (h * beta / factor).ceil() * factor;
+    }
+    Ok((w_bar as usize, h_bar as usize))
+}
+
 /// `image` resized to fit inside `width` by `height` with its shape kept,
 /// and padded with `color` to that size, centered: `mtmd`'s padding that
 /// rounds the fitted size up.
@@ -568,5 +603,26 @@ mod tests {
         for (got, want) in out.iter().zip(expected) {
             assert!((f64::from(*got) - want).abs() < 1e-4, "{out:?}");
         }
+    }
+
+    #[test]
+    fn images_are_sized_as_qwen2_vls_processor_sizes_them() {
+        // From Tencent's smart_resize (Qwen2-VL's), with a factor of 32 and
+        // 512 by 512 to 2,048 by 2,048 pixels.
+        let cases = [
+            ((654, 150), (1088, 256)),
+            ((640, 488), (640, 480)),
+            ((1100, 900), (1088, 896)),
+            ((4000, 3000), (2336, 1760)),
+            ((300, 1100), (288, 1088)),
+            ((2049, 31), (4192, 64)),
+            ((1000, 1000), (992, 992)),
+            ((3000, 1000), (3008, 992)),
+        ];
+        for ((width, height), expected) in cases {
+            let got = smart_size(width, height, 32, 512 * 512, 2048 * 2048).unwrap();
+            assert_eq!(got, expected, "{width} by {height}");
+        }
+        assert!(smart_size(4000, 10, 32, 512 * 512, 2048 * 2048).is_err());
     }
 }

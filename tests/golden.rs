@@ -697,6 +697,13 @@ fn minicpm_v_4_6_reads() {
     check_seeing("MiniCPM-V-4.6");
 }
 
+/// Mage-VL: a ViT whose pairs turn by two angles each, read in squares of 2
+/// by 2 patches, reading the text of `text.png`.
+#[test]
+fn mage_vl_reads() {
+    check_seeing("Mage-VL");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

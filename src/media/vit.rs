@@ -175,6 +175,11 @@ pub(crate) struct Pass<'a> {
     /// rows between two runs. The norm before the blocks comes with the
     /// first, and the norm after them with the last.
     pub blocks: Option<Range<usize>>,
+    /// Whether the two numbers of a pair turn by angles of their own
+    /// (Mage-VL): the first half of a head pairs with the second, and the
+    /// rope gives the cos and sin of the first's angle and then of the
+    /// second's for each pair, twice a head's width a row.
+    pub rope_split: bool,
 }
 
 impl Vit {
@@ -403,7 +408,10 @@ impl Vit {
                 }
             }
             if let Some(rope) = pass.rope {
-                if pass.rope_pairs {
+                if pass.rope_split {
+                    rotate_split(&mut q, rope, head_dim);
+                    rotate_split(&mut k, rope, head_dim);
+                } else if pass.rope_pairs {
                     rotate_pairs(&mut q, rope, head_dim);
                     rotate_pairs(&mut k, rope, head_dim);
                 } else {
@@ -760,6 +768,26 @@ fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, parts: usize) {
     }
 }
 
+/// Turns each head of each row with two angles a pair: the first half of a
+/// head pairs with the second, and each of the two numbers takes the turn
+/// of its own angle. Mage-VL's rope does this, as its interleaved rotation
+/// meets a table of angles laid out for halves.
+fn rotate_split(rows: &mut [f32], rope: &[f32], head_dim: usize) {
+    let n = rope.len() / (2 * head_dim);
+    let width = rows.len() / n;
+    let half = head_dim / 2;
+    for (row, angles) in rows.chunks_mut(width).zip(rope.chunks(2 * head_dim)) {
+        for head in row.chunks_mut(head_dim) {
+            let (low, high) = head.split_at_mut(half);
+            for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks(4)) {
+                let (x0, x1) = (*a, *b);
+                *a = x0 * angle[0] - x1 * angle[1];
+                *b = x0 * angle[3] + x1 * angle[2];
+            }
+        }
+    }
+}
+
 /// [`rotate_rows`] for heads whose pairs are next to each other: the angles
 /// of each row are those of a head's pairs in turn.
 fn rotate_pairs(rows: &mut [f32], rope: &[f32], head_dim: usize) {
@@ -1040,5 +1068,22 @@ fn widen(rows: &[f32], out: &mut [f32], head_dim: usize, kv_heads: usize, group:
                 wide[at..at + head_dim].copy_from_slice(values);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_split_pair_takes_two_angles() {
+        // One head of four: pairs (0, 2) and (1, 3). The first pair's first
+        // number turns by a quarter turn and its second by none; the second
+        // pair's first by none and its second by a quarter turn.
+        let mut rows = vec![1.0f32, 2.0, 3.0, 4.0];
+        let rope = [0.0f32, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        rotate_split(&mut rows, &rope, 4);
+        // a' = x0 cos a - x1 sin a, b' = x0 sin b + x1 cos b.
+        assert_eq!(rows, [-3.0, 2.0, 3.0, 2.0]);
     }
 }
