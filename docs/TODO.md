@@ -47,6 +47,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] The projectors of GLM-ASR, Higgs Audio (pieces of 4 seconds), MERaLiON and Music Flamingo on Whisper's encoder.
 - [x] D1-Omni's encoders: LFM2-VL's tiles without their names and the FastConformer with a residual network.
 - [x] Janus Pro's encoder: SigLIP on a square of gray and a GELU network.
+- [x] Kimi K2.5's encoder: Kimi-VL's with its own sizing, bicubic positions and an exact GELU.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in
       llama.cpp but has no graph there.
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.

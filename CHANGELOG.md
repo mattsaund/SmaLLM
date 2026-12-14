@@ -59,6 +59,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM2-VL's are resized, turns queries and keys by column and line, and
   merges squares of 2 by 2 rows. Its rows agree with llama.cpp's to 0.9993
   and better, in 4.0 and 12.2 seconds where llama.cpp takes 6.2 and 21.8.
+- **Kimi K2.5 sees.** Its encoder is Kimi-VL's with three changes: the
+  image is shrunk only to fit its limits and padded at the right and
+  bottom, the table of positions is resized with ggml's bicubic filter, and
+  the GELU of the network is exact. Its rows agree with llama.cpp's to
+  0.9995 and 0.9998, and SmaLLM makes them in 2.9 and 15.7 seconds where
+  llama.cpp takes 4.9 and 23.1 on four cores.
 - **MobileVLM sees,** the first one as well as V2. Its projector after the
   GELU network is two blocks of MobileNet: a depthwise convolution, a norm,
   hardswish, a squeeze and excitation of the channels and a map, the second

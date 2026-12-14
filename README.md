@@ -183,9 +183,9 @@ GPT-J, which it names but cannot run:
   Qwen3-VL, Qwen2.5-Omni, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral, Mistral
   Small 3.1, Ministral 3, LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL,
   MobileVLM and MobileVLM V2, moondream2, Granite Vision, GLM-Edge,
-  Nemotron, Kimi-VL, PaddleOCR-VL, dots.ocr and Janus Pro, through their
-  encoders in llama.cpp's `mmproj` files, with images read from PNG and JPEG
-  files without a library.
+  Nemotron, Kimi-VL, Kimi K2.5, PaddleOCR-VL, dots.ocr and Janus Pro,
+  through their encoders in llama.cpp's `mmproj` files, with images read
+  from PNG and JPEG files without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.

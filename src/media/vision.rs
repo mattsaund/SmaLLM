@@ -85,7 +85,7 @@ impl Vision {
             "gemma3nv" => Ok(Vision::MobileNet(Box::new(MobileNet::bind(projector)?))),
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
             "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
-            "kimivl" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
+            "kimivl" | "kimik25" => Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?))),
             "janus_pro" => Ok(Vision::Janus(Box::new(Janus::bind(projector)?))),
             "paddleocr" | "dots_ocr" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
