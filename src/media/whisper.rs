@@ -30,6 +30,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::conformer::{self, Conformer};
 use super::gemma4a::{self, Gemma4Audio};
 use super::qwen3a::{self, Qwen3Audio};
 use super::{Kind, Piece, Projector, gemm};
@@ -118,6 +119,9 @@ impl Projector {
             let encoder = Gemma4Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
+        } else if self.sound_projector() == Some("lfm2a") {
+            let encoder = Conformer::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
         } else {
             let encoder = Encoder::bind(self)?;
             let mel = LogMel::new(encoder.bands);
@@ -148,6 +152,9 @@ impl Projector {
         let samples = samples.min(usize::MAX as u64) as usize;
         if self.sound_projector() == Some("gemma4a") {
             return Ok(gemma4a::rows_for(samples));
+        }
+        if self.sound_projector() == Some("lfm2a") {
+            return Ok(conformer::rows_for(samples));
         }
         if self.is_qwen3_audio() {
             // A frame every 160 samples, the windows of 800 of them apart.

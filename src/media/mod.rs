@@ -30,7 +30,9 @@
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 //! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
 //! | `gemma4a.rs`   | Gemma 4's encoder of sounds, a Conformer.            |
+//! | `conformer.rs` | NVIDIA's FastConformer, LFM2-Audio's encoder.        |
 
+mod conformer;
 mod gemm;
 mod gemma4;
 mod gemma4a;

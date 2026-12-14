@@ -526,6 +526,12 @@ fn qwen3_asr_0_6b_hears() {
     check_hearing("Qwen3-ASR-0.6B");
 }
 
+/// NVIDIA's FastConformer, with relative positions, under LFM2.5-Audio.
+#[test]
+fn lfm2_5_audio_1_5b_hears() {
+    check_hearing("LFM2.5-Audio-1.5B");
+}
+
 /// Gemma 4's Conformer, with local attention and relative positions.
 #[test]
 fn gemma_4_e2b_hears() {

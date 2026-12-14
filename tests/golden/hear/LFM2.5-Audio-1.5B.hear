@@ -1,0 +1,7 @@
+model LFM2.5-Audio-1.5B-Q4_0.gguf
+mmproj mmproj-LFM2.5-Audio-1.5B-Q8_0.gguf
+sound jfk.wav
+text 1 6 24131 708 8173 1199 11866 559 523 7 708 6 6423 708
+media 56
+text 7 708 6 64015 708
+greedy 4483 1101 1727 14636 7712 3452 1014 7

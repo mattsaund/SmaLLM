@@ -213,6 +213,21 @@ fn filters(bands: usize) -> Vec<(usize, Vec<f32>)> {
     mel_filters(bands, FRAME, SAMPLE_RATE, Scale::Slaney, true)
 }
 
+/// A Hann window of `length` samples as llama.cpp's `fill_hann_window`
+/// makes it: periodic, or symmetric as NeMo's.
+pub fn hann(length: usize, periodic: bool) -> Vec<f32> {
+    let span = match periodic {
+        true => length,
+        false => length.saturating_sub(1).max(1),
+    };
+    (0..length)
+        .map(|i| {
+            let angle = (2.0 * PI * i as f64 / span as f64) as f32;
+            (0.5 * (1.0 - f64::from(angle.cos()))) as f32
+        })
+        .collect()
+}
+
 /// How a mel scale measures a frequency.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scale {
@@ -280,23 +295,28 @@ pub fn mel_filters(
         .collect()
 }
 
-/// A spectrogram of magnitudes on a mel scale, its natural log taken, as
-/// llama.cpp's `log_mel_spectrogram` makes it with `use_magnitude` and
-/// `use_natural_log`: frames of `fft` samples, `hop` apart, weighed by a
-/// window that may be shorter and is padded with zeros after it.
+/// A spectrogram on a mel scale, its natural log taken, as llama.cpp's
+/// `log_mel_spectrogram` makes it with `use_natural_log`: frames of `fft`
+/// samples, `hop` apart, weighed by a window as long, of powers or of
+/// magnitudes, floored before the log.
 pub struct MagnitudeMel {
     fft: RealFft,
     window: Vec<f32>,
     hop: usize,
     filters: Vec<(usize, Vec<f32>)>,
-    /// The smallest value whose log is taken.
+    /// Whether the magnitudes are summed into the bands, rather than the
+    /// powers (`use_magnitude`).
+    magnitude: bool,
+    /// The floor of the values whose log is taken: the least of them, or
+    /// added to each where `add_floor` is set (`mel_floor_add`).
     floor: f32,
+    add_floor: bool,
 }
 
 impl MagnitudeMel {
     /// Frames of `fft` samples with a periodic Hann window of `window`
-    /// samples at their start, as llama.cpp computes it in single
-    /// precision.
+    /// samples at their start, as llama.cpp computes it for Gemma 4 in
+    /// single precision, of magnitudes floored at `floor`.
     pub fn new(
         fft: usize,
         window: usize,
@@ -314,7 +334,35 @@ impl MagnitudeMel {
             window: weights,
             hop: hop.max(1),
             filters,
+            magnitude: true,
             floor,
+            add_floor: false,
+        }
+    }
+
+    /// Frames of `fft` samples of powers, weighed by `window` in their
+    /// middle, with `floor` added before the log: NeMo's spectrogram, as
+    /// llama.cpp's Conformer reads it.
+    pub fn of_power(
+        fft: usize,
+        window: &[f32],
+        hop: usize,
+        filters: Vec<(usize, Vec<f32>)>,
+        floor: f32,
+    ) -> MagnitudeMel {
+        let mut weights = vec![0.0f32; fft];
+        let start = fft.saturating_sub(window.len()) / 2;
+        for (weight, &value) in weights[start..].iter_mut().zip(window) {
+            *weight = value;
+        }
+        MagnitudeMel {
+            fft: RealFft::new(fft),
+            window: weights,
+            hop: hop.max(1),
+            filters,
+            magnitude: false,
+            floor,
+            add_floor: true,
         }
     }
 
@@ -335,12 +383,19 @@ impl MagnitudeMel {
             }
             self.fft.forward(&frame, &mut spectrum);
             for (value, bin) in magnitude.iter_mut().zip(&spectrum) {
-                *value = bin.norm().sqrt();
+                *value = match self.magnitude {
+                    true => bin.norm().sqrt(),
+                    false => bin.norm(),
+                };
             }
             for (band, (first, weights)) in self.filters.iter().enumerate() {
                 let bins = &magnitude[*first..*first + weights.len()];
                 let sum: f32 = bins.iter().zip(weights).map(|(m, w)| m * w).sum();
-                out[band * frames + index] = sum.max(self.floor).ln();
+                let floored = match self.add_floor {
+                    true => sum + self.floor,
+                    false => sum.max(self.floor),
+                };
+                out[band * frames + index] = floored.ln();
             }
         }
         out

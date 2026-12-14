@@ -44,6 +44,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   over chunks of 100 frames, positions that start again in every chunk, and
   the encoder's blocks follow. Its rows agree with llama.cpp's to a cosine of
   0.9998, and it writes down what it hears as llama.cpp does.
+- **LFM2.5-Audio hears.** Its encoder is NVIDIA's FastConformer: NeMo's
+  spectrogram with pre-emphasis and each band normalized, convolutions that
+  make a row of eight frames, and blocks with attention of every row to
+  every row with relative positions, and a convolution of 9 rows. Its rows
+  agree with llama.cpp's to 0.99987, and it writes down what it hears as
+  llama.cpp does.
 - **Gemma 3n sees.** Its encoder is MobileNetV5, a convolutional network:
   a stem, edge and inverted residual blocks with depthwise convolutions,
   multi-query attention in the last two stages, and the third and fourth
