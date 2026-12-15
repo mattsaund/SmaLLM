@@ -256,9 +256,6 @@ SmaLLM/
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
-│   │   ├── lfm3speech.rs    LFM3's depth decoder, which picks the codes of its speech, and
-│   │   │                    the layers it shares with the codec
-│   │   ├── lfm3codec.rs     LFM3's liquid codec: codes of speech to 24 kHz sound, a frame at a time
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
@@ -268,7 +265,11 @@ SmaLLM/
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
-│   │       └── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── lfm3speech.rs  LFM3's depth decoder, which picks the codes of its speech,
+│   │       │                and the layers it shares with the codec
+│   │       └── lfm3codec.rs LFM3's liquid codec: codes of speech to 24 kHz sound, a frame
+│   │                        at a time
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -304,7 +305,8 @@ SmaLLM/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
-│   │   └── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   └── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size
