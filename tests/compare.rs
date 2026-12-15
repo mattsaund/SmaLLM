@@ -371,6 +371,11 @@ fn floats(path: &str) -> Vec<f32> {
         .collect()
 }
 
+/// The seed of `gen`'s random numbers: `REF_SEED`, 42 when it is not set.
+fn ref_seed() -> u64 {
+    std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"))
+}
+
 /// Reads a file of numbers with spaces between them.
 fn numbers(path: &str) -> Vec<u32> {
     let text = std::fs::read_to_string(path).expect("a file of numbers");
@@ -698,6 +703,20 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// in decibels of their difference, and how long the wave took. A fourth
 /// path is where to write this engine's wave, in the same form.
 ///
+/// LFM3's synthesizer draws the codes of a frame from each state, and its
+/// codec makes their wave. Given the states, it draws as `speak` drew,
+/// the most likely codes in the orders of the seed (`REF_SEED`, 42 when it
+/// is not set), and the reference is the wave that `speak` wrote, so its
+/// arithmetic and its draws are both compared. Given codes instead, a file
+/// of numbers, twelve a frame, the codec alone is compared with `gen wav`,
+/// which reads such a file when its name does not end in `.f32`, and holds
+/// back the end of the last frame for a later step, as the codec here
+/// does. [`speech_matches_the_reference`] writes the codes it speaks.
+///
+/// LFM3-Omni's waves agree to 117 dB from the states, given llama.cpp its
+/// mmproj file in 32-bit floats: every code of the 40 frames of a sentence
+/// is the same.
+///
 /// Soprano's waves agree to 110 dB with a build of llama.cpp that has
 /// `standard.patch`, which drops the first and last bin of each spectrum
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
@@ -717,28 +736,57 @@ fn synth_waves_match_the_reference() {
         return;
     };
     let mut paths: Vec<&str> = spec.split_whitespace().collect();
-    // Codes, where a file of them comes before the rows.
-    let codes = match paths.get(1) {
-        Some(path) if !path.ends_with(".f32") => Some(numbers(paths.remove(1))),
-        _ => None,
-    };
-    let [projector, rows, reference, ref out @ ..] = paths[..] else {
+    let Some(projector) = paths.first() else {
         panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
-    let rows = floats(rows);
-    let given = |name: &str, default: &str| std::env::var(name).unwrap_or(default.to_string());
+    // Kokoro's codes come before its rows.
+    let codes = match synth {
+        Synth::Kokoro(_) if paths.len() > 2 => Some(numbers(paths.remove(1))),
+        _ => None,
+    };
+    let [_, rows, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
+    };
     let start = std::time::Instant::now();
     let wave = match &synth {
-        Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::Soprano(vocos) => vocos.wave(&projector, &floats(rows)).expect("a wave"),
+        Synth::Lfm3 { depth, codec } if rows.ends_with(".f32") => {
+            use smallm::media::synth::{Frame, Mt19937, Sampling, shuffle, uniform_f64};
+            let sampling = Sampling {
+                temperature: 0.0,
+                ..depth.sampling()
+            };
+            let mut rng = Mt19937::new(ref_seed() as u32);
+            let mut codes = Vec::new();
+            for state in floats(rows).chunks(depth.input_width()) {
+                let mut order: Vec<usize> = (0..depth.codebooks()).collect();
+                shuffle(&mut rng, &mut order);
+                let mut uniform = || uniform_f64(&mut rng, 0.0, 1.0);
+                let frame = depth.frame(&projector, state, &order, &codes, &sampling, &mut uniform);
+                match frame.expect("a frame") {
+                    Frame::Codes(frame) => codes.extend(frame),
+                    Frame::End => break,
+                }
+            }
+            let mut stream = codec.stream();
+            let mut wave = codec
+                .decode(&projector, &mut stream, &codes)
+                .expect("a wave");
+            wave.extend(codec.finish(&mut stream));
+            wave
+        }
+        Synth::Lfm3 { codec, .. } => codec
+            .decode(&projector, &mut codec.stream(), &numbers(rows))
+            .expect("a wave"),
         Synth::Kokoro(kokoro) => {
             use smallm::media::synth::{Mt19937, kokoro::STYLE};
             let codes = codes.expect("Kokoro reads codes with its rows");
+            let rows = floats(rows);
             let (style, states) = rows.split_at(2 * STYLE);
-            let seed = given("REF_SEED", "42").parse().expect("a seed");
-            let speed = given("REF_SPEED", "1").parse().expect("a speed");
-            let mut rng = Mt19937::new(seed);
+            let speed = std::env::var("REF_SPEED").map_or(1.0, |v| v.parse().expect("a speed"));
+            let mut rng = Mt19937::new(ref_seed() as u32);
             let wave = kokoro.wave(&projector, &codes, style, states, speed, &mut rng);
             wave.expect("a wave")
         }
@@ -764,6 +812,82 @@ fn synth_waves_match_the_reference() {
     assert!(agreement > 30.0, "the waves differ");
 }
 
+/// Compares one step of a synthesizer that picks codes, `GEN_CODE`, with
+/// llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen code model.gguf mmproj.gguf 0 state.f32 reference.f32 codes.txt
+/// SMALLM_COMPARE_SYNTH_STEP="mmproj.gguf state.f32 codes.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The state is a hidden state of the language model, such as one of those
+/// that `gen speak` writes, and the codes are those known so far, -1 for
+/// each of the others. For LFM3's depth decoder, `gen` writes the row the
+/// language model reads next and then the logits of every codebook. The row
+/// is the frame's when every code is known, and then there are no logits.
+/// It prints how far apart the logits are and in how many codebooks the
+/// best code is the same, or how far apart the rows are.
+///
+/// Given LFM3-Omni's mmproj file in 32-bit floats, llama.cpp's logits are
+/// within a millionth of the largest of SmaLLM's, and the rows the same.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn synth_steps_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH_STEP") else {
+        eprintln!("set SMALLM_COMPARE_SYNTH_STEP to \"mmproj state codes reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, state, codes, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH_STEP needs four paths: mmproj, state, codes, reference");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let synth = Synth::bind(&projector).expect("the synthesizer binds");
+    let Synth::Lfm3 { depth, .. } = &synth else {
+        panic!("{} takes no steps of codes here", synth.kind());
+    };
+    let state = floats(state);
+    let text = std::fs::read_to_string(codes).expect("a file of codes");
+    let known: Vec<Option<u32>> = text
+        .split_whitespace()
+        .map(|word| u32::try_from(word.parse::<i64>().expect("a code")).ok())
+        .collect();
+    let reference = floats(reference);
+    let width = depth.input_width();
+    if let Some(codes) = known.iter().copied().collect::<Option<Vec<u32>>>() {
+        let row = depth.feedback(&projector, &codes).expect("a row");
+        let agreement = agreement(&row, &reference[..width]);
+        println!(
+            "the rows after a frame agree to {:.2e} of the largest value, a cosine of {:.9}",
+            agreement.max_error, agreement.cosine
+        );
+        assert!(agreement.max_error < 1e-5, "the rows differ");
+        return;
+    }
+    let slots = depth.slots(&projector, &state).expect("the state fits");
+    let books: Vec<usize> = (0..depth.codebooks()).collect();
+    let logits = depth
+        .logits(&projector, &slots, &known, &books)
+        .expect("logits");
+    let theirs = &reference[width..];
+    assert_eq!(logits.len(), theirs.len(), "the logits of every codebook");
+    let vocab = depth.vocab();
+    let (mut worst, mut same) = (0.0f64, 0);
+    for (ours, theirs) in logits.chunks(vocab).zip(theirs.chunks(vocab)) {
+        let agreement = agreement(ours, theirs);
+        worst = worst.max(agreement.max_error);
+        same += usize::from(agreement.same_top);
+    }
+    println!(
+        "the logits of {} codebooks agree to {worst:.2e} of the largest, the best code the same in {same}",
+        books.len()
+    );
+    assert!(worst < 1e-3, "the logits differ");
+}
+
 /// Compares what a model and the synthesizer of its mmproj file say with
 /// what llama.cpp's loop says, from `tools/reference/gen.c`, each token the
 /// most likely one:
@@ -781,12 +905,25 @@ fn synth_waves_match_the_reference() {
 /// language model's states on. Soprano's decoder turns states that agree
 /// to a cosine of 0.9999 into phases that differ, and its waves of states
 /// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
-/// is where to write this engine's wave.
+/// is where to write this engine's wave, and the codes it spoke go beside
+/// it, with `.codes` after its name.
+///
+/// The seed is `REF_SEED`'s, 42 when it is not set, as `gen` takes it, so
+/// that a loop that draws an order, as LFM3's draws the order of its
+/// codebooks, draws the same. LFM3's loop writes no tokens: the codes of a
+/// frame come from its synthesizer, while `gen` prints the text tokens
+/// that llama.cpp's backbone would choose, which its loop does not read.
+/// Its prompt is compared by its length, and its frames by their sound.
+/// The two engines' language models differ in their arithmetic, by a
+/// cosine of 0.9992 in LFM3-Omni's first state, and a code that is nearly
+/// a tie can go either way: there the two speeches part, and only their
+/// lengths can agree. `synth_waves_match_the_reference` compares the
+/// synthesizer alone, from llama.cpp's states.
 ///
 /// Kokoro reads phonemes, which its "tts" template writes. Give `gen` the
 /// phonemes that `tools/reference/prompt.cpp` writes of the text, and this
 /// test the text itself. It writes no tokens, so only the waves compare.
-/// `REF_SEED`, `REF_VOICE` and `REF_SPEED` are those that `gen` was given.
+/// `REF_VOICE` and `REF_SPEED` are those that `gen` was given.
 /// `SMALLM_SYNTH_INPUT` may name two files for what the synthesizer read,
 /// the codes and the rows of a text of one piece, for `gen wav` and
 /// [`synth_waves_match_the_reference`].
@@ -825,7 +962,7 @@ fn speech_matches_the_reference() {
     let given = |name: &str| std::env::var(name).ok();
     options.sampler = smallm::SamplerConfig {
         temperature: 0.0,
-        seed: given("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed")),
+        seed: ref_seed(),
         ..Default::default()
     };
     let options = Options {
@@ -851,17 +988,7 @@ fn speech_matches_the_reference() {
     if let Ok(paths) = std::env::var("SMALLM_SYNTH_INPUT") {
         write_synth_input(&model, &voice, &spoken, &options.voice, &paths);
     }
-    let theirs = match voice.needs_session() {
-        true => line("tokens "),
-        false => spoken.written.codes.clone(),
-    };
     let ours = &spoken.written.codes;
-    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
-    println!(
-        "{} tokens here, {} in llama.cpp's, the same for the first {same}",
-        ours.len(),
-        theirs.len().saturating_sub(1)
-    );
     if let [out] = out {
         let bytes: Vec<u8> = spoken
             .samples
@@ -869,6 +996,8 @@ fn speech_matches_the_reference() {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         std::fs::write(out, bytes).expect("the wave is written");
+        let codes: Vec<String> = ours.iter().map(|code| code.to_string()).collect();
+        std::fs::write(format!("{out}.codes"), codes.join(" ")).expect("the codes are written");
     }
     let reference = floats(reference);
     let spectra = spectral_decibels(&spoken.samples, &reference);
@@ -880,6 +1009,62 @@ fn speech_matches_the_reference() {
         took.as_secs_f64(),
         spoken.samples.len().min(reference.len()),
         decibels(&spoken.samples, &reference),
+    );
+    if voice.kind() == "lfm3a_gen" {
+        // The line "N frames, M samples ..." that ends LFM3's speech.
+        let frames = printed.lines().find_map(|line| {
+            let (count, rest) = line.split_once(' ')?;
+            rest.starts_with("frames")
+                .then(|| count.parse::<usize>().ok())?
+        });
+        let theirs = frames.expect("gen printed no frames");
+        assert_eq!(
+            spoken.written.prompt_tokens,
+            line("prompt ").len(),
+            "the prompt"
+        );
+        let frames = ours.len() / 12;
+        // A frame sounds the same where its samples agree, but for the
+        // last quarter, which the next frame adds to.
+        let per = spoken.samples.len() / frames.max(1);
+        let same = (0..frames.min(theirs))
+            .take_while(|&frame| {
+                let at = frame * per..frame * per + per * 3 / 4;
+                decibels(&spoken.samples[at.clone()], &reference[at]) > 60.0
+            })
+            .count();
+        println!("{frames} frames here, {theirs} in llama.cpp's, the first {same} sound the same");
+        // A code that is nearly a tie can go either way, as the language
+        // models' arithmetic differs, and the speech goes on from there.
+        assert!(
+            frames * 4 >= theirs * 3 && frames * 3 <= theirs * 4,
+            "the speech is of another length"
+        );
+        if same == theirs && frames == theirs {
+            assert!(spectra > 10.0, "the same frames sound different");
+        }
+        return;
+    }
+    if !voice.needs_session() {
+        // Kokoro writes no tokens. Where every phoneme lasts as long in
+        // both, the waves are as long.
+        let (ours, theirs) = (spoken.samples.len(), reference.len());
+        println!("{ours} samples here, {theirs} in llama.cpp's");
+        assert!(
+            ours * 10 >= theirs * 9 && ours * 9 <= theirs * 10,
+            "the speech is of another length"
+        );
+        if ours == theirs {
+            assert!(spectra > 10.0, "the same phonemes sound different");
+        }
+        return;
+    }
+    let theirs = line("tokens ");
+    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    println!(
+        "{} tokens here, {} in llama.cpp's, the same for the first {same}",
+        ours.len(),
+        theirs.len().saturating_sub(1)
     );
     assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
     if same == theirs.len().saturating_sub(1) {

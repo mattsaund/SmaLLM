@@ -117,6 +117,10 @@ The leads in speed, memory and size have to hold. These come first:
       as llama.cpp's former `tts` tool spoke.
 - [x] Soprano through the synthesizer of its mmproj file, with `smallm speak --mmproj`, and what llama.cpp's other
       synthesizers share: their files, its random numbers, WAV files of two channels and `tools/reference/gen.c`.
+- [x] LFM3-Omni through its mmproj file: its depth decoder, its liquid codec a frame at a time, and the orders of
+      `std::shuffle`.
+- [ ] LFM3-Omni's other modes of speech: text that turns into speech in a conversation, and its voices and
+      languages as options.
 - [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
 - [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
 - [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and

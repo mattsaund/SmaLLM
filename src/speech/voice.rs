@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use super::kokoro::Kokoro;
+use super::lfm3::Lfm3;
 use super::soprano::Soprano;
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
@@ -20,9 +21,10 @@ use crate::media::Projector;
 use crate::media::synth::Synth;
 use crate::model::{Model, Session};
 
-/// The loop of each family, boxed, as they differ much in size.
+/// The loop of each family, boxed so that each variant is small.
 enum Family {
     Soprano(Box<Soprano>),
+    Lfm3(Box<Lfm3>),
     Kokoro(Box<Kokoro>),
 }
 
@@ -45,6 +47,9 @@ impl Voice {
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Box::new(Soprano::new(&model, *vocos)?)),
+            Synth::Lfm3 { depth, codec } => {
+                Family::Lfm3(Box::new(Lfm3::new(&model, *depth, *codec)?))
+            }
             Synth::Kokoro(synth) => Family::Kokoro(Box::new(Kokoro::new(&model, *synth)?)),
         };
         Ok(Voice {
@@ -70,6 +75,7 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Lfm3(_) => "lfm3a_gen",
             Family::Kokoro(_) => "kokoro",
         }
     }
@@ -77,8 +83,9 @@ impl Voice {
     /// How the model chooses its tokens and how many it may write, as its
     /// own code has it.
     pub fn options(&self) -> Options {
-        match self.family {
+        match &self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Lfm3(lfm3) => lfm3.options(),
             Family::Kokoro(_) => Options::default(),
         }
     }
@@ -97,6 +104,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Lfm3(lfm3) => lfm3.samples_per_token(),
             Family::Kokoro(kokoro) => kokoro.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
@@ -120,6 +128,7 @@ impl Voice {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
             }
+            Family::Lfm3(lfm3) => lfm3.speak(session, &self.projector, text, options, on_token),
             Family::Kokoro(_) => self.say(text, options, on_token),
         }
     }
@@ -127,7 +136,7 @@ impl Voice {
     /// Whether it speaks in a [`Session`] of its model. An encoder reads
     /// Kokoro's text at once, and it takes none: [`say`](Self::say).
     pub fn needs_session(&self) -> bool {
-        matches!(self.family, Family::Soprano(_))
+        !matches!(self.family, Family::Kokoro(_))
     }
 
     /// Speaks `text` without a session, for a voice that needs none.

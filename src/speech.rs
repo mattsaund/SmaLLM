@@ -26,9 +26,11 @@
 //!
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
-//! for each family. Soprano's is in `soprano.rs`.
+//! for each family. Soprano's is in `soprano.rs`, LFM3's in `lfm3.rs` and
+//! Kokoro's in `kokoro.rs`.
 
 mod kokoro;
+mod lfm3;
 mod prompt;
 mod soprano;
 mod speaker;
