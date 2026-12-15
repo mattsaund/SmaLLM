@@ -24,6 +24,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Microsoft's is exact. Its rows match a computation in double precision to
   1.000000, where llama.cpp's, in floats, leave one row of a photo at 0.98,
   and come in 2.7 and 10.3 seconds where llama.cpp takes 3.4 and 11.6.
+- **Inkling 2 sees.** Its encoder is a ViT over the image at its own size,
+  padded to whole squares of 2 by 2 patches, with a class row before the
+  patches, learned positions resized to the image, layer scales and a 2D
+  rope. The patches are merged in squares and mapped through an exact GELU
+  network. Its rows agree with llama.cpp's to 0.99999, in 1.0 and 3.8
+  seconds where llama.cpp takes 1.5 and 5.2 with its 8-bit rows and 2.0 and
+  6.1 in floats.
 
 ## 0.8.0 - 2026-12-14
 

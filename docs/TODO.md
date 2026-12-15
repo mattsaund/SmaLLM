@@ -74,7 +74,7 @@ The leads in speed, memory and size have to hold. These come first:
       1.000000, where 8-bit rows end 0.985 from exact on a small image (one row 0.71). It encodes a photo 1.2 times as
       fast as llama.cpp, and a small image about as fast.
 - [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.7's (4.6's with a 2D canvas of positions in its
-      model), Inkling 2's and the rest.
+      model) and the rest.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
@@ -95,6 +95,8 @@ The leads in speed, memory and size have to hold. These come first:
       and resized as Tencent's processor does it.
 - [x] Phi-4-reasoning-vision's: SigLIP 2 at the image's own size, sized as Microsoft's processor does it, an exact
       GELU in the projector. Rows only: its model of 15B is too large to keep for a golden test.
+- [x] Inkling 2's: a ViT with a class row, resized positions, layer scales and a 2D rope, padded to whole squares
+      and merged in them. Rows only: its model, 17.6 GB, is too large to keep for a golden test.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in

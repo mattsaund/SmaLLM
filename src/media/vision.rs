@@ -33,6 +33,7 @@ use super::gemm;
 use super::gemma4::Gemma4;
 use super::granite4v::Granite4Vision;
 use super::hunyuan::HunyuanOcr;
+use super::inkling::Inkling;
 use super::internvl::InternVl;
 use super::kimi::KimiVision;
 use super::lfm2::Lfm2;
@@ -80,6 +81,7 @@ pub(crate) enum Vision {
     Hunyuan(Box<HunyuanOcr>),
     MageVl(Box<MageVl>),
     Phi4(Box<Phi4>),
+    Inkling(Box<Inkling>),
 }
 
 impl Vision {
@@ -119,6 +121,7 @@ impl Vision {
             "hunyuanvl" => Ok(Vision::Hunyuan(Box::new(HunyuanOcr::bind(projector)?))),
             "magevl" => Ok(Vision::MageVl(Box::new(MageVl::bind(projector)?))),
             "phi4" => Ok(Vision::Phi4(Box::new(Phi4::bind(projector)?))),
+            "inkling2v" => Ok(Vision::Inkling(Box::new(Inkling::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -152,6 +155,7 @@ impl Vision {
             Vision::Hunyuan(hunyuan) => hunyuan.width(),
             Vision::MageVl(mage) => mage.width(),
             Vision::Phi4(phi4) => phi4.width(),
+            Vision::Inkling(inkling) => inkling.width(),
         }
     }
 
@@ -194,6 +198,9 @@ impl Vision {
             }
             Vision::MageVl(mage) => pieces.push(Piece::Media(mage.encode(projector, image)?)),
             Vision::Phi4(phi4) => pieces.push(Piece::Media(phi4.encode(projector, image)?)),
+            Vision::Inkling(inkling) => {
+                pieces.push(Piece::Media(inkling.encode(projector, image)?))
+            }
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
