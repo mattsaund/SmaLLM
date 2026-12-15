@@ -124,8 +124,12 @@ impl MoshiEar {
     }
 
     /// The rows of `codes`, a frame's after another's: a row of the table
-    /// of each code's codebook, for each code.
-    pub fn rows(&self, projector: &Projector, codes: &[u32]) -> Vec<f32> {
+    /// of each code's codebook, for each code. A code may be the initial
+    /// one, and none past it.
+    pub fn rows(&self, projector: &Projector, codes: &[u32]) -> Result<Vec<f32>> {
+        if codes.iter().any(|&code| code as usize >= self.entries) {
+            return Err(Error::invalid("a code is past the tables of codes"));
+        }
         let count = self.codebooks();
         let map = projector.gguf().mapping();
         let mut rows = vec![0.0f32; codes.len() * self.width];
@@ -133,14 +137,20 @@ impl MoshiEar {
             let entry = (at % count) * self.entries + code as usize;
             super::super::vision::read_row(map, &self.tables.matrix, entry, row);
         }
-        rows
+        Ok(rows)
+    }
+
+    /// The initial code, which the tables have after the codebook's codes.
+    pub fn initial_code(&self) -> u32 {
+        (self.entries - 1) as u32
     }
 
     /// The rows of the initial codes, one for each codebook: the last row
     /// of each table.
     pub fn initial_rows(&self, projector: &Projector) -> Vec<f32> {
-        let initial = (self.entries - 1) as u32;
-        self.rows(projector, &vec![initial; self.codebooks()])
+        let initial = vec![self.initial_code(); self.codebooks()];
+        self.rows(projector, &initial)
+            .expect("the initial codes have rows")
     }
 }
 
@@ -996,7 +1006,11 @@ mod tests {
             assert_eq!(got, expected, "{per_call} a call");
         }
         // Each code's row of its codebook's table, and the initial rows.
-        let rows = ear.rows(&projector, &expected[..BOOKS]);
+        let rows = ear.rows(&projector, &expected[..BOOKS]).unwrap();
+        assert!(
+            ear.rows(&projector, &[ENTRIES as u32]).is_err(),
+            "a code past the tables"
+        );
         let initial = ear.initial_rows(&projector);
         for book in 0..BOOKS {
             let name = "mm.a.code_embd.weight";
@@ -1110,7 +1124,7 @@ mod tests {
                 samples.resize(samples.len().div_ceil(frame) * frame, 0.0);
                 let codes = ear.codes(&projector, &mut ear.start(), &samples).unwrap();
                 let (count, width) = (ear.codebooks(), ear.width());
-                let rows = ear.rows(&projector, &codes);
+                let rows = ear.rows(&projector, &codes).unwrap();
                 let initial = ear.initial_rows(&projector);
                 // Row p reads the code of meaning of frame p and those of
                 // sound of frame p - 2, the initial codes before them, and
