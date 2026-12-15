@@ -1,0 +1,267 @@
+model speech/tiny-voca-F32.gguf
+case 		
+= 
+case 		 
+= 
+case 			\n 
+= 
+case 		Hello world.
+= h ə l ˈoʊ <sp> w ˈɜː l d . <eos>
+case 		Hello world
+= h ə l ˈoʊ <sp> w ˈɜː l d . <eos>
+case 		hello
+= h ə l ˈoʊ . <eos>
+case 		Hello, world! How are you?
+= h ə l ˈoʊ , w ˈɜː l d ! <eos> h ˈaʊ <sp> ɑːɹ <sp> j uː ? <eos>
+case 		The quick brown fox jumps over the lazy dog.
+= ð ə <sp> k w ˈɪ k <sp> b ɹ ˈaʊ n <sp> f ˈɑː k s <sp> dʒ ˈʌ m p s <sp> ˌoʊ v ɚ <sp> ð ə <sp> l ˈeɪ z i <sp> d ˈɔ ɡ . <eos>
+case 		I read the book yesterday. I will read it again tomorrow.
+= aɪ <sp> ɹ ˈɛ d <sp> ð ə <sp> b ˈʊ k <sp> j ˈɛ s t ɚ d ˌeɪ . <eos> aɪ <sp> w ɪ l <sp> ɹ ˈiː d <sp> ɪ ɾ <sp> ɐ ɡ ˈɛ n <sp> t ə m ˈɑː ɹ oʊ . <eos>
+case 		I have 3 cats and 21 dogs.
+= aɪ <sp> h æ v <sp> θ ɹ ˈiː <sp> k ˈæ t s <sp> æ n d <sp> t w ˈɛ n t i <sp> w ˈʌ n <sp> d ˈɑː ɡ z . <eos>
+case 		1,234,567 people, 1,2345 and 12345
+= w ˈʌ n <sp> m ˈɪ l iə n <sp> t ˈuː <sp> h ˈʌ n d ɹ ɪ d <sp> θ ˈɜː ɾ i <sp> f ˈoːɹ <sp> θ ˈaʊ z ə n d <sp> f ˈaɪ v <sp> h ˈʌ n d ɹ ɪ d <sp> s ˈɪ k s t i <sp> s ˈɛ v ə n <sp> p ˈiː p əl , w ˈʌ n <sp> θ ˈaʊ z ə n d <sp> t ˈuː <sp> h ˈʌ n d ɹ ɪ d <sp> θ ˈɜː ɾ i <sp> f ˈoːɹ <sp> f ˈaɪ v <sp> æ n d <sp> t w ˈɛ l v <sp> θ ˈaʊ z ə n d <sp> θ ɹ ˈiː <sp> h ˈʌ n d ɹ ɪ d <sp> f ˈɔːɹ ɾ i <sp> f ˈaɪ v . <eos>
+case 		$1, $0.99, $5.32 and $2.5 billion
+= w ˈʌ n <sp> d ˈɑː l ɚ , n ˈaɪ n t i <sp> n ˈaɪ n <sp> s ˈɛ n t s , f ˈaɪ v <sp> d ˈɑː l ɚ z <sp> æ n d <sp> θ ˈɜː ɾ i <sp> t ˈuː <sp> s ˈɛ n t s <sp> æ n d <sp> t ˈuː <sp> p ˈɔɪ n t <sp> f ˈaɪ v <sp> b ˈɪ l iə n <sp> d ˈɑː l ɚ z . <eos>
+case 		€20 and £3.50
+= t w ˈɛ n t i <sp> j ˈʊɹ ɹ oʊ z <sp> æ n d <sp> θ ɹ ˈiː <sp> p ˈaʊ n d z <sp> æ n d <sp> f ˈɪ f t i <sp> p ˈɛ n s . <eos>
+case 		¥100 and ₹500
+= w ˈʌ n <sp> h ˈʌ n d ɹ ɪ d <sp> j ˈɛ n <sp> æ n d <sp> f ˈaɪ v <sp> h ˈʌ n d ɹ ɪ d <sp> ɹ uː p ˈiː z . <eos>
+case 		3.5% then 10%
+= θ ɹ ˈiː <sp> p ˈɔɪ n t <sp> f ˈaɪ v <sp> p ɚ s ˈɛ n t <sp> ð ˈɛ n <sp> t ˈɛ n <sp> p ɚ s ˈɛ n t . <eos>
+case 		1st, 22nd, 103rd, 12th, 11th, 101st
+= f ˈɜː s t , t w ˈɛ n t i <sp> s ˈɛ k ə n d , w ˈʌ n <sp> h ˈʌ n d ɹ ɪ d <sp> θ ˈɜː d , t w ˈɛ l f θ , ɪ l ˈɛ v ə n θ , w ˈʌ n <sp> h ˈʌ n d ɹ ɪ d <sp> f ˈɜː s t . <eos>
+case 		in 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people
+= ɪ n <sp> n ˈaɪ n t iː n <sp> n ˈaɪ n t i , s ˈɪ n s <sp> n ˈaɪ n t iː n <sp> ˈoʊ <sp> f ˈaɪ v , b aɪ <sp> t ˈuː <sp> θ ˈaʊ z ə n d <sp> f ˈaɪ v , ɪ n <sp> t ˈuː <sp> θ ˈaʊ z ə n d , f ɹ ʌ m <sp> n ˈaɪ n t iː n <sp> h ˈʌ n d ɹ ɪ d , ð ə <sp> n ˈaɪ n t iː n <sp> n ˈaɪ n t i z , t w ˈɛ l v <sp> θ ˈɜː ɾ i <sp> f ˈoːɹ <sp> p ˈiː p əl . <eos>
+case 		at 3:30, 10:05 or 7:00, not 25:00
+= æ t <sp> θ ɹ ˈiː <sp> θ ˈɜː ɾ i , t ˈɛ n <sp> ˈoʊ <sp> f ˈaɪ v <sp> ɔːɹ <sp> s ˈɛ v ə n <sp> ə k l ˈɑː k , n ˌɑː t <sp> t w ˈɛ n t i <sp> f ˈaɪ v <sp> ˈoʊ <sp> z ˈiə ɹ oʊ . <eos>
+case 		pi is 3.14, it hit -5 today, range 10-20
+= p ˈaɪ <sp> ɪ z <sp> θ ɹ ˈiː <sp> p ˈɔɪ n t <sp> w ˈʌ n <sp> f ˈoːɹ , ɪ t <sp> h ˈɪ t <sp> m ˈaɪ n ə s <sp> f ˈaɪ v <sp> t ə d ˈeɪ , ɹ ˈeɪ n dʒ <sp> t ˈɛ n <sp> t ə <sp> t w ˈɛ n t i . <eos>
+case 		agent 007 ran 5km with an mp3
+= ˈeɪ dʒ ə n t <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> s ˈɛ v ə n <sp> ɹ ˈæ n <sp> f ˈaɪ v <sp> k ɪ l ˈɑː m ʌ ɾ ɚ z <sp> w ɪ ð <sp> ɐ n <sp> ˌɛ m p ˈiː <sp> θ ɹ ˈiː . <eos>
+case 		café 42.
+= k ə f ˈeɪ <sp> f ˈɔːɹ ɾ i <sp> t ˈuː . <eos>
+case 		no digits here
+= n ˈoʊ <sp> d ˈɪ dʒ ɪ t s <sp> h ˈɪɹ . <eos>
+case 		3000000000 and 99999999999999999999 and 2147483648 and 2147483647
+= θ ɹ ˈiː <sp> b ˈɪ l iə n <sp> æ n d <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> n ˈaɪ n <sp> æ n d <sp> t ˈuː <sp> w ˈʌ n <sp> f ˈoːɹ <sp> s ˈɛ v ə n <sp> f ˈoː ɹ <sp> ˈeɪ t <sp> θ ɹ ˈiː <sp> s ˈɪ k s <sp> f ˈoː ɹ <sp> ˈeɪ t <sp> æ n d <sp> t ˈuː <sp> w ˈʌ n <sp> f ˈoːɹ <sp> s ˈɛ v ə n <sp> f ˈoː ɹ <sp> ˈeɪ t <sp> θ ɹ ˈiː <sp> s ˈɪ k s <sp> f ˈoːɹ <sp> s ˈɛ v ə n . <eos>
+case 		123456789012345678901234567890
+= w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> f ˈoːɹ <sp> f ˈaɪ v <sp> s ˈɪ k s <sp> s ˈɛ v ə n <sp> ˈeɪ t <sp> n ˈaɪ n <sp> z ˈiə ɹ oʊ <sp> w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> f ˈoːɹ <sp> f ˈaɪ v <sp> s ˈɪ k s <sp> s ˈɛ v ə n <sp> ˈeɪ t <sp> n ˈaɪ n <sp> z ˈiə ɹ oʊ <sp> w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> f ˈoːɹ <sp> f ˈaɪ v <sp> s ˈɪ k s <sp> s ˈɛ v ə n <sp> ˈeɪ t <sp> n ˈaɪ n <sp> z ˈiə ɹ oʊ . <eos>
+case 		.5 and 0.25 and 1e5 and 3.14159265358979
+= p ˈɔɪ n t <sp> f ˈaɪ v <sp> æ n d <sp> z ˈiə ɹ oʊ <sp> p ˈɔɪ n t <sp> t ˈuː <sp> f ˈaɪ v <sp> æ n d <sp> w ˈʌ n <sp> ˈiː <sp> f ˈaɪ v <sp> æ n d <sp> θ ɹ ˈiː <sp> p ˈɔɪ n t <sp> w ˈʌ n <sp> f ˈoːɹ <sp> w ˈʌ n <sp> f ˈaɪ v <sp> n ˈaɪ n <sp> t ˈuː <sp> s ˈɪ k s <sp> f ˈaɪ v <sp> θ ɹ ˈiː <sp> f ˈaɪ v <sp> ˈeɪ t <sp> n ˈaɪ n <sp> s ˈɛ v ə n <sp> n ˈaɪ n . <eos>
+case 		Call 555-1234 or (800) 555-0199.
+= k ˈɔː l <sp> f ˈaɪ v <sp> f ˈaɪ v <sp> f ˈaɪ v , w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> f ˈoːɹ <sp> ɔː ɹ <sp> ˈeɪ t <sp> h ˈʌ n d ɹ ɪ d , f ˈaɪ v <sp> f ˈaɪ v <sp> f ˈaɪ v , ˈoʊ <sp> w ˈʌ n <sp> n ˈaɪ n <sp> n ˈaɪ n . <eos>
+case 		On 3/10/2024 and 2024-01-05 and 12/25.
+= ˌɔ n <sp> m ˈɑːɹ tʃ <sp> t ˈɛ n θ <sp> t w ˈɛ n t i <sp> t w ˈɛ n t i <sp> f ˈoːɹ <sp> æ n d <sp> dʒ ˈæ n j uː ˌɛ ɹ i <sp> f ˈɪ f θ <sp> t w ˈɛ n t i <sp> t w ˈɛ n t i <sp> f ˈoːɹ <sp> æ n d <sp> d ᵻ s ˈɛ m b ɚ <sp> t w ˈɛ n t i <sp> f ˈɪ f θ . <eos>
+case 		1/2 cup, 3/4 mile, ½ and ¾
+= w ˈʌ n <sp> h ˈæ f <sp> k ˈʌ p , θ ɹ ˈiː <sp> k w ˈɔːɹ ɾ ɚ z <sp> m ˈaɪ l , w ˈʌ n <sp> h ˈæ f <sp> æ n d <sp> θ ɹ ˈiː <sp> k w ˈɔːɹ ɾ ɚ z . <eos>
+case 		Chapter IV, Louis XIV, World War II
+= tʃ ˈæ p t ɚ <sp> f ˈoːɹ , l ˈuː ɪ s <sp> ð ə <sp> f oːɹ t ˈiː n θ , w ˈɜː l d <sp> w ˈɔːɹ <sp> t ˈuː . <eos>
+case 		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= d ˈɑː k t ɚ <sp> s m ˈɪ θ <sp> m ˈɛ t <sp> m ˈɪ s t ɚ <sp> dʒ ˈoʊ n z <sp> æ n d <sp> m ˈɪ s ɪ z <sp> b ɹ ˈaʊ n <sp> æ t <sp> f ˈaɪ v <sp> p ˌiː ˈɛ m <sp> ˌɔ n <sp> dʒ ˈæ n j uː ˌɛ ɹ i . <eos> f ˈɪ f θ . <eos>
+case 		e.g. this, i.e. that, etc. and so on vs. them
+= f ɔː ɹ <sp> ɛ ɡ z ˈæ m p əl <sp> ð ˈɪ s , ð æ t <sp> ɪ z <sp> ð ˈæ t , ˈɛ t <sp> s ˈɛ ɾ ɚ ɹ ə <sp> æ n d <sp> s ˌoʊ <sp> ˌɔ n <sp> v ˈɜː s ə s <sp> ð ˌɛ m . <eos>
+case 		NASA, FBI, U.S.A., UK and the EU.
+= n ˈæ s ə , ˌɛ f b iː ˈaɪ , j ˌuː ˌɛ s ˈeɪ , j uː k ˈeɪ <sp> æ n d <sp> ð ɪ <sp> ˈiː j uː . <eos>
+case 		don't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll
+= d ˈoʊ n t , ˈaɪ m , j ˈʊɹ , ˈɪ t s , ð ˈeɪ v , w ˈiː l , h ˈiː d , k ˈæ n t , w ˈoʊ n t , j ˌɔː l , ɹ ˈɑː k <sp> ə n <sp> ɹ ˈoʊ l . <eos>
+case 		The dogs' bones and the dog's bone and James's car.
+= ð ə <sp> d ˈɑː ɡ z ' b ˈoʊ n z <sp> æ n d <sp> ð ə <sp> d ˈɔ ɡ z <sp> b ˈoʊ n <sp> æ n d <sp> dʒ ˈeɪ m z ɪ z <sp> k ˈɑːɹ . <eos>
+case 		well-known state-of-the-art mother-in-law self-driving cars
+= w ˈɛ l n ˈoʊ n <sp> s t ˈeɪ t ʌ v ð ɪ ˈɑːɹ t <sp> m ˈʌ ð ɚ ɹ ɪ n l ˈɔː <sp> s ˈɛ l f d ɹ ˈaɪ v ɪ ŋ <sp> k ˈɑːɹ z . <eos>
+case 		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= ˈaɪ f oʊ n , ˈoʊ p ə n ˈaɪ , dʒ ˈɑː v ə s k ɹ ˌɪ p t , m ə k d ˈɑː n əl d z , j ˈuː t uː b , p ˈaʊ ɚ p ˌɔɪ n t , m ˈæ k ˌoʊ ˈɛ s . <eos>
+case 		naïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre
+= n aɪ ˈiː v <sp> ɹ ˈɛ z ə m ˌeɪ <sp> z ˈʊɹ ɹ ɪ k <sp> s ˈaʊ <sp> p ˈɔː l oʊ <sp> ˈæ ŋ s t ɹ ə m <sp> ˌɛ l ˌoʊ d ˌiː z ˈiː <sp> ˌɛ s t ˌiː ˌɑːɹ ˌeɪ ˌɛ s ˌɛ s ˈiː <sp> ˌeɪ ˌiː ˌɛ s ˌaɪ ˈɑː ɹ <sp> ˈuː v ɹ ə . <eos>
+case 		Привет мир
+= 
+case 		Γειά σου κόσμε
+= 
+case 		你好世界
+= 
+case 		こんにちは世界
+= 
+case 		안녕하세요
+= 
+case 		مرحبا بالعالم
+= 
+case 		שלום
+= 
+case 		नमस्ते दुनिया
+= 
+case 		สวัสดี
+= 
+case 		Hello Привет 123 你好.
+= h ə l ˈoʊ <sp> w ˈʌ n <sp> h ˈʌ n d ɹ ɪ d <sp> t w ˈɛ n t i <sp> θ ɹ ˈiː . <eos>
+case 		😀 I love it 👍!
+= aɪ <sp> l ˈʌ v <sp> ɪ t ! <eos>
+case 		Smile :) and wink ;-) <3
+= s m ˈaɪ l <sp> æ n d <sp> w ˈɪ ŋ k . <eos>
+case 		Visit https://example.com/page?id=5 or www.test.org today.
+= v ˈɪ z ɪ t <sp> ɛ ɡ z ˈæ m p əl <sp> d ˈɑː t <sp> k ˈɑː m <sp> s l ˈæ ʃ <sp> p ˈeɪ dʒ <sp> ˌaɪ d ˈiː <sp> ˈiː k w əl z <sp> f ˈaɪ v <sp> ɔːɹ <sp> t ˈɛ s t <sp> d ˈɑː t <sp> ˈɔːɹ ɡ <sp> t ə d ˈeɪ . <eos>
+case 		Email john.doe@example.com or call +1-202-555-0143.
+= ˈiː m eɪ l <sp> dʒ ˈɑː n <sp> d ˈɑː t <sp> d ˈoʊ <sp> æ ɾ <sp> ɛ ɡ z ˈæ m p əl <sp> d ˈɑː t <sp> k ˈɑː m <sp> ɔːɹ <sp> k ˈɔː l <sp> w ˌʌ n , t ˈuː <sp> ˈoʊ <sp> t ˈuː , f ˈaɪ v <sp> f ˈaɪ v <sp> f ˈaɪ v , ˈoʊ <sp> w ˈʌ n <sp> f ˈoːɹ <sp> θ ɹ ˈiː . <eos>
+case 		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= ˈoʊ p ə n <sp> ɹ ᵻ p ˈoːɹ t <sp> d ˈɑː t <sp> p ˌiː d ˌiː ˈɛ f , s ˈɛ t ʌ p <sp> d ˈɑː t <sp> ˌiː ˌɛ k s ˈiː , æ n d <sp> f ˈoʊ ɾ oʊ <sp> d ˈɑː t <sp> dʒ ˈeɪ p ɛ ɡ <sp> ɪ n <sp> f ˈoʊ l d ɚ <sp> s ˈiː : j ˈuː z ɚ z . <eos>
+case 		#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace} [bracket]
+= h ˈæ ʃ t æ ɡ <sp> h ˈæ ʃ t æ ɡ <sp> æ t <sp> m ˈɛ n ʃ ə n <sp> t ˌiː ˌɛ s ˌɛ l ˈeɪ <sp> t ˈɪ l d ə <sp> p ˈaɪ p <sp> b ˈæ k s l æ ʃ <sp> t ˈæ ɡ ( b ɹ ˈeɪ s ) ( b ɹ ˈæ k ɪ t ) . <eos>
+case 		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= f ˈaɪ v <sp> k ɪ l ˈɑː m ʌ ɾ ɚ z , t ˈɛ n <sp> k ˈɪ l ə ɡ ɹ ˌæ m z , θ ɹ ˈiː <sp> p ˈɔɪ n t <sp> f ˈaɪ v <sp> dʒ ˌiː ˌaɪ dʒ ˌiː ˌeɪ ˌeɪ tʃ ˌiː ˌɑːɹ t ˌiː z ˈiː , w ˈʌ n <sp> h ˈʌ n d ɹ ɪ d <sp> m ˈaɪ l z <sp> p ˈɜː ɹ <sp> ˈaʊ ɚ , t w ˈɛ n t i <sp> f ˈaɪ v <sp> d ᵻ ɡ ɹ ˈiː z <sp> s ˈɛ l s iə s , n ˈaɪ n t i <sp> ˈeɪ t <sp> p ˈɔɪ n t <sp> s ˈɪ k s <sp> d ᵻ ɡ ɹ ˈiː z <sp> f ˈɛ ɹ ə n h ˌaɪ t , s ˈɪ k s t i <sp> k ɪ l ˈɑː m ʌ ɾ ɚ z <sp> p ˈɜː ɹ <sp> ˈaʊ ɚ , f ˈaɪ v <sp> f ˈiː t <sp> t ˈɛ n <sp> ˈɪ n , t ˈuː <sp> p ˈaʊ n d z . <eos>
+case 		2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5
+= t ˈuː <sp> p l ˈʌ s <sp> t ˈuː <sp> ˈiː k w əl z <sp> f ˈoːɹ , ˈɛ k s <sp> t ˈuː , ˈeɪ <sp> b ˈiː , t ˈɛ n <sp> f ˈɪ f θ s <sp> ˈiː k w əl z <sp> t ˈuː , θ ɹ ˈiː <sp> t ˈaɪ m z <sp> f ˈoːɹ , f ˈaɪ v <sp> t ˈaɪ m z <sp> s ˈɪ k s <sp> d ᵻ v ˈaɪ d ᵻ d <sp> b aɪ <sp> t ˈuː , f ˈɪ f t i <sp> p l ˈʌ s <sp> ɔːɹ <sp> m ˈaɪ n ə s <sp> f ˈaɪ v . <eos>
+case 		He said "hello" and she said 'goodbye'.
+= h iː <sp> s ˈɛ d " h ə l ˈoʊ " æ n d <sp> ʃ iː <sp> s ˈɛ d ' ɡ ʊ d b ˈaɪ ' . <eos>
+case 		“Smart quotes” and ‘single ones’.
+= " s m ˈɑːɹ t <sp> k w ˈoʊ t s " ˈæ n d ' s ˈɪ ŋ ɡ əl <sp> w ˈʌ n z ' . <eos>
+case 		Wait—what? No–never… Really... OK!
+= w ˈeɪ t — w ˈʌ t ? <eos> n ˈoʊ — n ˈɛ v ɚ … <eos> ɹ ˈiə l i … <eos> oʊ k ˈeɪ ! <eos>
+case 		(parentheses), [brackets]; semicolons: colons!
+= ( p ɚ ɹ ˈɛ n θ ə s ˌiː z ) , ( b ɹ ˈæ k ɪ t s ) ; s ˌɛ m i k ˈoʊ l ə n z : k ˈoʊ l ə n z ! <eos>
+case 		HELLO WORLD, THIS IS LOUD.
+= h ə l ˈoʊ <sp> w ˈɜː l d , ð ɪ s <sp> ɪ z <sp> l ˈaʊ d . <eos>
+case 		Hello World This Is Title Case
+= h ə l ˈoʊ <sp> w ˈɜː l d <sp> ð ɪ s <sp> ɪ z <sp> t ˈaɪ ɾ əl <sp> k ˈeɪ s . <eos>
+case 		hElLo wOrLd
+= h ə l ˈoʊ <sp> w ˈɜː l d . <eos>
+case 		ＡＢＣ１２３ ﬁne x² ™ © ®
+= ˈeɪ b iː s i <sp> w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> f ˈaɪ n <sp> ˈɛ k s <sp> s k w ˈɛɹ d <sp> t ˌiː ˈɛ m <sp> k ˈɑː p ɪ ɹ ˌaɪ t . <eos>
+case 		zero​width and non breaking and tab	here
+= z ˈiə ɹ oʊ <sp> w ˈɪ d θ <sp> æ n d <sp> n ˈɑː n <sp> b ɹ ˈeɪ k ɪ ŋ <sp> æ n d <sp> t ˈæ b <sp> h ˈɪɹ . <eos>
+case 		Line one.\nLine two.\n\nLine three.
+= l ˈaɪ n <sp> w ˌʌ n . <eos> l ˈaɪ n <sp> t ˈuː . <eos> l ˈaɪ n <sp> θ ɹ ˈiː . <eos>
+case 		The 2020s were the decade; the '90s were different. In '07 it changed.
+= ð ə <sp> t w ˈɛ n t i <sp> t w ˈɛ n t i z <sp> w ɜː <sp> ð ə <sp> d ɛ k ˈeɪ d ; ð ə <sp> n ˈaɪ n t i z <sp> w ɜː <sp> d ˈɪ f ɹ ə n t . <eos> ˈɪ n ' z ˈiə ɹ oʊ <sp> s ˈɛ v ə n <sp> ɪ t <sp> tʃ ˈeɪ n dʒ d . <eos>
+case 		Version 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.
+= v ˈɜː ʒ ə n <sp> t ˈuː <sp> p ˈɔɪ n t <sp> z ˈiə ɹ oʊ <sp> p ˈɔɪ n t <sp> w ˈʌ n <sp> ʌ v <sp> p ˈaɪ θ ɑː n <sp> θ ɹ ˈiː <sp> p ˈɔɪ n t <sp> t w ˈɛ l v <sp> ɹ ˈʌ n z <sp> ˌɔ n <sp> w ˈɪ n d oʊ z <sp> ɪ l ˈɛ v ə n <sp> æ n d <sp> ˌaɪ ˌoʊ ˈɛ s <sp> s ɛ v ə n t ˈiː n . <eos>
+case 		COVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P
+= k ˈoʊ v ɪ d <sp> n aɪ n t ˈiː n , w ˈaɪ <sp> t ˈuː <sp> k ˈeɪ , f ˈoːɹ <sp> k ˈeɪ <sp> t iː v ˈiː , f ˈaɪ v <sp> dʒ ˈiː , ˈeɪ tʃ <sp> t ˈuː <sp> ˈoʊ , s ˌiː ˈoʊ <sp> t ˈuː , b ˈiː <sp> t ˈuː <sp> b ˈiː , p ˈiː <sp> t ˈuː <sp> p ˈiː . <eos>
+case 		It costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.
+= ɪ t <sp> k ˈɔ s t s <sp> θ ɹ ˈiː <sp> d ˈɑː l ɚ z <sp> æ n d <sp> f ˈɪ f t i <sp> s ˈɛ n t s , t w ˈɛ n t i <sp> p ɚ s ˈɛ n t <sp> ˈɔ f , æ t <sp> t ˈɛ n <sp> f ˈɔːɹ ɾ i <sp> f ˈaɪ v , m ˈaɪ n ə s <sp> f ˈaɪ v <sp> d ᵻ ɡ ɹ ˈiː z , s ˈɛ v ə n <sp> k ˈæ t s . <eos>
+case 		zorbleflax quibbitude snarfwangle blorptastic
+= z ˌiː ˌoʊ ˌɑːɹ b ˌiː ˌɛ l ˌiː ˌɛ f ˌɛ l ˌeɪ ˈɛ k s <sp> k j ˌuː j ˌuː ˌaɪ b ˌiː b ˌiː ˌaɪ t ˌiː j ˌuː d ˌiː ˈiː <sp> ˌɛ s ˌɛ n ˌeɪ ˌɑːɹ ˌɛ f d ˌʌ b əl j uː ˌeɪ ˌɛ n dʒ ˌiː ˌɛ l ˈiː <sp> b ˌiː ˌɛ l ˌoʊ ˌɑːɹ p ˌiː t ˌiː ˌeɪ ˌɛ s t ˌiː ˌaɪ s ˈiː . <eos>
+case 		The live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.
+= ð ə <sp> l ˈaɪ v <sp> w ˈaɪɚ . <eos> w iː <sp> l ˈɪ v <sp> h ˈɪɹ . <eos> l ˈiː d <sp> ð ə <sp> w ˈeɪ . <eos> l ˈɛ d <sp> p ˈaɪ p . <eos> ɐ <sp> m ˈɪ n ɪ t <sp> ɐ m ˈaʊ n t . <eos> w ˈeɪ t <sp> ɐ <sp> m ˈɪ n ɪ t . <eos>
+case 		I wound the clock after the wound healed. The bass player caught a bass.
+= aɪ <sp> w ˈuː n d <sp> ð ə <sp> k l ˈɑː k <sp> ˈæ f t ɚ <sp> ð ə <sp> w ˈuː n d <sp> h ˈiː l d . <eos> ð ə <sp> b ˈæ s <sp> p l ˈeɪ ɚ <sp> k ˈɔː t <sp> ɐ <sp> b ˈæ s . <eos>
+case 		Please read the instructions. Yesterday I read them.
+= p l ˈiː z <sp> ɹ ˈiː d <sp> ð ɪ <sp> ɪ n s t ɹ ˈʌ k ʃ ə n z . <eos> j ˈɛ s t ɚ d ˌeɪ <sp> aɪ <sp> ɹ ˈɛ d <sp> ð ˌɛ m . <eos>
+case 		Ref #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.
+= ɹ ˈɛ f <sp> n ˈʌ m b ɚ <sp> w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> f ˈoːɹ <sp> f ˈaɪ v , ˈɔːɹ d ɚ <sp> n ˈaɪ n <sp> ˈeɪ t <sp> s ˈɛ v ə n <sp> s ˈɪ k s <sp> f ˈaɪ v , ˈɪ n v ɔɪ s <sp> ˌaɪ ˌɛ n v ˈiː , t ˈuː <sp> z ˈiə ɹ oʊ <sp> t ˈuː <sp> θ ɹ ˈiː , z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> w ˌʌ n , f l ˈaɪ t <sp> b ˌiː ˈeɪ <sp> w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː , ɹ ˈuː m <sp> f ˈoːɹ <sp> b ˈiː . <eos>
+case 		2am, 3 PM, 11:59pm, noon, midnight
+= t ˈuː <sp> ˌeɪ ˈɛ m , θ ɹ ˈiː <sp> p ˌiː ˈɛ m , ɪ l ˈɛ v ə n <sp> f ˈɪ f t i <sp> n ˈaɪ n <sp> p ˌiː ˈɛ m , n ˈuː n , m ˈɪ d n aɪ t . <eos>
+case 		Mt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.
+= m ˈaʊ n t <eos> ˈɛ v ɚ ɹ ɪ s t <sp> ɪ z <sp> ˈeɪ t <sp> θ ˈaʊ z ə n d <sp> ˈeɪ t <sp> h ˈʌ n d ɹ ɪ d <sp> f ˈɔːɹ ɾ i <sp> n ˈaɪ n <sp> m ˈiː ɾ ɚ z <sp> t ˈɔː l ; s ˈeɪ n t <sp> l ˈuː ɪ s ; ˈæ v ə n ˌuː <sp> æ n d <sp> b ˈʊ l ə v ˌɑːɹ d . <eos>
+case 		It's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.
+= ɪ t s <sp> n ˈaɪ n t iː n <sp> ˈeɪ ɾ i <sp> f ˈoːɹ . <eos> ɪ n <sp> t ˈuː <sp> θ ˈaʊ z ə n d <sp> w ˌʌ n : ɐ <sp> s p ˈeɪ s <sp> ˈɑː d ɪ s i . <eos> w ˈʌ n <sp> m ˈɪ l iə n <sp> d ˈɑː l ɚ z . <eos> w ˈʌ n <sp> p ˈɔɪ n t <sp> f ˈaɪ v <sp> m ˈɪ l iə n . <eos>
+case 		A B C D E F G
+= ɐ <sp> b ˈiː <sp> s ˈiː <sp> d ˈiː <sp> ˈiː <sp> ˈɛ f <sp> dʒ ˈiː . <eos>
+case 		a b c
+= ɐ <sp> b ˈiː <sp> s ˈiː . <eos>
+case 		x
+= ˈɛ k s . <eos>
+case 		I
+= ˈaɪ . <eos>
+case 		a
+= ˈɐ . <eos>
+case 		A.
+= ˈɐ . <eos>
+case 		Q?
+= k j ˈuː ? <eos>
+case 		!
+= 
+case 		...
+= 
+case 		?!
+= 
+case 		OK ok Ok
+= oʊ k ˈeɪ <sp> oʊ k ˈeɪ <sp> oʊ k ˈeɪ . <eos>
+case 		TTS
+= t ˌiː t ˌiː ˈɛ s . <eos>
+case 		llama.cpp and SmaLLM
+= l ˈɑː m ə <sp> d ˈɑː t <sp> s ˌiː p ˌiː p ˈiː <sp> æ n d <sp> ˌɛ s ˌɛ m ˈeɪ ˌɛ l ˌɛ l ˈɛ m . <eos>
+case 		C++ C# F# .NET
+= s ˈiː <sp> p l ˈʌ s <sp> p l ˈʌ s <sp> s ˈiː <sp> ˈɛ f . n ˈɛ t . <eos>
+case 		tung tung tung sahur
+= t ˈuː ŋ <sp> t ˌuː ŋ <sp> t ˌuː ŋ <sp> s ɑː h ˈʊɹ . <eos>
+case 		brb lol idk omg tbh afk 2day gr8 b4
+= b iː <sp> ɹ ˈaɪ t <sp> b ˈæ k <sp> ˌɛ l ˌoʊ ˈɛ l <sp> aɪ <sp> d ˈoʊ n t <sp> n ˈoʊ <sp> ˌoʊ ˌɛ m dʒ ˈiː <sp> t ə b i <sp> ˈɑː n ɪ s t <sp> ˌeɪ ˌɛ f k ˈeɪ <sp> t ə d ˈeɪ <sp> ɡ ɹ ˈeɪ t <sp> b ᵻ f ˈoːɹ . <eos>
+case 		Wow!!! Really??? No way...
+= w ˈaʊ ! <eos> ɹ ˈiə l i ? <eos> n ˈoʊ <sp> w ˈeɪ … <eos>
+case 		a-b-c
+= ɐ b ˈiː s ˈiː . <eos>
+case 		--
+= 
+case 		-5
+= m ˈaɪ n ə s <sp> f ˈaɪ v . <eos>
+case 		+5
+= p l ˈʌ s <sp> f ˈaɪ v . <eos>
+case 		5-
+= f ˈaɪ v . <eos>
+case 		5%
+= f ˈaɪ v <sp> p ɚ s ˈɛ n t . <eos>
+case 		%5
+= p ɚ s ˈɛ n t <sp> f ˈaɪ v . <eos>
+case 		$
+= 
+case 		€
+= 
+case 		5$
+= f ˈaɪ v <sp> d ˈɑː l ɚ z . <eos>
+case 		100,000.50
+= w ˈʌ n <sp> h ˈʌ n d ɹ ɪ d <sp> θ ˈaʊ z ə n d <sp> p ˈɔɪ n t <sp> f ˈaɪ v <sp> z ˈiə ɹ oʊ . <eos>
+case 		1.000.000
+= w ˈʌ n <sp> p ˈɔɪ n t <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> p ˈɔɪ n t <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ . <eos>
+case 		1 000 000
+= w ˈʌ n <sp> m ˈɪ l iə n . <eos>
+case 		0.0001
+= z ˈiə ɹ oʊ <sp> p ˈɔɪ n t <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> w ˌʌ n . <eos>
+case 		0
+= z ˈiə ɹ oʊ . <eos>
+case 		00
+= z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ . <eos>
+case 		007
+= z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> s ˈɛ v ə n . <eos>
+case 		-0
+= m ˈaɪ n ə s <sp> z ˈiə ɹ oʊ . <eos>
+case 		1e-5
+= w ˈʌ n <sp> ˈiː <sp> f ˈaɪ v . <eos>
+case 		The year 1066 and 1776 and 2023 and 0012.
+= ð ə <sp> j ˈɪɹ <sp> w ˈʌ n <sp> θ ˈaʊ z ə n d <sp> s ˈɪ k s t i <sp> s ˈɪ k s <sp> æ n d <sp> s ˈɛ v ə n t iː n <sp> s ˈɛ v ə n t i <sp> s ˈɪ k s <sp> æ n d <sp> t w ˈɛ n t i <sp> t w ˈɛ n t i <sp> θ ɹ ˈiː <sp> æ n d <sp> z ˈiə ɹ oʊ <sp> z ˈiə ɹ oʊ <sp> w ˈʌ n <sp> t ˈuː . <eos>
+case 		Section 3.2.1, Figure 4a, Table B-2.
+= s ˈɛ k ʃ ə n <sp> θ ɹ ˈiː <sp> p ˈɔɪ n t <sp> t ˈuː <sp> p ˈɔɪ n t <sp> w ˌʌ n , f ˈɪ ɡ j ɚ <sp> f ˈoː ɹ <sp> ˈeɪ , t ˈeɪ b əl <sp> b ˈiː <sp> t ˈuː . <eos>
+case 		I've got 99 problems but a glitch ain't one.
+= aɪ v <sp> ɡ ɑː t <sp> n ˈaɪ n t i <sp> n ˈaɪ n <sp> p ɹ ˈɑː b l ə m z <sp> b ˌʌ t <sp> ɐ <sp> ɡ l ˈɪ tʃ <sp> ˈeɪ n t <sp> w ˌʌ n . <eos>
+case 		She sells seashells by the seashore.
+= ʃ iː <sp> s ˈɛ l z <sp> s ˈiː ʃ ɛ l z <sp> b aɪ <sp> ð ə <sp> s ˈiː ʃ oːɹ . <eos>
+case 		Peter Piper picked a peck of pickled peppers.
+= p ˈiː ɾ ɚ <sp> p ˈaɪ p ɚ <sp> p ˈɪ k t <sp> ɐ <sp> p ˈɛ k <sp> ʌ v <sp> p ˈɪ k əl d <sp> p ˈɛ p ɚ z . <eos>
+case 		To be, or not to be, that is the question.
+= t ə b ˈiː , ɔːɹ <sp> n ˌɑː t <sp> t ə b ˈiː , ð æ t <sp> ɪ z <sp> ð ə <sp> k w ˈɛ s tʃ ə n . <eos>
+case 		We hold these truths to be self-evident, that all men are created equal.
+= w iː <sp> h ˈoʊ l d <sp> ð iː z <sp> t ɹ ˈuː θ s <sp> t ə b i <sp> s ˈɛ l f ˈɛ v ɪ d ə n t , ð æ t <sp> ˈɔː l <sp> m ˈɛ n <sp> ɑːɹ <sp> k ɹ ɪ ˈeɪ ɾ ᵻ d <sp> ˈiː k w əl . <eos>
+case 		"Quote at start" and end "quote"
+= " k w ˈoʊ t <sp> æ t <sp> s t ˈɑːɹ t " æ n d <sp> ˈɛ n d " k w ˈoʊ t " . <eos>
+case 		'single' 'quotes'
+= ' s ˈɪ ŋ ɡ əl ' k w ˈoʊ t s ' . <eos>
+case 		it's ‘fine’
+= ˈɪ t s ' f ˈaɪ n ' . <eos>
+case 		ALL-CAPS-WORD and MiXeD-CaSe-WoRd
+= ˈɔː l k ˈæ p s w ˈɜː d <sp> æ n d <sp> m ˈɪ k s t k ˈeɪ s w ˈɜː d . <eos>
+case 		un-ignorable over-the-top
+= ˈʌ n ɪ ɡ n ˈoː ɹ ə b əl <sp> ˌoʊ v ɚ ð ə t ˈɑː p . <eos>
+case 		e-mail, E-Mail, x-ray
+= ˈiː m ˈeɪ l , ˈiː m ˈeɪ l , ˈɛ k s ɹ ˈeɪ . <eos>
+case 		123abc abc123 a1b2c3 1a
+= w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> ˈeɪ b iː s i <sp> ˈeɪ b iː s i <sp> w ˈʌ n <sp> t ˈuː <sp> θ ɹ ˈiː <sp> ˈeɪ <sp> w ˈʌ n <sp> b ˈiː <sp> t ˈuː <sp> s ˈiː <sp> θ ɹ ˈiː <sp> w ˈʌ n <sp> ˈeɪ . <eos>
+case 		3D 2nd-hand 24/7 9-to-5
+= θ ɹ ˈiː <sp> d ˈiː <sp> s ˈɛ k ə n d <sp> h ˈæ n d <sp> t w ˈɛ n t i <sp> f ˈoːɹ <sp> s ˈɛ v ə n <sp> n ˈaɪ n <sp> t ə <sp> f ˈaɪ v . <eos>
+case 		¿Qué tal? ¡Hola!
+= k j ˈuː <sp> t ˈɑː l ? h ˈoʊ l ə ! <eos>
+case 		Olá, tudo bem? Você é ótimo.
+= ˈoʊ l ə , t ˌiː j ˌuː d ˌiː ˈoʊ <sp> b ˈɛ m ? <eos> v ˌiː ˌoʊ s ˌiː ˈiː <sp> ˈiː <sp> ˌoʊ t ˌiː ˌaɪ ˌɛ m ˈoʊ . <eos>
+case 		Grüß Gott, schöne Grüße!
+= ɡ ɹ ˈʌ s <sp> ɡ ˈɑː t , ʃ ˈoʊ n <sp> dʒ ˌiː ˌɑːɹ j ˌuː ˌɛ s ˌɛ s ˈiː ! <eos>
+case 		Ça va très bien, merci.
+= k ˈʌ <sp> v ˌiː ˈeɪ <sp> t ɹ ˈeɪ z <sp> b ˈiː n , m ɚ s ˈiː . <eos>
+case 		A very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.
+= ɐ <sp> v ˈɛ ɹ i <sp> l ˈɔ ŋ <sp> s ˈɛ n t ə n s <sp> ð æ t <sp> k ˈiː p s <sp> ɡ ˌoʊ ɪ ŋ <sp> æ n d <sp> ɡ ˌoʊ ɪ ŋ <sp> w ɪ ð <sp> m ˈɛ n i <sp> w ˈɜː d z <sp> ɪ n <sp> ɪ t <sp> s ˌoʊ <sp> ð æ t ð ə <sp> t ˈɛ k s t <sp> ɪ z <sp> l ˈɔ ŋ <sp> ɪ n ˈʌ f <sp> t ə b i <sp> s p l ˈɪ t <sp> ˌɪ n t ʊ <sp> s ˈɛ v ɹ əl <sp> p ˈiː s ᵻ z <sp> b aɪ <sp> ˌɛ n i <sp> ˈɛ n dʒ ɪ n <sp> ð æ t <sp> s p l ˈɪ t s <sp> l ˈɔ ŋ <sp> t ˈɛ k s t s , æ n d <sp> ð ˈɛ n <sp> ɪ t <sp> ɡ oʊ z <sp> ˌɔ n <sp> ɐ <sp> b ˈɪ t <sp> m ˈoːɹ , w ɪ ð <sp> k ˈɑː m ə z , s ˌɛ m i k ˈoʊ l ə n z ; k ˈoʊ l ə n z : æ n d <sp> d ˈæ ʃ ᵻ z — ʌ n t ˈɪ l <sp> ɪ t <sp> f ˈaɪ n əl i <sp> ˈɛ n d z <sp> h ˈɪɹ . <eos>

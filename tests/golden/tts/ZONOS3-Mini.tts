@@ -1,0 +1,1041 @@
+model speech/ZONOS3-Mini.Q2_K.gguf
+case en		I have 3 cats and 21 dogs.
+= I have three cats and twenty-one dogs.
+case en		1,234,567 people, 1,2345 and 12345
+= one million two hundred thirty-four thousand five hundred sixty-seven people, one,two thousand three hundred forty-five and twelve thousand three hundred forty-five
+case en		$1, $0.99, $5.32 and $2.5 billion
+= one dollar, ninety-nine cents, five dollars and thirty-two cents and two point five billion dollars
+case en		€20 and £3.50
+= twenty euros and three pounds and fifty pence
+case en		3.5% then 10%
+= three point five percent then ten percent
+case en		1st, 22nd, 103rd, 12th
+= first, twenty-second, one hundred third, twelfth
+case en		in 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people
+= in nineteen ninety, since nineteen oh five, by two thousand five, in two thousand, from nineteen hundred, the nineteen nineties, one thousand two hundred thirty-four people
+case en		at 3:30, 10:05 or 7:00, not 25:00
+= at three thirty, ten oh five or seven o'clock, not twenty-five:zero zero
+case en		pi is 3.14, it hit -5 today, range 10-20
+= pi is three point one four, it hit minus five today, range ten-twenty
+case en		agent 007 ran 5km with an mp3
+= agent zero zero seven ran five km with an mp three
+case en		café 42.
+= café forty-two.
+case 		no language 42
+= no language forty-two
+case en		no digits here
+= no digits here
+case ko		3개
+= 3개
+case fr_fr		J'ai 21 chats, 71 chiens, 80 oiseaux et 91 souris.
+= J'ai vingt et un chats, soixante et onze chiens, quatre-vingts oiseaux et quatre-vingt-onze souris.
+case fr		200 ans, 2 345 678 habitants et 80 000 euros.
+= deux cents ans, deux millions trois cent quarante-cinq mille six cent soixante-dix-huit habitants et quatre-vingt mille euros.
+case fr		Ça coûte 5,32 €, hausse de 12,05 %.
+= Ça coûte cinq euros et trente-deux centimes, hausse de douze virgule zéro cinq pour cent.
+case fr		Le 1er mai, la 1re fois, le 21e siècle, à 15h30, à 1h ou à 21:05, -5 degrés.
+= Le premier mai, la première fois, le vingt et unième siècle, à quinze heures trente, à une heure ou à vingt et une heures cinq, moins cinq degrés.
+case de		21 Katzen, 101 Hunde, 1.234 Bücher, 1.000.000 Einwohner, im Jahr 1990.
+= einundzwanzig Katzen, einhunderteins Hunde, eintausendzweihundertvierunddreißig Bücher, eine Million Einwohner, im Jahr neunzehnhundertneunzig.
+case fr		2 000 000 €, 3 000 000 $ et 2 500 000 €.
+= deux millions d'euros, trois millions de dollars et deux millions cinq cent mille euros.
+case es		2.000.000 € y 1.000.000 $.
+= dos millones de euros y un millón de dólares.
+case de		Im Jahr 1990 waren 1500 Leute da.
+= Im Jahr neunzehnhundertneunzig waren eintausendfünfhundert Leute da.
+case de		5,32 € oder 1 €, plus 3,5 % um 15:30 Uhr, am 3.10.2024.
+= fünf Euro und zweiunddreißig Cent oder ein Euro, plus drei Komma fünf Prozent um fünfzehn Uhr dreißig, am drei zehn zweitausendvierundzwanzig.
+case es		100, 101, 21.000 personas, 2.500.000 habitantes, 21 €, a las 1:00, el 3.º y la 2ª vez.
+= cien, ciento uno, veintiún mil personas, dos millones quinientos mil habitantes, veintiún euros, a las una en punto, el tercero y la segunda vez.
+case it		21, 23, 28, 180, 3.003, 1.000.000 di euro, 5,32 €, all'1:00, l'11º e il 23º.
+= ventuno, ventitré, ventotto, centottanta, tremilatré, un milione di euro, cinque euro e trentadue centesimi, all'una, l'undicesimo e il ventitreesimo.
+case pt_br		101, 1.200, 1.234, R$ 5,32, às 2:00, o 1º e a 2ª vez.
+= cento e um, mil e duzentos, mil duzentos e trinta e quatro, cinco reais e trinta e dois centavos, às duas horas, o primeiro e a segunda vez.
+case ja		3個、1000円、10000人、123456789人、1.5キロ、30%、$5、午後3:30、-5度、2024年。
+= 三個、千円、一万人、一億二千三百四十五万六千七百八十九人、一点五キロ、三十パーセント、五ドル、午後三時三十分、マイナス五度、二千二十四年。
+case cmn		10005人，115人，2000人，20000人，316，2:30，2002年，-5度，3.5%，$23。
+= 一万零五人，一百一十五人，两千人，两万人，三百一十六，两点三十分，二零零二年，负五度，百分之三点五，二十三美元。
+case 		Hello world.
+= Hello world.
+case 		hello
+= hello
+case 		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case 		I have 3 cats and 21 dogs.
+= I have three cats and twenty-one dogs.
+case 		$1, $0.99, $5.32 and $2.5 billion
+= one dollar, ninety-nine cents, five dollars and thirty-two cents and two point five billion dollars
+case 		¥100 and ₹500
+= one hundred yen and ₹five hundred
+case 		1st, 22nd, 103rd, 12th, 11th, 101st
+= first, twenty-second, one hundred third, twelfth, eleventh, one hundred first
+case 		at 3:30, 10:05 or 7:00, not 25:00
+= at three thirty, ten oh five or seven o'clock, not twenty-five:zero zero
+case 		agent 007 ran 5km with an mp3
+= agent zero zero seven ran five km with an mp three
+case 		no digits here
+= no digits here
+case 		123456789012345678901234567890
+= one two three four five six seven eight nine zero one two three four five six seven eight nine zero one two three four five six seven eight nine zero
+case 		Call 555-1234 or (800) 555-0199.
+= Call five hundred fifty-five-one thousand two hundred thirty-four or (eight hundred) five hundred fifty-five-zero one nine nine.
+case 		1/2 cup, 3/4 mile, ½ and ¾
+= one/two cup, three/four mile, ½ and ¾
+case 		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at five p.m. on Jan. fifth.
+case 		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case 		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case 		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case 		Привет мир
+= Привет мир
+case 		你好世界
+= 你好世界
+case 		안녕하세요
+= 안녕하세요
+case 		שלום
+= שלום
+case 		สวัสดี
+= สวัสดี
+case 		😀 I love it 👍!
+= 😀 I love it 👍!
+case 		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=five or www.test.org today.
+case 		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case 		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= five km, ten kg, three point five GHz, one hundred mph, twenty-five°C, ninety-eight point six°F, sixty km/h, five ft ten in, two lbs
+case 		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case 		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case 		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case 		1.000.000,50 € und 3,14
+= one.zero zero zero.zero zero zero,fifty euros und three,fourteen
+case 		12:30 Uhr, 3. Mai 2024, 1990er
+= twelve thirty Uhr, three. Mai two thousand twenty-four, one thousand nine hundred ninety er
+case 		R$ 1.234,56 e 99%
+= R$ one.two hundred thirty-four,fifty-six e ninety-nine percent
+case 		第3章、2023年12月25日
+= 第 three 章、two thousand twenty-three 年 twelve 月 twenty-five 日
+case 		一千零一夜 1001夜
+= 一千零一夜 one thousand one 夜
+case 		-3.5, (-2), x-1, 1-2-3
+= minus three point five, (minus two), x-one, one-two-three
+case 		15h30, 9h, 23h59
+= fifteen h thirty, nine h, twenty-three h fifty-nine
+case 		0.5%, .5, 5., 1e3
+= zero point five percent, .five, five., one e three
+case 		999999999999999 and 1000000000000000 and 12345678901234567890
+= nine hundred ninety-nine trillion nine hundred ninety-nine billion nine hundred ninety-nine million nine hundred ninety-nine thousand nine hundred ninety-nine and one zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero and one two three four five six seven eight nine zero one two three four five six seven eight nine zero
+case 		01/02/2023, 1.2.23, 31.12.1999
+= zero one zero two twenty twenty-three, one two twenty-three, thirty-one twelve nineteen ninety-nine
+case 		100％ and １２３
+= one hundred percent and １２３
+case 		$ 5 and 5 $ and 5$
+= five dollars and five dollars and five dollars
+case en		Hello world.
+= Hello world.
+case en		hello
+= hello
+case en		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case en		I have 3 cats and 21 dogs.
+= I have three cats and twenty-one dogs.
+case en		$1, $0.99, $5.32 and $2.5 billion
+= one dollar, ninety-nine cents, five dollars and thirty-two cents and two point five billion dollars
+case en		¥100 and ₹500
+= one hundred yen and ₹five hundred
+case en		1st, 22nd, 103rd, 12th, 11th, 101st
+= first, twenty-second, one hundred third, twelfth, eleventh, one hundred first
+case en		at 3:30, 10:05 or 7:00, not 25:00
+= at three thirty, ten oh five or seven o'clock, not twenty-five:zero zero
+case en		agent 007 ran 5km with an mp3
+= agent zero zero seven ran five km with an mp three
+case en		no digits here
+= no digits here
+case en		123456789012345678901234567890
+= one two three four five six seven eight nine zero one two three four five six seven eight nine zero one two three four five six seven eight nine zero
+case en		Call 555-1234 or (800) 555-0199.
+= Call five hundred fifty-five-one thousand two hundred thirty-four or (eight hundred) five hundred fifty-five-zero one nine nine.
+case en		1/2 cup, 3/4 mile, ½ and ¾
+= one/two cup, three/four mile, ½ and ¾
+case en		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at five p.m. on Jan. fifth.
+case en		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case en		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case en		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case en		Привет мир
+= Привет мир
+case en		你好世界
+= 你好世界
+case en		안녕하세요
+= 안녕하세요
+case en		שלום
+= שלום
+case en		สวัสดี
+= สวัสดี
+case en		😀 I love it 👍!
+= 😀 I love it 👍!
+case en		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=five or www.test.org today.
+case en		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case en		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= five km, ten kg, three point five GHz, one hundred mph, twenty-five°C, ninety-eight point six°F, sixty km/h, five ft ten in, two lbs
+case en		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case en		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case en		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case en		1.000.000,50 € und 3,14
+= one.zero zero zero.zero zero zero,fifty euros und three,fourteen
+case en		12:30 Uhr, 3. Mai 2024, 1990er
+= twelve thirty Uhr, three. Mai two thousand twenty-four, one thousand nine hundred ninety er
+case en		R$ 1.234,56 e 99%
+= R$ one.two hundred thirty-four,fifty-six e ninety-nine percent
+case en		第3章、2023年12月25日
+= 第 three 章、two thousand twenty-three 年 twelve 月 twenty-five 日
+case en		一千零一夜 1001夜
+= 一千零一夜 one thousand one 夜
+case en		-3.5, (-2), x-1, 1-2-3
+= minus three point five, (minus two), x-one, one-two-three
+case en		15h30, 9h, 23h59
+= fifteen h thirty, nine h, twenty-three h fifty-nine
+case en		0.5%, .5, 5., 1e3
+= zero point five percent, .five, five., one e three
+case en		999999999999999 and 1000000000000000 and 12345678901234567890
+= nine hundred ninety-nine trillion nine hundred ninety-nine billion nine hundred ninety-nine million nine hundred ninety-nine thousand nine hundred ninety-nine and one zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero and one two three four five six seven eight nine zero one two three four five six seven eight nine zero
+case en		01/02/2023, 1.2.23, 31.12.1999
+= zero one zero two twenty twenty-three, one two twenty-three, thirty-one twelve nineteen ninety-nine
+case en		100％ and １２３
+= one hundred percent and １２３
+case en		$ 5 and 5 $ and 5$
+= five dollars and five dollars and five dollars
+case fr		Hello world.
+= Hello world.
+case fr		hello
+= hello
+case fr		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case fr		I have 3 cats and 21 dogs.
+= I have trois cats and vingt et un dogs.
+case fr		$1, $0.99, $5.32 and $2.5 billion
+= un dollar, quatre-vingt-dix-neuf cents, cinq dollars et trente-deux cents and deux virgule cinq billion dollars
+case fr		¥100 and ₹500
+= ¥ cent and ₹cinq cents
+case fr		1st, 22nd, 103rd, 12th, 11th, 101st
+= un st, vingt-deuxième, cent trois rd, douze th, onze th, cent un st
+case fr		at 3:30, 10:05 or 7:00, not 25:00
+= at trois heures trente, dix heures cinq or sept heures, not vingt-cinq:zéro zéro
+case fr		agent 007 ran 5km with an mp3
+= agent zéro zéro sept ran cinq km with an mp trois
+case fr		no digits here
+= no digits here
+case fr		123456789012345678901234567890
+= un deux trois quatre cinq six sept huit neuf zéro un deux trois quatre cinq six sept huit neuf zéro un deux trois quatre cinq six sept huit neuf zéro
+case fr		Call 555-1234 or (800) 555-0199.
+= Call cinq cent cinquante-cinq-mille deux cent trente-quatre or (huit cents) cinq cent cinquante-cinq-zéro un neuf neuf.
+case fr		1/2 cup, 3/4 mile, ½ and ¾
+= un/deux cup, trois/quatre mile, ½ and ¾
+case fr		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at cinq p.m. on Jan. cinq th.
+case fr		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case fr		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case fr		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case fr		Привет мир
+= Привет мир
+case fr		你好世界
+= 你好世界
+case fr		안녕하세요
+= 안녕하세요
+case fr		שלום
+= שלום
+case fr		สวัสดี
+= สวัสดี
+case fr		😀 I love it 👍!
+= 😀 I love it 👍!
+case fr		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=cinq or www.test.org today.
+case fr		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case fr		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= cinq km, dix kg, trois virgule cinq GHz, cent mph, vingt-cinq°C, quatre-vingt-dix-huit virgule six°F, soixante km/h, cinq ft dix in, deux lbs
+case fr		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case fr		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case fr		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case fr		1.000.000,50 € und 3,14
+= un million d'euros et cinquante centimes und trois virgule quatorze
+case fr		12:30 Uhr, 3. Mai 2024, 1990er
+= douze heures trente Uhr, trois. Mai deux mille vingt-quatre, mille neuf cent quatre-vingt-dixième
+case fr		R$ 1.234,56 e 99%
+= R$ mille deux cent trente-quatre virgule cinquante-six e quatre-vingt-dix-neuf pour cent
+case fr		第3章、2023年12月25日
+= 第 trois 章、deux mille vingt-trois 年 douze 月 vingt-cinq 日
+case fr		一千零一夜 1001夜
+= 一千零一夜 mille un 夜
+case fr		-3.5, (-2), x-1, 1-2-3
+= moins trois virgule cinq, (moins deux), x-un, un-deux-trois
+case fr		15h30, 9h, 23h59
+= quinze heures trente, neuf heures, vingt-trois heures cinquante-neuf
+case fr		0.5%, .5, 5., 1e3
+= zéro virgule cinq pour cent, .cinq, cinq., premiertrois
+case fr		999999999999999 and 1000000000000000 and 12345678901234567890
+= neuf cent quatre-vingt-dix-neuf billions neuf cent quatre-vingt-dix-neuf milliards neuf cent quatre-vingt-dix-neuf millions neuf cent quatre-vingt-dix-neuf mille neuf cent quatre-vingt-dix-neuf and un zéro zéro zéro zéro zéro zéro zéro zéro zéro zéro zéro zéro zéro zéro zéro and un deux trois quatre cinq six sept huit neuf zéro un deux trois quatre cinq six sept huit neuf zéro
+case fr		01/02/2023, 1.2.23, 31.12.1999
+= zéro un zéro deux deux mille vingt-trois, un deux vingt-trois, trente et un douze mille neuf cent quatre-vingt-dix-neuf
+case fr		100％ and １２３
+= cent pour cent and １２３
+case fr		$ 5 and 5 $ and 5$
+= cinq dollars and cinq dollars and cinq dollars
+case de		Hello world.
+= Hello world.
+case de		hello
+= hello
+case de		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case de		I have 3 cats and 21 dogs.
+= I have drei cats and einundzwanzig dogs.
+case de		$1, $0.99, $5.32 and $2.5 billion
+= ein Dollar, neunundneunzig Cent, fünf Dollar und zweiunddreißig Cent and zwei Komma fünf billion Dollar
+case de		¥100 and ₹500
+= ¥ einhundert and ₹fünfhundert
+case de		1st, 22nd, 103rd, 12th, 11th, 101st
+= eins st, zweiundzwanzig nd, einhundertdrei rd, zwölf th, elf th, einhunderteins st
+case de		at 3:30, 10:05 or 7:00, not 25:00
+= at drei Uhr dreißig, zehn Uhr fünf or sieben Uhr, not fünfundzwanzig:null null
+case de		agent 007 ran 5km with an mp3
+= agent null null sieben ran fünf km with an mp drei
+case de		no digits here
+= no digits here
+case de		123456789012345678901234567890
+= eins zwei drei vier fünf sechs sieben acht neun null eins zwei drei vier fünf sechs sieben acht neun null eins zwei drei vier fünf sechs sieben acht neun null
+case de		Call 555-1234 or (800) 555-0199.
+= Call fünfhundertfünfundfünfzig-eintausendzweihundertvierunddreißig or (achthundert) fünfhundertfünfundfünfzig-null eins neun neun.
+case de		1/2 cup, 3/4 mile, ½ and ¾
+= eins/zwei cup, drei/vier mile, ½ and ¾
+case de		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at fünf p.m. on Jan. fünf th.
+case de		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case de		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case de		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case de		Привет мир
+= Привет мир
+case de		你好世界
+= 你好世界
+case de		안녕하세요
+= 안녕하세요
+case de		שלום
+= שלום
+case de		สวัสดี
+= สวัสดี
+case de		😀 I love it 👍!
+= 😀 I love it 👍!
+case de		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=fünf or www.test.org today.
+case de		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case de		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= fünf km, zehn kg, drei Komma fünf GHz, einhundert mph, fünfundzwanzig°C, achtundneunzig Komma sechs°F, sechzig km/h, fünf ft zehn in, zwei lbs
+case de		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case de		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case de		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case de		1.000.000,50 € und 3,14
+= eine Million Euro und fünfzig Cent und drei Komma eins vier
+case de		12:30 Uhr, 3. Mai 2024, 1990er
+= zwölf Uhr dreißig, drei. Mai zweitausendvierundzwanzig, eintausendneunhundertneunzig er
+case de		R$ 1.234,56 e 99%
+= R$ eintausendzweihundertvierunddreißig Komma fünf sechs e neunundneunzig Prozent
+case de		第3章、2023年12月25日
+= 第 drei 章、zweitausenddreiundzwanzig 年 zwölf 月 fünfundzwanzig 日
+case de		一千零一夜 1001夜
+= 一千零一夜 eintausendeins 夜
+case de		-3.5, (-2), x-1, 1-2-3
+= minus drei Komma fünf, (minus zwei), x-eins, eins-zwei-drei
+case de		15h30, 9h, 23h59
+= fünfzehn h dreißig, neun h, dreiundzwanzig h neunundfünfzig
+case de		0.5%, .5, 5., 1e3
+= null Komma fünf Prozent, .fünf, fünf., eins e drei
+case de		999999999999999 and 1000000000000000 and 12345678901234567890
+= neunhundertneunundneunzig Billionen neunhundertneunundneunzig Milliarden neunhundertneunundneunzig Millionen neunhundertneunundneunzigtausendneunhundertneunundneunzig and eins null null null null null null null null null null null null null null null and eins zwei drei vier fünf sechs sieben acht neun null eins zwei drei vier fünf sechs sieben acht neun null
+case de		01/02/2023, 1.2.23, 31.12.1999
+= null eins null zwei zweitausenddreiundzwanzig, eins zwei dreiundzwanzig, einunddreißig zwölf neunzehnhundertneunundneunzig
+case de		100％ and １２３
+= einhundert Prozent and １２３
+case de		$ 5 and 5 $ and 5$
+= fünf Dollar and fünf Dollar and fünf Dollar
+case es		Hello world.
+= Hello world.
+case es		hello
+= hello
+case es		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case es		I have 3 cats and 21 dogs.
+= I have tres cats and veintiuno dogs.
+case es		$1, $0.99, $5.32 and $2.5 billion
+= un dólar, noventa y nueve centavos, cinco dólares con treinta y dos centavos and dos coma cinco billion dólares
+case es		¥100 and ₹500
+= ¥ cien and ₹quinientos
+case es		1st, 22nd, 103rd, 12th, 11th, 101st
+= uno st, veintidós nd, ciento tres rd, doce th, once th, ciento uno st
+case es		at 3:30, 10:05 or 7:00, not 25:00
+= at tres y treinta, diez y cinco or siete en punto, not veinticinco:cero cero
+case es		agent 007 ran 5km with an mp3
+= agent cero cero siete ran cinco km with an mp tres
+case es		no digits here
+= no digits here
+case es		123456789012345678901234567890
+= uno dos tres cuatro cinco seis siete ocho nueve cero uno dos tres cuatro cinco seis siete ocho nueve cero uno dos tres cuatro cinco seis siete ocho nueve cero
+case es		Call 555-1234 or (800) 555-0199.
+= Call quinientos cincuenta y cinco-mil doscientos treinta y cuatro or (ochocientos) quinientos cincuenta y cinco-cero uno nueve nueve.
+case es		1/2 cup, 3/4 mile, ½ and ¾
+= uno/dos cup, tres/cuatro mile, ½ and ¾
+case es		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at cinco p.m. on Jan. cinco th.
+case es		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case es		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case es		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case es		Привет мир
+= Привет мир
+case es		你好世界
+= 你好世界
+case es		안녕하세요
+= 안녕하세요
+case es		שלום
+= שלום
+case es		สวัสดี
+= สวัสดี
+case es		😀 I love it 👍!
+= 😀 I love it 👍!
+case es		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=cinco or www.test.org today.
+case es		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case es		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= cinco km, diez kg, tres coma cinco GHz, cien mph, veinticinco°C, noventa y ocho coma seis°F, sesenta km/h, cinco ft diez in, dos lbs
+case es		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case es		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case es		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case es		1.000.000,50 € und 3,14
+= un millón de euros con cincuenta céntimos und tres coma catorce
+case es		12:30 Uhr, 3. Mai 2024, 1990er
+= doce y treinta Uhr, tres. Mai dos mil veinticuatro, mil novecientos noventa er
+case es		R$ 1.234,56 e 99%
+= R$ mil doscientos treinta y cuatro coma cincuenta y seis e noventa y nueve por ciento
+case es		第3章、2023年12月25日
+= 第 tres 章、dos mil veintitrés 年 doce 月 veinticinco 日
+case es		一千零一夜 1001夜
+= 一千零一夜 mil uno 夜
+case es		-3.5, (-2), x-1, 1-2-3
+= menos tres coma cinco, (menos dos), x-uno, uno-dos-tres
+case es		15h30, 9h, 23h59
+= quince h treinta, nueve h, veintitrés h cincuenta y nueve
+case es		0.5%, .5, 5., 1e3
+= cero coma cinco por ciento, .cinco, cinco., uno e tres
+case es		999999999999999 and 1000000000000000 and 12345678901234567890
+= novecientos noventa y nueve billones novecientos noventa y nueve mil novecientos noventa y nueve millones novecientos noventa y nueve mil novecientos noventa y nueve and uno cero cero cero cero cero cero cero cero cero cero cero cero cero cero cero and uno dos tres cuatro cinco seis siete ocho nueve cero uno dos tres cuatro cinco seis siete ocho nueve cero
+case es		01/02/2023, 1.2.23, 31.12.1999
+= cero uno cero dos dos mil veintitrés, uno dos veintitrés, treinta y uno doce mil novecientos noventa y nueve
+case es		100％ and １２３
+= cien por ciento and １２３
+case es		$ 5 and 5 $ and 5$
+= cinco dólares and cinco dólares and cinco dólares
+case it		Hello world.
+= Hello world.
+case it		hello
+= hello
+case it		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case it		I have 3 cats and 21 dogs.
+= I have tre cats and ventuno dogs.
+case it		$1, $0.99, $5.32 and $2.5 billion
+= un dollaro, novantanove centesimi, cinque dollari e trentadue centesimi and due virgola cinque billion dollari
+case it		¥100 and ₹500
+= ¥ cento and ₹cinquecento
+case it		1st, 22nd, 103rd, 12th, 11th, 101st
+= uno st, ventidue nd, centotré rd, dodici th, undici th, centouno st
+case it		at 3:30, 10:05 or 7:00, not 25:00
+= at tre e trenta, dieci e cinque or sette, not venticinque:zero zero
+case it		agent 007 ran 5km with an mp3
+= agent zero zero sette ran cinque km with an mp tre
+case it		no digits here
+= no digits here
+case it		123456789012345678901234567890
+= uno due tre quattro cinque sei sette otto nove zero uno due tre quattro cinque sei sette otto nove zero uno due tre quattro cinque sei sette otto nove zero
+case it		Call 555-1234 or (800) 555-0199.
+= Call cinquecentocinquantacinque-milleduecentotrentaquattro or (ottocento) cinquecentocinquantacinque-zero uno nove nove.
+case it		1/2 cup, 3/4 mile, ½ and ¾
+= uno/due cup, tre/quattro mile, ½ and ¾
+case it		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at cinque p.m. on Jan. cinque th.
+case it		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case it		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case it		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case it		Привет мир
+= Привет мир
+case it		你好世界
+= 你好世界
+case it		안녕하세요
+= 안녕하세요
+case it		שלום
+= שלום
+case it		สวัสดี
+= สวัสดี
+case it		😀 I love it 👍!
+= 😀 I love it 👍!
+case it		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=cinque or www.test.org today.
+case it		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case it		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= cinque km, dieci kg, tre virgola cinque GHz, cento mph, venticinque°C, novantotto virgola sei°F, sessanta km/h, cinque ft dieci in, due lbs
+case it		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case it		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case it		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case it		1.000.000,50 € und 3,14
+= un milione di euro e cinquanta centesimi und tre virgola quattordici
+case it		12:30 Uhr, 3. Mai 2024, 1990er
+= dodici e trenta Uhr, tre. Mai duemilaventiquattro, millenovecentonovanta er
+case it		R$ 1.234,56 e 99%
+= R$ milleduecentotrentaquattro virgola cinquantasei e novantanove per cento
+case it		第3章、2023年12月25日
+= 第 tre 章、duemilaventitré 年 dodici 月 venticinque 日
+case it		一千零一夜 1001夜
+= 一千零一夜 milleuno 夜
+case it		-3.5, (-2), x-1, 1-2-3
+= meno tre virgola cinque, (meno due), x-uno, uno-due-tre
+case it		15h30, 9h, 23h59
+= quindici h trenta, nove h, ventitré h cinquantanove
+case it		0.5%, .5, 5., 1e3
+= zero virgola cinque per cento, .cinque, cinque., uno e tre
+case it		999999999999999 and 1000000000000000 and 12345678901234567890
+= novecentonovantanove bilioni novecentonovantanove miliardi novecentonovantanove milioni novecentonovantanovemilanovecentonovantanove and uno zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero and uno due tre quattro cinque sei sette otto nove zero uno due tre quattro cinque sei sette otto nove zero
+case it		01/02/2023, 1.2.23, 31.12.1999
+= zero uno zero due duemilaventitré, uno due ventitré, trentuno dodici millenovecentonovantanove
+case it		100％ and １２３
+= cento per cento and １２３
+case it		$ 5 and 5 $ and 5$
+= cinque dollari and cinque dollari and cinque dollari
+case pt-BR		Hello world.
+= Hello world.
+case pt-BR		hello
+= hello
+case pt-BR		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case pt-BR		I have 3 cats and 21 dogs.
+= I have três cats and vinte e um dogs.
+case pt-BR		$1, $0.99, $5.32 and $2.5 billion
+= um dólar, noventa e nove centavos, cinco dólares e trinta e dois centavos and dois vírgula cinco billion dólares
+case pt-BR		¥100 and ₹500
+= ¥ cem and ₹quinhentos
+case pt-BR		1st, 22nd, 103rd, 12th, 11th, 101st
+= um st, vinte e dois nd, cento e três rd, doze th, onze th, cento e um st
+case pt-BR		at 3:30, 10:05 or 7:00, not 25:00
+= at três e trinta, dez e cinco or sete horas, not vinte e cinco:zero zero
+case pt-BR		agent 007 ran 5km with an mp3
+= agent zero zero sete ran cinco km with an mp três
+case pt-BR		no digits here
+= no digits here
+case pt-BR		123456789012345678901234567890
+= um dois três quatro cinco seis sete oito nove zero um dois três quatro cinco seis sete oito nove zero um dois três quatro cinco seis sete oito nove zero
+case pt-BR		Call 555-1234 or (800) 555-0199.
+= Call quinhentos e cinquenta e cinco-mil duzentos e trinta e quatro or (oitocentos) quinhentos e cinquenta e cinco-zero um nove nove.
+case pt-BR		1/2 cup, 3/4 mile, ½ and ¾
+= um/dois cup, três/quatro mile, ½ and ¾
+case pt-BR		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at cinco p.m. on Jan. cinco th.
+case pt-BR		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case pt-BR		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case pt-BR		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case pt-BR		Привет мир
+= Привет мир
+case pt-BR		你好世界
+= 你好世界
+case pt-BR		안녕하세요
+= 안녕하세요
+case pt-BR		שלום
+= שלום
+case pt-BR		สวัสดี
+= สวัสดี
+case pt-BR		😀 I love it 👍!
+= 😀 I love it 👍!
+case pt-BR		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=cinco or www.test.org today.
+case pt-BR		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case pt-BR		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= cinco km, dez kg, três vírgula cinco GHz, cem mph, vinte e cinco°C, noventa e oito vírgula seis°F, sessenta km/h, cinco ft dez in, dois lbs
+case pt-BR		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case pt-BR		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case pt-BR		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case pt-BR		1.000.000,50 € und 3,14
+= um milhão de euros e cinquenta cêntimos und três vírgula catorze
+case pt-BR		12:30 Uhr, 3. Mai 2024, 1990er
+= doze e trinta Uhr, três. Mai dois mil e vinte e quatro, mil novecentos e noventa er
+case pt-BR		R$ 1.234,56 e 99%
+= mil duzentos e trinta e quatro reais e cinquenta e seis centavos e noventa e nove por cento
+case pt-BR		第3章、2023年12月25日
+= 第 três 章、dois mil e vinte e três 年 doze 月 vinte e cinco 日
+case pt-BR		一千零一夜 1001夜
+= 一千零一夜 mil e um 夜
+case pt-BR		-3.5, (-2), x-1, 1-2-3
+= menos três vírgula cinco, (menos dois), x-um, um-dois-três
+case pt-BR		15h30, 9h, 23h59
+= quinze h trinta, nove h, vinte e três h cinquenta e nove
+case pt-BR		0.5%, .5, 5., 1e3
+= zero vírgula cinco por cento, .cinco, cinco., um e três
+case pt-BR		999999999999999 and 1000000000000000 and 12345678901234567890
+= novecentos e noventa e nove trilhões novecentos e noventa e nove bilhões novecentos e noventa e nove milhões novecentos e noventa e nove mil novecentos e noventa e nove and um zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero and um dois três quatro cinco seis sete oito nove zero um dois três quatro cinco seis sete oito nove zero
+case pt-BR		01/02/2023, 1.2.23, 31.12.1999
+= zero um zero dois dois mil e vinte e três, um dois vinte e três, trinta e um doze mil novecentos e noventa e nove
+case pt-BR		100％ and １２３
+= cem por cento and １２３
+case pt-BR		$ 5 and 5 $ and 5$
+= cinco dólares and cinco dólares and cinco dólares
+case ja		Hello world.
+= Hello world.
+case ja		hello
+= hello
+case ja		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case ja		I have 3 cats and 21 dogs.
+= I have 三 cats and 二十一 dogs.
+case ja		$1, $0.99, $5.32 and $2.5 billion
+= 一ドル, 零点九九ドル, 五点三二ドル and 二点五ドル
+case ja		¥100 and ₹500
+= 百円 and ₹五百
+case ja		1st, 22nd, 103rd, 12th, 11th, 101st
+= 一st, 二十二nd, 百三rd, 十二th, 十一th, 百一st
+case ja		at 3:30, 10:05 or 7:00, not 25:00
+= at 三時三十分, 十時五分 or 七時, not 二十五:零零
+case ja		agent 007 ran 5km with an mp3
+= agent 零零七 ran 五km with an mp三
+case ja		no digits here
+= no digits here
+case ja		123456789012345678901234567890
+= 一二三四五六七八九零一二三四五六七八九零一二三四五六七八九零
+case ja		Call 555-1234 or (800) 555-0199.
+= Call 五百五十五-千二百三十四 or (八百) 五百五十五-零一九九.
+case ja		1/2 cup, 3/4 mile, ½ and ¾
+= 一/二 cup, 三/四 mile, ½ and ¾
+case ja		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at 五 p.m. on Jan. 五th.
+case ja		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case ja		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case ja		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case ja		Привет мир
+= Привет мир
+case ja		你好世界
+= 你好世界
+case ja		안녕하세요
+= 안녕하세요
+case ja		שלום
+= שלום
+case ja		สวัสดี
+= สวัสดี
+case ja		😀 I love it 👍!
+= 😀 I love it 👍!
+case ja		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=五 or www.test.org today.
+case ja		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case ja		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= 五km, 十 kg, 三点五GHz, 百mph, 二十五°C, 九十八点六°F, 六十 km/h, 五 ft 十 in, 二 lbs
+case ja		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case ja		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case ja		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case ja		1.000.000,50 € und 3,14
+= 一.零零零.零零零,五十ユーロ und 三,十四
+case ja		12:30 Uhr, 3. Mai 2024, 1990er
+= 十二時三十分 Uhr, 三. Mai 二千二十四, 千九百九十er
+case ja		R$ 1.234,56 e 99%
+= R$一.二百三十四,五十六 e 九十九パーセント
+case ja		第3章、2023年12月25日
+= 第三章、二千二十三年十二月二十五日
+case ja		一千零一夜 1001夜
+= 一千零一夜 千一夜
+case ja		-3.5, (-2), x-1, 1-2-3
+= マイナス三点五, (マイナス二), xマイナス一, 一-二-三
+case ja		15h30, 9h, 23h59
+= 十五h三十, 九h, 二十三h五十九
+case ja		0.5%, .5, 5., 1e3
+= 零点五パーセント, .五, 五., 一e三
+case ja		999999999999999 and 1000000000000000 and 12345678901234567890
+= 九百九十九兆九千九百九十九億九千九百九十九万九千九百九十九 and 一零零零零零零零零零零零零零零零 and 一二三四五六七八九零一二三四五六七八九零
+case ja		01/02/2023, 1.2.23, 31.12.1999
+= 零一零二二千二十三, 一二二十三, 三十一十二千九百九十九
+case ja		100％ and １２３
+= 百パーセント and １２３
+case ja		$ 5 and 5 $ and 5$
+= 五ドル and 五ドル and 五ドル
+case zh		Hello world.
+= Hello world.
+case zh		hello
+= hello
+case zh		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case zh		I have 3 cats and 21 dogs.
+= I have 三 cats and 二十一 dogs.
+case zh		$1, $0.99, $5.32 and $2.5 billion
+= 一美元, 零点九九美元, 五点三二美元 and 二点五美元
+case zh		¥100 and ₹500
+= 一百元 and ₹五百
+case zh		1st, 22nd, 103rd, 12th, 11th, 101st
+= 一st, 二十二nd, 一百零三rd, 十二th, 十一th, 一百零一st
+case zh		at 3:30, 10:05 or 7:00, not 25:00
+= at 三点三十分, 十点五分 or 七点, not 二十五:零零
+case zh		agent 007 ran 5km with an mp3
+= agent 零零七 ran 五km with an mp三
+case zh		no digits here
+= no digits here
+case zh		123456789012345678901234567890
+= 一二三四五六七八九零一二三四五六七八九零一二三四五六七八九零
+case zh		Call 555-1234 or (800) 555-0199.
+= Call 五百五十五-一千二百三十四 or (八百) 五百五十五-零一九九.
+case zh		1/2 cup, 3/4 mile, ½ and ¾
+= 一/二 cup, 三/四 mile, ½ and ¾
+case zh		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at 五 p.m. on Jan. 五th.
+case zh		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case zh		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case zh		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case zh		Привет мир
+= Привет мир
+case zh		你好世界
+= 你好世界
+case zh		안녕하세요
+= 안녕하세요
+case zh		שלום
+= שלום
+case zh		สวัสดี
+= สวัสดี
+case zh		😀 I love it 👍!
+= 😀 I love it 👍!
+case zh		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=五 or www.test.org today.
+case zh		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case zh		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= 五km, 十 kg, 三点五GHz, 一百mph, 二十五°C, 九十八点六°F, 六十 km/h, 五 ft 十 in, 二 lbs
+case zh		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case zh		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case zh		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case zh		1.000.000,50 € und 3,14
+= 一.零零零.零零零,五十欧元 und 三,十四
+case zh		12:30 Uhr, 3. Mai 2024, 1990er
+= 十二点三十分 Uhr, 三. Mai 两千零二十四, 一千九百九十er
+case zh		R$ 1.234,56 e 99%
+= R$一.二百三十四,五十六 e 百分之九十九
+case zh		第3章、2023年12月25日
+= 第三章、二零二三年十二月二十五日
+case zh		一千零一夜 1001夜
+= 一千零一夜 一千零一夜
+case zh		-3.5, (-2), x-1, 1-2-3
+= 负三点五, (负二), x负一, 一-二-三
+case zh		15h30, 9h, 23h59
+= 十五h三十, 九h, 二十三h五十九
+case zh		0.5%, .5, 5., 1e3
+= 百分之零点五, .五, 五., 一e三
+case zh		999999999999999 and 1000000000000000 and 12345678901234567890
+= 九百九十九万亿九千九百九十九亿九千九百九十九万九千九百九十九 and 一零零零零零零零零零零零零零零零 and 一二三四五六七八九零一二三四五六七八九零
+case zh		01/02/2023, 1.2.23, 31.12.1999
+= 零一零二两千零二十三, 一二二十三, 三十一十二一千九百九十九
+case zh		100％ and １２３
+= 百分之一百 and １２３
+case zh		$ 5 and 5 $ and 5$
+= 五美元 and 五美元 and 五美元
+case cmn		Hello world.
+= Hello world.
+case cmn		hello
+= hello
+case cmn		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case cmn		I have 3 cats and 21 dogs.
+= I have 三 cats and 二十一 dogs.
+case cmn		$1, $0.99, $5.32 and $2.5 billion
+= 一美元, 零点九九美元, 五点三二美元 and 二点五美元
+case cmn		¥100 and ₹500
+= 一百元 and ₹五百
+case cmn		1st, 22nd, 103rd, 12th, 11th, 101st
+= 一st, 二十二nd, 一百零三rd, 十二th, 十一th, 一百零一st
+case cmn		at 3:30, 10:05 or 7:00, not 25:00
+= at 三点三十分, 十点五分 or 七点, not 二十五:零零
+case cmn		agent 007 ran 5km with an mp3
+= agent 零零七 ran 五km with an mp三
+case cmn		no digits here
+= no digits here
+case cmn		123456789012345678901234567890
+= 一二三四五六七八九零一二三四五六七八九零一二三四五六七八九零
+case cmn		Call 555-1234 or (800) 555-0199.
+= Call 五百五十五-一千二百三十四 or (八百) 五百五十五-零一九九.
+case cmn		1/2 cup, 3/4 mile, ½ and ¾
+= 一/二 cup, 三/四 mile, ½ and ¾
+case cmn		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at 五 p.m. on Jan. 五th.
+case cmn		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case cmn		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case cmn		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case cmn		Привет мир
+= Привет мир
+case cmn		你好世界
+= 你好世界
+case cmn		안녕하세요
+= 안녕하세요
+case cmn		שלום
+= שלום
+case cmn		สวัสดี
+= สวัสดี
+case cmn		😀 I love it 👍!
+= 😀 I love it 👍!
+case cmn		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=五 or www.test.org today.
+case cmn		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case cmn		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= 五km, 十 kg, 三点五GHz, 一百mph, 二十五°C, 九十八点六°F, 六十 km/h, 五 ft 十 in, 二 lbs
+case cmn		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case cmn		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case cmn		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case cmn		1.000.000,50 € und 3,14
+= 一.零零零.零零零,五十欧元 und 三,十四
+case cmn		12:30 Uhr, 3. Mai 2024, 1990er
+= 十二点三十分 Uhr, 三. Mai 两千零二十四, 一千九百九十er
+case cmn		R$ 1.234,56 e 99%
+= R$一.二百三十四,五十六 e 百分之九十九
+case cmn		第3章、2023年12月25日
+= 第三章、二零二三年十二月二十五日
+case cmn		一千零一夜 1001夜
+= 一千零一夜 一千零一夜
+case cmn		-3.5, (-2), x-1, 1-2-3
+= 负三点五, (负二), x负一, 一-二-三
+case cmn		15h30, 9h, 23h59
+= 十五h三十, 九h, 二十三h五十九
+case cmn		0.5%, .5, 5., 1e3
+= 百分之零点五, .五, 五., 一e三
+case cmn		999999999999999 and 1000000000000000 and 12345678901234567890
+= 九百九十九万亿九千九百九十九亿九千九百九十九万九千九百九十九 and 一零零零零零零零零零零零零零零零 and 一二三四五六七八九零一二三四五六七八九零
+case cmn		01/02/2023, 1.2.23, 31.12.1999
+= 零一零二两千零二十三, 一二二十三, 三十一十二一千九百九十九
+case cmn		100％ and １２３
+= 百分之一百 and １２３
+case cmn		$ 5 and 5 $ and 5$
+= 五美元 and 五美元 and 五美元
+case ko		Hello world.
+= Hello world.
+case ko		hello
+= hello
+case ko		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case ko		I have 3 cats and 21 dogs.
+= I have 3 cats and 21 dogs.
+case ko		$1, $0.99, $5.32 and $2.5 billion
+= $1, $0.99, $5.32 and $2.5 billion
+case ko		¥100 and ₹500
+= ¥100 and ₹500
+case ko		1st, 22nd, 103rd, 12th, 11th, 101st
+= 1st, 22nd, 103rd, 12th, 11th, 101st
+case ko		at 3:30, 10:05 or 7:00, not 25:00
+= at 3:30, 10:05 or 7:00, not 25:00
+case ko		agent 007 ran 5km with an mp3
+= agent 007 ran 5km with an mp3
+case ko		no digits here
+= no digits here
+case ko		123456789012345678901234567890
+= 123456789012345678901234567890
+case ko		Call 555-1234 or (800) 555-0199.
+= Call 555-1234 or (800) 555-0199.
+case ko		1/2 cup, 3/4 mile, ½ and ¾
+= 1/2 cup, 3/4 mile, ½ and ¾
+case ko		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+case ko		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case ko		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case ko		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case ko		Привет мир
+= Привет мир
+case ko		你好世界
+= 你好世界
+case ko		안녕하세요
+= 안녕하세요
+case ko		שלום
+= שלום
+case ko		สวัสดี
+= สวัสดี
+case ko		😀 I love it 👍!
+= 😀 I love it 👍!
+case ko		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=5 or www.test.org today.
+case ko		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case ko		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= 5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+case ko		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case ko		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case ko		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case ko		1.000.000,50 € und 3,14
+= 1.000.000,50 € und 3,14
+case ko		12:30 Uhr, 3. Mai 2024, 1990er
+= 12:30 Uhr, 3. Mai 2024, 1990er
+case ko		R$ 1.234,56 e 99%
+= R$ 1.234,56 e 99%
+case ko		第3章、2023年12月25日
+= 第3章、2023年12月25日
+case ko		一千零一夜 1001夜
+= 一千零一夜 1001夜
+case ko		-3.5, (-2), x-1, 1-2-3
+= -3.5, (-2), x-1, 1-2-3
+case ko		15h30, 9h, 23h59
+= 15h30, 9h, 23h59
+case ko		0.5%, .5, 5., 1e3
+= 0.5%, .5, 5., 1e3
+case ko		999999999999999 and 1000000000000000 and 12345678901234567890
+= 999999999999999 and 1000000000000000 and 12345678901234567890
+case ko		01/02/2023, 1.2.23, 31.12.1999
+= 01/02/2023, 1.2.23, 31.12.1999
+case ko		100％ and １２３
+= 100％ and １２３
+case ko		$ 5 and 5 $ and 5$
+= $ 5 and 5 $ and 5$
+case xx		Hello world.
+= Hello world.
+case xx		hello
+= hello
+case xx		The quick brown fox jumps over the lazy dog.
+= The quick brown fox jumps over the lazy dog.
+case xx		I have 3 cats and 21 dogs.
+= I have 3 cats and 21 dogs.
+case xx		$1, $0.99, $5.32 and $2.5 billion
+= $1, $0.99, $5.32 and $2.5 billion
+case xx		¥100 and ₹500
+= ¥100 and ₹500
+case xx		1st, 22nd, 103rd, 12th, 11th, 101st
+= 1st, 22nd, 103rd, 12th, 11th, 101st
+case xx		at 3:30, 10:05 or 7:00, not 25:00
+= at 3:30, 10:05 or 7:00, not 25:00
+case xx		agent 007 ran 5km with an mp3
+= agent 007 ran 5km with an mp3
+case xx		no digits here
+= no digits here
+case xx		123456789012345678901234567890
+= 123456789012345678901234567890
+case xx		Call 555-1234 or (800) 555-0199.
+= Call 555-1234 or (800) 555-0199.
+case xx		1/2 cup, 3/4 mile, ½ and ¾
+= 1/2 cup, 3/4 mile, ½ and ¾
+case xx		Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+case xx		NASA, FBI, U.S.A., UK and the EU.
+= NASA, FBI, U.S.A., UK and the EU.
+case xx		The dogs' bones and the dog's bone and James's car.
+= The dogs' bones and the dog's bone and James's car.
+case xx		iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+case xx		Привет мир
+= Привет мир
+case xx		你好世界
+= 你好世界
+case xx		안녕하세요
+= 안녕하세요
+case xx		שלום
+= שלום
+case xx		สวัสดี
+= สวัสดี
+case xx		😀 I love it 👍!
+= 😀 I love it 👍!
+case xx		Visit https://example.com/page?id=5 or www.test.org today.
+= Visit https://example.com/page?id=5 or www.test.org today.
+case xx		Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+case xx		5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= 5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+case xx		He said "hello" and she said 'goodbye'.
+= He said "hello" and she said 'goodbye'.
+case xx		Wait—what? No–never… Really... OK!
+= Wait—what? No–never… Really... OK!
+case xx		HELLO WORLD, THIS IS LOUD.
+= HELLO WORLD, THIS IS LOUD.
+case xx		1.000.000,50 € und 3,14
+= 1.000.000,50 € und 3,14
+case xx		12:30 Uhr, 3. Mai 2024, 1990er
+= 12:30 Uhr, 3. Mai 2024, 1990er
+case xx		R$ 1.234,56 e 99%
+= R$ 1.234,56 e 99%
+case xx		第3章、2023年12月25日
+= 第3章、2023年12月25日
+case xx		一千零一夜 1001夜
+= 一千零一夜 1001夜
+case xx		-3.5, (-2), x-1, 1-2-3
+= -3.5, (-2), x-1, 1-2-3
+case xx		15h30, 9h, 23h59
+= 15h30, 9h, 23h59
+case xx		0.5%, .5, 5., 1e3
+= 0.5%, .5, 5., 1e3
+case xx		999999999999999 and 1000000000000000 and 12345678901234567890
+= 999999999999999 and 1000000000000000 and 12345678901234567890
+case xx		01/02/2023, 1.2.23, 31.12.1999
+= 01/02/2023, 1.2.23, 31.12.1999
+case xx		100％ and １２３
+= 100％ and １２３
+case xx		$ 5 and 5 $ and 5$
+= $ 5 and 5 $ and 5$
