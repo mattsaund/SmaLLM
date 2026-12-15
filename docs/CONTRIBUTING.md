@@ -257,6 +257,7 @@ SmaLLM/
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
 │   │   ├── lfm3speech.rs    LFM3's depth decoder, which picks the codes of its speech, and
 │   │   │                    the layers it shares with the codec
+│   │   ├── lfm3codec.rs     LFM3's liquid codec: codes of speech to 24 kHz sound, a frame at a time
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform

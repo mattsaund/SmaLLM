@@ -55,6 +55,7 @@
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
 //! | `lfm3speech.rs` | LFM3's depth decoder of speech codes, its layers.   |
+//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.   |
 //! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
 //! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
 //! | `vibevoice.rs` | VibeVoice-ASR's two causal ConvNeXt towers.          |
@@ -80,7 +81,10 @@ mod internvl;
 mod kimi;
 mod lfm2;
 mod lfm3a;
-// LFM3's speech. Until the generator of sounds runs it, only its tests do.
+// LFM3's speech. Until the generator of sounds runs these, only their tests
+// do.
+#[allow(dead_code)]
+mod lfm3codec;
 #[allow(dead_code)]
 mod lfm3speech;
 mod lfm3vl;
