@@ -299,7 +299,9 @@ SmaLLM/
 │   ├── speech.rs            text to speech: OuteTTS's prompt and codes
 │   ├── speech/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
-│   │   └── speaker.rs       how a speaker said some words, which the prompt shows
+│   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
+│   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
+│   │   └── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

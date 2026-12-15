@@ -37,6 +37,9 @@ use crate::model::{Linear, Matrix, Norm};
 const UPSCALE: usize = 4;
 const HOP: usize = 512;
 
+/// The samples a second of the wave, as Soprano writes its files.
+const RATE: u32 = 32_000;
+
 /// The rows whose neighbors are gathered at once for the input map.
 const PIECE: usize = 64;
 
@@ -158,6 +161,11 @@ impl Vocos {
     /// The samples of the wave for each state after the first.
     pub fn samples_per_state(&self) -> usize {
         UPSCALE * HOP
+    }
+
+    /// The samples a second of the wave.
+    pub fn rate(&self) -> u32 {
+        RATE
     }
 
     /// The wave of `states`, rows of [`inputs`](Self::inputs) floats, at
