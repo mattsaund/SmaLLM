@@ -346,7 +346,7 @@ runs those synthesizers through libmtmd's `mtmd_gen_audio_process`, as
 
 ```sh
 cc -O2 tools/reference/gen.c -o gen -Illama.cpp/include -Illama.cpp/ggml/include \
-    -Illama.cpp/tools/mtmd -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base
+    -Illama.cpp/tools/mtmd -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base -ldl
 ./gen speak Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf text.txt wave.f32 states.f32
 ./gen wav Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf states.f32 wave.f32
 ```
@@ -363,3 +363,17 @@ default), so that SmaLLM can draw the same.
 `tests/compare.rs` holds SmaLLM to both. Given the same states, it compares
 the waves of the synthesizers alone. Given the text, it compares the tokens
 and then the waves of the whole loop.
+
+Some loops pick the codes of each frame in the helper, which shows none of
+them: ZONOS3's reads ten codes off each hidden state. `gen.c` defines
+`mtmd_gen_audio_process` itself, which takes the place of libmtmd's for the
+helper's calls too, and so `speak` prints a `row` line for each row of codes
+the language model reads and a `wav` line for the frames each `GEN_WAV`
+step decodes. For ZONOS3, the file of states then holds the state that
+each frame was read off, the last one too. `wav` flushes the synthesizers
+that make their waves a piece at a time (ZONOS3, LFM3), so that it writes
+all of the wave. `speak` speaks with the file's first voice where it has
+voices, as `llama-tts` does. `REF_VOICE` names another, `REF_SPEAKER` a
+sound file whose voice to clone, and `REF_TEMP` the temperature of the codes
+the helper draws (0, the most likely, by default). `REF_FLASH=0` turns off
+flash attention, as for `media.c`.

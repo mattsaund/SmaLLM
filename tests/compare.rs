@@ -694,15 +694,24 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// ```
 ///
 /// The rows are the hidden states that `speak` gave the synthesizer, so the
-/// synthesizers alone are compared. It prints how far apart the waves are
-/// in decibels of their difference, and how long the wave took. A fourth
-/// path is where to write this engine's wave, in the same form.
+/// synthesizers alone are compared. A synthesizer that makes waves of codes
+/// reads a file of codes instead, numbers with spaces between, frame after
+/// frame. It prints how far apart the waves are in decibels of their
+/// difference, and how long the wave took. A fourth path is where to write
+/// this engine's wave, in the same form.
 ///
 /// Soprano's waves agree to 110 dB with a build of llama.cpp that has
 /// `standard.patch`, which drops the first and last bin of each spectrum
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
 /// the file's half floats they agree to 50 dB: llama.cpp then rounds the
 /// rows to 16 bits before each depthwise convolution.
+///
+/// ZONOS3's codec makes a wave of the 171 frames of a voice's codes (a
+/// `.codes.npy` file of Zyphra/ZONOS3-Mini) that agrees to 99.6 dB with
+/// llama.cpp's, run with `REF_FLASH=0` on a copy of the mmproj file in
+/// 32-bit floats. Flash attention, which rounds keys and values to 16 bits,
+/// leaves 78 dB. With the file's own 16-bit floats, llama.cpp rounds the
+/// rows to 16 bits for each map too, and they agree to 42 dB.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn synth_waves_match_the_reference() {
@@ -718,10 +727,11 @@ fn synth_waves_match_the_reference() {
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
-    let rows = floats(rows);
+    let input = rows;
     let start = std::time::Instant::now();
     let wave = match &synth {
-        Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::Soprano(vocos) => vocos.wave(&projector, &floats(input)).expect("a wave"),
+        Synth::Zonos3(zonos3) => zonos3.wave(&projector, &numbers(input)).expect("a wave"),
     };
     let took = start.elapsed();
     if let [out] = out {
