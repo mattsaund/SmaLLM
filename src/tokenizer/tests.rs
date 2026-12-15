@@ -508,3 +508,33 @@ fn whitespace_vocabularies_have_no_spaces() {
     let ids = whitespace(Some(true)).encode(text, true, true);
     assert_eq!(ids, [7, 7, 4, 2, 2, 3, 9]);
 }
+
+#[test]
+fn soprano_reads_lowercase_text_with_single_spaces() {
+    // Soprano's vocabulary: control tokens, then characters and merges. It
+    // has no tokens for bytes.
+    let tokens = [
+        "[UNK]", "[TEXT]", "[START]", "[STOP]", " ", "h", "e", "l", "o", "he", "ll", "hello", ",",
+        "i", "\u{307}",
+    ];
+    let soprano = bpe(
+        &tokens,
+        &["h e", "l l", "he ll", "hell o"],
+        "soprano",
+        |builder| {
+            let types = [3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+            builder
+                .i32s("tokenizer.ggml.token_type", &types)
+                .u32("tokenizer.ggml.unknown_token_id", 0);
+        },
+    );
+    // Runs of white space are one space, letters lowercase, and what has no
+    // token is one unknown token for each piece. The capital I with a dot
+    // is an i and a dot, which is a word of its own.
+    let ids = soprano.encode("HeLLo \t\n hello,x\u{130}", false, false);
+    assert_eq!(ids, [11, 4, 11, 12, 0, 13, 14]);
+    // Control tokens are read only where the text is trusted.
+    let ids = soprano.encode("[TEXT]Hello", false, true);
+    assert_eq!(ids, [1, 11]);
+    assert_eq!(soprano.decode(&[11, 4, 11], false), "hello hello");
+}

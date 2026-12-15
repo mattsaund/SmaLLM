@@ -27,7 +27,7 @@
 //! | [`generate`]  | The generation loop: prompt in, text out.                |
 //! | [`diffuse`]   | Diffusion models: a whole answer at once.                |
 //! | [`decide`]    | Decision models: questions answered without text.        |
-//! | [`speech`]    | Text to speech: the codes of OuteTTS, and their wave.    |
+//! | [`speech`]    | Text to speech: OuteTTS, and models with synthesizers.   |
 //! | [`request`]   | Requests as JSON, in the form of OpenAI's API.           |
 //!
 //! # Example
