@@ -54,6 +54,7 @@
 //! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
+//! | `lfm3speech.rs` | LFM3's depth decoder of speech codes, its layers.   |
 //! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
 //! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
 //! | `vibevoice.rs` | VibeVoice-ASR's two causal ConvNeXt towers.          |
@@ -79,6 +80,9 @@ mod internvl;
 mod kimi;
 mod lfm2;
 mod lfm3a;
+// LFM3's speech. Until the generator of sounds runs it, only its tests do.
+#[allow(dead_code)]
+mod lfm3speech;
 mod lfm3vl;
 mod llama4;
 mod llava;

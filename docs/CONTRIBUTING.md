@@ -255,6 +255,8 @@ SmaLLM/
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
+│   │   ├── lfm3speech.rs    LFM3's depth decoder, which picks the codes of its speech, and
+│   │   │                    the layers it shares with the codec
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
