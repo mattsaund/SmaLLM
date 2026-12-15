@@ -388,6 +388,11 @@ impl Codec {
         self.tables.groups
     }
 
+    /// The entries of the first codebook and of each of the others.
+    pub fn entries(&self) -> (usize, usize) {
+        (self.tables.first.rows, self.tables.rest_entries)
+    }
+
     /// The samples of wave each frame makes: the product of the strides.
     pub fn samples_per_frame(&self) -> usize {
         let ups = self.upsample.iter().map(|up| up.up.stride);
@@ -1265,7 +1270,7 @@ fn multiply_columns(projector: &Projector, bytes: &[u8], x: &[f32], w: &Matrix, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
@@ -1273,7 +1278,7 @@ mod tests {
     use crate::testing::{Rng, random_weights, type_id};
 
     /// The shape of the tiny decoders: two heads, three frames a window.
-    const SHAPE: Shape = Shape {
+    pub(crate) const SHAPE: Shape = Shape {
         heads: 2,
         window: 3,
         rope_base: 10_000.0,
@@ -1281,8 +1286,8 @@ mod tests {
     };
 
     /// Entries of the first codebook and of each of the other two.
-    const FIRST: usize = 5;
-    const REST: usize = 6;
+    pub(crate) const FIRST: usize = 5;
+    pub(crate) const REST: usize = 6;
 
     /// Writes the tensors of a tiny decoder of `family`. Qwen3-TTS's tables
     /// are 4 wide and mapped to 6, a convolution makes 8, and its
@@ -1290,6 +1295,16 @@ mod tests {
     /// are 8 wide. Both then upsample by 2, and by 2 and 3 in two DAC
     /// blocks: 12 samples a frame.
     fn tiny(family: Family, seed: u64) -> Projector {
+        tiny_with(family, seed, |_| {})
+    }
+
+    /// [`tiny`] with more of a file's tensors and settings, which `more`
+    /// writes.
+    pub(crate) fn tiny_with(
+        family: Family,
+        seed: u64,
+        more: impl FnOnce(&mut Builder),
+    ) -> Projector {
         let mut file = Builder::new();
         file.string("general.architecture", "clip");
         // The file must say what it does: here, an encoder of speakers.
@@ -1427,6 +1442,7 @@ mod tests {
         // files do.
         put("a.gen.wav.dac.post_conv.weight", &[7, 2], f16, 0.0, 0.5);
         put("a.gen.wav.dac.post_conv.bias", &[1], f32, 0.0, 0.1);
+        more(&mut file);
         let gguf = Gguf::from_bytes(file.build()).unwrap();
         Projector::from_gguf(gguf, 2).unwrap()
     }
@@ -1443,7 +1459,7 @@ mod tests {
     }
 
     /// A tensor of the file in double precision.
-    fn tensor(file: &Gguf, name: &str) -> Vec<f64> {
+    pub(crate) fn tensor(file: &Gguf, name: &str) -> Vec<f64> {
         let info = file.tensor(name).unwrap_or_else(|| panic!("no {name}"));
         let mut out = vec![0.0f32; info.n_elements()];
         dequantize_row(info.ty.unwrap(), file.tensor_data(info), &mut out);
@@ -1452,7 +1468,7 @@ mod tests {
 
     /// Rows of `x` times the matrix `name` (`[inputs, outputs]` in the
     /// file), plus its bias where there is one.
-    fn apply(file: &Gguf, name: &str, x: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    pub(crate) fn apply(file: &Gguf, name: &str, x: &[Vec<f64>]) -> Vec<Vec<f64>> {
         let w = tensor(file, &format!("{name}.weight"));
         let bias = file
             .tensor(&format!("{name}.bias"))
@@ -1534,7 +1550,7 @@ mod tests {
     }
 
     /// RMS norm by the gains `name`.
-    fn rms(file: &Gguf, name: &str, x: &[f64], eps: f64) -> Vec<f64> {
+    pub(crate) fn rms(file: &Gguf, name: &str, x: &[f64], eps: f64) -> Vec<f64> {
         let gain = tensor(file, name);
         let mean = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
         x.iter()

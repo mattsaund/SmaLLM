@@ -263,7 +263,9 @@ SmaLLM/
 │   │   ├── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
-│   │       └── codec.rs     codes to a wave: Qwen3-TTS's, Fish S2's and Drama 3's decoder
+│   │       ├── codec.rs     codes to a wave: Qwen3-TTS's, Fish S2's and Drama 3's decoder
+│   │       ├── predictor.rs the small transformer that picks the rest of a frame's codes
+│   │       └── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
