@@ -56,7 +56,40 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   line with a newline row after it, an end row, the three from the file. Its
   rows match llama.cpp's to 1.000000, in 3.0 and 12.7 seconds where
   llama.cpp takes 3.8 and 23.4.
-
+- **Step3-VL sees.** Its image is cut into windows of 504 pixels and an
+  overview of 728, as StepFun's processor cuts it, and stretched with
+  torchvision's antialiased bilinear filter. A ViT with learned positions
+  and a 2D rope reads each square, and two convolutions of 3 by 3 shrink
+  each side by 4. The positions shrink to a window's 36 patches a side with
+  the plain bilinear filter, as StepFun's code resizes them, where llama.cpp
+  smooths them as well. Its rows match StepFun's code run in double
+  precision to 1.000000, where llama.cpp's leave rows of the windows at
+  0.88.
+- **GLM-5.3-Flash sees.** Its encoder is GLM-4V's without the norm or the
+  learned positions, with norms of the queries and keys and gated networks
+  that clamp what they read. The image goes at the top left of a black
+  canvas of whole squares, shrunk only to fit with torchvision's bicubic
+  filter, as its processor puts it. Its rows match the model's code run in
+  double precision to 1.000000. llama.cpp's convolution rounds the pixels
+  to 16 bits, which leaves faint rows at 0.87.
+- **MiniMax-M3 sees.** The image is stretched with torchvision's bicubic
+  filter to whole squares of 2 by 2 patches, as its processor resizes it.
+  Two kernels read each patch, as the model's 3D convolution reads the
+  image as two frames. A ViT with a rope on part of each head and two exact
+  GELU networks, one for each patch and one for each square, make the rows.
+  They match the model's code run in double precision to 1.000000, where
+  llama.cpp's, rounded to 16 bits at the convolution, leave a faint row of
+  the test image of tiles at 0.98.
+- **Reka Edge sees.** Its encoder is a ConvNeXt V2 over at most 4 tiles and
+  the whole image, cut as MiniCPM-V's processor cuts its slices and
+  stretched to 512 pixels with Pillow's bicubic filter, and each piece's 16
+  by 16 places are averaged in squares of 2 by 2 into 64 rows. Its layer
+  norms take the model's epsilon, where llama.cpp takes the file's, and
+  llama.cpp reads every image as one piece. Its rows match Reka's code run
+  in double precision to 1.000000, and llama.cpp's on the same pieces to
+  1.000000. The pieces are cut as Pillow 12 cuts them, which the model was
+  released with. Pillow 13 resizes some shapes in the other order, which
+  moves their pixels by a few levels.
 - **VibeVoice-ASR hears.** Its two causal ConvNeXt towers read the waveform
   at 24 kHz, an acoustic and a semantic one, and their connectors' rows are
   summed. Sounds are brought to -25 dBFS as its processor does, without the
