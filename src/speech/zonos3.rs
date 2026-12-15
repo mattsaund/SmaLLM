@@ -34,8 +34,9 @@ use std::time::Instant;
 use super::{Codes, Options, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
-use crate::media::Projector;
+use crate::media::synth::Mect;
 use crate::media::synth::zonos3::{self as synth, Draw, PREFILL, Rows, SAMPLES_PER_FRAME};
+use crate::media::{Kind, Projector};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
 
@@ -56,6 +57,8 @@ pub(super) enum Speaker {
     Anyone,
     /// A voice of the file.
     Voice(String),
+    /// The speaker of a clip: the row its encoder made of it.
+    Row(Vec<f32>),
 }
 
 /// ZONOS3's language model and its synthesizer.
@@ -147,6 +150,31 @@ impl Zonos3 {
         Ok(())
     }
 
+    /// Speaks from now on with the voice of `samples`, a clip of one
+    /// channel at `rate` samples a second, which the speaker encoder of the
+    /// file makes a row of: the model's "embedding" mode of speakers.
+    pub(super) fn clone_voice(
+        &mut self,
+        projector: &Projector,
+        samples: &[f32],
+        rate: u32,
+    ) -> Result<()> {
+        let encoder = projector.settings(Kind::Sound);
+        if encoder.map(|settings| settings.projector.as_str()) != Some("zonos3_spkenc") {
+            return Err(Error::invalid(
+                "this file has no encoder of speakers to clone a voice with",
+            ));
+        }
+        let mect = Mect::bind(projector)?;
+        if mect.width() != self.synth.width() {
+            return Err(Error::format(
+                "the speaker encoder's rows are not as wide as the model's",
+            ));
+        }
+        self.speaker = Speaker::Row(mect.speaker(projector, samples, rate)?);
+        Ok(())
+    }
+
     /// The rows of the prompt that come before its tokens: the voice's, or
     /// the speaker's row.
     fn speaker_rows(&self, projector: &Projector) -> Result<Vec<f32>> {
@@ -156,6 +184,7 @@ impl Zonos3 {
                 let rows = self.synth.voice(projector, name)?;
                 rows.ok_or_else(|| Error::invalid(format!("this file has no voice {name}")))
             }
+            Speaker::Row(row) => Ok(row.clone()),
         }
     }
 

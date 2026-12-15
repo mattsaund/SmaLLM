@@ -21,13 +21,16 @@
 //! | `zonos3.rs`  | ZONOS3's heads of codes, its voices, and its codec.     |
 //! | `zac.rs`     | ZONOS3's codec decoder: codes to spectra.               |
 //! | `zacwave.rs` | ZONOS3's two spectra to one wave at 44.1 kHz.           |
+//! | `mect.rs`    | ZONOS3's speaker encoder, MECT-B2: a clip to a row.     |
 
+mod mect;
 mod random;
 mod soprano;
 mod zac;
 mod zacwave;
 pub mod zonos3;
 
+pub use mect::Mect;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 pub use zonos3::Zonos3;

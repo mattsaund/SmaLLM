@@ -108,7 +108,8 @@ SmaLLM/
 │   │   ├── istft.rs         frames of a spectrum back into a wave, as vocoders end
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
-│   │   └── mel.rs           the log-mel spectrograms of Whisper's encoders
+│   │   ├── mel.rs           the log-mel spectrograms of Whisper's encoders
+│   │   └── fbank.rs         Kaldi's filter banks, which speaker encoders read
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── merge.rs         the pair merging loop both kinds share
@@ -271,7 +272,8 @@ SmaLLM/
 │   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
 │   │       ├── zonos3.rs    ZONOS3's heads of codes, its voices, and its codec
 │   │       ├── zac.rs       ZONOS3's codec decoder: codes to spectra, a piece at a time
-│   │       └── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
+│   │       ├── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
+│   │       └── mect.rs      ZONOS3's speaker encoder, MECT-B2: a clip to the row of its speaker
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

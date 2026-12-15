@@ -46,7 +46,8 @@ const SPECS: [Spec; 11] = [
         "voice",
         None,
         "The voice of a model that has several in its mmproj file, by name, such as \
-         ZONOS3's Imogen_en-British_F_1 (default: its first)",
+         ZONOS3's Imogen_en-British_F_1, or a sound file whose voice to clone, its first \
+         minute (default: its first)",
     ),
     value(
         "max-tokens",
@@ -159,7 +160,14 @@ impl Talker {
         let mut voice = Voice::new(Arc::clone(model), Arc::new(projector))
             .map_err(|error| format!("{shown}: {error}"))?;
         if let Some(name) = args.get("voice") {
-            voice.set_voice(name).map_err(|error| error.to_string())?;
+            let chosen = match Path::new(name).is_file() {
+                true => {
+                    let sound = super::sound::read_sound(name)?;
+                    voice.clone_voice(&sound.samples, sound.rate)
+                }
+                false => voice.set_voice(name),
+            };
+            chosen.map_err(|error| error.to_string())?;
         }
         Ok(Talker::Voice(Box::new(voice)))
     }

@@ -95,6 +95,16 @@ impl Voice {
         }
     }
 
+    /// Speaks from now on with the voice of `samples`, a clip of one channel
+    /// at `rate` samples a second, for a model whose mmproj file has an
+    /// encoder of speakers (ZONOS3). It reads the clip's first minute.
+    pub fn clone_voice(&mut self, samples: &[f32], rate: u32) -> Result<()> {
+        match &mut self.family {
+            Family::Soprano(_) => Err(Error::invalid("Soprano speaks with one voice")),
+            Family::Zonos3(zonos3) => zonos3.clone_voice(&self.projector, samples, rate),
+        }
+    }
+
     /// Samples a second of what it says, in each channel.
     pub fn rate(&self) -> u32 {
         self.rate
