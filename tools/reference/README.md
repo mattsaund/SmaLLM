@@ -269,11 +269,20 @@ exact GELU of Microsoft's code, where llama.cpp has the tanh form.
   GLM-5.3-Flash resize and size their images as their processors do, Step3's
   stretches are torchvision's, and Gemma 3n's front end has its norms in the
   converter.
+- Step3-VL's learned positions shrink to a window's 36 patches a side with
+  plain bilinear, as StepFun's `sample_abs_posemb` resizes them. llama.cpp
+  smooths them as well, which moved the windows' rows to 0.88.
 
 The patch also makes ggml's CPU backend compute the tanh GELU in single
 precision, where it reads it from a table of half floats. That moves no row
 by much, but SmaLLM computes it in single precision, so the comparisons of
 encoders with that GELU come closer to the same arithmetic.
+
+ggml's convolutions keep 32-bit floats where the kernel has them. llama.cpp
+rounds a convolution's input to 16 bits for every kernel but a BF16 one,
+even a 32-bit one. From the pixels on, that moved faint rows of
+GLM-5.3-Flash to 0.87 and of MiniMax-M3 to 0.98 against the models' own
+code. With the patch both match it to 1.000000, as SmaLLM does.
 
 Build it beside the release's libraries and point the harness at it:
 
