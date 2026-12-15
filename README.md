@@ -177,10 +177,10 @@ GPT-J, which it names but cannot run:
   speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did.
-- Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs
-  Audio, MERaLiON and Music Flamingo, through Whisper's encoder in
-  llama.cpp's `mmproj` files, and Qwen3-ASR, Gemma 4, LFM2.5-Audio, LFM3,
-  D1-Omni, Granite Speech and Nemotron's Parakeet through their own.
+- Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
+  MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's
+  `mmproj` files, and Qwen3-ASR, Gemma 4, LFM2.5-Audio, LFM3, D1-Omni, Granite
+  Speech, Nemotron's Parakeet and Muse Spark through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL,
   Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL,
   Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, GLM-4.1V to GLM-4.6V,

@@ -46,6 +46,7 @@
 //! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
+//! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
 
 mod conformer;
 mod deepseekocr;
@@ -75,6 +76,7 @@ mod projector;
 mod qwen;
 mod qwen3a;
 mod resize;
+mod spark;
 mod vision;
 mod vit;
 mod whisper;

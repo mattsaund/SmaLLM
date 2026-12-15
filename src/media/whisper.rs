@@ -45,6 +45,7 @@ use super::gemma4a::{self, Gemma4Audio};
 use super::granite::{self, GraniteSpeech};
 use super::lfm3a::{self, Lfm3Audio};
 use super::qwen3a::{self, Qwen3Audio};
+use super::spark::{self, SparkAudio};
 use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::audio::wav::Sound;
@@ -115,16 +116,18 @@ struct Encoder {
 impl Projector {
     /// What the language model reads in the place of `sound`: rows of
     /// embeddings for every 30 seconds, between the text that the model
-    /// expects around them. The sound is resampled to 16 kHz first.
+    /// expects around them. The sound is resampled to the encoder's rate
+    /// first, 16 kHz but for Muse Spark's 24.
     pub fn hear(&self, sound: &Sound) -> Result<Vec<Piece>> {
         if sound.rate == 0 {
             return Err(Error::invalid("the sound has no rate"));
         }
+        let rate = self.sound_rate();
         let resampled;
-        let samples = match sound.rate {
-            SAMPLE_RATE => &sound.samples,
-            _ => {
-                resampled = sound.at_rate(SAMPLE_RATE);
+        let samples = match sound.rate == rate {
+            true => &sound.samples,
+            false => {
+                resampled = sound.at_rate(rate);
                 &resampled.samples
             }
         };
@@ -142,6 +145,9 @@ impl Projector {
             let encoder = Qwen3Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
+        } else if self.sound_projector() == Some("muse-spark-audio") {
+            let encoder = SparkAudio::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
         } else if self.sound_projector() == Some("gemma4a") {
             let encoder = Gemma4Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
@@ -191,9 +197,13 @@ impl Projector {
             return Err(Error::invalid("the sound has no rate"));
         }
         // As many samples as the resampled sound has.
-        let rate = SAMPLE_RATE as u64;
+        let rate = self.sound_rate() as u64;
         let samples = (sound.samples.len() as u64 * rate).div_ceil(sound.rate as u64);
         let samples = samples.min(usize::MAX as u64) as usize;
+        if self.sound_projector() == Some("muse-spark-audio") {
+            let per_row = SparkAudio::bind(self)?.samples_per_row();
+            return Ok(samples.div_ceil(per_row).max(1));
+        }
         if self.sound_projector() == Some("gemma4a") {
             return Ok(gemma4a::rows_for(samples));
         }
@@ -232,6 +242,14 @@ impl Projector {
         }
         let chunks = LogMel::chunk_count(samples);
         Ok(chunks.saturating_mul(projection.rows(stack)))
+    }
+
+    /// The rate the file's encoder of sounds hears at.
+    fn sound_rate(&self) -> u32 {
+        match self.sound_projector() {
+            Some("muse-spark-audio") => spark::SAMPLE_RATE,
+            _ => SAMPLE_RATE,
+        }
     }
 
     /// Whether the file's encoder of sounds is Qwen3-ASR's (`qwen3a.rs`).

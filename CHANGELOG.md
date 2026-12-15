@@ -41,6 +41,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   llama.cpp's, in floats, leave rows of the test image of tiles at 0.98, and
   come in 12.3 and 35.4 seconds where llama.cpp takes 12.3 and 53.2 with its
   8-bit rows and 19.0 and 62.9 in floats.
+- **Muse Spark hears.** Its encoder of sounds reads the waveform itself at 24
+  kHz, no spectrogram: four stages fold 16, 6, 5 and 4 steps of time into
+  one, each with blocks of a causal depthwise convolution, an RMS norm and an
+  exact GELU network, a row for every 80 milliseconds. Sounds are resampled
+  to the rate their encoder hears at, 24 kHz for this one. Its rows agree
+  with llama.cpp's to 1.000000, as fast as llama.cpp's with its 8-bit rows.
+  Muse Spark sees through Muse Glimmer's encoder.
 
 ## 0.8.0 - 2026-12-14
 

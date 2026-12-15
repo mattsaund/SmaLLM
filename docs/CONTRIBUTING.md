@@ -246,7 +246,8 @@ SmaLLM/
 │   │   ├── gemma4a.rs       Gemma 4's encoder of sounds, a Conformer
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
-│   │   └── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
+│   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
+│   │   └── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
