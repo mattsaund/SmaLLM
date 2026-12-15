@@ -694,15 +694,23 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// ```
 ///
 /// The rows are the hidden states that `speak` gave the synthesizer, so the
-/// synthesizers alone are compared. It prints how far apart the waves are
-/// in decibels of their difference, and how long the wave took. A fourth
-/// path is where to write this engine's wave, in the same form.
+/// synthesizers alone are compared. A synthesizer of codes (Qwen3-TTS, Fish
+/// S2 Pro) reads codes instead: a text file of them, a frame's codes after
+/// another's, as `gen wav` reads them too. It prints how far apart the waves
+/// are in decibels of their difference, and how long the wave took. A
+/// fourth path is where to write this engine's wave, in the same form.
 ///
 /// Soprano's waves agree to 110 dB with a build of llama.cpp that has
 /// `standard.patch`, which drops the first and last bin of each spectrum
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
 /// the file's half floats they agree to 50 dB: llama.cpp then rounds the
 /// rows to 16 bits before each depthwise convolution.
+///
+/// Qwen3-TTS's waves of 50 frames of codes agree to 65 dB given the mmproj
+/// file in floats, and to 99 dB with llama.cpp's tanh GELU in place of the
+/// model's exact one. With the Q8_0 file they agree to 38 dB: llama.cpp
+/// rounds the rows to 8 bits for its maps. Fish S2 Pro's agree to 52 dB with
+/// its BF16 file.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn synth_waves_match_the_reference() {
@@ -718,10 +726,11 @@ fn synth_waves_match_the_reference() {
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
-    let rows = floats(rows);
     let start = std::time::Instant::now();
     let wave = match &synth {
-        Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::Soprano(vocos) => vocos.wave(&projector, &floats(rows)).expect("a wave"),
+        Synth::Qwen3Tts(synth) => decode_codes(&projector, synth.codec(), rows),
+        Synth::FishS2(synth) => decode_codes(&projector, synth.codec(), rows),
     };
     let took = start.elapsed();
     if let [out] = out {
@@ -740,6 +749,23 @@ fn synth_waves_match_the_reference() {
         projector.pool().threads(),
     );
     assert!(agreement > 30.0, "the waves differ");
+}
+
+/// The wave of the frames of codes in the text file at `path`, which the
+/// decoder `codec` decodes from the first frame on.
+fn decode_codes(
+    projector: &smallm::media::Projector,
+    codec: &smallm::media::synth::Codec,
+    path: &str,
+) -> Vec<f32> {
+    let text = std::fs::read_to_string(path).expect("a file of codes");
+    let codes: Vec<u32> = text
+        .split_whitespace()
+        .map(|code| code.parse().expect("a code"))
+        .collect();
+    codec
+        .decode(projector, &mut codec.state(), &codes)
+        .expect("a wave")
 }
 
 /// Compares what a model and the synthesizer of its mmproj file say with

@@ -1,0 +1,302 @@
+//! Qwen3-TTS: its talker, a language model that SmaLLM runs as `qwen3tts`,
+//! picks the first code of each frame, and the code predictor of its
+//! synthesizer picks the other 15 (`media/synth/qwen3tts.rs`). The decoder
+//! there makes 1,920 samples at 24 kHz of each frame.
+//!
+//! The talker reads rows, not tokens: each row the sum of a row of its text
+//! table and one of its codes, as `Model::token_row` gives them. The
+//! prompt, as llama.cpp's loop builds it (`qwen3tts_gen_audio_pipeline` in
+//! `tools/mtmd/mtmd-helper-gen.cpp`), and the model's code where its
+//! `non_streaming_mode` is on:
+//!
+//! ```text
+//! <|im_start|> assistant \n               a row of the text table each
+//! <tts_pad> + <|codec_think|>
+//! <tts_pad> + <|codec_think_bos|>
+//! <tts_pad> + <|codec_language_english|>
+//! <tts_pad> + <|codec_think_eos|>
+//! <tts_text_bos> + <|codec_pad|>
+//! each token of the text + <|codec_pad|>
+//! <tts_text_eod> + <|codec_pad|>
+//! <tts_pad> + <|codec_bos|>
+//! ```
+//!
+//! The talker then picks a code, the code predictor makes the rest of the
+//! frame and the row the talker reads next, to which `<tts_pad>` is added,
+//! until the talker picks `<|codec_eos_token|>`.
+//!
+//! The talker draws as the model's `generate` does: at a temperature of
+//! 0.9 from the best 50, a repetition penalty of 1.05 on the codes it wrote,
+//! never one of the last 1,024 codes of its table but the end, and the end
+//! not before its third code. The model's code for this Base model feeds
+//! the text a token a frame by default instead (`non_streaming_mode` off),
+//! as it clones voices. This puts the whole text in the prompt, as its
+//! other modes and llama.cpp do.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::{Codes, Options, Spoken};
+use crate::error::{Error, Result};
+use crate::generate::Finish;
+use crate::media::Projector;
+use crate::media::synth::{self, Mt19937, Sampling, uniform_f32};
+use crate::model::{Input, Model, Session};
+use crate::sampler::{Sampler, SamplerConfig};
+
+/// The most frames the talker writes, as the model's generation config
+/// allows: 11 minutes of speech.
+const MOST_FRAMES: usize = 8192;
+
+/// The codes of the first codebook, which the talker's table starts with.
+/// Its last 1,024 codes are its control tokens.
+const CODES: u32 = 2048;
+const CONTROLS: u32 = 1024;
+
+/// Qwen3-TTS's talker and its synthesizer.
+pub(super) struct Qwen3Tts {
+    synth: Box<synth::Qwen3Tts>,
+    /// The talker's token of code 0, and of its control tokens.
+    codec_0: u32,
+    codec_eos: u32,
+    codec_pad: u32,
+    codec_bos: u32,
+    think: u32,
+    think_bos: u32,
+    think_eos: u32,
+    english: u32,
+    /// The text tokens around the text.
+    tts_pad: u32,
+    tts_bos: u32,
+    tts_eos: u32,
+}
+
+impl Qwen3Tts {
+    /// Qwen3-TTS's loop for `model`, which must be its talker: its
+    /// vocabulary has the control tokens of the prompt, and its rows are as
+    /// wide as the synthesizer reads them.
+    pub(super) fn new(model: &Model, synth: Box<synth::Qwen3Tts>) -> Result<Qwen3Tts> {
+        let width = model.config().n_embd;
+        if synth.width() != width {
+            return Err(Error::invalid(format!(
+                "this synthesizer reads rows {} wide, and the model's are {width}: they are not \
+                 made for each other",
+                synth.width()
+            )));
+        }
+        let tokenizer = model.tokenizer();
+        let find = |name: &str| {
+            tokenizer.find(name.as_bytes()).ok_or_else(|| {
+                Error::invalid(format!(
+                    "this model has no {name} token: Qwen3-TTS's synthesizer needs its talker"
+                ))
+            })
+        };
+        let codec_0 = find("<|codec_0|>")?;
+        if codec_0 as usize + (CODES + CONTROLS) as usize > model.config().n_vocab {
+            return Err(Error::invalid(
+                "the talker's codes do not fit its vocabulary",
+            ));
+        }
+        Ok(Qwen3Tts {
+            codec_0,
+            codec_eos: find("<|codec_eos_token|>")?,
+            codec_pad: find("<|codec_pad|>")?,
+            codec_bos: find("<|codec_bos|>")?,
+            think: find("<|codec_think|>")?,
+            think_bos: find("<|codec_think_bos|>")?,
+            think_eos: find("<|codec_think_eos|>")?,
+            english: find("<|codec_language_english|>")?,
+            tts_pad: find("<tts_pad>")?,
+            tts_bos: find("<tts_text_bos>")?,
+            tts_eos: find("<tts_text_eod>")?,
+            synth,
+        })
+    }
+
+    /// How the model's `generate` has the talker pick its codes: at a
+    /// temperature of 0.9 from the best 50, with a repetition penalty of
+    /// 1.05 on every code it wrote.
+    pub(super) fn options() -> Options {
+        Options {
+            sampler: SamplerConfig {
+                temperature: 0.9,
+                top_k: 50,
+                top_p: 1.0,
+                min_p: 0.0,
+                repeat_penalty: 1.05,
+                repeat_last_n: usize::MAX,
+                ..SamplerConfig::default()
+            },
+            max_tokens: 0,
+            guide: false,
+        }
+    }
+
+    /// The samples of speech for each code the talker writes.
+    pub(super) fn samples_per_token(&self) -> usize {
+        self.synth.codec().samples_per_frame()
+    }
+
+    /// The rows of the prompt that has the talker speak `text`.
+    fn prompt(&self, model: &Model, text: &str) -> Result<Vec<f32>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::invalid("there is nothing to say"));
+        }
+        let ids = model.tokenizer().encode_parts(
+            &[
+                ("<|im_start|>assistant\n", true),
+                (text, false),
+                ("<|im_end|>\n<|im_start|>assistant\n", true),
+            ],
+            false,
+        );
+        if ids.len() < 9 {
+            return Err(Error::invalid("the text makes too few tokens"));
+        }
+        let mut rows = Vec::with_capacity((ids.len() + 6) * model.config().n_embd);
+        let mut push = |a: u32, b: Option<u32>| -> Result<()> {
+            let mut row = model.token_row(a)?;
+            if let Some(b) = b {
+                let other = model.token_row(b)?;
+                row.iter_mut().zip(&other).for_each(|(x, y)| *x += y);
+            }
+            rows.extend_from_slice(&row);
+            Ok(())
+        };
+        for &id in &ids[..3] {
+            push(id, None)?;
+        }
+        for code in [self.think, self.think_bos, self.english, self.think_eos] {
+            push(self.tts_pad, Some(code))?;
+        }
+        push(self.tts_bos, Some(self.codec_pad))?;
+        for &id in &ids[3..ids.len() - 5] {
+            push(id, Some(self.codec_pad))?;
+        }
+        push(self.tts_eos, Some(self.codec_pad))?;
+        push(self.tts_pad, Some(self.codec_bos))?;
+        Ok(rows)
+    }
+
+    /// Speaks `text` in `session`. `on_token` is told how many frames there
+    /// are after each, and returning false stops there. A temperature of
+    /// zero picks the best code everywhere, the code predictor's too.
+    pub(super) fn speak(
+        &self,
+        session: &mut Session,
+        projector: &Projector,
+        text: &str,
+        options: &Options,
+        mut on_token: impl FnMut(usize) -> bool,
+    ) -> Result<Spoken> {
+        let model = Arc::clone(session.model());
+        let width = model.config().n_embd;
+        let rows = self.prompt(&model, text)?;
+        let n_prompt = rows.len() / width;
+        let n_ctx = session.n_ctx();
+        if n_prompt >= n_ctx {
+            return Err(Error::ContextFull {
+                n_ctx,
+                needed: n_prompt + 1,
+            });
+        }
+        let start = Instant::now();
+        // Rows of sums are no tokens to share with what the session holds.
+        session.truncate(0);
+        let mut state = vec![0.0f32; width];
+        session.start_prompt();
+        session.eval_hidden(Input::Embeddings(&rows), |index, row| {
+            if index == n_prompt - 1 {
+                state.copy_from_slice(row);
+            }
+        })?;
+        session.start_answer();
+        let prompt_time = start.elapsed();
+
+        let start = Instant::now();
+        let mut sampler = Sampler::for_tokenizer(options.sampler.clone(), model.tokenizer());
+        let greedy = options.sampler.temperature <= 0.0;
+        let frame_sampling = match greedy {
+            true => Sampling::GREEDY,
+            false => synth::Qwen3Tts::SAMPLING,
+        };
+        // The code predictor's numbers, as llama.cpp draws them for it.
+        let mut rng = Mt19937::new(options.sampler.seed as u32);
+        let mut draw = || uniform_f32(&mut rng, 0.0, 1.0);
+        let overlay = model.token_row(self.tts_pad)?;
+        let most = match options.max_tokens {
+            0 => MOST_FRAMES,
+            most => most.min(MOST_FRAMES),
+        };
+        let (mut written, mut codes) = (Vec::new(), Vec::new());
+        let finish = loop {
+            if written.len() >= most {
+                break Finish::Length;
+            }
+            let mut logits = session.logits_of(&state)?;
+            // The talker's control codes but the end are never picked, nor
+            // the end before a third code.
+            let controls =
+                (self.codec_0 + CODES) as usize..(self.codec_0 + CODES + CONTROLS) as usize;
+            for (token, logit) in logits[controls].iter_mut().enumerate() {
+                let token = self.codec_0 + CODES + token as u32;
+                if token != self.codec_eos || written.len() < 2 {
+                    *logit = f32::NEG_INFINITY;
+                }
+            }
+            let token = sampler.sample(&logits, &written);
+            sampler.accept();
+            if token == self.codec_eos || model.tokenizer().is_end(token) {
+                break Finish::End;
+            }
+            let Some(code0) = token.checked_sub(self.codec_0).filter(|&c| c < CODES) else {
+                return Err(Error::invalid(format!(
+                    "the talker wrote token {token}, which is no code of speech"
+                )));
+            };
+            written.push(token);
+            let frame = self
+                .synth
+                .frame(projector, &state, code0, &frame_sampling, &mut draw)?;
+            codes.extend_from_slice(&frame.codes);
+            if !on_token(written.len()) {
+                break Finish::Canceled;
+            }
+            if session.tokens().len() >= n_ctx {
+                break Finish::Context;
+            }
+            let mut row = frame.row;
+            row.iter_mut().zip(&overlay).for_each(|(x, y)| *x += y);
+            session.eval_hidden(Input::Embeddings(&row), |_, hidden| {
+                state.copy_from_slice(hidden)
+            })?;
+        };
+        session.rest();
+        let generate_time = start.elapsed();
+        if written.is_empty() {
+            return Err(Error::invalid("the talker wrote no speech"));
+        }
+        let start = Instant::now();
+        let codec = self.synth.codec();
+        let samples = codec.decode(projector, &mut codec.state(), &codes)?;
+        let wave_time = start.elapsed();
+        let generated = written.len() + usize::from(matches!(finish, Finish::End));
+        Ok(Spoken {
+            samples,
+            rate: synth::format_of("qwen3tts_gen").map_or(24_000, |(rate, _)| rate),
+            channels: 1,
+            written: Codes {
+                codes: written,
+                prompt_tokens: n_prompt,
+                reused_tokens: 0,
+                generated_tokens: generated,
+                prompt_time,
+                generate_time,
+                finish,
+            },
+            wave_time,
+        })
+    }
+}

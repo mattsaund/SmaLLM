@@ -35,6 +35,7 @@ mod soprano;
 pub use codec::{Codec, CodecState, Family};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;
+pub(crate) use predictor::sample;
 pub use predictor::{Frame, Nucleus, Sampling};
 pub use qwen3tts::Qwen3Tts;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
@@ -76,7 +77,13 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// bound in.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
-    Soprano(Vocos),
+    Soprano(Box<Vocos>),
+    /// Qwen3-TTS's code predictor, which makes the rest of a frame of codes,
+    /// and its decoder of codes.
+    Qwen3Tts(Box<Qwen3Tts>),
+    /// Fish S2 Pro's fast AR, which makes the rest of a frame of codes, and
+    /// the Fish DAC.
+    FishS2(Box<FishS2>),
 }
 
 impl Synth {
@@ -91,7 +98,9 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
-            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "qwen3tts_gen" => Ok(Synth::Qwen3Tts(Box::new(Qwen3Tts::bind(projector)?))),
+            "fish_s2_gen" => Ok(Synth::FishS2(Box::new(FishS2::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -105,6 +114,8 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Qwen3Tts(_) => "qwen3tts_gen",
+            Synth::FishS2(_) => "fish_s2_gen",
         }
     }
 

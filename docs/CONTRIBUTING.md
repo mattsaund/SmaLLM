@@ -309,7 +309,9 @@ SmaLLM/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
-│   │   └── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames
+│   │   └── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

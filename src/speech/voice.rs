@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use super::fish::Fish;
+use super::qwen3tts::Qwen3Tts;
 use super::soprano::Soprano;
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
@@ -20,7 +22,9 @@ use crate::model::{Model, Session};
 
 /// The loop of each family.
 enum Family {
-    Soprano(Soprano),
+    Soprano(Box<Soprano>),
+    Qwen3Tts(Qwen3Tts),
+    Fish(Fish),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -41,7 +45,9 @@ impl Voice {
         let synth = Synth::bind(&projector)?;
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
-            Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
+            Synth::Soprano(vocos) => Family::Soprano(Box::new(Soprano::new(&model, *vocos)?)),
+            Synth::Qwen3Tts(synth) => Family::Qwen3Tts(Qwen3Tts::new(&model, synth)?),
+            Synth::FishS2(synth) => Family::Fish(Fish::new(&model, synth)?),
         };
         Ok(Voice {
             model,
@@ -61,6 +67,8 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Qwen3Tts(_) => "qwen3tts_gen",
+            Family::Fish(_) => "fish_s2_gen",
         }
     }
 
@@ -69,6 +77,8 @@ impl Voice {
     pub fn options(&self) -> Options {
         match self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Qwen3Tts(_) => Qwen3Tts::options(),
+            Family::Fish(_) => Fish::options(),
         }
     }
 
@@ -86,6 +96,8 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Qwen3Tts(qwen) => qwen.samples_per_token(),
+            Family::Fish(fish) => fish.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -108,6 +120,8 @@ impl Voice {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
             }
+            Family::Qwen3Tts(qwen) => qwen.speak(session, &self.projector, text, options, on_token),
+            Family::Fish(fish) => fish.speak(session, &self.projector, text, options, on_token),
         }
     }
 }
