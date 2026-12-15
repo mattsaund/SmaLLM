@@ -264,7 +264,8 @@ SmaLLM/
 │   │   ├── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
-│   │       └── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
+│   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
+│   │       └── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

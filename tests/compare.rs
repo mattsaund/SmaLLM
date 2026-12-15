@@ -670,3 +670,73 @@ fn embeddings_match_the_reference() {
         "the embedding points elsewhere"
     );
 }
+
+/// How far a wave is from a reference: the energy of the reference over
+/// that of the difference, in decibels. 60 means a difference a thousand
+/// times quieter than the sound.
+fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
+    let (mut signal, mut difference) = (0.0f64, 0.0f64);
+    for (a, b) in ours.iter().zip(theirs) {
+        signal += f64::from(*b).powi(2);
+        difference += (f64::from(*a) - f64::from(*b)).powi(2);
+    }
+    10.0 * (signal / difference.max(1e-30)).log10()
+}
+
+/// Compares the wave that the synthesizer of an mmproj file makes of rows
+/// with llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32
+/// gen wav model.gguf mmproj.gguf states.f32 reference.f32
+/// SMALLM_COMPARE_SYNTH="mmproj.gguf states.f32 reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The rows are the hidden states that `speak` gave the synthesizer, so the
+/// synthesizers alone are compared. It prints how far apart the waves are
+/// in decibels of their difference, and how long the wave took. A fourth
+/// path is where to write this engine's wave, in the same form.
+///
+/// Soprano's waves agree to 50 dB with a build of llama.cpp that has
+/// `standard.patch`, which drops the first and last bin of each spectrum
+/// as Soprano's own code does. Most of the rest is llama.cpp's rounding of
+/// the rows to 16 bits before each depthwise convolution.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn synth_waves_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH") else {
+        eprintln!("set SMALLM_COMPARE_SYNTH to \"mmproj rows reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, rows, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let synth = Synth::bind(&projector).expect("the synthesizer binds");
+    let rows = floats(rows);
+    let start = std::time::Instant::now();
+    let wave = match &synth {
+        Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+    };
+    let took = start.elapsed();
+    if let [out] = out {
+        let bytes: Vec<u8> = wave.iter().flat_map(|value| value.to_le_bytes()).collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+    }
+    let reference = floats(reference);
+    assert_eq!(wave.len(), reference.len(), "as many samples");
+    let agreement = decibels(&wave, &reference);
+    println!(
+        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB",
+        wave.len(),
+        synth.kind(),
+        synth.rate(),
+        took.as_secs_f64(),
+        projector.pool().threads(),
+    );
+    assert!(agreement > 30.0, "the waves differ");
+}

@@ -14,13 +14,16 @@
 //! that run a language model and its synthesizer together are in
 //! [`speech`](crate::speech), since they sample tokens.
 //!
-//! | File        | Role                                                    |
-//! |-------------|---------------------------------------------------------|
-//! | `random.rs` | llama.cpp's noise: `std::mt19937` and its distributions. |
+//! | File         | Role                                                   |
+//! |--------------|--------------------------------------------------------|
+//! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
+//! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
 
 mod random;
+mod soprano;
 
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use soprano::Vocos;
 
 use super::Projector;
 use crate::error::{Error, Result};
@@ -56,7 +59,10 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
 /// bound in.
-pub enum Synth {}
+pub enum Synth {
+    /// Soprano's Vocos, which makes a wave of hidden states.
+    Soprano(Vocos),
+}
 
 impl Synth {
     /// Binds the synthesizer of `projector`, by its kind. A kind that this
@@ -70,6 +76,7 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
+            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -81,7 +88,9 @@ impl Synth {
 
     /// The kind, by llama.cpp's name.
     pub fn kind(&self) -> &'static str {
-        match *self {}
+        match self {
+            Synth::Soprano(_) => "soprano",
+        }
     }
 
     /// The samples a second of the sound it makes.
