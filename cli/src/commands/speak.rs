@@ -27,7 +27,7 @@ use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 13] = [
     value(
         "output",
         Some('o'),
@@ -59,6 +59,23 @@ const SPECS: [Spec; 10] = [
         "Choose among the k most likely tokens, 0 for all (default: 4, or the model's own)",
     ),
     value("seed", None, "Seed of the random draw (default: random)"),
+    value(
+        "voice",
+        None,
+        "The voice of a model that has several, such as Kokoro's af_heart or bf_emma \
+         (default: the model's own)",
+    ),
+    value(
+        "lang",
+        None,
+        "The language of the text, such as en or en-gb, for a model that reads several \
+         (default: the model's own)",
+    ),
+    value(
+        "speed",
+        None,
+        "How fast to speak, 1 for the model's own pace, for Kokoro (default: 1)",
+    ),
     switch(
         "guide",
         None,
@@ -98,7 +115,9 @@ pub fn help() -> String {
          codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
          OuteTTS reads English: letters and numbers. Soprano speaks through\n\
          the synthesizer of its mmproj file, and reads English as it is\n\
-         written: give it numbers as words.\n\n\
+         written: give it numbers as words. Kokoro reads English through\n\
+         its own template, which spells out numbers and symbols, in one of\n\
+         its voices.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -175,19 +194,33 @@ impl Talker {
         }
     }
 
-    /// Speaks `text` in `session`, as [`Speech::speak`] and [`Voice::speak`].
+    /// Whether it speaks in a session of its model. Kokoro's model is an
+    /// encoder, which reads the text at once.
+    fn needs_session(&self) -> bool {
+        match self {
+            Talker::OuteTts { .. } => true,
+            Talker::Voice(voice) => voice.needs_session(),
+        }
+    }
+
+    /// Speaks `text` in `session`, as [`Speech::speak`] and [`Voice::speak`],
+    /// or without one, as [`Voice::say`].
     fn speak(
         &mut self,
-        session: &mut Session,
+        session: Option<&mut Session>,
         text: &str,
         options: &Options,
         on_token: impl FnMut(usize) -> bool,
     ) -> smallm::Result<Spoken> {
-        match self {
-            Talker::OuteTts { speech, vocoder } => {
+        match (self, session) {
+            (Talker::OuteTts { speech, vocoder }, Some(session)) => {
                 speech.speak(session, vocoder, text, options, on_token)
             }
-            Talker::Voice(voice) => voice.speak(session, text, options, on_token),
+            (Talker::Voice(voice), Some(session)) => voice.speak(session, text, options, on_token),
+            (Talker::Voice(voice), None) => voice.say(text, options, on_token),
+            (Talker::OuteTts { .. }, None) => {
+                Err(smallm::Error::invalid("OuteTTS speaks in a session"))
+            }
         }
     }
 }
@@ -213,7 +246,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         n_ctx: args.number("ctx")?.unwrap_or(talker.context()),
         ..session_config(&args)?
     };
-    let mut session = Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?;
+    let mut session = match talker.needs_session() {
+        true => Some(Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?),
+        false => None,
+    };
     let options = options(&args, talker.options())?;
     let quiet = args.has("quiet");
     if !quiet {
@@ -225,7 +261,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let shows = !quiet && term::stderr_is_terminal();
     let per_token = talker.seconds_per_token();
     let mut shown = Instant::now();
-    let spoken = talker.speak(&mut session, &text, &options, |tokens| {
+    let spoken = talker.speak(session.as_mut(), &text, &options, |tokens| {
         if shows && shown.elapsed().as_millis() >= 100 {
             shown = Instant::now();
             eprint!("\rspeaking: {:.1} s", tokens as f64 * per_token);
@@ -325,6 +361,12 @@ fn options(args: &Args, defaults: Options) -> Result<Options, String> {
     sampler.seed = args.number("seed")?.unwrap_or(clock);
     options.max_tokens = args.number("max-tokens")?.unwrap_or(options.max_tokens);
     options.guide = args.has("guide");
+    options.voice = args.get("voice").unwrap_or_default().to_string();
+    options.language = args.get("lang").unwrap_or_default().to_string();
+    options.speed = args.number("speed")?.unwrap_or(options.speed);
+    if !options.speed.is_finite() || options.speed <= 0.0 {
+        return Err("--speed must be above zero".to_string());
+    }
     Ok(options)
 }
 

@@ -618,7 +618,7 @@ A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, o
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers. Soprano speaks through the synthesizer of its mmproj file, and reads English as it is written: give it numbers as words.
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers. Soprano speaks through the synthesizer of its mmproj file, and reads English as it is written: give it numbers as words. Kokoro reads English through its own template, which spells out numbers and symbols, in one of its voices.
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -643,6 +643,15 @@ Choose among the k most likely tokens, 0 for all (default: 4, or the model's own
 .TP
 \fB\-\-seed\fR \fIvalue\fR
 Seed of the random draw (default: random)
+.TP
+\fB\-\-voice\fR \fIvalue\fR
+The voice of a model that has several, such as Kokoro's af_heart or bf_emma (default: the model's own)
+.TP
+\fB\-\-lang\fR \fIvalue\fR
+The language of the text, such as en or en\-gb, for a model that reads several (default: the model's own)
+.TP
+\fB\-\-speed\fR \fIvalue\fR
+How fast to speak, 1 for the model's own pace, for Kokoro (default: 1)
 .TP
 \fB\-\-guide\fR
 Start each word with its own first token, so that none is left out or made up
