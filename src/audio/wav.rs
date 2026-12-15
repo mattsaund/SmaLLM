@@ -1,5 +1,5 @@
 //! WAV files and raw samples: read into floats of one channel, and written
-//! as 16-bit integers.
+//! as 16-bit integers, of one channel or several.
 //!
 //! A WAV file is a RIFF file: `RIFF`, a size, `WAVE`, and then chunks, each
 //! a four-letter name, a size and that many bytes, padded to an even number.
@@ -223,6 +223,18 @@ pub fn pcm16(samples: &[f32]) -> Vec<u8> {
 
 /// A WAV file of one channel of 16-bit samples at `rate`.
 pub fn write(samples: &[f32], rate: u32) -> Vec<u8> {
+    write_channels(samples, rate, 1)
+}
+
+/// A WAV file of `channels` channels of 16-bit samples at `rate`. The
+/// samples of the channels alternate in `samples`, as they do in the file:
+/// left and right, for two. A frame cut short at the end is left out, and
+/// zero channels are taken for one.
+pub fn write_channels(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
+    let channels = channels.max(1);
+    let whole = samples.len() - samples.len() % channels as usize;
+    let samples = &samples[..whole];
+    let frame = 2 * u32::from(channels);
     let data = (samples.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data as usize);
     out.extend_from_slice(b"RIFF");
@@ -230,10 +242,10 @@ pub fn write(samples: &[f32], rate: u32) -> Vec<u8> {
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&PCM.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&rate.wrapping_mul(frame).to_le_bytes());
+    out.extend_from_slice(&(frame as u16).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data.to_le_bytes());
@@ -273,6 +285,28 @@ mod tests {
         let want = [0.0, 16383.0, -16383.0, 32767.0, -32767.0, 32767.0].map(|v| v / 32768.0);
         assert_eq!(sound.samples, want);
         assert_eq!(&pcm16(&samples)[..4], &[0, 0, 0xFF, 0x3F]);
+    }
+
+    #[test]
+    fn files_of_two_channels_are_written() {
+        // Left and right alternate: a frame cut short is left out.
+        let samples = [0.5, -0.5, 1.0, 0.0, 0.25];
+        let bytes = write_channels(&samples, 48_000, 2);
+        assert_eq!(bytes.len(), 44 + 8);
+        let field = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let short = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        // Two channels, 48,000 frames a second of four bytes each.
+        assert_eq!(
+            (short(22), field(24), field(28), short(32)),
+            (2, 48_000, 192_000, 4)
+        );
+        assert_eq!(field(40), 8);
+        // Read back, the channels are mixed into one.
+        let sound = read(&bytes).unwrap();
+        assert_eq!(sound.rate, 48_000);
+        assert_eq!(sound.samples, [0.0, 32767.0 / 2.0 / 32768.0]);
+        // One channel is what `write` makes.
+        assert_eq!(write_channels(&samples, 24_000, 1), write(&samples, 24_000));
     }
 
     #[test]
