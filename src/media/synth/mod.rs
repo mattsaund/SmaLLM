@@ -18,10 +18,13 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `kokoro.rs`  | Kokoro's StyleTTS 2: durations, pitch, iSTFTNet.        |
 
+pub mod kokoro;
 mod random;
 mod soprano;
 
+pub use kokoro::Kokoro;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
@@ -56,12 +59,14 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 }
 
 /// A synthesizer, bound to the weights of its file: one variant for each
-/// family this engine runs. A family's loop in [`speech`](crate::speech)
-/// matches its variant and calls its steps, which take the file they were
-/// bound in.
+/// family this engine runs, each boxed, as they differ much in size. A
+/// family's loop in [`speech`](crate::speech) matches its variant and calls
+/// its steps, which take the file they were bound in.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
-    Soprano(Vocos),
+    Soprano(Box<Vocos>),
+    /// Kokoro's StyleTTS 2, which makes a wave of an ALBERT's states.
+    Kokoro(Box<Kokoro>),
 }
 
 impl Synth {
@@ -76,7 +81,8 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
-            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "kokoro" => Ok(Synth::Kokoro(Box::new(Kokoro::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -90,6 +96,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Kokoro(_) => "kokoro",
         }
     }
 

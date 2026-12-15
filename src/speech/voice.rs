@@ -7,10 +7,12 @@
 //! `mtmd-helper-gen.cpp` has one for each. [`Voice`] picks it by the kind of
 //! the synthesizer, and checks that the model is the one it was made for.
 //! A family that is added gets a variant of [`Family`] and a file beside
-//! this one.
+//! this one. Kokoro writes nothing token by token: an encoder reads its
+//! text at once, and it needs no session ([`Voice::needs_session`]).
 
 use std::sync::Arc;
 
+use super::kokoro::Kokoro;
 use super::soprano::Soprano;
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
@@ -18,9 +20,10 @@ use crate::media::Projector;
 use crate::media::synth::Synth;
 use crate::model::{Model, Session};
 
-/// The loop of each family.
+/// The loop of each family, boxed, as they differ much in size.
 enum Family {
-    Soprano(Soprano),
+    Soprano(Box<Soprano>),
+    Kokoro(Box<Kokoro>),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -41,7 +44,8 @@ impl Voice {
         let synth = Synth::bind(&projector)?;
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
-            Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
+            Synth::Soprano(vocos) => Family::Soprano(Box::new(Soprano::new(&model, *vocos)?)),
+            Synth::Kokoro(synth) => Family::Kokoro(Box::new(Kokoro::new(&model, *synth)?)),
         };
         Ok(Voice {
             model,
@@ -57,10 +61,16 @@ impl Voice {
         &self.model
     }
 
+    /// The file of its synthesizer.
+    pub fn projector(&self) -> &Arc<Projector> {
+        &self.projector
+    }
+
     /// The kind of its synthesizer, by llama.cpp's name.
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Kokoro(_) => "kokoro",
         }
     }
 
@@ -69,6 +79,7 @@ impl Voice {
     pub fn options(&self) -> Options {
         match self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Kokoro(_) => Options::default(),
         }
     }
 
@@ -86,6 +97,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Kokoro(kokoro) => kokoro.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -108,6 +120,31 @@ impl Voice {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
             }
+            Family::Kokoro(_) => self.say(text, options, on_token),
+        }
+    }
+
+    /// Whether it speaks in a [`Session`] of its model. An encoder reads
+    /// Kokoro's text at once, and it takes none: [`say`](Self::say).
+    pub fn needs_session(&self) -> bool {
+        matches!(self.family, Family::Soprano(_))
+    }
+
+    /// Speaks `text` without a session, for a voice that needs none.
+    /// `on_token` is told how many pieces of the text are spoken after each,
+    /// and returning false stops there.
+    pub fn say(
+        &self,
+        text: &str,
+        options: &Options,
+        on_token: impl FnMut(usize) -> bool,
+    ) -> Result<Spoken> {
+        match &self.family {
+            Family::Kokoro(kokoro) => kokoro.say(&self.projector, text, options, on_token),
+            _ => Err(Error::invalid(format!(
+                "{} speaks in a session of its model",
+                self.kind()
+            ))),
         }
     }
 }

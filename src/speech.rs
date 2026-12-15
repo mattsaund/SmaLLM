@@ -28,6 +28,7 @@
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
 //! for each family. Soprano's is in `soprano.rs`.
 
+mod kokoro;
 mod prompt;
 mod soprano;
 mod speaker;
@@ -76,6 +77,15 @@ pub struct Options {
     /// Start each word with the first token of the word it should be, so
     /// that none is left out or made up. llama.cpp's guide tokens.
     pub guide: bool,
+    /// The voice of a model that has several, by its name, empty for the
+    /// model's own default. llama-tts's `--tts-voice`.
+    pub voice: String,
+    /// The language of the text, such as `en` or `en-gb`, empty for the
+    /// model's own default. llama-tts's `--tts-lang`.
+    pub language: String,
+    /// How fast to speak, 1 for the model's own pace, for the models that
+    /// can change it. llama-tts's `speed`.
+    pub speed: f32,
 }
 
 impl Default for Options {
@@ -90,6 +100,9 @@ impl Default for Options {
             },
             max_tokens: 4096,
             guide: false,
+            voice: String::new(),
+            language: String::new(),
+            speed: 1.0,
         }
     }
 }

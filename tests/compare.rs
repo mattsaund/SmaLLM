@@ -703,6 +703,10 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
 /// the file's half floats they agree to 50 dB: llama.cpp then rounds the
 /// rows to 16 bits before each depthwise convolution.
+///
+/// Kokoro reads tokens with its rows: a file of codes comes before the
+/// rows, which are the voice's style and then the text model's states, as
+/// `gen wav` takes them. `REF_SEED` and `REF_SPEED` are those `gen` had.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn synth_waves_match_the_reference() {
@@ -712,16 +716,32 @@ fn synth_waves_match_the_reference() {
         eprintln!("set SMALLM_COMPARE_SYNTH to \"mmproj rows reference [out]\"");
         return;
     };
-    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let mut paths: Vec<&str> = spec.split_whitespace().collect();
+    // Codes, where a file of them comes before the rows.
+    let codes = match paths.get(1) {
+        Some(path) if !path.ends_with(".f32") => Some(numbers(paths.remove(1))),
+        _ => None,
+    };
     let [projector, rows, reference, ref out @ ..] = paths[..] else {
         panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
     let rows = floats(rows);
+    let given = |name: &str, default: &str| std::env::var(name).unwrap_or(default.to_string());
     let start = std::time::Instant::now();
     let wave = match &synth {
         Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::Kokoro(kokoro) => {
+            use smallm::media::synth::{Mt19937, kokoro::STYLE};
+            let codes = codes.expect("Kokoro reads codes with its rows");
+            let (style, states) = rows.split_at(2 * STYLE);
+            let seed = given("REF_SEED", "42").parse().expect("a seed");
+            let speed = given("REF_SPEED", "1").parse().expect("a speed");
+            let mut rng = Mt19937::new(seed);
+            let wave = kokoro.wave(&projector, &codes, style, states, speed, &mut rng);
+            wave.expect("a wave")
+        }
     };
     let took = start.elapsed();
     if let [out] = out {
@@ -732,12 +752,14 @@ fn synth_waves_match_the_reference() {
     assert_eq!(wave.len(), reference.len(), "as many samples");
     let agreement = decibels(&wave, &reference);
     println!(
-        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB",
+        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB, \
+         their spectra to {:.1} dB",
         wave.len(),
         synth.kind(),
         synth.rate(),
         took.as_secs_f64(),
         projector.pool().threads(),
+        spectral_decibels(&wave, &reference),
     );
     assert!(agreement > 30.0, "the waves differ");
 }
@@ -760,6 +782,14 @@ fn synth_waves_match_the_reference() {
 /// to a cosine of 0.9999 into phases that differ, and its waves of states
 /// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
 /// is where to write this engine's wave.
+///
+/// Kokoro reads phonemes, which its "tts" template writes. Give `gen` the
+/// phonemes that `tools/reference/prompt.cpp` writes of the text, and this
+/// test the text itself. It writes no tokens, so only the waves compare.
+/// `REF_SEED`, `REF_VOICE` and `REF_SPEED` are those that `gen` was given.
+/// `SMALLM_SYNTH_INPUT` may name two files for what the synthesizer read,
+/// the codes and the rows of a text of one piece, for `gen wav` and
+/// [`synth_waves_match_the_reference`].
 #[test]
 #[ignore = "needs a model, its mmproj file and reference files, see above"]
 fn speech_matches_the_reference() {
@@ -786,27 +816,45 @@ fn speech_matches_the_reference() {
             .map(|word| word.parse().unwrap())
             .collect()
     };
-    let ids = model.tokenizer().encode_parts(&[(text, false)], false);
-    assert_eq!(ids, line("text "), "the ids of the text");
+    if voice.needs_session() {
+        let ids = model.tokenizer().encode_parts(&[(text, false)], false);
+        assert_eq!(ids, line("text "), "the ids of the text");
+    }
 
     let mut options = voice.options();
+    let given = |name: &str| std::env::var(name).ok();
     options.sampler = smallm::SamplerConfig {
         temperature: 0.0,
+        seed: given("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed")),
         ..Default::default()
     };
-    let options = Options { ..options };
+    let options = Options {
+        voice: given("REF_VOICE").unwrap_or_default(),
+        speed: given("REF_SPEED").map_or(1.0, |speed| speed.parse().expect("a speed")),
+        ..options
+    };
     let config = SessionConfig {
         n_ctx: 1024,
         cache: CacheType::F16,
         ..Default::default()
     };
-    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
     let start = std::time::Instant::now();
-    let spoken = voice
-        .speak(&mut session, text, &options, |_| true)
-        .expect("speech");
+    let spoken = match voice.needs_session() {
+        true => {
+            let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+            voice.speak(&mut session, text, &options, |_| true)
+        }
+        false => voice.say(text, &options, |_| true),
+    };
+    let spoken = spoken.expect("speech");
     let took = start.elapsed();
-    let theirs = line("tokens ");
+    if let Ok(paths) = std::env::var("SMALLM_SYNTH_INPUT") {
+        write_synth_input(&model, &voice, &spoken, &options.voice, &paths);
+    }
+    let theirs = match voice.needs_session() {
+        true => line("tokens "),
+        false => spoken.written.codes.clone(),
+    };
     let ours = &spoken.written.codes;
     let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
     println!(
@@ -837,6 +885,44 @@ fn speech_matches_the_reference() {
     if same == theirs.len().saturating_sub(1) {
         assert!(spectra > 10.0, "the same tokens sound different");
     }
+}
+
+/// Writes the codes and the rows that Kokoro's synthesizer read for a text
+/// of one piece to the two files of `paths`: the padding token around the
+/// phonemes, and the style of `voice` and the text model's states.
+fn write_synth_input(
+    model: &Arc<Model>,
+    voice: &smallm::speech::Voice,
+    spoken: &smallm::speech::Spoken,
+    name: &str,
+    paths: &str,
+) {
+    use smallm::media::synth::Synth;
+    use smallm::model::{Embedder, Pooling};
+    let [codes_path, rows_path] = paths.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("SMALLM_SYNTH_INPUT names two files: codes and rows");
+    };
+    let pad = model.tokenizer().bos().unwrap_or(0);
+    let mut codes = vec![pad];
+    codes.extend_from_slice(&spoken.written.codes);
+    codes.push(pad);
+    let projector = voice.projector();
+    let Synth::Kokoro(synth) = Synth::bind(projector).expect("a synthesizer") else {
+        panic!("only Kokoro's synthesizer reads codes and rows");
+    };
+    let name = match name {
+        "" => synth.voices()[0].clone(),
+        name => name.to_string(),
+    };
+    let mut rows = synth
+        .style(projector, &name, codes.len() - 2)
+        .expect("a style");
+    let mut reader = Embedder::with_pooling(Arc::clone(model), 0, Pooling::Each).unwrap();
+    rows.extend(reader.embed(&codes).expect("the text model's states"));
+    let text: Vec<String> = codes.iter().map(u32::to_string).collect();
+    std::fs::write(codes_path, text.join(" ")).expect("the codes are written");
+    let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(rows_path, bytes).expect("the rows are written");
 }
 
 /// How far the magnitudes of the spectra of two waves are apart, as

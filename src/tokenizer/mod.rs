@@ -511,6 +511,14 @@ impl Tokenizer {
         self.end_tokens.contains(&token)
     }
 
+    /// True when `token` is an ordinary token of text, not a control,
+    /// unused, unknown or byte token.
+    pub fn is_normal(&self, token: u32) -> bool {
+        self.attrs
+            .get(token as usize)
+            .is_some_and(|flags| flags & attr::NORMAL != 0)
+    }
+
     /// True when `token` is a control token, which is not shown as text.
     pub fn is_control(&self, token: u32) -> bool {
         self.attrs
