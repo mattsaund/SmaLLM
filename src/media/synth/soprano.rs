@@ -20,8 +20,9 @@
 //! It follows Soprano's own code (`soprano/vocos` in ekwek1/soprano) where
 //! llama.cpp's graph departs from it. Soprano's ISTFT sets the first and the
 //! last bin of every spectrum to zero before `torch.istft`, which llama.cpp
-//! does not, and llama.cpp rounds the rows to 16 bits before each
-//! convolution, where Soprano keeps floats.
+//! does not. And llama.cpp rounds the rows to 16 bits before a depthwise
+//! convolution whose weights are half floats, as Soprano's file has them,
+//! where Soprano keeps floats.
 
 use super::super::vit::{self, layer_norm_rows};
 use super::super::{Projector, SharedOut, gelu_exact};
@@ -97,18 +98,20 @@ impl Vocos {
             file.tensor(name)
                 .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
         };
+        // A kernel of one tap is a matrix, as llama.cpp's converter writes
+        // Soprano 1.1's. Others keep their taps.
         let input_info = tensor(&name("input.weight"))?;
-        let input_taps = match input_info.dims[..] {
-            [_, _] => 1,
-            [taps, ..] => taps,
-            _ => 0,
+        let (input_taps, matrix) = match input_info.dims[..] {
+            [_, _] => (1, true),
+            [taps, ..] => (taps, false),
+            _ => (0, false),
         };
         if input_taps % 2 == 0 {
             return Err(Error::format("Soprano's input map has an even kernel"));
         }
-        let input = match input_taps {
-            1 => projector.linear(&name("input"), width, inputs)?,
-            taps => convolution(projector, &name("input"), taps, inputs, width)?,
+        let input = match matrix {
+            true => projector.linear(&name("input"), width, inputs)?,
+            false => convolution(projector, &name("input"), input_taps, inputs, width)?,
         };
         let head = tensor(&name("output.weight"))?.rows();
         let n_fft = head.saturating_sub(2);

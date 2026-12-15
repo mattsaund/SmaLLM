@@ -796,6 +796,24 @@
  
      auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
          return build_rope_2d(ctx0, cur, pos_w, pos_h, hparams.rope_theta, false);
+--- a/tools/mtmd/models/soprano.cpp
++++ b/tools/mtmd/models/soprano.cpp
+@@ -66,8 +66,14 @@
+     const size_t n_frames = spectrum.size() / n_frame_vals;
+     mtmd_audio_streaming_istft istft(n_fft, hop_length);
+     pcm.clear();
++    // Soprano's ISTFT (soprano/vocos/spectral_ops.py, padding "center") sets the first
++    // and the last bin of every frame to zero before torch.istft, as the model was trained
++    std::vector<float> bins(n_frame_vals);
+     for (size_t i = 0; i < n_frames; ++i) {
+-        auto frame = istft.process_frame(spectrum.data() + i * n_frame_vals);
++        std::copy(spectrum.begin() + i * n_frame_vals, spectrum.begin() + (i + 1) * n_frame_vals, bins.begin());
++        bins[0] = bins[1] = 0.0f;
++        bins[n_frame_vals - 2] = bins[n_frame_vals - 1] = 0.0f;
++        auto frame = istft.process_frame(bins.data());
+         pcm.insert(pcm.end(), frame.begin(), frame.end());
+     }
+     auto tail = istft.flush();
 --- a/conversion/cogvlm.py
 +++ b/conversion/cogvlm.py
 @@ -14,6 +14,13 @@

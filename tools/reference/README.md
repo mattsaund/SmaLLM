@@ -273,6 +273,9 @@ exact GELU of Microsoft's code, where llama.cpp has the tanh form.
 - Step3-VL's learned positions shrink to a window's 36 patches a side with
   plain bilinear, as StepFun's `sample_abs_posemb` resizes them. llama.cpp
   smooths them as well, which moved the windows' rows to 0.88.
+- Soprano's decoder sets the first and the last bin of each spectrum to
+  zero before its inverse transform, as Soprano's own code does
+  (`spectral_ops.py`). llama.cpp keeps them.
 
 The patch also makes ggml's CPU backend compute the tanh GELU in single
 precision, where it reads it from a table of half floats. That moves no row
