@@ -29,6 +29,7 @@
 use std::sync::Arc;
 
 use super::deepseekocr::DeepseekOcr;
+use super::deepseekv4::DeepseekV4;
 use super::gemm;
 use super::gemma4::Gemma4;
 use super::glimmer::Glimmer;
@@ -84,6 +85,7 @@ pub(crate) enum Vision {
     Phi4(Box<Phi4>),
     Inkling(Box<Inkling>),
     Glimmer(Box<Glimmer>),
+    DeepseekV4(Box<DeepseekV4>),
 }
 
 impl Vision {
@@ -125,6 +127,7 @@ impl Vision {
             "phi4" => Ok(Vision::Phi4(Box::new(Phi4::bind(projector)?))),
             "inkling2v" => Ok(Vision::Inkling(Box::new(Inkling::bind(projector)?))),
             "muse-glimmer" => Ok(Vision::Glimmer(Box::new(Glimmer::bind(projector)?))),
+            "deepseek41v" => Ok(Vision::DeepseekV4(Box::new(DeepseekV4::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -160,6 +163,7 @@ impl Vision {
             Vision::Phi4(phi4) => phi4.width(),
             Vision::Inkling(inkling) => inkling.width(),
             Vision::Glimmer(glimmer) => glimmer.width(),
+            Vision::DeepseekV4(deepseek) => deepseek.width(),
         }
     }
 
@@ -207,6 +211,9 @@ impl Vision {
             }
             Vision::Glimmer(glimmer) => {
                 pieces.push(Piece::Media(glimmer.encode(projector, image)?))
+            }
+            Vision::DeepseekV4(deepseek) => {
+                pieces.push(Piece::Media(deepseek.encode(projector, image)?))
             }
         }
         if !end.is_empty() {

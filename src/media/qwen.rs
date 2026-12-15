@@ -626,7 +626,7 @@ fn youtu_size(width: usize, height: usize, patch: usize, max_patches: usize) -> 
 /// pairs turn by the patch's line and half by its column, each half with
 /// frequencies from the top, as ggml's vision rope computes them in single
 /// precision.
-fn rope_angles(patches: &[(usize, usize)], head_dim: usize) -> Vec<f32> {
+pub(crate) fn rope_angles(patches: &[(usize, usize)], head_dim: usize) -> Vec<f32> {
     let pairs = head_dim / 2;
     let scale = ROPE_BASE.powf(-2.0 / pairs as f32);
     let mut out = Vec::with_capacity(patches.len() * head_dim);

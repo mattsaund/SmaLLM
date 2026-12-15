@@ -48,6 +48,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   to the rate their encoder hears at, 24 kHz for this one. Its rows agree
   with llama.cpp's to 1.000000, as fast as llama.cpp's with its 8-bit rows.
   Muse Spark sees through Muse Glimmer's encoder.
+- **DeepSeek-V4.1 sees.** Its encoder is a ViT at the image's own size with
+  RMS norms, gated SiLU networks and Qwen's 2D rope, over the image padded
+  with gray as Pillow pads it and its pixels rounded to bfloat16, as
+  DeepSeek's code does. Its aligner merges squares of 3 by 3 patches through
+  an exact GELU network, and the rows come in a block: a start row, each
+  line with a newline row after it, an end row, the three from the file. Its
+  rows match llama.cpp's to 1.000000, in 3.0 and 12.7 seconds where
+  llama.cpp takes 3.8 and 23.4.
 
 ## 0.8.0 - 2026-12-14
 

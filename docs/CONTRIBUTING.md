@@ -227,6 +227,7 @@ SmaLLM/
 │   │   ├── minicpmv.rs      MiniCPM-V's slices, resampler and mergers
 │   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
 │   │   ├── deepseekocr.rs   DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2
+│   │   ├── deepseekv4.rs    DeepSeek-V4.1's ViT, aligner and block of rows
 │   │   ├── hunyuan.rs       HunyuanOCR's ViT and convolution projector
 │   │   ├── magevl.rs        Mage-VL's ViT, whose pairs turn by two angles
 │   │   ├── phi4.rs          Phi-4-reasoning-vision's SigLIP 2 at the image's own size

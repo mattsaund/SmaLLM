@@ -26,6 +26,7 @@
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
 //! | `minicpmv.rs`  | MiniCPM-V's slices, resampler and mergers.           |
 //! | `deepseekocr.rs` | DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2. |
+//! | `deepseekv4.rs` | DeepSeek-V4.1's ViT, aligner and block of rows.     |
 //! | `hunyuan.rs`   | HunyuanOCR's ViT and convolution projector.          |
 //! | `magevl.rs`    | Mage-VL's ViT, whose pairs turn by two angles.       |
 //! | `phi4.rs`      | Phi-4-reasoning-vision's SigLIP 2 at its own size.   |
@@ -50,6 +51,7 @@
 
 mod conformer;
 mod deepseekocr;
+mod deepseekv4;
 mod gemm;
 mod gemma4;
 mod gemma4a;

@@ -183,14 +183,14 @@ GPT-J, which it names but cannot run:
   Speech, Nemotron's Parakeet and Muse Spark through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL,
   Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL,
-  Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, GLM-4.1V to GLM-4.6V,
-  MiniCPM-V 2.5 to 4.6, MiniCPM-o 2.6, MiniCPM-OCR 1.0, LFM2-VL, LFM3,
-  D1-Omni, InternVL, Pixtral, Mistral Small 3.1, Ministral 3, LightOnOCR,
-  LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and MobileVLM V2, moondream2,
-  Granite Vision 3 and 4.1, GLM-Edge, Nemotron, Kimi-VL, Kimi K2.5 and K3.1,
-  PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2, HunyuanOCR, Mage-VL and
-  Janus Pro, through their encoders in llama.cpp's `mmproj` files, with images
-  read from PNG and JPEG files without a library.
+  Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, DeepSeek-V4.1, GLM-4.1V to
+  GLM-4.6V, MiniCPM-V 2.5 to 4.6, MiniCPM-o 2.6, MiniCPM-OCR 1.0, LFM2-VL,
+  LFM3, D1-Omni, InternVL, Pixtral, Mistral Small 3.1, Ministral 3,
+  LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and MobileVLM V2,
+  moondream2, Granite Vision 3 and 4.1, GLM-Edge, Nemotron, Kimi-VL, Kimi K2.5
+  and K3.1, PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2, HunyuanOCR,
+  Mage-VL and Janus Pro, through their encoders in llama.cpp's `mmproj` files,
+  with images read from PNG and JPEG files without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.

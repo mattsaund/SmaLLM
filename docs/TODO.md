@@ -100,6 +100,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Muse Glimmer's: fifty blocks with a 2D rope in windows of 32 by 32 patches, a channel-first pixel shuffle and
       a three-map adapter. Rows only, against llama.cpp and a computation in double precision.
 - [x] Muse Spark's encoder of sounds: a pyramid of causal convolutions over the waveform at 24 kHz. Rows only.
+- [x] DeepSeek-V4.1's: a ViT with Qwen's 2D rope, an aligner of 3 by 3 squares and a block with start, newline and
+      end rows from the file. Rows only. DeepSeek-V4's (`deepseek4v`, the same with another block) has no file
+      published.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in
