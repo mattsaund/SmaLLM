@@ -28,13 +28,28 @@ use crate::model::{ActScratch, Adapters, Engine, Linear, Target};
 /// How a code is picked from its scores.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
-    /// The scores are divided by it first. Zero or less picks the best.
+    /// The scores are divided by it. Zero or less picks the best.
     pub temperature: f32,
     /// Only the best this many are drawn from. Zero for all of them, one
     /// for the best alone.
     pub top_k: usize,
     /// Only the best whose probabilities add up to this are drawn from.
     pub top_p: f32,
+    /// Which probabilities top-p reads, and where it cuts.
+    pub nucleus: Nucleus,
+}
+
+/// Where top-p reads the probabilities, and where it cuts, as each model's
+/// code samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nucleus {
+    /// As transformers samples (Qwen3-TTS): at the temperature, among the
+    /// best `top_k`, the code that crosses `top_p` kept.
+    Tempered,
+    /// As Fish Audio's code samples (S2 Pro, Drama 3): before the
+    /// temperature, among all codes, the code that crosses `top_p` left out
+    /// unless it is the best. The temperature then weighs those kept.
+    Untempered,
 }
 
 impl Sampling {
@@ -43,7 +58,16 @@ impl Sampling {
         temperature: 0.0,
         top_k: 1,
         top_p: 1.0,
+        nucleus: Nucleus::Tempered,
     };
+}
+
+/// What a synthesizer's step makes of a frame: its codes, the first among
+/// them, and the row the language model reads next.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub codes: Vec<u32>,
+    pub row: Vec<f32>,
 }
 
 /// A block of the transformer.
@@ -344,38 +368,32 @@ pub(crate) fn stacked(projector: &Projector, name: &str) -> Result<(Linear, usiz
     Ok((linear, width, entries))
 }
 
-/// Picks a code from `scores`, as the model's code samples: divided by the
-/// temperature, the best `top_k`, then the best of those whose
-/// probabilities add up to `top_p`, and a draw among them by `draw`, a
-/// number in `[0, 1)`. It is the first code, best first, at which the
-/// probabilities so far pass `draw`, as llama.cpp draws in its graph.
+/// Picks a code from `scores` as the model's code samples, with `draw`, a
+/// number in `[0, 1)`: the codes best first, the lower code first where
+/// they tie, cut by `top_k` and `top_p` as `sampling.nucleus` says, and the
+/// first code at which the probabilities so far pass `draw`, as llama.cpp
+/// draws in its graph.
 pub(crate) fn sample(scores: &[f32], sampling: &Sampling, draw: f32) -> u32 {
-    let best = |scores: &[f32]| {
+    if scores.is_empty() {
+        return 0;
+    }
+    if sampling.temperature <= 0.0 || sampling.top_k == 1 {
         let mut best = 0;
         for (index, &score) in scores.iter().enumerate() {
             if score > scores[best] {
                 best = index;
             }
         }
-        best as u32
-    };
-    if scores.is_empty() {
-        return 0;
+        return best as u32;
     }
-    if sampling.temperature <= 0.0 || sampling.top_k == 1 {
-        return best(scores);
-    }
-    // The codes best first, the lower code first where they tie.
     let mut order: Vec<u32> = (0..scores.len() as u32).collect();
     order.sort_by(|&a, &b| {
         let (a_score, b_score) = (scores[a as usize], scores[b as usize]);
         b_score.total_cmp(&a_score).then(a.cmp(&b))
     });
-    if sampling.top_k > 0 {
-        order.truncate(sampling.top_k);
-    }
-    let probabilities = |order: &[u32]| -> Vec<f64> {
-        let scaled = |code: u32| f64::from(scores[code as usize]) / f64::from(sampling.temperature);
+    // The probabilities of `order`'s codes among themselves, at `temperature`.
+    let probabilities = |order: &[u32], temperature: f32| -> Vec<f64> {
+        let scaled = |code: u32| f64::from(scores[code as usize]) / f64::from(temperature);
         let top = scaled(order[0]);
         let powers: Vec<f64> = order
             .iter()
@@ -384,22 +402,47 @@ pub(crate) fn sample(scores: &[f32], sampling: &Sampling, draw: f32) -> u32 {
         let sum: f64 = powers.iter().sum();
         powers.iter().map(|power| power / sum).collect()
     };
-    if sampling.top_p < 1.0 {
-        // The fewest codes whose probabilities reach top_p, the one that
-        // crosses it among them.
-        let mut sum = 0.0;
-        let kept = probabilities(&order)
-            .iter()
-            .take_while(|&&p| {
-                let before = sum;
-                sum += p;
-                before < f64::from(sampling.top_p)
-            })
-            .count();
-        order.truncate(kept.max(1));
+    let top_k = match sampling.top_k {
+        0 => order.len(),
+        k => k.min(order.len()),
+    };
+    let top_p = f64::from(sampling.top_p);
+    match sampling.nucleus {
+        Nucleus::Tempered => {
+            order.truncate(top_k);
+            if top_p < 1.0 {
+                // The fewest codes whose probabilities reach top_p.
+                let mut sum = 0.0;
+                let kept = probabilities(&order, sampling.temperature)
+                    .iter()
+                    .take_while(|&&p| {
+                        let before = sum;
+                        sum += p;
+                        before < top_p
+                    })
+                    .count();
+                order.truncate(kept.max(1));
+            }
+        }
+        Nucleus::Untempered => {
+            // The codes whose probabilities, theirs and the better ones',
+            // stay within top_p, the best at least.
+            let mut sum = 0.0;
+            let kept = probabilities(&order, 1.0)
+                .iter()
+                .take_while(|&&p| {
+                    sum += p;
+                    sum <= top_p
+                })
+                .count();
+            order.truncate(kept.clamp(1, top_k));
+        }
     }
     let mut sum = 0.0;
-    for (index, p) in probabilities(&order).iter().enumerate() {
+    for (index, p) in probabilities(&order, sampling.temperature)
+        .iter()
+        .enumerate()
+    {
         sum += p;
         if sum > f64::from(draw) {
             return order[index];
@@ -610,6 +653,7 @@ pub(crate) mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            nucleus: Nucleus::Tempered,
         };
         // Best first: 1, 3, 2, 0, 4. A small draw is the first of them, a
         // large one the last.
@@ -636,5 +680,29 @@ pub(crate) mod tests {
         let nucleus = Sampling { top_p: 0.6, ..warm };
         assert_eq!(sample(&scores, &nucleus, 0.999), 3);
         assert_eq!(sample(&[], &warm, 0.5), 0);
+        // Fish's top-p leaves out the code that crosses it. Codes 1 and 3
+        // hold 0.79 of the whole between them, so at 0.6 code 3 crosses it
+        // and code 1 is left. The temperature then weighs what is left.
+        let fish = Sampling {
+            nucleus: Nucleus::Untempered,
+            ..nucleus
+        };
+        assert_eq!(sample(&scores, &fish, 0.999), 1);
+        let wider = Sampling { top_p: 0.8, ..fish };
+        assert_eq!(sample(&scores, &wider, 0.999), 3);
+        // Top-k cuts what top-p keeps: codes 1, 3 and 2 are within 0.95.
+        let widest = Sampling {
+            top_p: 0.95,
+            ..fish
+        };
+        assert_eq!(sample(&scores, &widest, 0.999), 2);
+        let two = Sampling { top_k: 2, ..widest };
+        assert_eq!(sample(&scores, &two, 0.999), 3);
+        // The best code is kept whatever top-p is.
+        let none = Sampling {
+            top_p: 0.0,
+            ..wider
+        };
+        assert_eq!(sample(&scores, &none, 0.999), 1);
     }
 }

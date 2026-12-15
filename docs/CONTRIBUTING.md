@@ -269,7 +269,8 @@ SmaLLM/
 │   │       ├── codec.rs     codes to a wave: Qwen3-TTS's, Fish S2's and Drama 3's decoder
 │   │       ├── predictor.rs the small transformer that picks the rest of a frame's codes
 │   │       ├── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
-│   │       └── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
+│   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
+│   │       └── fish.rs      Fish Audio S2 Pro: its fast AR and the Fish DAC
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

@@ -18,7 +18,7 @@
 
 use super::super::Projector;
 use super::codec::{Codec, Family};
-use super::predictor::{self, Cache, Sampling, Stack};
+use super::predictor::{self, Cache, Frame, Nucleus, Sampling, Stack};
 use crate::error::{Error, Result};
 use crate::model::Linear;
 
@@ -32,19 +32,12 @@ pub const SAMPLING: Sampling = Sampling {
     temperature: 0.9,
     top_k: 50,
     top_p: 1.0,
+    nucleus: Nucleus::Tempered,
 };
 
 /// The rotary base of the code predictor, from the model's
 /// `code_predictor_config`. The files do not hold it.
 const ROPE_BASE: f64 = 1_000_000.0;
-
-/// What [`Qwen3Tts::frame`] makes: the codes of a frame, the first among
-/// them, and the row the talker reads next.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Frame {
-    pub codes: Vec<u32>,
-    pub row: Vec<f32>,
-}
 
 /// Qwen3-TTS's synthesizer, bound to the tensors of a file.
 pub struct Qwen3Tts {
@@ -310,6 +303,7 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            nucleus: Nucleus::Tempered,
         };
         let mut rng = Rng(8);
         for _ in 0..20 {

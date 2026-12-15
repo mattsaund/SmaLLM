@@ -13,13 +13,16 @@
 //! | `predictor.rs` | The small transformer that picks the rest of a frame's codes. |
 //! | `qwen3tts.rs`  | Qwen3-TTS: its code predictor and decoder.             |
 //! | `ecapa.rs`     | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.        |
+//! | `fish.rs`      | Fish Audio S2 Pro: its fast AR and the Fish DAC.       |
 
 pub mod codec;
 pub mod ecapa;
+pub mod fish;
 pub mod predictor;
 pub mod qwen3tts;
 
 pub use codec::{Codec, CodecState, Family};
 pub use ecapa::Ecapa;
-pub use predictor::Sampling;
-pub use qwen3tts::{Frame, Qwen3Tts};
+pub use fish::FishS2;
+pub use predictor::{Frame, Nucleus, Sampling};
+pub use qwen3tts::Qwen3Tts;

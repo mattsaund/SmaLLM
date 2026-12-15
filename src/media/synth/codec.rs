@@ -434,8 +434,9 @@ impl Codec {
     /// frame. The state then holds these frames too.
     ///
     /// Qwen3-TTS's codes must be in its tables. Fish S2's and Drama 3's
-    /// are kept within them, as llama.cpp keeps them: their towers pick
-    /// codes from more entries than the codec's residual codebooks have.
+    /// are kept within them, as Fish's code keeps them
+    /// (`DownsampleResidualVectorQuantize.decode`) and llama.cpp too: their
+    /// models pick codes from more entries than the residual codebooks have.
     ///
     /// [`samples_per_frame`]: Self::samples_per_frame
     pub fn decode(
