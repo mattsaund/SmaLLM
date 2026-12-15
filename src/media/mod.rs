@@ -60,6 +60,7 @@
 //! | `voxtralrt.rs` | Voxtral Realtime's encoder, and its transcription.   |
 //! | `transcribe.rs` | Nemotron Transcribe's encoders of speech and speakers. |
 //! | `mimoaudio.rs` | MiMo-V2.5's audio tokenizer and its codes' Qwen2.    |
+//! | `synth/`       | Synthesizers: the sound that text-to-speech models make. |
 
 mod cogvlm;
 mod cohere;
@@ -99,6 +100,7 @@ mod resize;
 mod sensenova;
 mod spark;
 mod step3;
+pub mod synth;
 mod transcribe;
 mod vibevoice;
 mod vision;
