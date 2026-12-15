@@ -24,6 +24,10 @@
 //! between lines, and then the overview between `<im_start>` and
 //! `<im_end>`.
 //!
+//! llama.cpp's port resizes the positions with its antialiased filter. That
+//! smooths them as they shrink from 52 to a window's 36 patches a side, and
+//! moves the windows' rows.
+//!
 //! Three namings of the tensors are published. llama.cpp's converter writes
 //! `mm.0` and `mm.1` for the convolutions and `mm.model.fc` for the last map.
 //! An older conversion writes `v.downsample.0` and `v.downsample.1` and
