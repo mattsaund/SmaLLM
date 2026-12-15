@@ -325,9 +325,11 @@ fn list_entries(file: &Gguf, args: &Args) {
 
 /// What a file of encoders holds (llama.cpp's `clip` files, made for
 /// `--mmproj`): each kind of encoder by its projector and shape, and
-/// whether this engine reads it.
+/// whether this engine reads it, and the synthesizer of a text-to-speech
+/// model, and whether this engine runs it.
 fn describe_encoders(path: &std::path::Path, file: &Gguf) {
     use smallm::media::Projector;
+    use smallm::media::synth::Synth;
     let row = |label: &str, value: String| println!("{label:<14}{value}");
     let name = file.get_str("general.name").unwrap_or("unnamed");
     let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
@@ -373,28 +375,51 @@ fn describe_encoders(path: &std::path::Path, file: &Gguf) {
         ));
         row(label, shape);
     }
-    let read = match Projector::open(path) {
-        Ok(projector) => {
-            let kinds: Vec<&str> = [
-                (smallm::media::Kind::Image, "images"),
-                (smallm::media::Kind::Sound, "sounds"),
-            ]
-            .into_iter()
-            .filter(|(kind, _)| projector.reads(*kind))
-            .map(|(_, label)| label)
-            .collect();
-            let mut read = format!(
-                "{}, with --mmproj beside the model they were made for",
-                kinds.join(" and ")
-            );
-            if let Some(why) = projector.unseen() {
-                read.push_str(&format!(". Not its images: {why}"));
-            }
-            read
-        }
-        Err(error) => format!("not by this engine yet: {error}"),
+    if file.get_bool("clip.has_gen_audio_encoder") == Some(true) {
+        let key = |suffix: &str| format!("clip.gen.audio.{suffix}");
+        let number = |suffix: &str| file.get_usize(&key(suffix)).unwrap_or(0);
+        let kind = shared
+            .or_else(|| file.get_str(&key("projector_type")))
+            .unwrap_or("unknown");
+        row(
+            "speech",
+            format!(
+                "{kind}: a synthesizer of {} blocks of {}, from rows of {} of the model",
+                number("block_count"),
+                number("embedding_length"),
+                number("projection_dim")
+            ),
+        );
+    }
+    let projector = match Projector::open(path) {
+        Ok(projector) => projector,
+        Err(error) => return row("read", format!("not by this engine yet: {error}")),
     };
-    row("read", read);
+    let kinds: Vec<&str> = [
+        (smallm::media::Kind::Image, "images"),
+        (smallm::media::Kind::Sound, "sounds"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| projector.reads(*kind))
+    .map(|(_, label)| label)
+    .collect();
+    if !kinds.is_empty() {
+        let mut read = format!(
+            "{}, with --mmproj beside the model they were made for",
+            kinds.join(" and ")
+        );
+        if let Some(why) = projector.unseen() {
+            read.push_str(&format!(". Not its images: {why}"));
+        }
+        row("read", read);
+    }
+    if projector.synth().is_some() {
+        let spoken = match Synth::bind(&projector) {
+            Ok(_) => "with smallm speak --mmproj beside the model it was made for".to_string(),
+            Err(error) => format!("not by this engine yet: {error}"),
+        };
+        row("spoken", spoken);
+    }
 }
 
 /// Shows a per-layer size: one number when every layer agrees, otherwise

@@ -1,8 +1,14 @@
-//! `smallm speak`: says a text with a model of OuteTTS, into a WAV file.
+//! `smallm speak`: says a text with a text-to-speech model, into a WAV file.
 //!
-//! The model writes codes of sound, and a vocoder, WavTokenizer, makes a
-//! wave of them. The vocoder is a file of its own: the one `--vocoder`
-//! names, or one beside the model with "wavtokenizer" in its name.
+//! A model of OuteTTS writes codes of sound, and a vocoder, WavTokenizer,
+//! makes a wave of them. The vocoder is a file of its own: the one
+//! `--vocoder` names, or one beside the model with "wavtokenizer" in its
+//! name.
+//!
+//! Other models speak through the synthesizer of their mmproj file, as
+//! llama.cpp's `llama-tts` has them: the one `--mmproj` names, or one beside
+//! the model that makes sound. Each takes the settings of its own code for
+//! choosing tokens, which the options here change.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,15 +18,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use smallm::audio::wav;
 use smallm::generate::Finish;
 use smallm::gguf::Gguf;
+use smallm::media::Projector;
 use smallm::model::Vocoder;
-use smallm::speech::{Options, Speaker, Speech, Spoken};
-use smallm::{Session, SessionConfig};
+use smallm::speech::{Options, Speaker, Speech, Spoken, Voice};
+use smallm::{Model, Session, SessionConfig};
 
-use super::{SESSION_SPECS, describe, load_model, session_config};
+use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 10] = [
     value(
         "output",
         Some('o'),
@@ -28,17 +35,28 @@ const SPECS: [Spec; 9] = [
          - writes WAV to standard output (default: speech.wav)",
     ),
     VOCODER,
+    value(
+        "mmproj",
+        None,
+        "The synthesizer that makes the sound of a model other than OuteTTS, its mmproj file \
+         (default: one beside the model that makes sound)",
+    ),
     SPEAKER,
     value(
         "max-tokens",
         Some('n'),
-        "Stop after this many tokens, about 75 for every second of speech (default: 4096)",
+        "Stop after this many tokens, about 75 for every second of OuteTTS's speech \
+         (default: 4096, or the model's own)",
     ),
-    value("temp", None, "Randomness, 0 for none (default: 1)"),
+    value(
+        "temp",
+        None,
+        "Randomness, 0 for none (default: 1, or the model's own)",
+    ),
     value(
         "top-k",
         None,
-        "Choose among the k most likely tokens, 0 for all (default: 4)",
+        "Choose among the k most likely tokens, 0 for all (default: 4, or the model's own)",
     ),
     value("seed", None, "Seed of the random draw (default: random)"),
     switch(
@@ -75,13 +93,103 @@ fn specs() -> Vec<Spec> {
 pub fn help() -> String {
     format!(
         "Usage: smallm speak <model> [text] [options]\n\n\
-         Says the text with a speech model, OuteTTS 0.2 or 0.3, and writes the\n\
-         sound to a file. Without a text, it reads standard input. The model\n\
-         writes codes of sound, and a vocoder, WavTokenizer, makes a wave of\n\
-         them. OuteTTS reads English: letters and numbers.\n\n\
+         Says the text with a speech model and writes the sound to a file.\n\
+         Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write\n\
+         codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
+         OuteTTS reads English: letters and numbers. Soprano speaks through\n\
+         the synthesizer of its mmproj file, and reads English as it is\n\
+         written: give it numbers as words.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
+}
+
+/// What speaks: a model of OuteTTS and its vocoder, or a model and the
+/// synthesizer of its mmproj file. The large parts are boxed, so that both
+/// are small.
+enum Talker {
+    OuteTts {
+        speech: Speech,
+        vocoder: Box<Vocoder>,
+    },
+    Voice(Box<Voice>),
+}
+
+impl Talker {
+    /// The talker of the model at `path`, by the options. A vocoder means
+    /// OuteTTS, an mmproj file a synthesizer. Without either, OuteTTS's
+    /// models look for a vocoder beside them and others for a synthesizer.
+    fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
+        let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
+        if args.get("vocoder").is_some() || !wants_voice {
+            let vocoder = open_vocoder(args, path)?;
+            let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
+                .map_err(|error| error.to_string())?;
+            let vocoder = Box::new(vocoder);
+            return Ok(Talker::OuteTts { speech, vocoder });
+        }
+        if args.has("speaker") || args.has("guide") {
+            return Err("--speaker and --guide are OuteTTS's, and this model is not".to_string());
+        }
+        let file = match args.get("mmproj") {
+            Some(name) => models::resolve(name)?,
+            None => encoders::find_synth(path).ok_or(
+                "this model does not speak by itself: give the mmproj file of its synthesizer \
+                 with --mmproj, or a vocoder with --vocoder for OuteTTS",
+            )?,
+        };
+        let shown = file.display();
+        let gguf = Gguf::open(&file).map_err(|error| format!("{shown}: {error}"))?;
+        let projector = Projector::from_gguf(gguf, encoders::threads(args)?)
+            .map_err(|error| format!("{shown}: {error}"))?;
+        let voice = Voice::new(Arc::clone(model), Arc::new(projector))
+            .map_err(|error| format!("{shown}: {error}"))?;
+        Ok(Talker::Voice(Box::new(voice)))
+    }
+
+    /// The seconds of speech that a code or a token makes.
+    fn seconds_per_token(&self) -> f64 {
+        match self {
+            Talker::OuteTts { vocoder, .. } => {
+                vocoder.samples_per_code() as f64 / vocoder.sample_rate() as f64
+            }
+            Talker::Voice(voice) => voice.seconds_per_token(),
+        }
+    }
+
+    /// How tokens are chosen when the options do not say.
+    fn options(&self) -> Options {
+        match self {
+            Talker::OuteTts { .. } => Options::default(),
+            Talker::Voice(voice) => voice.options(),
+        }
+    }
+
+    /// The context it takes when the options do not say. OuteTTS's prompt is
+    /// about 900 tokens, and a second of speech some 80 more. The others
+    /// take their model's.
+    fn context(&self) -> usize {
+        match self {
+            Talker::OuteTts { .. } => CONTEXT,
+            Talker::Voice(_) => 0,
+        }
+    }
+
+    /// Speaks `text` in `session`, as [`Speech::speak`] and [`Voice::speak`].
+    fn speak(
+        &mut self,
+        session: &mut Session,
+        text: &str,
+        options: &Options,
+        on_token: impl FnMut(usize) -> bool,
+    ) -> smallm::Result<Spoken> {
+        match self {
+            Talker::OuteTts { speech, vocoder } => {
+                speech.speak(session, vocoder, text, options, on_token)
+            }
+            Talker::Voice(voice) => voice.speak(session, text, options, on_token),
+        }
+    }
 }
 
 pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
@@ -100,15 +208,13 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let loaded = load_model(name, &args)?;
     let model = &loaded.model;
-    let mut vocoder = open_vocoder(&args, &models::resolve(name)?)?;
-    let speech = Speech::new(Arc::clone(model), &vocoder, speaker(&args)?)
-        .map_err(|error| error.to_string())?;
+    let mut talker = Talker::new(&args, model, &models::resolve(name)?)?;
     let config = SessionConfig {
-        n_ctx: args.number("ctx")?.unwrap_or(CONTEXT),
+        n_ctx: args.number("ctx")?.unwrap_or(talker.context()),
         ..session_config(&args)?
     };
     let mut session = Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?;
-    let options = options(&args)?;
+    let options = options(&args, talker.options())?;
     let quiet = args.has("quiet");
     if !quiet {
         eprintln!("{}", describe(model));
@@ -117,12 +223,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     term::install_interrupt_handler();
     term::begin_generation();
     let shows = !quiet && term::stderr_is_terminal();
-    let per_code = vocoder.samples_per_code() as f64 / vocoder.sample_rate() as f64;
+    let per_token = talker.seconds_per_token();
     let mut shown = Instant::now();
-    let spoken = speech.speak(&mut session, &mut vocoder, &text, &options, |codes| {
+    let spoken = talker.speak(&mut session, &text, &options, |tokens| {
         if shows && shown.elapsed().as_millis() >= 100 {
             shown = Instant::now();
-            eprint!("\rspeaking: {:.1} s", codes as f64 * per_code);
+            eprint!("\rspeaking: {:.1} s", tokens as f64 * per_token);
         }
         !term::interrupted()
     });
@@ -136,7 +242,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let raw = [".pcm", ".raw"].iter().any(|end| output.ends_with(end));
     let bytes = match raw {
         true => wav::pcm16(&spoken.samples),
-        false => wav::write(&spoken.samples, spoken.rate),
+        false => wav::write_channels(&spoken.samples, spoken.rate, spoken.channels),
     };
     if output == "-" {
         let mut stdout = std::io::stdout().lock();
@@ -208,9 +314,9 @@ pub fn speaker(args: &Args) -> Result<Option<Speaker>, String> {
     Ok(Some(speaker))
 }
 
-/// How to write the speech, from the options.
-fn options(args: &Args) -> Result<Options, String> {
-    let mut options = Options::default();
+/// How to write the speech: the options, over `defaults`.
+fn options(args: &Args, defaults: Options) -> Result<Options, String> {
+    let mut options = defaults;
     let sampler = &mut options.sampler;
     sampler.temperature = args.number("temp")?.unwrap_or(sampler.temperature);
     sampler.top_k = args.number("top-k")?.unwrap_or(sampler.top_k);

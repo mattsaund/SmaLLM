@@ -18,10 +18,10 @@
 //! `norm` is a group norm, over all rows and the channels of a group. `conv7`
 //! mixes the channels of seven rows, and `around7` each channel on its own.
 
-use std::f64::consts::PI;
 use std::path::Path;
 
-use crate::audio::fft::{Complex, RealFft};
+use crate::audio::fft::Complex;
+use crate::audio::istft::{Istft, Padding};
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
 use crate::kernels;
@@ -295,10 +295,8 @@ impl Vocoder {
 
 /// What the last part of WavTokenizer makes of its frames. A frame holds the
 /// logs of the magnitudes of a spectrum's `n / 2 + 1` bins and then their
-/// phases. The inverse transform of each spectrum is weighed by a Hann
-/// window, the windows overlap by three quarters, and their sum is divided
-/// by that of the squared windows. What is cut from both ends leaves `n / 4`
-/// samples for each frame.
+/// phases. Their inverse short-time transform has frames a quarter of `n`
+/// apart, and Vocos's padding "same" leaves `n / 4` samples for each.
 ///
 /// The inverse transform is llama.cpp's, so that the waves agree with those
 /// of its `tts` tool: it counts the first and the last bin twice as much as
@@ -308,48 +306,27 @@ impl Vocoder {
 fn wave_of(frames: &[f32], width: usize) -> Vec<f32> {
     let bins = width / 2;
     let n = 2 * (bins - 1);
-    let (hop, count) = (n / 4, frames.len() / width);
-    let pad = (n - hop) / 2;
-    let fft = RealFft::new(n);
-    // A periodic Hann window, computed as llama.cpp does.
-    let window: Vec<f32> = (0..n)
-        .map(|i| {
-            let angle = (2.0 * PI * i as f64 / n as f64) as f32;
-            (0.5 * (1.0 - angle.cos() as f64)) as f32
-        })
-        .collect();
-    let scale = n as f32 / (n + 2) as f32;
-    let mut sum = vec![0.0; (count - 1) * hop + n];
-    let mut envelope = vec![0.0; sum.len()];
-    let mut spectrum = vec![Complex::default(); bins];
-    let mut signal = vec![0.0; n];
-    for (index, frame) in frames.chunks_exact(width).enumerate() {
+    let istft = Istft::new(n, n / 4);
+    let mut spectra = Vec::with_capacity(frames.len() / 2);
+    for frame in frames.chunks_exact(width) {
         let (logs, phases) = frame.split_at(bins);
-        for (bin, (log, phase)) in spectrum.iter_mut().zip(logs.iter().zip(phases)) {
+        let first = spectra.len();
+        for (log, phase) in logs.iter().zip(phases) {
             // At most 100, as in WavTokenizer. A NaN stays one.
             let magnitude = log.exp();
             let magnitude = if magnitude > 100.0 { 100.0 } else { magnitude };
-            *bin = Complex::new(magnitude * phase.cos(), magnitude * phase.sin());
+            spectra.push(Complex::new(
+                magnitude * phase.cos(),
+                magnitude * phase.sin(),
+            ));
         }
-        spectrum[0].re *= 2.0;
-        spectrum[bins - 1].re *= 2.0;
-        fft.inverse(&spectrum, &mut signal);
-        let at = index * hop;
-        for ((value, w), (out, envelope)) in signal
-            .iter()
-            .zip(&window)
-            .zip(sum[at..at + n].iter_mut().zip(&mut envelope[at..at + n]))
-        {
-            *out += value * scale * w;
-            *envelope += w * w;
-        }
+        spectra[first].re *= 2.0;
+        spectra[first + bins - 1].re *= 2.0;
     }
-    let kept = pad..sum.len() - pad;
-    sum[kept.clone()]
-        .iter()
-        .zip(&envelope[kept])
-        .map(|(value, envelope)| value / envelope)
-        .collect()
+    let scale = n as f32 / (n + 2) as f32;
+    let mut wave = istft.wave(&spectra, Padding::Same);
+    wave.iter_mut().for_each(|value| *value *= scale);
+    wave
 }
 
 /// `x += other`.
