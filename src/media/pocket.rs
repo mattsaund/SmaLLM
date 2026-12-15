@@ -751,6 +751,99 @@ mod tests {
         std::fs::write(path, bytes).unwrap_or_else(|error| panic!("{path}: {error}"));
     }
 
+    /// Speaks a text as llama.cpp's loop does (`pockettts_gen_audio_pipeline`),
+    /// with the text model `rest[0]`, the voice of the WAV file `voice`,
+    /// the temperature `rest[1]` and the text after it, and writes the wave
+    /// to `output` as a WAV file at 24 kHz (the samples it returns are only
+    /// counted). The noise is from the test's generator, not llama.cpp's.
+    fn speak(projector: &Projector, voice_path: &str, rest: &[&str]) -> Vec<f32> {
+        use crate::model::{Input, Model, Session, SessionConfig};
+        use std::sync::Arc;
+        let [model_path, temperature, words @ ..] = rest else {
+            panic!("speak: model temperature text...");
+        };
+        let temperature: f32 = temperature.parse().unwrap();
+        let synth = PocketTts::bind(projector).unwrap();
+        let voice = PocketVoice::bind(projector).unwrap();
+        let model = Arc::new(Model::load(model_path).unwrap());
+        let mut session = Session::new(Arc::clone(&model), SessionConfig::default()).unwrap();
+        let tokenizer = model.tokenizer();
+        let audio_bos = tokenizer.find(b"<|audio_bos|>").expect("<|audio_bos|>");
+        let before_voice = tokenizer.find(b"<|bos_before_voice|>");
+        // The text as the model's code prepares it: no line breaks or
+        // semicolons, a capital first and a full stop last.
+        let mut text: String = words.join(" ").replace(['\n', '\r'], " ").replace(';', ",");
+        text = text.trim().to_string();
+        if let Some(first) = text.chars().next().filter(char::is_ascii_lowercase) {
+            text.replace_range(..1, &first.to_ascii_uppercase().to_string());
+        }
+        if text.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+            text.push('.');
+        }
+        let ids = tokenizer.encode(&text, false, false);
+        eprintln!("{} tokens of {text:?}", ids.len());
+        let sound = crate::audio::wav::read(&std::fs::read(voice_path).unwrap()).unwrap();
+        let samples = sound.at_rate(24_000).samples;
+        let rows = voice.rows(projector, &samples);
+        let width = synth.hidden_width();
+        let mut hidden = vec![0.0f32; width];
+        if let Some(token) = before_voice {
+            session
+                .eval_hidden(Input::Tokens(&[token]), |_, _| {})
+                .unwrap();
+        }
+        session
+            .eval_hidden(Input::Embeddings(&rows), |_, _| {})
+            .unwrap();
+        let mut prompt = ids.clone();
+        prompt.push(audio_bos);
+        let last = prompt.len() - 1;
+        session
+            .eval_hidden(Input::Tokens(&prompt), |at, row| {
+                if at == last {
+                    hidden.copy_from_slice(row);
+                }
+            })
+            .unwrap();
+        // The budget and the frames after the end, as the model's code
+        // guesses them from the tokens.
+        let budget = ((ids.len() as f64 / 3.0 + 2.0) * 12.5).ceil() as usize;
+        let after = if ids.len() <= 6 { 5 } else { 3 };
+        let mut rng = crate::testing::Rng(77);
+        let mut latents = Vec::new();
+        let mut end = None;
+        for step in 0.. {
+            // Normal noise by Box and Muller, of deviation the root of the
+            // temperature.
+            let noise: Vec<f32> = (0..synth.latent_width())
+                .map(|_| {
+                    let (u, v) = (rng.range(1e-7, 1.0), rng.range(0.0, 1.0));
+                    let normal = (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos();
+                    normal * temperature.sqrt()
+                })
+                .collect();
+            let made = synth.step(projector, &hidden, &noise, STEPS).unwrap();
+            if made.end && end.is_none() {
+                end = Some(step);
+            }
+            if end.is_some_and(|end| step >= end + after) || step >= budget {
+                eprintln!("{step} frames, the end at {end:?}, a budget of {budget}");
+                break;
+            }
+            latents.extend_from_slice(&made.latent);
+            session
+                .eval_hidden(Input::Embeddings(&made.row), |_, row| {
+                    hidden.copy_from_slice(row)
+                })
+                .unwrap();
+        }
+        let wave = synth.wave(projector, &mut synth.start(), &latents).unwrap();
+        let path = std::env::var("SMALLM_SPEECH").unwrap_or_else(|_| "speech.wav".into());
+        std::fs::write(&path, crate::audio::wav::write(&wave, 24_000)).unwrap();
+        eprintln!("{:.2} s of speech in {path}", wave.len() as f64 / 24_000.0);
+        latents
+    }
+
     /// Runs the synthesizer or the encoder of voices of a real file on the
     /// inputs that the reference harness was given, and writes what they
     /// make in the harness's layout, to compare by hand:
@@ -807,6 +900,7 @@ mod tests {
                 let voice = PocketVoice::bind(&projector).unwrap();
                 voice.rows(&projector, &floats(input))
             }
+            "speak" => speak(&projector, input, rest),
             other => panic!("no mode {other}"),
         };
         eprintln!(
