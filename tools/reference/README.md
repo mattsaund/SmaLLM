@@ -366,14 +366,23 @@ of the voice that `speak` speaks in, for a model that clones one, such as
 Pocket TTS. Give it at the model's rate: llama.cpp resamples others its own
 way, and the voices would differ.
 
+LFM3's loop reads a prompt that `llama-tts` renders with the model's "tts"
+chat template. A C program cannot run the template, so `speak` writes it as
+the template does in its own language and voice, English and female, and
+prints its ids. LFM3's synthesizer draws the order of each frame's
+codebooks from the seed, even when it takes the most likely codes.
+
 `listen` runs a model that listens as it speaks, Moshi's Hibiki, on raw
 32-bit samples at 24 kHz, a frame at a time as llama-server's realtime API
 runs it, each text token and code the most likely one. It prints the text
 tokens and writes the samples.
 
-`tests/compare.rs` holds SmaLLM to these. Given the same states, it compares
-the waves of the synthesizers alone. Given the text, it compares the tokens
-and then the waves of the whole loop, and for Pocket TTS, which writes no
-tokens, the number of frames. `SMALLM_COMPARE_VOICE` gives it the voice that
+`tests/compare.rs` holds SmaLLM to all of these. Given the same states, it
+compares the waves of the synthesizers alone, and LFM3's codes drawn from
+them as well. Given codes, it compares a codec alone, and given a state, one
+`GEN_CODE` step. Given the text, it compares the tokens and then the waves
+of the whole loop. LFM3 and Pocket TTS write no tokens: there it compares
+LFM3's prompt's length and its frames by their sound, and Pocket TTS's
+number of frames. `SMALLM_COMPARE_VOICE` gives it the voice that
 `REF_SPEAKER` gave `gen`. Given a recording, it compares what Moshi says to
 it: the text tokens, and the waves.

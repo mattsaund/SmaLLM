@@ -18,21 +18,27 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.     |
 //! | `mimi.rs`    | Kyutai's Mimi codec, both ways, as a stream.            |
 //! | `pocket.rs`  | Pocket TTS's flow and Mimi, and its encoder of voices.  |
 //! | `moshi.rs`   | Moshi's ear and voice: Mimi's codes, the depformer.     |
 
+mod lfm3codec;
+mod lfm3speech;
 mod mimi;
 mod moshi;
 mod pocket;
 mod random;
 mod soprano;
 
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
 pub(crate) use mimi::SAMPLE_RATE as MIMI_RATE;
 pub use moshi::{Moshi, MoshiEar, MoshiEarState, MoshiFrame, MoshiState};
 pub(crate) use pocket::PocketVoice;
 pub use pocket::{PocketState, PocketStep, PocketTts};
-pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
 use super::Projector;
@@ -69,10 +75,18 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
 /// bound in.
-/// Each is boxed, so that the enum is small whatever a family keeps.
+///
+/// Each variant keeps its synthesizer in a box, which keeps the enum small.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
     Soprano(Box<Vocos>),
+    /// LFM3's depth decoder, which picks the codes of each frame from a
+    /// hidden state of the language model, and its codec, which makes them
+    /// sound.
+    Lfm3 {
+        depth: Box<DepthDecoder>,
+        codec: Box<Codec>,
+    },
     /// Pocket TTS's flow, which makes a latent of each hidden state, and
     /// Mimi's decoder, which makes a wave of latents.
     PocketTts(Box<PocketTts>),
@@ -94,6 +108,19 @@ impl Synth {
         let kind = settings.projector.as_str();
         match kind {
             "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "lfm3a_gen" => {
+                let (depth, codec) = (DepthDecoder::bind(projector)?, Codec::bind(projector)?);
+                // The codec decodes every code but the end of the speech.
+                if depth.codebooks() != codec.codebooks() || depth.vocab() != codec.codes() + 1 {
+                    return Err(Error::format(
+                        "LFM3's depth decoder and codec have different codebooks",
+                    ));
+                }
+                Ok(Synth::Lfm3 {
+                    depth: Box::new(depth),
+                    codec: Box::new(codec),
+                })
+            }
             "pockettts_gen" => Ok(Synth::PocketTts(Box::new(PocketTts::bind(projector)?))),
             "moshi_gen" => Ok(Synth::Moshi(Box::new(Moshi::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
@@ -109,6 +136,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Lfm3 { .. } => "lfm3a_gen",
             Synth::PocketTts(_) => "pockettts_gen",
             Synth::Moshi(_) => "moshi_gen",
         }

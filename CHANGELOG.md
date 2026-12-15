@@ -20,6 +20,22 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   encoders, `smallm info` names their synthesizers, and the others that
   llama.cpp has have what they share: its random numbers to the bit, WAV
   files of two channels, the inverse STFT, and `tools/reference/gen.c`.
+- **LFM3 speaks.** LFM3-Omni's synthesizer is in its mmproj file. After
+  each step of the language model, a depth decoder of three LFM3 layers
+  picks the codes of a frame of speech, its twelve codebooks revealed four
+  at a time in a random order, and the model reads the frame back as a row.
+  A liquid codec makes each frame 80 ms of sound at 24 kHz, a frame at a
+  time: short convolutions and attention to the rows before each, then an
+  inverse STFT. The prompt is the model's "tts" chat template, and the
+  order of the codebooks comes from `std::shuffle`, ported from libstdc++,
+  so that a seed draws llama.cpp's orders. From llama.cpp's states, every
+  code of a sentence is llama.cpp's and the waves agree to 117 dB. Rows
+  stay floats against the Q8_0 weights, through a multiply for a few rows
+  about as fast as llama.cpp's 8-bit rows. A paragraph of 14 seconds is said
+  in 6.4 seconds on four cores of an i7-14700K, where llama.cpp takes 13.4,
+  and comes back through GLM-ASR as written, but for a word that sounds the
+  same. Where llama.cpp's draws depart from LFM3-Omni's own code, for a
+  code of no weight and a penalty below one, the engine follows the model.
 - **Pocket TTS speaks, in the voice of a recording.** Its transformer reads
   a voice, the text and a row that starts the speech, and each hidden state
   goes through its flow, which makes a latent of 32 floats from noise, and a

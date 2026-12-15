@@ -904,6 +904,28 @@ waves of the two engines agree to 110 dB when llama.cpp computes in floats.
 The decoder turns the smallest differences of the states into differences of
 phase, so the two engines' whole waves agree less than their spectra do.
 
+LFM3-Omni speaks in frames of 80 ms, each twelve codes of a liquid codec.
+After its "tts" prompt, every step of the language model is a frame. A depth
+decoder (`media/synth/lfm3speech.rs`) maps the hidden state to a row for each
+codebook, adds the embedding of each code that is known and a mask where it
+is not, and runs three LFM3 layers in which every row sees every other. Each
+row's codebook scores its codes, and four codebooks are drawn at a time, in
+an order that `std::shuffle` draws from the seed (MaskGIT). The sum of the
+frame's codes in another table is what the language model reads next, a row
+in the place of a token. The codec (`media/synth/lfm3codec.rs`) turns each
+code into four numbers of a finite scalar quantizer, maps a frame to six
+rows, and runs eight LFM3 layers of short convolutions and attention to the
+30 rows up to each, both causal, so that it decodes a frame at a time with
+what it keeps of the frames before. Each row ends as a spectrum of 641 bins,
+and the inverse transform makes it 320 samples at 24 kHz.
+
+These models run a few rows at a time, 12 in the depth decoder and 6 a frame
+in the codec, against weights in Q8_0. Their multiply turns each row of the
+weights into floats once and takes its dot products with every row there,
+since the packed matrix multiply of the encoders costs more than the
+products when there are so few rows. The rows stay floats, as the encoders'
+do.
+
 Pocket TTS writes no tokens. Its transformer reads a voice, the text and
 `<|audio_bos|>`, and each hidden state after the model's last norm goes
 through a flow: a network of six blocks, each a layer norm shifted and scaled

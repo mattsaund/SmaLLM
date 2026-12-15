@@ -32,8 +32,11 @@
 // INPUT is a file of raw f32 rows when its name ends in .f32, and of codes,
 // numbers with spaces between, otherwise. CODES is such a file of codes, for
 // a GEN_CODE step that takes those known so far. TEXTFILE holds the text to
-// speak. tests/compare.rs holds SmaLLM to what these write. Build it as
-// media.c is built (README.md).
+// speak. LFM3's loop takes a prompt, which llama-tts renders with the "tts"
+// chat template of the model. A C program cannot run the template, so speak
+// writes LFM3's prompt as the template does in its own language and voice,
+// English and female. tests/compare.rs holds SmaLLM to what these write.
+// Build it as media.c is built (README.md).
 //
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
@@ -311,6 +314,29 @@ int main(int argc, char ** argv) {
         free(ids);
     }
 
+    // LFM3's prompt: what its "tts" template makes of the text.
+    if (about.type == MTMD_GEN_AUDIO_TYPE_LFM3A) {
+        char bos[64];
+        int n = llama_token_to_piece(vocab, llama_vocab_bos(vocab), bos, sizeof(bos) - 1, 0, true);
+        bos[n > 0 ? n : 0] = 0;
+        const char * head = "<|im_start|>system\nPerform TTS in American English using a female voice."
+                            "<|im_end|>\n<|im_start|>user\n";
+        const char * tail = "<|im_end|>\n<|im_start|>assistant\n<think></think><|audio_start|>";
+        size_t size = strlen(bos) + strlen(head) + length + strlen(tail) + 1;
+        char * prompt = malloc(size);
+        snprintf(prompt, size, "%s%s%s%s", bos, head, text, tail);
+        free(text);
+        text = prompt;
+        length = strlen(text);
+        // The prompt's ids, as the loop reads them, with control tokens.
+        int count = -llama_tokenize(vocab, text, (int32_t) length, NULL, 0, false, true);
+        llama_token * ids = malloc((size_t) (count > 0 ? count : 1) * sizeof(llama_token));
+        count = llama_tokenize(vocab, text, (int32_t) length, ids, count, false, true);
+        printf("prompt");
+        for (int i = 0; i < count; i++) printf(" %d", ids[i]);
+        printf("\n");
+        free(ids);
+    }
     mtmd_helper_gen_audio * gen = mtmd_helper_gen_audio_init(lctx, ctx);
     if (!gen) { fprintf(stderr, "the context cannot run this synthesizer\n"); return 1; }
     struct mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
