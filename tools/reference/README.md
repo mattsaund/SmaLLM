@@ -16,7 +16,7 @@ side of that comparison.
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
-| `standard.patch` | Five of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, DeepSeek-OCR's positions, GELU and padding, and HunyuanOCR's resize and GELUs. |
+| `standard.patch` | Six of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, DeepSeek-OCR's positions, GELU and padding, HunyuanOCR's resize and GELUs, and Phi-4-reasoning-vision's GELU. Also the tanh GELU in single precision. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -202,7 +202,7 @@ second writes the wave of the codes in a file, without the quiet start.
 
 ## Where llama.cpp departs from the models
 
-`standard.patch` changes five of llama.cpp's encoders where they differ
+`standard.patch` changes six of llama.cpp's encoders where they differ
 from how the models were trained, and SmaLLM's encoders of those models are
 compared with a build that has it. In the LLaVA graph, CLIP's class row goes
 first, at the first position, as CLIP has it. llama.cpp puts it after the
@@ -234,7 +234,13 @@ changes.
 
 HunyuanOCR follows Tencent's code: its images are resized with Pillow's
 bicubic filter, its default, though the processor's settings name Lanczos,
-and its two GELUs are exact.
+and its two GELUs are exact. Phi-4-reasoning-vision's projector has the
+exact GELU of Microsoft's code, where llama.cpp has the tanh form.
+
+The patch also makes ggml's CPU backend compute the tanh GELU in single
+precision, where it reads it from a table of half floats. That moves no row
+by much, but SmaLLM computes it in single precision, so the comparisons of
+encoders with that GELU come closer to the same arithmetic.
 
 Build it beside the release's libraries and point the harness at it:
 

@@ -93,6 +93,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Ling 3 VL's: Qwen3-VL's without the deepstack, a norm of each patch before the merger.
 - [x] Youtu-VL's: SigLIP 2's blocks in Qwen2.5-VL's windows, the whole image in the blocks its file lists, sized
       and resized as Tencent's processor does it.
+- [x] Phi-4-reasoning-vision's: SigLIP 2 at the image's own size, sized as Microsoft's processor does it, an exact
+      GELU in the projector. Rows only: its model of 15B is too large to keep for a golden test.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in

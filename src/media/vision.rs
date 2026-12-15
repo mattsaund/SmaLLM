@@ -44,6 +44,7 @@ use super::minicpmv::MiniCpmV;
 use super::mobilenet::MobileNet;
 use super::nemotron::NemotronVision;
 use super::paddle::PaddleVision;
+use super::phi4::Phi4;
 use super::pixtral::Pixtral;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
@@ -78,6 +79,7 @@ pub(crate) enum Vision {
     DeepseekOcr(Box<DeepseekOcr>),
     Hunyuan(Box<HunyuanOcr>),
     MageVl(Box<MageVl>),
+    Phi4(Box<Phi4>),
 }
 
 impl Vision {
@@ -116,6 +118,7 @@ impl Vision {
             }
             "hunyuanvl" => Ok(Vision::Hunyuan(Box::new(HunyuanOcr::bind(projector)?))),
             "magevl" => Ok(Vision::MageVl(Box::new(MageVl::bind(projector)?))),
+            "phi4" => Ok(Vision::Phi4(Box::new(Phi4::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -148,6 +151,7 @@ impl Vision {
             Vision::DeepseekOcr(deepseek) => deepseek.width(),
             Vision::Hunyuan(hunyuan) => hunyuan.width(),
             Vision::MageVl(mage) => mage.width(),
+            Vision::Phi4(phi4) => phi4.width(),
         }
     }
 
@@ -189,6 +193,7 @@ impl Vision {
                 pieces.push(Piece::Media(hunyuan.encode(projector, image)?))
             }
             Vision::MageVl(mage) => pieces.push(Piece::Media(mage.encode(projector, image)?)),
+            Vision::Phi4(phi4) => pieces.push(Piece::Media(phi4.encode(projector, image)?)),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));

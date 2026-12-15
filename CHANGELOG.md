@@ -14,6 +14,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and 6.5 seconds where llama.cpp takes 2.7 and 8.9 with its 8-bit rows and
   3.1 and 11.5 in floats, and Youtu-VL 4B reads the text of an image as
   llama.cpp does.
+- **Phi-4-reasoning-vision sees.** Its encoder is SigLIP 2 at the image's
+  own size, read at its second to last block, with the learned positions
+  resized to the image and each patch mapped by a GELU network to the
+  model's width. The image is sized as Microsoft's processor sizes it,
+  keeping between 256 and 3,600 patches and no more than it had, and resized
+  with Pillow's bilinear filter. llama.cpp sizes it as Qwen's processor does,
+  without smoothing, and its projector's GELU is the tanh form where
+  Microsoft's is exact. Its rows match a computation in double precision to
+  1.000000, where llama.cpp's, in floats, leave one row of a photo at 0.98,
+  and come in 2.7 and 10.3 seconds where llama.cpp takes 3.4 and 11.6.
 
 ## 0.8.0 - 2026-12-14
 
