@@ -31,6 +31,7 @@ use std::sync::Arc;
 use super::deepseekocr::DeepseekOcr;
 use super::gemm;
 use super::gemma4::Gemma4;
+use super::glimmer::Glimmer;
 use super::granite4v::Granite4Vision;
 use super::hunyuan::HunyuanOcr;
 use super::inkling::Inkling;
@@ -82,6 +83,7 @@ pub(crate) enum Vision {
     MageVl(Box<MageVl>),
     Phi4(Box<Phi4>),
     Inkling(Box<Inkling>),
+    Glimmer(Box<Glimmer>),
 }
 
 impl Vision {
@@ -122,6 +124,7 @@ impl Vision {
             "magevl" => Ok(Vision::MageVl(Box::new(MageVl::bind(projector)?))),
             "phi4" => Ok(Vision::Phi4(Box::new(Phi4::bind(projector)?))),
             "inkling2v" => Ok(Vision::Inkling(Box::new(Inkling::bind(projector)?))),
+            "muse-glimmer" => Ok(Vision::Glimmer(Box::new(Glimmer::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -156,6 +159,7 @@ impl Vision {
             Vision::MageVl(mage) => mage.width(),
             Vision::Phi4(phi4) => phi4.width(),
             Vision::Inkling(inkling) => inkling.width(),
+            Vision::Glimmer(glimmer) => glimmer.width(),
         }
     }
 
@@ -200,6 +204,9 @@ impl Vision {
             Vision::Phi4(phi4) => pieces.push(Piece::Media(phi4.encode(projector, image)?)),
             Vision::Inkling(inkling) => {
                 pieces.push(Piece::Media(inkling.encode(projector, image)?))
+            }
+            Vision::Glimmer(glimmer) => {
+                pieces.push(Piece::Media(glimmer.encode(projector, image)?))
             }
         }
         if !end.is_empty() {

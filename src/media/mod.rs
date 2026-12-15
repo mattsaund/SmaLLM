@@ -30,6 +30,7 @@
 //! | `magevl.rs`    | Mage-VL's ViT, whose pairs turn by two angles.       |
 //! | `phi4.rs`      | Phi-4-reasoning-vision's SigLIP 2 at its own size.   |
 //! | `inkling.rs`   | Inkling 2's ViT with a class row and a 2D rope.      |
+//! | `glimmer.rs`   | Muse Glimmer's ViT, in windows of 32 by 32 patches.  |
 //! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
@@ -51,6 +52,7 @@ mod deepseekocr;
 mod gemm;
 mod gemma4;
 mod gemma4a;
+mod glimmer;
 mod granite;
 mod granite4v;
 mod hunyuan;

@@ -231,6 +231,7 @@ SmaLLM/
 │   │   ├── magevl.rs        Mage-VL's ViT, whose pairs turn by two angles
 │   │   ├── phi4.rs          Phi-4-reasoning-vision's SigLIP 2 at the image's own size
 │   │   ├── inkling.rs       Inkling 2's ViT with a class row and a 2D rope
+│   │   ├── glimmer.rs       Muse Glimmer's ViT, in windows of 32 by 32 patches
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
 │   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── nemotron.rs      Nemotron's, a ViT with registers

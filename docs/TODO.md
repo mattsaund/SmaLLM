@@ -97,6 +97,8 @@ The leads in speed, memory and size have to hold. These come first:
       GELU in the projector. Rows only: its model of 15B is too large to keep for a golden test.
 - [x] Inkling 2's: a ViT with a class row, resized positions, layer scales and a 2D rope, padded to whole squares
       and merged in them. Rows only: its model, 17.6 GB, is too large to keep for a golden test.
+- [x] Muse Glimmer's: fifty blocks with a 2D rope in windows of 32 by 32 patches, a channel-first pixel shuffle and
+      a three-map adapter. Rows only, against llama.cpp and a computation in double precision.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
 - [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in

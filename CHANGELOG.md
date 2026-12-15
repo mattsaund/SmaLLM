@@ -31,6 +31,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   network. Its rows agree with llama.cpp's to 0.99999, in 1.0 and 3.8
   seconds where llama.cpp takes 1.5 and 5.2 with its 8-bit rows and 2.0 and
   6.1 in floats.
+- **Muse Glimmer sees.** Its encoder is a ViT of fifty blocks with a 2D rope,
+  attending within windows of 32 by 32 patches but in every fourth block and
+  the last, over the image stretched to the grid of squares nearest its shape.
+  Its learned positions are resized with their height and width swapped, as
+  Muse's trainer resizes them, and each square's patches are shuffled into one
+  row, each channel's values together, before three maps with exact GELUs.
+  Its rows match a computation in double precision to 1.000000, where
+  llama.cpp's, in floats, leave rows of the test image of tiles at 0.98, and
+  come in 12.3 and 35.4 seconds where llama.cpp takes 12.3 and 53.2 with its
+  8-bit rows and 19.0 and 62.9 in floats.
 
 ## 0.8.0 - 2026-12-14
 
