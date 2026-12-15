@@ -12,11 +12,14 @@
 //! | `codec.rs`     | The decoder of codes that Qwen3-TTS, Fish S2 and Drama 3 share. |
 //! | `predictor.rs` | The small transformer that picks the rest of a frame's codes. |
 //! | `qwen3tts.rs`  | Qwen3-TTS: its code predictor and decoder.             |
+//! | `ecapa.rs`     | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.        |
 
 pub mod codec;
+pub mod ecapa;
 pub mod predictor;
 pub mod qwen3tts;
 
 pub use codec::{Codec, CodecState, Family};
+pub use ecapa::Ecapa;
 pub use predictor::Sampling;
 pub use qwen3tts::{Frame, Qwen3Tts};
