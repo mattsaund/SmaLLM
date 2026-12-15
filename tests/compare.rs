@@ -722,6 +722,7 @@ fn synth_waves_match_the_reference() {
     let start = std::time::Instant::now();
     let wave = match &synth {
         Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::Chatterbox(_) => panic!("Chatterbox's waves are compared by hand for now"),
     };
     let took = start.elapsed();
     if let [out] = out {
@@ -738,6 +739,132 @@ fn synth_waves_match_the_reference() {
         synth.rate(),
         took.as_secs_f64(),
         projector.pool().threads(),
+    );
+    assert!(agreement > 30.0, "the waves differ");
+}
+
+/// Compares Chatterbox's synthesizer with llama.cpp's, a stage at a time,
+/// from what `tools/reference/gen.c` writes of one `GEN_WAV` step in the
+/// file's default voice, with the tensors it dumps:
+///
+/// ```sh
+/// REF_DUMP=dump REF_DUMP_NAMES=flow_mu,out_mel \
+///     gen wav model.gguf mmproj-f32.gguf codes.txt wave.f32
+/// SMALLM_COMPARE_CHATTERBOX="mmproj.gguf codes.txt dump wave.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `codes.txt` holds speech tokens, as Chatterbox's talker writes them and
+/// its loop gives them, three of silence at the end. llama.cpp computes in
+/// floats from a copy of the mmproj file in floats (`to_f32.py`), with
+/// `standard.patch`, whose convolutions keep their inputs in floats.
+/// `REF_SEED` must be the seed `gen` had (42 by default).
+///
+/// It compares the vocoder alone, from llama.cpp's mel frames and the
+/// noise after the flow's, then the encoder's `mu`, the flow's mel frames
+/// from it, and the whole wave, and prints how far apart each is.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn chatterbox_matches_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::{Mt19937, Normal, Synth};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_CHATTERBOX") else {
+        eprintln!("set SMALLM_COMPARE_CHATTERBOX to \"mmproj codes dump wave\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, codes, dump, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_CHATTERBOX needs four paths: mmproj, codes, dump, wave");
+    };
+    let seed = std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"));
+    // On SMALLM_THREADS threads, or one per core.
+    let threads = std::env::var("SMALLM_THREADS").map_or(0, |n| n.parse().expect("a number"));
+    let file = smallm::gguf::Gguf::open(projector).expect("the mmproj file opens");
+    let projector = Projector::from_gguf(file, threads).expect("the mmproj file loads");
+    let Synth::Chatterbox(synth) = Synth::bind(&projector).expect("the synthesizer binds") else {
+        panic!("not Chatterbox's synthesizer");
+    };
+    let codes = numbers(codes);
+    let voice = &synth.voices()[0];
+    let reference = floats(reference);
+    let theirs_mu = floats(&format!("{dump}/flow_mu.f32"));
+    let theirs_mel = floats(&format!("{dump}/out_mel.f32"));
+    let relative = |ours: &[f32], theirs: &[f32]| {
+        let scale = theirs
+            .iter()
+            .fold(1e-9f64, |m, v| m.max(f64::from(*v).abs()));
+        let error = ours.iter().zip(theirs).fold(0.0f64, |m, (a, b)| {
+            m.max((f64::from(*a) - f64::from(*b)).abs())
+        });
+        error / scale
+    };
+    // The generator as the vocoder finds it: after the flow's noise.
+    let after_flow = || {
+        let mut rng = Mt19937::new(seed);
+        let mut normal = Normal::new(0.0, 1.0);
+        (0..theirs_mu.len()).for_each(|_| {
+            normal.sample(&mut rng);
+        });
+        rng
+    };
+    let start = std::time::Instant::now();
+    let wave = synth.vocode(&projector, &theirs_mel, &mut after_flow());
+    println!(
+        "vocoder: {} samples in {:.3} s, {} in llama.cpp's: the waves agree to {:.1} dB",
+        wave.len(),
+        start.elapsed().as_secs_f64(),
+        reference.len(),
+        decibels(&wave, &reference)
+    );
+    let start = std::time::Instant::now();
+    let tokens: Vec<u32> = voice
+        .reference
+        .tokens
+        .iter()
+        .chain(&codes)
+        .copied()
+        .collect();
+    let mu = synth.encode(&projector, &tokens);
+    println!(
+        "encoder: {} rows of mu in {:.3} s, {:.2e} of the largest apart, cosine {:.8}",
+        mu.len() / 80,
+        start.elapsed().as_secs_f64(),
+        relative(&mu, &theirs_mu),
+        cosine(&mu, &theirs_mu)
+    );
+    let start = std::time::Instant::now();
+    let mel = synth
+        .mel(
+            &projector,
+            &codes,
+            &voice.reference,
+            &mut Mt19937::new(seed),
+        )
+        .expect("mel frames");
+    println!(
+        "flow: {} mel frames in {:.3} s, {:.2e} of the largest apart, cosine {:.8}",
+        mel.len() / 80,
+        start.elapsed().as_secs_f64(),
+        relative(&mel, &theirs_mel),
+        cosine(&mel, &theirs_mel)
+    );
+    let start = std::time::Instant::now();
+    let whole = synth
+        .wave(
+            &projector,
+            &codes,
+            &voice.reference,
+            &mut Mt19937::new(seed),
+        )
+        .expect("a wave");
+    let agreement = decibels(&whole, &reference);
+    println!(
+        "all: {:.2} s of speech in {:.3} s on {} threads, the waves agree to {agreement:.1} dB, \
+         their spectra to {:.1} dB",
+        whole.len() as f64 / f64::from(synth.rate()),
+        start.elapsed().as_secs_f64(),
+        projector.pool().threads(),
+        spectral_decibels(&whole, &reference),
     );
     assert!(agreement > 30.0, "the waves differ");
 }

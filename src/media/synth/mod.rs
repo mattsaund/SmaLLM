@@ -14,14 +14,23 @@
 //! that run a language model and its synthesizer together are in
 //! [`speech`](crate::speech), since they sample tokens.
 //!
-//! | File         | Role                                                   |
-//! |--------------|--------------------------------------------------------|
-//! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
-//! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | File            | Role                                                   |
+//! |-----------------|--------------------------------------------------------|
+//! | `random.rs`     | llama.cpp's noise: `std::mt19937` and its distributions. |
+//! | `soprano.rs`    | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `conv.rs`       | Convolutions over time, and transposed ones.            |
+//! | `chatterbox.rs` | Chatterbox's S3Gen: speech tokens to mel frames, and a wave. |
+//! | `cfm.rs`        | Its flow: noise to mel frames, by flow matching.         |
+//! | `hift.rs`       | Its vocoder, HiFT: mel frames to a wave.                |
 
+mod cfm;
+mod chatterbox;
+mod conv;
+mod hift;
 mod random;
 mod soprano;
 
+pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
@@ -58,10 +67,15 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// A synthesizer, bound to the weights of its file: one variant for each
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
-/// bound in.
+/// bound in. There is one a voice, so a small one stays inline next to a
+/// boxed large one.
+#[allow(clippy::large_enum_variant)]
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
     Soprano(Vocos),
+    /// Chatterbox's S3Gen, which makes a wave of speech tokens in the voice
+    /// of a reference. Boxed, as it is large.
+    Chatterbox(Box<Chatterbox>),
 }
 
 impl Synth {
@@ -77,6 +91,7 @@ impl Synth {
         let kind = settings.projector.as_str();
         match kind {
             "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "chatterbox" => Ok(Synth::Chatterbox(Box::new(Chatterbox::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -90,6 +105,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Chatterbox(_) => "chatterbox",
         }
     }
 

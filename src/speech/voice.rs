@@ -42,6 +42,11 @@ impl Voice {
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
+            Synth::Chatterbox(_) => {
+                return Err(Error::unsupported(
+                    "Chatterbox's loop, which is not here yet",
+                ));
+            }
         };
         Ok(Voice {
             model,

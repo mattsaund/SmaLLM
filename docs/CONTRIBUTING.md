@@ -268,7 +268,11 @@ SmaLLM/
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
-│   │       └── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── conv.rs      convolutions over time, and transposed ones
+│   │       ├── chatterbox.rs  Chatterbox's S3Gen: speech tokens to mel frames, and a wave
+│   │       ├── cfm.rs       its flow: noise to mel frames, by flow matching
+│   │       └── hift.rs      its vocoder, HiFT: mel frames to a wave with a source of sines
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
