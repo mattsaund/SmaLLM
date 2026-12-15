@@ -28,11 +28,13 @@
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
 //! for each family. Soprano's is in `soprano.rs`.
 
+mod prompt;
 mod soprano;
 mod speaker;
 mod text;
 mod voice;
 
+pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
 pub use voice::Voice;
 
