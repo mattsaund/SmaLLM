@@ -28,7 +28,7 @@ mod soprano;
 
 pub use lfm3codec::{Codec, CodecStream};
 pub use lfm3speech::{DepthDecoder, Frame, Sampling};
-pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
 use super::Projector;

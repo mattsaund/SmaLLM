@@ -16,6 +16,10 @@
 //! times two to the minus the bits drawn. A result that rounds up to one is
 //! drawn again. GCC before 16 gave the float below one instead. That is one
 //! draw in 30 million for floats, and their noise is otherwise the same.
+//!
+//! Some loops draw orders as well: LFM3's reveals the codebooks of a frame
+//! in the order of `std::shuffle`. Whole numbers come from Lemire's method,
+//! as libstdc++ has used it since GCC 11.
 
 /// The Mersenne Twister of 32 bits, MT19937, as C++'s `std::mt19937`.
 #[derive(Clone)]
@@ -121,6 +125,60 @@ pub fn uniform_f32(rng: &mut Mt19937, low: f32, high: f32) -> f32 {
 /// `std::uniform_real_distribution<double>(low, high)(rng)`.
 pub fn uniform_f64(rng: &mut Mt19937, low: f64, high: f64) -> f64 {
     rng.canonical_f64() * (high - low) + low
+}
+
+/// `std::shuffle(items, rng)`, as libstdc++ does it. Where the square of
+/// the length fits in the generator's range, as for up to 65,535 items, one
+/// draw places two items: the place of the next and of the one after it,
+/// both from one number below the product of their ranges. An even count
+/// first places its second item alone. A longer slice takes a draw for each
+/// item. Each draw is a number below a range by Lemire's method, as
+/// libstdc++'s `uniform_int_distribution` draws it. LFM3's loop orders its
+/// codebooks so.
+pub fn shuffle<T>(rng: &mut Mt19937, items: &mut [T]) {
+    let n = items.len() as u64;
+    if n == 0 {
+        return;
+    }
+    assert!(n <= u64::from(u32::MAX), "too many items to shuffle");
+    let range = u64::from(u32::MAX);
+    if range / n < n {
+        for i in 1..items.len() {
+            let place = below(rng, (i + 1) as u32);
+            items.swap(i, place as usize);
+        }
+        return;
+    }
+    let mut i = 1;
+    if n % 2 == 0 {
+        items.swap(i, below(rng, 2) as usize);
+        i += 1;
+    }
+    while i < items.len() {
+        let (first, second) = (i as u32 + 1, i as u32 + 2);
+        let both = below(rng, first * second);
+        items.swap(i, (both / second) as usize);
+        items.swap(i + 1, (both % second) as usize);
+        i += 2;
+    }
+}
+
+/// A number below `range`, at least one, as libstdc++'s
+/// `uniform_int_distribution` draws one from a generator of 32 bits:
+/// Lemire's method. A draw times the range, in 64 bits, has the number in
+/// its high half. Where its low half is below `2^32 mod range`, some
+/// numbers would come up more often than others, and it is drawn again.
+fn below(rng: &mut Mt19937, range: u32) -> u32 {
+    let mut product = u64::from(rng.next_u32()) * u64::from(range);
+    let mut low = product as u32;
+    if low < range {
+        let threshold = range.wrapping_neg() % range;
+        while low < threshold {
+            product = u64::from(rng.next_u32()) * u64::from(range);
+            low = product as u32;
+        }
+    }
+    (product >> 32) as u32
 }
 
 /// `std::normal_distribution<float>`: Marsaglia's polar method, as
@@ -265,6 +323,84 @@ mod tests {
             .map(|_| Normal::new(0.0, 1.0).sample(&mut rng).to_bits())
             .collect();
         assert_eq!(values, [0xbf310801, 0x3ec183d8, 0xbeb0f9c0]);
+    }
+
+    /// What libstdc++'s `std::shuffle` makes of the numbers below `n` from
+    /// the seed `seed`, and the generator's next draw after it.
+    fn shuffled(seed: u32, n: usize) -> (Vec<usize>, u32) {
+        let mut rng = Mt19937::new(seed);
+        let mut items: Vec<usize> = (0..n).collect();
+        shuffle(&mut rng, &mut items);
+        (items, rng.next_u32())
+    }
+
+    /// The orders below are what GCC 16's libstdc++ gives, from a program
+    /// built as the other values' were.
+    #[test]
+    fn shuffles_are_libstdcpps() {
+        let cases: [(u32, &[usize], u32); 6] = [
+            (42, &[1, 6, 7, 0, 5, 9, 11, 2, 10, 4, 3, 8], 2_571_218_620),
+            (
+                42,
+                &[4, 7, 2, 10, 12, 5, 1, 9, 6, 11, 3, 0, 8],
+                2_571_218_620,
+            ),
+            (1234, &[5, 3, 0, 8, 2, 7, 10, 6, 11, 9, 1, 4], 3_373_089_432),
+            (1234, &[1, 3, 0, 2, 4], 2_671_936_806),
+            (7, &[2, 7, 6, 8, 1, 5, 3, 0, 4, 11, 10, 9], 3_107_259_287),
+            (7, &[1, 0], 976_413_892),
+        ];
+        for (seed, order, next) in cases {
+            assert_eq!(
+                shuffled(seed, order.len()),
+                (order.to_vec(), next),
+                "seed {seed}"
+            );
+        }
+        // One item takes no draw, and none takes none either.
+        assert_eq!(shuffled(42, 1), (vec![0], 1_608_637_542));
+        assert_eq!(shuffled(42, 0), (vec![], 1_608_637_542));
+        // A thousand orders of twelve from one generator, as LFM3's loop
+        // draws them, folded as the C++ program folded them.
+        let mut rng = Mt19937::new(42);
+        let mut sum = 0u64;
+        for _ in 0..1000 {
+            let mut order: Vec<u64> = (0..12).collect();
+            shuffle(&mut rng, &mut order);
+            for place in order {
+                sum = sum.wrapping_mul(31).wrapping_add(place);
+            }
+        }
+        assert_eq!(sum, 1_798_701_038_061_048_822);
+        // A slice too long for two places a draw.
+        let mut rng = Mt19937::new(5);
+        let mut many: Vec<u64> = (0..70_000).collect();
+        shuffle(&mut rng, &mut many);
+        assert_eq!(&many[..3], [8986, 12_675, 36_710]);
+        let check = many.iter().fold(0u64, |check, &v| {
+            check.wrapping_mul(1_000_003).wrapping_add(v)
+        });
+        assert_eq!(check, 2_140_687_458_352_361_270);
+    }
+
+    /// A range that makes about one draw in three be drawn again.
+    #[test]
+    fn draws_below_a_range_are_libstdcpps() {
+        let mut rng = Mt19937::new(99);
+        let values: Vec<u32> = (0..8).map(|_| below(&mut rng, 3_000_000_000)).collect();
+        assert_eq!(
+            values,
+            [
+                2_016_835_660,
+                2_167_619_014,
+                1_464_235_196,
+                2_476_485_511,
+                2_202_187_819,
+                94_339_159,
+                2_103_027_152,
+                579_939_312
+            ]
+        );
     }
 
     /// A million values, for the rare paths: points outside the circle,
