@@ -90,13 +90,6 @@ impl Voice {
         samples as f64 / f64::from(self.rate.max(1))
     }
 
-    /// The prompt that has the model speak `text`.
-    pub fn prompt(&self, text: &str) -> Result<Vec<u32>> {
-        match &self.family {
-            Family::Soprano(soprano) => soprano.prompt(&self.model, text),
-        }
-    }
-
     /// Speaks `text` in `session`, which must run this voice's model. It goes
     /// on from what the session holds of the prompt. `on_token` is told how
     /// many tokens of speech there are after each, and returning false stops
