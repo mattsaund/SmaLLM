@@ -18,6 +18,8 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.     |
 //! | `conv.rs`    | SnakeBeta, and convolutions over time, plain and transposed. |
 //! | `audiovae.rs` | VoxCPM2's AudioVAE: latents to sound, and sound to latents. |
 //! | `stack.rs`   | The blocks of the small transformers inside synthesizers. |
@@ -25,12 +27,16 @@
 
 mod audiovae;
 mod conv;
+mod lfm3codec;
+mod lfm3speech;
 mod random;
 mod soprano;
 mod stack;
 pub mod voxcpm2;
 
-pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 pub use voxcpm2::VoxCpm2;
 
@@ -67,11 +73,19 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// A synthesizer, bound to the weights of its file: one variant for each
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
-/// bound in. A file has one, so the sizes of the variants do not matter.
-#[allow(clippy::large_enum_variant)]
+/// bound in.
+///
+/// Each variant keeps its synthesizer in a box, which keeps the enum small.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
-    Soprano(Vocos),
+    Soprano(Box<Vocos>),
+    /// LFM3's depth decoder, which picks the codes of each frame from a
+    /// hidden state of the language model, and its codec, which makes them
+    /// sound.
+    Lfm3 {
+        depth: Box<DepthDecoder>,
+        codec: Box<Codec>,
+    },
     /// VoxCPM2's, which makes latents of hidden states by flow matching,
     /// and a wave of the latents.
     VoxCpm2(Box<VoxCpm2>),
@@ -89,7 +103,20 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
-            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "lfm3a_gen" => {
+                let (depth, codec) = (DepthDecoder::bind(projector)?, Codec::bind(projector)?);
+                // The codec decodes every code but the end of the speech.
+                if depth.codebooks() != codec.codebooks() || depth.vocab() != codec.codes() + 1 {
+                    return Err(Error::format(
+                        "LFM3's depth decoder and codec have different codebooks",
+                    ));
+                }
+                Ok(Synth::Lfm3 {
+                    depth: Box::new(depth),
+                    codec: Box::new(codec),
+                })
+            }
             "voxcpm2_gen" => Ok(Synth::VoxCpm2(Box::new(VoxCpm2::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
@@ -104,6 +131,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Lfm3 { .. } => "lfm3a_gen",
             Synth::VoxCpm2(_) => "voxcpm2_gen",
         }
     }
