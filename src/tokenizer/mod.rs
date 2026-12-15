@@ -8,6 +8,9 @@
 //! | BPE            | `gpt2`    | Llama 3, Qwen, SmolLM, LFM and most others  |
 //! | BPE, raw UTF-8 | `gemma4`, `whitespace` | Gemma 4, jina-embeddings-v2-base-zh |
 //!
+//! Soprano's BPE family (`soprano`) reads text with its spaces run together
+//! and its letters lowercase, and a piece it has no token for is `[UNK]`.
+//!
 //! Both start from characters and merge adjacent pairs (see `merge.rs`). They
 //! differ in how text is prepared and how a pair is ranked. BPE models also
 //! split text into words first, each family in its own way (see
@@ -147,6 +150,9 @@ pub struct Tokenizer {
     /// Whitespace only parts words, and has no tokens (the Chinese
     /// jina-embeddings-v2).
     drops_whitespace: bool,
+    /// Soprano's family: white space is one space and letters are
+    /// lowercase, and a piece that is no token is the unknown token.
+    soprano: bool,
     /// The normalization map and settings of a Unigram tokenizer.
     unigram: Option<unigram::Unigram>,
     /// The tokens an RWKV World vocabulary spells with escapes.
@@ -323,6 +329,7 @@ impl Tokenizer {
             .unwrap_or(kind == Kind::SentencePiece);
         // RoBERTa's vocabularies part a pair of texts.
         let separates = matches!(&pre_name[..], "jina-v1-en" | "jina-v2-code" | "roberta-bpe");
+        let soprano = pre_name == "soprano";
 
         let mut tokenizer = Tokenizer {
             kind,
@@ -350,6 +357,7 @@ impl Tokenizer {
             max_token_len: 0,
             normalizer,
             drops_whitespace,
+            soprano,
             unigram: None,
             rwkv: None,
             plamo: None,
@@ -595,6 +603,10 @@ impl Tokenizer {
                                     false => self.encode_bpe(word, &mut out),
                                 }
                             }
+                        }
+                        Kind::Bpe if self.soprano => {
+                            let text = String::from_utf8_lossy(&bytes[range]);
+                            self.encode_bpe(&soprano_text(&text), &mut out)
                         }
                         Kind::Bpe => {
                             self.encode_bpe(&String::from_utf8_lossy(&bytes[range]), &mut out)
@@ -872,6 +884,9 @@ impl Tokenizer {
                 let piece = &word[piece_start..piece_start + len];
                 match self.find(piece) {
                     Some(id) => out.push(id),
+                    // Soprano's vocabulary has no bytes: a piece it does not
+                    // know is one unknown token, as llama.cpp reads it.
+                    None if self.soprano => out.extend(self.unk),
                     // Raw families spell unknown bytes as `<0xNN>` tokens,
                     // byte-level ones as their one-character tokens.
                     None if self.pre.raw_bytes => out.extend(
@@ -884,6 +899,31 @@ impl Tokenizer {
             }
         }
     }
+}
+
+/// Soprano's text as its tokenizer reads it, as llama.cpp prepares it: each
+/// run of white space is one space, and every other character is lowercase
+/// by llama.cpp's table, one for one. Only the capital I with a dot above
+/// becomes two, an i and a combining dot, as Unicode's full lowercase has
+/// it.
+fn soprano_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if unicode::is_whitespace(c) {
+            if !space {
+                out.push(' ');
+            }
+            space = true;
+        } else {
+            match c {
+                '\u{130}' => out.push_str("i\u{307}"),
+                other => out.push(unicode::to_lower(other)),
+            }
+            space = false;
+        }
+    }
+    out
 }
 
 /// Maps a score to an integer that sorts the same way, so the merge queue
