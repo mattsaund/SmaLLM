@@ -30,7 +30,10 @@
 //
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
-// random numbers (42 by default).
+// random numbers (42 by default). REF_FLASH=0 turns off flash attention, as
+// for media.c, in the synthesizer's graphs and in the language models: it
+// rounds the keys and values of the graphs to 16 bits. REF_SPEAKER names a
+// sound of a voice for speak to clone, for the models that clone one.
 #include "llama.h"
 #include "ggml-backend.h"
 #include "mtmd.h"
@@ -155,6 +158,9 @@ int main(int argc, char ** argv) {
     params.print_timings = false;
     params.n_threads = threads;
     params.warmup = false;
+    const char * flash = getenv("REF_FLASH");
+    const int no_flash = flash && strcmp(flash, "0") == 0;
+    if (no_flash) params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     mtmd_context * ctx = mtmd_init_from_file(argv[3], model, params);
     if (!ctx) { fprintf(stderr, "cannot load the mmproj file\n"); return 1; }
     const struct mtmd_gen_audio_info about = mtmd_gen_audio_get_info(ctx);
@@ -211,6 +217,7 @@ int main(int argc, char ** argv) {
     cp.n_threads = cp.n_threads_batch = threads;
     cp.embeddings = true;
     cp.no_perf = true;
+    if (no_flash) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     struct llama_context * lctx = llama_init_from_model(model, cp);
     if (!lctx) { fprintf(stderr, "cannot make context\n"); return 1; }
     const struct llama_vocab * vocab = llama_model_get_vocab(model);
@@ -239,6 +246,12 @@ int main(int argc, char ** argv) {
     inp.temp = 0.0f;
     inp.seed = seed;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+    const char * speaker = getenv("REF_SPEAKER");
+    if (speaker) {
+        struct mtmd_helper_bitmap_wrapper voice = mtmd_helper_bitmap_init_from_file(ctx, speaker, false, mtmd_helper_init_opt_default());
+        if (!voice.bitmap) { fprintf(stderr, "cannot read %s\n", speaker); return 1; }
+        inp.speaker_ref = voice.bitmap;
+    }
     if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
     const int64_t start = ggml_time_us();
     for (;;) {
