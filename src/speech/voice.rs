@@ -42,6 +42,11 @@ impl Voice {
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
+            Synth::Zonos3(_) => {
+                return Err(Error::unsupported(
+                    "speech with ZONOS3, whose codec SmaLLM runs but not yet its loop",
+                ));
+            }
         };
         Ok(Voice {
             model,

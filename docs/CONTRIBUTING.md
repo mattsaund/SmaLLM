@@ -268,7 +268,10 @@ SmaLLM/
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
-│   │       └── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── zonos3.rs    ZONOS3's heads of codes, its voices, and its codec
+│   │       ├── zac.rs       ZONOS3's codec decoder: codes to spectra, a piece at a time
+│   │       └── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

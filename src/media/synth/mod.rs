@@ -18,12 +18,19 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `zonos3.rs`  | ZONOS3's heads of codes, its voices, and its codec.     |
+//! | `zac.rs`     | ZONOS3's codec decoder: codes to spectra.               |
+//! | `zacwave.rs` | ZONOS3's two spectra to one wave at 44.1 kHz.           |
 
 mod random;
 mod soprano;
+mod zac;
+mod zacwave;
+pub mod zonos3;
 
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
+pub use zonos3::Zonos3;
 
 use super::Projector;
 use crate::error::{Error, Result};
@@ -62,6 +69,9 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
     Soprano(Vocos),
+    /// ZONOS3's heads, which read codes off hidden states, and its codec,
+    /// which makes a wave of codes.
+    Zonos3(Zonos3),
 }
 
 impl Synth {
@@ -77,6 +87,7 @@ impl Synth {
         let kind = settings.projector.as_str();
         match kind {
             "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "zonos3_gen" => Ok(Synth::Zonos3(Zonos3::bind(projector)?)),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -90,6 +101,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Zonos3(_) => "zonos3_gen",
         }
     }
 
@@ -121,7 +133,7 @@ mod tests {
 
     #[test]
     fn kinds_this_engine_does_not_run_are_unsupported() {
-        for (kind, known) in [("zonos3_gen", true), ("made_up_gen", false)] {
+        for (kind, known) in [("chatterbox", true), ("made_up_gen", false)] {
             let error = Synth::bind(&synth_of(kind)).err().expect("not bound");
             assert!(matches!(error, Error::Unsupported(_)), "{kind}: {error}");
             let message = error.to_string();
