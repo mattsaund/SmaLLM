@@ -259,6 +259,7 @@ SmaLLM/
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── mimi.rs          Kyutai's Mimi codec both ways, streaming: SEANet, a windowed transformer, codebooks
 │   │   ├── pocket.rs        Pocket TTS's synthesizer, a flow from hidden states to Mimi, and its encoder of voices
+│   │   ├── moshi.rs         Moshi's ear and voice: Mimi's codes of what it hears, the depformer that speaks
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
 │   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
 │   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them

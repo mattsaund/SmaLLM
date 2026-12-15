@@ -79,8 +79,6 @@ const STRETCH: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gelu {
     Tanh,
-    // Moshi's codec, which uses this, is still to come.
-    #[allow(dead_code)]
     Erf,
 }
 
@@ -860,8 +858,6 @@ impl Decoder {
 /// leaves of another projection, its sound. Each code is the nearest entry
 /// of its codebook. A row of codes decodes to the sum of their entries, each
 /// part through a projection back.
-// Moshi's codec, which uses this, is still to come.
-#[allow(dead_code)]
 pub(crate) struct SplitRvq {
     /// The two projections in, from the encoder's rows, where the file has
     /// them, and the two out, to the decoder's, where it has those.
@@ -878,8 +874,6 @@ pub(crate) struct SplitRvq {
     count: usize,
 }
 
-// Moshi's codec, which uses this, is still to come.
-#[allow(dead_code)]
 impl SplitRvq {
     /// The quantizer of the file: the codebooks `{prefix}.first.codebook`
     /// and `{prefix}.rest.codebook`, and the projections `in_proj` and
@@ -1869,7 +1863,7 @@ pub(crate) mod tests {
 
     /// A tiny split quantizer: a first codebook and two more of 5 entries
     /// of 4, with projections in and out of rows of [`WIDTH`].
-    fn quantizer(tensors: &mut Tensors) {
+    pub(crate) fn quantizer(tensors: &mut Tensors) {
         tensors.add(
             "a.codec.vq.first.in_proj.weight",
             &[WIDTH, 4],
