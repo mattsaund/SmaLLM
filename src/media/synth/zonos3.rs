@@ -75,9 +75,7 @@ pub struct Zonos3 {
     /// language model.
     rows: Matrix,
     width: usize,
-    /// The codec's decoder, boxed so that the variants of a synthesizer
-    /// stay alike in size.
-    zac: Box<Zac>,
+    zac: Zac,
     wave: ZacWave,
     /// The voices, by name, in the order of the file, and the default one.
     voices: Vec<String>,
@@ -123,7 +121,7 @@ impl Zonos3 {
                 .linear("a.gen.code.out_embd", CODEBOOKS * VOCAB, width)?
                 .matrix,
             width,
-            zac: Box::new(Zac::bind(projector)?),
+            zac: Zac::bind(projector)?,
             wave: ZacWave::bind(projector)?,
             voices,
             default_voice,

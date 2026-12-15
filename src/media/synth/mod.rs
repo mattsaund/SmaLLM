@@ -18,11 +18,15 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.     |
 //! | `zonos3.rs`  | ZONOS3's heads of codes, its voices, and its codec.     |
 //! | `zac.rs`     | ZONOS3's codec decoder: codes to spectra.               |
 //! | `zacwave.rs` | ZONOS3's two spectra to one wave at 44.1 kHz.           |
 //! | `mect.rs`    | ZONOS3's speaker encoder, MECT-B2: a clip to a row.     |
 
+mod lfm3codec;
+mod lfm3speech;
 mod mect;
 mod random;
 mod soprano;
@@ -30,8 +34,10 @@ mod zac;
 mod zacwave;
 pub mod zonos3;
 
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
 pub use mect::Mect;
-pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 pub use zonos3::Zonos3;
 
@@ -69,12 +75,21 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
 /// bound in.
+///
+/// Each variant keeps its synthesizer in a box, which keeps the enum small.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
-    Soprano(Vocos),
+    Soprano(Box<Vocos>),
+    /// LFM3's depth decoder, which picks the codes of each frame from a
+    /// hidden state of the language model, and its codec, which makes them
+    /// sound.
+    Lfm3 {
+        depth: Box<DepthDecoder>,
+        codec: Box<Codec>,
+    },
     /// ZONOS3's heads, which read codes off hidden states, and its codec,
     /// which makes a wave of codes.
-    Zonos3(Zonos3),
+    Zonos3(Box<Zonos3>),
 }
 
 impl Synth {
@@ -89,8 +104,21 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
-            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
-            "zonos3_gen" => Ok(Synth::Zonos3(Zonos3::bind(projector)?)),
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "lfm3a_gen" => {
+                let (depth, codec) = (DepthDecoder::bind(projector)?, Codec::bind(projector)?);
+                // The codec decodes every code but the end of the speech.
+                if depth.codebooks() != codec.codebooks() || depth.vocab() != codec.codes() + 1 {
+                    return Err(Error::format(
+                        "LFM3's depth decoder and codec have different codebooks",
+                    ));
+                }
+                Ok(Synth::Lfm3 {
+                    depth: Box::new(depth),
+                    codec: Box::new(codec),
+                })
+            }
+            "zonos3_gen" => Ok(Synth::Zonos3(Box::new(Zonos3::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -104,6 +132,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Lfm3 { .. } => "lfm3a_gen",
             Synth::Zonos3(_) => "zonos3_gen",
         }
     }

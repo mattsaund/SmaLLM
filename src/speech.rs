@@ -26,14 +26,18 @@
 //!
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
-//! for each family. Soprano's is in `soprano.rs`, ZONOS3's in `zonos3.rs`.
+//! for each family. Soprano's is in `soprano.rs`, LFM3's in `lfm3.rs`, and
+//! ZONOS3's in `zonos3.rs`.
 
+mod lfm3;
+mod prompt;
 mod soprano;
 mod speaker;
 mod text;
 mod voice;
 mod zonos3;
 
+pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
 pub use voice::Voice;
 

@@ -13,6 +13,10 @@
 //! differ in what they cut, and in what they make of the imaginary parts
 //! of the first and the last bin, which a real signal does not have: here,
 //! as in PyTorch, those are not counted.
+//!
+//! [`Streaming`] does the same a frame at a time, for a codec that makes
+//! its frames one after another, as llama.cpp's streaming transform does.
+//! Each frame puts out the samples that no later frame adds to.
 
 use std::f64::consts::PI;
 
@@ -105,6 +109,94 @@ impl Istft {
     }
 }
 
+/// [`Istft`] a frame at a time, cut as [`Padding::Same`] cuts the whole
+/// wave: each frame puts out the `hop` samples that no later frame adds to,
+/// but for those dropped at the start, and [`finish`](Self::finish) the
+/// rest, but for those dropped at the end. The samples are those of
+/// [`Istft::wave`], computed in the same order.
+pub struct Streaming {
+    plan: Istft,
+    /// The windowed frames summed, and their squared windows, from the
+    /// first sample not yet put out on.
+    sum: Vec<f32>,
+    envelope: Vec<f32>,
+    /// The samples still to drop at the start.
+    skip: usize,
+    /// Whether a frame came since the start: the end is only put out after
+    /// one.
+    started: bool,
+    signal: Vec<f32>,
+}
+
+impl Streaming {
+    /// A stream of frames of `n` samples, an even number, `hop` apart.
+    pub fn new(n: usize, hop: usize) -> Streaming {
+        let plan = Istft::new(n, hop);
+        Streaming {
+            sum: vec![0.0; n],
+            envelope: vec![0.0; n],
+            skip: (n - plan.hop) / 2,
+            started: false,
+            signal: vec![0.0; n],
+            plan,
+        }
+    }
+
+    /// The bins of a frame's spectrum.
+    pub fn bins(&self) -> usize {
+        self.plan.bins()
+    }
+
+    /// Adds the frame of `spectrum`, [`bins`](Self::bins) values, and puts
+    /// out the samples no later frame adds to.
+    pub fn push(&mut self, spectrum: &[Complex], out: &mut Vec<f32>) {
+        let plan = &self.plan;
+        plan.fft.inverse(spectrum, &mut self.signal);
+        let windowed = self.signal.iter().zip(&plan.window);
+        let sums = self.sum.iter_mut().zip(&mut self.envelope);
+        for ((sum, envelope), (value, w)) in sums.zip(windowed) {
+            *sum += value * w;
+            *envelope += w * w;
+        }
+        self.started = true;
+        self.put_out(self.plan.hop, out);
+    }
+
+    /// The samples the last frames hold, but for those dropped at the end,
+    /// and a new start. Nothing for a stream that had no frames.
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        let (n, hop) = (self.plan.n, self.plan.hop);
+        if self.started {
+            self.put_out(n - hop - (n - hop) / 2, out);
+        }
+        self.sum.fill(0.0);
+        self.envelope.fill(0.0);
+        self.skip = (n - hop) / 2;
+        self.started = false;
+    }
+
+    /// Puts out `count` samples, less those still to drop at the start, and
+    /// moves the sums on. Where no window reaches, the sum is kept as it
+    /// is, as in [`Istft::wave`].
+    fn put_out(&mut self, count: usize, out: &mut Vec<f32>) {
+        for (sum, envelope) in self.sum[..count].iter().zip(&self.envelope[..count]) {
+            if self.skip > 0 {
+                self.skip -= 1;
+                continue;
+            }
+            out.push(match *envelope > 1e-8 {
+                true => sum / envelope,
+                false => *sum,
+            });
+        }
+        let n = self.plan.n;
+        for buffer in [&mut self.sum, &mut self.envelope] {
+            buffer.copy_within(count.., 0);
+            buffer[n - count..].fill(0.0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +258,40 @@ mod tests {
             }
         }
         assert!(Istft::new(16, 4).wave(&[], Padding::Center).is_empty());
+    }
+
+    /// Frames pushed one at a time make the samples of the whole wave cut
+    /// as Vocos's padding "same" cuts it, twice over from one stream.
+    #[test]
+    fn a_stream_makes_the_whole_wave() {
+        let mut seed = 5u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        for (n, hop, count) in [(16, 4, 1), (16, 4, 9), (40, 10, 6), (1280, 320, 12)] {
+            let bins = n / 2 + 1;
+            let mut stream = Streaming::new(n, hop);
+            assert_eq!(stream.bins(), bins);
+            for _ in 0..2 {
+                let spectra: Vec<Complex> = (0..bins * count)
+                    .map(|_| Complex::new(next(), next()))
+                    .collect();
+                let mut got = Vec::new();
+                for spectrum in spectra.chunks_exact(bins) {
+                    stream.push(spectrum, &mut got);
+                }
+                stream.finish(&mut got);
+                assert_eq!(
+                    got,
+                    Istft::new(n, hop).wave(&spectra, Padding::Same),
+                    "{n} {count}"
+                );
+            }
+        }
+        // A stream without frames ends with nothing.
+        let mut nothing = Vec::new();
+        Streaming::new(16, 4).finish(&mut nothing);
+        assert!(nothing.is_empty());
     }
 }

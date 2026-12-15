@@ -6,11 +6,17 @@ use std::rc::Rc;
 use super::Template;
 use super::filters::{self, Args};
 use super::parser::{Applied, Arguments, Comparison, Expr, For, Node, Target};
+use super::speech::{self, Lexicon, Speech};
 use super::text::{Builder, Text};
 use super::value::{Loop, Value};
 
 /// How many statements and expressions a template may run.
 const MAX_STEPS: usize = 10_000_000;
+
+/// How many more a template that prepares a text to speak may run for each
+/// byte of the text. Spelling a text out is work in proportion to it, and
+/// Kokoro's template takes some 600 steps a byte.
+const STEPS_PER_BYTE: usize = 2_000;
 
 /// How deep expressions and macro calls may be nested together.
 const MAX_DEPTH: usize = 300;
@@ -41,8 +47,18 @@ enum Flow {
 /// Variables by name.
 type Scope = Vec<(String, Value)>;
 
-/// Runs a template.
-pub fn render(template: &Template, variables: Vec<(&str, Value)>) -> Outcome<Text> {
+/// Runs a template. With a lexicon, it has the functions of templates that
+/// prepare a text to speak (`speech.rs`).
+pub fn render(
+    template: &Template,
+    variables: Vec<(&str, Value)>,
+    lexicon: Option<&dyn Lexicon>,
+) -> Outcome<Text> {
+    let size: usize = variables.iter().map(|(_, value)| text_size(value, 0)).sum();
+    let most_steps = match lexicon {
+        Some(_) => MAX_STEPS.saturating_add(size.saturating_mul(STEPS_PER_BYTE)),
+        None => MAX_STEPS,
+    };
     let globals = variables.into_iter();
     let mut interpreter = Interpreter {
         template,
@@ -52,12 +68,29 @@ pub fn render(template: &Template, variables: Vec<(&str, Value)>) -> Outcome<Tex
                 .collect(),
         ],
         steps: 0,
+        most_steps,
         depth: 0,
         loops: 0,
+        speech: lexicon.map(Speech::new),
     };
     let mut out = Builder::default();
     interpreter.run(&template.body, &mut out)?;
     Ok(out.finish())
+}
+
+/// The bytes of the texts in a value, those of lists and dictionaries too.
+fn text_size(value: &Value, depth: usize) -> usize {
+    match value {
+        Value::Str(text) => text.as_str().len(),
+        Value::List(_) | Value::Tuple(_) | Value::Dict(_) if depth < 8 => {
+            let items = match value {
+                Value::Dict(pairs) => pairs.borrow().iter().map(|(_, v)| v.clone()).collect(),
+                _ => value.items().unwrap_or_default(),
+            };
+            items.iter().map(|item| text_size(item, depth + 1)).sum()
+        }
+        _ => 0,
+    }
 }
 
 struct Interpreter<'t> {
@@ -65,15 +98,19 @@ struct Interpreter<'t> {
     /// The variables, the outermost first.
     scopes: Vec<Scope>,
     steps: usize,
+    /// How many steps it may take.
+    most_steps: usize,
     depth: usize,
     /// How many loops there are around this place.
     loops: usize,
+    /// The functions of a template that prepares a text to speak.
+    speech: Option<Speech<'t>>,
 }
 
 impl<'t> Interpreter<'t> {
     fn step(&mut self) -> Outcome<()> {
         self.steps += 1;
-        match self.steps <= MAX_STEPS {
+        match self.steps <= self.most_steps {
             true => Ok(()),
             false => Err("it runs too long".to_string()),
         }
@@ -238,7 +275,15 @@ impl<'t> Interpreter<'t> {
                 return value.clone();
             }
         }
-        match FUNCTIONS.iter().find(|function| **function == name) {
+        let speech = self
+            .speech
+            .as_ref()
+            .map_or(&[][..], |_| &speech::FUNCTIONS[..]);
+        match FUNCTIONS
+            .iter()
+            .chain(speech)
+            .find(|function| **function == name)
+        {
             Some(function) => Value::Function(function),
             None => Value::Undefined,
         }
@@ -425,7 +470,10 @@ impl<'t> Interpreter<'t> {
         let args = self.arguments(arguments)?;
         match value {
             Value::Macro(index) => self.call_macro(index, args),
-            Value::Function(name) => filters::function(name, args),
+            Value::Function(name) => match &self.speech {
+                Some(speech) if speech::FUNCTIONS.contains(&name) => speech.call(name, &args),
+                _ => filters::function(name, args),
+            },
             Value::Undefined => Err(undefined(callee)),
             other => Err(format!("a '{}' is not a function", other.kind())),
         }

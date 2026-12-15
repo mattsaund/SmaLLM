@@ -17,8 +17,9 @@
 //! CI makes sure it never passes by skipping everything.
 //!
 //! The golden files are written by `tools/reference/golden.sh`. Speech is
-//! checked the same way, with the files in `golden/speech`, and sounds that
-//! models hear with those in `golden/hear`.
+//! checked the same way, with the files in `golden/speech`, sounds that
+//! models hear with those in `golden/hear`, and the prompts that speech
+//! models' "tts" templates write with those in `golden/tts`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -813,4 +814,116 @@ fn check_media(kind: &str, name: &str) {
         ties <= MAX_TIES,
         "{ties} steps differed within the tie margin"
     );
+}
+
+/// The prompts that a speech model's "tts" template writes for texts in
+/// several languages and scripts, with numbers, symbols and none at all,
+/// against llama.cpp's. The files in `golden/tts` come from
+/// `tools/reference/prompt.cpp`, built with the engine of a llama.cpp that
+/// has `standard.patch`. A file names the model whose template and
+/// dictionaries it is, or a template of its own beside it, then a line for
+/// each case (`case`, the language, the voice and the text, with tabs
+/// between) and one for what llama.cpp made of it: `=` and the prompt, or
+/// `!` and an error, which is to be an error here too.
+fn check_tts(name: &str) {
+    use smallm::speech::TtsTemplate;
+    let folder = golden_dir().join("tts");
+    let path = folder.join(format!("{name}.tts"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut lines = text.lines();
+    let head = lines.next().unwrap_or_default();
+    let template = match head.split_once(' ') {
+        Some(("template", file)) => {
+            let source = std::fs::read_to_string(folder.join(file)).unwrap();
+            TtsTemplate::parse(&source, "", "").unwrap()
+        }
+        Some(("model", file)) => {
+            let Some(model) = find_model(name, file) else {
+                return;
+            };
+            let model = Model::load(&model).unwrap();
+            let tokenizer = model.tokenizer();
+            let text_of = |token: Option<u32>| {
+                let text = token.map(|token| tokenizer.token_text(token));
+                String::from_utf8_lossy(text.unwrap_or_default()).into_owned()
+            };
+            let (bos, eos) = (text_of(tokenizer.bos()), text_of(tokenizer.eos()));
+            let template = TtsTemplate::of(model.gguf(), &bos, &eos).unwrap();
+            template.expect("the model has a tts template")
+        }
+        _ => panic!("{} names no model or template", path.display()),
+    };
+    // A newline of a text is `\n` in the file, and a backslash `\\`.
+    let unescape = |line: &str| {
+        let mut out = String::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match (c, c == '\\') {
+                (_, true) => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some(next) => out.push(next),
+                    None => out.push(c),
+                },
+                _ => out.push(c),
+            }
+        }
+        out
+    };
+    let mut differ = Vec::new();
+    let mut count = 0;
+    while let (Some(case), Some(expected)) = (lines.next(), lines.next()) {
+        let case = case.strip_prefix("case ").expect("a case");
+        let mut fields = case.splitn(3, '\t');
+        let (language, voice) = (fields.next().unwrap(), fields.next().unwrap());
+        let text = unescape(fields.next().unwrap());
+        let ours = template.render(&text, language, voice, None);
+        let same = match (expected.split_at(2), &ours) {
+            (("= ", prompt), Ok(ours)) => unescape(prompt) == ours.as_str(),
+            (("! ", _), Err(_)) => true,
+            _ => false,
+        };
+        if !same {
+            let ours = ours.map(|prompt| prompt.as_str().to_string());
+            differ.push(format!(
+                "{text:?} ({language}, {voice}): {ours:?}, not {expected}"
+            ));
+        }
+        count += 1;
+    }
+    assert!(count > 0, "{} has no cases", path.display());
+    assert!(
+        differ.is_empty(),
+        "{} prompts differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+}
+
+/// Kokoro's template, a port of misaki: English to phonemes, with a
+/// lexicon, a tagger of parts of speech and a model of the sounds of
+/// letters in its file, for American and British voices.
+#[test]
+fn kokoro_tts_template() {
+    check_tts("Kokoro-82M");
+}
+
+/// tiny-voca's template, a port of dizione: English to its phonemes, a
+/// sentence at a time.
+#[test]
+fn tiny_voca_tts_template() {
+    check_tts("tiny-voca");
+}
+
+/// ZONOS3's template, which spells out numbers in eight languages.
+#[test]
+fn zonos3_tts_template() {
+    check_tts("ZONOS3-Mini");
+}
+
+/// MiniMax Music 3's template, which cleans up a caption and lyrics. Its
+/// file is beside the golden one, as the model is too large to test with.
+#[test]
+fn music3_tts_template() {
+    check_tts("MiniMax-Music3");
 }

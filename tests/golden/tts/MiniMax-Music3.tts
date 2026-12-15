@@ -1,0 +1,281 @@
+template MiniMax-Music3-tts.jinja
+case 		[Tags]\nGenre: acoustic pop. BPM: 96.\nVocals: soft female lead.\n[Lyrics]\n[verse]\nMorning light\n[chorus]\nSoftly
+= <|im_start|><|caption_start|>Genre: acoustic pop. BPM: 96.\nVocals: soft female lead.<|caption_end|><|lyrics_start|>[start]\n[verse]\nMorning light\n[chorus]\nSoftly<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n# Global Metadata\n- **bpm** is 92. *key* is E\n   ### h3 title\n---\n\n\n• dot item\n    indented four\n<|genre  Blues Rock|> and <|solo|>\n**a **b** c**\n[Lyrics]\n[Verse] I'm learning how\n  [Pre-Chorus] [Bass Quartet]  text dropped\nline one [Chorus] line two ^ next
+= <|im_start|><|caption_start|>Global Metadata\nbpm is 92. key is E\nh3 title\ndot item\nindented four\ngenre is Blues Rock and solo\na b c<|caption_end|><|lyrics_start|>[start]\n[verse]\n[pre-chorus]\n[bass quartet]\nline one\n[chorus]\nline two\nnext<|lyrics_end|><|im_end|><|audio_start|>
+case 		no lyrics here
+! \n------------\nWhile executing CallExpression at line 6, column 24 in source:\n...| length < 2 -%}↵    {{- raise_exception('MiniMax Music 3 expects "[Tags]\\\\n<cap...\n                                           ^\nError: Jinja Exception: MiniMax Music 3 expects "[Tags]\\n<caption>\\n[Lyrics]\\n<lyrics>"
+case 		
+! \n------------\nWhile executing CallExpression at line 6, column 24 in source:\n...| length < 2 -%}↵    {{- raise_exception('MiniMax Music 3 expects "[Tags]\\\\n<cap...\n                                           ^\nError: Jinja Exception: MiniMax Music 3 expects "[Tags]\\n<caption>\\n[Lyrics]\\n<lyrics>"
+case 		[Tags]\n[Lyrics]\n
+= <|im_start|><|caption_start|>[Tags]<|caption_end|><|lyrics_start|>[start]\n<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nrock\n[Lyrics]\nla la la\n[Lyrics]\nmore
+= <|im_start|><|caption_start|>rock<|caption_end|><|lyrics_start|>[start]\nla la la\n[lyrics]\nmore<|lyrics_end|><|im_end|><|audio_start|>
+case 		caption without tags\n[Lyrics]\n[Intro]\nhi
+= <|im_start|><|caption_start|>caption without tags<|caption_end|><|lyrics_start|>[start]\n[intro]\nhi<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n***bold italic*** and *one* **two**\n[Lyrics]\n[OUTRO]  [Fade Out]  \nbye
+= <|im_start|><|caption_start|>bold italic and one two<|caption_end|><|lyrics_start|>[start]\n[outro]\n\n[fade out]\nbye<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n<|mood melancholic|><|tempo 70 bpm|>\n- item one\n+ item two\n* item three\n___\n[Lyrics]\n[Verse 1]\nFirst line ^ second line\n[Bridge] 中文歌词\n
+= <|im_start|><|caption_start|>mood is melancholictempo is 70 bpm\nitem one\nitem two\nitem three\n<|caption_end|><|lyrics_start|>[start]\n[verse 1]\nFirst line\nsecond line\n[bridge]\n<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nÉté, café, Привет\n[Lyrics]\n[Chorus]\n¡Olé! 🎵
+= <|im_start|><|caption_start|>Été, café, Привет<|caption_end|><|lyrics_start|>[start]\n[chorus]\n¡Olé! 🎵<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHello world.\n[Lyrics]\nHello world.
+= <|im_start|><|caption_start|>Hello world.<|caption_end|><|lyrics_start|>[start]\nHello world.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHello world\n[Lyrics]\nHello world
+= <|im_start|><|caption_start|>Hello world<|caption_end|><|lyrics_start|>[start]\nHello world<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nhello\n[Lyrics]\nhello
+= <|im_start|><|caption_start|>hello<|caption_end|><|lyrics_start|>[start]\nhello<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHello, world! How are you?\n[Lyrics]\nHello, world! How are you?
+= <|im_start|><|caption_start|>Hello, world! How are you?<|caption_end|><|lyrics_start|>[start]\nHello, world! How are you?<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nThe quick brown fox jumps over the lazy dog.\n[Lyrics]\nThe quick brown fox jumps over the lazy dog.
+= <|im_start|><|caption_start|>The quick brown fox jumps over the lazy dog.<|caption_end|><|lyrics_start|>[start]\nThe quick brown fox jumps over the lazy dog.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nI read the book yesterday. I will read it again tomorrow.\n[Lyrics]\nI read the book yesterday. I will read it again tomorrow.
+= <|im_start|><|caption_start|>I read the book yesterday. I will read it again tomorrow.<|caption_end|><|lyrics_start|>[start]\nI read the book yesterday. I will read it again tomorrow.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nI have 3 cats and 21 dogs.\n[Lyrics]\nI have 3 cats and 21 dogs.
+= <|im_start|><|caption_start|>I have 3 cats and 21 dogs.<|caption_end|><|lyrics_start|>[start]\nI have 3 cats and 21 dogs.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n1,234,567 people, 1,2345 and 12345\n[Lyrics]\n1,234,567 people, 1,2345 and 12345
+= <|im_start|><|caption_start|>1,234,567 people, 1,2345 and 12345<|caption_end|><|lyrics_start|>[start]\n1,234,567 people, 1,2345 and 12345<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n$1, $0.99, $5.32 and $2.5 billion\n[Lyrics]\n$1, $0.99, $5.32 and $2.5 billion
+= <|im_start|><|caption_start|>$1, $0.99, $5.32 and $2.5 billion<|caption_end|><|lyrics_start|>[start]\n$1, $0.99, $5.32 and $2.5 billion<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n€20 and £3.50\n[Lyrics]\n€20 and £3.50
+= <|im_start|><|caption_start|>€20 and £3.50<|caption_end|><|lyrics_start|>[start]\n€20 and £3.50<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n¥100 and ₹500\n[Lyrics]\n¥100 and ₹500
+= <|im_start|><|caption_start|>¥100 and ₹500<|caption_end|><|lyrics_start|>[start]\n¥100 and ₹500<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n3.5% then 10%\n[Lyrics]\n3.5% then 10%
+= <|im_start|><|caption_start|>3.5% then 10%<|caption_end|><|lyrics_start|>[start]\n3.5% then 10%<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n1st, 22nd, 103rd, 12th, 11th, 101st\n[Lyrics]\n1st, 22nd, 103rd, 12th, 11th, 101st
+= <|im_start|><|caption_start|>1st, 22nd, 103rd, 12th, 11th, 101st<|caption_end|><|lyrics_start|>[start]\n1st, 22nd, 103rd, 12th, 11th, 101st<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nin 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people\n[Lyrics]\nin 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people
+= <|im_start|><|caption_start|>in 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people<|caption_end|><|lyrics_start|>[start]\nin 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nat 3:30, 10:05 or 7:00, not 25:00\n[Lyrics]\nat 3:30, 10:05 or 7:00, not 25:00
+= <|im_start|><|caption_start|>at 3:30, 10:05 or 7:00, not 25:00<|caption_end|><|lyrics_start|>[start]\nat 3:30, 10:05 or 7:00, not 25:00<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\npi is 3.14, it hit -5 today, range 10-20\n[Lyrics]\npi is 3.14, it hit -5 today, range 10-20
+= <|im_start|><|caption_start|>pi is 3.14, it hit -5 today, range 10-20<|caption_end|><|lyrics_start|>[start]\npi is 3.14, it hit -5 today, range 10-20<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nagent 007 ran 5km with an mp3\n[Lyrics]\nagent 007 ran 5km with an mp3
+= <|im_start|><|caption_start|>agent 007 ran 5km with an mp3<|caption_end|><|lyrics_start|>[start]\nagent 007 ran 5km with an mp3<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\ncafé 42.\n[Lyrics]\ncafé 42.
+= <|im_start|><|caption_start|>café 42.<|caption_end|><|lyrics_start|>[start]\ncafé 42.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nno digits here\n[Lyrics]\nno digits here
+= <|im_start|><|caption_start|>no digits here<|caption_end|><|lyrics_start|>[start]\nno digits here<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n3000000000 and 99999999999999999999 and 2147483648 and 2147483647\n[Lyrics]\n3000000000 and 99999999999999999999 and 2147483648 and 2147483647
+= <|im_start|><|caption_start|>3000000000 and 99999999999999999999 and 2147483648 and 2147483647<|caption_end|><|lyrics_start|>[start]\n3000000000 and 99999999999999999999 and 2147483648 and 2147483647<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n123456789012345678901234567890\n[Lyrics]\n123456789012345678901234567890
+= <|im_start|><|caption_start|>123456789012345678901234567890<|caption_end|><|lyrics_start|>[start]\n123456789012345678901234567890<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n.5 and 0.25 and 1e5 and 3.14159265358979\n[Lyrics]\n.5 and 0.25 and 1e5 and 3.14159265358979
+= <|im_start|><|caption_start|>.5 and 0.25 and 1e5 and 3.14159265358979<|caption_end|><|lyrics_start|>[start]\n.5 and 0.25 and 1e5 and 3.14159265358979<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nCall 555-1234 or (800) 555-0199.\n[Lyrics]\nCall 555-1234 or (800) 555-0199.
+= <|im_start|><|caption_start|>Call 555-1234 or (800) 555-0199.<|caption_end|><|lyrics_start|>[start]\nCall 555-1234 or (800) 555-0199.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nOn 3/10/2024 and 2024-01-05 and 12/25.\n[Lyrics]\nOn 3/10/2024 and 2024-01-05 and 12/25.
+= <|im_start|><|caption_start|>On 3/10/2024 and 2024-01-05 and 12/25.<|caption_end|><|lyrics_start|>[start]\nOn 3/10/2024 and 2024-01-05 and 12/25.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n1/2 cup, 3/4 mile, ½ and ¾\n[Lyrics]\n1/2 cup, 3/4 mile, ½ and ¾
+= <|im_start|><|caption_start|>1/2 cup, 3/4 mile, ½ and ¾<|caption_end|><|lyrics_start|>[start]\n1/2 cup, 3/4 mile, ½ and ¾<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nChapter IV, Louis XIV, World War II\n[Lyrics]\nChapter IV, Louis XIV, World War II
+= <|im_start|><|caption_start|>Chapter IV, Louis XIV, World War II<|caption_end|><|lyrics_start|>[start]\nChapter IV, Louis XIV, World War II<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nDr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.\n[Lyrics]\nDr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= <|im_start|><|caption_start|>Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.<|caption_end|><|lyrics_start|>[start]\nDr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\ne.g. this, i.e. that, etc. and so on vs. them\n[Lyrics]\ne.g. this, i.e. that, etc. and so on vs. them
+= <|im_start|><|caption_start|>e.g. this, i.e. that, etc. and so on vs. them<|caption_end|><|lyrics_start|>[start]\ne.g. this, i.e. that, etc. and so on vs. them<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nNASA, FBI, U.S.A., UK and the EU.\n[Lyrics]\nNASA, FBI, U.S.A., UK and the EU.
+= <|im_start|><|caption_start|>NASA, FBI, U.S.A., UK and the EU.<|caption_end|><|lyrics_start|>[start]\nNASA, FBI, U.S.A., UK and the EU.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\ndon't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll\n[Lyrics]\ndon't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll
+= <|im_start|><|caption_start|>don't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll<|caption_end|><|lyrics_start|>[start]\ndon't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nThe dogs' bones and the dog's bone and James's car.\n[Lyrics]\nThe dogs' bones and the dog's bone and James's car.
+= <|im_start|><|caption_start|>The dogs' bones and the dog's bone and James's car.<|caption_end|><|lyrics_start|>[start]\nThe dogs' bones and the dog's bone and James's car.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nwell-known state-of-the-art mother-in-law self-driving cars\n[Lyrics]\nwell-known state-of-the-art mother-in-law self-driving cars
+= <|im_start|><|caption_start|>well-known state-of-the-art mother-in-law self-driving cars<|caption_end|><|lyrics_start|>[start]\nwell-known state-of-the-art mother-in-law self-driving cars<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\niPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS\n[Lyrics]\niPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= <|im_start|><|caption_start|>iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS<|caption_end|><|lyrics_start|>[start]\niPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nnaïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre\n[Lyrics]\nnaïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre
+= <|im_start|><|caption_start|>naïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre<|caption_end|><|lyrics_start|>[start]\nnaïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nПривет мир\n[Lyrics]\nПривет мир
+= <|im_start|><|caption_start|>Привет мир<|caption_end|><|lyrics_start|>[start]\nПривет мир<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nΓειά σου κόσμε\n[Lyrics]\nΓειά σου κόσμε
+= <|im_start|><|caption_start|>Γειά σου κόσμε<|caption_end|><|lyrics_start|>[start]\nΓειά σου κόσμε<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n你好世界\n[Lyrics]\n你好世界
+= <|im_start|><|caption_start|>你好世界<|caption_end|><|lyrics_start|>[start]\n你好世界<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nこんにちは世界\n[Lyrics]\nこんにちは世界
+= <|im_start|><|caption_start|>こんにちは世界<|caption_end|><|lyrics_start|>[start]\nこんにちは世界<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n안녕하세요\n[Lyrics]\n안녕하세요
+= <|im_start|><|caption_start|>안녕하세요<|caption_end|><|lyrics_start|>[start]\n안녕하세요<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nمرحبا بالعالم\n[Lyrics]\nمرحبا بالعالم
+= <|im_start|><|caption_start|>مرحبا بالعالم<|caption_end|><|lyrics_start|>[start]\nمرحبا بالعالم<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nשלום\n[Lyrics]\nשלום
+= <|im_start|><|caption_start|>שלום<|caption_end|><|lyrics_start|>[start]\nשלום<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nनमस्ते दुनिया\n[Lyrics]\nनमस्ते दुनिया
+= <|im_start|><|caption_start|>नमस्ते दुनिया<|caption_end|><|lyrics_start|>[start]\nनमस्ते दुनिया<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nสวัสดี\n[Lyrics]\nสวัสดี
+= <|im_start|><|caption_start|>สวัสดี<|caption_end|><|lyrics_start|>[start]\nสวัสดี<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHello Привет 123 你好.\n[Lyrics]\nHello Привет 123 你好.
+= <|im_start|><|caption_start|>Hello Привет 123 你好.<|caption_end|><|lyrics_start|>[start]\nHello Привет 123 你好.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n😀 I love it 👍!\n[Lyrics]\n😀 I love it 👍!
+= <|im_start|><|caption_start|>😀 I love it 👍!<|caption_end|><|lyrics_start|>[start]\n😀 I love it 👍!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nSmile :) and wink ;-) <3\n[Lyrics]\nSmile :) and wink ;-) <3
+= <|im_start|><|caption_start|>Smile :) and wink ;-) <3<|caption_end|><|lyrics_start|>[start]\nSmile :) and wink ;-) <3<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nVisit https://example.com/page?id=5 or www.test.org today.\n[Lyrics]\nVisit https://example.com/page?id=5 or www.test.org today.
+= <|im_start|><|caption_start|>Visit https://example.com/page?id=5 or www.test.org today.<|caption_end|><|lyrics_start|>[start]\nVisit https://example.com/page?id=5 or www.test.org today.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nEmail john.doe@example.com or call +1-202-555-0143.\n[Lyrics]\nEmail john.doe@example.com or call +1-202-555-0143.
+= <|im_start|><|caption_start|>Email john.doe@example.com or call +1-202-555-0143.<|caption_end|><|lyrics_start|>[start]\nEmail john.doe@example.com or call +1-202-555-0143.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nOpen report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.\n[Lyrics]\nOpen report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= <|im_start|><|caption_start|>Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.<|caption_end|><|lyrics_start|>[start]\nOpen report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace} [bracket]\n[Lyrics]\n#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace} [bracket]
+= <|im_start|><|caption_start|>#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace} [bracket]<|caption_end|><|lyrics_start|>[start]\n#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace}\n[bracket]<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs\n[Lyrics]\n5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= <|im_start|><|caption_start|>5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs<|caption_end|><|lyrics_start|>[start]\n5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5\n[Lyrics]\n2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5
+= <|im_start|><|caption_start|>2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5<|caption_end|><|lyrics_start|>[start]\n2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHe said "hello" and she said 'goodbye'.\n[Lyrics]\nHe said "hello" and she said 'goodbye'.
+= <|im_start|><|caption_start|>He said "hello" and she said 'goodbye'.<|caption_end|><|lyrics_start|>[start]\nHe said "hello" and she said 'goodbye'.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n“Smart quotes” and ‘single ones’.\n[Lyrics]\n“Smart quotes” and ‘single ones’.
+= <|im_start|><|caption_start|>“Smart quotes” and ‘single ones’.<|caption_end|><|lyrics_start|>[start]\n“Smart quotes” and ‘single ones’.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nWait—what? No–never… Really... OK!\n[Lyrics]\nWait—what? No–never… Really... OK!
+= <|im_start|><|caption_start|>Wait—what? No–never… Really... OK!<|caption_end|><|lyrics_start|>[start]\nWait—what? No–never… Really... OK!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n(parentheses), [brackets]; semicolons: colons!\n[Lyrics]\n(parentheses), [brackets]; semicolons: colons!
+= <|im_start|><|caption_start|>(parentheses), [brackets]; semicolons: colons!<|caption_end|><|lyrics_start|>[start]\n(parentheses),\n[brackets]; semicolons: colons!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHELLO WORLD, THIS IS LOUD.\n[Lyrics]\nHELLO WORLD, THIS IS LOUD.
+= <|im_start|><|caption_start|>HELLO WORLD, THIS IS LOUD.<|caption_end|><|lyrics_start|>[start]\nHELLO WORLD, THIS IS LOUD.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nHello World This Is Title Case\n[Lyrics]\nHello World This Is Title Case
+= <|im_start|><|caption_start|>Hello World This Is Title Case<|caption_end|><|lyrics_start|>[start]\nHello World This Is Title Case<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nhElLo wOrLd\n[Lyrics]\nhElLo wOrLd
+= <|im_start|><|caption_start|>hElLo wOrLd<|caption_end|><|lyrics_start|>[start]\nhElLo wOrLd<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nＡＢＣ１２３ ﬁne x² ™ © ®\n[Lyrics]\nＡＢＣ１２３ ﬁne x² ™ © ®
+= <|im_start|><|caption_start|>ＡＢＣ１２３ ﬁne x² ™ © ®<|caption_end|><|lyrics_start|>[start]\nＡＢＣ１２３ ﬁne x² ™ © ®<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nzero​width and non breaking and tab	here\n[Lyrics]\nzero​width and non breaking and tab	here
+= <|im_start|><|caption_start|>zero​width and non breaking and tab	here<|caption_end|><|lyrics_start|>[start]\nzero​width and non breaking and tab	here<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nLine one.\nLine two.\n\nLine three.\n[Lyrics]\nLine one.\nLine two.\n\nLine three.
+= <|im_start|><|caption_start|>Line one.\nLine two.\nLine three.<|caption_end|><|lyrics_start|>[start]\nLine one.\nLine two.\n\nLine three.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nThe 2020s were the decade; the '90s were different. In '07 it changed.\n[Lyrics]\nThe 2020s were the decade; the '90s were different. In '07 it changed.
+= <|im_start|><|caption_start|>The 2020s were the decade; the '90s were different. In '07 it changed.<|caption_end|><|lyrics_start|>[start]\nThe 2020s were the decade; the '90s were different. In '07 it changed.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nVersion 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.\n[Lyrics]\nVersion 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.
+= <|im_start|><|caption_start|>Version 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.<|caption_end|><|lyrics_start|>[start]\nVersion 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nCOVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P\n[Lyrics]\nCOVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P
+= <|im_start|><|caption_start|>COVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P<|caption_end|><|lyrics_start|>[start]\nCOVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nIt costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.\n[Lyrics]\nIt costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.
+= <|im_start|><|caption_start|>It costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.<|caption_end|><|lyrics_start|>[start]\nIt costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nzorbleflax quibbitude snarfwangle blorptastic\n[Lyrics]\nzorbleflax quibbitude snarfwangle blorptastic
+= <|im_start|><|caption_start|>zorbleflax quibbitude snarfwangle blorptastic<|caption_end|><|lyrics_start|>[start]\nzorbleflax quibbitude snarfwangle blorptastic<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nThe live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.\n[Lyrics]\nThe live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.
+= <|im_start|><|caption_start|>The live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.<|caption_end|><|lyrics_start|>[start]\nThe live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nI wound the clock after the wound healed. The bass player caught a bass.\n[Lyrics]\nI wound the clock after the wound healed. The bass player caught a bass.
+= <|im_start|><|caption_start|>I wound the clock after the wound healed. The bass player caught a bass.<|caption_end|><|lyrics_start|>[start]\nI wound the clock after the wound healed. The bass player caught a bass.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nPlease read the instructions. Yesterday I read them.\n[Lyrics]\nPlease read the instructions. Yesterday I read them.
+= <|im_start|><|caption_start|>Please read the instructions. Yesterday I read them.<|caption_end|><|lyrics_start|>[start]\nPlease read the instructions. Yesterday I read them.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nRef #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.\n[Lyrics]\nRef #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.
+= <|im_start|><|caption_start|>Ref #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.<|caption_end|><|lyrics_start|>[start]\nRef #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n2am, 3 PM, 11:59pm, noon, midnight\n[Lyrics]\n2am, 3 PM, 11:59pm, noon, midnight
+= <|im_start|><|caption_start|>2am, 3 PM, 11:59pm, noon, midnight<|caption_end|><|lyrics_start|>[start]\n2am, 3 PM, 11:59pm, noon, midnight<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nMt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.\n[Lyrics]\nMt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.
+= <|im_start|><|caption_start|>Mt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.<|caption_end|><|lyrics_start|>[start]\nMt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nIt's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.\n[Lyrics]\nIt's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.
+= <|im_start|><|caption_start|>It's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.<|caption_end|><|lyrics_start|>[start]\nIt's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nA B C D E F G\n[Lyrics]\nA B C D E F G
+= <|im_start|><|caption_start|>A B C D E F G<|caption_end|><|lyrics_start|>[start]\nA B C D E F G<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\na b c\n[Lyrics]\na b c
+= <|im_start|><|caption_start|>a b c<|caption_end|><|lyrics_start|>[start]\na b c<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nx\n[Lyrics]\nx
+= <|im_start|><|caption_start|>x<|caption_end|><|lyrics_start|>[start]\nx<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nI\n[Lyrics]\nI
+= <|im_start|><|caption_start|>I<|caption_end|><|lyrics_start|>[start]\nI<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\na\n[Lyrics]\na
+= <|im_start|><|caption_start|>a<|caption_end|><|lyrics_start|>[start]\na<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nA.\n[Lyrics]\nA.
+= <|im_start|><|caption_start|>A.<|caption_end|><|lyrics_start|>[start]\nA.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nQ?\n[Lyrics]\nQ?
+= <|im_start|><|caption_start|>Q?<|caption_end|><|lyrics_start|>[start]\nQ?<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n!\n[Lyrics]\n!
+= <|im_start|><|caption_start|>!<|caption_end|><|lyrics_start|>[start]\n!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n...\n[Lyrics]\n...
+= <|im_start|><|caption_start|>...<|caption_end|><|lyrics_start|>[start]\n...<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n?!\n[Lyrics]\n?!
+= <|im_start|><|caption_start|>?!<|caption_end|><|lyrics_start|>[start]\n?!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nOK ok Ok\n[Lyrics]\nOK ok Ok
+= <|im_start|><|caption_start|>OK ok Ok<|caption_end|><|lyrics_start|>[start]\nOK ok Ok<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nTTS\n[Lyrics]\nTTS
+= <|im_start|><|caption_start|>TTS<|caption_end|><|lyrics_start|>[start]\nTTS<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nllama.cpp and SmaLLM\n[Lyrics]\nllama.cpp and SmaLLM
+= <|im_start|><|caption_start|>llama.cpp and SmaLLM<|caption_end|><|lyrics_start|>[start]\nllama.cpp and SmaLLM<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nC++ C# F# .NET\n[Lyrics]\nC++ C# F# .NET
+= <|im_start|><|caption_start|>C++ C# F# .NET<|caption_end|><|lyrics_start|>[start]\nC++ C# F# .NET<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\ntung tung tung sahur\n[Lyrics]\ntung tung tung sahur
+= <|im_start|><|caption_start|>tung tung tung sahur<|caption_end|><|lyrics_start|>[start]\ntung tung tung sahur<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nbrb lol idk omg tbh afk 2day gr8 b4\n[Lyrics]\nbrb lol idk omg tbh afk 2day gr8 b4
+= <|im_start|><|caption_start|>brb lol idk omg tbh afk 2day gr8 b4<|caption_end|><|lyrics_start|>[start]\nbrb lol idk omg tbh afk 2day gr8 b4<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nWow!!! Really??? No way...\n[Lyrics]\nWow!!! Really??? No way...
+= <|im_start|><|caption_start|>Wow!!! Really??? No way...<|caption_end|><|lyrics_start|>[start]\nWow!!! Really??? No way...<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\na-b-c\n[Lyrics]\na-b-c
+= <|im_start|><|caption_start|>a-b-c<|caption_end|><|lyrics_start|>[start]\na-b-c<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n--\n[Lyrics]\n--
+= <|im_start|><|caption_start|>--<|caption_end|><|lyrics_start|>[start]\n--<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n-5\n[Lyrics]\n-5
+= <|im_start|><|caption_start|>-5<|caption_end|><|lyrics_start|>[start]\n-5<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n+5\n[Lyrics]\n+5
+= <|im_start|><|caption_start|>+5<|caption_end|><|lyrics_start|>[start]\n+5<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n5-\n[Lyrics]\n5-
+= <|im_start|><|caption_start|>5-<|caption_end|><|lyrics_start|>[start]\n5-<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n5%\n[Lyrics]\n5%
+= <|im_start|><|caption_start|>5%<|caption_end|><|lyrics_start|>[start]\n5%<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n%5\n[Lyrics]\n%5
+= <|im_start|><|caption_start|>%5<|caption_end|><|lyrics_start|>[start]\n%5<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n$\n[Lyrics]\n$
+= <|im_start|><|caption_start|>$<|caption_end|><|lyrics_start|>[start]\n$<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n€\n[Lyrics]\n€
+= <|im_start|><|caption_start|>€<|caption_end|><|lyrics_start|>[start]\n€<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n5$\n[Lyrics]\n5$
+= <|im_start|><|caption_start|>5$<|caption_end|><|lyrics_start|>[start]\n5$<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n100,000.50\n[Lyrics]\n100,000.50
+= <|im_start|><|caption_start|>100,000.50<|caption_end|><|lyrics_start|>[start]\n100,000.50<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n1.000.000\n[Lyrics]\n1.000.000
+= <|im_start|><|caption_start|>1.000.000<|caption_end|><|lyrics_start|>[start]\n1.000.000<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n1 000 000\n[Lyrics]\n1 000 000
+= <|im_start|><|caption_start|>1 000 000<|caption_end|><|lyrics_start|>[start]\n1 000 000<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n0.0001\n[Lyrics]\n0.0001
+= <|im_start|><|caption_start|>0.0001<|caption_end|><|lyrics_start|>[start]\n0.0001<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n0\n[Lyrics]\n0
+= <|im_start|><|caption_start|>0<|caption_end|><|lyrics_start|>[start]\n0<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n00\n[Lyrics]\n00
+= <|im_start|><|caption_start|>00<|caption_end|><|lyrics_start|>[start]\n00<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n007\n[Lyrics]\n007
+= <|im_start|><|caption_start|>007<|caption_end|><|lyrics_start|>[start]\n007<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n-0\n[Lyrics]\n-0
+= <|im_start|><|caption_start|>-0<|caption_end|><|lyrics_start|>[start]\n-0<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n1e-5\n[Lyrics]\n1e-5
+= <|im_start|><|caption_start|>1e-5<|caption_end|><|lyrics_start|>[start]\n1e-5<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nThe year 1066 and 1776 and 2023 and 0012.\n[Lyrics]\nThe year 1066 and 1776 and 2023 and 0012.
+= <|im_start|><|caption_start|>The year 1066 and 1776 and 2023 and 0012.<|caption_end|><|lyrics_start|>[start]\nThe year 1066 and 1776 and 2023 and 0012.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nSection 3.2.1, Figure 4a, Table B-2.\n[Lyrics]\nSection 3.2.1, Figure 4a, Table B-2.
+= <|im_start|><|caption_start|>Section 3.2.1, Figure 4a, Table B-2.<|caption_end|><|lyrics_start|>[start]\nSection 3.2.1, Figure 4a, Table B-2.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nI've got 99 problems but a glitch ain't one.\n[Lyrics]\nI've got 99 problems but a glitch ain't one.
+= <|im_start|><|caption_start|>I've got 99 problems but a glitch ain't one.<|caption_end|><|lyrics_start|>[start]\nI've got 99 problems but a glitch ain't one.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nShe sells seashells by the seashore.\n[Lyrics]\nShe sells seashells by the seashore.
+= <|im_start|><|caption_start|>She sells seashells by the seashore.<|caption_end|><|lyrics_start|>[start]\nShe sells seashells by the seashore.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nPeter Piper picked a peck of pickled peppers.\n[Lyrics]\nPeter Piper picked a peck of pickled peppers.
+= <|im_start|><|caption_start|>Peter Piper picked a peck of pickled peppers.<|caption_end|><|lyrics_start|>[start]\nPeter Piper picked a peck of pickled peppers.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nTo be, or not to be, that is the question.\n[Lyrics]\nTo be, or not to be, that is the question.
+= <|im_start|><|caption_start|>To be, or not to be, that is the question.<|caption_end|><|lyrics_start|>[start]\nTo be, or not to be, that is the question.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nWe hold these truths to be self-evident, that all men are created equal.\n[Lyrics]\nWe hold these truths to be self-evident, that all men are created equal.
+= <|im_start|><|caption_start|>We hold these truths to be self-evident, that all men are created equal.<|caption_end|><|lyrics_start|>[start]\nWe hold these truths to be self-evident, that all men are created equal.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n"Quote at start" and end "quote"\n[Lyrics]\n"Quote at start" and end "quote"
+= <|im_start|><|caption_start|>"Quote at start" and end "quote"<|caption_end|><|lyrics_start|>[start]\n"Quote at start" and end "quote"<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n'single' 'quotes'\n[Lyrics]\n'single' 'quotes'
+= <|im_start|><|caption_start|>'single' 'quotes'<|caption_end|><|lyrics_start|>[start]\n'single' 'quotes'<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nit's ‘fine’\n[Lyrics]\nit's ‘fine’
+= <|im_start|><|caption_start|>it's ‘fine’<|caption_end|><|lyrics_start|>[start]\nit's ‘fine’<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nALL-CAPS-WORD and MiXeD-CaSe-WoRd\n[Lyrics]\nALL-CAPS-WORD and MiXeD-CaSe-WoRd
+= <|im_start|><|caption_start|>ALL-CAPS-WORD and MiXeD-CaSe-WoRd<|caption_end|><|lyrics_start|>[start]\nALL-CAPS-WORD and MiXeD-CaSe-WoRd<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nun-ignorable over-the-top\n[Lyrics]\nun-ignorable over-the-top
+= <|im_start|><|caption_start|>un-ignorable over-the-top<|caption_end|><|lyrics_start|>[start]\nun-ignorable over-the-top<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\ne-mail, E-Mail, x-ray\n[Lyrics]\ne-mail, E-Mail, x-ray
+= <|im_start|><|caption_start|>e-mail, E-Mail, x-ray<|caption_end|><|lyrics_start|>[start]\ne-mail, E-Mail, x-ray<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n123abc abc123 a1b2c3 1a\n[Lyrics]\n123abc abc123 a1b2c3 1a
+= <|im_start|><|caption_start|>123abc abc123 a1b2c3 1a<|caption_end|><|lyrics_start|>[start]\n123abc abc123 a1b2c3 1a<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n3D 2nd-hand 24/7 9-to-5\n[Lyrics]\n3D 2nd-hand 24/7 9-to-5
+= <|im_start|><|caption_start|>3D 2nd-hand 24/7 9-to-5<|caption_end|><|lyrics_start|>[start]\n3D 2nd-hand 24/7 9-to-5<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\n¿Qué tal? ¡Hola!\n[Lyrics]\n¿Qué tal? ¡Hola!
+= <|im_start|><|caption_start|>¿Qué tal? ¡Hola!<|caption_end|><|lyrics_start|>[start]\n¿Qué tal? ¡Hola!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nOlá, tudo bem? Você é ótimo.\n[Lyrics]\nOlá, tudo bem? Você é ótimo.
+= <|im_start|><|caption_start|>Olá, tudo bem? Você é ótimo.<|caption_end|><|lyrics_start|>[start]\nOlá, tudo bem? Você é ótimo.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nGrüß Gott, schöne Grüße!\n[Lyrics]\nGrüß Gott, schöne Grüße!
+= <|im_start|><|caption_start|>Grüß Gott, schöne Grüße!<|caption_end|><|lyrics_start|>[start]\nGrüß Gott, schöne Grüße!<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nÇa va très bien, merci.\n[Lyrics]\nÇa va très bien, merci.
+= <|im_start|><|caption_start|>Ça va très bien, merci.<|caption_end|><|lyrics_start|>[start]\nÇa va très bien, merci.<|lyrics_end|><|im_end|><|audio_start|>
+case 		[Tags]\nA very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.\n[Lyrics]\nA very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.
+= <|im_start|><|caption_start|>A very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.<|caption_end|><|lyrics_start|>[start]\nA very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.<|lyrics_end|><|im_end|><|audio_start|>

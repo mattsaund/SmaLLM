@@ -16,8 +16,9 @@ side of that comparison.
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
 | `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
+| `prompt.cpp` | The prompts that speech models' "tts" templates write, rendered by llama.cpp's own Jinja engine, for `tests/golden/tts`. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
-| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, and fixes to the converter for CogVLM2, SenseNova and Gemma 3n. |
+| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -121,6 +122,36 @@ SMALLM_JINJA_CASES=cases.json \
 Of b12711's 1,066 cases, 878 come out the same and 166 are refused by both.
 The others are templates that jinja2 refuses and SmaLLM runs, for a loop over
 `None` or `list.append`, and one that relies on HTML escaping.
+
+## Compare the templates of speech models
+
+Some speech models carry a "tts" template beside their chat template, which
+llama.cpp renders before the model speaks: it spells out numbers and turns
+English into phonemes, with functions that chat templates do not have
+(`common/chat-tts-norm.cpp`). `prompt.cpp` renders such a template for a list
+of texts with llama.cpp's own Jinja engine, the dictionaries in the model's
+file and the letter-to-sound model of its mmproj file, if it is given one.
+It is built from the engine's sources rather than its library, so that the
+engine of a tree with `standard.patch` (see below) is the one that runs:
+
+```sh
+c++ -O2 -std=c++17 tools/reference/prompt.cpp llama.cpp/common/jinja/*.cpp \
+    llama.cpp/common/chat-tts-norm.cpp llama.cpp/common/json.cpp \
+    llama.cpp/common/unicode.cpp -o prompt -Illama.cpp/common -Illama.cpp/include \
+    -Illama.cpp/ggml/include -Illama.cpp/tools/mtmd -Illama.cpp/vendor \
+    -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base
+./prompt Kokoro-82M-F32.gguf - cases.txt prompts.txt
+./prompt MiniMaxAI-MiniMax-Music3-tts.jinja - cases.txt prompts.txt
+```
+
+Each line of the cases is a language, a tab, a voice, a tab and a text, and
+the program writes a line for each: `=` and the prompt, or `!` and an error.
+A newline in a text is `\n`. A template file may take the place of the model.
+`tests/golden/tts` holds cases and prompts for Kokoro, tiny-voca, ZONOS3 and
+MiniMax Music 3: texts with numbers, money, dates, abbreviations, symbols,
+accents, other scripts, emoji and nothing at all, a few hundred for each.
+SmaLLM writes every one of them as the patched llama.cpp does, and
+`tests/compare.rs` compares any other list (`SMALLM_COMPARE_TTS`).
 
 ## Compare speed
 
@@ -288,6 +319,16 @@ even a 32-bit one. From the pixels on, that moved faint rows of
 GLM-5.3-Flash to 0.87 and of MiniMax-M3 to 0.98 against the models' own
 code. With the patch both match it to 1.000000, as SmaLLM does.
 
+The templates of speech models are ports of Python code: Kokoro's of misaki
+and tiny-voca's of dizione. llama.cpp's Jinja engine measures, cuts and
+indexes strings by bytes, where Python counts characters. Kokoro's template
+weighs the phonemes of the parts of a word like "ALL-CAPS-WORD" by their
+length, as misaki does, and with bytes it stressed the wrong part. The
+engine's `int` of a text reads 32 bits, so 3000000000 was "zero". With the
+patch strings are measured in characters and `int` reads 64 bits, and
+SmaLLM writes every prompt of `tests/golden/tts` as the patched build does.
+Three of Kokoro's 272 differ without it.
+
 Build it beside the release's libraries and point the harness at it:
 
 ```sh
@@ -363,9 +404,11 @@ and writes the samples and the hidden states that the synthesizer was given.
 channels. `REF_SEED` seeds the noise of synthesizers that draw some (42 by
 default), so that SmaLLM can draw the same.
 
-`tests/compare.rs` holds SmaLLM to both. Given the same states, it compares
-the waves of the synthesizers alone. Given the text, it compares the tokens
-and then the waves of the whole loop.
+LFM3's loop reads a prompt that `llama-tts` renders with the model's "tts"
+chat template. A C program cannot run the template, so `speak` writes it as
+the template does in its own language and voice, English and female, and
+prints its ids. LFM3's synthesizer draws the order of each frame's
+codebooks from the seed, even when it takes the most likely codes.
 
 Some loops pick the codes of each frame in the helper, which shows none of
 them: ZONOS3's reads ten codes off each hidden state. `gen.c` defines
@@ -373,10 +416,19 @@ them: ZONOS3's reads ten codes off each hidden state. `gen.c` defines
 helper's calls too, and so `speak` prints a `row` line for each row of codes
 the language model reads and a `wav` line for the frames each `GEN_WAV`
 step decodes. For ZONOS3, the file of states then holds the state that
-each frame was read off, the last one too. `wav` flushes the synthesizers
-that make their waves a piece at a time (ZONOS3, LFM3), so that it writes
-all of the wave. `speak` speaks with the file's first voice where it has
+each frame was read off, the last one too. `wav` flushes ZONOS3's
+synthesizer, which makes its wave a piece at a time, so that it writes all
+of the wave. `speak` speaks with the file's first voice where it has
 voices, as `llama-tts` does. `REF_VOICE` names another, `REF_SPEAKER` a
 sound file whose voice to clone, and `REF_TEMP` the temperature of the codes
 the helper draws (0, the most likely, by default). `REF_FLASH=0` turns off
 flash attention, as for `media.c`.
+
+`tests/compare.rs` holds SmaLLM to all of them. Given the same states, it
+compares the waves of the synthesizers alone, and LFM3's and ZONOS3's codes
+drawn from them as well. Given codes, it compares a codec alone, and given
+a state, one `GEN_CODE` step. Given the text, it compares the tokens and
+then the waves of the whole loop. LFM3 writes no tokens: there it compares
+the prompt's length and the frames by their sound. ZONOS3 writes no tokens
+either: there it compares its rows of codes, and it compares the states of
+its language model with llama.cpp's and the row of a speaker's clip.
