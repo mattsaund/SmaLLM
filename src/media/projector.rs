@@ -325,12 +325,21 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
             _ => Err(Error::format(format!("{key} is missing or out of range"))),
         }
     };
+    // An encoder without blocks has none of them and no network, as
+    // SenseNova U1's two convolutions have, and its file says zero.
+    let count = |name: &str| {
+        let key = key(name);
+        match file.get_usize(&key) {
+            Some(value) if value <= 1 << 20 => Ok(value),
+            _ => Err(Error::format(format!("{key} is missing or out of range"))),
+        }
+    };
     let eps = file.get_f32(&key("attention.layer_norm_epsilon"));
     Ok(Settings {
         projector: projector.to_string(),
         width: number("embedding_length")?,
-        n_ff: number("feed_forward_length")?,
-        layers: number("block_count")?,
+        n_ff: count("feed_forward_length")?,
+        layers: count("block_count")?,
         heads: number("attention.head_count")?,
         eps: eps
             .filter(|eps| eps.is_finite() && *eps >= 0.0)
@@ -358,7 +367,7 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "lfm3vl") => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "paddleocr") => ("<|IMAGE_START|>", "<|IMAGE_END|>"),
-        (Kind::Image, "dots_ocr") => ("<|img|>", "<|endofimg|>"),
+        (Kind::Image, "dots_ocr" | "dots3note_v") => ("<|img|>", "<|endofimg|>"),
         (Kind::Image, "gemma4v" | "gemma4uv") => ("<|image>", "<image|>"),
         (Kind::Image, "pixtral") => ("", "[IMG_END]"),
         (Kind::Image, "lightonocr") => ("<|im_start|>", "<|im_end|>"),
@@ -369,8 +378,18 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "exaone4_5") => ("<vision>", "</vision>"),
         (Kind::Image, "inkling2v") => ("<|content_image|>", ""),
         (Kind::Image, "muse-glimmer") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "minimax_m3") => ("]<]start of image[>[", "]<]end of image[>["),
+        (Kind::Image, "yasa2") => ("<image>", "</image>"),
+        (Kind::Image, "sensenova_u1") => ("<img>", "</img>"),
+        (Kind::Image, "cohere2v") => ("<|START_OF_IMG|>", "<|END_OF_IMG|>"),
+        (Kind::Image, "mimovl") => ("<|vision_start|>", "<|vision_end|>"),
+        (Kind::Image, "nemotron_omni") => ("<img>", "</img>"),
+        (Kind::Image, "hy_v4_flash") => (
+            "<｜hy_image▁start:opensource｜>",
+            "<｜hy_image▁end:opensource｜>",
+        ),
         (Kind::Image, "granite4_vision") => ("", "\n"),
-        (Kind::Image, "glm4v") => ("<|begin_of_image|>", "<|end_of_image|>"),
+        (Kind::Image, "glm4v" | "glm5v") => ("<|begin_of_image|>", "<|end_of_image|>"),
         (Kind::Image, "hunyuanvl") => (
             "<｜hy_place▁holder▁no▁100｜>",
             "<｜hy_place▁holder▁no▁101｜>",
@@ -381,7 +400,12 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Sound, "musicflamingo") => ("<sound>", ""),
         (Kind::Sound, "higgs_audio") => ("<|audio_bos|>", "<|audio_eos|>"),
         (Kind::Sound, "gemma4a" | "gemma4ua") => ("<|audio>", "<audio|>"),
+        // As Gemma 3n's processor writes them, blank lines around.
+        (Kind::Sound, "gemma3na") => ("\n\n<start_of_audio>", "<end_of_audio>\n\n"),
         (Kind::Sound, "muse-spark-audio") => ("<|soft_audio_start|>", "<|soft_audio_end|>"),
+        (Kind::Sound, "vibevoice_asr") => ("<|object_ref_start|>", "<|object_ref_end|>"),
+        (Kind::Sound, "mimo_audio") => ("<|mimo_audio_start|>", "<|mimo_audio_end|>"),
+        (Kind::Sound, "dots3note_a") => ("<|audio_comp_start|>", "<|audio_comp_end|>"),
         _ => ("", ""),
     }
 }

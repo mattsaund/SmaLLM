@@ -11,6 +11,14 @@
 //! blocks after it read a quarter of the rows, and the pieces are whole
 //! squares of 4 by 4 patches.
 //!
+//! MiniCPM-V 4.7's (`minicpmv4_7`) is 4.6's, and its pieces are one piece of
+//! media on a canvas (`Canvas` in `model/media.rs`): the whole image, then
+//! the slices, with the rows of the markers between them, which the file
+//! keeps (`v.tok_embd_sep`: `</image>`, `<slice>`, `</slice>` and a line
+//! break). Its model places them on the canvas, and so does SmaLLM.
+//! llama.cpp counts the markers on as text and goes on after the image from
+//! fewer places than the model does.
+//!
 //! An image is read as MiniCPM-V's own processor reads it. One that covers
 //! no more than a slice of 448 by 448 pixels is resized to about that area
 //! with its shape kept. A larger one is read whole at about that size, and
@@ -42,7 +50,7 @@ use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Matrix, Media, Norm, hash_bytes};
+use crate::model::{Canvas, Layout, Linear, Matrix, Media, Norm, hash_bytes};
 
 /// The side of the table of learned positions.
 const BUCKETS: usize = 70;
@@ -67,6 +75,9 @@ pub(crate) struct MiniCpmV {
     max_slices: usize,
     /// MiniCPM-V 4.6's merger within the encoder, where the file has one.
     inner: Option<Box<InnerMerger>>,
+    /// MiniCPM-V 4.7's rows of `</image>`, `<slice>`, `</slice>` and a line
+    /// break, one after another.
+    separators: Option<Vec<f32>>,
 }
 
 /// MiniCPM-V 4.6's merger within the encoder, after block `after`: attention
@@ -142,7 +153,8 @@ impl MiniCpmV {
             return Err(Error::format("the positions have another width"));
         }
         let ocr = settings.projector == "minicpm_ocr_1_0";
-        let v46 = settings.projector == "minicpmv4_6";
+        let v47 = settings.projector == "minicpmv4_7";
+        let v46 = settings.projector == "minicpmv4_6" || v47;
         let version = file.get_usize("clip.minicpmv_version").unwrap_or(2);
         if !ocr && !v46 && !matches!(version, 2..=6 | 100_045) {
             return Err(Error::unsupported(format!("MiniCPM-V's version {version}")));
@@ -190,8 +202,15 @@ impl MiniCpmV {
                 common.patch_size,
             ),
         };
+        let separators = match (v47, &projection) {
+            (true, Projection::Merger { down, .. }) => {
+                Some(projector.vector("v.tok_embd_sep", 4 * down.rows)?)
+            }
+            _ => None,
+        };
         Ok(MiniCpmV {
             positions: positions.matrix,
+            separators,
             projection,
             align,
             old_slices: !ocr && !v46 && version == 2,
@@ -230,6 +249,11 @@ impl MiniCpmV {
             best_resize(width as f64, height as f64, size, align, grid.is_none());
         let overview = resize::resize(image, overview_width, overview_height, Filter::Bicubic);
         pieces.push(markup("<image>"));
+        if let Some(separators) = &self.separators {
+            let canvas = self.canvas(projector, image, &overview, grid, separators, id)?;
+            pieces.push(Piece::Media(canvas));
+            return Ok(pieces);
+        }
         pieces.push(Piece::Media(self.piece(projector, &overview, id, 0)?));
         pieces.push(markup("</image>"));
         let Some((across, down)) = grid else {
@@ -270,6 +294,62 @@ impl MiniCpmV {
         Ok(pieces)
     }
 
+    /// MiniCPM-V 4.7's image as one piece of media on its canvas: the whole
+    /// image's rows and `</image>`, then each slice's between `<slice>` and
+    /// `</slice>`, line by line, with a line break after each line but the
+    /// last, and a line break at the end, which the prompt keeps only where
+    /// the text after the image starts with one.
+    fn canvas(
+        &self,
+        projector: &Projector,
+        image: &Image,
+        overview: &Image,
+        grid: Option<(usize, usize)>,
+        separators: &[f32],
+        id: u64,
+    ) -> Result<Arc<Media>> {
+        let out = self.width();
+        let marker = |index: usize| &separators[index * out..(index + 1) * out];
+        let (mut rows, whole) = self.piece_rows(projector, overview)?;
+        rows.extend_from_slice(marker(0));
+        let (mut slices, mut slice) = ((0, 0), (0, 0));
+        if let Some((across, down)) = grid {
+            let (size, align) = (self.common.image_size, self.align);
+            let (refined_width, refined_height) =
+                refine_size(image.width(), image.height(), (across, down), size, align);
+            let refined = resize::resize(image, refined_width, refined_height, Filter::Bicubic);
+            let (slice_width, slice_height) = (refined_width / across, refined_height / down);
+            for y in 0..down {
+                for x in 0..across {
+                    let part = resize::crop(
+                        &refined,
+                        x * slice_width,
+                        y * slice_height,
+                        slice_width,
+                        slice_height,
+                    );
+                    rows.extend_from_slice(marker(1));
+                    let (part_rows, sides) = self.piece_rows(projector, &part)?;
+                    rows.extend(part_rows);
+                    rows.extend_from_slice(marker(2));
+                    if x + 1 == across && y + 1 < down {
+                        rows.extend_from_slice(marker(3));
+                    }
+                    slice = sides;
+                }
+            }
+            slices = (across, down);
+        }
+        rows.extend_from_slice(marker(3));
+        let canvas = Canvas {
+            overview: whole,
+            slices,
+            slice,
+            newline: true,
+        };
+        Ok(Arc::new(Media::new(rows, out, Layout::Canvas(canvas), id)?))
+    }
+
     /// The rows of one piece of the image, whole patches a side: a row for
     /// each of the resampler's queries.
     fn piece(
@@ -279,6 +359,18 @@ impl MiniCpmV {
         id: u64,
         index: usize,
     ) -> Result<Arc<Media>> {
+        let (rows, _) = self.piece_rows(projector, image)?;
+        let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
+        Ok(Arc::new(Media::new(rows, self.width(), Layout::Line, id)?))
+    }
+
+    /// The rows of one piece of the image, and how many there are across
+    /// and down where they make a grid (the mergers' squares).
+    fn piece_rows(
+        &self,
+        projector: &Projector,
+        image: &Image,
+    ) -> Result<(Vec<f32>, (usize, usize))> {
         let (width, height) = (image.width(), image.height());
         let p = self.common.patch_size;
         let (across, down) = (width / p, height / p);
@@ -340,8 +432,7 @@ impl MiniCpmV {
                 rows
             }
         };
-        let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
-        Ok(Arc::new(Media::new(rows, self.width(), Layout::Line, id)?))
+        Ok((rows, (columns.div_ceil(2), lines.div_ceil(2))))
     }
 }
 
@@ -586,7 +677,7 @@ impl Resampler {
 
 /// `length` rounded to the nearest whole multiple of `align`, halves to
 /// even as Python rounds them, and at least one.
-fn ensure_divide(length: f64, align: usize) -> usize {
+pub(crate) fn ensure_divide(length: f64, align: usize) -> usize {
     ((length / align as f64).round_ties_even() as usize * align).max(align)
 }
 
@@ -594,7 +685,7 @@ fn ensure_divide(length: f64, align: usize) -> usize {
 /// `height`, in whole multiples of `align`, as MiniCPM-V's processor's
 /// `find_best_resize` computes it in double precision. A smaller image
 /// keeps its size unless `upscale` is set.
-fn best_resize(
+pub(crate) fn best_resize(
     width: f64,
     height: f64,
     size: usize,
@@ -615,7 +706,12 @@ fn best_resize(
 /// more than one slice of `size`, and otherwise, of the grids of as many
 /// slices as it covers and one more or fewer, never one nor more than
 /// `most`, the one whose shape is nearest the image's.
-fn sliced_grid(width: usize, height: usize, size: usize, most: usize) -> Option<(usize, usize)> {
+pub(crate) fn sliced_grid(
+    width: usize,
+    height: usize,
+    size: usize,
+    most: usize,
+) -> Option<(usize, usize)> {
     let log_ratio = (width as f64 / height as f64).ln();
     let ratio = (width * height) as f64 / (size * size) as f64;
     let multiple = (ratio.ceil() as usize).min(most);
@@ -642,7 +738,7 @@ fn sliced_grid(width: usize, height: usize, size: usize, most: usize) -> Option<
 /// The size the image is resized to before it is cut into `grid` slices:
 /// each slice about `size` a side with the image's shape, in whole
 /// multiples of `align`.
-fn refine_size(
+pub(crate) fn refine_size(
     width: usize,
     height: usize,
     grid: (usize, usize),

@@ -972,6 +972,19 @@ pub struct Config {
     /// The sections take turns pair by pair, as in Qwen3-VL's M-RoPE, rather
     /// than following each other.
     pub rope_interleaved: bool,
+    /// How many rows of sound the text of a model that transcribes as it
+    /// hears lags behind (Voxtral Realtime). Its layers scale what their
+    /// networks read by a function of it.
+    pub realtime_delay: Option<usize>,
+    /// The rotary base of the second half of each head in a model that turns
+    /// it by the place in an image (SenseNova U1): its first quarter by the
+    /// line and its second by the column, counted from zero, each its own
+    /// rotation of halves. Text holds both at zero, so it does not turn.
+    pub spatial_rope: Option<f32>,
+    /// Whether the blocks read the rows of an image with maps of their own
+    /// (CogVLM's visual experts). Such an image's rows after its first share
+    /// one place, which the session gives them.
+    pub visual_experts: bool,
     /// Blocks after which rows of media add more of their own (Qwen3-VL's
     /// deepstack). A row of media is then this many more rows of the width
     /// of the model side by side after its embedding, and block `i` adds
@@ -1125,6 +1138,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether the rows of media take positions of four numbers, the time,
+    /// the line, the column and a fourth: in models that turn parts of a
+    /// head by the place in an image (M-RoPE, and SenseNova U1's halves),
+    /// and in CogVLM, whose image rows share a place.
+    pub fn places_media(&self) -> bool {
+        self.rope_sections.is_some() || self.spatial_rope.is_some() || self.visual_experts
+    }
+
     /// A model that differs in nothing from what most of them have.
     pub(super) fn plain(
         file: &Gguf,
@@ -1161,6 +1182,9 @@ impl Config {
             alibi: 0.0,
             rope_sections: None,
             rope_interleaved: false,
+            realtime_delay: None,
+            spatial_rope: None,
+            visual_experts: false,
             deepstack: 0,
             deepstack_map: Vec::new(),
             rope_attn_factor: 1.0,

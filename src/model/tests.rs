@@ -344,14 +344,15 @@ mod oracle {
                 None => interpolation,
             };
             // Each pair rotates by one of the four numbers of a position
-            // (M-RoPE), or all by the first. Qwen3-VL's axes take turns, three
-            // pairs to a turn, and what is left over goes to the fourth. Text
-            // and images are at zero along the fourth.
+            // (M-RoPE), or all by the first. Qwen3-VL's line and column take
+            // turns, three pairs to a turn, and the time has the rest, as
+            // Qwen's code turns them. Text and images are at zero along the
+            // fourth, which only other sections use.
             let axis = config.rope_sections.map_or(0, |sections| {
                 let at = i % sections.iter().sum::<usize>();
                 if config.rope_interleaved {
-                    let turn = (0..3).find(|&axis| at % 3 == axis && at < 3 * sections[axis]);
-                    return turn.unwrap_or(3);
+                    let turn = (1..3).find(|&axis| at % 3 == axis && at < 3 * sections[axis]);
+                    return turn.unwrap_or(0);
                 }
                 let mut end = 0;
                 (0..4)

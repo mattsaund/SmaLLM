@@ -26,12 +26,19 @@
 //! | `llava.rs`     | LLaVA's graph: LLaVA, Yi-VL, MobileVLM V2, Granite.  |
 //! | `minicpmv.rs`  | MiniCPM-V's slices, resampler and mergers.           |
 //! | `deepseekocr.rs` | DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2. |
-//! | `deepseekv4.rs` | DeepSeek-V4.1's ViT, aligner and block of rows.     |
-//! | `hunyuan.rs`   | HunyuanOCR's ViT and convolution projector.          |
+//! | `deepseekv4.rs` | DeepSeek-V4's and V4.1's ViT, aligner and blocks.  |
+//! | `hunyuan.rs`   | HunyuanOCR's and Hy4's ViT and convolutions.         |
 //! | `magevl.rs`    | Mage-VL's ViT, whose pairs turn by two angles.       |
 //! | `phi4.rs`      | Phi-4-reasoning-vision's SigLIP 2 at its own size.   |
 //! | `inkling.rs`   | Inkling 2's ViT with a class row and a 2D rope.      |
 //! | `glimmer.rs`   | Muse Glimmer's ViT, in windows of 32 by 32 patches.  |
+//! | `step3.rs`     | Step3-VL's ViT on windows and an overview.           |
+//! | `minimax.rs`   | MiniMax-M3's ViT, a rope on part of each head.       |
+//! | `yasa.rs`      | Reka Edge's ConvNeXt V2 on tiles and whole images.   |
+//! | `sensenova.rs` | SenseNova U1's two convolutions and turned rows.     |
+//! | `cohere.rs`    | Command A's SigLIP tiles and gated network.          |
+//! | `mimovl.rs`    | MiMo-V2.5's ViT, its banded blocks turned.           |
+//! | `cogvlm.rs`    | CogVLM's EVA2-CLIP, norms after, gated network.      |
 //! | `granite4v.rs` | Granite Vision 4.1's SigLIP and Q-Former streams.    |
 //! | `mobilenet.rs` | Gemma 3n's MobileNetV5, a convolutional network.     |
 //! | `lfm3vl.rs`    | LFM3's, with gated convolutions and attention.       |
@@ -43,15 +50,23 @@
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 //! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
-//! | `gemma4a.rs`   | Gemma 4's encoder of sounds, a Conformer.            |
+//! | `gemma4a.rs`   | Gemma 4's and Gemma 3n's encoders of sounds.         |
 //! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
+//! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
 //! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
+//! | `vibevoice.rs` | VibeVoice-ASR's two causal ConvNeXt towers.          |
+//! | `voxtralrt.rs` | Voxtral Realtime's encoder, and its transcription.   |
+//! | `transcribe.rs` | Nemotron Transcribe's encoders of speech and speakers. |
+//! | `mimoaudio.rs` | MiMo-V2.5's audio tokenizer and its codes' Qwen2.    |
 
+mod cogvlm;
+mod cohere;
 mod conformer;
 mod deepseekocr;
 mod deepseekv4;
+mod dots3a;
 mod gemm;
 mod gemma4;
 mod gemma4a;
@@ -68,7 +83,10 @@ mod lfm3vl;
 mod llama4;
 mod llava;
 mod magevl;
+mod mimoaudio;
+mod mimovl;
 mod minicpmv;
+mod minimax;
 mod mobilenet;
 mod nemotron;
 mod paddle;
@@ -78,10 +96,18 @@ mod projector;
 mod qwen;
 mod qwen3a;
 mod resize;
+mod sensenova;
 mod spark;
+mod step3;
+mod transcribe;
+mod vibevoice;
 mod vision;
 mod vit;
+mod voxtralrt;
 mod whisper;
+mod yasa;
+
+pub(crate) use whisper::gelu_exact;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -188,6 +214,11 @@ fn new_marker() -> String {
 /// llama.cpp does, and each attachment's pieces go where its marker was.
 /// `add_special` begins the prompt as the tokenizer begins a text. A marker
 /// that is not in the text leaves its attachment out.
+///
+/// A MiniCPM-V 4.7 image counts a line break right after it as its own
+/// (see [`Canvas`](crate::model::Canvas)). It ends in that line break's
+/// row, and takes the line break from the text after it where there is
+/// one, or leaves the row out where there is none.
 pub fn prompt_of(
     tokenizer: &Tokenizer,
     parts: &[(&str, bool)],
@@ -200,24 +231,35 @@ pub fn prompt_of(
     let mut first = true;
     // The images numbered so far.
     let mut images = 0usize;
+    // A MiniCPM-V 4.7 image that waits for the text after it.
+    let mut waiting: Option<Arc<Media>> = None;
     let flush = |run: &mut Vec<(&str, bool)>, prompt: &mut Prompt, first: &mut bool| {
         let tokens = tokenizer.encode_parts(run, add_special && *first);
         prompt.push_tokens(&tokens);
         run.clear();
         *first = false;
     };
-    for &(text, markup) in parts {
-        let mut rest = text;
+    for (index, &(text, markup)) in parts.iter().enumerate() {
+        let next = parts.get(index + 1).map_or("", |part| part.0);
+        let mut rest = settle(&mut waiting, &mut prompt, text, next);
         while let Some((at, attachment)) = next_marker(rest, attachments) {
             run.push((&rest[..at], markup));
             flush(&mut run, &mut prompt, &mut first);
             for piece in &attachment.pieces {
+                // Pieces after a waiting image are not text that starts with
+                // a line break.
+                if let Some(media) = waiting.take() {
+                    prompt.push_media(cut_newline(&media));
+                }
                 match piece {
                     Piece::Markup(text) => {
                         let tokens = tokenizer.encode_parts(&[(text.as_str(), true)], false);
                         prompt.push_tokens(&tokens);
                     }
                     Piece::Token(token) => prompt.push_tokens(&[*token]),
+                    Piece::Media(media) if media.canvas().is_some_and(|c| c.newline) => {
+                        waiting = Some(Arc::clone(media));
+                    }
                     Piece::Media(media) => prompt.push_media(Arc::clone(media)),
                     Piece::ImageId => {
                         let text = format!("<image_id>{images}</image_id>");
@@ -228,13 +270,57 @@ pub fn prompt_of(
                 }
             }
             rest = &rest[at + attachment.marker.len()..];
+            rest = settle(&mut waiting, &mut prompt, rest, next);
         }
         run.push((rest, markup));
+    }
+    if let Some(media) = waiting.take() {
+        prompt.push_media(cut_newline(&media));
     }
     if run.iter().any(|(text, _)| !text.is_empty()) || first {
         flush(&mut run, &mut prompt, &mut first);
     }
     prompt
+}
+
+/// Puts a MiniCPM-V 4.7 image that waits for the text after it into
+/// `prompt`, once `text` is that text: whole where `text` starts with a line
+/// break that is a token of its own, which it then takes from `text`, and
+/// without its line break otherwise. `next` is the text of the part after,
+/// where `text` may run on. Empty text leaves the image waiting.
+fn settle<'t>(
+    waiting: &mut Option<Arc<Media>>,
+    prompt: &mut Prompt,
+    text: &'t str,
+    next: &str,
+) -> &'t str {
+    if waiting.is_none() || text.is_empty() {
+        return text;
+    }
+    let media = waiting.take().expect("an image waits");
+    // A line break runs into the next one, after blanks, in one token.
+    let lone = |after: &str| {
+        let blanks = after.len() - after.trim_start_matches([' ', '\t']).len();
+        !after[blanks..].starts_with(['\n', '\r'])
+    };
+    match text.strip_prefix('\n') {
+        Some(after) if lone(after) && (!after.is_empty() || lone(next)) => {
+            prompt.push_media(media);
+            after
+        }
+        _ => {
+            prompt.push_media(cut_newline(&media));
+            text
+        }
+    }
+}
+
+/// A MiniCPM-V 4.7 image without the line break it ends in.
+fn cut_newline(media: &Arc<Media>) -> Arc<Media> {
+    match media.without_newline() {
+        Some(cut) => Arc::new(cut),
+        None => Arc::clone(media),
+    }
 }
 
 /// The first marker of `attachments` in `text`: where it is, and whose.
@@ -313,5 +399,40 @@ mod tests {
         );
         let both = attachments[1].marker().len() + attachments[2].marker().len();
         assert_eq!(with_markers("x", &attachments[1..]).len(), 1 + both);
+    }
+
+    #[test]
+    fn a_minicpm_v_4_7_image_takes_the_line_break_after_it() {
+        let model = Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap();
+        let tokenizer = model.tokenizer();
+        // A whole image of 2 rows, `</image>` and the line break.
+        let canvas = crate::model::Canvas {
+            overview: (2, 1),
+            slices: (0, 0),
+            slice: (0, 0),
+            newline: true,
+        };
+        let image = Arc::new(Media::new(vec![0.5; 16], 4, Layout::Canvas(canvas), 7).unwrap());
+        let image = Attachment::new(vec![Piece::Media(image)]);
+        let rows = |text: String| {
+            let prompt = prompt_of(
+                tokenizer,
+                &[(text.as_str(), false)],
+                std::slice::from_ref(&image),
+                false,
+            );
+            let media = &prompt.media()[0].media;
+            (media.len(), prompt.tokens()[media.len()..].to_vec())
+        };
+        let alone = |text: &str| tokenizer.encode_parts(&[(text, false)], false);
+        // A line break of its own after the image is the image's last row.
+        assert_eq!(rows(format!("{}\nw1", image.marker())), (4, alone("w1")));
+        // Other text, two line breaks, or no text leave the row out.
+        assert_eq!(rows(format!("{}w1", image.marker())), (3, alone("w1")));
+        assert_eq!(
+            rows(format!("{}\n\nw1", image.marker())),
+            (3, alone("\n\nw1"))
+        );
+        assert_eq!(rows(image.marker().to_string()), (3, Vec::new()));
     }
 }

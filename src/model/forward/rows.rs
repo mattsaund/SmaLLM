@@ -27,10 +27,27 @@ pub(super) enum Seen<'a> {
 impl Seen<'_> {
     /// The rows that row `row` of the batch attends to, which is at
     /// `position`. `own` holds them where they are one range.
-    fn of<'s>(&'s self, row: usize, position: usize, own: &'s mut Range<u32>) -> &'s [Range<u32>] {
+    ///
+    /// `span` holds the places of the row's part when the part sees itself
+    /// both ways, as DeepSeek V4's image does. Its window reaches back to
+    /// the part's start, where that is further, and on to its end: what
+    /// DeepSeek's `get_window_topk_idxs_visible` gives.
+    fn of<'s>(
+        &'s self,
+        row: usize,
+        position: usize,
+        span: Option<&Range<usize>>,
+        own: &'s mut Range<u32>,
+    ) -> &'s [Range<u32>] {
         let rows = match self {
             Seen::All(ratio) => 0..(position + 1) / ratio,
-            Seen::Window(window) => (position + 1).saturating_sub(*window)..position + 1,
+            Seen::Window(window) => {
+                let rows = (position + 1).saturating_sub(*window)..position + 1;
+                match span {
+                    Some(span) => rows.start.min(span.start)..span.end,
+                    None => rows,
+                }
+            }
             Seen::Chosen(selection) => return selection.of(row, 0),
         };
         *own = rows.start as u32..rows.end as u32;
@@ -38,11 +55,12 @@ impl Seen<'_> {
     }
 
     /// How many rows a token attends to at most, in a context of `len`
-    /// positions.
-    fn most(&self, len: usize) -> usize {
+    /// positions, where the longest part that sees itself both ways has
+    /// `span` rows.
+    fn most(&self, len: usize, span: usize) -> usize {
         match self {
             Seen::All(ratio) => len / ratio,
-            Seen::Window(window) => len.min(*window),
+            Seen::Window(window) => len.min(*window + span),
             Seen::Chosen(selection) => selection.most(),
         }
     }
@@ -98,10 +116,12 @@ pub(super) fn attend_rows(
         .iter()
         .map(|part| part.first_position + part.rows.len());
     let longest = longest.max().unwrap_or(0);
+    let together = parts.iter().filter(|part| part.together);
+    let span = together.map(|part| part.rows.len()).max().unwrap_or(0);
     let most: usize = query
         .sources
         .iter()
-        .map(|(_, seen)| seen.most(longest))
+        .map(|(_, seen)| seen.most(longest, span))
         .sum();
     // Blocks need every token's rows to be one run of one slot.
     let runs = matches!(query.sources, [(_, Seen::All(_) | Seen::Window(_))]);
@@ -182,9 +202,11 @@ impl RowsJob<'_, '_> {
         let row = query.first_row + token;
         let part = part_of(self.parts, row);
         let (kv, position) = (&part.context.kv, part.position(row));
+        let span = part.span();
+        let span = span.as_ref();
         let start = (token * query.n_head + heads.start) * width;
         let len = heads.len() * width;
-        let seen = |(_, seen): &(usize, Seen<'_>)| held(seen.of(row, position, &mut (0..0)));
+        let seen = |(_, seen): &(usize, Seen<'_>)| held(seen.of(row, position, span, &mut (0..0)));
         let visible: usize = query.sources.iter().map(seen).sum();
         let blocks = visible.div_ceil(BLOCK);
         let long = matches!(query.sources, [(_, Seen::All(_) | Seen::Window(_))]) && blocks > 1;
@@ -208,7 +230,7 @@ impl RowsJob<'_, '_> {
         );
         if long {
             let (source, seen) = &query.sources[0];
-            let run = seen.of(row, position, &mut (0..0))[0].clone();
+            let run = seen.of(row, position, span, &mut (0..0))[0].clone();
             let block_rows = |b: usize| {
                 let first = run.start + (b * BLOCK) as u32;
                 first..run.end.min(first + BLOCK as u32)
@@ -278,7 +300,7 @@ impl RowsJob<'_, '_> {
         scores.resize(heads.len() * stride, 0.0);
         let (mut before, mut own) = (0, 0..0);
         for (slot, seen) in query.sources {
-            let rows = seen.of(row, position, &mut own);
+            let rows = seen.of(row, position, span, &mut own);
             kv.for_each_seen(*slot, 0, rows, |at, rows, _| {
                 kernels.dot_rows_any(scaled, rows, width, &mut scores[before + at..], stride);
             });
@@ -293,7 +315,7 @@ impl RowsJob<'_, '_> {
         // The rows serve as values.
         let (mut before, mut own) = (0, 0..0);
         for (slot, seen) in query.sources {
-            let rows = seen.of(row, position, &mut own);
+            let rows = seen.of(row, position, span, &mut own);
             kv.for_each_seen(*slot, 0, rows, |at, rows, _| {
                 kernels.mix_rows_any(&scores[before + at..], rows, width, out, stride);
             });
@@ -312,7 +334,10 @@ impl RowsJob<'_, '_> {
             let row = query.first_row + token;
             let part = part_of(self.parts, row);
             let position = part.position(row);
-            let seen = |(_, seen): &(usize, Seen<'_>)| held(seen.of(row, position, &mut (0..0)));
+            let span = part.span();
+            let span = span.as_ref();
+            let seen =
+                |(_, seen): &(usize, Seen<'_>)| held(seen.of(row, position, span, &mut (0..0)));
             let visible: usize = query.sources.iter().map(seen).sum();
             let count = visible.div_ceil(BLOCK);
             if count <= 1 {
@@ -428,8 +453,8 @@ mod tests {
     fn rows_are_seen_once_their_positions_are_over() {
         let of = |seen: Seen<'_>, position: usize| {
             let mut own = 0..0;
-            let rows = seen.of(0, position, &mut own);
-            (rows[0].clone(), seen.most(position + 1))
+            let rows = seen.of(0, position, None, &mut own);
+            (rows[0].clone(), seen.most(position + 1, 0))
         };
         assert_eq!(of(Seen::All(1), 6), (0..7, 7));
         assert_eq!(of(Seen::All(4), 2), (0..0, 0));
@@ -437,5 +462,29 @@ mod tests {
         assert_eq!(of(Seen::All(4), 7), (0..2, 2));
         assert_eq!(of(Seen::Window(3), 1), (0..2, 2));
         assert_eq!(of(Seen::Window(3), 7), (5..8, 3));
+    }
+
+    #[test]
+    fn a_span_that_sees_itself_widens_the_window_as_deepseek_v4_does() {
+        // DeepSeek's get_window_topk_idxs_visible, for a window of 3 and a
+        // span from place 4 to place 11: a row sees from the window's
+        // start or the span's, whichever is first, to the span's end.
+        let span = 4..12;
+        let of = |position: usize| {
+            let mut own = 0..0;
+            Seen::Window(3).of(0, position, Some(&span), &mut own)[0].clone()
+        };
+        assert_eq!(of(4), 2..12);
+        assert_eq!(of(6), 4..12);
+        assert_eq!(of(11), 4..12);
+        assert_eq!(Seen::Window(3).most(100, span.len()), 11);
+        // The visible matrix of DeepSeek's code, from its own formula.
+        let (window, start, end) = (3i64, 4i64, 11i64);
+        for idx in start..=end {
+            let (left, right) = (idx - start, end - idx);
+            let starts = (idx - (window - 1) - (left - (window - 1)).max(0)).max(0);
+            let (first, last) = (starts as u32, (idx + right) as u32);
+            assert_eq!(of(idx as usize), first..last + 1, "place {idx}");
+        }
     }
 }

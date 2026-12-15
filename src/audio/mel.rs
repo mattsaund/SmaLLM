@@ -208,6 +208,19 @@ impl LogMel {
     /// with the last one left out, and Whisper's scaling over the frames
     /// kept, in double precision. Band after band, a row of `frames` each.
     pub fn centered(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        self.centered_under(samples, None)
+    }
+
+    /// [`centered`](Self::centered) scaled as if its largest log were
+    /// `peak`, as Voxtral Realtime's feature extractor scales every sound
+    /// (its `global_log_mel_max`), whatever its own loudest band.
+    pub fn centered_peak(&self, samples: &[f32], peak: f64) -> (Vec<f32>, usize) {
+        self.centered_under(samples, Some(peak))
+    }
+
+    /// The centered spectrogram, scaled under `peak`, or under its own
+    /// largest log where it is not given.
+    fn centered_under(&self, samples: &[f32], peak: Option<f64>) -> (Vec<f32>, usize) {
         let n = samples.len();
         let pad = FRAME / 2;
         // The padded sound: the start and the end mirrored, without their
@@ -251,10 +264,10 @@ impl LogMel {
                 logs[band * frames + index] = log10(sum);
             }
         }
-        let top = logs
-            .iter()
-            .fold(f64::MIN, |top, &value| top.max(f64::from(value)))
-            - 8.0;
+        let top = peak.unwrap_or_else(|| {
+            logs.iter()
+                .fold(f64::MIN, |top, &value| top.max(f64::from(value)))
+        }) - 8.0;
         for value in &mut logs {
             *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
         }

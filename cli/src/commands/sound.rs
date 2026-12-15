@@ -131,6 +131,51 @@ pub fn attachments(
     paths.iter().zip(&sounds).map(attach).collect()
 }
 
+/// Transcribes the sounds of `--audio` as they are heard, one after another,
+/// where the model is one that transcribes so (Voxtral Realtime): the text is
+/// printed as it comes. False where the model is another, for the sounds to
+/// go in a prompt.
+pub fn realtime(
+    args: &Args,
+    name: &str,
+    model: &Model,
+    session: &mut smallm::Session,
+    verbose: bool,
+) -> Result<bool, String> {
+    let paths = args.all("audio");
+    if paths.is_empty() || model.config().realtime_delay.is_none() {
+        return Ok(false);
+    }
+    let path = encoders::path(args, name, model, Kind::Sound, true)?.expect("needed");
+    let projector = open_projector(&path.to_string_lossy(), encoders::threads(args)?)?;
+    if !projector.transcribes() {
+        return Ok(false);
+    }
+    for path in &paths {
+        let sound = read_sound(path)?;
+        session.clear();
+        let start = Instant::now();
+        let mut print = |bytes: &[u8]| {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(bytes).and_then(|()| out.flush()).is_ok() && !crate::term::interrupted()
+        };
+        crate::term::begin_generation();
+        let result = projector.transcribe(model, session, &sound, &mut print);
+        crate::term::end_generation();
+        println!();
+        result.map_err(|error| format!("{path}: {error}"))?;
+        if verbose {
+            eprintln!(
+                "{path}: {:.1} s of sound transcribed in {:.2} s",
+                sound.seconds(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the rows of `sounds` fit in a context of `n_ctx`, which is
 /// known before they are encoded, the long part of the work.
 pub fn fits(projector: &Projector, sounds: &[Sound], n_ctx: usize) -> Result<(), String> {

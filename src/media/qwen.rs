@@ -33,6 +33,12 @@
 //!   and gated SiLU networks in its blocks. Its merger is a convolution of
 //!   2 by 2 over each square, a map, a layer norm, an exact GELU and a
 //!   gated SiLU network.
+//! - **GLM-5.3-Flash** (`glm5v`) is GLM-4V's without the norm or the
+//!   learned positions, with norms of the queries and keys, and its gated
+//!   networks clamp what they read (its `swiglu_limit`). Its processor puts
+//!   the image at the top left of a black canvas of whole squares, shrunk
+//!   only to fit, with torchvision's bicubic filter, where llama.cpp has
+//!   Pillow's.
 
 use std::sync::Arc;
 
@@ -83,6 +89,8 @@ pub(crate) struct Qwen {
     /// GLM-4V's encoder: the image padded to keep its shape, the patches
     /// normalized (`embed_norm`), and bicubic positions.
     glm: bool,
+    /// GLM-5.3-Flash's canvas.
+    glm5: bool,
     embed_norm: Option<Vec<f32>>,
     /// The norm of each patch's row before the merger (Ling 3 VL's, and
     /// Youtu-VL's RMS norm).
@@ -124,6 +132,8 @@ struct GlmMerger {
     up: Linear,
     gate: Linear,
     down: Linear,
+    /// GLM-5.3-Flash's limit on what the gated network reads.
+    clamp: Option<f32>,
 }
 
 impl Merger {
@@ -137,7 +147,7 @@ impl Merger {
 }
 
 impl GlmMerger {
-    fn bind(projector: &Projector, width: usize) -> Result<GlmMerger> {
+    fn bind(projector: &Projector, width: usize, clamp: Option<f32>) -> Result<GlmMerger> {
         let file = projector.gguf();
         let rows = |name: &str| -> Result<usize> {
             file.tensor(name)
@@ -159,6 +169,7 @@ impl GlmMerger {
             up: projector.linear("mm.up", hidden, merged)?,
             gate: projector.linear("mm.gate", hidden, merged)?,
             down: projector.linear("mm.down", output, hidden)?,
+            clamp,
         })
     }
 
@@ -201,7 +212,15 @@ impl GlmMerger {
         );
         let kernels = projector.kernels();
         for (gate, up) in gate.chunks_mut(hidden).zip(up.chunks(hidden)) {
-            kernels.silu_mul(gate, up);
+            match self.clamp {
+                Some(limit) => {
+                    for (value, &up) in gate.iter_mut().zip(up.iter()) {
+                        let gate = value.min(limit);
+                        *value = gate / (1.0 + (-gate).exp()) * up.clamp(-limit, limit);
+                    }
+                }
+                None => kernels.silu_mul(gate, up),
+            }
         }
         let mut out = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &gate, hidden, &mut [(&self.down, &mut out)]);
@@ -235,8 +254,13 @@ impl Qwen {
         // windows and normalize with RMS norms. The others see the whole
         // image and use LayerNorm.
         let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o" | "exaone4_5");
-        let glm = kind == "glm4v";
+        let glm = matches!(kind, "glm4v" | "glm5v");
+        let glm5 = kind == "glm5v";
         vit.rms = windowed || glm;
+        let clamp = file
+            .get_f32("clip.vision.swiglu_clamp")
+            .filter(|&limit| limit > 0.0);
+        vit.swiglu_clamp = clamp;
         if vit.head_dim % 4 != 0 {
             return Err(Error::format("the encoder's heads do not split into four"));
         }
@@ -292,7 +316,7 @@ impl Qwen {
         }
         let merged = width * MERGE * MERGE;
         let merger = match glm {
-            true => Merger::Glm(Box::new(GlmMerger::bind(projector, width)?)),
+            true => Merger::Glm(Box::new(GlmMerger::bind(projector, width, clamp)?)),
             false => {
                 // As wide as the four rows it reads, but for Ling 3 VL's.
                 let hidden = file
@@ -330,6 +354,7 @@ impl Qwen {
             min_pixels: min_pixels.max(area),
             max_pixels: max_pixels.max(area),
             glm,
+            glm5,
             embed_norm,
             merger_norm: match kind {
                 "ling3vl" => Some(MergerNorm::Layer(projector.norm("mm.input_norm", width)?)),
@@ -354,6 +379,20 @@ impl Qwen {
         // Qwen's processor stretches the image to its size, rounding halves
         // to even. GLM-4V's keeps its shape and pads, rounding them away.
         let (width, height, resized) = match self.glm {
+            true if self.glm5 => {
+                let ((width, height), (inner_w, inner_h)) = glm5_canvas(
+                    image.width(),
+                    image.height(),
+                    factor,
+                    self.min_pixels,
+                    self.max_pixels,
+                );
+                let inner = match (inner_w, inner_h) == (image.width(), image.height()) {
+                    true => image.clone(),
+                    false => resize::resize_torch(image, inner_w, inner_h, Filter::Bicubic),
+                };
+                (width, height, on_canvas(&inner, width, height))
+            }
             false if self.youtu => {
                 let (width, height) = youtu_size(
                     image.width(),
@@ -601,6 +640,64 @@ fn smart_size(
     resize::kept_shape(width, height, factor, min, max, true)
 }
 
+/// GLM-5.3-Flash's canvas of an image of `width` by `height`, as its
+/// processor's `smart_resize` and `resize` make it: the image's sides
+/// rounded up to whole multiples of `factor`, grown where that is fewer than
+/// `min` pixels, and the tallest that fits where it is more than `max`; and
+/// the size of the image on it, shrunk to fit and never grown but where it
+/// has fewer than `min` pixels. The canvas first, then the image.
+fn glm5_canvas(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min: usize,
+    max: usize,
+) -> ((usize, usize), (usize, usize)) {
+    let align = |value: usize| value.div_ceil(factor) * factor;
+    let (mut canvas_h, mut canvas_w) = (align(height), align(width));
+    if canvas_h * canvas_w < min {
+        let scale = (min as f64 / (height as f64 * width as f64)).sqrt();
+        canvas_h = align(((height as f64 * scale).ceil() as usize).max(1));
+        canvas_w = align(((width as f64 * scale).ceil() as usize).max(1));
+    }
+    if canvas_h * canvas_w > max {
+        // The tallest image whose canvas is within the most.
+        let (mut low, mut high) = (1usize, height);
+        let (mut best_h, mut best_w) = (factor, factor);
+        while low <= high {
+            let h = (low + high) / 2;
+            let w = (width * h / height).max(1);
+            let (aligned_h, aligned_w) = (align(h), align(w));
+            if aligned_h * aligned_w <= max {
+                (best_h, best_w) = (aligned_h, aligned_w);
+                low = h + 1;
+            } else {
+                high = h - 1;
+            }
+        }
+        (canvas_h, canvas_w) = (best_h, best_w);
+    }
+    let mut scale = (canvas_h as f64 / height as f64).min(canvas_w as f64 / width as f64);
+    if height * width >= min {
+        scale = scale.min(1.0);
+    }
+    let inner_h = ((height as f64 * scale).floor() as usize).clamp(1, canvas_h);
+    let inner_w = ((width as f64 * scale).floor() as usize).clamp(1, canvas_w);
+    ((canvas_w, canvas_h), (inner_w, inner_h))
+}
+
+/// `image` at the top left of a black canvas of `width` by `height`.
+fn on_canvas(image: &Image, width: usize, height: usize) -> Image {
+    if (image.width(), image.height()) == (width, height) {
+        return image.clone();
+    }
+    let mut pixels = vec![0u8; width * height * 3];
+    for (line, row) in image.pixels().chunks(image.width() * 3).enumerate() {
+        pixels[line * width * 3..][..row.len()].copy_from_slice(row);
+    }
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
 /// The size Youtu-VL's processor resizes an image to: each side scaled
 /// and rounded up to whole squares of two by two patches, the scale
 /// lowered by fiftieths, in double precision as Python does it, while the
@@ -793,6 +890,26 @@ mod tests {
         // A half rounds to even, as Python's round does: 48 / 32 = 1.5.
         assert_eq!(smart_size(48, 80, 32, 0, usize::MAX).0, 64);
         assert_eq!(smart_size(80, 80, 32, 0, usize::MAX).0, 64);
+    }
+
+    #[test]
+    fn glm5_puts_images_on_a_canvas_as_its_processor_does() {
+        // A photo fits: its sides rounded up to whole squares of 28, the
+        // image as it is at the top left.
+        assert_eq!(
+            glm5_canvas(640, 488, 28, 12_544, 6_272_000),
+            ((644, 504), (640, 488))
+        );
+        // A small image grows to 16 squares at least.
+        let ((w, h), (iw, ih)) = glm5_canvas(50, 50, 28, 12_544, 6_272_000);
+        assert!(w * h >= 12_544 && iw <= w && ih <= h, "{w} {h} {iw} {ih}");
+        // A large one shrinks to the tallest canvas within the most.
+        let ((w, h), (iw, ih)) = glm5_canvas(8000, 6000, 28, 12_544, 6_272_000);
+        assert!(w * h <= 6_272_000 && w % 28 == 0 && h % 28 == 0, "{w} {h}");
+        assert!(
+            iw <= w && ih <= h && iw * 6000 / 8000 <= ih + 1,
+            "{iw} {ih}"
+        );
     }
 
     #[test]

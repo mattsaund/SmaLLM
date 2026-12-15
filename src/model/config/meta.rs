@@ -34,6 +34,14 @@ impl Meta<'_> {
         self.file.get_bool(&self.key(suffix))
     }
 
+    /// The number of the token of the vocabulary spelled `text`, if any.
+    pub(super) fn token_named(&self, text: &str) -> Option<u32> {
+        let tokens = self.file.get_array("tokenizer.ggml.tokens")?;
+        let mut tokens = tokens.strings();
+        let index = tokens.position(|token| token == text.as_bytes())?;
+        u32::try_from(index).ok()
+    }
+
     /// An array of numbers, when the file has one.
     pub(super) fn usize_array(&self, suffix: &str) -> Option<Vec<usize>> {
         let array = self.file.get_array(&self.key(suffix))?;

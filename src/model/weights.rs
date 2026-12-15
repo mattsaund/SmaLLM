@@ -602,6 +602,11 @@ impl ExpertTable {
         })
     }
 
+    /// How many experts it names for a token.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
     /// The experts of `token`.
     pub fn of<'m>(&self, map: &'m Mapping, token: u32) -> impl Iterator<Item = u32> + use<'m> {
         let bytes = self.used * size_of::<i32>();
@@ -664,6 +669,10 @@ pub struct Experts {
     /// Added to the scores when experts are chosen, but not when their
     /// outputs are weighed (LFM2 MoE).
     pub choice_bias: Option<Vec<f32>>,
+    /// The bias that takes the place of `choice_bias` for rows of media
+    /// (DeepSeek V4's and V4.1's images). Such rows choose by the scores in
+    /// layers with `by_token` as well.
+    pub media_bias: Option<Vec<f32>>,
     /// The experts of each token of the vocabulary, for layers that do not
     /// choose them by the scores (DeepSeek V4).
     pub by_token: Option<ExpertTable>,
@@ -703,6 +712,7 @@ impl Experts {
             router,
             depth: None,
             choice_bias: None,
+            media_bias: None,
             by_token: None,
             gate,
             up,
@@ -841,6 +851,67 @@ pub struct Layer {
     /// A multiplier on the block's output, when the model has one. With
     /// `Config::embedding_skips` it is on the embeddings that join it.
     pub output_scale: Option<f32>,
+    /// The maps the block reads rows of an image with, in a model with
+    /// visual experts (CogVLM).
+    pub visual: Option<Box<Visual>>,
+}
+
+/// The visual experts of a block of CogVLM: the attention's maps and the
+/// network the rows of an image go through in place of the block's own.
+/// The norms are the block's.
+pub struct Visual {
+    pub attention: AttentionWeights,
+    pub ffn: Dense,
+}
+
+impl Visual {
+    /// The experts of the block named by `name`, where the file has them:
+    /// fused maps of queries, keys and values (`vis_attn_qkv`), the output
+    /// (`vis_attn_output`) and a gated network (`vis_gate`, `vis_up` and
+    /// `vis_down`). Only CogVLM2's fused map has a bias.
+    fn bind(
+        file: &Gguf,
+        name: &dyn Fn(&str) -> String,
+        spec: &LayerSpec,
+        d: usize,
+    ) -> Result<Option<Box<Visual>>> {
+        if file.tensor(&name("vis_attn_qkv.weight")).is_none() {
+            return Ok(None);
+        }
+        let (q_dim, kv_dim, v_dim) = (spec.q_dim(), spec.kv_dim(), spec.v_dim());
+        let rows = q_dim + kv_dim + v_dim;
+        let fused = matrix(file, &name("vis_attn_qkv.weight"), rows, d)?;
+        let bias = optional_vector(file, &name("vis_attn_qkv.bias"), rows)?;
+        let part = |first_row: usize, rows: usize| Linear {
+            matrix: fused,
+            first_row,
+            rows,
+            bias: bias
+                .as_ref()
+                .map(|b| b[first_row..first_row + rows].to_vec()),
+        };
+        let attention = AttentionWeights {
+            q: part(0, q_dim),
+            kv: Some((part(q_dim, kv_dim), Some(part(q_dim + kv_dim, v_dim)))),
+            q_norm: None,
+            k_norm: None,
+            gate: None,
+            sub_norm: None,
+            sinks: None,
+            values: None,
+            own_value: None,
+            out: whole(file, &name("vis_attn_output"), d, spec.out_dim())?,
+            indexer: None,
+            switched: None,
+        };
+        let n_ff = spec.n_ff;
+        let ffn = Dense::plain(
+            Some(whole(file, &name("vis_gate"), n_ff, d)?),
+            whole(file, &name("vis_up"), n_ff, d)?,
+            whole(file, &name("vis_down"), d, n_ff)?,
+        );
+        Ok(Some(Box::new(Visual { attention, ffn })))
+    }
 }
 
 impl Layer {
@@ -1581,11 +1652,21 @@ impl Weights {
             };
             let ffn_tensor = gains(file, &name(ffn_norm));
             let shares = config.parallel && file.tensor(&ffn_tensor).is_none();
-            let ffn_norm = if bare || shares || !config.pre_norms {
+            let mut ffn_norm = if bare || shares || !config.pre_norms {
                 None
             } else {
                 Some(part_norm(ffn_norm)?)
             };
+            // Voxtral Realtime scales what its networks read by one plus a
+            // small network of its delay, the same for every row, which goes
+            // into the gains.
+            if let (Some(delay), Some(norm)) = (config.realtime_delay, ffn_norm.as_mut()) {
+                if let Some(scale) = delay_scale(file, &name, d, delay)? {
+                    for (gain, scale) in norm.gain.iter_mut().zip(&scale) {
+                        *gain *= 1.0 + scale;
+                    }
+                }
+            }
             // Blocks that normalize only what they put out must do that.
             let post_norm = |part: &str| -> Result<Option<Vec<f32>>> {
                 let part = gains(file, &name(part));
@@ -1644,6 +1725,10 @@ impl Weights {
                 },
                 per_layer: per_layer_weights,
                 output_scale: output_scale.map(|scale| scale[0]),
+                visual: match config.visual_experts {
+                    true => Visual::bind(file, &name, spec, d)?,
+                    false => None,
+                },
             }));
         }
         let extras = Extras::bind(file, config, &layers, token_embd)?;
@@ -2286,6 +2371,7 @@ pub(super) fn experts(
             Some(_) => None,
             None => optional_vector(file, &name("exp_probs_b.bias"), count)?,
         },
+        media_bias: optional_vector(file, &name("exp_probs_b_vl.bias"), count)?,
         depth: depth.map(Box::new),
         biases,
         scales,
@@ -2653,9 +2739,57 @@ pub(super) fn growth(file: &Gguf, name: &str, heads: usize) -> Result<Option<Gro
     }
 }
 
+/// What Voxtral Realtime's layer scales what its network reads by, less one,
+/// where it has the network for it: `ffn_norm_ada_up` of the exact GELU of
+/// `ffn_norm_ada_down` of a sinusoid of the delay, cosines then sines, as the
+/// model's `TimeEmbedding` makes it. The sums are in double precision.
+fn delay_scale(
+    file: &Gguf,
+    name: &dyn Fn(&str) -> String,
+    d: usize,
+    delay: usize,
+) -> Result<Option<Vec<f32>>> {
+    let down_name = name("ffn_norm_ada_down.weight");
+    let Some(tensor) = file.tensor(&down_name) else {
+        return Ok(None);
+    };
+    let hidden = tensor.rows();
+    let down = matrix(file, &down_name, hidden, d)?;
+    let up = matrix(file, &name("ffn_norm_ada_up.weight"), d, hidden)?;
+    let half = d / 2;
+    let mut time = vec![0.0f32; d];
+    for i in 0..half {
+        let frequency = (-(10_000f64).ln() * i as f64 / half as f64).exp() * delay as f64;
+        time[i] = frequency.cos() as f32;
+        time[half + i] = frequency.sin() as f32;
+    }
+    let map = file.mapping();
+    let product = |matrix: &Matrix, x: &[f32]| -> Vec<f32> {
+        let mut row = vec![0.0f32; matrix.cols];
+        (0..matrix.rows)
+            .map(|index| {
+                let start = matrix.offset + index * matrix.row_bytes;
+                let bytes = &map.as_slice()[start..start + matrix.row_bytes];
+                dequantize_row(matrix.ty, bytes, &mut row);
+                let sum: f64 = row
+                    .iter()
+                    .zip(x)
+                    .map(|(&w, &v)| f64::from(w) * f64::from(v))
+                    .sum();
+                sum as f32
+            })
+            .collect()
+    };
+    let inner: Vec<f32> = product(&down, &time)
+        .into_iter()
+        .map(crate::media::gelu_exact)
+        .collect();
+    Ok(Some(product(&up, &inner)))
+}
+
 /// Binds a tensor that holds one `rows` by `cols` matrix per expert, as one
 /// tall matrix.
-pub(super) fn stacked(
+pub(crate) fn stacked(
     file: &Gguf,
     name: &str,
     count: usize,

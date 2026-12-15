@@ -183,6 +183,23 @@ impl Context {
         self.media.iter().map(Span::lag).sum()
     }
 
+    /// The rotary position of place `index` as M-RoPE's four numbers: a
+    /// row of media where its media placed it, text at its place less the
+    /// lag of the media before it, in all four.
+    pub fn axes_of(&self, index: usize) -> [u32; 4] {
+        let mut lag = 0;
+        for span in &self.media {
+            if index < span.start {
+                break;
+            }
+            if index < span.end() {
+                return span.media.axes(span.start - lag)[index - span.start];
+            }
+            lag += span.lag();
+        }
+        [(index - lag) as u32; 4]
+    }
+
     /// `len`, or the start of the media whose rows it falls among. A context
     /// is never cut inside media.
     pub fn floor(&self, len: usize) -> usize {

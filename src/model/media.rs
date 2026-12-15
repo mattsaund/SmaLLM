@@ -44,6 +44,136 @@ pub enum Layout {
     /// their line (HunYuan's XD-RoPE). Every row takes a place of the
     /// sequence.
     Framed { width: usize, height: usize },
+    /// MiniCPM-V 4.7's image: the whole of it and its slices on one canvas,
+    /// with the rows of the markers between them, as its model places them
+    /// (see [`Canvas`]).
+    Canvas(Canvas),
+    /// `height` lines of `width` rows each at one place of the sequence:
+    /// SenseNova U1's image. Its model turns the first half of each head by
+    /// that place and the second by the line and the column, counted from
+    /// zero.
+    Plane { width: usize, height: usize },
+    /// A first row at a place of its own, and the rows after it all at the
+    /// next place: CogVLM's image after its `boi` row, which its model's
+    /// visual experts read.
+    Joined,
+}
+
+/// The shape of a MiniCPM-V 4.7 image. Its rows are the whole image's,
+/// `</image>`, and for each slice, line by line, `<slice>`, the slice's rows
+/// and `</slice>`, with a line break after each line of slices but the
+/// last. Then, where the text after the image starts with a line break, that
+/// line break, which the model counts as part of the image.
+///
+/// The model places them on a canvas as wide as the slices side by side,
+/// or as the whole image where there are none. The token before them,
+/// `<image>`, is its origin. Every row takes the origin's time. The whole
+/// image is spread over the canvas, and each slice fills its own cell. The
+/// markers take the corners of what they close or open, and a line break
+/// the right edge of its line. The text after them goes on from one past
+/// the origin and the canvas's longer side, and a line break right after
+/// them takes the origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Canvas {
+    /// The rows of the whole image, across and down.
+    pub overview: (usize, usize),
+    /// The slices across and down, none where the image has none.
+    pub slices: (usize, usize),
+    /// The rows of a slice, across and down.
+    pub slice: (usize, usize),
+    /// Whether the last row is the line break after the image.
+    pub newline: bool,
+}
+
+impl Canvas {
+    /// The number of rows, where its sides are whole: an image of a row at
+    /// least, and slices of a row at least where it has any.
+    pub fn rows(&self) -> Option<usize> {
+        let (gw, gh) = self.overview;
+        let sliced = self.slices.0 * self.slices.1 > 0;
+        if gw == 0 || gh == 0 || (sliced && (self.slice.0 == 0 || self.slice.1 == 0)) {
+            return None;
+        }
+        let whole = gw.checked_mul(gh)?.checked_add(1)?;
+        let count = self.slices.0.checked_mul(self.slices.1)?;
+        let whole = whole.checked_add(usize::from(self.newline))?;
+        if count == 0 {
+            return Some(whole);
+        }
+        let each = self.slice.0.checked_mul(self.slice.1)?.checked_add(2)?;
+        whole
+            .checked_add(count.checked_mul(each)?)?
+            .checked_add(self.slices.1 - 1)
+    }
+
+    /// The canvas's lines and columns.
+    fn sides(&self) -> (usize, usize) {
+        match self.slices.0 * self.slices.1 {
+            0 => (self.overview.1, self.overview.0),
+            _ => (self.slices.1 * self.slice.1, self.slices.0 * self.slice.0),
+        }
+    }
+
+    /// The rotary positions it takes: the text after it goes on from one
+    /// past the origin and its longer side.
+    pub fn positions(&self) -> usize {
+        let (lines, columns) = self.sides();
+        lines.max(columns)
+    }
+
+    /// The positions of its rows, the origin `origin`: the time, the line,
+    /// the column and a fourth number of zero.
+    fn axes(&self, origin: u32) -> Vec<[u32; 4]> {
+        let (lines, columns) = self.sides();
+        let at =
+            |line: usize, column: usize| [origin, origin + line as u32, origin + column as u32, 0];
+        let (gw, gh) = self.overview;
+        let (down, across) = (spread(gh, lines), spread(gw, columns));
+        let mut out = Vec::with_capacity(self.rows().unwrap_or(0));
+        for &line in &down {
+            out.extend(across.iter().map(|&column| at(line, column)));
+        }
+        out.push(at(lines, columns));
+        let (cols, rows) = self.slices;
+        let (sw, sh) = self.slice;
+        for k in 0..cols * rows {
+            let (y, x) = (k / cols, k % cols);
+            let (top, left) = (y * sh, x * sw);
+            out.push(at(top, left));
+            for line in 0..sh {
+                out.extend((0..sw).map(|column| at(top + line, left + column)));
+            }
+            out.push(at(top + sh - 1, left + sw - 1));
+            if x + 1 == cols && y + 1 < rows {
+                out.push(at((y + 1) * sh - 1, cols * sw));
+            }
+        }
+        if self.newline {
+            out.push(at(0, 0));
+        }
+        out
+    }
+}
+
+/// `count` places spread over `0..side`, as the model computes them:
+/// `torch.linspace(0, side - 1, count)` in single precision, from the start
+/// for the first half and from the end for the rest, rounded with halves to
+/// even.
+fn spread(count: usize, side: usize) -> Vec<usize> {
+    if count <= 1 {
+        return vec![0; count];
+    }
+    let end = side.saturating_sub(1) as f32;
+    let step = end / (count - 1) as f32;
+    (0..count)
+        .map(|i| {
+            let value = match i < count / 2 {
+                true => step * i as f32,
+                false => end - step * (count - i - 1) as f32,
+            };
+            value.round_ties_even() as usize
+        })
+        .collect()
 }
 
 /// A piece of media as a model reads it: rows of embeddings.
@@ -58,6 +188,18 @@ pub struct Media {
     together: bool,
     /// A hash of what the media was made of.
     id: u64,
+    /// Rows a prompt puts before it, as many as its place asks for.
+    lead: Option<Box<Lead>>,
+}
+
+/// Copies of a row that go before a piece of media, so that its first row
+/// is one place short of a multiple of `align`. DeepSeek V4's model reads
+/// places in fours, and pads the place before an image's start to that.
+/// [`Prompt::push_media`] adds them, where the place is known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lead {
+    pub row: Vec<f32>,
+    pub align: usize,
 }
 
 impl Media {
@@ -78,7 +220,9 @@ impl Media {
                 .and_then(|inner| inner.checked_add(2))
         };
         match layout {
-            Layout::Grid { width, height } if width.checked_mul(height) != Some(count) => {
+            Layout::Grid { width, height } | Layout::Plane { width, height }
+                if width.checked_mul(height) != Some(count) =>
+            {
                 return Err(Error::invalid(format!(
                     "{count} rows are not a grid of {width} by {height}"
                 )));
@@ -86,6 +230,11 @@ impl Media {
             Layout::Framed { width, height } if framed(width, height) != Some(count) => {
                 return Err(Error::invalid(format!(
                     "{count} rows are not a grid of {width} by {height} and two more"
+                )));
+            }
+            Layout::Canvas(canvas) if canvas.rows() != Some(count) => {
+                return Err(Error::invalid(format!(
+                    "{count} rows are not an image on a canvas of that shape"
                 )));
             }
             _ => {}
@@ -96,12 +245,26 @@ impl Media {
             layout,
             together: false,
             id,
+            lead: None,
         })
     }
 
     /// The same, with rows that attend to each other both ways.
     pub fn together(self, together: bool) -> Media {
         Media { together, ..self }
+    }
+
+    /// The same, with copies of `row` before it in a prompt, as [`Lead`]
+    /// says.
+    pub fn with_lead(self, row: Vec<f32>, align: usize) -> Media {
+        assert!(row.len() == self.width && align > 0, "a lead row is a row");
+        let lead = Some(Box::new(Lead { row, align }));
+        Media { lead, ..self }
+    }
+
+    /// The rows a prompt puts before it, if any.
+    pub fn lead(&self) -> Option<&Lead> {
+        self.lead.as_deref()
     }
 
     /// The number of rows, which is the number of places it takes in a
@@ -150,6 +313,9 @@ impl Media {
     pub(crate) fn positions(&self, grid: bool) -> usize {
         match self.layout {
             Layout::Grid { width, height } if grid => width.max(height),
+            Layout::Canvas(canvas) if grid => canvas.positions(),
+            Layout::Plane { .. } if grid => 1,
+            Layout::Joined if grid => self.len().min(2),
             _ => self.len(),
         }
     }
@@ -161,7 +327,8 @@ impl Media {
     /// zero. A sound's rows count up in all four, as llama.cpp places them.
     /// A framed image's first and last rows count up in all four, and the
     /// rows between count up in the first and give their column, their line
-    /// and zero, in the order of HunYuan's sections.
+    /// and zero, in the order of HunYuan's sections. The rows of a plane
+    /// share the time and give their line and column from zero.
     pub(crate) fn axes(&self, first: usize) -> Vec<[u32; 4]> {
         let first = first as u32;
         let len = self.len();
@@ -183,6 +350,35 @@ impl Media {
                 })
                 .collect(),
             Layout::Line => (0..len).map(|row| [first + row as u32; 4]).collect(),
+            Layout::Canvas(canvas) => canvas.axes(first.saturating_sub(1)),
+            Layout::Plane { width, .. } => (0..len)
+                .map(|row| [first, (row / width) as u32, (row % width) as u32, 0])
+                .collect(),
+            Layout::Joined => (0..len)
+                .map(|row| [first + u32::from(row > 0); 4])
+                .collect(),
+        }
+    }
+
+    /// The same MiniCPM-V 4.7 image without the line break after it, where
+    /// the text after it does not start with one.
+    pub fn without_newline(&self) -> Option<Media> {
+        let canvas = self.canvas().filter(|canvas| canvas.newline)?;
+        let layout = Layout::Canvas(Canvas {
+            newline: false,
+            ..canvas
+        });
+        let rows = self.rows[..self.rows.len() - self.width].to_vec();
+        let media = Media::new(rows, self.width, layout, mix(self.id ^ 0x6e6c))
+            .expect("one row fewer of a canvas is its shape without the line break");
+        Some(media.together(self.together))
+    }
+
+    /// The canvas of a MiniCPM-V 4.7 image.
+    pub fn canvas(&self) -> Option<Canvas> {
+        match self.layout {
+            Layout::Canvas(canvas) => Some(canvas),
+            _ => None,
         }
     }
 }
@@ -262,8 +458,31 @@ impl Prompt {
         }));
     }
 
-    /// Adds a piece of media at the end.
+    /// Adds a piece of media at the end, after the rows of its [`Lead`].
+    /// The place is that in the prompt, which is the place in a context
+    /// that reads the prompt from its start.
     pub fn push_media(&mut self, media: Arc<Media>) {
+        self.push_media_after(media, 0);
+    }
+
+    /// Like [`push_media`](Self::push_media), for a prompt that a context
+    /// of `before` places will read after them.
+    pub fn push_media_after(&mut self, media: Arc<Media>, before: usize) {
+        if let Some(lead) = media.lead() {
+            let place = before + self.tokens.len();
+            let count = lead.align - 1 - place % lead.align;
+            if count > 0 {
+                let id = mix(media.id() ^ 0x6c65_6164 ^ count as u64);
+                let pads = Media::new(lead.row.repeat(count), media.width(), Layout::Line, id)
+                    .expect("copies of a row of the media's width");
+                self.push_placed(Arc::new(pads));
+            }
+        }
+        self.push_placed(media);
+    }
+
+    /// Adds a piece of media at the end, as it is.
+    fn push_placed(&mut self, media: Arc<Media>) {
         let start = self.tokens.len();
         self.tokens.extend(media.tokens());
         self.media.push(Placed { start, media });
@@ -421,6 +640,53 @@ mod tests {
         assert!(Media::new(vec![0.0; 20], 4, grid, 0).is_err());
         assert!(Media::new(Vec::new(), 4, Layout::Line, 0).is_err());
         assert!(Media::new(vec![0.0; 4], 0, Layout::Line, 0).is_err());
+    }
+
+    #[test]
+    fn a_canvas_places_its_rows_as_minicpm_v_4_7_does() {
+        // The whole image 3 by 2 rows, 2 by 2 slices of 2 by 2 rows, and the
+        // line break after the image. The places are those of the model's
+        // `get_rope_index` for "A <image> ... \n B": `<image>` at 1 is the
+        // origin, and "B" goes on at 6.
+        let canvas = Canvas {
+            overview: (3, 2),
+            slices: (2, 2),
+            slice: (2, 2),
+            newline: true,
+        };
+        let image = Media::new(vec![0.0; 33], 1, Layout::Canvas(canvas), 0).unwrap();
+        #[rustfmt::skip]
+        let expected = [
+            (1, 1), (1, 3), (1, 4), (4, 1), (4, 3), (4, 4), // the whole image
+            (5, 5),                                         // </image>
+            (1, 1), (1, 1), (1, 2), (2, 1), (2, 2), (2, 2), // <slice>, rows, </slice>
+            (1, 3), (1, 3), (1, 4), (2, 3), (2, 4), (2, 4),
+            (2, 5),                                         // a line break
+            (3, 1), (3, 1), (3, 2), (4, 1), (4, 2), (4, 2),
+            (3, 3), (3, 3), (3, 4), (4, 3), (4, 4), (4, 4),
+            (1, 1),                                         // the line break after
+        ];
+        let axes = image.axes(2);
+        assert_eq!(axes.len(), expected.len());
+        for (row, (&axes, &(line, column))) in axes.iter().zip(&expected).enumerate() {
+            assert_eq!(axes, [1, line, column, 0], "row {row}");
+        }
+        assert_eq!(image.positions(true), 4);
+        // Without the line break, one row fewer, and the same places.
+        let cut = image.without_newline().unwrap();
+        assert_eq!(cut.len(), 32);
+        assert_eq!(cut.axes(2)[..], axes[..32]);
+        assert_ne!(cut.id(), image.id());
+        // Rows of another count are not that canvas.
+        assert!(Media::new(vec![0.0; 34], 1, Layout::Canvas(canvas), 0).is_err());
+    }
+
+    #[test]
+    fn a_canvas_spreads_its_whole_image_as_torch_linspace_does() {
+        // 0, 1.5 and 3 round to 0, 2 and 3, halves to even.
+        assert_eq!(spread(3, 4), vec![0, 2, 3]);
+        assert_eq!(spread(1, 9), vec![0]);
+        assert_eq!(spread(4, 4), vec![0, 1, 2, 3]);
     }
 
     #[test]

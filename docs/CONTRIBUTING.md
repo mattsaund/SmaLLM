@@ -227,12 +227,19 @@ SmaLLM/
 │   │   ├── minicpmv.rs      MiniCPM-V's slices, resampler and mergers
 │   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
 │   │   ├── deepseekocr.rs   DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2
-│   │   ├── deepseekv4.rs    DeepSeek-V4.1's ViT, aligner and block of rows
-│   │   ├── hunyuan.rs       HunyuanOCR's ViT and convolution projector
+│   │   ├── deepseekv4.rs    DeepSeek-V4's and V4.1's ViT, aligner and blocks of rows
+│   │   ├── hunyuan.rs       HunyuanOCR's and Hy4's ViT and convolution projector
 │   │   ├── magevl.rs        Mage-VL's ViT, whose pairs turn by two angles
 │   │   ├── phi4.rs          Phi-4-reasoning-vision's SigLIP 2 at the image's own size
 │   │   ├── inkling.rs       Inkling 2's ViT with a class row and a 2D rope
 │   │   ├── glimmer.rs       Muse Glimmer's ViT, in windows of 32 by 32 patches
+│   │   ├── step3.rs         Step3-VL's ViT on windows and an overview, shrunk by convolutions
+│   │   ├── minimax.rs       MiniMax-M3's ViT, with a rope on part of each head and a merger
+│   │   ├── yasa.rs          Reka Edge's ConvNeXt V2, on tiles and on the whole image
+│   │   ├── sensenova.rs     SenseNova U1's two convolutions, whose rows turn by their place
+│   │   ├── cohere.rs        Command A's SigLIP on tiles, with a gated network
+│   │   ├── mimovl.rs        MiMo-V2.5's ViT, whose banded blocks read lines or columns
+│   │   ├── cogvlm.rs        CogVLM's EVA2-CLIP, with norms after attention and the network
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
 │   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── nemotron.rs      Nemotron's, a ViT with registers
@@ -244,11 +251,16 @@ SmaLLM/
 │   │   │                    torchvision resize
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds
-│   │   ├── gemma4a.rs       Gemma 4's encoder of sounds, a Conformer
+│   │   ├── gemma4a.rs       Gemma 4's and Gemma 3n's encoders of sounds, Conformers
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
-│   │   └── spark.rs         Muse Spark's encoder of sounds, from the waveform
+│   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
+│   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
+│   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
+│   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
+│   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them
+│   │   └── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what

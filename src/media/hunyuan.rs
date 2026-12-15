@@ -27,6 +27,17 @@
 //! ([`vit::multiply`]). Rounded to 8 bits, as llama.cpp rounds them, they
 //! end 0.9992 from what Tencent's code computes in double precision, some
 //! rows of a photo at 0.92. As floats they match it to 1.000000.
+//!
+//! Hy4's encoder (`hy_v4_flash`) is the same up to the convolution of 1 by
+//! 1, which gives the language model's width. The newline rows end the
+//! lines, and there is no map, no row before or after and no last norm.
+//! Its image is resized with torchvision's bicubic filter, as transformers'
+//! processor for it resizes, and its rows take their line and column in the
+//! grid of merged squares and newlines (`Layout::Grid`). The GELU of its
+//! blocks is the tanh form, as llama.cpp takes it: the checkpoint's vision
+//! settings say it was trained with `bias_activation_fusion`, and Megatron's
+//! fused bias and GELU is the tanh form. The merger's GELU is not fused and
+//! is exact. transformers' port takes the exact one in both.
 
 use std::sync::Arc;
 
@@ -53,11 +64,17 @@ pub(crate) struct HunyuanOcr {
     min_pixels: usize,
     max_pixels: usize,
     /// The projector: a norm, a convolution of the squares, a convolution of
-    /// 1 by 1, a newline row, a map, the rows before and after, and a norm.
+    /// 1 by 1, a newline row, and in HunyuanOCR's, a map, the rows before
+    /// and after, and a norm.
     pre_norm: Vec<f32>,
     squares: Conv,
     widen: Conv,
     newline: Vec<f32>,
+    frame: Option<Frame>,
+}
+
+/// What HunyuanOCR's projector has after the newlines, which Hy4's has not.
+struct Frame {
     map: Linear,
     begin: Vec<f32>,
     end: Vec<f32>,
@@ -69,9 +86,11 @@ impl HunyuanOcr {
         let settings = projector
             .settings(Kind::Image)
             .expect("checked by the caller");
-        let common = Common::read(projector)?;
+        // The image is sized from its own sides, so a file may give no size.
+        let common = Common::read_unsized(projector)?;
         let file = projector.gguf();
         let width = settings.width;
+        let ocr = settings.projector != "hy_v4_flash";
         let vit = Vit::bind(
             projector,
             settings.layers,
@@ -79,7 +98,10 @@ impl HunyuanOcr {
             settings.n_ff,
             settings.heads,
             settings.eps,
-            Activation::GeluErf,
+            match ocr {
+                true => Activation::GeluErf,
+                false => Activation::Gelu,
+            },
         )?;
         let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
         let count = file
@@ -107,10 +129,21 @@ impl HunyuanOcr {
             return Err(Error::format("the projector's convolutions do not chain"));
         }
         let wide = widen.kernels.rows;
-        let output = file
-            .tensor("mm.model.fc.weight")
-            .map(|tensor| tensor.rows())
-            .ok_or_else(|| Error::format("missing tensor: mm.model.fc.weight"))?;
+        let frame = match ocr {
+            true => {
+                let output = file
+                    .tensor("mm.model.fc.weight")
+                    .map(|tensor| tensor.rows())
+                    .ok_or_else(|| Error::format("missing tensor: mm.model.fc.weight"))?;
+                Some(Frame {
+                    map: projector.linear("mm.model.fc", output, wide)?,
+                    begin: projector.vector("mm.image_begin", output)?,
+                    end: projector.vector("mm.image_end", output)?,
+                    post_norm: projector.vector("mm.post_norm.weight", output)?,
+                })
+            }
+            false => None,
+        };
         Ok(HunyuanOcr {
             positions: vit::matrix_of(projector, "v.position_embd.weight", count)?,
             side,
@@ -121,10 +154,7 @@ impl HunyuanOcr {
             squares,
             widen,
             newline: projector.vector("v.image_newline", wide)?,
-            map: projector.linear("mm.model.fc", output, wide)?,
-            begin: projector.vector("mm.image_begin", output)?,
-            end: projector.vector("mm.image_end", output)?,
-            post_norm: projector.vector("mm.post_norm.weight", output)?,
+            frame,
             common,
             patches,
             vit,
@@ -133,7 +163,10 @@ impl HunyuanOcr {
 
     /// The width of the rows it makes.
     pub fn width(&self) -> usize {
-        self.map.rows
+        match &self.frame {
+            Some(frame) => frame.map.rows,
+            None => self.widen.kernels.rows,
+        }
     }
 
     /// The learned positions for `across` by `down` patches: the table
@@ -199,7 +232,10 @@ impl HunyuanOcr {
             self.min_pixels,
             self.max_pixels,
         )?;
-        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        let resized = match self.frame {
+            Some(_) => resize::resize(image, width, height, Filter::Bicubic),
+            None => resize::resize_torch(image, width, height, Filter::Bicubic),
+        };
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         drop(resized);
         let (across, down) = (width / patch, height / patch);
@@ -229,25 +265,34 @@ impl HunyuanOcr {
             lined.extend_from_slice(&self.newline);
         }
         drop(wide);
-        let d = self.map.rows;
+        let id = media_id(projector, image);
+        let Some(frame) = &self.frame else {
+            // Hy4's rows are the lines and their newlines.
+            let layout = Layout::Grid {
+                width: columns + 1,
+                height: lines,
+            };
+            return Ok(Arc::new(Media::new(lined, channels, layout, id)?));
+        };
+        let d = frame.map.rows;
         let inner = (columns + 1) * lines;
         let mut rows = vec![0.0f32; (inner + 2) * d];
         vit::multiply(
             projector,
             &lined,
             channels,
-            &mut [(&self.map, &mut rows[d..(inner + 1) * d])],
+            &mut [(&frame.map, &mut rows[d..(inner + 1) * d])],
         );
-        rows[..d].copy_from_slice(&self.begin);
-        rows[(inner + 1) * d..].copy_from_slice(&self.end);
+        rows[..d].copy_from_slice(&frame.begin);
+        rows[(inner + 1) * d..].copy_from_slice(&frame.end);
         for row in rows.chunks_mut(d) {
-            vit::rms_norm(row, &self.post_norm, EPS);
+            vit::rms_norm(row, &frame.post_norm, EPS);
         }
         let layout = Layout::Framed {
             width: columns + 1,
             height: lines,
         };
-        let media = Media::new(rows, d, layout, media_id(projector, image))?;
+        let media = Media::new(rows, d, layout, id)?;
         Ok(Arc::new(media))
     }
 }

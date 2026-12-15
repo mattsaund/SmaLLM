@@ -132,6 +132,56 @@ struct Block {
     out_norm: Norm,
 }
 
+/// Mel filters: each band's first bin and its weights from there on.
+pub(crate) type Filters = Vec<(usize, Vec<f32>)>;
+
+/// The mel filters a file brings, `a.mel_filters`, a band of every bin
+/// after another, as the first bin each weighs and its weights from there,
+/// and its window, `a.window` (Parakeet's, Nemotron Transcribe's).
+pub(crate) fn file_filters(projector: &Projector, bands: usize) -> Result<(Filters, Vec<f32>)> {
+    let bins = FFT / 2 + 1;
+    let dense = projector.vector("a.mel_filters", bands * bins)?;
+    let filters = dense
+        .chunks(bins)
+        .map(|band| {
+            let first = band.iter().position(|&w| w != 0.0).unwrap_or(0);
+            let last = band.iter().rposition(|&w| w != 0.0).unwrap_or(first);
+            (first, band[first..=last].to_vec())
+        })
+        .collect();
+    Ok((filters, projector.vector("a.window", WINDOW)?))
+}
+
+/// The spectrogram of NeMo's that reads with a file's filters and window.
+pub(crate) fn nemo_mel(projector: &Projector, bands: usize) -> Result<MagnitudeMel> {
+    let (filters, window) = file_filters(projector, bands)?;
+    Ok(MagnitudeMel::of_power(
+        FFT,
+        &window,
+        HOP,
+        filters,
+        5.960_464_5e-8,
+    ))
+}
+
+/// NeMo's log-mel spectrogram of `samples` at 16 kHz with `mel`'s filters:
+/// silence of half a frame at each end, the highs lifted after the first
+/// sample (pre-emphasis), and a frame every 160 samples and one more. Band
+/// after band, a row of frames each, and the count of frames.
+pub(crate) fn nemo_logs(mel: &MagnitudeMel, samples: &[f32]) -> (Vec<f32>, usize) {
+    let n = samples.len();
+    let pad = FFT / 2;
+    let mut padded = vec![0.0f32; n + 2 * pad];
+    if let Some(&first) = samples.first() {
+        padded[pad] = first;
+    }
+    for i in 1..n {
+        padded[pad + i] = samples[i] - 0.97 * samples[i - 1];
+    }
+    let frames = n / HOP + 1;
+    (mel.frames(&padded, frames), frames)
+}
+
 /// The FastConformer of a file.
 pub(crate) struct Conformer {
     mel: MagnitudeMel,
@@ -323,19 +373,8 @@ impl Conformer {
                     up: map("mm.a.mlp.1", hidden, width)?,
                     down: map("mm.a.mlp.2", output, hidden)?,
                 };
-                // The file's own filters, a band of every bin after
-                // another, and its window.
-                let bins = FFT / 2 + 1;
-                let dense = projector.vector("a.mel_filters", bands * bins)?;
-                let filters = dense
-                    .chunks(bins)
-                    .map(|band| {
-                        let first = band.iter().position(|&w| w != 0.0).unwrap_or(0);
-                        let last = band.iter().rposition(|&w| w != 0.0).unwrap_or(first);
-                        (first, band[first..=last].to_vec())
-                    })
-                    .collect();
-                (filters, projector.vector("a.window", WINDOW)?, adapter)
+                let (filters, window) = file_filters(projector, bands)?;
+                (filters, window, adapter)
             }
         };
         let residual = match settings.projector == "d1omni_a" {
@@ -391,15 +430,7 @@ impl Conformer {
         if kept < 2 {
             return Err(Error::invalid("the sound is too short to hear"));
         }
-        // Silence at each end, and the highs lifted after the first sample.
-        let pad = FFT / 2;
-        let mut padded = vec![0.0f32; n + 2 * pad];
-        padded[pad] = samples[0];
-        for i in 1..n {
-            padded[pad + i] = samples[i] - 0.97 * samples[i - 1];
-        }
-        let frames = n / HOP + 1;
-        let mut mel = self.mel.frames(&padded, frames);
+        let (mut mel, frames) = nemo_logs(&self.mel, samples);
         // Each band to a mean of nothing and a deviation of one over the
         // frames of the sound, and nothing after them, where Parakeet keeps
         // the frames after them as they come out.

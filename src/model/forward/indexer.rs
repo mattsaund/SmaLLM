@@ -332,8 +332,15 @@ impl Pass<'_, '_> {
                 row.clear();
                 let done = blocks.add(kernels, eps, position, inputs, state, &mut row);
                 let Some(block) = done else { continue };
-                // A block's key is rotated as its first position is.
-                let angles = rope.at(run.index, block * own.ratio);
+                // A block's key is rotated as its first position is. With
+                // M-RoPE that is the place's four numbers, which differ
+                // from its index after an image (Hy 4 Flash): Tencent's
+                // code keeps each group's first angles.
+                let first = block * own.ratio;
+                let angles = match self.config.rope_sections {
+                    Some(_) => rope.at_axes(run.index, part.context.axes_of(first)),
+                    None => rope.at(run.index, first),
+                };
                 rotate(&mut row[rotary.clone()], &angles, shape.rope);
                 part.context.kv.write(own.slot, block, &row, &[]);
             }
