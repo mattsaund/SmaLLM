@@ -64,7 +64,7 @@ name is enough when it singles one out.
 | `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), and `/v1/rerank`, `/tokenize`, `/detokenize`, `/apply-template` and `/slots`. Several models, or all that are downloaded, load when a request wants them |
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
-| `speak <model> [text]` | Says a text with a speech model, OuteTTS or Soprano, into a WAV file |
+| `speak <model> [text]` | Says a text with a speech model, OuteTTS, Soprano or LFM3-Omni, into a WAV file |
 | `pull <user/repo>` | Downloads a model from Hugging Face, all its files, and its encoder of images or sounds when the repository has one. `user/repo:q8_0` picks a quantization |
 | `list`, `rm <model>` | Lists downloaded models, deletes one |
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
@@ -122,9 +122,9 @@ vector. Both are read in place.
 `speech.wav`. The model writes codes of sound, and a vocoder makes the wave:
 WavTokenizer, a file of its own, found beside the model or named with
 `--vocoder`. `smallm serve` says texts at `/v1/audio/speech` with the same
-two files. Soprano speaks through the synthesizer in its mmproj file, found
-beside the model or named with `--mmproj`: `smallm speak Soprano-1.1-80M
-"Hello there."`.
+two files. Soprano and LFM3-Omni speak through the synthesizer in their
+mmproj file, found beside the model or named with `--mmproj`: `smallm speak
+Soprano-1.1-80M "Hello there."`.
 
 **Hearing.** A model that hears does it through encoders in a file of their
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj
@@ -178,8 +178,8 @@ GPT-J, which it names but cannot run:
   (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
   speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
-  llama.cpp's former `tts` tool did, and Soprano through the synthesizer of
-  its mmproj file, as `llama-tts` does.
+  llama.cpp's former `tts` tool did, and Soprano and LFM3-Omni through the
+  synthesizers of their mmproj files, as `llama-tts` does.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
