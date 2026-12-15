@@ -105,6 +105,7 @@ SmaLLM/
 │   ├── audio.rs             sound: Fourier transforms, WAV files, spectrograms
 │   ├── audio/
 │   │   ├── fft.rs           fast Fourier transforms of any length, and of reals
+│   │   ├── istft.rs         frames of a spectrum back into a wave, as vocoders end
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
 │   │   └── mel.rs           the log-mel spectrograms of Whisper's encoders
