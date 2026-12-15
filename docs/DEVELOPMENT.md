@@ -393,6 +393,15 @@ restarted three times under full load that night, during the measurements and
 a run of the tests, so the runs were done again; power or heat, since the
 logs are kept in memory and were lost with each restart.
 
+### 0.8.1
+
+The published ARM64 programs of 0.7.8, 0.8.0 and 0.8.1, Llama 3.2 1B on the
+two A76 cores, a 128-token prompt and 64 tokens generated, best of three, in
+turns, each run started below 62 °C: 0.8.1 reads 55.1 tokens a second and
+generates 11.7, 0.8.0 52.9 and 11.6, 0.7.8 55.6 and 11.7. The encoders and
+speech that 0.8.0 and 0.8.1 add leave text where it was. 0.8.0 had not run on
+the board before.
+
 ## Second board: Raspberry Pi 5
 
 Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
