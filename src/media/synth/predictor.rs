@@ -46,10 +46,13 @@ pub enum Nucleus {
     /// As transformers samples (Qwen3-TTS): at the temperature, among the
     /// best `top_k`, the code that crosses `top_p` kept.
     Tempered,
-    /// As Fish Audio's code samples (S2 Pro, Drama 3): before the
-    /// temperature, among all codes, the code that crosses `top_p` left out
-    /// unless it is the best. The temperature then weighs those kept.
+    /// As Fish Audio's code samples for S2 Pro: before the temperature,
+    /// among all codes, the code that crosses `top_p` left out unless it is
+    /// the best. The temperature then weighs those kept.
     Untempered,
+    /// As Fish Audio's code samples for Drama 3: the same at the
+    /// temperature.
+    Within,
 }
 
 impl Sampling {
@@ -96,8 +99,50 @@ pub(crate) struct Stack {
     head_dim: usize,
     rope_base: f64,
     eps: f32,
+    rows: Rows,
+}
+
+/// What multiplies a few rows through the engine's kernels, as language
+/// models multiply: no adapters, and the scratch of the rounded rows.
+#[derive(Default)]
+pub(crate) struct Rows {
     adapters: Adapters,
     acts: Mutex<ActScratch>,
+}
+
+impl Rows {
+    /// The rows of `x` times `linear`.
+    pub fn multiply(&self, projector: &Projector, x: &[f32], linear: &Linear) -> Vec<f32> {
+        let mut out = vec![0.0f32; x.len() / linear.matrix.cols * linear.rows];
+        self.multiply_into(projector, x, &mut [(linear, &mut out)]);
+        out
+    }
+
+    /// The rows of `x` times each map of `targets`, into its output. The
+    /// maps share the rounding of `x` and one waking of the threads.
+    pub fn multiply_into(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        targets: &mut [(&Linear, &mut [f32])],
+    ) {
+        let Some((first, _)) = targets.first() else {
+            return;
+        };
+        let cols = first.matrix.cols;
+        let engine = Engine {
+            kernels: projector.kernels(),
+            pool: projector.pool(),
+            map: projector.gguf().mapping(),
+            adapters: &self.adapters,
+        };
+        let mut targets: Vec<Target<'_>> = targets
+            .iter_mut()
+            .map(|(linear, out)| Target::new(linear, out))
+            .collect();
+        let mut acts = self.acts.lock().unwrap_or_else(|p| p.into_inner());
+        engine.multiply(&mut acts, x, cols, &mut targets);
+    }
 }
 
 /// The keys and values of the rows of one frame so far, a list for each
@@ -172,8 +217,7 @@ impl Stack {
             head_dim,
             rope_base,
             eps,
-            adapters: Adapters::default(),
-            acts: Mutex::new(ActScratch::default()),
+            rows: Rows::default(),
         })
     }
 
@@ -192,35 +236,17 @@ impl Stack {
 
     /// The rows of `x` times `linear`, through the engine's kernels.
     pub fn multiply(&self, projector: &Projector, x: &[f32], linear: &Linear) -> Vec<f32> {
-        let mut out = vec![0.0f32; x.len() / linear.matrix.cols * linear.rows];
-        self.multiply_into(projector, x, &mut [(linear, &mut out)]);
-        out
+        self.rows.multiply(projector, x, linear)
     }
 
-    /// The rows of `x` times each map of `targets`, into its output. The
-    /// maps share the rounding of `x` and one waking of the threads.
+    /// The rows of `x` times each map of `targets`, into its output.
     fn multiply_into(
         &self,
         projector: &Projector,
         x: &[f32],
         targets: &mut [(&Linear, &mut [f32])],
     ) {
-        let Some((first, _)) = targets.first() else {
-            return;
-        };
-        let cols = first.matrix.cols;
-        let engine = Engine {
-            kernels: projector.kernels(),
-            pool: projector.pool(),
-            map: projector.gguf().mapping(),
-            adapters: &self.adapters,
-        };
-        let mut targets: Vec<Target<'_>> = targets
-            .iter_mut()
-            .map(|(linear, out)| Target::new(linear, out))
-            .collect();
-        let mut acts = self.acts.lock().unwrap_or_else(|p| p.into_inner());
-        engine.multiply(&mut acts, x, cols, &mut targets);
+        self.rows.multiply_into(projector, x, targets);
     }
 
     /// Runs the row `x` through the blocks at the next place of `cache`,
@@ -424,11 +450,15 @@ pub(crate) fn sample(scores: &[f32], sampling: &Sampling, draw: f32) -> u32 {
                 order.truncate(kept.max(1));
             }
         }
-        Nucleus::Untempered => {
+        Nucleus::Untempered | Nucleus::Within => {
             // The codes whose probabilities, theirs and the better ones',
             // stay within top_p, the best at least.
+            let temperature = match sampling.nucleus {
+                Nucleus::Within => sampling.temperature,
+                _ => 1.0,
+            };
             let mut sum = 0.0;
-            let kept = probabilities(&order, 1.0)
+            let kept = probabilities(&order, temperature)
                 .iter()
                 .take_while(|&&p| {
                     sum += p;
@@ -698,6 +728,27 @@ pub(crate) mod tests {
         assert_eq!(sample(&scores, &widest, 0.999), 2);
         let two = Sampling { top_k: 2, ..widest };
         assert_eq!(sample(&scores, &two, 0.999), 3);
+        // Drama 3's cut reads the probabilities at the temperature. At 0.5,
+        // codes 1 and 3 hold 0.93 between them and code 2 the next 0.06, so
+        // a top-p of 0.9 keeps code 1 alone. Before the temperature they
+        // hold 0.79, and S2 Pro's cut keeps both.
+        let within = Sampling {
+            temperature: 0.5,
+            top_p: 0.9,
+            nucleus: Nucleus::Within,
+            ..widest
+        };
+        assert_eq!(sample(&scores, &within, 0.999), 1);
+        let untempered = Sampling {
+            nucleus: Nucleus::Untempered,
+            ..within
+        };
+        assert_eq!(sample(&scores, &untempered, 0.999), 3);
+        let wider_within = Sampling {
+            top_p: 0.95,
+            ..within
+        };
+        assert_eq!(sample(&scores, &wider_within, 0.999), 3);
         // The best code is kept whatever top-p is.
         let none = Sampling {
             top_p: 0.0,
