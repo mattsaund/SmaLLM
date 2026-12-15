@@ -144,6 +144,14 @@ impl Projector {
                 "sounds in a prompt for a model that transcribes as it hears",
             ));
         }
+        // Moshi's ear makes rows that its loop adds to the text and to what
+        // the model says, a frame at a time (`speech::Listener`), as
+        // llama.cpp only lets its stream read them.
+        if self.sound_projector() == Some("moshi") {
+            return Err(Error::unsupported(
+                "sounds in a prompt for Moshi, which hears as it speaks",
+            ));
+        }
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         let id = hash_bytes(&bytes);
         let (begin, end) = self.marks(Kind::Sound);
