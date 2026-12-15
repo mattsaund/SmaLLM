@@ -1373,7 +1373,7 @@ pub(super) mod tests {
     /// A tiny depth decoder: rows of 8, two layers with four heads of 4
     /// over two of keys and values, 6 codebooks of 5 codes, a language
     /// model 6 wide.
-    fn decoder_file(builder: &mut Builder) {
+    pub(crate) fn decoder_file(builder: &mut Builder) {
         let mut numbers = Numbers::new(11);
         for (key, value) in [
             ("embedding_length", WIDTH),

@@ -145,6 +145,12 @@ impl Codec {
         self.codebooks
     }
 
+    /// The codes of each codebook that it decodes: all but the end of the
+    /// speech.
+    pub fn codes(&self) -> usize {
+        self.codes
+    }
+
     /// The samples each frame makes.
     pub fn samples_per_frame(&self) -> usize {
         STACK * HOP
@@ -432,6 +438,11 @@ mod tests {
     /// one of keys and values, and a convolution of 4, all with norms after
     /// both halves, and the real spectra.
     fn codec_file(builder: &mut Builder) {
+        codec_file_of(builder, CODEBOOKS, CODES);
+    }
+
+    /// The same codec for frames of `codebooks` codes, each of `codes`.
+    fn codec_file_of(builder: &mut Builder, codebooks: usize, codes: usize) {
         let mut numbers = Numbers::new(21);
         let prefix = "a.gen.wav.tfm";
         layer(builder, &mut numbers, prefix, 0, WIDTH, None, 3, true);
@@ -457,13 +468,13 @@ mod tests {
         };
         tensor(
             "a.gen.wav.quant.first.codebook.weight",
-            &[DIMS, CODES],
+            &[DIMS, codes],
             0.0,
             1.0,
         );
         tensor(
             "a.gen.wav.quant.first.out_proj.weight",
-            &[CODEBOOKS * DIMS, 4],
+            &[codebooks * DIMS, 4],
             0.0,
             0.7,
         );
@@ -671,6 +682,36 @@ mod tests {
             apart < -100.0,
             "the samples are {apart} dB from the codec's transform"
         );
+    }
+
+    /// A file with both halves of LFM3's synthesizer binds as one, when
+    /// they fit: the codec decodes every code of the depth decoder's
+    /// codebooks but the end of the speech.
+    #[test]
+    fn both_halves_bind_as_the_synthesizer() {
+        use crate::media::synth::Synth;
+        use crate::media::synth::lfm3speech::tests::decoder_file;
+        let whole = projector(|builder| {
+            decoder_file(builder);
+            codec_file_of(builder, 6, 4);
+        });
+        let synth = Synth::bind(&whole).unwrap();
+        assert!(matches!(synth, Synth::Lfm3 { .. }));
+        assert_eq!(
+            (synth.kind(), synth.rate(), synth.channels()),
+            ("lfm3a_gen", 24_000, 1)
+        );
+        // Codebooks of another count, and of other codes.
+        for (codebooks, codes) in [(2, 4), (6, 5)] {
+            let apart = projector(|builder| {
+                decoder_file(builder);
+                codec_file_of(builder, codebooks, codes);
+            });
+            assert!(
+                Synth::bind(&apart).is_err(),
+                "{codebooks} codebooks of {codes}"
+            );
+        }
     }
 
     #[test]

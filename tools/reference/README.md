@@ -360,6 +360,15 @@ and writes the samples and the hidden states that the synthesizer was given.
 channels. `REF_SEED` seeds the noise of synthesizers that draw some (42 by
 default), so that SmaLLM can draw the same.
 
-`tests/compare.rs` holds SmaLLM to both. Given the same states, it compares
-the waves of the synthesizers alone. Given the text, it compares the tokens
-and then the waves of the whole loop.
+LFM3's loop reads a prompt that `llama-tts` renders with the model's "tts"
+chat template. A C program cannot run the template, so `speak` writes it as
+the template does in its own language and voice, English and female, and
+prints its ids. LFM3's synthesizer draws the order of each frame's
+codebooks from the seed, even when it takes the most likely codes.
+
+`tests/compare.rs` holds SmaLLM to all three. Given the same states, it
+compares the waves of the synthesizers alone, and LFM3's codes drawn from
+them as well. Given codes, it compares a codec alone, and given a state, one
+`GEN_CODE` step. Given the text, it compares the tokens and then the waves
+of the whole loop. LFM3 writes no tokens: there it compares the prompt's
+length and the frames by their sound.
