@@ -17,7 +17,7 @@ side of that comparison.
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
 | `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
-| `standard.patch` | Six of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, DeepSeek-OCR's positions, GELU and padding, HunyuanOCR's resize and GELUs, and Phi-4-reasoning-vision's GELU. Also the tanh GELU in single precision. |
+| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, and fixes to the converter for CogVLM2, SenseNova and Gemma 3n. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -203,9 +203,10 @@ second writes the wave of the codes in a file, without the quiet start.
 
 ## Where llama.cpp departs from the models
 
-`standard.patch` changes six of llama.cpp's encoders where they differ
-from how the models were trained, and SmaLLM's encoders of those models are
-compared with a build that has it. In the LLaVA graph, CLIP's class row goes
+`standard.patch` changes llama.cpp where it differs from how the models
+were trained and how their own code runs them, and SmaLLM's encoders of
+those models are compared with a build that has it. The changes of 0.8.0
+come first below, then those of 0.8.1. In the LLaVA graph, CLIP's class row goes
 first, at the first position, as CLIP has it. llama.cpp puts it after the
 patches, so each patch takes its neighbor's learned position and the class
 row takes the place of the first patch. And all the blocks of such a file
@@ -238,10 +239,51 @@ bicubic filter, its default, though the processor's settings name Lanczos,
 and its two GELUs are exact. Phi-4-reasoning-vision's projector has the
 exact GELU of Microsoft's code, where llama.cpp has the tanh form.
 
+0.8.1's changes, one model at a time:
+
+- CogVLM's image is stretched to its square, as THUDM's code stretches it,
+  where llama.cpp pads it. Its class row goes first, and its GELUs are
+  exact. llama.cpp's mask goes by places, and CogVLM's patches share one,
+  so the logits after an image are compared with THUDM's own code
+  (`transformers`) instead.
+- CogVLM2's files can be made: the converter keeps the visual experts,
+  maps the convolution after the blocks to `mm.patch_merger`, and reads the
+  key heads from the fused map and the rope base of 500,000. llama.cpp's
+  language model still cannot run it, so it too is compared with THUDM's
+  code.
+- SenseNova U1's image is sized as its chat code sizes it, 512 by 512
+  pixels at least, halves rounded to even, and stretched, not padded. Its
+  GELU is exact.
+- DeepSeek V4's pad rows before an image count the start token, as
+  DeepSeek's `prepare_vl_inputs` counts it. llama.cpp still lets those pads
+  see the image after them, which DeepSeek's mask does not.
+- Hy 4 Flash hashes an image's places as its placeholder token in the
+  n-grams after it (`REF_HY4_IMAGE_TOKEN` gives the token), as Tencent's
+  code does. llama.cpp still keys its window and its indexer's blocks on
+  places, which an image's rows share, where Tencent's code takes their
+  order.
+- MiMo-V2.5's sinks join the first row's score, its merger has its biases
+  and an exact GELU, and its encoder of sounds pads an odd length with a
+  row of zeros, fills the last group with copies of the last row and takes
+  Qwen2's epsilon in its small model.
+- Reka Edge's norms take the model's epsilon, MiniMax-M3, dots3-note and
+  GLM-5.3-Flash resize and size their images as their processors do, Step3's
+  stretches are torchvision's, and Gemma 3n's front end has its norms in the
+  converter.
+- Step3-VL's learned positions shrink to a window's 36 patches a side with
+  plain bilinear, as StepFun's `sample_abs_posemb` resizes them. llama.cpp
+  smooths them as well, which moved the windows' rows to 0.88.
+
 The patch also makes ggml's CPU backend compute the tanh GELU in single
 precision, where it reads it from a table of half floats. That moves no row
 by much, but SmaLLM computes it in single precision, so the comparisons of
 encoders with that GELU come closer to the same arithmetic.
+
+ggml's convolutions keep 32-bit floats where the kernel has them. llama.cpp
+rounds a convolution's input to 16 bits for every kernel but a BF16 one,
+even a 32-bit one. From the pixels on, that moved faint rows of
+GLM-5.3-Flash to 0.87 and of MiniMax-M3 to 0.98 against the models' own
+code. With the patch both match it to 1.000000, as SmaLLM does.
 
 Build it beside the release's libraries and point the harness at it:
 

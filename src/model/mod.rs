@@ -96,7 +96,7 @@ pub use head_norm::HeadNorm;
 pub use kv::CacheType;
 pub(crate) use matmul::{ActScratch, Engine, Target};
 pub use media::{
-    Canvas, Layout, MEDIA_BIT, Media, Placed, Prompt, hash_bytes, is_media, media_token,
+    Canvas, Layout, Lead, MEDIA_BIT, Media, Placed, Prompt, hash_bytes, is_media, media_token,
 };
 pub use profile::{Phase, Profile};
 pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
