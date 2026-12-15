@@ -3,6 +3,221 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.1 - 2026-12-15
+
+- **Soprano speaks.** A text-to-speech model may keep its synthesizer in
+  its mmproj file, as llama.cpp's `llama-tts` runs it, and `smallm speak`
+  takes such a file with `--mmproj` or finds it beside the model. Soprano's
+  Qwen3 of 80 million parameters writes speech tokens, and the hidden state
+  that chose each goes through its Vocos decoder, 2,048 samples a token at
+  32 kHz. As Soprano's own code does and llama.cpp does not, a long text is
+  spoken a sentence at a time, each token is the most likely one after a
+  penalty on those said already, and the first and last bin of each
+  spectrum are dropped. Its tokens are llama.cpp's, its waves of the same
+  states agree with llama.cpp's to 110 dB, and a paragraph of 29 seconds,
+  said in 2.3 seconds on six efficiency cores of an i7-14700K, comes back
+  word for word through Qwen3-ASR. Files that make sound open beside their
+  encoders, `smallm info` names their synthesizers, and the others that
+  llama.cpp has have what they share: its random numbers to the bit, WAV
+  files of two channels, the inverse STFT, and `tools/reference/gen.c`.
+- **LFM3 speaks.** LFM3-Omni's synthesizer is in its mmproj file. After
+  each step of the language model, a depth decoder of three LFM3 layers
+  picks the codes of a frame of speech, its twelve codebooks revealed four
+  at a time in a random order, and the model reads the frame back as a row.
+  A liquid codec makes each frame 80 ms of sound at 24 kHz, a frame at a
+  time: short convolutions and attention to the rows before each, then an
+  inverse STFT. The prompt is the model's "tts" chat template, and the
+  order of the codebooks comes from `std::shuffle`, ported from libstdc++,
+  so that a seed draws llama.cpp's orders. From llama.cpp's states, every
+  code of a sentence is llama.cpp's and the waves agree to 117 dB. Rows
+  stay floats against the Q8_0 weights, through a multiply for a few rows
+  about as fast as llama.cpp's 8-bit rows. A paragraph of 14 seconds is said
+  in 6.4 seconds on four cores of an i7-14700K, where llama.cpp takes 13.4,
+  and comes back through GLM-ASR as written, but for a word that sounds the
+  same. Where llama.cpp's draws depart from LFM3-Omni's own code, for a
+  code of no weight and a penalty below one, the engine follows the model.
+- **Youtu-VL sees.** Its encoder puts SigLIP 2's blocks, with layer norms
+  and GELU networks, in Qwen2.5-VL's windows of squares, and the four blocks
+  its file lists see the whole image. Its merger starts with an RMS norm. The
+  image is sized and resized as Tencent's processor does it, with
+  torchvision's smoothing as it shrinks, where llama.cpp resizes without
+  smoothing. Its rows agree with llama.cpp's to 0.99999 and better, in 2.0
+  and 6.5 seconds where llama.cpp takes 2.7 and 8.9 with its 8-bit rows and
+  3.1 and 11.5 in floats, and Youtu-VL 4B reads the text of an image as
+  llama.cpp does.
+- **Phi-4-reasoning-vision sees.** Its encoder is SigLIP 2 at the image's
+  own size, read at its second to last block, with the learned positions
+  resized to the image and each patch mapped by a GELU network to the
+  model's width. The image is sized as Microsoft's processor sizes it,
+  keeping between 256 and 3,600 patches and no more than it had, and resized
+  with Pillow's bilinear filter. llama.cpp sizes it as Qwen's processor does,
+  without smoothing, and its projector's GELU is the tanh form where
+  Microsoft's is exact. Its rows match a computation in double precision to
+  1.000000, where llama.cpp's, in floats, leave one row of a photo at 0.98,
+  and come in 2.7 and 10.3 seconds where llama.cpp takes 3.4 and 11.6.
+- **Inkling 2 sees.** Its encoder is a ViT over the image at its own size,
+  padded to whole squares of 2 by 2 patches, with a class row before the
+  patches, learned positions resized to the image, layer scales and a 2D
+  rope. The patches are merged in squares and mapped through an exact GELU
+  network. Its rows agree with llama.cpp's to 0.99999, in 1.0 and 3.8
+  seconds where llama.cpp takes 1.5 and 5.2 with its 8-bit rows and 2.0 and
+  6.1 in floats.
+- **Muse Glimmer sees.** Its encoder is a ViT of fifty blocks with a 2D rope,
+  attending within windows of 32 by 32 patches but in every fourth block and
+  the last, over the image stretched to the grid of squares nearest its shape.
+  Its learned positions are resized with their height and width swapped, as
+  Muse's trainer resizes them, and each square's patches are shuffled into one
+  row, each channel's values together, before three maps with exact GELUs.
+  Its rows match a computation in double precision to 1.000000, where
+  llama.cpp's, in floats, leave rows of the test image of tiles at 0.98, and
+  come in 12.3 and 35.4 seconds where llama.cpp takes 12.3 and 53.2 with its
+  8-bit rows and 19.0 and 62.9 in floats.
+- **Muse Spark hears.** Its encoder of sounds reads the waveform itself at 24
+  kHz, no spectrogram: four stages fold 16, 6, 5 and 4 steps of time into
+  one, each with blocks of a causal depthwise convolution, an RMS norm and an
+  exact GELU network, a row for every 80 milliseconds. Sounds are resampled
+  to the rate their encoder hears at, 24 kHz for this one. Its rows agree
+  with llama.cpp's to 1.000000, as fast as llama.cpp's with its 8-bit rows.
+  Muse Spark sees through Muse Glimmer's encoder.
+- **DeepSeek-V4.1 sees.** Its encoder is a ViT at the image's own size with
+  RMS norms, gated SiLU networks and Qwen's 2D rope, over the image padded
+  with gray as Pillow pads it and its pixels rounded to bfloat16, as
+  DeepSeek's code does. Its aligner merges squares of 3 by 3 patches through
+  an exact GELU network, and the rows come in a block: a start row, each
+  line with a newline row after it, an end row, the three from the file. Its
+  rows match llama.cpp's to 1.000000, in 3.0 and 12.7 seconds where
+  llama.cpp takes 3.8 and 23.4.
+- **Step3-VL sees.** Its image is cut into windows of 504 pixels and an
+  overview of 728, as StepFun's processor cuts it, and stretched with
+  torchvision's antialiased bilinear filter. A ViT with learned positions
+  and a 2D rope reads each square, and two convolutions of 3 by 3 shrink
+  each side by 4. The positions shrink to a window's 36 patches a side with
+  the plain bilinear filter, as StepFun's code resizes them, where llama.cpp
+  smooths them as well. Its rows match StepFun's code run in double
+  precision to 1.000000, where llama.cpp's leave rows of the windows at
+  0.88.
+- **GLM-5.3-Flash sees.** Its encoder is GLM-4V's without the norm or the
+  learned positions, with norms of the queries and keys and gated networks
+  that clamp what they read. The image goes at the top left of a black
+  canvas of whole squares, shrunk only to fit with torchvision's bicubic
+  filter, as its processor puts it. Its rows match the model's code run in
+  double precision to 1.000000. llama.cpp's convolution rounds the pixels
+  to 16 bits, which leaves faint rows at 0.87.
+- **MiniMax-M3 sees.** The image is stretched with torchvision's bicubic
+  filter to whole squares of 2 by 2 patches, as its processor resizes it.
+  Two kernels read each patch, as the model's 3D convolution reads the
+  image as two frames. A ViT with a rope on part of each head and two exact
+  GELU networks, one for each patch and one for each square, make the rows.
+  They match the model's code run in double precision to 1.000000, where
+  llama.cpp's, rounded to 16 bits at the convolution, leave a faint row of
+  the test image of tiles at 0.98.
+- **Reka Edge sees.** Its encoder is a ConvNeXt V2 over at most 4 tiles and
+  the whole image, cut as MiniCPM-V's processor cuts its slices and
+  stretched to 512 pixels with Pillow's bicubic filter, and each piece's 16
+  by 16 places are averaged in squares of 2 by 2 into 64 rows. Its layer
+  norms take the model's epsilon, where llama.cpp takes the file's, and
+  llama.cpp reads every image as one piece. Its rows match Reka's code run
+  in double precision to 1.000000, and llama.cpp's on the same pieces to
+  1.000000. The pieces are cut as Pillow 12 cuts them, which the model was
+  released with. Pillow 13 resizes some shapes in the other order, which
+  moves their pixels by a few levels.
+- **VibeVoice-ASR hears.** Its two causal ConvNeXt towers read the waveform
+  at 24 kHz, an acoustic and a semantic one, and their connectors' rows are
+  summed. Sounds are brought to -25 dBFS as its processor does, without the
+  floor llama.cpp adds. Its rows agree with llama.cpp's to 0.99999.
+- **dots3-note sees and hears.** Its encoder of images is dots.ocr's ViT
+  with experts in its later blocks, sized with Python's rounding. Its
+  encoder of sounds is three convolutions over a mel spectrogram and a ViT
+  with a rope over half of each head. Its rows of images and of sounds agree
+  with llama.cpp's to 0.99999 and better.
+- **MiniCPM-V 4.7 sees.** Its image and slices are placed on one canvas as
+  its model places them, with the markers between them, the line break after
+  the image counted as part of it. Its rows agree with llama.cpp's to
+  0.99999.
+- **Voxtral Realtime transcribes as it hears.** `smallm run --audio` with it
+  prints what was said: its encoder reads the sound in stretches, keeping
+  the keys and values of the stretches before, and the language model, which
+  lags 6 rows behind the sound, reads the sum of each row of sound and the
+  last token. It writes the words llama.cpp's realtime stream writes.
+- **Nemotron Transcribe hears**, with its encoder of speakers and the cache
+  NeMo keeps of them. Its rows match llama.cpp's to 1.000000.
+- **SenseNova U1 sees.** Its model reads images in its language model: two
+  convolutions make the rows, which turn by their place before the second,
+  and the language model turns the second half of each head by their line
+  and column while they share one place and see each other both ways. The
+  image is sized as the model's chat code sizes it, 512 by 512 pixels at
+  least, rounding halves to even, and stretched to that size. The GELU is
+  the exact one. llama.cpp pads the image to its sides, allows smaller ones
+  and takes the tanh GELU. Its rows match llama.cpp's, patched to follow the
+  model, to 1.000000, and so do the logits of two of its blocks after an
+  image.
+- **DeepSeek-V4 sees**, through V4.1's encoder with V4's planning and its
+  block of rows, pairs of lines read a column at a time. Its pixels are
+  rounded to bfloat16 as DeepSeek's code rounds them. Its rows match
+  llama.cpp's to 1.000000.
+- **DeepSeek V4 and V4.1 read images.** Their rows choose experts with a
+  bias of their own (`exp_probs_b_vl`), also in V4's layers that route a
+  token by its id. V4's block sees itself both ways, its window reaching
+  back to the block's start, and pad rows before it bring its start to a
+  multiple of four places, as DeepSeek's code places it, counting the start
+  token, which llama.cpp leaves out. Engram gives an image nothing and V4.1
+  hashes nothing across it. On small random models the logits after an
+  image match llama.cpp's to 1.000000, except where llama.cpp lets V4's pad
+  rows see the image after them.
+- **Command A sees.** SigLIP on tiles of 512 and a thumbnail, as Cohere's
+  processor cuts them with torchvision's filter, a pixel shuffle and a gated
+  SiLU network. Its rows agree with llama.cpp's to 0.99999.
+- **Hy4 sees.** HunyuanOCR's encoder without the last map, resized with
+  torchvision's filter. Its blocks' GELU is the tanh form its training
+  fused, the merger's the exact one. Its rows match llama.cpp's to 1.000000.
+- **Hy4 Flash reads images.** Its latent attention turns them by M-RoPE,
+  line and column taking turns pair by pair, and its Engram hashes an
+  image's places as its placeholder token in the n-grams after it, as
+  Tencent's code does, where llama.cpp pads them. Its windows and its
+  indexer's blocks go by the order of the rows, as Tencent's code builds
+  them, where llama.cpp goes by places, which an image's rows share. On a
+  small random model whose window and indexer see everything, the logits
+  after an image match llama.cpp's to 1.000000.
+- **MiMo-V2.5 sees and hears.** Its ViT has grouped heads, and most blocks
+  attend within a band of 64 rows, some of them with the image's squares
+  turned to columns. Its sinks are added to the first row's score as its
+  code adds them, where llama.cpp makes them an extra key, and its merger
+  has its biases and an exact GELU. Its rows of images agree with
+  llama.cpp's to 0.99999. Its encoder of sounds is MiMo's audio tokenizer:
+  a causal encoder, a residual quantizer of 20 codebooks, the codes' rows
+  summed and a small Qwen2 over groups of four. Its blocks agree with
+  llama.cpp's to 1.000000, but their values reach 12,000, and where
+  rounding tips a near tie the quantizer picks another code, so the rows
+  agree to 0.97.
+- **Nemotron 3.5 Omni sees**, through Nemotron's encoder at the image's own
+  size. No weights are published: tested against llama.cpp on the Nano
+  Omni's weights, to 0.99999.
+- **CogVLM sees.** EVA2-CLIP with its norms after attention and the network,
+  the class row first, and a gated network. The language model reads the
+  rows with its visual experts, with every patch at one place, as the model
+  does. llama.cpp pads the image to a square where the model stretches it,
+  puts the class row last, takes quick GELUs and gives every row a place of
+  its own. Its rows match llama.cpp's to 1.000000, and against THUDM's own
+  code the rows agree to 0.99998 and the logits of two of its blocks after
+  an image to 1.000000.
+- **CogVLM2 sees.** Its encoder joins squares of 2 by 2 patches with a
+  convolution, and its language model (Llama 3) shares keys among query
+  heads, with a bias on its visual experts' map and a rope base of 500,000.
+  llama.cpp's converter drops the convolution and the visual experts, and
+  its model reads neither the key heads nor the base: the converter fix is
+  in `tools/reference/standard.patch`. Against THUDM's own code its rows
+  agree to 0.99998 and the logits of two of its blocks after an image to
+  1.000000.
+- **Gemma 3n hears.** Its encoder of sounds, which llama.cpp has no graph
+  for: a log-mel spectrogram with HTK's scale, two convolutions with
+  cumulative group norms, twelve Conformer blocks with a relative position
+  term and a softcap, every fourth row kept, and the embedder of Gemma 3n.
+  Its rows match transformers' Gemma 3n to 1.000000.
+- **Qwen3-VL and Qwen3.5 turn every pair.** In M-RoPE's interleaved form,
+  the pairs past the line's and the column's turns go by the time, as
+  Qwen's code turns them. llama.cpp holds two of them still. The change is
+  in the slowest pairs and below a tenth of a radian at 256K places.
+
 ## 0.8.0 - 2026-12-14
 
 - **GPT-J.** llama.cpp names the architecture but has no graph for it, so

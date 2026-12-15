@@ -371,6 +371,11 @@ fn floats(path: &str) -> Vec<f32> {
         .collect()
 }
 
+/// The seed of `gen`'s random numbers: `REF_SEED`, 42 when it is not set.
+fn ref_seed() -> u64 {
+    std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"))
+}
+
 /// Reads a file of numbers with spaces between them.
 fn numbers(path: &str) -> Vec<u32> {
     let text = std::fs::read_to_string(path).expect("a file of numbers");
@@ -669,4 +674,464 @@ fn embeddings_match_the_reference() {
         found.cosine > 0.999 || got.len() <= 4,
         "the embedding points elsewhere"
     );
+}
+
+/// How far a wave is from a reference: the energy of the reference over
+/// that of the difference, in decibels. 60 means a difference a thousand
+/// times quieter than the sound.
+fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
+    let (mut signal, mut difference) = (0.0f64, 0.0f64);
+    for (a, b) in ours.iter().zip(theirs) {
+        signal += f64::from(*b).powi(2);
+        difference += (f64::from(*a) - f64::from(*b)).powi(2);
+    }
+    10.0 * (signal / difference.max(1e-30)).log10()
+}
+
+/// Compares the wave that the synthesizer of an mmproj file makes of rows
+/// with llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32
+/// gen wav model.gguf mmproj.gguf states.f32 reference.f32
+/// SMALLM_COMPARE_SYNTH="mmproj.gguf states.f32 reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The rows are the hidden states that `speak` gave the synthesizer, so the
+/// synthesizers alone are compared. It prints how far apart the waves are
+/// in decibels of their difference, and how long the wave took. A fourth
+/// path is where to write this engine's wave, in the same form.
+///
+/// LFM3's synthesizer draws the codes of a frame from each state, and its
+/// codec makes their wave. Given the states, it draws as `speak` drew,
+/// the most likely codes in the orders of the seed (`REF_SEED`, 42 when it
+/// is not set), and the reference is the wave that `speak` wrote, so its
+/// arithmetic and its draws are both compared. Given codes instead, a file
+/// of numbers, twelve a frame, the codec alone is compared with `gen wav`,
+/// which reads such a file when its name does not end in `.f32`, and holds
+/// back the end of the last frame for a later step, as the codec here
+/// does. [`speech_matches_the_reference`] writes the codes it speaks.
+///
+/// LFM3-Omni's waves agree to 117 dB from the states, given llama.cpp its
+/// mmproj file in 32-bit floats: every code of the 40 frames of a sentence
+/// is the same.
+///
+/// Soprano's waves agree to 110 dB with a build of llama.cpp that has
+/// `standard.patch`, which drops the first and last bin of each spectrum
+/// as Soprano's own code does, given the mmproj file in 32-bit floats. With
+/// the file's half floats they agree to 50 dB: llama.cpp then rounds the
+/// rows to 16 bits before each depthwise convolution.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn synth_waves_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH") else {
+        eprintln!("set SMALLM_COMPARE_SYNTH to \"mmproj rows reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, rows, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let synth = Synth::bind(&projector).expect("the synthesizer binds");
+    let start = std::time::Instant::now();
+    let wave = match &synth {
+        Synth::Soprano(vocos) => vocos.wave(&projector, &floats(rows)).expect("a wave"),
+        Synth::Lfm3 { depth, codec } if rows.ends_with(".f32") => {
+            use smallm::media::synth::{Frame, Mt19937, Sampling, shuffle, uniform_f64};
+            let sampling = Sampling {
+                temperature: 0.0,
+                ..depth.sampling()
+            };
+            let mut rng = Mt19937::new(ref_seed() as u32);
+            let mut codes = Vec::new();
+            for state in floats(rows).chunks(depth.input_width()) {
+                let mut order: Vec<usize> = (0..depth.codebooks()).collect();
+                shuffle(&mut rng, &mut order);
+                let mut uniform = || uniform_f64(&mut rng, 0.0, 1.0);
+                let frame = depth.frame(&projector, state, &order, &codes, &sampling, &mut uniform);
+                match frame.expect("a frame") {
+                    Frame::Codes(frame) => codes.extend(frame),
+                    Frame::End => break,
+                }
+            }
+            let mut stream = codec.stream();
+            let mut wave = codec
+                .decode(&projector, &mut stream, &codes)
+                .expect("a wave");
+            wave.extend(codec.finish(&mut stream));
+            wave
+        }
+        Synth::Lfm3 { codec, .. } => codec
+            .decode(&projector, &mut codec.stream(), &numbers(rows))
+            .expect("a wave"),
+    };
+    let took = start.elapsed();
+    if let [out] = out {
+        let bytes: Vec<u8> = wave.iter().flat_map(|value| value.to_le_bytes()).collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+    }
+    let reference = floats(reference);
+    assert_eq!(wave.len(), reference.len(), "as many samples");
+    let agreement = decibels(&wave, &reference);
+    println!(
+        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB",
+        wave.len(),
+        synth.kind(),
+        synth.rate(),
+        took.as_secs_f64(),
+        projector.pool().threads(),
+    );
+    assert!(agreement > 30.0, "the waves differ");
+}
+
+/// Compares one step of a synthesizer that picks codes, `GEN_CODE`, with
+/// llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen code model.gguf mmproj.gguf 0 state.f32 reference.f32 codes.txt
+/// SMALLM_COMPARE_SYNTH_STEP="mmproj.gguf state.f32 codes.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The state is a hidden state of the language model, such as one of those
+/// that `gen speak` writes, and the codes are those known so far, -1 for
+/// each of the others. For LFM3's depth decoder, `gen` writes the row the
+/// language model reads next and then the logits of every codebook. The row
+/// is the frame's when every code is known, and then there are no logits.
+/// It prints how far apart the logits are and in how many codebooks the
+/// best code is the same, or how far apart the rows are.
+///
+/// Given LFM3-Omni's mmproj file in 32-bit floats, llama.cpp's logits are
+/// within a millionth of the largest of SmaLLM's, and the rows the same.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn synth_steps_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH_STEP") else {
+        eprintln!("set SMALLM_COMPARE_SYNTH_STEP to \"mmproj state codes reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, state, codes, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH_STEP needs four paths: mmproj, state, codes, reference");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let synth = Synth::bind(&projector).expect("the synthesizer binds");
+    let Synth::Lfm3 { depth, .. } = &synth else {
+        panic!("{} takes no steps of codes here", synth.kind());
+    };
+    let state = floats(state);
+    let text = std::fs::read_to_string(codes).expect("a file of codes");
+    let known: Vec<Option<u32>> = text
+        .split_whitespace()
+        .map(|word| u32::try_from(word.parse::<i64>().expect("a code")).ok())
+        .collect();
+    let reference = floats(reference);
+    let width = depth.input_width();
+    if let Some(codes) = known.iter().copied().collect::<Option<Vec<u32>>>() {
+        let row = depth.feedback(&projector, &codes).expect("a row");
+        let agreement = agreement(&row, &reference[..width]);
+        println!(
+            "the rows after a frame agree to {:.2e} of the largest value, a cosine of {:.9}",
+            agreement.max_error, agreement.cosine
+        );
+        assert!(agreement.max_error < 1e-5, "the rows differ");
+        return;
+    }
+    let slots = depth.slots(&projector, &state).expect("the state fits");
+    let books: Vec<usize> = (0..depth.codebooks()).collect();
+    let logits = depth
+        .logits(&projector, &slots, &known, &books)
+        .expect("logits");
+    let theirs = &reference[width..];
+    assert_eq!(logits.len(), theirs.len(), "the logits of every codebook");
+    let vocab = depth.vocab();
+    let (mut worst, mut same) = (0.0f64, 0);
+    for (ours, theirs) in logits.chunks(vocab).zip(theirs.chunks(vocab)) {
+        let agreement = agreement(ours, theirs);
+        worst = worst.max(agreement.max_error);
+        same += usize::from(agreement.same_top);
+    }
+    println!(
+        "the logits of {} codebooks agree to {worst:.2e} of the largest, the best code the same in {same}",
+        books.len()
+    );
+    assert!(worst < 1e-3, "the logits differ");
+}
+
+/// Compares what a model and the synthesizer of its mmproj file say with
+/// what llama.cpp's loop says, from `tools/reference/gen.c`, each token the
+/// most likely one:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt reference.f32 > printed.txt
+/// SMALLM_COMPARE_SPEECH="model.gguf mmproj.gguf text.txt printed.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// It holds the ids of the text to those `gen` printed, then prints where
+/// the tokens part, if they do, and how far apart the waves are, and their
+/// spectra, whose magnitudes are what is heard. Where the tokens are the
+/// same, the waves differ by the arithmetic of the two engines, from the
+/// language model's states on. Soprano's decoder turns states that agree
+/// to a cosine of 0.9999 into phases that differ, and its waves of states
+/// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
+/// is where to write this engine's wave, and the codes it spoke go beside
+/// it, with `.codes` after its name.
+///
+/// The seed is `REF_SEED`'s, 42 when it is not set, as `gen` takes it, so
+/// that a loop that draws an order, as LFM3's draws the order of its
+/// codebooks, draws the same. LFM3's loop writes no tokens: the codes of a
+/// frame come from its synthesizer, while `gen` prints the text tokens
+/// that llama.cpp's backbone would choose, which its loop does not read.
+/// Its prompt is compared by its length, and its frames by their sound.
+/// The two engines' language models differ in their arithmetic, by a
+/// cosine of 0.9992 in LFM3-Omni's first state, and a code that is nearly
+/// a tie can go either way: there the two speeches part, and only their
+/// lengths can agree. `synth_waves_match_the_reference` compares the
+/// synthesizer alone, from llama.cpp's states.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn speech_matches_the_reference() {
+    use smallm::media::Projector;
+    use smallm::speech::{Options, Voice};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SPEECH") else {
+        eprintln!("set SMALLM_COMPARE_SPEECH to \"model mmproj text printed reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, projector, text, printed, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SPEECH needs five paths: model, mmproj, text, printed, reference");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
+    let text = std::fs::read_to_string(text).expect("a text");
+    let text = text.trim_end_matches(['\n', '\r']);
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let line = |prefix: &str| -> Vec<u32> {
+        let line = printed.lines().find_map(|line| line.strip_prefix(prefix));
+        let line = line.unwrap_or_else(|| panic!("gen printed no '{prefix}' line"));
+        line.split_whitespace()
+            .map(|word| word.parse().unwrap())
+            .collect()
+    };
+    let ids = model.tokenizer().encode_parts(&[(text, false)], false);
+    assert_eq!(ids, line("text "), "the ids of the text");
+
+    let mut options = voice.options();
+    options.sampler = smallm::SamplerConfig {
+        temperature: 0.0,
+        seed: ref_seed(),
+        ..Default::default()
+    };
+    let options = Options { ..options };
+    let config = SessionConfig {
+        n_ctx: 1024,
+        cache: CacheType::F16,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    let start = std::time::Instant::now();
+    let spoken = voice
+        .speak(&mut session, text, &options, |_| true)
+        .expect("speech");
+    let took = start.elapsed();
+    let ours = &spoken.written.codes;
+    if let [out] = out {
+        let bytes: Vec<u8> = spoken
+            .samples
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+        let codes: Vec<String> = ours.iter().map(|code| code.to_string()).collect();
+        std::fs::write(format!("{out}.codes"), codes.join(" ")).expect("the codes are written");
+    }
+    let reference = floats(reference);
+    let spectra = spectral_decibels(&spoken.samples, &reference);
+    println!(
+        "{:.2} s of speech at {} Hz in {:.2} s: over {} samples the waves agree to {:.1} dB, \
+         their spectra to {spectra:.1} dB",
+        spoken.seconds(),
+        spoken.rate,
+        took.as_secs_f64(),
+        spoken.samples.len().min(reference.len()),
+        decibels(&spoken.samples, &reference),
+    );
+    if voice.kind() == "lfm3a_gen" {
+        // The line "N frames, M samples ..." that ends LFM3's speech.
+        let frames = printed.lines().find_map(|line| {
+            let (count, rest) = line.split_once(' ')?;
+            rest.starts_with("frames")
+                .then(|| count.parse::<usize>().ok())?
+        });
+        let theirs = frames.expect("gen printed no frames");
+        assert_eq!(
+            spoken.written.prompt_tokens,
+            line("prompt ").len(),
+            "the prompt"
+        );
+        let frames = ours.len() / 12;
+        // A frame sounds the same where its samples agree, but for the
+        // last quarter, which the next frame adds to.
+        let per = spoken.samples.len() / frames.max(1);
+        let same = (0..frames.min(theirs))
+            .take_while(|&frame| {
+                let at = frame * per..frame * per + per * 3 / 4;
+                decibels(&spoken.samples[at.clone()], &reference[at]) > 60.0
+            })
+            .count();
+        println!("{frames} frames here, {theirs} in llama.cpp's, the first {same} sound the same");
+        // A code that is nearly a tie can go either way, as the language
+        // models' arithmetic differs, and the speech goes on from there.
+        assert!(
+            frames * 4 >= theirs * 3 && frames * 3 <= theirs * 4,
+            "the speech is of another length"
+        );
+        if same == theirs && frames == theirs {
+            assert!(spectra > 10.0, "the same frames sound different");
+        }
+        return;
+    }
+    let theirs = line("tokens ");
+    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    println!(
+        "{} tokens here, {} in llama.cpp's, the same for the first {same}",
+        ours.len(),
+        theirs.len().saturating_sub(1)
+    );
+    assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
+    if same == theirs.len().saturating_sub(1) {
+        assert!(spectra > 10.0, "the same tokens sound different");
+    }
+}
+
+/// How far the magnitudes of the spectra of two waves are apart, as
+/// [`decibels`] measures waves: frames of 1,024 samples, 256 apart, under a
+/// Hann window. Phases are left out, which a listener does not hear.
+fn spectral_decibels(ours: &[f32], theirs: &[f32]) -> f64 {
+    use smallm::audio::fft::{Complex, RealFft};
+    const N: usize = 1024;
+    let fft = RealFft::new(N);
+    let hann: Vec<f32> = (0..N)
+        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N as f64).cos()) as f32)
+        .collect();
+    let magnitudes = |wave: &[f32], start: usize| {
+        let frame: Vec<f32> = (0..N).map(|i| wave[start + i] * hann[i]).collect();
+        let mut spectrum = vec![Complex::default(); N / 2 + 1];
+        fft.forward(&frame, &mut spectrum);
+        spectrum
+            .iter()
+            .map(|bin| f64::from(bin.norm()).sqrt())
+            .collect::<Vec<f64>>()
+    };
+    let (mut signal, mut difference) = (0.0, 0.0);
+    let len = ours.len().min(theirs.len());
+    for start in (0..len.saturating_sub(N)).step_by(N / 4) {
+        let (a, b) = (magnitudes(ours, start), magnitudes(theirs, start));
+        for (a, b) in a.iter().zip(&b) {
+            signal += b * b;
+            difference += (a - b) * (a - b);
+        }
+    }
+    10.0 * (signal / f64::max(difference, 1e-30)).log10()
+}
+
+/// Reads a line of `tools/reference/prompt.cpp`'s files: `\n` is a newline
+/// and `\\` a backslash.
+fn unescape(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('\\', Some(next)) => {
+                chars.next();
+                out.push(if next == 'n' { '\n' } else { next });
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Compares the prompts that a model's "tts" template writes with
+/// llama.cpp's, from `tools/reference/prompt.cpp`:
+///
+/// ```sh
+/// prompt model.gguf - cases.txt reference.txt
+/// SMALLM_COMPARE_TTS="model.gguf cases.txt reference.txt" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// Each line of the cases is a language, a tab, a voice, a tab and a text.
+/// Each line of the reference is `= ` and llama.cpp's prompt for it, or `! `
+/// and the error. It prints every case that differs, and how many agree.
+/// Two errors agree, whatever they say. A template file, whose name ends in
+/// `.jinja`, may take the place of the model.
+#[test]
+#[ignore = "needs a model and reference files, see above"]
+fn tts_prompts_match_the_reference() {
+    use smallm::speech::TtsTemplate;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_TTS") else {
+        eprintln!("set SMALLM_COMPARE_TTS to \"model cases reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, cases, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_TTS needs three paths: model, cases, reference");
+    };
+    let template = match model.ends_with(".jinja") {
+        true => {
+            let source = std::fs::read_to_string(model).expect("a template");
+            TtsTemplate::parse(&source, "", "").expect("the template parses")
+        }
+        false => {
+            let model = Model::load(model).expect("model loads");
+            let tokenizer = model.tokenizer();
+            let text_of = |token: Option<u32>| {
+                let token = token.map(|token| tokenizer.token_text(token));
+                let text = token.map(|text| String::from_utf8_lossy(text).into_owned());
+                text.unwrap_or_default()
+            };
+            let (bos, eos) = (text_of(tokenizer.bos()), text_of(tokenizer.eos()));
+            let template = TtsTemplate::of(model.gguf(), &bos, &eos);
+            let template = template.expect("the template parses");
+            template.expect("the model has a tts template")
+        }
+    };
+    let cases = std::fs::read_to_string(cases).expect("the cases");
+    let reference = std::fs::read_to_string(reference).expect("the reference");
+    let (mut same, mut total) = (0, 0);
+    let start = std::time::Instant::now();
+    for (case, expected) in cases.lines().zip(reference.lines()) {
+        let mut fields = case.splitn(3, '\t');
+        let (language, voice) = (fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+        let text = unescape(fields.next().unwrap_or(""));
+        let ours = match template.render(&text, language, voice, None) {
+            Ok(prompt) => format!("= {}", prompt.as_str()),
+            Err(error) => format!("! {error}"),
+        };
+        let expected = unescape(expected);
+        total += 1;
+        // Errors are worded by each engine its own way.
+        let both_fail = ours.starts_with("! ") && expected.starts_with("! ");
+        if ours == expected || both_fail {
+            same += 1;
+        } else {
+            println!(
+                "text:  {text:?} ({language}, {voice})\nhere:  {ours:?}\nthere: {expected:?}\n"
+            );
+        }
+    }
+    println!(
+        "{same} of {total} prompts are the same, in {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+    assert_eq!(same, total, "some prompts differ");
 }

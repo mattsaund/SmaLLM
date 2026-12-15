@@ -23,11 +23,21 @@
 //!
 //! The pieces of the prompt are tokenized one by one, as llama.cpp did, and
 //! its text is cleaned up the same way (`text.rs`).
+//!
+//! Other models speak through the synthesizer of their mmproj file, as
+//! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
+//! for each family. Soprano's is in `soprano.rs`, and LFM3's in `lfm3.rs`.
 
+mod lfm3;
+mod prompt;
+mod soprano;
 mod speaker;
 mod text;
+mod voice;
 
+pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
+pub use voice::Voice;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -102,10 +112,13 @@ pub struct Codes {
 /// Speech, and how it was made.
 #[derive(Clone, Debug)]
 pub struct Spoken {
-    /// The wave, between -1 and 1.
+    /// The wave, between -1 and 1. Where it has several channels, their
+    /// samples alternate.
     pub samples: Vec<f32>,
-    /// Samples a second.
+    /// Samples a second, of each channel.
     pub rate: u32,
+    /// The channels: one, or two for stereo.
+    pub channels: u16,
     /// What the model wrote.
     pub written: Codes,
     /// The vocoder's time, and that of the wave.
@@ -115,7 +128,8 @@ pub struct Spoken {
 impl Spoken {
     /// How long the speech lasts, in seconds.
     pub fn seconds(&self) -> f64 {
-        self.samples.len() as f64 / self.rate.max(1) as f64
+        let frames = self.samples.len() / usize::from(self.channels.max(1));
+        frames as f64 / self.rate.max(1) as f64
     }
 }
 
@@ -349,6 +363,7 @@ impl Speech {
         Ok(Spoken {
             samples,
             rate,
+            channels: 1,
             written,
             wave_time: start.elapsed(),
         })

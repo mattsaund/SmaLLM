@@ -8,11 +8,21 @@
 //! GELU network. The registers are left out after them, squares of 2 by 2
 //! rows are put side by side, and an RMS norm and a network of squared ReLU
 //! make the language model's rows.
+//!
+//! Nemotron 3.5 Omni's encoder (`nemotron_omni`) reads an image at its own
+//! size: its shape kept, sides of whole squares and pixels within the
+//! file's fewest and most, as llama.cpp sizes it, and stretched to that
+//! with a bicubic filter. Its table of positions is resized to the patches
+//! bilinearly, its GELU is the exact one and the epsilon of its last RMS
+//! norm is 10^-5. No weights of its model are published, so this follows
+//! llama.cpp's port, and it is tested against it on random weights.
 
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, merge_patches, read_row};
+use super::vision::{
+    Common, PatchEmbedding, bilinear_positions, media_id, merge_patches, read_row,
+};
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
@@ -32,6 +42,11 @@ pub(crate) struct NemotronVision {
     norm: Vec<f32>,
     up: Linear,
     down: Linear,
+    /// The side of the table of positions.
+    side: usize,
+    /// Nemotron Omni's fewest and most pixels, for images read at their
+    /// own size.
+    omni: Option<(usize, usize)>,
 }
 
 impl NemotronVision {
@@ -39,10 +54,15 @@ impl NemotronVision {
         let settings = projector
             .settings(Kind::Image)
             .expect("checked by the caller");
-        let common = Common::read(projector)?;
+        let omni = settings.projector == "nemotron_omni";
+        let common = match omni {
+            true => Common::read_unsized(projector)?,
+            false => Common::read(projector)?,
+        };
         let file = projector.gguf();
         let width = settings.width;
         let activation = match () {
+            _ if omni => Activation::GeluErf,
             _ if file.get_bool("clip.use_gelu") == Some(true) => Activation::Gelu,
             _ if file.get_bool("clip.use_silu") == Some(true) => Activation::Silu,
             _ => Activation::GeluQuick,
@@ -62,7 +82,14 @@ impl NemotronVision {
             .map(|tensor| tensor.n_elements() / width.max(1))
             .ok_or_else(|| Error::format("missing tensor: v.class_embd"))?;
         let registers = projector.vector("v.class_embd", register_rows * width)?;
-        let side = common.image_size / common.patch_size;
+        let count = file
+            .tensor("v.position_embd.weight")
+            .map(|tensor| tensor.n_elements() / width.max(1))
+            .ok_or_else(|| Error::format("missing tensor: v.position_embd.weight"))?;
+        let side = (count as f64).sqrt() as usize;
+        if side == 0 || side * side != count {
+            return Err(Error::format("the positions are not a square"));
+        }
         let matrix = vit::matrix_of(projector, "v.position_embd.weight", side * side)?.matrix;
         if matrix.cols != width {
             return Err(Error::format("the positions have another width"));
@@ -85,7 +112,21 @@ impl NemotronVision {
         };
         let hidden = rows("mm.model.mlp.1.weight")?;
         let output = rows("mm.model.mlp.3.weight")?;
+        let pixels = |key: &str| {
+            file.get_usize(key)
+                .filter(|&value| value > 0)
+                .ok_or_else(|| Error::format(format!("missing key: {key}")))
+        };
+        let omni = match omni {
+            true => Some((
+                pixels("clip.vision.image_min_pixels")?,
+                pixels("clip.vision.image_max_pixels")?,
+            )),
+            false => None,
+        };
         Ok(NemotronVision {
+            side,
+            omni,
             norm: projector.vector("mm.model.mlp.0.weight", merged)?,
             up: projector.linear("mm.model.mlp.1", hidden, merged)?,
             down: projector.linear("mm.model.mlp.3", output, hidden)?,
@@ -105,24 +146,49 @@ impl NemotronVision {
 
     /// The rows of an image.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
-        let size = self.common.image_size;
-        let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, [0, 0, 0]);
-        let planes = resize::normalize(&square, self.common.mean, self.common.std);
-        let mut patches = self.patches.apply(projector, &planes, size, size);
+        let patch = self.common.patch_size;
+        let (picture, width, height) = match self.omni {
+            Some((min, max)) => {
+                let factor = patch * self.merge;
+                let (w, h) =
+                    resize::kept_shape(image.width(), image.height(), factor, min, max, false);
+                (resize::resize(image, w, h, Filter::Bicubic), w, h)
+            }
+            None => {
+                let size = self.common.image_size;
+                let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, [0, 0, 0]);
+                (square, size, size)
+            }
+        };
+        let planes = resize::normalize(&picture, self.common.mean, self.common.std);
+        drop(picture);
+        let mut patches = self.patches.apply(projector, &planes, width, height);
+        let (across, down) = (width / patch, height / patch);
         let d = self.vit.width;
-        for (row, position) in patches.chunks_mut(d).zip(self.positions.chunks(d)) {
+        let resized;
+        let positions = match (across, down) == (self.side, self.side) {
+            true => &self.positions,
+            false => {
+                resized = bilinear_positions(&self.positions, self.side, d, across, down);
+                &resized
+            }
+        };
+        for (row, position) in patches.chunks_mut(d).zip(positions.chunks(d)) {
             vit::add(row, position);
         }
         let mut x = self.registers.clone();
         x.extend_from_slice(&patches);
         self.vit
             .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
-        let side = size / self.common.patch_size;
-        let merged = merge_patches(&x[self.registers.len()..], d, side, side, self.merge);
+        let merged = merge_patches(&x[self.registers.len()..], d, across, down, self.merge);
         let cols = d * self.merge * self.merge;
         let mut normed = merged;
+        let eps = match self.omni {
+            Some(_) => 1e-5,
+            None => 1e-6,
+        };
         for row in normed.chunks_mut(cols) {
-            vit::rms_norm(row, &self.norm, 1e-6);
+            vit::rms_norm(row, &self.norm, eps);
         }
         let count = normed.len() / cols;
         let hidden = self.up.rows;
@@ -134,10 +200,9 @@ impl NemotronVision {
         });
         let mut rows = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
-        let grid = side.div_ceil(self.merge);
         let layout = Layout::Grid {
-            width: grid,
-            height: grid,
+            width: across.div_ceil(self.merge),
+            height: down.div_ceil(self.merge),
         };
         let media = Media::new(rows, self.down.rows, layout, media_id(projector, image))?;
         Ok(Arc::new(media))

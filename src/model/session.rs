@@ -14,7 +14,7 @@ use super::draft::{Drafter, Pick};
 use super::forward::{Each, LOGIT_ROWS, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::matmul::TILE_BATCH;
-use super::media::{Media, Prompt, Span, is_media};
+use super::media::{Layout, Media, Prompt, Span, is_media};
 use super::profile::Profile;
 use super::shared::{Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
@@ -708,7 +708,8 @@ impl Session {
     /// [`eval_prompt`](Self::eval_prompt).
     pub fn eval_media(&mut self, media: &Arc<Media>) -> Result<()> {
         let mut prompt = Prompt::default();
-        prompt.push_media(Arc::clone(media));
+        // Rows that go before the media count from its place in the context.
+        prompt.push_media_after(Arc::clone(media), self.tokens().len());
         self.eval_prompt(&prompt, 0)
     }
 
@@ -773,6 +774,17 @@ impl Session {
         if !self.takes_rows() {
             return Err(Error::unsupported("media, with Metal"));
         }
+        // A GPU routes every row by the bias for tokens.
+        let own_bias = self.model.weights().layers.iter().any(|layer| {
+            layer
+                .experts()
+                .is_some_and(|experts| experts.media_bias.is_some())
+        });
+        if own_bias && !self.places().is_empty() {
+            return Err(Error::unsupported(
+                "media of a model whose experts route it apart, on a GPU",
+            ));
+        }
         // Rows that see each other are one batch, whose buffers on a GPU were
         // made for a size.
         if media.is_together() && media.len() > self.batch && !self.places().is_empty() {
@@ -791,7 +803,9 @@ impl Session {
             && config.inkling.is_none()
             && config.indexer.is_none()
             && self.model.weights().altup.is_none();
-        if media.is_together() && !plain {
+        // DeepSeek V4's attention widens its window over such rows itself.
+        let spans = config.compress.is_some();
+        if media.is_together() && !plain && !spans {
             return Err(Error::unsupported(
                 "media that attends both ways, in a model with other blocks than attention",
             ));
@@ -813,10 +827,18 @@ impl Session {
             true => goal.take().unwrap_or(Goal::State),
             false => Goal::State,
         };
+        let grid = self.model.config().places_media();
         for placed in prompt.media().iter().filter(|placed| placed.start >= from) {
-            if at < placed.start {
-                let tokens = &prompt.tokens()[at..placed.start];
-                self.run_batches(tokens, &[], goal_at(placed.start), false);
+            // The `<image>` before a MiniCPM-V 4.7 image has a place of its
+            // own on the image's canvas.
+            let halo = grid && placed.media.canvas().is_some() && at < placed.start;
+            let before = placed.start - usize::from(halo);
+            if at < before {
+                let tokens = &prompt.tokens()[at..before];
+                self.run_batches(tokens, &[], goal_at(before), false);
+            }
+            if halo {
+                self.run_halo(prompt.tokens()[before], goal_at(placed.start));
             }
             let end = placed.end();
             self.run_media(&placed.media, goal_at(end), end == len);
@@ -831,11 +853,27 @@ impl Session {
         }
     }
 
+    /// Evaluates the token before a MiniCPM-V 4.7 image, its `<image>`: its
+    /// time is its own place, which is the origin of the image's canvas, and
+    /// its line and column are the place before, as the model places it.
+    fn run_halo(&mut self, token: u32, goal: Goal<'_>) {
+        let context = self.context();
+        let place = (context.tokens.len() - context.lag()) as u32;
+        let halo = place.saturating_sub(1);
+        let axes = [[place, halo, halo, 0]];
+        let place = Place {
+            axes: &axes,
+            together: false,
+            experts: false,
+        };
+        self.run_placed(&[token], &[], goal, false, place);
+    }
+
     /// Evaluates the rows of `media`, and keeps it in the context. `last`
     /// says whether it ends what is read, when a recurrent state is kept
     /// before its last row.
     fn run_media(&mut self, media: &Arc<Media>, goal: Goal<'_>, last: bool) {
-        let grid = self.model.config().rope_sections.is_some();
+        let grid = self.model.config().places_media();
         let context = self.context_mut();
         let start = context.tokens.len();
         let first = start - context.lag();
@@ -852,6 +890,7 @@ impl Session {
         let place = Place {
             axes: &axes,
             together: media.is_together(),
+            experts: matches!(media.layout(), Layout::Joined) && self.model.config().visual_experts,
         };
         if place.together {
             // The buffers were checked to be the CPU's, which can grow.
@@ -1028,6 +1067,7 @@ impl Session {
         let place = Place {
             axes: &[],
             together: false,
+            experts: false,
         };
         self.run_placed(tokens, embeddings, goal, save, place);
     }
@@ -1071,7 +1111,7 @@ impl Session {
                 [] => None,
                 axes => Some(Rotary::Axes(&axes[done..done + batch.len()])),
             };
-            let together = place.together;
+            let together = (place.together, place.experts);
             let context = self.context.as_mut().expect(HERE);
             let (logits, end) = (&mut self.logits, tokens.len());
             // Other sessions get their turn between two batches.
@@ -1185,6 +1225,8 @@ const HERE: &str = "the context is only away during a step";
 struct Place<'a> {
     axes: &'a [[u32; 4]],
     together: bool,
+    /// Whether the blocks read the rows with their visual experts.
+    experts: bool,
 }
 
 /// The part that a batch of a run makes: `tokens` at the end of `context`,
@@ -1195,11 +1237,11 @@ fn placed<'a>(
     tokens: &'a [u32],
     rows: &'a [f32],
     axes: Option<Rotary<'a>>,
-    together: bool,
+    (together, experts): (bool, bool),
 ) -> Part<'a> {
     let part = Part::new(context, tokens).with(rows);
     let rotary = axes.unwrap_or(part.rotary());
-    part.placed(rotary, together)
+    part.placed(rotary, together).with_experts(experts)
 }
 
 /// What an evaluation is for.

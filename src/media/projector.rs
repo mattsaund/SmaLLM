@@ -7,6 +7,12 @@
 //! and `clip.audio.`, and their tensors under `v.` and `a.`, with the
 //! projector's under `mm.`. The kind of projector, by llama.cpp's name, says
 //! how the encoder works and what the model expects around its rows.
+//!
+//! A file may also make sound: a synthesizer turns what a language model
+//! writes into a wave, as llama.cpp's generation of audio does. Its settings
+//! are under `clip.gen.audio.` and its tensors under `a.gen.`. A file can
+//! hold it beside an encoder, such as one of speakers. [`synth`](crate::media::synth)
+//! runs it.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -47,11 +53,13 @@ impl Kind {
     }
 }
 
-/// The settings that every encoder has.
+/// The settings that every encoder has. A synthesizer has the same keys,
+/// though a kind may leave some at zero.
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// The projector, by llama.cpp's name: `gemma3`, `idefics3`,
-    /// `qwen2.5vl_merger`, `ultravox` and so on.
+    /// `qwen2.5vl_merger`, `ultravox` and so on. A synthesizer's kind, such
+    /// as `soprano`.
     pub projector: String,
     /// The width of the encoder's rows, of its feed-forward networks, the
     /// number of its blocks and of their heads.
@@ -63,7 +71,8 @@ pub struct Settings {
     pub eps: f32,
     /// The width of what the projector puts out: the language model's
     /// embeddings. Zero where the file does not say, and the encoder takes
-    /// it from its last map.
+    /// it from its last map. For a synthesizer, the width of the rows of
+    /// the language model that it reads.
     pub output: usize,
 }
 
@@ -72,6 +81,8 @@ pub struct Projector {
     file: Gguf,
     image: Option<Settings>,
     sound: Option<Settings>,
+    /// The synthesizer, where the file makes sound.
+    synth: Option<Settings>,
     kernels: &'static Kernels,
     pool: ThreadPool,
     /// The activations of a multiply, rounded for the integer kernels.
@@ -109,9 +120,13 @@ impl Projector {
             true => Some(settings(&file, Kind::Sound)?),
             false => None,
         };
-        if image.is_none() && sound.is_none() {
+        let synth = match has("clip.has_gen_audio_encoder") {
+            true => Some(synth_settings(&file)?),
+            false => None,
+        };
+        if image.is_none() && sound.is_none() && synth.is_none() {
             return Err(Error::unsupported(
-                "a file of encoders with none for images or sounds",
+                "a file of encoders with none for images or sounds, and nothing that makes sound",
             ));
         }
         let threads = match threads {
@@ -122,6 +137,7 @@ impl Projector {
             file,
             image,
             sound,
+            synth,
             kernels: kernels::best(),
             pool: ThreadPool::new(threads),
             acts: Mutex::new(ActScratch::default()),
@@ -177,6 +193,14 @@ impl Projector {
     /// Whether the file has an encoder of `kind`.
     pub fn reads(&self, kind: Kind) -> bool {
         self.settings(kind).is_some()
+    }
+
+    /// The settings of the file's synthesizer, the side that makes sound,
+    /// if it has one. Its `projector` is the kind, by llama.cpp's name, such
+    /// as `soprano` or `qwen3tts_gen`. [`Synth`](crate::media::synth::Synth)
+    /// binds its weights.
+    pub fn synth(&self) -> Option<&Settings> {
+        self.synth.as_ref()
     }
 
     /// The width of the rows its encoder of images makes, which must be
@@ -325,12 +349,21 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
             _ => Err(Error::format(format!("{key} is missing or out of range"))),
         }
     };
+    // An encoder without blocks has none of them and no network, as
+    // SenseNova U1's two convolutions have, and its file says zero.
+    let count = |name: &str| {
+        let key = key(name);
+        match file.get_usize(&key) {
+            Some(value) if value <= 1 << 20 => Ok(value),
+            _ => Err(Error::format(format!("{key} is missing or out of range"))),
+        }
+    };
     let eps = file.get_f32(&key("attention.layer_norm_epsilon"));
     Ok(Settings {
         projector: projector.to_string(),
         width: number("embedding_length")?,
-        n_ff: number("feed_forward_length")?,
-        layers: number("block_count")?,
+        n_ff: count("feed_forward_length")?,
+        layers: count("block_count")?,
         heads: number("attention.head_count")?,
         eps: eps
             .filter(|eps| eps.is_finite() && *eps >= 0.0)
@@ -344,6 +377,38 @@ fn settings(file: &Gguf, kind: Kind) -> Result<Settings> {
     })
 }
 
+/// Reads the settings of the synthesizer. Its kind is `clip.projector_type`,
+/// or `clip.gen.audio.projector_type` in a file with more than one side, as
+/// llama.cpp reads it.
+///
+/// The numbers are kept as the file has them, zero where it has none. What
+/// each kind needs differs, and it checks that when it binds its weights.
+/// So a kind this engine does not run is refused for that, not as a broken
+/// file, and a file whose encoder is read still opens.
+fn synth_settings(file: &Gguf) -> Result<Settings> {
+    let key = |name: &str| format!("clip.gen.audio.{name}");
+    let kind = file
+        .get_str("clip.projector_type")
+        .or_else(|| file.get_str(&key("projector_type")))
+        .ok_or_else(|| Error::format("the side that makes sound names no kind"))?;
+    let number = |name: &str| {
+        let value = file.get_usize(&key(name));
+        value.filter(|&value| value <= 1 << 20).unwrap_or(0)
+    };
+    let eps = file.get_f32(&key("attention.layer_norm_epsilon"));
+    Ok(Settings {
+        projector: kind.to_string(),
+        width: number("embedding_length"),
+        n_ff: number("feed_forward_length"),
+        layers: number("block_count"),
+        heads: number("attention.head_count"),
+        eps: eps
+            .filter(|eps| eps.is_finite() && *eps >= 0.0)
+            .unwrap_or(1e-6),
+        output: number("projection_dim"),
+    })
+}
+
 /// The text before and after the rows of media of `kind` that the projector
 /// `projector`'s language model expects, from llama.cpp's `mtmd`. Projectors
 /// that put text between tiles of an image write it themselves.
@@ -353,12 +418,12 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (
             Kind::Image,
             "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "ling3vl"
-            | "magevl",
+            | "magevl" | "youtuvl",
         ) => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "lfm3vl") => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "paddleocr") => ("<|IMAGE_START|>", "<|IMAGE_END|>"),
-        (Kind::Image, "dots_ocr") => ("<|img|>", "<|endofimg|>"),
+        (Kind::Image, "dots_ocr" | "dots3note_v") => ("<|img|>", "<|endofimg|>"),
         (Kind::Image, "gemma4v" | "gemma4uv") => ("<|image>", "<image|>"),
         (Kind::Image, "pixtral") => ("", "[IMG_END]"),
         (Kind::Image, "lightonocr") => ("<|im_start|>", "<|im_end|>"),
@@ -367,8 +432,20 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "kimivl") => ("<|media_start|>", "<|media_end|>"),
         (Kind::Image, "kimik25" | "kimik31") => ("<|media_begin|>", "<|media_end|>"),
         (Kind::Image, "exaone4_5") => ("<vision>", "</vision>"),
+        (Kind::Image, "inkling2v") => ("<|content_image|>", ""),
+        (Kind::Image, "muse-glimmer") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "minimax_m3") => ("]<]start of image[>[", "]<]end of image[>["),
+        (Kind::Image, "yasa2") => ("<image>", "</image>"),
+        (Kind::Image, "sensenova_u1") => ("<img>", "</img>"),
+        (Kind::Image, "cohere2v") => ("<|START_OF_IMG|>", "<|END_OF_IMG|>"),
+        (Kind::Image, "mimovl") => ("<|vision_start|>", "<|vision_end|>"),
+        (Kind::Image, "nemotron_omni") => ("<img>", "</img>"),
+        (Kind::Image, "hy_v4_flash") => (
+            "<｜hy_image▁start:opensource｜>",
+            "<｜hy_image▁end:opensource｜>",
+        ),
         (Kind::Image, "granite4_vision") => ("", "\n"),
-        (Kind::Image, "glm4v") => ("<|begin_of_image|>", "<|end_of_image|>"),
+        (Kind::Image, "glm4v" | "glm5v") => ("<|begin_of_image|>", "<|end_of_image|>"),
         (Kind::Image, "hunyuanvl") => (
             "<｜hy_place▁holder▁no▁100｜>",
             "<｜hy_place▁holder▁no▁101｜>",
@@ -379,6 +456,12 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Sound, "musicflamingo") => ("<sound>", ""),
         (Kind::Sound, "higgs_audio") => ("<|audio_bos|>", "<|audio_eos|>"),
         (Kind::Sound, "gemma4a" | "gemma4ua") => ("<|audio>", "<audio|>"),
+        // As Gemma 3n's processor writes them, blank lines around.
+        (Kind::Sound, "gemma3na") => ("\n\n<start_of_audio>", "<end_of_audio>\n\n"),
+        (Kind::Sound, "muse-spark-audio") => ("<|soft_audio_start|>", "<|soft_audio_end|>"),
+        (Kind::Sound, "vibevoice_asr") => ("<|object_ref_start|>", "<|object_ref_end|>"),
+        (Kind::Sound, "mimo_audio") => ("<|mimo_audio_start|>", "<|mimo_audio_end|>"),
+        (Kind::Sound, "dots3note_a") => ("<|audio_comp_start|>", "<|audio_comp_end|>"),
         _ => ("", ""),
     }
 }
@@ -651,6 +734,75 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A synthesizer whose kind is under `key`, with Soprano's settings.
+    fn synth_of(builder: &mut Builder, key: &str, kind: &str) {
+        builder.bool("clip.has_gen_audio_encoder", true);
+        builder.string(key, kind);
+        for (key, value) in [
+            ("embedding_length", 768),
+            ("feed_forward_length", 2304),
+            ("block_count", 8),
+            ("attention.head_count", 1),
+            ("projection_dim", 512),
+        ] {
+            builder.u32(&format!("clip.gen.audio.{key}"), value);
+        }
+    }
+
+    #[test]
+    fn a_file_may_make_sound() {
+        // A synthesizer alone.
+        let projector =
+            file(|builder| synth_of(builder, "clip.gen.audio.projector_type", "soprano")).unwrap();
+        assert!(!projector.reads(Kind::Image) && !projector.reads(Kind::Sound));
+        let synth = projector.synth().unwrap();
+        assert_eq!(
+            (
+                synth.projector.as_str(),
+                synth.width,
+                synth.n_ff,
+                synth.layers
+            ),
+            ("soprano", 768, 2304, 8)
+        );
+        assert_eq!((synth.heads, synth.output, synth.eps), (1, 512, 1e-6));
+        // Beside an encoder of speakers, each side with a kind of its own.
+        let both = file(|builder| {
+            synth_of(builder, "clip.gen.audio.projector_type", "qwen3tts_gen");
+            builder.bool("clip.has_audio_encoder", true);
+            builder.string("clip.audio.projector_type", "qwen3tts_spkenc");
+            for (key, value) in [
+                ("embedding_length", 16),
+                ("feed_forward_length", 32),
+                ("block_count", 2),
+                ("attention.head_count", 2),
+            ] {
+                builder.u32(&format!("clip.audio.{key}"), value);
+            }
+        })
+        .unwrap();
+        let sound = both.settings(Kind::Sound).unwrap();
+        assert_eq!(sound.projector, "qwen3tts_spkenc");
+        assert_eq!(both.synth().unwrap().projector, "qwen3tts_gen");
+        // One kind for the whole file, as llama.cpp reads it first.
+        let shared = file(|builder| synth_of(builder, "clip.projector_type", "kokoro")).unwrap();
+        assert_eq!(shared.synth().unwrap().projector, "kokoro");
+        // Numbers it lacks are zero: its kind decides whether that will do.
+        let bare = file(|builder| {
+            builder.bool("clip.has_gen_audio_encoder", true);
+            builder.string("clip.gen.audio.projector_type", "made_up_gen");
+        })
+        .unwrap();
+        assert_eq!(bare.synth().unwrap().width, 0);
+        // But one without a kind is a broken file.
+        let error = file(|builder| {
+            builder.bool("clip.has_gen_audio_encoder", true);
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(error, Error::Format(_)), "{error}");
     }
 
     #[test]

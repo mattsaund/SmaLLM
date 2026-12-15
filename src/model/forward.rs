@@ -78,7 +78,7 @@ use crate::tensor::quant::dequantize_row;
 use crate::threads::{ThreadPool, default_batch_threads, default_threads};
 
 use super::Model;
-use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Routing, Temperature};
+use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Rope, Routing, Temperature};
 use super::context::Context;
 use super::device::Devices;
 use super::distance::{Distances, slopes, take_slope};
@@ -178,6 +178,9 @@ pub(super) struct Part<'a> {
     /// Whether they attend to each other both ways, as the rows of Gemma 3's
     /// images do. They have to be in one batch.
     pub(super) together: bool,
+    /// Whether the blocks read them with their visual experts (CogVLM's
+    /// image). Such a part is evaluated alone.
+    pub(super) experts: bool,
     /// What their rows start from.
     start: Start<'a>,
 }
@@ -220,6 +223,7 @@ impl<'a> Part<'a> {
             embeddings: &[],
             rows: 0..0,
             together: false,
+            experts: false,
             start: Start::Embeddings,
         }
     }
@@ -250,6 +254,11 @@ impl<'a> Part<'a> {
         }
     }
 
+    /// The same, read by the blocks' visual experts where `experts` is set.
+    pub(super) fn with_experts(self, experts: bool) -> Part<'a> {
+        Part { experts, ..self }
+    }
+
     /// The rotary positions of its rows.
     pub fn rotary(&self) -> Rotary<'a> {
         self.rotary
@@ -258,6 +267,12 @@ impl<'a> Part<'a> {
     /// The context position of a row of the batch.
     fn position(&self, row: usize) -> usize {
         self.first_position + row - self.rows.start
+    }
+
+    /// Its places, when its rows see each other both ways.
+    fn span(&self) -> Option<Range<usize>> {
+        let places = self.first_position..self.first_position + self.rows.len();
+        self.together.then_some(places)
     }
 }
 
@@ -1117,7 +1132,11 @@ impl Worker {
         if hyper.is_some() {
             pass.hyper_start(x, hyper_scratch);
         }
+        // An image of CogVLM's goes through the blocks' visual experts. It is
+        // evaluated alone.
+        let visual = pass.parts.iter().any(|part| part.experts);
         for (index, (layer, spec)) in blocks.iter().zip(&config.layers).enumerate() {
+            let visual_experts = layer.visual.as_deref().filter(|_| visual);
             pass.give(index, x);
             if let (Start::Kept(rows), MixerWeights::Attention(weights)) = (start, &layer.mixer) {
                 h[..rows.len()].copy_from_slice(rows);
@@ -1219,7 +1238,10 @@ impl Worker {
                 }
                 pass.lap(Phase::Norm);
                 match &layer.mixer {
-                    MixerWeights::Attention(weights) => pass.attention(&run, weights, h, attention),
+                    MixerWeights::Attention(weights) => {
+                        let weights = visual_experts.map_or(weights, |own| &own.attention);
+                        pass.attention(&run, weights, h, attention)
+                    }
                     MixerWeights::Linear(map) => pass.linear(&run, map, h, attention),
                     MixerWeights::ShortConv(weights) => {
                         pass.short_conv(&run, weights, h, conv_scratch)
@@ -1302,7 +1324,10 @@ impl Worker {
             pass.lap(Phase::Norm);
             pass.first = run.active.start;
             match &layer.ffn {
-                FeedForward::Dense(dense) => pass.dense(dense, spec, h_active, gate, up),
+                FeedForward::Dense(dense) => {
+                    let dense = visual_experts.map_or(&**dense, |own| &own.ffn);
+                    pass.dense(dense, spec, h_active, gate, up)
+                }
                 FeedForward::Experts(weights) => {
                     pass.name_experts(weights, run.active.clone(), experts);
                     pass.experts(weights, spec, h_active, (gate, up), experts)
@@ -1706,18 +1731,27 @@ impl Pass<'_, '_> {
                 values.iter_mut().for_each(|v| *v = v.clamp(-limit, limit));
             }
         };
-        let prepare = |row: &mut [f32], norm: &Option<HeadNorm>, angles: &[f32]| {
-            clamp(row);
-            if let Some(norm) = norm.as_ref().filter(|_| !config.norm_after_rotation) {
-                norm.apply(kernels, row, eps);
-            }
-            for head in row.chunks_exact_mut(head_dim) {
-                rotate(&mut head[..spec.rope_dims], angles, config.rope);
-            }
-            if let Some(norm) = norm.as_ref().filter(|_| config.norm_after_rotation) {
-                norm.apply(kernels, row, eps);
-            }
-        };
+        let prepare =
+            |row: &mut [f32], norm: &Option<HeadNorm>, angles: &[f32], spatial: Option<&[f32]>| {
+                clamp(row);
+                if let Some(norm) = norm.as_ref().filter(|_| !config.norm_after_rotation) {
+                    norm.apply(kernels, row, eps);
+                }
+                for head in row.chunks_exact_mut(head_dim) {
+                    rotate(&mut head[..spec.rope_dims], angles, config.rope);
+                    // SenseNova U1 turns the quarters of the second half by the
+                    // line and the column of a place in an image.
+                    if let Some(spatial) = spatial {
+                        let quarter = head_dim / 4;
+                        let (line, column) = head[head_dim / 2..].split_at_mut(quarter);
+                        rotate(line, &spatial[..quarter], Rope::Halves);
+                        rotate(column, &spatial[quarter..], Rope::Halves);
+                    }
+                }
+                if let Some(norm) = norm.as_ref().filter(|_| config.norm_after_rotation) {
+                    norm.apply(kernels, row, eps);
+                }
+            };
         if let Some((_, wv)) = &w.kv {
             if wv.is_none() && values.is_none() {
                 v.copy_from_slice(k);
@@ -1726,7 +1760,12 @@ impl Pass<'_, '_> {
                 for token in part.rows.clone() {
                     let key = &mut k[token * kv_dim..(token + 1) * kv_dim];
                     let value = &mut v[token * v_dim..(token + 1) * v_dim];
-                    prepare(key, &w.k_norm, rope.row(run.index, token));
+                    prepare(
+                        key,
+                        &w.k_norm,
+                        rope.row(run.index, token),
+                        rope.spatial(token),
+                    );
                     clamp(value);
                     if config.value_norm {
                         for head in value.chunks_exact_mut(value_dim) {
@@ -1739,7 +1778,12 @@ impl Pass<'_, '_> {
             }
         }
         for (row, token) in q.chunks_exact_mut(q_dim).zip(run.active.clone()) {
-            prepare(row, &w.q_norm, rope.row(run.index, token));
+            prepare(
+                row,
+                &w.q_norm,
+                rope.row(run.index, token),
+                rope.spatial(token),
+            );
             let grows = |temperature: &Temperature| !temperature.unrotated || spec.rope_dims == 0;
             if let Some(temperature) = config.temperature.filter(grows) {
                 let scale = temperature.at(part_of(self.parts, token).position(token));
@@ -1956,8 +2000,20 @@ impl Pass<'_, '_> {
         for row in rows {
             let part = part_of(self.parts, row);
             let token = part.tokens[row - part.rows.start];
-            s.named.extend(table.of(self.engine.map, token));
+            // A row of media chooses by its scores, see `experts`. Its
+            // places here keep the other rows' in line.
+            match is_media(token) {
+                true => s.named.extend(std::iter::repeat_n(0, table.used())),
+                false => s.named.extend(table.of(self.engine.map, token)),
+            }
         }
+    }
+
+    /// Whether row `row` of the batch is a row of media rather than a
+    /// token.
+    fn is_media_row(&self, row: usize) -> bool {
+        let part = part_of(self.parts, row);
+        is_media(part.tokens[row - part.rows.start])
     }
 
     /// A mixture of experts on the rows of `h`, which it replaces with its
@@ -1997,12 +2053,22 @@ impl Pass<'_, '_> {
             }
             let scores = &mut s.scores[..rows * routing.count];
             for (index, row) in scores.chunks_exact_mut(routing.count).enumerate() {
+                // DeepSeek V4's and V4.1's rows of media choose by the
+                // scores with a bias of their own, in every layer.
+                let media = w.media_bias.is_some() && self.is_media_row(self.first + index);
+                let (bias, named) = match media {
+                    true => (w.media_bias.as_deref(), None),
+                    false => (
+                        w.choice_bias.as_deref(),
+                        s.named
+                            .get(index * routing.used..(index + 1) * routing.used),
+                    ),
+                };
                 choose(
                     kernels,
                     &routing,
-                    w.choice_bias.as_deref(),
-                    s.named
-                        .get(index * routing.used..(index + 1) * routing.used),
+                    bias,
+                    named,
                     row,
                     &mut s.taken,
                     &mut s.chosen,

@@ -1,0 +1,164 @@
+//! Sound that models make: the synthesizers of llama.cpp's `mmproj` files.
+//!
+//! A text-to-speech model is a language model and a synthesizer. The
+//! language model writes tokens, and the synthesizer turns what it writes
+//! into a wave: its hidden states, the codes of a codec, or rows of floats.
+//! llama.cpp calls this the generation of audio, and runs it in two steps
+//! of its `mtmd_gen_audio_process`. `GEN_CODE` makes the rest of a frame
+//! from a hidden state of the language model, such as the codes of the
+//! other codebooks. `GEN_WAV` makes a wave of codes or rows. Which a kind
+//! has, and what goes in and out, is the kind's own.
+//!
+//! Each family has a file here, which binds its weights and computes its
+//! steps. [`Synth`] binds the synthesizer of a file by its kind. The loops
+//! that run a language model and its synthesizer together are in
+//! [`speech`](crate::speech), since they sample tokens.
+//!
+//! | File         | Role                                                   |
+//! |--------------|--------------------------------------------------------|
+//! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
+//! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.     |
+
+mod lfm3codec;
+mod lfm3speech;
+mod random;
+mod soprano;
+
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
+pub use soprano::Vocos;
+
+use super::Projector;
+use crate::error::{Error, Result};
+
+/// The kinds of synthesizers that llama.cpp runs, by its names, with the
+/// rate of the sound each makes and its channels, from
+/// `mtmd_gen_audio_get_info` in `tools/mtmd/mtmd.cpp`.
+const KINDS: [(&str, u32, u16); 14] = [
+    ("qwen3tts_gen", 24_000, 1),
+    ("pockettts_gen", 24_000, 1),
+    ("moshi_gen", 24_000, 1),
+    ("soprano", 32_000, 1),
+    ("lfm3a_gen", 24_000, 1),
+    ("chatterbox", 24_000, 1),
+    ("drama3_gen", 44_100, 1),
+    ("zonos3_gen", 44_100, 1),
+    ("yue2_gen", 48_000, 2),
+    ("minimax_music3_gen", 44_100, 2),
+    ("fish_s2_gen", 44_100, 1),
+    ("voxcpm2_gen", 48_000, 1),
+    ("kokoro", 24_000, 1),
+    ("tiny_voca", 24_000, 1),
+];
+
+/// The samples a second and the channels of the sound that a synthesizer
+/// of `kind` makes. `None` for a kind that llama.cpp does not have.
+pub fn format_of(kind: &str) -> Option<(u32, u16)> {
+    let found = KINDS.iter().find(|(name, ..)| *name == kind);
+    found.map(|&(_, rate, channels)| (rate, channels))
+}
+
+/// A synthesizer, bound to the weights of its file: one variant for each
+/// family this engine runs. A family's loop in [`speech`](crate::speech)
+/// matches its variant and calls its steps, which take the file they were
+/// bound in.
+///
+/// Each variant keeps its synthesizer in a box, which keeps the enum small.
+pub enum Synth {
+    /// Soprano's Vocos, which makes a wave of hidden states.
+    Soprano(Box<Vocos>),
+    /// LFM3's depth decoder, which picks the codes of each frame from a
+    /// hidden state of the language model, and its codec, which makes them
+    /// sound.
+    Lfm3 {
+        depth: Box<DepthDecoder>,
+        codec: Box<Codec>,
+    },
+}
+
+impl Synth {
+    /// Binds the synthesizer of `projector`, by its kind. A kind that this
+    /// engine does not run is unsupported, and says whether llama.cpp
+    /// knows it.
+    pub fn bind(projector: &Projector) -> Result<Synth> {
+        let Some(settings) = projector.synth() else {
+            return Err(Error::invalid(
+                "this file makes no sound: it has no synthesizer",
+            ));
+        };
+        let kind = settings.projector.as_str();
+        match kind {
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "lfm3a_gen" => {
+                let (depth, codec) = (DepthDecoder::bind(projector)?, Codec::bind(projector)?);
+                // The codec decodes every code but the end of the speech.
+                if depth.codebooks() != codec.codebooks() || depth.vocab() != codec.codes() + 1 {
+                    return Err(Error::format(
+                        "LFM3's depth decoder and codec have different codebooks",
+                    ));
+                }
+                Ok(Synth::Lfm3 {
+                    depth: Box::new(depth),
+                    codec: Box::new(codec),
+                })
+            }
+            _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
+                "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
+            ))),
+            _ => Err(Error::unsupported(format!(
+                "a synthesizer of the kind '{kind}', which llama.cpp does not know either"
+            ))),
+        }
+    }
+
+    /// The kind, by llama.cpp's name.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Synth::Soprano(_) => "soprano",
+            Synth::Lfm3 { .. } => "lfm3a_gen",
+        }
+    }
+
+    /// The samples a second of the sound it makes.
+    pub fn rate(&self) -> u32 {
+        format_of(self.kind()).map_or(0, |(rate, _)| rate)
+    }
+
+    /// The channels of the sound it makes, whose samples alternate.
+    pub fn channels(&self) -> u16 {
+        format_of(self.kind()).map_or(1, |(_, channels)| channels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Gguf;
+    use crate::gguf::testing::Builder;
+
+    /// A file whose synthesizer is of `kind`, without weights.
+    fn synth_of(kind: &str) -> Projector {
+        let mut builder = Builder::new();
+        builder.string("general.architecture", "clip");
+        builder.bool("clip.has_gen_audio_encoder", true);
+        builder.string("clip.gen.audio.projector_type", kind);
+        Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), 1).unwrap()
+    }
+
+    #[test]
+    fn kinds_this_engine_does_not_run_are_unsupported() {
+        for (kind, known) in [("zonos3_gen", true), ("made_up_gen", false)] {
+            let error = Synth::bind(&synth_of(kind)).err().expect("not bound");
+            assert!(matches!(error, Error::Unsupported(_)), "{kind}: {error}");
+            let message = error.to_string();
+            assert!(message.contains(kind), "{message}");
+            assert_eq!(message.contains("llama.cpp runs"), known, "{message}");
+        }
+        assert_eq!(format_of("yue2_gen"), Some((48_000, 2)));
+        assert_eq!(format_of("soprano"), Some((32_000, 1)));
+        assert_eq!(format_of("ultravox"), None);
+    }
+}

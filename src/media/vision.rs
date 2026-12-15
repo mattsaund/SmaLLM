@@ -28,11 +28,16 @@
 
 use std::sync::Arc;
 
+use super::cogvlm::CogVlm;
+use super::cohere::Cohere;
 use super::deepseekocr::DeepseekOcr;
+use super::deepseekv4::DeepseekV4;
 use super::gemm;
 use super::gemma4::Gemma4;
+use super::glimmer::Glimmer;
 use super::granite4v::Granite4Vision;
 use super::hunyuan::HunyuanOcr;
+use super::inkling::Inkling;
 use super::internvl::InternVl;
 use super::kimi::KimiVision;
 use super::lfm2::Lfm2;
@@ -40,14 +45,20 @@ use super::lfm3vl::Lfm3Vision;
 use super::llama4::Llama4;
 use super::llava::Llava;
 use super::magevl::MageVl;
+use super::mimovl::MimoVl;
 use super::minicpmv::MiniCpmV;
+use super::minimax::MiniMax;
 use super::mobilenet::MobileNet;
 use super::nemotron::NemotronVision;
 use super::paddle::PaddleVision;
+use super::phi4::Phi4;
 use super::pixtral::Pixtral;
 use super::qwen::Qwen;
 use super::resize::{self, Filter};
+use super::sensenova::SenseNova;
+use super::step3::Step3;
 use super::vit::{self, Activation, Pass, Vit};
+use super::yasa::Yasa;
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
@@ -78,6 +89,17 @@ pub(crate) enum Vision {
     DeepseekOcr(Box<DeepseekOcr>),
     Hunyuan(Box<HunyuanOcr>),
     MageVl(Box<MageVl>),
+    Phi4(Box<Phi4>),
+    Inkling(Box<Inkling>),
+    Glimmer(Box<Glimmer>),
+    DeepseekV4(Box<DeepseekV4>),
+    Step3(Box<Step3>),
+    MiniMax(Box<MiniMax>),
+    Yasa(Box<Yasa>),
+    SenseNova(Box<SenseNova>),
+    Cohere(Box<Cohere>),
+    Mimo(Box<MimoVl>),
+    CogVlm(Box<CogVlm>),
 }
 
 impl Vision {
@@ -91,31 +113,50 @@ impl Vision {
             "idefics3" => Ok(Vision::Idefics3(Idefics3::bind(projector)?)),
             // Qwen2.5-Omni's encoder of images is Qwen2.5-VL's.
             "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "glm4v"
-            | "exaone4_5" | "ling3vl" => Ok(Vision::Qwen(Qwen::bind(projector)?)),
+            | "glm5v" | "exaone4_5" | "ling3vl" | "youtuvl" => {
+                Ok(Vision::Qwen(Qwen::bind(projector)?))
+            }
             "lfm2" | "d1omni_v" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),
             "pixtral" | "lightonocr" => Ok(Vision::Pixtral(Pixtral::bind(projector)?)),
             "gemma3nv" => Ok(Vision::MobileNet(Box::new(MobileNet::bind(projector)?))),
             "lfm3vl" => Ok(Vision::Lfm3(Box::new(Lfm3Vision::bind(projector)?))),
-            "nemotron_v2_vl" => Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?))),
+            "nemotron_v2_vl" | "nemotron_omni" => {
+                Ok(Vision::Nemotron(Box::new(NemotronVision::bind(projector)?)))
+            }
             "kimivl" | "kimik25" | "kimik31" => {
                 Ok(Vision::Kimi(Box::new(KimiVision::bind(projector)?)))
             }
             "llama4" => Ok(Vision::Llama4(Box::new(Llama4::bind(projector)?))),
             "granite4_vision" => Ok(Vision::Granite4(Box::new(Granite4Vision::bind(projector)?))),
-            "resampler" | "minicpm_ocr_1_0" | "minicpmv4_6" => {
+            "resampler" | "minicpm_ocr_1_0" | "minicpmv4_6" | "minicpmv4_7" => {
                 Ok(Vision::MiniCpm(Box::new(MiniCpmV::bind(projector)?)))
             }
             "janus_pro" => Ok(Vision::Janus(Box::new(Janus::bind(projector)?))),
-            "paddleocr" | "dots_ocr" => {
+            "paddleocr" | "dots_ocr" | "dots3note_v" => {
                 Ok(Vision::Paddle(Box::new(PaddleVision::bind(projector)?)))
             }
             "deepseekocr" | "deepseekocr2" => {
                 Ok(Vision::DeepseekOcr(Box::new(DeepseekOcr::bind(projector)?)))
             }
-            "hunyuanvl" => Ok(Vision::Hunyuan(Box::new(HunyuanOcr::bind(projector)?))),
+            "hunyuanvl" | "hy_v4_flash" => {
+                Ok(Vision::Hunyuan(Box::new(HunyuanOcr::bind(projector)?)))
+            }
             "magevl" => Ok(Vision::MageVl(Box::new(MageVl::bind(projector)?))),
+            "phi4" => Ok(Vision::Phi4(Box::new(Phi4::bind(projector)?))),
+            "inkling2v" => Ok(Vision::Inkling(Box::new(Inkling::bind(projector)?))),
+            "muse-glimmer" => Ok(Vision::Glimmer(Box::new(Glimmer::bind(projector)?))),
+            "deepseek4v" | "deepseek41v" => {
+                Ok(Vision::DeepseekV4(Box::new(DeepseekV4::bind(projector)?)))
+            }
+            "step3vl" => Ok(Vision::Step3(Box::new(Step3::bind(projector)?))),
+            "minimax_m3" => Ok(Vision::MiniMax(Box::new(MiniMax::bind(projector)?))),
+            "yasa2" => Ok(Vision::Yasa(Box::new(Yasa::bind(projector)?))),
+            "sensenova_u1" => Ok(Vision::SenseNova(Box::new(SenseNova::bind(projector)?))),
+            "cohere2v" => Ok(Vision::Cohere(Box::new(Cohere::bind(projector)?))),
+            "mimovl" => Ok(Vision::Mimo(Box::new(MimoVl::bind(projector)?))),
+            "cogvlm" => Ok(Vision::CogVlm(Box::new(CogVlm::bind(projector)?))),
             "mlp" | "mlp_norm" | "ldp" | "ldpv2" | "adapter" => {
                 Ok(Vision::Llava(Box::new(Llava::bind(projector)?)))
             }
@@ -148,6 +189,17 @@ impl Vision {
             Vision::DeepseekOcr(deepseek) => deepseek.width(),
             Vision::Hunyuan(hunyuan) => hunyuan.width(),
             Vision::MageVl(mage) => mage.width(),
+            Vision::Phi4(phi4) => phi4.width(),
+            Vision::Inkling(inkling) => inkling.width(),
+            Vision::Glimmer(glimmer) => glimmer.width(),
+            Vision::DeepseekV4(deepseek) => deepseek.width(),
+            Vision::Step3(step3) => step3.width(),
+            Vision::MiniMax(minimax) => minimax.width(),
+            Vision::Yasa(yasa) => yasa.width(),
+            Vision::SenseNova(sensenova) => sensenova.width(),
+            Vision::Cohere(cohere) => cohere.width(),
+            Vision::Mimo(mimo) => mimo.width(),
+            Vision::CogVlm(cogvlm) => cogvlm.width(),
         }
     }
 
@@ -189,6 +241,27 @@ impl Vision {
                 pieces.push(Piece::Media(hunyuan.encode(projector, image)?))
             }
             Vision::MageVl(mage) => pieces.push(Piece::Media(mage.encode(projector, image)?)),
+            Vision::Phi4(phi4) => pieces.push(Piece::Media(phi4.encode(projector, image)?)),
+            Vision::Inkling(inkling) => {
+                pieces.push(Piece::Media(inkling.encode(projector, image)?))
+            }
+            Vision::Glimmer(glimmer) => {
+                pieces.push(Piece::Media(glimmer.encode(projector, image)?))
+            }
+            Vision::DeepseekV4(deepseek) => {
+                pieces.push(Piece::Media(deepseek.encode(projector, image)?))
+            }
+            Vision::Step3(step3) => pieces.extend(step3.encode(projector, image)?),
+            Vision::MiniMax(minimax) => {
+                pieces.push(Piece::Media(minimax.encode(projector, image)?))
+            }
+            Vision::Yasa(yasa) => pieces.push(Piece::Media(yasa.encode(projector, image)?)),
+            Vision::SenseNova(sensenova) => {
+                pieces.push(Piece::Media(sensenova.encode(projector, image)?))
+            }
+            Vision::Cohere(cohere) => pieces.extend(cohere.encode(projector, image)?),
+            Vision::Mimo(mimo) => pieces.push(Piece::Media(mimo.encode(projector, image)?)),
+            Vision::CogVlm(cogvlm) => pieces.extend(cogvlm.encode(projector, image)?),
         }
         if !end.is_empty() {
             pieces.push(Piece::Markup(end.to_string()));
@@ -449,7 +522,7 @@ pub(crate) struct Siglip {
 }
 
 impl Siglip {
-    fn bind(projector: &Projector) -> Result<Siglip> {
+    pub(crate) fn bind(projector: &Projector) -> Result<Siglip> {
         let settings = projector
             .settings(Kind::Image)
             .expect("checked by the caller");
@@ -481,13 +554,23 @@ impl Siglip {
     }
 
     /// The patches of a side of the square images it reads.
-    fn side(&self) -> usize {
+    pub(crate) fn side(&self) -> usize {
         self.common.image_size / self.common.patch_size
+    }
+
+    /// The side of the square images it reads, in pixels.
+    pub(crate) fn image_size(&self) -> usize {
+        self.common.image_size
+    }
+
+    /// The width of its rows.
+    pub(crate) fn width(&self) -> usize {
+        self.vit.width
     }
 
     /// The rows of the patches of `image`, a square of the size it reads,
     /// after the blocks: a row of patches after another.
-    fn rows(&self, projector: &Projector, image: &Image) -> Result<Vec<f32>> {
+    pub(crate) fn rows(&self, projector: &Projector, image: &Image) -> Result<Vec<f32>> {
         let size = self.common.image_size;
         let planes = resize::normalize(image, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, size, size);

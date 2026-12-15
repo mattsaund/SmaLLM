@@ -105,6 +105,7 @@ SmaLLM/
 │   ├── audio.rs             sound: Fourier transforms, WAV files, spectrograms
 │   ├── audio/
 │   │   ├── fft.rs           fast Fourier transforms of any length, and of reals
+│   │   ├── istft.rs         frames of a spectrum back into a wave, as vocoders end
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
 │   │   └── mel.rs           the log-mel spectrograms of Whisper's encoders
@@ -216,8 +217,8 @@ SmaLLM/
 │   │   ├── projector.rs     llama.cpp's mmproj files of encoders
 │   │   ├── vision.rs        the encoders of images by the kind of projector: SigLIP's,
 │   │   │                    Gemma 3's and SmolVLM's
-│   │   ├── qwen.rs          Qwen2-VL's, Qwen2.5-VL's, Qwen3-VL's, GLM-4V's, EXAONE 4.5's and
-│   │   │                    Ling 3 VL's
+│   │   ├── qwen.rs          Qwen2-VL's, Qwen2.5-VL's, Qwen3-VL's, GLM-4V's, EXAONE 4.5's,
+│   │   │                    Ling 3 VL's and Youtu-VL's
 │   │   ├── lfm2.rs          LFM2-VL's, at the image's own size and in tiles
 │   │   ├── gemma4.rs        Gemma 4's, with positions by column and line
 │   │   ├── internvl.rs      InternVL's, on tiles and the whole image
@@ -227,8 +228,19 @@ SmaLLM/
 │   │   ├── minicpmv.rs      MiniCPM-V's slices, resampler and mergers
 │   │   ├── granite4v.rs     Granite Vision 4.1's SigLIP and Q-Former streams
 │   │   ├── deepseekocr.rs   DeepSeek-OCR's SAM, with CLIP or with OCR 2's Qwen2
-│   │   ├── hunyuan.rs       HunyuanOCR's ViT and convolution projector
+│   │   ├── deepseekv4.rs    DeepSeek-V4's and V4.1's ViT, aligner and blocks of rows
+│   │   ├── hunyuan.rs       HunyuanOCR's and Hy4's ViT and convolution projector
 │   │   ├── magevl.rs        Mage-VL's ViT, whose pairs turn by two angles
+│   │   ├── phi4.rs          Phi-4-reasoning-vision's SigLIP 2 at the image's own size
+│   │   ├── inkling.rs       Inkling 2's ViT with a class row and a 2D rope
+│   │   ├── glimmer.rs       Muse Glimmer's ViT, in windows of 32 by 32 patches
+│   │   ├── step3.rs         Step3-VL's ViT on windows and an overview, shrunk by convolutions
+│   │   ├── minimax.rs       MiniMax-M3's ViT, with a rope on part of each head and a merger
+│   │   ├── yasa.rs          Reka Edge's ConvNeXt V2, on tiles and on the whole image
+│   │   ├── sensenova.rs     SenseNova U1's two convolutions, whose rows turn by their place
+│   │   ├── cohere.rs        Command A's SigLIP on tiles, with a gated network
+│   │   ├── mimovl.rs        MiMo-V2.5's ViT, whose banded blocks read lines or columns
+│   │   ├── cogvlm.rs        CogVLM's EVA2-CLIP, with norms after attention and the network
 │   │   ├── mobilenet.rs     Gemma 3n's MobileNetV5, a convolutional network
 │   │   ├── lfm3vl.rs        LFM3's, with gated convolutions and attention
 │   │   ├── nemotron.rs      Nemotron's, a ViT with registers
@@ -240,10 +252,24 @@ SmaLLM/
 │   │   │                    torchvision resize
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds
-│   │   ├── gemma4a.rs       Gemma 4's encoder of sounds, a Conformer
+│   │   ├── gemma4a.rs       Gemma 4's and Gemma 3n's encoders of sounds, Conformers
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
-│   │   └── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
+│   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
+│   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
+│   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
+│   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
+│   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
+│   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them
+│   │   ├── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
+│   │   └── synth/           synthesizers: the sound that text-to-speech models make
+│   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
+│   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
+│   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── lfm3speech.rs  LFM3's depth decoder, which picks the codes of its speech,
+│   │       │                and the layers it shares with the codec
+│   │       └── lfm3codec.rs LFM3's liquid codec: codes of speech to 24 kHz sound, a frame
+│   │                        at a time
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -277,7 +303,12 @@ SmaLLM/
 │   ├── speech.rs            text to speech: OuteTTS's prompt and codes
 │   ├── speech/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
-│   │   └── speaker.rs       how a speaker said some words, which the prompt shows
+│   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
+│   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
+│   │   ├── prompt.rs        the prompt of a model's "tts" template, with the dictionaries
+│   │   │                    of its file
+│   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   └── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size
@@ -325,6 +356,8 @@ SmaLLM/
 │       │   ├── value.rs     values, printed and compared as Python does
 │       │   ├── eval.rs      runs the tree
 │       │   ├── filters.rs   filters, tests, methods and functions
+│       │   ├── speech.rs    the functions of llama.cpp's "tts" templates
+│       │   ├── pattern.rs   the matching language that those functions have
 │       │   ├── clock.rs     the date and time
 │       │   └── tests.rs     against what Python's jinja2 gives
 │       ├── chat.rs          messages, and the format of a conversation
@@ -347,6 +380,7 @@ SmaLLM/
 │   │   ├── images/          small PNG and JPEG files, and stb_image's hashes of them
 │   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
 │   │   ├── hear/            a sound, prompts, and what llama.cpp's encoders make of them
+│   │   ├── tts/             texts, and the prompts that speech models' templates make of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
 │   ├── images.rs            PNG and JPEG decoded to stb_image's pixels, damaged files
@@ -373,6 +407,8 @@ SmaLLM/
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs
+│       ├── gen.c            the sound of llama.cpp's synthesizers, for tests/compare.rs
+│       ├── prompt.cpp       the prompts of speech models' templates, for tests/golden/tts
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image

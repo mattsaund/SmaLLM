@@ -15,8 +15,10 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
+| `prompt.cpp` | The prompts that speech models' "tts" templates write, rendered by llama.cpp's own Jinja engine, for `tests/golden/tts`. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
-| `standard.patch` | Five of llama.cpp's encoders as the models were trained: CLIP's class row and depth, Llama 4's pixel shuffle, MiniCPM-V's slices, DeepSeek-OCR's positions, GELU and padding, and HunyuanOCR's resize and GELUs. |
+| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -121,6 +123,36 @@ Of b12711's 1,066 cases, 878 come out the same and 166 are refused by both.
 The others are templates that jinja2 refuses and SmaLLM runs, for a loop over
 `None` or `list.append`, and one that relies on HTML escaping.
 
+## Compare the templates of speech models
+
+Some speech models carry a "tts" template beside their chat template, which
+llama.cpp renders before the model speaks: it spells out numbers and turns
+English into phonemes, with functions that chat templates do not have
+(`common/chat-tts-norm.cpp`). `prompt.cpp` renders such a template for a list
+of texts with llama.cpp's own Jinja engine, the dictionaries in the model's
+file and the letter-to-sound model of its mmproj file, if it is given one.
+It is built from the engine's sources rather than its library, so that the
+engine of a tree with `standard.patch` (see below) is the one that runs:
+
+```sh
+c++ -O2 -std=c++17 tools/reference/prompt.cpp llama.cpp/common/jinja/*.cpp \
+    llama.cpp/common/chat-tts-norm.cpp llama.cpp/common/json.cpp \
+    llama.cpp/common/unicode.cpp -o prompt -Illama.cpp/common -Illama.cpp/include \
+    -Illama.cpp/ggml/include -Illama.cpp/tools/mtmd -Illama.cpp/vendor \
+    -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base
+./prompt Kokoro-82M-F32.gguf - cases.txt prompts.txt
+./prompt MiniMaxAI-MiniMax-Music3-tts.jinja - cases.txt prompts.txt
+```
+
+Each line of the cases is a language, a tab, a voice, a tab and a text, and
+the program writes a line for each: `=` and the prompt, or `!` and an error.
+A newline in a text is `\n`. A template file may take the place of the model.
+`tests/golden/tts` holds cases and prompts for Kokoro, tiny-voca, ZONOS3 and
+MiniMax Music 3: texts with numbers, money, dates, abbreviations, symbols,
+accents, other scripts, emoji and nothing at all, a few hundred for each.
+SmaLLM writes every one of them as the patched llama.cpp does, and
+`tests/compare.rs` compares any other list (`SMALLM_COMPARE_TTS`).
+
 ## Compare speed
 
 `speed.py` runs the engines in turns, keeps the best run of each, and prints
@@ -202,9 +234,10 @@ second writes the wave of the codes in a file, without the quiet start.
 
 ## Where llama.cpp departs from the models
 
-`standard.patch` changes five of llama.cpp's encoders where they differ
-from how the models were trained, and SmaLLM's encoders of those models are
-compared with a build that has it. In the LLaVA graph, CLIP's class row goes
+`standard.patch` changes llama.cpp where it differs from how the models
+were trained and how their own code runs them, and SmaLLM's encoders of
+those models are compared with a build that has it. The changes of 0.8.0
+come first below, then those of 0.8.1. In the LLaVA graph, CLIP's class row goes
 first, at the first position, as CLIP has it. llama.cpp puts it after the
 patches, so each patch takes its neighbor's learned position and the class
 row takes the place of the first patch. And all the blocks of such a file
@@ -234,7 +267,67 @@ changes.
 
 HunyuanOCR follows Tencent's code: its images are resized with Pillow's
 bicubic filter, its default, though the processor's settings name Lanczos,
-and its two GELUs are exact.
+and its two GELUs are exact. Phi-4-reasoning-vision's projector has the
+exact GELU of Microsoft's code, where llama.cpp has the tanh form.
+
+0.8.1's changes, one model at a time:
+
+- CogVLM's image is stretched to its square, as THUDM's code stretches it,
+  where llama.cpp pads it. Its class row goes first, and its GELUs are
+  exact. llama.cpp's mask goes by places, and CogVLM's patches share one,
+  so the logits after an image are compared with THUDM's own code
+  (`transformers`) instead.
+- CogVLM2's files can be made: the converter keeps the visual experts,
+  maps the convolution after the blocks to `mm.patch_merger`, and reads the
+  key heads from the fused map and the rope base of 500,000. llama.cpp's
+  language model still cannot run it, so it too is compared with THUDM's
+  code.
+- SenseNova U1's image is sized as its chat code sizes it, 512 by 512
+  pixels at least, halves rounded to even, and stretched, not padded. Its
+  GELU is exact.
+- DeepSeek V4's pad rows before an image count the start token, as
+  DeepSeek's `prepare_vl_inputs` counts it. llama.cpp still lets those pads
+  see the image after them, which DeepSeek's mask does not.
+- Hy 4 Flash hashes an image's places as its placeholder token in the
+  n-grams after it (`REF_HY4_IMAGE_TOKEN` gives the token), as Tencent's
+  code does. llama.cpp still keys its window and its indexer's blocks on
+  places, which an image's rows share, where Tencent's code takes their
+  order.
+- MiMo-V2.5's sinks join the first row's score, its merger has its biases
+  and an exact GELU, and its encoder of sounds pads an odd length with a
+  row of zeros, fills the last group with copies of the last row and takes
+  Qwen2's epsilon in its small model.
+- Reka Edge's norms take the model's epsilon, MiniMax-M3, dots3-note and
+  GLM-5.3-Flash resize and size their images as their processors do, Step3's
+  stretches are torchvision's, and Gemma 3n's front end has its norms in the
+  converter.
+- Step3-VL's learned positions shrink to a window's 36 patches a side with
+  plain bilinear, as StepFun's `sample_abs_posemb` resizes them. llama.cpp
+  smooths them as well, which moved the windows' rows to 0.88.
+- Soprano's decoder sets the first and the last bin of each spectrum to
+  zero before its inverse transform, as Soprano's own code does
+  (`spectral_ops.py`). llama.cpp keeps them.
+
+The patch also makes ggml's CPU backend compute the tanh GELU in single
+precision, where it reads it from a table of half floats. That moves no row
+by much, but SmaLLM computes it in single precision, so the comparisons of
+encoders with that GELU come closer to the same arithmetic.
+
+ggml's convolutions keep 32-bit floats where the kernel has them. llama.cpp
+rounds a convolution's input to 16 bits for every kernel but a BF16 one,
+even a 32-bit one. From the pixels on, that moved faint rows of
+GLM-5.3-Flash to 0.87 and of MiniMax-M3 to 0.98 against the models' own
+code. With the patch both match it to 1.000000, as SmaLLM does.
+
+The templates of speech models are ports of Python code: Kokoro's of misaki
+and tiny-voca's of dizione. llama.cpp's Jinja engine measures, cuts and
+indexes strings by bytes, where Python counts characters. Kokoro's template
+weighs the phonemes of the parts of a word like "ALL-CAPS-WORD" by their
+length, as misaki does, and with bytes it stressed the wrong part. The
+engine's `int` of a text reads 32 bits, so 3000000000 was "zero". With the
+patch strings are measured in characters and `int` reads 64 bits, and
+SmaLLM writes every prompt of `tests/golden/tts` as the patched build does.
+Three of Kokoro's 272 differ without it.
 
 Build it beside the release's libraries and point the harness at it:
 
@@ -288,3 +381,38 @@ python3 to_f32.py llama.cpp/gguf-py mmproj-X-Q8_0.gguf mmproj-X-f32.gguf
 REF_FLASH=0 ./media rows model.gguf mmproj-X-f32.gguf photo.jpg rows.bin
 ```
 
+## Compare synthesizers
+
+A text-to-speech model is a language model and the synthesizer of an
+`mmproj` file, which makes sound of what the language model writes. `gen.c`
+runs those synthesizers through libmtmd's `mtmd_gen_audio_process`, as
+`llama-tts` does. It is built like `media.c`:
+
+```sh
+cc -O2 tools/reference/gen.c -o gen -Illama.cpp/include -Illama.cpp/ggml/include \
+    -Illama.cpp/tools/mtmd -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base
+./gen speak Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf text.txt wave.f32 states.f32
+./gen wav Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf states.f32 wave.f32
+```
+
+`speak` runs the whole loop, as `llama-tts --temp 0` does, with the most
+likely token at each step. It prints the ids of the text and the tokens,
+and writes the samples and the hidden states that the synthesizer was given.
+`wav` makes the wave of such states, or of codes in a text file, in one
+`GEN_WAV` step, and `code` runs one `GEN_CODE` step. The samples are raw
+32-bit floats, channels alternating. `info` names the kind, the rate and the
+channels. `REF_SEED` seeds the noise of synthesizers that draw some (42 by
+default), so that SmaLLM can draw the same.
+
+LFM3's loop reads a prompt that `llama-tts` renders with the model's "tts"
+chat template. A C program cannot run the template, so `speak` writes it as
+the template does in its own language and voice, English and female, and
+prints its ids. LFM3's synthesizer draws the order of each frame's
+codebooks from the seed, even when it takes the most likely codes.
+
+`tests/compare.rs` holds SmaLLM to all three. Given the same states, it
+compares the waves of the synthesizers alone, and LFM3's codes drawn from
+them as well. Given codes, it compares a codec alone, and given a state, one
+`GEN_CODE` step. Given the text, it compares the tokens and then the waves
+of the whole loop. LFM3 writes no tokens: there it compares the prompt's
+length and the frames by their sound.

@@ -22,6 +22,7 @@ import re
 import struct
 import subprocess
 import sys
+import zlib
 
 D, HEADS, KV, FF, LAYERS, VOCAB = 64, 4, 2, 96, 4, 288
 HEAD = D // HEADS
@@ -733,8 +734,11 @@ ENTRIES = {
         "attention__indexer__candidate_top_k_blocks": 6,
         "attention__indexer__candidate_block_size": 4}),
     "deepseek41-plain": lambda: deepseek41(False, used=1),
+    "deepseek4-vl": lambda: deepseek4([0, 4, 128, 4], hashed=2, vl=True),
+    "deepseek41-vl": lambda: deepseek41(True, vl=True),
     "hy_v4_flash": lambda: hy4_flash(),
     "hy_v4_flash-plain": lambda: hy4_flash(table=False, latent_width=0, nextn=1),
+    "hy_v4_flash-vl": lambda: hy4_flash(vl=True),
     "dream": lambda: diffusion(decoder("dream", attn={"bias": True})),
     "dream-tied": lambda: diffusion(decoder("dream", attn={"bias": True}, tied=True)),
     "llada": lambda: diffusion(decoder("llada", base_args={"kv": HEADS})),
@@ -1775,8 +1779,10 @@ def engram(model, i, columns, width, streams=4, normalized=False):
         model.add(name + "hc_scale.weight", streams, D, scale=0.2)
 
 
-def hy4_flash(table=True, latent_width=32, nextn=0):
-    """Windowed layers, and ones that choose blocks of three positions."""
+def hy4_flash(table=True, latent_width=32, nextn=0, vl=False):
+    """Windowed layers, and ones that choose blocks of three positions. With
+    `vl`, M-RoPE's sections and the tokens of images: the sections leave a
+    pair to the fourth number, which turns by the time in Hy 4 Flash."""
     windows = [False, True, True, False, True, False]
     layers, streams, heads = len(windows), 4, [6 if window else HEADS for window in windows]
     model = base("hy_v4_flash", layers=layers + nextn, kv=1)
@@ -1797,6 +1803,10 @@ def hy4_flash(table=True, latent_width=32, nextn=0):
         model.set(expert_latent_length=latent_width)
     if nextn:
         model.set(nextn_predict_layers=nextn)
+    if vl:
+        model.set(rope__dimension_sections=[1, 1, 1, 1])
+        image_tokens(model, ["<｜hy_image▁start:opensource｜>", "<｜hy_image▁end:opensource｜>",
+                             "<｜hy_image▁pad:opensource｜>"])
     ends(model)
     hyper_head(model, streams)
     sizes = engram_meta(model, [1, 3], True) if table else None
@@ -1872,8 +1882,9 @@ def compressor(model, name, width, ratio):
     model.norm(name + "norm", width)
 
 
-def deepseek4(ratios, hashed=0, meta=None):
-    """Attention over a window and over rows that stand for blocks."""
+def deepseek4(ratios, hashed=0, meta=None, vl=False):
+    """Attention over a window and over rows that stand for blocks. With `vl`,
+    rows of images choose experts with a bias of their own."""
     heads, width = COMPRESS_INDEX["heads"], COMPRESS_INDEX["width"]
     model = base("deepseek4", layers=len(ratios), head=COMPRESS["head"])
     compress_meta(model, ratios)
@@ -1893,12 +1904,14 @@ def deepseek4(ratios, hashed=0, meta=None):
             model.add(name + "indexer.proj.weight", heads, D, scale=0.3)
             compressor(model, name + "indexer_compressor_", width, ratio)
         experts(model, i, 6, shared=48, choice_bias=i >= hashed)
+        if vl:
+            model.add(name + "exp_probs_b_vl.bias", 6, scale=0.2)
         if i < hashed:
             model.add_ints(name + "ffn_gate_tid2eid.weight", VOCAB, 2, below=6)
     return model
 
 
-def deepseek41(table, used=2, meta=None):
+def deepseek41(table, used=2, meta=None, vl=False):
     """Layers that share rows for blocks of two positions, or of one, and choices of them."""
     ratios, makers, choosers = [0, 2, 2, 2, 1, 1, 1], [1, 4], [1, 3, 4, 6]
     head, heads, width = COMPRESS["head"], COMPRESS_INDEX["heads"], COMPRESS_INDEX["width"]
@@ -1927,6 +1940,8 @@ def deepseek41(table, used=2, meta=None):
         if table and i in (1, 4):
             engram(model, i, *sizes)
         experts(model, i, 6, shared=48, choice_bias=True)
+        if vl:
+            model.add(name + "exp_probs_b_vl.bias", 6, scale=0.2)
     return model
 
 
@@ -3048,6 +3063,145 @@ def drafts(ref, root, name, out, ids):
     return good
 
 
+# Models that also read an image, through a tiny encoder of this kind, in
+# each of the prompts. The image's place differs between them, and DeepSeek
+# V4 pads the place before its start row to a multiple of four.
+MEDIA = {"deepseek4-vl": "deepseek4v", "deepseek41-vl": "deepseek41v",
+         "hy_v4_flash-vl": "hy_v4_flash"}
+IMAGE_PROMPTS = ["w5 w6<__media__> w8 w9 w10", "w5 w6 w7 w11<__media__> w8 w9"]
+
+
+def image_tokens(model, texts):
+    """Makes the last tokens of the vocabulary these control tokens."""
+    tokens = model.meta["tokenizer.ggml.tokens"]
+    types = model.meta["tokenizer.ggml.token_type"]
+    for index, text in enumerate(texts):
+        tokens[len(tokens) - len(texts) + index] = text
+        types[len(types) - len(texts) + index] = 3
+
+
+def hy4_projector(kind):
+    """Hy 4 Flash's encoder of images: a ViT with learned positions, a norm,
+    a convolution of 2 by 2 and one of 1 by 1, and a row after each line."""
+    width, heads, ff, layers, hidden = 32, 2, 48, 2, 64
+    model = Model("clip", seed=13)
+    model.set(has_vision_encoder=True, projector_type=kind, use_gelu=True,
+              vision__projection_dim=D, vision__image_size=256, vision__patch_size=16,
+              vision__embedding_length=width, vision__feed_forward_length=ff,
+              vision__block_count=layers, vision__attention__head_count=heads,
+              vision__attention__layer_norm_epsilon=1e-5,
+              vision__image_mean=[0.5] * 3, vision__image_std=[0.5] * 3,
+              vision__spatial_merge_size=2, vision__image_min_pixels=4096,
+              vision__image_max_pixels=65536)
+    model.add("v.patch_embd.weight", width, 3, 16, 16, scale=1.0 / (3 * 16 * 16) ** 0.5)
+    model.add("v.patch_embd.bias", width, scale=0.1)
+    model.add("v.position_embd.weight", (256 // 16) ** 2, width, scale=0.5)
+    for i in range(layers):
+        name = "v.blk.%d." % i
+        model.norm(name + "ln1", width, bias=True)
+        model.norm(name + "ln2", width, bias=True)
+        for part in ("attn_q", "attn_k", "attn_v", "attn_out"):
+            model.linear(name + part, width, width, bias=True)
+        model.linear(name + "ffn_up", ff, width, bias=True)
+        model.linear(name + "ffn_down", width, ff, bias=True)
+    model.norm("mm.pre_norm", width)
+    model.add("mm.0.weight", hidden, width, 2, 2, scale=1.0 / (4 * width) ** 0.5)
+    model.add("mm.0.bias", hidden, scale=0.1)
+    model.add("mm.2.weight", D, hidden, 1, 1, scale=1.0 / hidden ** 0.5)
+    model.add("mm.2.bias", D, scale=0.1)
+    model.add("v.image_newline", D, scale=0.5)
+    return model
+
+
+def deepseek_projector(kind):
+    """DeepSeek V4's encoder of images (`deepseek4v`), or V4.1's: a ViT with
+    RMS norms and gated SiLU networks, an aligner over squares of 3 by 3
+    patches, and the rows that start and end a block and end its lines. V4
+    has a pad row as well."""
+    width, heads, ff, layers, hidden = 32, 2, 48, 2, 64
+    model = Model("clip", seed=11)
+    model.set(has_vision_encoder=True, projector_type=kind, use_silu=True,
+              vision__projection_dim=D, vision__image_size=168, vision__patch_size=14,
+              vision__embedding_length=width, vision__feed_forward_length=ff,
+              vision__block_count=layers, vision__attention__head_count=heads,
+              vision__attention__layer_norm_epsilon=1e-6,
+              vision__image_mean=[0.5] * 3, vision__image_std=[0.5] * 3,
+              vision__projector__scale_factor=3, vision__image_min_pixels=84 * 84)
+    model.add("v.patch_embd.weight", width, 3, 14, 14, scale=1.0 / (3 * 14 * 14) ** 0.5)
+    model.add("v.patch_embd.bias", width, scale=0.1)
+    for i in range(layers):
+        name = "v.blk.%d." % i
+        model.norm(name + "ln1", width)
+        model.norm(name + "ln2", width)
+        model.linear(name + "attn_qkv", 3 * width, width, bias=True)
+        model.linear(name + "attn_out", width, width, bias=True)
+        model.linear(name + "ffn_gate", ff, width)
+        model.linear(name + "ffn_up", ff, width)
+        model.linear(name + "ffn_down", width, ff)
+    model.norm("v.post_ln", width)
+    model.linear("mm.1", hidden, 9 * width, bias=True)
+    model.linear("mm.2", D, hidden, bias=True)
+    rows = ["v.token_embd.img_start", "v.token_embd.img_end", "v.image_newline"]
+    rows += ["v.token_embd.img_pad"] if kind == "deepseek4v" else []
+    for name in rows:
+        model.add(name, D, scale=0.5)
+    return model
+
+
+def png(path, width, height):
+    """A PNG of smooth colors with a little noise, which both engines read."""
+    noise = random.Random(3).randrange
+    lines = []
+    for y in range(height):
+        line = bytearray([0])
+        for x in range(width):
+            line += bytes([(255 * x // width + noise(24)) % 256,
+                           (255 * y // height + noise(24)) % 256,
+                           (128 + 3 * (x - y) + noise(24)) % 256])
+        lines.append(bytes(line))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    with open(path, "wb") as out:
+        out.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                  + chunk(b"IDAT", zlib.compress(b"".join(lines))) + chunk(b"IEND", b""))
+
+
+def images(ref, root, name, path, given):
+    """Whether the engines give the same logits after a prompt with an image,
+    llama.cpp through `media` beside `ref`."""
+    projector, image, prompt = given
+    reference = prompt + ".bin"
+    media = os.path.join(os.path.dirname(ref), "media")
+    # Hy 4 Flash's code hashes an image's places as its placeholder, the last
+    # token here, which a patched llama.cpp is told (standard.patch).
+    env = {**os.environ}
+    if name.startswith("hy_v4_flash"):
+        env["REF_HY4_IMAGE_TOKEN"] = str(VOCAB - 1)
+    theirs = subprocess.run([media, "logits", path, projector, image, prompt, reference],
+                            capture_output=True, text=True, env=env)
+    if theirs.returncode:
+        lines = [line for line in theirs.stderr.splitlines() if "rror" in line or "failed" in line]
+        print("%-16s llama.cpp refuses it: %s" % (name, " | ".join(lines[:3])))
+        return False
+    ours = subprocess.run(
+        ["cargo", "test", "--release", "--test", "compare", "--", "--ignored", "--nocapture",
+         "image_prompts"], cwd=root, capture_output=True, text=True,
+        env={**os.environ, "SMALLM_COMPARE_IMAGE": " ".join([path, projector, image, prompt,
+                                                              reference])})
+    found = re.search(r"max error ([\d.]+), cosine ([\d.]+), same top token (\w+)", ours.stdout)
+    if not found:
+        lines = [line for line in (ours.stdout + ours.stderr).splitlines() if "rror" in line]
+        print("%-16s SmaLLM refuses it: %s" % (name, " | ".join(lines[:3])))
+        return False
+    good = float(found[1]) < 0.01 and found[3] == "true"
+    print("%-16s max error %s, cosine %s%s" % (name, found[1], found[2],
+                                                "" if good else "   <-- DIFFERENT"))
+    return good
+
+
 def main():
     arguments = sys.argv[1:]
     ref = None
@@ -3080,6 +3234,18 @@ def main():
             lora = os.path.join(out, name + ".lora.gguf")
             adapter(model, LORA[name]).write(lora)
             runs.append((name + " + LoRA", path, [lora, "0.8"]))
+        if name in MEDIA:
+            projector = os.path.join(out, name + ".mmproj.gguf")
+            kind = MEDIA[name]
+            maker = hy4_projector if kind == "hy_v4_flash" else deepseek_projector
+            maker(kind).write(projector)
+            image = os.path.join(out, "image.png")
+            png(image, 150, 110)
+            for index, text in enumerate(IMAGE_PROMPTS):
+                prompt = os.path.join(out, "%s.prompt-%d.txt" % (name, index))
+                with open(prompt, "w") as file:
+                    file.write(text)
+                runs.append(("%s + image %d" % (name, index), path, (projector, image, prompt)))
         if name in ROWS:
             rows = os.path.join(out, name + ".rows")
             gauss = random.Random(5).gauss
@@ -3096,6 +3262,10 @@ def main():
         ids = os.path.join(out, "ids-%d.txt" % LENGTHS.get(name.split()[0], IDS))
         if name in DECIDE:
             if not decides(ref, root, name, path, ids):
+                failed.append(name)
+            continue
+        if " + image" in name:
+            if not images(ref, root, name, path, lora):
                 failed.append(name)
             continue
         if name.endswith(" + rows") or name in STATES:

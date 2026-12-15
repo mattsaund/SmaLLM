@@ -41,10 +41,15 @@
 use std::sync::{Arc, Mutex};
 
 use super::conformer::{self, Conformer};
+use super::dots3a::{self, Dots3Audio};
 use super::gemma4a::{self, Gemma4Audio};
 use super::granite::{self, GraniteSpeech};
 use super::lfm3a::{self, Lfm3Audio};
+use super::mimoaudio::{self, MimoAudio};
 use super::qwen3a::{self, Qwen3Audio};
+use super::spark::{self, SparkAudio};
+use super::transcribe::Transcribe;
+use super::vibevoice::{self, VibeVoice};
 use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::audio::wav::Sound;
@@ -115,21 +120,28 @@ struct Encoder {
 impl Projector {
     /// What the language model reads in the place of `sound`: rows of
     /// embeddings for every 30 seconds, between the text that the model
-    /// expects around them. The sound is resampled to 16 kHz first.
+    /// expects around them. The sound is resampled to the encoder's rate
+    /// first, 16 kHz but for Muse Spark's and VibeVoice-ASR's 24.
     pub fn hear(&self, sound: &Sound) -> Result<Vec<Piece>> {
         if sound.rate == 0 {
             return Err(Error::invalid("the sound has no rate"));
         }
+        let rate = self.sound_rate();
         let resampled;
-        let samples = match sound.rate {
-            SAMPLE_RATE => &sound.samples,
-            _ => {
-                resampled = sound.at_rate(SAMPLE_RATE);
+        let samples = match sound.rate == rate {
+            true => &sound.samples,
+            false => {
+                resampled = sound.at_rate(rate);
                 &resampled.samples
             }
         };
         if samples.is_empty() {
             return Err(Error::invalid("the sound has no samples"));
+        }
+        if self.transcribes() {
+            return Err(Error::unsupported(
+                "sounds in a prompt for a model that transcribes as it hears",
+            ));
         }
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         let id = hash_bytes(&bytes);
@@ -142,7 +154,28 @@ impl Projector {
             let encoder = Qwen3Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
-        } else if self.sound_projector() == Some("gemma4a") {
+        } else if self.sound_projector() == Some("muse-spark-audio") {
+            let encoder = SparkAudio::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("vibevoice_asr") {
+            let encoder = VibeVoice::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("nemotron_transcribe") {
+            let encoder = Transcribe::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("mimo_audio") {
+            let encoder = MimoAudio::bind(self)?;
+            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("dots3note_a") {
+            let encoder = Dots3Audio::bind(self)?;
+            let mel = LogMel::new(encoder.bands());
+            let chunks = mel.pieces(samples, dots3a::PIECE_SECONDS);
+            for (index, (chunk, frames)) in chunks.iter().enumerate() {
+                // Each piece is media of its own, told apart by its place.
+                let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                pieces.push(Piece::Media(encoder.encode(self, chunk, *frames, id)?));
+            }
+        } else if matches!(self.sound_projector(), Some("gemma4a" | "gemma3na")) {
             let encoder = Gemma4Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
@@ -191,9 +224,34 @@ impl Projector {
             return Err(Error::invalid("the sound has no rate"));
         }
         // As many samples as the resampled sound has.
-        let rate = SAMPLE_RATE as u64;
+        let rate = self.sound_rate() as u64;
         let samples = (sound.samples.len() as u64 * rate).div_ceil(sound.rate as u64);
         let samples = samples.min(usize::MAX as u64) as usize;
+        if self.sound_projector() == Some("muse-spark-audio") {
+            let per_row = SparkAudio::bind(self)?.samples_per_row();
+            return Ok(samples.div_ceil(per_row).max(1));
+        }
+        if self.sound_projector() == Some("vibevoice_asr") {
+            let per_row = VibeVoice::bind(self)?.samples_per_row();
+            return Ok(samples.div_ceil(per_row).max(1));
+        }
+        if self.sound_projector() == Some("nemotron_transcribe") {
+            return Ok(Transcribe::rows_for(samples));
+        }
+        if self.sound_projector() == Some("mimo_audio") {
+            return Ok(MimoAudio::bind(self)?.rows_for(samples));
+        }
+        if self.sound_projector() == Some("dots3note_a") {
+            // Pieces of 60 seconds, a frame every 160 samples of each.
+            let size = dots3a::PIECE_SECONDS * SAMPLE_RATE as usize;
+            let frames = (0..samples)
+                .step_by(size)
+                .map(|start| (size.min(samples - start)) / 160);
+            return Ok(frames.map(|f| f.div_ceil(dots3a::FRAMES_PER_ROW)).sum());
+        }
+        if self.sound_projector() == Some("gemma3na") {
+            return Ok(gemma4a::rows_for_3n(samples));
+        }
         if self.sound_projector() == Some("gemma4a") {
             return Ok(gemma4a::rows_for(samples));
         }
@@ -234,13 +292,23 @@ impl Projector {
         Ok(chunks.saturating_mul(projection.rows(stack)))
     }
 
+    /// The rate the file's encoder of sounds hears at.
+    fn sound_rate(&self) -> u32 {
+        match self.sound_projector() {
+            Some("muse-spark-audio") => spark::SAMPLE_RATE,
+            Some("vibevoice_asr") => vibevoice::SAMPLE_RATE,
+            Some("mimo_audio") => mimoaudio::SAMPLE_RATE,
+            _ => SAMPLE_RATE,
+        }
+    }
+
     /// Whether the file's encoder of sounds is Qwen3-ASR's (`qwen3a.rs`).
     fn is_qwen3_audio(&self) -> bool {
         self.sound_projector() == Some("qwen3a")
     }
 
     /// The name of the projector of the file's encoder of sounds.
-    fn sound_projector(&self) -> Option<&str> {
+    pub(crate) fn sound_projector(&self) -> Option<&str> {
         self.settings(Kind::Sound)
             .map(|settings| settings.projector.as_str())
     }
@@ -721,7 +789,12 @@ fn silu(x: f32) -> f32 {
 /// Binds the convolution `name` of three rows, from `from` channels to
 /// `to`. Its tensor has the taps of every input channel for each output
 /// channel, so it is a matrix of what is gathered around a row.
-fn convolution(projector: &Projector, name: &str, from: usize, to: usize) -> Result<Linear> {
+pub(crate) fn convolution(
+    projector: &Projector,
+    name: &str,
+    from: usize,
+    to: usize,
+) -> Result<Linear> {
     let full = format!("{name}.weight");
     let bind = |tensor: &TensorInfo| {
         let (ty, cols) = (tensor.ty?, 3 * from);
@@ -751,7 +824,7 @@ fn convolution(projector: &Projector, name: &str, from: usize, to: usize) -> Res
 
 /// A convolution of three rows over the rows of `x`, `width` wide, with a
 /// row of zeros before and after, every `stride` rows.
-fn convolve(
+pub(crate) fn convolve(
     projector: &Projector,
     map: &Linear,
     x: &[f32],

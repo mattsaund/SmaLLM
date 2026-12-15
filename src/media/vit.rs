@@ -88,6 +88,10 @@ pub(crate) struct Extras {
     ls_out: Option<Vec<f32>>,
     /// The clamps of the query, key, value, output, up, gate and down maps.
     clamps: [Option<Clamp>; 7],
+    /// A bias for each head on the score of the first row, which MiMo-V2.5
+    /// calls its sinks (`attn_sinks`): its code adds it to the first key's
+    /// column of the mask, where a query's band reaches that far.
+    first_bias: Option<Vec<f32>>,
 }
 
 /// One block's weights.
@@ -98,10 +102,40 @@ pub(crate) struct Block {
     k: Linear,
     v: Linear,
     out: Linear,
-    up: Linear,
-    gate: Option<Linear>,
-    down: Linear,
+    network: Network,
     extras: Extras,
+}
+
+/// The network of a block. There is one a block, so the dense one, the
+/// common one, stays inline however large it is next to the boxed experts.
+#[allow(clippy::large_enum_variant)]
+enum Network {
+    /// The same network for every row: the up map, and a gate where it has
+    /// one.
+    Dense {
+        up: Linear,
+        gate: Option<Linear>,
+        down: Linear,
+    },
+    /// Experts that each row picks among (dots3-note's later blocks).
+    Experts(Box<Experts>),
+}
+
+/// Experts a row picks among, as dots3-note's later blocks have them: a
+/// router whose scores are sigmoids, a bias that only steers the choice,
+/// and gated SiLU networks. Each row runs the `used` experts whose scores
+/// and bias are highest, weighted by their scores over the sum of the
+/// chosen ones'.
+struct Experts {
+    router: Linear,
+    bias: Option<Vec<f32>>,
+    /// Each expert's maps, one after another in a tall matrix.
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+    count: usize,
+    used: usize,
+    n_ff: usize,
 }
 
 /// Where the clamps of a block's maps are in [`Extras::clamps`].
@@ -137,6 +171,13 @@ pub(crate) struct Vit {
     /// Whether each head's values are RMS-normalized, without gains, before
     /// attention (Gemma 4).
     pub value_norm: bool,
+    /// The limit of a gated SiLU network's gate, from above, and of what it
+    /// multiplies, either way, where there is one (GLM-5.3-Flash's
+    /// `swiglu_limit`, ggml's `swiglu_clamp`).
+    pub swiglu_clamp: Option<f32>,
+    /// Whether a block's two norms are of what attention and the network
+    /// put out, rather than of what they read (CogVLM's EVA2-CLIP).
+    pub norm_after: bool,
 }
 
 /// What a forward pass is given besides the rows.
@@ -156,6 +197,11 @@ pub(crate) struct Pass<'a> {
     /// for the whole head (Qwen), two for its halves (Gemma 4, where the
     /// first turns by the column and the second by the line). Zero is one.
     pub rope_parts: usize,
+    /// The dimensions of each head that turn, where not all of them: the
+    /// rope then gives the angles of the span's pairs, its width a row, and
+    /// the span splits into the parts. MiniMax-M3 turns the line's and the
+    /// column's, after time's.
+    pub rope_span: Option<Range<usize>>,
     /// Whether the two numbers that turn together are next to each other,
     /// in GPT-J's layout, rather than half a part apart (Pixtral). The rope
     /// then gives the angles of a head's pairs in turn, and the parts do not
@@ -174,6 +220,10 @@ pub(crate) struct Pass<'a> {
     /// rope gives the cos and sin of the first's angle and then of the
     /// second's for each pair, twice a head's width a row.
     pub rope_split: bool,
+    /// How far each row sees in the blocks marked, which attend within a
+    /// band of rows rather than the whole image (MiMo-V2.5's windowed
+    /// blocks): no more than this many rows before it or after it.
+    pub band: Option<(usize, &'a [bool])>,
 }
 
 impl Vit {
@@ -205,21 +255,33 @@ impl Vit {
         activation: Activation,
     ) -> Result<Vit> {
         let file = projector.gguf();
-        let kind = match prefix {
-            "a" => "audio",
-            _ => "vision",
-        };
-        let head_dim = match file.get_usize(&format!("clip.{kind}.attention.head_dim")) {
-            Some(dim) if dim > 0 => dim,
-            _ if heads == 0 || width % heads != 0 => {
-                return Err(Error::format("the encoder's heads do not divide its width"));
-            }
-            _ => width / heads,
+        // Sound encoders' blocks are under `a`, some under more (`a.spk`).
+        let kind = match prefix == "a" || prefix.starts_with("a.") {
+            true => "audio",
+            false => "vision",
         };
         let kv_heads = file
             .get_usize(&format!("clip.{kind}.attention.head_count_kv"))
             .filter(|&count| count > 0)
             .unwrap_or(heads);
+        // Without the key, the width of a head is the width over the heads,
+        // or where the fused map of the first block says otherwise, what it
+        // says, as llama.cpp reads MiMo-V2.5's heads of 64 in rows of 1,280.
+        let fused = file
+            .tensor(&format!("{prefix}.blk.0.attn_qkv.weight"))
+            .map(|tensor| tensor.rows());
+        let head_dim = match file.get_usize(&format!("clip.{kind}.attention.head_dim")) {
+            Some(dim) if dim > 0 => dim,
+            _ => match fused {
+                Some(rows) if heads > 0 && rows % (heads + 2 * kv_heads) == 0 => {
+                    rows / (heads + 2 * kv_heads)
+                }
+                _ if heads == 0 || width % heads != 0 => {
+                    return Err(Error::format("the encoder's heads do not divide its width"));
+                }
+                _ => width / heads,
+            },
+        };
         if heads == 0 || heads % kv_heads != 0 {
             return Err(Error::format(
                 "the heads of keys do not divide those of queries",
@@ -261,9 +323,47 @@ impl Vit {
             if down.is_some_and(|tensor| tensor.cols() == width && tensor.rows() == n_ff) {
                 std::mem::swap(&mut up_name, &mut down_name);
             }
-            let gate = match file.tensor(&name("ffn_gate.weight")) {
-                Some(_) => Some(projector.linear(&name("ffn_gate"), n_ff, width)?),
-                None => None,
+            let network = match file.tensor(&name("ffn_gate_exps.weight")) {
+                Some(tensor) => {
+                    let Some(&[_, n_ff, count]) = tensor.dims.get(..3) else {
+                        return Err(Error::format("the experts are not a stack of maps"));
+                    };
+                    let used = file
+                        .get_usize(&format!("clip.{kind}.expert_used_count"))
+                        .filter(|&used| (1..=count).contains(&used))
+                        .ok_or_else(|| Error::format("the experts used are out of range"))?;
+                    let stack = |part: &str, rows: usize, cols: usize| -> Result<Linear> {
+                        let matrix = crate::model::stacked(file, &name(part), count, rows, cols)?;
+                        Ok(Linear {
+                            matrix,
+                            first_row: 0,
+                            rows: rows * count,
+                            bias: None,
+                        })
+                    };
+                    let bias = match file.tensor(&name("exp_probs_b.weight")) {
+                        Some(_) => Some(projector.vector(&name("exp_probs_b.weight"), count)?),
+                        None => None,
+                    };
+                    Network::Experts(Box::new(Experts {
+                        router: projector.linear(&name("ffn_gate_inp"), count, width)?,
+                        bias,
+                        gate: stack("ffn_gate_exps.weight", n_ff, width)?,
+                        up: stack("ffn_up_exps.weight", n_ff, width)?,
+                        down: stack("ffn_down_exps.weight", width, n_ff)?,
+                        count,
+                        used,
+                        n_ff,
+                    }))
+                }
+                None => Network::Dense {
+                    up: projector.linear(&up_name, n_ff, width)?,
+                    gate: match file.tensor(&name("ffn_gate.weight")) {
+                        Some(_) => Some(projector.linear(&name("ffn_gate"), n_ff, width)?),
+                        None => None,
+                    },
+                    down: projector.linear(&down_name, width, n_ff)?,
+                },
             };
             let optional_norm = |part: &str| -> Result<Option<Norm>> {
                 match file.tensor(&name(&format!("{part}.weight"))) {
@@ -296,6 +396,10 @@ impl Vit {
                 ls2: optional_vector("ls2.weight")?,
                 ls_out: optional_vector("out_scale.weight")?,
                 clamps: maps.map(|map| clamp_of(projector, &map)),
+                first_bias: match file.tensor(&name("attn_sinks")) {
+                    Some(_) => Some(projector.vector(&name("attn_sinks"), heads)?),
+                    None => None,
+                },
             };
             blocks.push(Block {
                 norm1: projector.norm(&name("ln1"), width)?,
@@ -304,9 +408,7 @@ impl Vit {
                 k,
                 v,
                 out: projector.linear(&name("attn_out"), width, inner)?,
-                up: projector.linear(&up_name, n_ff, width)?,
-                gate,
-                down: projector.linear(&down_name, width, n_ff)?,
+                network,
                 extras,
             });
         }
@@ -329,6 +431,8 @@ impl Vit {
             rms: false,
             score_scale: None,
             value_norm: false,
+            swiglu_clamp: None,
+            norm_after: false,
         })
     }
 
@@ -376,7 +480,10 @@ impl Vit {
             .take(range.len())
         {
             let extras = &block.extras;
-            self.norm(projector, x, &block.norm1, &mut h);
+            match self.norm_after {
+                false => self.norm(projector, x, &block.norm1, &mut h),
+                true => h.copy_from_slice(x),
+            }
             if [Q, K, V].iter().all(|&at| extras.clamps[at].is_none()) {
                 multiply(
                     projector,
@@ -408,8 +515,10 @@ impl Vit {
                     rotate_pairs(&mut q, rope, head_dim);
                     rotate_pairs(&mut k, rope, head_dim);
                 } else {
-                    rotate_rows(&mut q, rope, head_dim, pass.rope_parts.max(1));
-                    rotate_rows(&mut k, rope, head_dim, pass.rope_parts.max(1));
+                    let span = pass.rope_span.clone().unwrap_or(0..head_dim);
+                    let parts = pass.rope_parts.max(1);
+                    rotate_rows(&mut q, rope, head_dim, span.clone(), parts);
+                    rotate_rows(&mut k, rope, head_dim, span, parts);
                 }
             }
             if self.value_norm {
@@ -431,17 +540,47 @@ impl Vit {
                 }
                 false => (&k[..], &v[..]),
             };
-            attend_biased(
-                projector,
-                &q,
-                keys,
-                values,
-                self.heads,
-                windows,
-                scale,
-                pass.bias,
-                &mut attended,
-            );
+            let first_bias = extras.first_bias.as_deref();
+            match pass.band.filter(|(_, banded)| banded[index]) {
+                Some((radius, _)) => attend_band(
+                    projector,
+                    &q,
+                    keys,
+                    values,
+                    (self.heads, n),
+                    radius,
+                    scale,
+                    first_bias,
+                    &mut attended,
+                ),
+                None => {
+                    // The first row's bias, where there is one, joins any
+                    // other.
+                    let both = |head: usize, window: usize, row: usize, scores: &mut [f32]| {
+                        if let Some(bias) = pass.bias {
+                            bias(head, window, row, scores);
+                        }
+                        if let (Some(first), 0) = (first_bias, window) {
+                            scores[0] += first[head];
+                        }
+                    };
+                    let bias: Option<Bias<'_>> = match first_bias {
+                        Some(_) => Some(&both),
+                        None => pass.bias,
+                    };
+                    attend_biased(
+                        projector,
+                        &q,
+                        keys,
+                        values,
+                        self.heads,
+                        windows,
+                        scale,
+                        bias,
+                        &mut attended,
+                    );
+                }
+            }
             clamped(
                 projector,
                 &attended,
@@ -457,9 +596,20 @@ impl Vit {
                 let input = h.clone();
                 self.norm(projector, &input, norm, &mut h);
             }
+            if self.norm_after {
+                let input = h.clone();
+                self.norm(projector, &input, &block.norm1, &mut h);
+            }
             add(x, &h);
-            self.norm(projector, x, &block.norm2, &mut h);
+            match self.norm_after {
+                false => self.norm(projector, x, &block.norm2, &mut h),
+                true => h.copy_from_slice(x),
+            }
             self.network(projector, block, &mut h);
+            if self.norm_after {
+                let input = h.clone();
+                self.norm(projector, &input, &block.norm2, &mut h);
+            }
             if let Some(norm) = &extras.ffn_post_norm {
                 let input = h.clone();
                 self.norm(projector, &input, norm, &mut h);
@@ -508,41 +658,46 @@ impl Vit {
     /// llama.cpp's `build_ffn` does. Without, the activation of the up
     /// projection alone.
     fn network(&self, projector: &Projector, block: &Block, h: &mut [f32]) {
-        let (d, n_ff) = (self.width, block.up.rows);
+        let (up_map, gate_map, down_map) = match &block.network {
+            Network::Dense { up, gate, down } => (up, gate, down),
+            Network::Experts(experts) => return self.experts(projector, experts, h),
+        };
+        let (d, n_ff) = (self.width, up_map.rows);
         let rows = NETWORK_ROWS;
         let kernels = projector.kernels();
         let mut up = vec![0.0f32; rows * n_ff];
-        let mut gate = vec![0.0f32; if block.gate.is_some() { rows * n_ff } else { 0 }];
+        let mut gate = vec![0.0f32; if gate_map.is_some() { rows * n_ff } else { 0 }];
         let ones = vec![1.0f32; n_ff];
         for chunk in h.chunks_mut(rows * d) {
             let count = chunk.len() / d;
             let up = &mut up[..count * n_ff];
             // What the activation is taken of, and what it is multiplied by.
             let clamps = &block.extras.clamps;
-            let (active, by): (&mut [f32], &[f32]) = match &block.gate {
+            let (active, by): (&mut [f32], &[f32]) = match gate_map {
                 Some(gate_map) if clamps[UP].is_none() && clamps[GATE].is_none() => {
                     let gate = &mut gate[..count * n_ff];
                     multiply(
                         projector,
                         chunk,
                         d,
-                        &mut [(gate_map, &mut *gate), (&block.up, &mut *up)],
+                        &mut [(gate_map, &mut *gate), (up_map, &mut *up)],
                     );
                     (gate, up)
                 }
                 Some(gate_map) => {
                     let gate = &mut gate[..count * n_ff];
                     clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
-                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    clamped(projector, chunk, d, up_map, clamps[UP], up);
                     (gate, up)
                 }
                 None => {
-                    clamped(projector, chunk, d, &block.up, clamps[UP], up);
+                    clamped(projector, chunk, d, up_map, clamps[UP], up);
                     (up, &ones)
                 }
             };
             // The activation, a few rows on each thread.
-            let gated = block.gate.is_some();
+            let gated = gate_map.is_some();
+            let clamp = self.swiglu_clamp.filter(|_| gated);
             let (activation, active_at) = (self.activation, super::SharedOut(active.as_mut_ptr()));
             projector.pool().ranges(count, 16, &|rows: Range<usize>| {
                 for index in rows {
@@ -554,7 +709,15 @@ impl Vit {
                     };
                     match activation {
                         Activation::Gelu => kernels.gelu_mul(row, by),
-                        Activation::Silu => kernels.silu_mul(row, by),
+                        Activation::Silu => match clamp {
+                            Some(limit) => {
+                                for (value, &by) in row.iter_mut().zip(by) {
+                                    let gate = value.min(limit);
+                                    *value = gate / (1.0 + (-gate).exp()) * by.clamp(-limit, limit);
+                                }
+                            }
+                            None => kernels.silu_mul(row, by),
+                        },
                         Activation::GeluQuick => {
                             for (value, by) in row.iter_mut().zip(by) {
                                 *value = *value / (1.0 + (-1.702 * *value).exp()) * by;
@@ -568,12 +731,81 @@ impl Vit {
                     }
                 }
             });
-            let out = match &block.gate {
+            let out = match gate_map {
                 Some(_) => &gate[..count * n_ff],
                 None => &up[..count * n_ff],
             };
-            clamped(projector, out, n_ff, &block.down, clamps[DOWN], chunk);
+            clamped(projector, out, n_ff, down_map, clamps[DOWN], chunk);
         }
+    }
+
+    /// The experts of a block on the normalized rows `h`, in place. Each
+    /// expert takes the rows that chose it together, so that its maps meet
+    /// many rows at once, and adds its weighted output to theirs.
+    fn experts(&self, projector: &Projector, experts: &Experts, h: &mut [f32]) {
+        let (d, count, n_ff) = (self.width, experts.count, experts.n_ff);
+        let n = h.len() / d;
+        let mut scores = vec![0.0f32; n * count];
+        multiply(projector, h, d, &mut [(&experts.router, &mut scores)]);
+        scores
+            .iter_mut()
+            .for_each(|score| *score = 1.0 / (1.0 + (-*score).exp()));
+        // The rows each expert takes, and the weight of its output in each.
+        let mut chosen: Vec<Vec<(usize, f32)>> = vec![Vec::new(); count];
+        let mut order: Vec<usize> = Vec::with_capacity(count);
+        for (row, scores) in scores.chunks(count).enumerate() {
+            let steer = |e: usize| scores[e] + experts.bias.as_ref().map_or(0.0, |bias| bias[e]);
+            order.clear();
+            order.extend(0..count);
+            order.sort_by(|&a, &b| steer(b).total_cmp(&steer(a)));
+            let picked = &order[..experts.used];
+            let total: f32 = picked.iter().map(|&e| scores[e]).sum();
+            for &e in picked {
+                chosen[e].push((row, scores[e] / total));
+            }
+        }
+        let kernels = projector.kernels();
+        let mut out = vec![0.0f32; n * d];
+        for (e, rows) in chosen.iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let m = rows.len();
+            let mut x = Vec::with_capacity(m * d);
+            for &(row, _) in rows {
+                x.extend_from_slice(&h[row * d..(row + 1) * d]);
+            }
+            let (gate_map, up_map) = (
+                experts.gate.part(e * n_ff, n_ff),
+                experts.up.part(e * n_ff, n_ff),
+            );
+            let mut gate = vec![0.0f32; m * n_ff];
+            let mut up = vec![0.0f32; m * n_ff];
+            multiply(
+                projector,
+                &x,
+                d,
+                &mut [(&gate_map, &mut gate), (&up_map, &mut up)],
+            );
+            for (gate, up) in gate.chunks_mut(n_ff).zip(up.chunks(n_ff)) {
+                kernels.silu_mul(gate, up);
+            }
+            drop(up);
+            let mut y = vec![0.0f32; m * d];
+            multiply(
+                projector,
+                &gate,
+                n_ff,
+                &mut [(&experts.down.part(e * d, d), &mut y)],
+            );
+            for (&(row, weight), y) in rows.iter().zip(y.chunks(d)) {
+                let out = &mut out[row * d..(row + 1) * d];
+                out.iter_mut()
+                    .zip(y)
+                    .for_each(|(out, &y)| *out += weight * y);
+            }
+        }
+        h.copy_from_slice(&out);
     }
 }
 
@@ -687,17 +919,20 @@ pub(crate) fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
     }
 }
 
-/// Turns each head of each row of `rows` by its row's angles: NEOX's
-/// layout, the first half of a head paired with the second.
-fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, parts: usize) {
-    let n = rope.len() / head_dim;
+/// Turns the dimensions `span` of each head of each row of `rows` by its
+/// row's angles, `span`'s width of them: NEOX's layout, the first half of
+/// each of the span's `parts` paired with its second.
+fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, span: Range<usize>, parts: usize) {
+    let turning = span.len();
+    let n = rope.len() / turning;
     let width = rows.len() / n;
-    let part = head_dim / parts;
+    let part = turning / parts;
     let half = part / 2;
-    for (row, angles) in rows.chunks_mut(width).zip(rope.chunks(head_dim)) {
+    for (row, angles) in rows.chunks_mut(width).zip(rope.chunks(turning)) {
         for head in row.chunks_mut(head_dim) {
             // Each part's first half pairs with its second, by the angles of
             // the part's pairs in turn.
+            let head = &mut head[span.clone()];
             for (piece, angles) in head.chunks_mut(part).zip(angles.chunks(part)) {
                 let (low, high) = piece.split_at_mut(half);
                 for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks(2)) {
@@ -839,6 +1074,27 @@ pub(crate) fn attend_biased(
     bias: Option<Bias<'_>>,
     out: &mut [f32],
 ) {
+    attend_after(projector, q, k, v, heads, windows, 0, scale, bias, out);
+}
+
+/// [`attend_biased`] for the queries of each window after its first `skip`
+/// rows alone, whose keys and values are there to be read. Voxtral
+/// Realtime's encoder reads the rows of a stretch of sound so, after those
+/// of the stretch before. The outputs of the rows skipped are left as they
+/// are, and their queries are not read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_after(
+    projector: &Projector,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: usize,
+    windows: &[Range<usize>],
+    skip: usize,
+    scale: f32,
+    bias: Option<Bias<'_>>,
+    out: &mut [f32],
+) {
     let n = windows.last().map_or(0, |window| window.end);
     let width = q.len() / n.max(1);
     let head_dim = width / heads;
@@ -889,7 +1145,8 @@ pub(crate) fn attend_biased(
     // Units: a head and up to `QUERIES` queries of one window.
     let mut units = Vec::new();
     for (index, window) in windows.iter().enumerate() {
-        for start in window.clone().step_by(QUERIES) {
+        let first = window.start + skip.min(window.len());
+        for start in (first..window.end).step_by(QUERIES) {
             let queries = start..(start + QUERIES).min(window.end);
             for head in 0..heads {
                 units.push((head, queries.clone(), index));
@@ -958,6 +1215,66 @@ pub(crate) fn attend_biased(
             target.copy_from_slice(&mixed[index * mixed_width..index * mixed_width + head_dim]);
         }
     });
+}
+
+/// The rows of queries [`attend_band`] reads at a time, with the keys
+/// their bands reach.
+const BAND_ROWS: usize = 128;
+
+/// Attention within a band, as MiMo-V2.5's windowed blocks attend: each of
+/// the `n` rows sees the rows no more than `radius` places before or after
+/// it. The rows go in stretches of [`BAND_ROWS`], each with the keys its
+/// band reaches, through [`attend_after`], whose queries past the stretch
+/// are left out of `out`. `first` adds each head's bias to the score of the
+/// first row, where a query's band reaches it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_band(
+    projector: &Projector,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    (heads, n): (usize, usize),
+    radius: usize,
+    scale: f32,
+    first: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let width = q.len() / n.max(1);
+    let mut part = Vec::new();
+    for start in (0..n).step_by(BAND_ROWS) {
+        let end = (start + BAND_ROWS).min(n);
+        let (from, to) = (start.saturating_sub(radius), (end + radius).min(n));
+        let len = to - from;
+        part.clear();
+        part.resize(len * width, 0.0);
+        let band = |head: usize, _: usize, row: usize, scores: &mut [f32]| {
+            let at = from + row;
+            for (key, score) in scores.iter_mut().enumerate() {
+                if (from + key).abs_diff(at) > radius {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+            if let Some(first) = first.filter(|_| from == 0 && at <= radius) {
+                scores[0] += first[head];
+            }
+        };
+        let rows = from * width..to * width;
+        let window = 0..len;
+        attend_after(
+            projector,
+            &q[rows.clone()],
+            &k[rows.clone()],
+            &v[rows],
+            heads,
+            std::slice::from_ref(&window),
+            start - from,
+            scale,
+            Some(&band),
+            &mut part,
+        );
+        out[start * width..end * width]
+            .copy_from_slice(&part[(start - from) * width..(end - from) * width]);
+    }
 }
 
 /// A matrix of the file whose stored shape is not the one the multiply

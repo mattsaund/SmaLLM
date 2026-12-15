@@ -76,8 +76,12 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         halves: _,
         rope_sections: _,
         rope_interleaved: _,
+        // Folded into the gains of the norms.
+        realtime_delay: _,
         // Rows of media, which are read on the CPU alone.
         deepstack: _,
+        spatial_rope: _,
+        visual_experts: _,
         deepstack_map: _,
         rope_attn_factor: _,
         long_context_after: _,
@@ -260,6 +264,8 @@ pub fn layer_lacks(
         taps: _,
         per_layer,
         output_scale,
+        // Rows of media, which read them, are read on the CPU alone.
+        visual: _,
     } = layer;
     let recurrent = !matches!(mixer, Mixer::Attention | Mixer::None) || beside.is_some();
     let attends = *mixer == Mixer::Attention;
@@ -395,6 +401,8 @@ fn experts_lack(
         router: _,
         depth,
         choice_bias: _,
+        // Rows of media are refused on a GPU for experts with it.
+        media_bias: _,
         by_token,
         gate: _,
         up: _,

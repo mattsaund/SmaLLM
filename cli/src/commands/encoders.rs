@@ -6,6 +6,9 @@
 //! else an mmproj file whose encoder makes rows as wide as the model reads,
 //! the one whose name is most like the model's first. Encoders run on the
 //! CPU, and so must the model that reads their rows.
+//!
+//! A text-to-speech model's file holds its synthesizer, which makes the
+//! sound of what the model writes. [`find_synth`] finds it the same way.
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +25,25 @@ use crate::models;
 /// shares the longest start with the model's comes first, and a file whose
 /// name shares nothing with it is taken only when it is the only one.
 pub fn find(path: &Path, model: &Model, kind: Kind) -> Option<PathBuf> {
+    find_by(path, &|file| fits(file, model, kind))
+}
+
+/// The file of the synthesizer of the model at `path`, found next to it as
+/// [`find`] finds encoders: one whose `clip.has_gen_audio_encoder` is set.
+/// Its kind and its fit are checked when it is opened.
+pub fn find_synth(path: &Path) -> Option<PathBuf> {
+    find_by(path, &|file| {
+        let file = Gguf::open(file);
+        file.is_ok_and(|file| file.get_bool("clip.has_gen_audio_encoder") == Some(true))
+    })
+}
+
+/// The file next to the model at `path` that `fits` takes: the one `smallm
+/// pull` saved, or else the mmproj file whose name is most like the
+/// model's.
+fn find_by(path: &Path, fits: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let own = models::encoders_beside(path);
-    if own.is_file() && fits(&own, model, kind) {
+    if own.is_file() && fits(&own) {
         return Some(own);
     }
     let folder = path.parent().filter(|dir| !dir.as_os_str().is_empty());
@@ -45,7 +65,7 @@ pub fn find(path: &Path, model: &Model, kind: Kind) -> Option<PathBuf> {
     let alone = found.len() == 1;
     found.retain(|file| alone || shared(file) > 0);
     found.sort_by_key(|file| std::cmp::Reverse(shared(file)));
-    found.into_iter().find(|file| fits(file, model, kind))
+    found.into_iter().find(|file| fits(file))
 }
 
 /// A file name for comparing: lowercase, without the extension, the word

@@ -163,6 +163,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(reason) = encoders::refused(&session).filter(|_| media) {
         return Err(reason);
     }
+    // A model that transcribes as it hears writes its sounds down alone.
+    if sound::realtime(&args, name, model, &mut session, verbose)? {
+        return Ok(());
+    }
     let images = image::attachments(&args, name, model, verbose)?;
     let sounds = sound::attachments(&args, name, model, session.n_ctx(), verbose)?;
     if !sounds.is_empty() {

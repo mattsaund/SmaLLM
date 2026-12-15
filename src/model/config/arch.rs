@@ -512,6 +512,13 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             };
             let shape = meta.delta_net(eps)?;
             delta_layers(config, meta, shape);
+            // Qwen3.5 places the rows of images by M-RoPE, whose sections
+            // take turns pair by pair, as Qwen3-VL's do. Text turns as it
+            // would without them.
+            if matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+                config.rope_sections = meta.rope_sections()?;
+                config.rope_interleaved = true;
+            }
         }
         // Qwen 4 Exp: these layers with sigmoids for gates, between
         // hyper-connections that normalize what halves read. The attention
@@ -707,14 +714,15 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 rotate_plainly(layer);
                 layer.rope_dims = layer.head_dim / 2;
             }
+            config.spatial_rope = Some(meta.f32("rope.freq_base_spatial").unwrap_or(10000.0));
         }
         // CogVLM has matrices of its own for image tokens, which text does
-        // not use.
+        // not use. The rope base is the file's: the first CogVLM's files
+        // have none and take 10000, CogVLM2's say 500000. llama.cpp uses
+        // 10000 for both.
         "cogvlm" => {
-            for layer in &mut config.layers {
-                rotate_plainly(layer);
-                layer.rope_base = 10000.0;
-            }
+            config.layers.iter_mut().for_each(rotate_plainly);
+            config.visual_experts = true;
         }
         // Chameleon never answers with image tokens, as llama.cpp runs it. Its
         // larger model normalizes what the halves of its blocks put out. Its
@@ -778,10 +786,20 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         }
         // Mistral 3 and its small models (Ministral 3). YaRN's magnitude on
         // rotated values is set as llama.cpp sets it, and queries are scaled
-        // up with the log of the position when the file says so.
+        // up with the log of the position when the file says so. Voxtral
+        // Realtime's text model lags its sound by a delay, and looks back
+        // over 8192 places, as its config says and its file does not.
         "mistral3" => {
             config.rope = Rope::Pairs;
             weigh_experts(config, Gating::Softmax, true);
+            if let Some(delay) = meta.usize("realtime_delay_tokens") {
+                config.realtime_delay = Some(delay);
+                let window = meta.usize("attention.sliding_window").unwrap_or(8192);
+                config
+                    .layers
+                    .iter_mut()
+                    .for_each(|layer| layer.window = window);
+            }
             let log_mul = meta.f32("rope.scaling.yarn_log_multiplier").unwrap_or(0.0);
             if let Some(yarn) = &mut config.yarn {
                 yarn.attn_factor = meta.yarn_magnitude(1.0 / rope_scale, 1.0, log_mul);
@@ -2113,13 +2131,23 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         // Hy 4 Flash: some layers look back over a window, with bases and
         // heads of their own, and the others choose blocks of positions.
         // Norms are around both halves, and experts work in a smaller space.
+        // A file of the model that reads images has M-RoPE's sections, which
+        // take turns pair by pair, as Qwen3-VL's do. One for text alone has
+        // none.
         "hy_v4_flash" => {
             config.rope = Rope::Pairs;
+            config.rope_sections = meta.rope_sections()?;
+            config.rope_interleaved = config.rope_sections.is_some();
             use_latent_attention(config, meta)?;
             sigmoid_by_default(config, meta);
             clamp_experts(config, meta, false)?;
             config.hyper = Some(independent_streams(meta)?);
             config.read_engram(meta, true)?;
+            // Its code hashes an image's places as the image's placeholder
+            // token in the n-grams after it.
+            if let Some(engram) = &mut config.engram {
+                engram.media_token = meta.token_named("<｜hy_image▁pad:opensource｜>");
+            }
             for (layer, local) in settings.windows(config, 0) {
                 if local && window == 0 {
                     return Err(Error::format("missing attention window"));

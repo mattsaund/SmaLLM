@@ -20,6 +20,21 @@ struct RopeKind {
     table: Vec<f32>,
 }
 
+/// The turns of the second half of each head by the place in an image, in
+/// a model that has them (SenseNova U1). Its first quarter turns by the line
+/// and its second by the column, as rotations of halves of their own with
+/// the same angles.
+struct Spatial {
+    /// Angle per step of each pair of a quarter of a head.
+    freqs: Vec<f64>,
+    /// `(cos, sin)` of every pair of both quarters, for each token of the
+    /// batch: the line's, then the column's.
+    table: Vec<f32>,
+    /// Whether a token of the batch has a place in an image. Text does not
+    /// turn, so a batch of text alone skips the turns.
+    active: bool,
+}
+
 /// The rotary position tables for the batch being evaluated. Layers with
 /// the same rotary settings share one table.
 #[derive(Default)]
@@ -27,6 +42,7 @@ pub(super) struct RopeTables {
     kinds: Vec<RopeKind>,
     /// The table each layer reads. Unused for layers without attention.
     of_layer: Vec<usize>,
+    spatial: Option<Spatial>,
 }
 
 impl RopeTables {
@@ -90,13 +106,38 @@ impl RopeTables {
             };
             of_layer.push(index);
         }
-        RopeTables { kinds, of_layer }
+        let spatial = config.spatial_rope.map(|base| {
+            let head_dim = config
+                .layers
+                .iter()
+                .find(|layer| layer.mixer == Mixer::Attention)
+                .map_or(0, |layer| layer.head_dim);
+            let quarter = head_dim / 4;
+            let base = f64::from(base);
+            let freqs = (0..quarter / 2)
+                .map(|i| base.powf(-2.0 * i as f64 / quarter as f64))
+                .collect();
+            Spatial {
+                freqs,
+                table: Vec::new(),
+                active: false,
+            }
+        });
+        RopeTables {
+            kinds,
+            of_layer,
+            spatial,
+        }
     }
 
     /// Empties the tables, for a new batch.
     pub(super) fn clear(&mut self) {
         for kind in &mut self.kinds {
             kind.table.clear();
+        }
+        if let Some(spatial) = &mut self.spatial {
+            spatial.table.clear();
+            spatial.active = false;
         }
     }
 
@@ -115,6 +156,11 @@ impl RopeTables {
                 }
             }
         }
+        // Text is at line and column zero, which turn nothing.
+        if let Some(spatial) = &mut self.spatial {
+            let pairs = 2 * spatial.freqs.len() * count;
+            spatial.table.extend((0..pairs).flat_map(|_| [1.0, 0.0]));
+        }
     }
 
     /// Adds tokens with positions of four numbers each (M-RoPE) to the batch:
@@ -132,6 +178,28 @@ impl RopeTables {
                 }
             }
         }
+        if let Some(spatial) = &mut self.spatial {
+            spatial.active = true;
+            for position in positions {
+                for axis in [1, 2] {
+                    for frequency in &spatial.freqs {
+                        let (sin, cos) = (position[axis] as f64 * frequency).sin_cos();
+                        spatial.table.push(cos as f32);
+                        spatial.table.push(sin as f32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `(cos, sin)` pairs that turn the second half of each head of
+    /// token `index` of the batch by its line and column: the line's, then
+    /// the column's. None in a model without such turns, or a batch of text
+    /// alone.
+    pub(super) fn spatial(&self, index: usize) -> Option<&[f32]> {
+        let spatial = self.spatial.as_ref().filter(|spatial| spatial.active)?;
+        let width = 4 * spatial.freqs.len();
+        Some(&spatial.table[index * width..(index + 1) * width])
     }
 
     /// Which of [`back`](Self::back)'s tables is layer `layer`'s.
@@ -181,6 +249,20 @@ impl RopeTables {
         angles
             .flat_map(|angle| {
                 let (sin, cos) = angle.sin_cos();
+                [cos as f32 * kind.scale, sin as f32 * kind.scale]
+            })
+            .collect()
+    }
+
+    /// The `(cos, sin)` pairs of `layer` for a position of four numbers
+    /// (M-RoPE), each pair turned by the number of its section.
+    pub(super) fn at_axes(&self, layer: usize, axes: [u32; 4]) -> Vec<f32> {
+        let kind = &self.kinds[self.of_layer[layer]];
+        let pairs = kind.freqs.iter().enumerate();
+        pairs
+            .flat_map(|(pair, freq)| {
+                let axis = kind.axes.get(pair).map_or(0, |&axis| axis as usize);
+                let (sin, cos) = (f64::from(axes[axis]) * freq).sin_cos();
                 [cos as f32 * kind.scale, sin as f32 * kind.scale]
             })
             .collect()
@@ -249,9 +331,11 @@ fn frequencies(layer: &LayerSpec, factors: Option<&[f32]>, yarn: Option<&Yarn>) 
 /// Which of the four numbers of a position (M-RoPE) pair `pair` of a head
 /// rotates by: the time, the line, the column or the fourth, as ggml assigns
 /// them. The sections of pairs repeat along a head that is wider than all
-/// four. In Qwen3-VL's way they take turns, the first three in a cycle of
-/// three pairs for as long as each lasts, and what is left goes to the
-/// fourth.
+/// four. In Qwen3-VL's way they take turns, the line's and the column's in a
+/// cycle of three pairs for as long as each lasts, and the time has the
+/// rest, as Qwen's code (`apply_interleaved_mrope`) and Hy 4 Flash's turn
+/// them. ggml gives two of the rest to the fourth number, which llama.cpp
+/// holds at zero, so they do not turn there.
 fn axis_of(pair: usize, sections: [usize; 4], interleaved: bool) -> u8 {
     let [time, line, column, _] = sections;
     let sector = pair % sections.iter().sum::<usize>().max(1);
@@ -259,8 +343,7 @@ fn axis_of(pair: usize, sections: [usize; 4], interleaved: bool) -> u8 {
         match sector % 3 {
             1 if sector < 3 * line => 1,
             2 if sector < 3 * column => 2,
-            0 if sector < 3 * time => 0,
-            _ => 3,
+            _ => 0,
         }
     } else if sector < time {
         0
@@ -335,11 +418,12 @@ mod tests {
         assert_eq!(qwen2[..16], [0; 16]);
         assert_eq!(qwen2[16..40], [1; 24]);
         assert_eq!(qwen2[40..], [2; 24]);
-        // Qwen3-VL's take turns, and two pairs near the end are left to the
-        // fourth axis, which text and images hold at zero.
+        // Qwen3-VL's take turns, and the pairs near the end that ggml
+        // leaves to the fourth axis turn by the time, as Qwen's code turns
+        // them.
         let qwen3 = axes([24, 20, 20, 0], true, 64);
         assert_eq!(qwen3[..6], [0, 1, 2, 0, 1, 2]);
-        assert_eq!(qwen3[57..], [0, 1, 2, 0, 3, 3, 0]);
+        assert_eq!(qwen3[57..], [0, 1, 2, 0, 0, 0, 0]);
         // A fourth section of its own, which repeats along a wider head.
         assert_eq!(axes([1, 1, 1, 1], false, 8), [0, 1, 2, 3, 0, 1, 2, 3]);
     }

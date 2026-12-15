@@ -280,7 +280,8 @@ impl Pixtral {
 /// as ggml's `build_rope_2d` computes them in single precision. Pixtral's
 /// first half turns by the patch's line and the second by its column, at the
 /// frequencies between the first half's. Kimi-VL's (`kimi`) first half
-/// turns by the column and the second by the line, at the same frequencies.
+/// turns by the column and the second by the line, at the same frequencies,
+/// and Step3-VL's as well.
 pub(crate) fn two_axis_angles(
     across: usize,
     down: usize,

@@ -1,198 +1,147 @@
---- a/tools/mtmd/models/llava.cpp
-+++ b/tools/mtmd/models/llava.cpp
-@@ -15,7 +15,8 @@
-         int il_last = hparams.n_layer - 1;
-         int deepest_feature_layer = -1;
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -865,7 +865,7 @@
+             if (is_val<value_array>(object)) {
+                 arr_size = static_cast<int64_t>(object->as_array().size());
+             } else if (is_val<value_string>(object)) {
+-                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.length());
++                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.characters().size());
+             }
+             auto s = cast_stmt<slice_expression>(this->property);
+             value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
+@@ -952,7 +952,8 @@
+                 }
+             } else { // value_string
+                 const auto * str = cast_val<value_string>(object);
+-                const auto len = str->val_str.length();
++                const auto chars = str->val_str.characters();
++                const auto len = chars.size();
+                 if (index < 0) {
+                     // Avoid negating INT64_MIN.
+                     const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
+@@ -961,10 +962,7 @@
+                         : -1;
+                 }
+                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
+-                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
+-                    if (byte) {
+-                        val = mk_val<value_string>(std::string(1, *byte));
+-                    }
++                    val = mk_val<value_string>(chars[static_cast<size_t>(index)]);
+                 }
+             }
  
--        if (proj_type == PROJECTOR_TYPE_MINICPMV || proj_type == PROJECTOR_TYPE_GLM_EDGE) {
-+        // the converter already left CLIP's last layer out of the LLaVA files with a class row
-+        if (proj_type == PROJECTOR_TYPE_MINICPMV || proj_type == PROJECTOR_TYPE_GLM_EDGE || model.class_embedding) {
-             il_last += 1;
-         }
+--- a/common/jinja/string.cpp
++++ b/common/jinja/string.cpp
+@@ -70,6 +70,18 @@
+     return {};
+ }
  
-@@ -33,7 +34,8 @@
- 
-     // concat class_embeddings and patch_embeddings
-     if (model.class_embedding) {
--        inp = ggml_concat(ctx0, inp, model.class_embedding, 1);
-+        // the class row first, at position 0, as CLIP was trained
-+        inp = ggml_concat(ctx0, model.class_embedding, inp, 1);
-     }
- 
-     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
---- a/tools/mtmd/models/llama4.cpp
-+++ b/tools/mtmd/models/llama4.cpp
-@@ -68,7 +68,8 @@
-             n_patches_x / scale_factor,
-             n_patches_y / scale_factor,
-             bsz);
--        //cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
-+        // the last turn of Llama 4's pixel shuffle: squares line by line
-+        cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
-         // flatten to 2D
-         cur = ggml_cont_2d(ctx0, cur,
-             n_embd * scale_factor * scale_factor,
---- a/tools/mtmd/mtmd-image.h
-+++ b/tools/mtmd/mtmd-image.h
-@@ -232,6 +232,16 @@
-     }
- };
- 
-+// MiniCPM-V 2.5 to 4.5 (resampler): the processor's slicing, aligned to a patch
-+struct mtmd_image_preprocessor_minicpmv_resampler : mtmd_image_preprocessor_minicpmv {
-+    using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
-+
-+protected:
-+    int get_slice_align() const override {
-+        return hparams.patch_size;
++std::vector<std::string> string::characters() const {
++    std::vector<std::string> out;
++    for (const char c : str()) {
++        if (out.empty() || (static_cast<unsigned char>(c) & 0xC0) != 0x80) {
++            out.emplace_back(1, c);
++        } else {
++            out.back() += c;
++        }
 +    }
-+};
++    return out;
++}
 +
- // MiniCPM-OCR 1.0: find_best_resize aligns to patch_size * n_merge (28 in 4x).
- struct mtmd_image_preprocessor_minicpm_ocr_1_0 : mtmd_image_preprocessor_minicpmv {
-     using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
---- a/tools/mtmd/mtmd-model.cpp
-+++ b/tools/mtmd/mtmd-model.cpp
-@@ -323,6 +323,8 @@
-                         if (hparams.minicpmv_version == 0) {
-                             hparams.minicpmv_version = 2; // default to 2 if not set
-                         }
-+                        // the processor stretches the image of the slices to its size
-+                        hparams.image_pad_rf = PAD_NONE;
-                     } break;
-                 case PROJECTOR_TYPE_MINICPMV4_6:
-                 case PROJECTOR_TYPE_MINICPMV4_7:
-@@ -331,6 +333,8 @@
-                         // MiniCPM-V 4.6/4.7 unified merger projector
-                         // ViT merger 2x2 + final merger 2x2 = 4x spatial merge per dimension
-                         hparams.n_merge = 4;
-+                        // the processors stretch the image of the slices to its size
-+                        hparams.image_pad_rf = PAD_NONE;
-                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
-                         GGML_ASSERT(hparams.n_merge == 2 || hparams.n_merge == 4);
- 
-@@ -1254,9 +1258,11 @@
-                 case PROJECTOR_TYPE_HUNYUANVL:
-                     {
-                         hparams.n_merge = 2;
--                        hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
-+                        // Tencent's processor resizes with Pillow's default, bicubic,
-+                        // though its settings name Lanczos, and its GELUs are exact
-+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
-                         hparams.image_resize_pad = PAD_NONE;
--                        hparams.ffn_op = FFN_GELU;
-+                        hparams.ffn_op = FFN_GELU_ERF;
-                         hparams.set_limit_image_tokens(256, 16384);
-                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
---- a/tools/mtmd/mtmd.cpp
-+++ b/tools/mtmd/mtmd.cpp
-@@ -1096,7 +1096,9 @@
-                     } else if (minicpmv_version != 0) {
-                         throw std::runtime_error(mtmd_format("unsupported minicpmv version: %d\n", minicpmv_version));
-                     }
--                    image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(models.v.get());
-+                    // the processor's slicing and the image's number, from 2.6 on
-+                    has_prompt_img_id = minicpmv_version != 2;
-+                    image_preproc = std::make_unique<mtmd_image_preprocessor_minicpmv_resampler>(models.v.get());
-                 } break;
-             case PROJECTOR_TYPE_MINICPMV4_6:
-             case PROJECTOR_TYPE_MINICPMV4_7:
-@@ -1386,7 +1388,8 @@
-             case PROJECTOR_TYPE_DEEPSEEKOCR:
-             case PROJECTOR_TYPE_DEEPSEEKOCR2:
-                 {
--                    img_end = "\n"; // prevent empty batch on llama-server
-+                    // DeepSeek's code puts no text after the image
-+                    img_end = "";
-                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
-                     ov_img_first = false;
-                 } break;
---- a/tools/mtmd/models/deepseekocr.cpp
-+++ b/tools/mtmd/models/deepseekocr.cpp
-@@ -139,8 +139,9 @@
-     if (str_size != tgt_size) {
-         ggml_tensor * old_pos_embed = nullptr;
-         old_pos_embed               = ggml_cont(ctx0, ggml_permute(ctx0, model.pos_embed, 2, 0, 1, 3));
-+        // smoothed as it shrinks, as DeepSeek's F.interpolate(antialias=True)
-         ggml_tensor * new_pos_embed =
--            ggml_interpolate(ctx0, old_pos_embed, tgt_size, tgt_size, n_embd, 1, GGML_SCALE_MODE_BICUBIC);
-+            ggml_interpolate(ctx0, old_pos_embed, tgt_size, tgt_size, n_embd, 1, GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ANTIALIAS);
-         new_pos_embed = ggml_cont(ctx0, ggml_permute(ctx0, new_pos_embed, 1, 2, 0, 3));
-         cur           = ggml_add(ctx0, inpL, new_pos_embed);
-     } else {
-@@ -236,8 +237,9 @@
-         cur = build_norm(inpFF, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, sam_eps, il);
- 
-         // ffn
-+        // SAM's GELU is exact (nn.GELU)
-         cur = build_ffn(cur, layer.ff_up_w, layer.ff_up_b, nullptr, nullptr, layer.ff_down_w, layer.ff_down_b,
--                        hparams.ffn_op, il);
-+                        FFN_GELU_ERF, il);
- 
-         // residual 2
-         cur = ggml_add(ctx0, cur, inpFF);
-@@ -328,14 +330,18 @@
-             ggml_tensor * old_pos_embd;
-             ggml_tensor * cls_tok;
- 
--            old_pos_embd = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], src_size * src_size,
--                                        ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]), 0);
--            cls_tok      = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], 1,
--                                        ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]), src_size * src_size);
--            new_pos_embd = ggml_interpolate(ctx0, old_pos_embd, tgt_size, tgt_size, new_pos_embd->ne[0], 1,
--                                            GGML_SCALE_MODE_BICUBIC);
-+            // the class row's position is the first row and the patches' follow it, a square
-+            // resized along its own sides and smoothed as it shrinks, as DeepSeek's get_abs_pos does
-+            const size_t row = ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]);
-+            old_pos_embd = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], src_size * src_size, row, row);
-+            cls_tok      = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], 1, row, 0);
-+            old_pos_embd = ggml_reshape_3d(ctx0, ggml_cont(ctx0, old_pos_embd), n_embd, src_size, src_size);
-+            old_pos_embd = ggml_cont(ctx0, ggml_permute(ctx0, old_pos_embd, 2, 0, 1, 3));
-+            new_pos_embd = ggml_interpolate(ctx0, old_pos_embd, tgt_size, tgt_size, n_embd, 1,
-+                                            GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ANTIALIAS);
-+            new_pos_embd = ggml_cont(ctx0, ggml_permute(ctx0, new_pos_embd, 1, 2, 0, 3));
-             new_pos_embd = ggml_reshape_3d(ctx0, new_pos_embd, n_embd, tgt_size * tgt_size, 1);
--            new_pos_embd = ggml_concat(ctx0, new_pos_embd, cls_tok, 1);
-+            new_pos_embd = ggml_concat(ctx0, cls_tok, new_pos_embd, 1);
-             n_pos        = tgt_size * tgt_size + 1;
-         }
- 
---- a/tools/mtmd/mtmd-image.cpp
-+++ b/tools/mtmd/mtmd-image.cpp
-@@ -68,8 +68,17 @@
- 
-             int new_width, new_height;
-             if (padding == PAD_NEAREST) {
--                new_width  = std::min(static_cast<int>(std::round(src.get_size().width * scale)), target_resolution.width);
--                new_height = std::min(static_cast<int>(std::round(src.get_size().height * scale)), target_resolution.height);
-+                // as Pillow's ImageOps.pad: the side that does not fill its target keeps the
-+                // shape, rounded half to even in double precision, as Python rounds
-+                const double w = src.get_size().width, h = src.get_size().height;
-+                const double tw = target_resolution.width, th = target_resolution.height;
-+                new_width  = target_resolution.width;
-+                new_height = target_resolution.height;
-+                if (w / h > tw / th) {
-+                    new_height = std::max(1, static_cast<int>(std::nearbyint(h / w * tw)));
-+                } else if (w / h < tw / th) {
-+                    new_width  = std::max(1, static_cast<int>(std::nearbyint(w / h * th)));
-+                }
-             } else {
-                 new_width  = std::min(static_cast<int>(std::ceil(src.get_size().width * scale)), target_resolution.width);
-                 new_height = std::min(static_cast<int>(std::ceil(src.get_size().height * scale)), target_resolution.height);
-@@ -82,8 +91,8 @@
- 
-             int offset_x, offset_y;
-             if (padding == PAD_NEAREST) {
--                offset_x = static_cast<int>(std::round((target_resolution.width  - new_width)  / 2.0f));
--                offset_y = static_cast<int>(std::round((target_resolution.height - new_height) / 2.0f));
-+                offset_x = static_cast<int>(std::nearbyint((target_resolution.width  - new_width)  * 0.5));
-+                offset_y = static_cast<int>(std::nearbyint((target_resolution.height - new_height) * 0.5));
-             } else {
-                 offset_x = (target_resolution.width  - new_width)  / 2;
-                 offset_y = (target_resolution.height - new_height) / 2;
+ bool string::equals(const string & other) const {
+     size_t part = 0, offset = 0;
+     for (const auto & left : parts) {
+--- a/common/jinja/string.h
++++ b/common/jinja/string.h
+@@ -42,6 +42,8 @@
+     bool empty() const;
+     bool equals(const string & other) const;
+     std::optional<char> byte_at(size_t index) const;
++    // the characters, as Python counts them: a lead byte and the continuation bytes after it
++    std::vector<std::string> characters() const;
+     void hash_update(hasher & hash) const noexcept;
+     bool all_parts_are_input() const;
+     bool is_uppercase() const;
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -805,7 +805,7 @@
+         {"length", [](const func_args & args) -> value {
+             args.ensure_vals<value_string>();
+             jinja::string str = args.get_pos(0)->as_string();
+-            return mk_val<value_int>(str.length());
++            return mk_val<value_int>(str.characters().size());
+         }},
+         {"startswith", [](const func_args & args) -> value {
+             args.ensure_vals<value_string, value_string>();
+@@ -954,7 +954,7 @@
+             }
+             std::string str = val_input->as_string().str();
+             try {
+-                return mk_val<value_int>(std::stoi(str, nullptr, base));
++                return mk_val<value_int>(std::stoll(str, nullptr, base));
+             } catch (...) {
+                 return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+             }
+@@ -1016,7 +1016,10 @@
+                 throw raised_exception("slice step cannot be zero");
+             }
+             auto input = args.get_pos(0);
+-            auto sliced = slice(input->as_string().str(), start, stop, step);
++            std::string sliced;
++            for (const auto & c : slice(input->as_string().characters(), start, stop, step)) {
++                sliced += c;
++            }
+             auto res = mk_val<value_string>(sliced);
+             res->val_str.mark_input_based_on(input->as_string());
+             return res;
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
+@@ -4652,7 +4652,7 @@
+         int                   s0,
+         int                   p0,
+         int                   d0) {
+-    struct ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, 0, p0, 0, d0, 0, false, a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N, OL, IC * K]
++    struct ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, 0, p0, 0, d0, 0, false, a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N, OL, IC * K]
+ 
+     struct ggml_tensor * result =
+         ggml_mul_mat(ctx,
+@@ -4687,7 +4687,7 @@
+         int                   d0) {
+     struct ggml_tensor * new_b = ggml_reshape_4d(ctx, b, b->ne[0], 1, b->ne[1], b->ne[2]);
+ 
+-    struct ggml_tensor * im2col = ggml_im2col(ctx, a, new_b, s0, 0, p0, 0, d0, 0, false, a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16);
++    struct ggml_tensor * im2col = ggml_im2col(ctx, a, new_b, s0, 0, p0, 0, d0, 0, false, a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16);
+ 
+     struct ggml_tensor * result = ggml_mul_mat(ctx, im2col, a);
+ 
+@@ -4793,7 +4793,7 @@
+         int                   p1,
+         int                   d0,
+         int                   d1) {
+-    struct ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, true, a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N, OH, OW, IC * KH * KW]
++    struct ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, true, a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N, OH, OW, IC * KH * KW]
+ 
+     struct ggml_tensor * result =
+         ggml_mul_mat(ctx,
+@@ -4875,7 +4875,7 @@
+         int                   d1, // dilation height
+         int                   d2  // dilation depth
+         ) {
+-    struct ggml_tensor * im2col = ggml_im2col_3d(ctx, a, b, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N*OD, OH, OW, IC * KD * KH * KW]
++    struct ggml_tensor * im2col = ggml_im2col_3d(ctx, a, b, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N*OD, OH, OW, IC * KD * KH * KW]
+ 
+     int64_t OC = a->ne[3] / IC;
+     int64_t N = b->ne[3] / IC;
+@@ -4925,7 +4925,7 @@
+     struct ggml_tensor * new_a = ggml_reshape_4d(ctx, a, a->ne[0], a->ne[1], 1, a->ne[2] * a->ne[3]);
+     struct ggml_tensor * im2col = ggml_im2col(ctx, new_a,
+                                         ggml_reshape_4d(ctx, b, b->ne[0], b->ne[1], 1, b->ne[2] * b->ne[3]),
+-                                        s0, s1, p0, p1, d0, d1, true, a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N * IC, OH, OW, KH * KW]
++                                        s0, s1, p0, p1, d0, d1, true, a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16); // [N * IC, OH, OW, KH * KW]
+     struct ggml_tensor * new_b = ggml_reshape_4d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1], b->ne[2], b->ne[3]); // [N * IC, OH, OW, KH * KW] => [N, IC, OH * OW, KH * KW]
+ 
+     new_a = ggml_reshape_4d(ctx, new_a, (new_a->ne[0] * new_a->ne[1]), new_a->ne[2],  new_a->ne[3], 1);                       // [OC，1, KH, KW] => [1, OC, 1, KH * KW]
 @@ -5195,8 +5195,8 @@
          int64_t               ne3,
          uint32_t              mode) {
@@ -272,6 +221,133 @@
      } else if (mode == GGML_SCALE_MODE_BILINEAR) {
          for (int64_t i3 = 0; i3 < ne3; i3++) {
              const int64_t i03 = i3 / sf3;
+--- a/ggml/src/ggml-cpu/vec.h
++++ b/ggml/src/ggml-cpu/vec.h
+@@ -43,7 +43,7 @@
+ }
+ #endif
+ 
+-#define GGML_GELU_FP16
++// #define GGML_GELU_FP16  // off for float comparisons with SmaLLM
+ 
+ #define GGML_SOFT_MAX_UNROLL 4
+ #define GGML_VEC_DOT_UNROLL  2
+--- a/src/models/hy-v4-flash.cpp
++++ b/src/models/hy-v4-flash.cpp
+@@ -1,5 +1,7 @@
+ #include "models.h"
+ 
++#include <cstdlib>
++
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-dsa.h"
+ #include "llama-kv-cache-dsa-iswa.h"
+@@ -374,7 +376,18 @@
+         const bool dead = c == HY_V4_FLASH_ENGRAM_DEAD;
+         toks[0] = dead ? pad : c;
+         for (int64_t s = 1; s < n_gram; ++s) {
+-            c = ubatch.pos[i] - s < 0 ? HY_V4_FLASH_ENGRAM_DEAD : cid(prev[i*n_prev + (n_prev - s)]);
++            llama_token t = prev[i*n_prev + (n_prev - s)];
++            // standard: the reference hashes an image's places as its placeholder token
++            // (<|hy_image_pad|>, 120120 in Hy4 flash) in the n-grams after it, and the
++            // history has no token there. REF_HY4_IMAGE_TOKEN gives the id.
++            static const int64_t image_token = [] {
++                const char * v = getenv("REF_HY4_IMAGE_TOKEN");
++                return v ? (int64_t) atoll(v) : (int64_t) -1;
++            }();
++            if (t == LLAMA_TOKEN_NULL && image_token >= 0) {
++                t = (llama_token) image_token;
++            }
++            c = ubatch.pos[i] - s < 0 ? HY_V4_FLASH_ENGRAM_DEAD : cid(t);
+             toks[s] = c == HY_V4_FLASH_ENGRAM_DEAD ? pad : c;
+         }
+ 
+--- a/tools/mtmd/models/cogvlm.cpp
++++ b/tools/mtmd/models/cogvlm.cpp
+@@ -8,7 +8,8 @@
+ 
+     // build input and concatenate class embedding
+     ggml_tensor * inp = build_inp();
+-    inp = ggml_concat(ctx0, inp, model.class_embedding, 1);
++    // as the model's PatchEmbedding: the class row first, then the patches
++    inp = ggml_concat(ctx0, model.class_embedding, inp, 1);
+ 
+     inp = ggml_add(ctx0, inp, model.position_embeddings);
+     cb(inp, "inp_pos", -1);
+@@ -61,10 +62,10 @@
+ 
+     }
+ 
+-    // remove CLS token (like build_llama4 does)
++    // remove the class row, the first
+     ggml_tensor * cur = ggml_view_2d(ctx0, inpL,
+         n_embd, n_patches,
+-        ggml_row_size(inpL->type, n_embd), 0);
++        ggml_row_size(inpL->type, n_embd), ggml_row_size(inpL->type, n_embd));
+ 
+     // Multiply with mm_model_proj
+     cur = build_mm(model.mm_model_proj, cur);
+@@ -72,8 +73,8 @@
+     // Apply layernorm, weight, bias
+     cur = build_norm(cur, model.mm_post_fc_norm_w, model.mm_post_fc_norm_b, NORM_TYPE_NORMAL, 1e-5, -1);
+ 
+-    // Apply GELU
+-    cur = ggml_gelu_inplace(ctx0, cur);
++    // Apply GELU, the model's nn.GELU() (exact)
++    cur = ggml_gelu_erf(ctx0, cur);
+ 
+     // Branch 1: multiply with mm_h_to_4h_w
+     ggml_tensor * h_to_4h = build_mm(model.mm_h_to_4h_w, cur);
+--- a/tools/mtmd/models/deepseekocr.cpp
++++ b/tools/mtmd/models/deepseekocr.cpp
+@@ -139,8 +139,9 @@
+     if (str_size != tgt_size) {
+         ggml_tensor * old_pos_embed = nullptr;
+         old_pos_embed               = ggml_cont(ctx0, ggml_permute(ctx0, model.pos_embed, 2, 0, 1, 3));
++        // smoothed as it shrinks, as DeepSeek's F.interpolate(antialias=True)
+         ggml_tensor * new_pos_embed =
+-            ggml_interpolate(ctx0, old_pos_embed, tgt_size, tgt_size, n_embd, 1, GGML_SCALE_MODE_BICUBIC);
++            ggml_interpolate(ctx0, old_pos_embed, tgt_size, tgt_size, n_embd, 1, GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ANTIALIAS);
+         new_pos_embed = ggml_cont(ctx0, ggml_permute(ctx0, new_pos_embed, 1, 2, 0, 3));
+         cur           = ggml_add(ctx0, inpL, new_pos_embed);
+     } else {
+@@ -236,8 +237,9 @@
+         cur = build_norm(inpFF, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, sam_eps, il);
+ 
+         // ffn
++        // SAM's GELU is exact (nn.GELU)
+         cur = build_ffn(cur, layer.ff_up_w, layer.ff_up_b, nullptr, nullptr, layer.ff_down_w, layer.ff_down_b,
+-                        hparams.ffn_op, il);
++                        FFN_GELU_ERF, il);
+ 
+         // residual 2
+         cur = ggml_add(ctx0, cur, inpFF);
+@@ -328,14 +330,18 @@
+             ggml_tensor * old_pos_embd;
+             ggml_tensor * cls_tok;
+ 
+-            old_pos_embd = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], src_size * src_size,
+-                                        ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]), 0);
+-            cls_tok      = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], 1,
+-                                        ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]), src_size * src_size);
+-            new_pos_embd = ggml_interpolate(ctx0, old_pos_embd, tgt_size, tgt_size, new_pos_embd->ne[0], 1,
+-                                            GGML_SCALE_MODE_BICUBIC);
++            // the class row's position is the first row and the patches' follow it, a square
++            // resized along its own sides and smoothed as it shrinks, as DeepSeek's get_abs_pos does
++            const size_t row = ggml_row_size(new_pos_embd->type, new_pos_embd->ne[0]);
++            old_pos_embd = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], src_size * src_size, row, row);
++            cls_tok      = ggml_view_2d(ctx0, new_pos_embd, new_pos_embd->ne[0], 1, row, 0);
++            old_pos_embd = ggml_reshape_3d(ctx0, ggml_cont(ctx0, old_pos_embd), n_embd, src_size, src_size);
++            old_pos_embd = ggml_cont(ctx0, ggml_permute(ctx0, old_pos_embd, 2, 0, 1, 3));
++            new_pos_embd = ggml_interpolate(ctx0, old_pos_embd, tgt_size, tgt_size, n_embd, 1,
++                                            GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ANTIALIAS);
++            new_pos_embd = ggml_cont(ctx0, ggml_permute(ctx0, new_pos_embd, 1, 2, 0, 3));
+             new_pos_embd = ggml_reshape_3d(ctx0, new_pos_embd, n_embd, tgt_size * tgt_size, 1);
+-            new_pos_embd = ggml_concat(ctx0, new_pos_embd, cls_tok, 1);
++            new_pos_embd = ggml_concat(ctx0, cls_tok, new_pos_embd, 1);
+             n_pos        = tgt_size * tgt_size + 1;
+         }
+ 
 --- a/tools/mtmd/models/hunyuanvl.cpp
 +++ b/tools/mtmd/models/hunyuanvl.cpp
 @@ -27,7 +27,7 @@
@@ -283,3 +359,628 @@
      cur = ggml_conv_2d(ctx0, model.mm_1_w, cur, 1, 1, 0, 0, 1, 1);
      if (model.mm_1_b) {
          cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_1_b, 1, 1, model.mm_1_b->ne[0]));
+--- a/tools/mtmd/models/llama4.cpp
++++ b/tools/mtmd/models/llama4.cpp
+@@ -68,7 +68,8 @@
+             n_patches_x / scale_factor,
+             n_patches_y / scale_factor,
+             bsz);
+-        //cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
++        // the last turn of Llama 4's pixel shuffle: squares line by line
++        cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
+         // flatten to 2D
+         cur = ggml_cont_2d(ctx0, cur,
+             n_embd * scale_factor * scale_factor,
+--- a/tools/mtmd/models/llava.cpp
++++ b/tools/mtmd/models/llava.cpp
+@@ -15,7 +15,8 @@
+         int il_last = hparams.n_layer - 1;
+         int deepest_feature_layer = -1;
+ 
+-        if (proj_type == PROJECTOR_TYPE_MINICPMV || proj_type == PROJECTOR_TYPE_GLM_EDGE) {
++        // the converter already left CLIP's last layer out of the LLaVA files with a class row
++        if (proj_type == PROJECTOR_TYPE_MINICPMV || proj_type == PROJECTOR_TYPE_GLM_EDGE || model.class_embedding) {
+             il_last += 1;
+         }
+ 
+@@ -33,7 +34,8 @@
+ 
+     // concat class_embeddings and patch_embeddings
+     if (model.class_embedding) {
+-        inp = ggml_concat(ctx0, inp, model.class_embedding, 1);
++        // the class row first, at position 0, as CLIP was trained
++        inp = ggml_concat(ctx0, model.class_embedding, inp, 1);
+     }
+ 
+     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
+--- a/tools/mtmd/models/mimo-audio.cpp
++++ b/tools/mtmd/models/mimo-audio.cpp
+@@ -60,6 +60,10 @@
+     // downsample: strided conv (no bias) + gelu + layernorm
+     {
+         ggml_tensor * ds = ggml_cont(ctx0, ggml_transpose(ctx0, inpL)); // [n_pos, n_embd]
++        // as the model: an odd length gets a row of zeros, which keeps its last row
++        if (ds->ne[0] % 2 == 1) {
++            ds = ggml_pad(ctx0, ds, 1, 0, 0, 0);
++        }
+         ds = ggml_conv_1d(ctx0, model.downsample_conv_w, ds, 2, 0, 1);
+         ds = ggml_gelu_erf(ctx0, ds);
+         ds = ggml_cont(ctx0, ggml_transpose(ctx0, ds)); // [n_embd, n_pos/2]
+@@ -138,7 +142,11 @@
+ 
+         ggml_tensor * cur_local = code_embd_sum;
+         if (n_padded != n_pos_ds) {
+-            cur_local = ggml_pad(ctx0, cur_local, 0, (int) (n_padded - n_pos_ds), 0, 0);
++            // as the model's _pad_and_group_audio_codes: copies of the last row
++            ggml_tensor * last = ggml_view_2d(ctx0, code_embd_sum, code_embd_sum->ne[0], 1,
++                code_embd_sum->nb[1], (n_pos_ds - 1) * code_embd_sum->nb[1]);
++            last = ggml_repeat_4d(ctx0, last, code_embd_sum->ne[0], n_padded - n_pos_ds, 1, 1);
++            cur_local = ggml_concat(ctx0, code_embd_sum, last, 1);
+         }
+ 
+         ggml_tensor * local_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_padded);
+@@ -156,7 +164,7 @@
+         for (int il = 0; il < hparams.audio_local_n_layer; il++) {
+             auto & layer = model.mm_a_local_layers[il];
+ 
+-            ggml_tensor * attn_in = build_norm(cur_local, layer.ln_1_w, nullptr, NORM_TYPE_RMS, eps, il);
++            ggml_tensor * attn_in = build_norm(cur_local, layer.ln_1_w, nullptr, NORM_TYPE_RMS, 1e-6f, il); // Qwen2's rms_norm_eps
+ 
+             ggml_tensor * Qcur = build_mm(layer.q_w, attn_in);
+             if (layer.q_b) {
+@@ -181,7 +189,7 @@
+             ggml_tensor * attn_out = build_attn(layer.o_w, nullptr, Qcur, Kcur, Vcur, local_mask, kq_scale, il);
+             cur_local = ggml_add(ctx0, cur_local, attn_out);
+ 
+-            ggml_tensor * ffn_in = build_norm(cur_local, layer.ln_2_w, nullptr, NORM_TYPE_RMS, eps, il);
++            ggml_tensor * ffn_in = build_norm(cur_local, layer.ln_2_w, nullptr, NORM_TYPE_RMS, 1e-6f, il);
+             ggml_tensor * ffn_out = build_ffn(ffn_in,
+                 layer.ff_up_w, nullptr,
+                 layer.ff_gate_w, nullptr,
+@@ -190,7 +198,7 @@
+             cur_local = ggml_add(ctx0, cur_local, ffn_out);
+         }
+ 
+-        cur_local = build_norm(cur_local, model.mm_a_local_norm_w, nullptr, NORM_TYPE_RMS, eps, -1);
++        cur_local = build_norm(cur_local, model.mm_a_local_norm_w, nullptr, NORM_TYPE_RMS, 1e-6f, -1);
+         cb(cur_local, "after_local_transformer", -1);
+ 
+         // flatten each group of `group_size` frames into one (group_size*n_embd)-dim vector
+--- a/tools/mtmd/models/mimovl.cpp
++++ b/tools/mtmd/models/mimovl.cpp
+@@ -146,11 +146,16 @@
+ 
+         // Full layers: plain attention. Windowed layers: banded mask and per-head sinks.
+         ggml_tensor * mask  = is_full ? nullptr : window_mask;
+-        ggml_tensor * sinks = is_full ? nullptr : layer.attn_sinks;
+         if (!is_full) {
+             GGML_ASSERT(layer.attn_sinks != nullptr);
++            // as the model's MiMoVisionAttention: each head's sink is added to the
++            // first key's score (sink_bias[..., 0]), inside the band
++            ggml_tensor * s = ggml_reshape_3d(ctx0, layer.attn_sinks, 1, 1, n_head);
++            s = ggml_repeat_4d(ctx0, s, 1, n_pos, n_head, 1);
++            s = ggml_pad(ctx0, s, n_pos - 1, 0, 0, 0);
++            mask = ggml_add(ctx0, s, window_mask);
+         }
+-        ggml_tensor * attn_out = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur, mask, attn_scale, il, sinks);
++        ggml_tensor * attn_out = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur, mask, attn_scale, il, nullptr);
+         cb(attn_out, "attn_out", il);
+ 
+         // Residual 1.
+@@ -191,11 +196,12 @@
+     // Spatial merge: pack each merge_unit (=4) of patches into a single
+     // (n_embd*merge_unit)-wide row, then run the 2-layer MLP.
+     ggml_tensor * embeddings = ggml_reshape_3d(ctx0, inpL, n_embd * merge_unit, n_units, batch_size);
++    // as the model's MiMoVisionPatchMerger: Linear layers with biases, nn.GELU() (exact)
+     embeddings = build_ffn(embeddings,
+-        model.mm_0_w, nullptr,
++        model.mm_0_w, model.mm_0_b,
+         nullptr,      nullptr,
+-        model.mm_1_w, nullptr,
+-        FFN_GELU, -1);
++        model.mm_1_w, model.mm_1_b,
++        FFN_GELU_ERF, -1);
+     cb(embeddings, "vit_out", -1);
+ 
+     ggml_build_forward_expand(gf, embeddings);
+--- a/tools/mtmd/models/sensenova-u1.cpp
++++ b/tools/mtmd/models/sensenova-u1.cpp
+@@ -16,7 +16,7 @@
+     ggml_set_input(pos_y);
+ 
+     ggml_tensor * inp = build_inp();
+-    inp = ggml_gelu(ctx0, inp);
++    inp = ggml_gelu_erf(ctx0, inp); // the model's nn.GELU() is exact
+ 
+     // Apply adjacent-pair 2D RoPE to patch embeddings before downsampling.
+     inp = ggml_reshape_4d(ctx0, inp, n_embd, 1, n_patches, n_batch);
+--- a/tools/mtmd/models/siglip.cpp
++++ b/tools/mtmd/models/siglip.cpp
+@@ -87,11 +87,12 @@
+             -1);
+ 
+     } else if (proj_type == PROJECTOR_TYPE_PHI4) {
++        // Phi-4's mm_projector (mlp2x_gelu) has nn.GELU(), the exact one.
+         cur = build_ffn(cur,
+             model.mm_0_w, model.mm_0_b,
+             nullptr, nullptr,
+             model.mm_2_w, model.mm_2_b,
+-            FFN_GELU,
++            FFN_GELU_ERF,
+             -1);
+ 
+     } else {
+--- a/tools/mtmd/models/yasa2.cpp
++++ b/tools/mtmd/models/yasa2.cpp
+@@ -37,7 +37,9 @@
+ 
+     ggml_tensor * s = ggml_mul(ctx0, xm, xm);               // [C,H,W,B]
+     s = ggml_mean(ctx0, s);                                 // [1,H,W,B]
+-    s = ggml_clamp(ctx0, s, eps, 1e30f);                    // avoid div-by-zero in no-alloc warmup
++    // as the model's ConvNextLayerNorm: sqrt(s + 1e-6)
++    GGML_UNUSED(eps);
++    s = ggml_scale_bias(ctx0, s, 1.0f, 1e-6f);
+     s = ggml_sqrt(ctx0, s);                                 // [1,H,W,B]
+ 
+     ggml_tensor * xhat = ggml_div(ctx0, xm, s);             // [C,H,W,B]
+@@ -67,7 +69,7 @@
+     gx_ch_first = ggml_cont(ctx0, gx_ch_first);
+     ggml_tensor * gx_mean = ggml_mean(ctx0, gx_ch_first);                              // [1,1,1,B]
+ 
+-    gx_mean = ggml_clamp(ctx0, gx_mean, 1e-6f, 1e30f);                                  // approx +eps, warmup-safe
++    gx_mean = ggml_scale_bias(ctx0, gx_mean, 1.0f, 1e-6f);                              // as the model: + 1e-6
+     ggml_tensor * nx = ggml_div(ctx0, gx, gx_mean);                                    // [1,C,1,B]
+     nx = ggml_permute(ctx0, nx, 0, 2, 1, 3);                                            // [1,1,C,B]
+     nx = ggml_cont(ctx0, nx);
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1096,7 +1096,9 @@
+                     } else if (minicpmv_version != 0) {
+                         throw std::runtime_error(mtmd_format("unsupported minicpmv version: %d\n", minicpmv_version));
+                     }
+-                    image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(models.v.get());
++                    // the processor's slicing and the image's number, from 2.6 on
++                    has_prompt_img_id = minicpmv_version != 2;
++                    image_preproc = std::make_unique<mtmd_image_preprocessor_minicpmv_resampler>(models.v.get());
+                 } break;
+             case PROJECTOR_TYPE_MINICPMV4_6:
+             case PROJECTOR_TYPE_MINICPMV4_7:
+@@ -1386,7 +1388,8 @@
+             case PROJECTOR_TYPE_DEEPSEEKOCR:
+             case PROJECTOR_TYPE_DEEPSEEKOCR2:
+                 {
+-                    img_end = "\n"; // prevent empty batch on llama-server
++                    // DeepSeek's code puts no text after the image
++                    img_end = "";
+                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
+                     ov_img_first = false;
+                 } break;
+@@ -2103,6 +2106,11 @@
+                     for (const auto & e : cur.entries) {
+                         n_past += mtmd_input_chunk_get_n_tokens(&e);
+                     }
++                    // standard: the BOS is added to the chunks only after the whole
++                    // prompt is read, and DeepSeek's prepare_vl_inputs counts it
++                    if (add_special && llama_vocab_get_add_bos(vocab)) {
++                        n_past += 1;
++                    }
+                     preproc_out.entries[0].lead_pad = align - 1 - (int32_t)(n_past % align);
+                 }
+ 
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -68,8 +68,17 @@
+ 
+             int new_width, new_height;
+             if (padding == PAD_NEAREST) {
+-                new_width  = std::min(static_cast<int>(std::round(src.get_size().width * scale)), target_resolution.width);
+-                new_height = std::min(static_cast<int>(std::round(src.get_size().height * scale)), target_resolution.height);
++                // as Pillow's ImageOps.pad: the side that does not fill its target keeps the
++                // shape, rounded half to even in double precision, as Python rounds
++                const double w = src.get_size().width, h = src.get_size().height;
++                const double tw = target_resolution.width, th = target_resolution.height;
++                new_width  = target_resolution.width;
++                new_height = target_resolution.height;
++                if (w / h > tw / th) {
++                    new_height = std::max(1, static_cast<int>(std::nearbyint(h / w * tw)));
++                } else if (w / h < tw / th) {
++                    new_width  = std::max(1, static_cast<int>(std::nearbyint(w / h * th)));
++                }
+             } else {
+                 new_width  = std::min(static_cast<int>(std::ceil(src.get_size().width * scale)), target_resolution.width);
+                 new_height = std::min(static_cast<int>(std::ceil(src.get_size().height * scale)), target_resolution.height);
+@@ -82,8 +91,8 @@
+ 
+             int offset_x, offset_y;
+             if (padding == PAD_NEAREST) {
+-                offset_x = static_cast<int>(std::round((target_resolution.width  - new_width)  / 2.0f));
+-                offset_y = static_cast<int>(std::round((target_resolution.height - new_height) / 2.0f));
++                offset_x = static_cast<int>(std::nearbyint((target_resolution.width  - new_width)  * 0.5));
++                offset_y = static_cast<int>(std::nearbyint((target_resolution.height - new_height) * 0.5));
+             } else {
+                 offset_x = (target_resolution.width  - new_width)  / 2;
+                 offset_y = (target_resolution.height - new_height) / 2;
+@@ -1556,6 +1565,15 @@
+     }
+ 
+     out.append(hparams, resized);
++
++    // as the model's load_image: the normalized input is rounded to bf16
++    for (auto & e : out.entries) {
++        std::vector<float> buf = e.get_ro_buf();
++        for (float & v : buf) {
++            v = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v));
++        }
++        e.cpy_buf(buf);
++    }
+     return out;
+ }
+ 
+@@ -1744,40 +1762,73 @@
+         return;
+     }
+ 
+-    const float scale_x = static_cast<float>(src_size.width)  / target_width;
+-    const float scale_y = static_cast<float>(src_size.height) / target_height;
+-
++    // As the model's processor (torchvision's Resize with antialias=True
++    // on the normalized floats): Pillow's triangle weights over a support
++    // that widens as the image shrinks, across and then down, unrounded.
++    struct taps { std::vector<int> first, count; std::vector<double> w; int ksize; };
++    auto weights = [](int in_size, int out_size) {
++        taps t;
++        const double scale = (double) in_size / out_size;
++        const double filterscale = std::max(scale, 1.0);
++        const double support = filterscale;
++        t.ksize = (int) std::ceil(support) * 2 + 1;
++        t.first.resize(out_size);
++        t.count.resize(out_size);
++        t.w.assign((size_t) out_size * t.ksize, 0.0);
++        for (int i = 0; i < out_size; i++) {
++            const double center = (i + 0.5) * scale;
++            int xmin = (int) (center - support + 0.5);
++            if (xmin < 0) xmin = 0;
++            int xmax = (int) (center + support + 0.5);
++            if (xmax > in_size) xmax = in_size;
++            xmax -= xmin;
++            double total = 0.0;
++            for (int x = 0; x < xmax; x++) {
++                double d = std::fabs((x + xmin - center + 0.5) / filterscale);
++                const double v = d < 1.0 ? 1.0 - d : 0.0;
++                t.w[(size_t) i * t.ksize + x] = v;
++                total += v;
++            }
++            for (int x = 0; x < xmax; x++) {
++                if (total != 0.0) t.w[(size_t) i * t.ksize + x] /= total;
++            }
++            t.first[i] = xmin;
++            t.count[i] = xmax;
++        }
++        return t;
++    };
++    const int in_w = src_size.width, in_h = src_size.height;
++    std::vector<float> norm((size_t) 3 * in_w * in_h);
++    for (int y = 0; y < in_h; ++y) {
++        for (int x = 0; x < in_w; ++x) {
++            const auto p = src.get_pixel(x, y);
++            for (int c = 0; c < 3; ++c) {
++                norm[(size_t) 3 * ((size_t) y * in_w + x) + c] = (static_cast<float>(p[c]) / 255.0f - mean[c]) / std[c];
++            }
++        }
++    }
++    const taps across = weights(in_w, target_width);
++    const taps down = weights(in_h, target_height);
++    std::vector<double> wide((size_t) 3 * target_width * in_h, 0.0);
++    for (int y = 0; y < in_h; ++y) {
++        for (int x = 0; x < target_width; ++x) {
++            for (int k = 0; k < across.count[x]; ++k) {
++                const double w = across.w[(size_t) x * across.ksize + k];
++                const size_t from = (size_t) 3 * ((size_t) y * in_w + across.first[x] + k);
++                const size_t to = (size_t) 3 * ((size_t) y * target_width + x);
++                for (int c = 0; c < 3; ++c) wide[to + c] += w * norm[from + c];
++            }
++        }
++    }
+     std::vector<float> local_buf((size_t) 3 * (size_t) target_width * (size_t) target_height);
+-
+     for (int y = 0; y < target_height; ++y) {
+-        const float src_y = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
+-        const int y0_floor = static_cast<int>(std::floor(src_y));
+-        const int y0 = std::max(0, std::min(y0_floor,     src_size.height - 1));
+-        const int y1 = std::max(0, std::min(y0_floor + 1, src_size.height - 1));
+-        const float ly = src_y - y0_floor;
+-
+         for (int x = 0; x < target_width; ++x) {
+-            const float src_x = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
+-            const int x0_floor = static_cast<int>(std::floor(src_x));
+-            const int x0 = std::max(0, std::min(x0_floor,     src_size.width - 1));
+-            const int x1 = std::max(0, std::min(x0_floor + 1, src_size.width - 1));
+-            const float lx = src_x - x0_floor;
+-
+-            const auto p00 = src.get_pixel(x0, y0);
+-            const auto p01 = src.get_pixel(x1, y0);
+-            const auto p10 = src.get_pixel(x0, y1);
+-            const auto p11 = src.get_pixel(x1, y1);
+-
+-            const size_t idx_dst = (size_t) 3 * ((size_t) y * (size_t) target_width + (size_t) x);
+             for (int c = 0; c < 3; ++c) {
+-                const float v00 = (static_cast<float>(p00[c]) / 255.0f - mean[c]) / std[c];
+-                const float v01 = (static_cast<float>(p01[c]) / 255.0f - mean[c]) / std[c];
+-                const float v10 = (static_cast<float>(p10[c]) / 255.0f - mean[c]) / std[c];
+-                const float v11 = (static_cast<float>(p11[c]) / 255.0f - mean[c]) / std[c];
+-
+-                const float top = v00 + (v01 - v00) * lx;
+-                const float bot = v10 + (v11 - v10) * lx;
+-                local_buf[idx_dst + c] = top + (bot - top) * ly;
++                double sum = 0.0;
++                for (int k = 0; k < down.count[y]; ++k) {
++                    sum += down.w[(size_t) y * down.ksize + k] * wide[(size_t) 3 * ((size_t) (down.first[y] + k) * target_width + x) + c];
++                }
++                local_buf[(size_t) 3 * ((size_t) y * target_width + x) + c] = (float) sum;
+             }
+         }
+     }
+--- a/tools/mtmd/mtmd-image.h
++++ b/tools/mtmd/mtmd-image.h
+@@ -232,6 +232,16 @@
+     }
+ };
+ 
++// MiniCPM-V 2.5 to 4.5 (resampler): the processor's slicing, aligned to a patch
++struct mtmd_image_preprocessor_minicpmv_resampler : mtmd_image_preprocessor_minicpmv {
++    using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
++
++protected:
++    int get_slice_align() const override {
++        return hparams.patch_size;
++    }
++};
++
+ // MiniCPM-OCR 1.0: find_best_resize aligns to patch_size * n_merge (28 in 4x).
+ struct mtmd_image_preprocessor_minicpm_ocr_1_0 : mtmd_image_preprocessor_minicpmv {
+     using mtmd_image_preprocessor_minicpmv::mtmd_image_preprocessor_minicpmv;
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -301,6 +301,12 @@
+                 case PROJECTOR_TYPE_COGVLM:
+                     {
+                         hparams.has_llava_projector = model.proj_type != PROJECTOR_TYPE_COGVLM;
++                        if (model.proj_type == PROJECTOR_TYPE_COGVLM) {
++                            hparams.ffn_op = FFN_GELU_ERF; // the model's ACT2FN["gelu"]
++                        }
++                        // standard: CogVLM's code stretches the image to its square
++                        // (transforms.Resize((s, s)) on a PIL image), where LLaVA's pad is the default
++                        const bool cogvlm_stretch = model.proj_type == PROJECTOR_TYPE_COGVLM;
+                         hparams.image_pad_color     = {122, 116, 104};
+                         if (!hparams.image_res_candidates.empty()) {
+                             hparams.image_resize_pad  = PAD_CEIL;
+@@ -311,6 +317,9 @@
+                             hparams.image_pad_rf         = PAD_CEIL;
+                             hparams.image_pad_color_rf   = {122, 116, 104};
+                         }
++                        if (cogvlm_stretch) {
++                            hparams.image_resize_pad = PAD_NONE;
++                        }
+                     } break;
+                 case PROJECTOR_TYPE_GLM_EDGE:
+                     {
+@@ -323,6 +332,8 @@
+                         if (hparams.minicpmv_version == 0) {
+                             hparams.minicpmv_version = 2; // default to 2 if not set
+                         }
++                        // the processor stretches the image of the slices to its size
++                        hparams.image_pad_rf = PAD_NONE;
+                     } break;
+                 case PROJECTOR_TYPE_MINICPMV4_6:
+                 case PROJECTOR_TYPE_MINICPMV4_7:
+@@ -331,6 +342,8 @@
+                         // MiniCPM-V 4.6/4.7 unified merger projector
+                         // ViT merger 2x2 + final merger 2x2 = 4x spatial merge per dimension
+                         hparams.n_merge = 4;
++                        // the processors stretch the image of the slices to its size
++                        hparams.image_pad_rf = PAD_NONE;
+                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                         GGML_ASSERT(hparams.n_merge == 2 || hparams.n_merge == 4);
+ 
+@@ -422,6 +435,8 @@
+                 case PROJECTOR_TYPE_COHERE2V:
+                     {
+                         hparams.image_pad_rf = PAD_NONE;
++                        // as the model's Cohere2VisionImageProcessorFast: torchvision's bicubic
++                        hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true);
+                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
+                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles);
+                         if (hparams.preproc_max_tiles <= 0 || hparams.preproc_max_tiles > 256) {
+@@ -522,6 +537,9 @@
+                     {
+                         hparams.rope_theta = 10000.0f;
+                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
++                        // as the model's Qwen2VLImageProcessor: stretched to the smart_resize size, Python's round()
++                        hparams.image_resize_pad  = PAD_NONE;
++                        hparams.image_round_half_even = true;
+                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+@@ -705,7 +723,12 @@
+                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                         hparams.rope_theta = 10000.0f;
+-                        hparams.set_limit_image_tokens(16, 4096);
++                        // as the model's chat code calls load_image_native: 512*512 to
++                        // 2048*2048 pixels, sides rounded with Python's round (halves to
++                        // even), the image stretched to them (PIL's resize), not padded
++                        hparams.set_limit_image_tokens(256, 4096);
++                        hparams.image_round_half_even = true;
++                        hparams.image_resize_pad = PAD_NONE;
+                         if (hparams.n_merge != 2) {
+                             throw std::runtime_error(mtmd_format("%s: SenseNova U1 requires spatial_merge_size=2, got %u", __func__, hparams.n_merge));
+                         }
+@@ -747,7 +770,9 @@
+                 case PROJECTOR_TYPE_MINIMAX_M3:
+                     {
+                         hparams.n_merge = 2; // spatial_merge_size
+-                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
++                        // as the model's processor: torchvision's resize, smart_resize with Python's round()
++                        hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true);
++                        hparams.image_round_half_even = true;
+                         hparams.image_resize_pad  = PAD_NONE;
+                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                         // n_merge is used as a divisor in mtmd_subcontext::encode()
+@@ -755,7 +780,8 @@
+                         GGML_ASSERT(hparams.n_merge > 0);
+                         hparams.rope_theta = 10000.0f; // vision_config.rope_theta
+                         // MiniMax-M3: max_pixels 451584 (=672^2) -> 576 merged tokens (image_seq_length)
+-                        hparams.set_limit_image_tokens(8, 576);
++                        // the processor's min_pixels is 4 * 28 * 28
++                        hparams.set_limit_image_tokens(4, 576);
+                         hparams.set_warmup_n_tokens(16*16);
+                     } break;
+                 case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
+@@ -915,7 +941,8 @@
+                         // glm4v tower with clamped SwiGLU, ceil-aligned resize and its own token budget
+                         hparams.rope_theta = 10000.0f;
+                         hparams.n_merge = 2;
+-                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
++                        // as the model's Glm5NextImageProcessor: torchvision's resize
++                        hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true);
+                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                         get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
+                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+@@ -1254,9 +1281,11 @@
+                 case PROJECTOR_TYPE_HUNYUANVL:
+                     {
+                         hparams.n_merge = 2;
+-                        hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
++                        // Tencent's processor resizes with Pillow's default, bicubic,
++                        // though its settings name Lanczos, and its GELUs are exact
++                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                         hparams.image_resize_pad = PAD_NONE;
+-                        hparams.ffn_op = FFN_GELU;
++                        hparams.ffn_op = FFN_GELU_ERF;
+                         hparams.set_limit_image_tokens(256, 16384);
+                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+@@ -5078,7 +5107,7 @@
+                 // conv1(s=1) + conv2(s=2) -> RVQ-encoder downsample conv(k=2,s=2)
+                 int n = img->nx();
+                 n = (n - 1) / 2 + 1;         // conv1 + conv2
+-                n = (n - 2) / 2 + 1;         // downsample conv
++                n = (n + 1) / 2;             // downsample conv, an odd length padded as the model does
+                 const int group_size = params.audio_local_group_size;
+                 n_patches = (n + group_size - 1) / group_size;
+             } break;
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -2287,7 +2287,7 @@
+ 
+                 // input_local_transformer: block-diagonal mask + in-group positions
+                 {
+-                    const int n_pos_ds   = (n_pos - 2) / 2 + 1; // matches downsample conv (k=2,s=2,p=0)
++                    const int n_pos_ds   = (n_pos + 1) / 2; // the model pads an odd length with a zero row
+                     const int group_size = hparams.audio_local_group_size;
+                     GGML_ASSERT(group_size > 0);
+                     const int n_groups = (n_pos_ds + group_size - 1) / group_size;
+--- a/tools/mtmd/models/step3vl.cpp
++++ b/tools/mtmd/models/step3vl.cpp
+@@ -16,7 +16,9 @@
+     ggml_set_input(pos_w);
+ 
+     ggml_tensor * inp = build_inp();
+-    ggml_tensor * learned_pos_embd = resize_position_embeddings();
++    // as sample_abs_posemb: F.interpolate(mode="bilinear", align_corners=False),
++    // without antialias, where the windows' 36 by 36 patches read the 52 by 52 table
++    ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR);
+ 
+     auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
+         return build_rope_2d(ctx0, cur, pos_w, pos_h, hparams.rope_theta, false);
+--- a/tools/mtmd/models/soprano.cpp
++++ b/tools/mtmd/models/soprano.cpp
+@@ -66,8 +66,14 @@
+     const size_t n_frames = spectrum.size() / n_frame_vals;
+     mtmd_audio_streaming_istft istft(n_fft, hop_length);
+     pcm.clear();
++    // Soprano's ISTFT (soprano/vocos/spectral_ops.py, padding "center") sets the first
++    // and the last bin of every frame to zero before torch.istft, as the model was trained
++    std::vector<float> bins(n_frame_vals);
+     for (size_t i = 0; i < n_frames; ++i) {
+-        auto frame = istft.process_frame(spectrum.data() + i * n_frame_vals);
++        std::copy(spectrum.begin() + i * n_frame_vals, spectrum.begin() + (i + 1) * n_frame_vals, bins.begin());
++        bins[0] = bins[1] = 0.0f;
++        bins[n_frame_vals - 2] = bins[n_frame_vals - 1] = 0.0f;
++        auto frame = istft.process_frame(bins.data());
+         pcm.insert(pcm.end(), frame.begin(), frame.end());
+     }
+     auto tail = istft.flush();
+--- a/conversion/cogvlm.py
++++ b/conversion/cogvlm.py
+@@ -14,6 +14,13 @@
+ @ModelBase.example("THUDM/cogvlm2-llama3-chat-19B", "THUDM/cogvlm-chat-hf")
+ class CogVLMVisionModel(MmprojModel):
+ 
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        # Neither CogVLM's repository has a preprocessor config. Their
++        # modeling code normalizes with CLIP's mean and std.
++        self.preprocessor_config.setdefault("image_mean", [0.48145466, 0.4578275, 0.40821073])
++        self.preprocessor_config.setdefault("image_std", [0.26862954, 0.26130258, 0.27577711])
++
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+         self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams.get("layer_norm_eps", 1e-6))
+@@ -33,3 +40,27 @@
+ @ModelBase.example("THUDM/cogvlm2-llama3-chat-19B", "THUDM/cogvlm-chat-hf")
+ class CogVLMModel(LlamaModel):
+     model_arch = gguf.MODEL_ARCH.COGVLM
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        # CogVLM2 (Llama 3) shares keys and values among its query heads:
++        # its fused map's rows say how many it has, since its config.json
++        # does not (its config class gives 8). Its attention's rope base is
++        # 500000, the first CogVLM's 10000, and neither is in config.json.
++        hidden, heads = self.hparams["hidden_size"], self.hparams["num_attention_heads"]
++        qkv = self.model_tensors["model.layers.0.self_attn.language_expert_query_key_value.weight"]()
++        kv_heads = (qkv.shape[0] - hidden) // (2 * (hidden // heads))
++        self.hparams.setdefault("num_key_value_heads", kv_heads)
++        if kv_heads != heads:
++            self.rope_parameters.setdefault("rope_theta", 500000.0)
++
++    @classmethod
++    def filter_tensors(cls, item):
++        # the visual experts have "vision_" in their names, which the text
++        # filter drops as multimodal; keep them (patched for SmaLLM's test)
++        name, _ = item
++        if name.startswith("model.vision."):
++            return None
++        if ".vision_expert_" in name or ".vision_mlp." in name:
++            return item
++        return super().filter_tensors(item)
+--- a/conversion/sensenova_u1.py
++++ b/conversion/sensenova_u1.py
+@@ -77,7 +77,7 @@
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+         self.gguf_writer.add_clip_projector_type("sensenova_u1")
+-        vision_config = self.hparams["vision_config"]
++        vision_config = self.global_config["vision_config"]  # self.hparams is the vision config here
+         # These defaults match the known U1.5 checkpoint when older configs omit fields.
+         hidden_size = int(vision_config.get("hidden_size", 1024))
+         min_pixels = int(vision_config.get("min_pixels", 65536))
+--- a/gguf-py/gguf/tensor_mapping.py
++++ b/gguf-py/gguf/tensor_mapping.py
+@@ -2575,6 +2575,7 @@
+             "multi_modal_projector.patch_merger.merging_layer", # mistral small 3.1 - hf
+             "patch_merger.merging_layer", # mistral
+             "visual.downsample", # glm4v
++            "model.vision.conv", # cogvlm2
+         ),
+ 
+         MODEL_TENSOR.V_MM_MERGER_FC1: (
+@@ -2843,6 +2844,7 @@
+ 
+         MODEL_TENSOR.A_ENC_CONV1D_NORM: (
+             "conformer.subsample_conv_projection.layer{bid}.norm", # gemma4
++            "model.audio_tower.subsample_conv_projection.conv_{bid}.norm", # gemma3n (cumulative group norm), added for SmaLLM's test
+         ),
+ 
+         MODEL_TENSOR.A_ENC_INP_PROJ: (

@@ -62,7 +62,7 @@ fn places(model: &Model, together: bool, extra: usize) -> Places {
     let first = HEAD.len();
     let len = first + MIDDLE.len() + TAIL.len() + extra;
     let mut places = Places::default();
-    if model.config().rope_sections.is_some() {
+    if model.config().places_media() {
         let lag = MIDDLE.len() - 3;
         places.axes = (0..len)
             .map(|row| match row.checked_sub(first) {
@@ -386,4 +386,44 @@ fn what_media_cannot_be_is_refused() {
             needed: 9
         })
     ));
+}
+
+#[test]
+fn lead_rows_bring_a_piece_to_its_multiple_of_places() {
+    // DeepSeek V4's image: pads before its start row so that the row after
+    // the pads is one short of a multiple of 4, as its processor's
+    // `compress_pad = 3 - start % 4` makes them.
+    let d = 4;
+    let block = Media::new(vec![1.0; 3 * d], d, Layout::Line, 7)
+        .unwrap()
+        .together(true)
+        .with_lead(vec![2.0; d], 4);
+    let block = Arc::new(block);
+    for (before, pads) in [(0, 3), (1, 2), (2, 1), (3, 0), (4, 3), (6, 1)] {
+        let mut prompt = Prompt::from_tokens(vec![5; before]);
+        prompt.push_media(Arc::clone(&block));
+        let placed = prompt.media();
+        let (lead, image) = match placed {
+            [lead, image] => (Some(lead), image),
+            [image] => (None, image),
+            _ => panic!("one or two pieces"),
+        };
+        assert_eq!(
+            lead.map_or(0, |lead| lead.media.len()),
+            pads,
+            "after {before}"
+        );
+        assert_eq!(image.start, before + pads);
+        assert_eq!(image.start % 4, 3);
+        assert!(image.media.is_together());
+        if let Some(lead) = lead {
+            assert!(!lead.media.is_together());
+            assert!(lead.media.rows().iter().all(|&value| value == 2.0));
+        }
+        assert_eq!(prompt.len(), before + pads + 3);
+        // The same, for a prompt read after `before` places of a context.
+        let mut after = Prompt::default();
+        after.push_media_after(Arc::clone(&block), before);
+        assert_eq!(after.len(), pads + 3);
+    }
 }

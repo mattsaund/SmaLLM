@@ -19,12 +19,26 @@
 //!   values than of queries (8 of 32).
 //! - **Ling 3 VL** (`ling3vl`) is Qwen3-VL's without the deepstack, with a
 //!   layer norm of each patch (`mm.input_norm`) before the merger.
+//! - **Youtu-VL** (`youtuvl`) puts SigLIP 2's blocks, with layer norms and
+//!   GELU networks, in Qwen2.5-VL's windows of squares, with the blocks the
+//!   file lists seeing the whole image. Its patches are a map of each
+//!   patch's pixels, red, green and blue side by side, and its merger
+//!   starts with an RMS norm. Its processor resizes the image as
+//!   torchvision does, smoothing as it shrinks, to whole squares of two by
+//!   two patches, and scales it down by fiftieths while it has more than
+//!   36,864 patches. llama.cpp resizes without smoothing.
 //! - **GLM-4V** (`glm4v`, GLM-4.1V to GLM-4.6V) pads the image to keep its
 //!   shape, normalizes the patches with an RMS norm before its learned
 //!   positions, which are resized with a bicubic filter, and has RMS norms
 //!   and gated SiLU networks in its blocks. Its merger is a convolution of
 //!   2 by 2 over each square, a map, a layer norm, an exact GELU and a
 //!   gated SiLU network.
+//! - **GLM-5.3-Flash** (`glm5v`) is GLM-4V's without the norm or the
+//!   learned positions, with norms of the queries and keys, and its gated
+//!   networks clamp what they read (its `swiglu_limit`). Its processor puts
+//!   the image at the top left of a black canvas of whole squares, shrunk
+//!   only to fit, with torchvision's bicubic filter, where llama.cpp has
+//!   Pillow's.
 
 use std::sync::Arc;
 
@@ -63,9 +77,9 @@ pub(crate) struct Qwen {
     patch_map: Mapping,
     /// Learned positions on a square grid (Qwen3-VL).
     positions: Option<(Matrix, usize)>,
-    /// Every this many blocks, one sees the whole image; the others attend
-    /// within windows (Qwen2.5-VL). Zero for none.
-    window_pattern: usize,
+    /// Which blocks see the whole image. The others attend within windows
+    /// (Qwen2.5-VL's every eighth, Youtu-VL's as its file lists them).
+    whole: Vec<bool>,
     /// The side of a window, in merged rows.
     window: usize,
     deepstack: Vec<Deepstack>,
@@ -75,10 +89,29 @@ pub(crate) struct Qwen {
     /// GLM-4V's encoder: the image padded to keep its shape, the patches
     /// normalized (`embed_norm`), and bicubic positions.
     glm: bool,
+    /// GLM-5.3-Flash's canvas.
+    glm5: bool,
     embed_norm: Option<Vec<f32>>,
-    /// The norm of each patch's row before the merger (Ling 3 VL).
-    merger_norm: Option<Norm>,
+    /// The norm of each patch's row before the merger (Ling 3 VL's, and
+    /// Youtu-VL's RMS norm).
+    merger_norm: Option<MergerNorm>,
+    /// Youtu-VL's sizing and resize (see the module's notes).
+    youtu: bool,
 }
+
+/// The norm of each row before the merger.
+enum MergerNorm {
+    /// A layer norm with the encoder's epsilon (Ling 3 VL).
+    Layer(Norm),
+    /// An RMS norm with gains alone (Youtu-VL).
+    Rms(Vec<f32>),
+}
+
+/// The most patches Youtu-VL's processor lets an image have.
+const YOUTU_MAX_PATCHES: usize = 36_864;
+
+/// The epsilon of Youtu-VL's RMS norm before the merger.
+const YOUTU_MERGER_EPS: f32 = 1e-6;
 
 /// What joins each square of four rows into one of the language model's.
 enum Merger {
@@ -99,6 +132,8 @@ struct GlmMerger {
     up: Linear,
     gate: Linear,
     down: Linear,
+    /// GLM-5.3-Flash's limit on what the gated network reads.
+    clamp: Option<f32>,
 }
 
 impl Merger {
@@ -112,7 +147,7 @@ impl Merger {
 }
 
 impl GlmMerger {
-    fn bind(projector: &Projector, width: usize) -> Result<GlmMerger> {
+    fn bind(projector: &Projector, width: usize, clamp: Option<f32>) -> Result<GlmMerger> {
         let file = projector.gguf();
         let rows = |name: &str| -> Result<usize> {
             file.tensor(name)
@@ -134,6 +169,7 @@ impl GlmMerger {
             up: projector.linear("mm.up", hidden, merged)?,
             gate: projector.linear("mm.gate", hidden, merged)?,
             down: projector.linear("mm.down", output, hidden)?,
+            clamp,
         })
     }
 
@@ -176,7 +212,15 @@ impl GlmMerger {
         );
         let kernels = projector.kernels();
         for (gate, up) in gate.chunks_mut(hidden).zip(up.chunks(hidden)) {
-            kernels.silu_mul(gate, up);
+            match self.clamp {
+                Some(limit) => {
+                    for (value, &up) in gate.iter_mut().zip(up.iter()) {
+                        let gate = value.min(limit);
+                        *value = gate / (1.0 + (-gate).exp()) * up.clamp(-limit, limit);
+                    }
+                }
+                None => kernels.silu_mul(gate, up),
+            }
         }
         let mut out = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &gate, hidden, &mut [(&self.down, &mut out)]);
@@ -210,12 +254,18 @@ impl Qwen {
         // windows and normalize with RMS norms. The others see the whole
         // image and use LayerNorm.
         let windowed = matches!(kind, "qwen2.5vl_merger" | "qwen2.5o" | "exaone4_5");
-        let glm = kind == "glm4v";
+        let glm = matches!(kind, "glm4v" | "glm5v");
+        let glm5 = kind == "glm5v";
         vit.rms = windowed || glm;
+        let clamp = file
+            .get_f32("clip.vision.swiglu_clamp")
+            .filter(|&limit| limit > 0.0);
+        vit.swiglu_clamp = clamp;
         if vit.head_dim % 4 != 0 {
             return Err(Error::format("the encoder's heads do not split into four"));
         }
-        let (patches, patch_map) = patch_kernels(projector, width, common.patch_size)?;
+        let youtu = kind == "youtuvl";
+        let (patches, patch_map) = patch_kernels(projector, width, common.patch_size, youtu)?;
         let positions = match file.tensor("v.position_embd.weight") {
             Some(tensor) => {
                 let count = tensor.rows();
@@ -232,6 +282,23 @@ impl Qwen {
         if windowed && window_pattern == 0 {
             return Err(Error::format("Qwen2.5-VL's encoder has no window pattern"));
         }
+        let blocks = vit.blocks.len();
+        let whole: Vec<bool> = match file.get_array("clip.vision.wa_layer_indexes") {
+            // The blocks listed see the whole image (Youtu-VL).
+            Some(list) if youtu => {
+                let listed: Vec<usize> = (0..list.len())
+                    .filter_map(|i| list.number(i))
+                    .map(|value| value as usize)
+                    .collect();
+                (0..blocks).map(|block| listed.contains(&block)).collect()
+            }
+            _ if youtu => {
+                return Err(Error::format("Youtu-VL's encoder lists no whole blocks"));
+            }
+            _ => (0..blocks)
+                .map(|block| window_pattern == 0 || (block + 1) % window_pattern == 0)
+                .collect(),
+        };
         let window_size = file.get_usize("clip.vision.window_size").unwrap_or(112);
         let window = (window_size / common.patch_size / MERGE).max(1);
         let mut deepstack = Vec::new();
@@ -249,7 +316,7 @@ impl Qwen {
         }
         let merged = width * MERGE * MERGE;
         let merger = match glm {
-            true => Merger::Glm(Box::new(GlmMerger::bind(projector, width)?)),
+            true => Merger::Glm(Box::new(GlmMerger::bind(projector, width, clamp)?)),
             false => {
                 // As wide as the four rows it reads, but for Ling 3 VL's.
                 let hidden = file
@@ -266,6 +333,7 @@ impl Qwen {
             _ => None,
         };
         // llama.cpp's limits: 8 to 4096 rows, unless the file says.
+        // Youtu-VL's processor has its own (see `youtu_size`).
         let area = common.patch_size * common.patch_size * MERGE * MERGE;
         let min_pixels = file
             .get_usize("clip.vision.image_min_pixels")
@@ -279,18 +347,23 @@ impl Qwen {
             patches,
             patch_map,
             positions,
-            window_pattern,
+            whole,
             window,
             deepstack,
             merger,
             min_pixels: min_pixels.max(area),
             max_pixels: max_pixels.max(area),
             glm,
+            glm5,
             embed_norm,
             merger_norm: match kind {
-                "ling3vl" => Some(projector.norm("mm.input_norm", width)?),
+                "ling3vl" => Some(MergerNorm::Layer(projector.norm("mm.input_norm", width)?)),
+                "youtuvl" => Some(MergerNorm::Rms(
+                    projector.vector("mm.input_norm.weight", width)?,
+                )),
                 _ => None,
             },
+            youtu,
         })
     }
 
@@ -306,6 +379,30 @@ impl Qwen {
         // Qwen's processor stretches the image to its size, rounding halves
         // to even. GLM-4V's keeps its shape and pads, rounding them away.
         let (width, height, resized) = match self.glm {
+            true if self.glm5 => {
+                let ((width, height), (inner_w, inner_h)) = glm5_canvas(
+                    image.width(),
+                    image.height(),
+                    factor,
+                    self.min_pixels,
+                    self.max_pixels,
+                );
+                let inner = match (inner_w, inner_h) == (image.width(), image.height()) {
+                    true => image.clone(),
+                    false => resize::resize_torch(image, inner_w, inner_h, Filter::Bicubic),
+                };
+                (width, height, on_canvas(&inner, width, height))
+            }
+            false if self.youtu => {
+                let (width, height) = youtu_size(
+                    image.width(),
+                    image.height(),
+                    self.common.patch_size,
+                    YOUTU_MAX_PATCHES,
+                );
+                let resized = resize::resize_torch(image, width, height, Filter::Bilinear);
+                (width, height, resized)
+            }
             false => {
                 let (width, height) = smart_size(
                     image.width(),
@@ -377,13 +474,10 @@ impl Qwen {
             ranges.push(at..at + rows);
             at += rows;
         }
-        let whole: Vec<bool> = (0..self.vit.blocks.len())
-            .map(|block| self.window_pattern == 0 || (block + 1) % self.window_pattern == 0)
-            .collect();
         let taps: Vec<usize> = self.deepstack.iter().map(|stack| stack.block).collect();
         let pass = Pass {
             rope: Some(&rope),
-            windows: Some((&ranges, &whole)),
+            windows: Some((&ranges, &self.whole)),
             taps: &taps,
             rope_parts: 1,
             ..Pass::default()
@@ -398,9 +492,17 @@ impl Qwen {
             deep.push(self.merge(projector, &normed, &stack.fc1, &stack.fc2));
             Ok(())
         })?;
-        if let Some(norm) = &self.merger_norm {
-            let input = x.clone();
-            vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut x);
+        match &self.merger_norm {
+            Some(MergerNorm::Layer(norm)) => {
+                let input = x.clone();
+                vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut x);
+            }
+            Some(MergerNorm::Rms(gains)) => {
+                for row in x.chunks_mut(d) {
+                    vit::rms_norm(row, gains, YOUTU_MERGER_EPS);
+                }
+            }
+            None => {}
         }
         let main = match &self.merger {
             Merger::Mlp { up, down } => self.merge(projector, &x, up, down),
@@ -485,7 +587,7 @@ impl Qwen {
     /// The windows of merged rows that blocks attend within, in the order of
     /// the image: one for all when no block uses windows.
     fn windows(&self, across: usize, down: usize) -> Vec<Window> {
-        if self.window_pattern == 0 {
+        if self.whole.iter().all(|&whole| whole) {
             let blocks = (0..across * down).collect();
             return vec![Window { blocks }];
         }
@@ -538,11 +640,90 @@ fn smart_size(
     resize::kept_shape(width, height, factor, min, max, true)
 }
 
+/// GLM-5.3-Flash's canvas of an image of `width` by `height`, as its
+/// processor's `smart_resize` and `resize` make it: the image's sides
+/// rounded up to whole multiples of `factor`, grown where that is fewer than
+/// `min` pixels, and the tallest that fits where it is more than `max`; and
+/// the size of the image on it, shrunk to fit and never grown but where it
+/// has fewer than `min` pixels. The canvas first, then the image.
+fn glm5_canvas(
+    width: usize,
+    height: usize,
+    factor: usize,
+    min: usize,
+    max: usize,
+) -> ((usize, usize), (usize, usize)) {
+    let align = |value: usize| value.div_ceil(factor) * factor;
+    let (mut canvas_h, mut canvas_w) = (align(height), align(width));
+    if canvas_h * canvas_w < min {
+        let scale = (min as f64 / (height as f64 * width as f64)).sqrt();
+        canvas_h = align(((height as f64 * scale).ceil() as usize).max(1));
+        canvas_w = align(((width as f64 * scale).ceil() as usize).max(1));
+    }
+    if canvas_h * canvas_w > max {
+        // The tallest image whose canvas is within the most.
+        let (mut low, mut high) = (1usize, height);
+        let (mut best_h, mut best_w) = (factor, factor);
+        while low <= high {
+            let h = (low + high) / 2;
+            let w = (width * h / height).max(1);
+            let (aligned_h, aligned_w) = (align(h), align(w));
+            if aligned_h * aligned_w <= max {
+                (best_h, best_w) = (aligned_h, aligned_w);
+                low = h + 1;
+            } else {
+                high = h - 1;
+            }
+        }
+        (canvas_h, canvas_w) = (best_h, best_w);
+    }
+    let mut scale = (canvas_h as f64 / height as f64).min(canvas_w as f64 / width as f64);
+    if height * width >= min {
+        scale = scale.min(1.0);
+    }
+    let inner_h = ((height as f64 * scale).floor() as usize).clamp(1, canvas_h);
+    let inner_w = ((width as f64 * scale).floor() as usize).clamp(1, canvas_w);
+    ((canvas_w, canvas_h), (inner_w, inner_h))
+}
+
+/// `image` at the top left of a black canvas of `width` by `height`.
+fn on_canvas(image: &Image, width: usize, height: usize) -> Image {
+    if (image.width(), image.height()) == (width, height) {
+        return image.clone();
+    }
+    let mut pixels = vec![0u8; width * height * 3];
+    for (line, row) in image.pixels().chunks(image.width() * 3).enumerate() {
+        pixels[line * width * 3..][..row.len()].copy_from_slice(row);
+    }
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// The size Youtu-VL's processor resizes an image to: each side scaled
+/// and rounded up to whole squares of two by two patches, the scale
+/// lowered by fiftieths, in double precision as Python does it, while the
+/// image would have more than `max_patches` patches.
+fn youtu_size(width: usize, height: usize, patch: usize, max_patches: usize) -> (usize, usize) {
+    let square = (patch * MERGE) as f64;
+    let side = |scale: f64, size: usize| -> usize {
+        let scaled = ((size as f64 * scale) / square).ceil() * square;
+        scaled.max(square) as usize
+    };
+    let mut scale = 1.0f64;
+    loop {
+        let (w, h) = (side(scale, width), side(scale, height));
+        let patches = (h as f64 / patch as f64) * (w as f64 / patch as f64);
+        if patches <= max_patches as f64 || scale <= 0.0 {
+            return (w, h);
+        }
+        scale -= 0.02;
+    }
+}
+
 /// The angles of each patch's 2D rope: for a head of `head_dim`, half its
 /// pairs turn by the patch's line and half by its column, each half with
 /// frequencies from the top, as ggml's vision rope computes them in single
 /// precision.
-fn rope_angles(patches: &[(usize, usize)], head_dim: usize) -> Vec<f32> {
+pub(crate) fn rope_angles(patches: &[(usize, usize)], head_dim: usize) -> Vec<f32> {
     let pairs = head_dim / 2;
     let scale = ROPE_BASE.powf(-2.0 / pairs as f32);
     let mut out = Vec::with_capacity(patches.len() * head_dim);
@@ -616,7 +797,12 @@ fn resized_positions(
 
 /// The patch convolution of Qwen's encoders: two kernels, for two frames of
 /// a video, which an image reads both of. Added into one, in floats.
-fn patch_kernels(projector: &Projector, width: usize, patch: usize) -> Result<(Linear, Mapping)> {
+fn patch_kernels(
+    projector: &Projector,
+    width: usize,
+    patch: usize,
+    pixels_first: bool,
+) -> Result<(Linear, Mapping)> {
     let first = vit::matrix_of(projector, "v.patch_embd.weight", width)?;
     let cols = 3 * patch * patch;
     if first.matrix.cols != cols {
@@ -640,6 +826,17 @@ fn patch_kernels(projector: &Projector, width: usize, patch: usize) -> Result<(L
         if let Some(second) = &second {
             read(second, row, &mut other);
             vit::add(out, &other);
+        }
+        if pixels_first {
+            // A map of each pixel's three channels side by side, line by
+            // line (SigLIP 2's patches), into the convolution's order of a
+            // plane of each channel.
+            other.copy_from_slice(out);
+            for channel in 0..3 {
+                for pixel in 0..patch * patch {
+                    out[channel * patch * patch + pixel] = other[pixel * 3 + channel];
+                }
+            }
         }
     }
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -693,6 +890,43 @@ mod tests {
         // A half rounds to even, as Python's round does: 48 / 32 = 1.5.
         assert_eq!(smart_size(48, 80, 32, 0, usize::MAX).0, 64);
         assert_eq!(smart_size(80, 80, 32, 0, usize::MAX).0, 64);
+    }
+
+    #[test]
+    fn glm5_puts_images_on_a_canvas_as_its_processor_does() {
+        // A photo fits: its sides rounded up to whole squares of 28, the
+        // image as it is at the top left.
+        assert_eq!(
+            glm5_canvas(640, 488, 28, 12_544, 6_272_000),
+            ((644, 504), (640, 488))
+        );
+        // A small image grows to 16 squares at least.
+        let ((w, h), (iw, ih)) = glm5_canvas(50, 50, 28, 12_544, 6_272_000);
+        assert!(w * h >= 12_544 && iw <= w && ih <= h, "{w} {h} {iw} {ih}");
+        // A large one shrinks to the tallest canvas within the most.
+        let ((w, h), (iw, ih)) = glm5_canvas(8000, 6000, 28, 12_544, 6_272_000);
+        assert!(w * h <= 6_272_000 && w % 28 == 0 && h % 28 == 0, "{w} {h}");
+        assert!(
+            iw <= w && ih <= h && iw * 6000 / 8000 <= ih + 1,
+            "{iw} {ih}"
+        );
+    }
+
+    #[test]
+    fn youtu_vl_sizes_images_as_its_processor_does() {
+        // What `get_image_size_for_patches` of Youtu-VL's processor gives,
+        // with patches of 16 and at most 36,864 of them.
+        for ((width, height), expected) in [
+            ((640, 488), (640, 512)),
+            ((654, 150), (672, 160)),
+            ((1100, 900), (1120, 928)),
+            ((4000, 3000), (3520, 2656)),
+            ((8000, 6000), (3520, 2656)),
+            ((10, 10), (32, 32)),
+            ((6000, 100), (6016, 128)),
+        ] {
+            assert_eq!(youtu_size(width, height, 16, YOUTU_MAX_PATCHES), expected);
+        }
     }
 
     #[test]

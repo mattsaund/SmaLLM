@@ -37,7 +37,7 @@ Each module depends only on the ones below it in this list:
 | `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
-| `speech` | Text to speech: OuteTTS's codes, and their wave. |
+| `speech` | Text to speech: OuteTTS's codes and their wave, and models that speak through synthesizers. |
 
 The program in `cli` and the C API in `capi` are two users of
 this library. Neither reaches past its public functions.
@@ -869,16 +869,62 @@ a frame of 1,282 floats for each: the logs of the magnitudes and the phases
 of a spectrum of 641 bins.
 
 `Vocoder::wave` turns each frame into 1,280 samples with an inverse Fourier
-transform (`audio/fft.rs`, mixed radix, since 1,280 is no power of two),
-weighs them with a Hann window and adds them up where they overlap, three
-quarters of each. Dividing by the sum of the squared windows evens out the
-overlaps. Each code makes 320 samples, 1/75 of a second at 24 kHz. The
-transform counts the first and the last bin twice, as llama.cpp's did, so
-that its waves agree with llama.cpp's to 70 dB.
+transform (`audio/istft.rs`, on the mixed radix transform of `audio/fft.rs`,
+since 1,280 is no power of two), weighs them with a Hann window and adds
+them up where they overlap, three quarters of each. Dividing by the sum of
+the squared windows evens out the overlaps. Each code makes 320 samples,
+1/75 of a second at 24 kHz. The transform counts the first and the last bin
+twice, as llama.cpp's did, so that its waves agree with llama.cpp's to 70 dB.
 
 The prompt, the cleaning of the text and the choice of the next code follow
 llama.cpp's former `tts` tool, which `tools/reference/tts.cpp` keeps for the
 golden test.
+
+Other models speak through a synthesizer in their mmproj file, as llama.cpp
+runs them with `llama-tts`. The file's side that makes sound is read beside
+its encoders (`media/projector.rs`), and `media/synth/` binds it by its kind.
+A family's loop in `speech/` runs the language model and its synthesizer
+together, and `speech::Voice` picks the loop by the kind. Synthesizers that
+draw noise draw it from `std::mt19937` and libstdc++'s distributions, which
+`media/synth/random.rs` follows to the bit, so that a seed makes the noise
+llama.cpp makes.
+
+Soprano is a Qwen3 of 80 million parameters whose vocabulary is 8,000
+tokens of speech and some letters. After `[STOP][TEXT]`, the text and
+`[START]`, it writes speech tokens until `[STOP]`. What is spoken is not the
+tokens but the hidden states that chose them, after the model's last norm.
+Its synthesizer, a Vocos decoder, stretches them to four rows each along the
+line from one to the next, runs them through eight ConvNeXt blocks, and
+makes a spectrum of 1,025 bins of each row. The inverse transform of those,
+512 samples apart, is 2,048 samples a token at 32 kHz. Soprano's own code
+drops the first and the last bin before the transform and chooses each token
+as the most likely one after a penalty of 1.2 on what was said already. The
+engine does both, where llama.cpp does neither. Given the same states, the
+waves of the two engines agree to 110 dB when llama.cpp computes in floats.
+The decoder turns the smallest differences of the states into differences of
+phase, so the two engines' whole waves agree less than their spectra do.
+
+LFM3-Omni speaks in frames of 80 ms, each twelve codes of a liquid codec.
+After its "tts" prompt, every step of the language model is a frame. A depth
+decoder (`media/synth/lfm3speech.rs`) maps the hidden state to a row for each
+codebook, adds the embedding of each code that is known and a mask where it
+is not, and runs three LFM3 layers in which every row sees every other. Each
+row's codebook scores its codes, and four codebooks are drawn at a time, in
+an order that `std::shuffle` draws from the seed (MaskGIT). The sum of the
+frame's codes in another table is what the language model reads next, a row
+in the place of a token. The codec (`media/synth/lfm3codec.rs`) turns each
+code into four numbers of a finite scalar quantizer, maps a frame to six
+rows, and runs eight LFM3 layers of short convolutions and attention to the
+30 rows up to each, both causal, so that it decodes a frame at a time with
+what it keeps of the frames before. Each row ends as a spectrum of 641 bins,
+and the inverse transform makes it 320 samples at 24 kHz.
+
+These models run a few rows at a time, 12 in the depth decoder and 6 a frame
+in the codec, against weights in Q8_0. Their multiply turns each row of the
+weights into floats once and takes its dot products with every row there,
+since the packed matrix multiply of the encoders costs more than the
+products when there are so few rows. The rows stay floats, as the encoders'
+do.
 
 ## Hearing
 
@@ -992,8 +1038,9 @@ prompt with one.
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- Images and sounds are read on the CPU alone, and images through the
-  encoders of a few families.
+- Images and sounds are read on the CPU alone.
+- Speech comes from OuteTTS, Soprano and LFM3-Omni. llama.cpp's other
+  synthesizers are not in yet.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

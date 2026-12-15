@@ -73,8 +73,12 @@ The leads in speed, memory and size have to hold. These come first:
       for halves), read in squares of 2 by 2 patches. With float rows it matches llama.cpp computing in floats to
       1.000000, where 8-bit rows end 0.985 from exact on a small image (one row 0.71). It encodes a photo 1.2 times as
       fast as llama.cpp, and a small image about as fast.
-- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.7's (4.6's with a 2D canvas of positions in its
-      model), Inkling 2's and the rest.
+- [x] The other encoders of images that llama.cpp has (0.8.1): Step3-VL, dots3-note, MiniMax-M3, MiniCPM-V 4.7 (4.6's
+      with a 2D canvas of positions in its model), GLM-5.3-Flash, Reka Edge, SenseNova U1, DeepSeek-V4, Command A,
+      Hy4, MiMo-V2.5, Nemotron Omni, CogVLM and CogVLM2, each following its model's code where llama.cpp departs.
+- [x] The language models that read images with more than rows (0.8.1): CogVLM's visual experts, SenseNova's turns
+      by line and column, DeepSeek V4's and V4.1's routing of image rows and V4's two-way block, and Hy 4 Flash's
+      M-RoPE and Engram.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
@@ -91,13 +95,34 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Kimi K3.1's: Kimi K2.5's with RMS norms, wider heads, bilinear positions and a normed projector.
 - [x] EXAONE 4.5's: Qwen2.5-VL's with fewer heads of keys and values.
 - [x] Ling 3 VL's: Qwen3-VL's without the deepstack, a norm of each patch before the merger.
+- [x] Youtu-VL's: SigLIP 2's blocks in Qwen2.5-VL's windows, the whole image in the blocks its file lists, sized
+      and resized as Tencent's processor does it.
+- [x] Phi-4-reasoning-vision's: SigLIP 2 at the image's own size, sized as Microsoft's processor does it, an exact
+      GELU in the projector. Rows only: its model of 15B is too large to keep for a golden test.
+- [x] Inkling 2's: a ViT with a class row, resized positions, layer scales and a 2D rope, padded to whole squares
+      and merged in them. Rows only: its model, 17.6 GB, is too large to keep for a golden test.
+- [x] Muse Glimmer's: fifty blocks with a 2D rope in windows of 32 by 32 patches, a channel-first pixel shuffle and
+      a three-map adapter. Rows only, against llama.cpp and a computation in double precision.
+- [x] Muse Spark's encoder of sounds: a pyramid of causal convolutions over the waveform at 24 kHz. Rows only.
+- [x] DeepSeek-V4.1's: a ViT with Qwen's 2D rope, an aligner of 3 by 3 squares and a block with start, newline and
+      end rows from the file. Rows only. DeepSeek-V4's (`deepseek4v`, the same with another block) has no file
+      published.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
-- [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in
-      llama.cpp but has no graph there.
+- [x] The other encoders of sounds that llama.cpp has (0.8.1): VibeVoice-ASR, dots3-note, MiMo-V2.5, Nemotron
+      Transcribe and Voxtral Realtime, which transcribes as it hears. Gemma 3n's too, which llama.cpp names but has
+      no graph for, checked against transformers.
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.
+- [x] Soprano through the synthesizer of its mmproj file, with `smallm speak --mmproj`, and what llama.cpp's other
+      synthesizers share: their files, its random numbers, WAV files of two channels and `tools/reference/gen.c`.
+- [x] LFM3-Omni through its mmproj file: its depth decoder, its liquid codec a frame at a time, and the orders of
+      `std::shuffle`.
+- [ ] LFM3-Omni's other modes of speech: text that turns into speech in a conversation, and its voices and
+      languages as options.
+- [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
+- [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
 - [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
       others): their codecs, decoders and voices.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
@@ -175,8 +200,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
-- [ ] `clip`: llama.cpp's encoders of images and sounds. 0.8.0 takes the twelve families most used, the rest the
-      releases after it (see "Planned next").
+- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds, and the
+      synthesizers of Soprano and LFM3-Omni. Left: 19 kinds that make speech (the audio sides above, with Moshi's input).
 
 ## Done
 
@@ -206,7 +231,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.8.0
+- [x] Tagged releases, the latest 0.8.1
 
 ## Fixes from board testing
 

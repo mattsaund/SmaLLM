@@ -1102,7 +1102,10 @@ fn the_text_of_image_models_rotates_in_its_own_ways() {
         let layer = stretched(arch);
         assert_eq!((layer.rope_scale, layer.stretched), (1.0, false), "{arch}");
     }
-    assert_eq!(stretched("cogvlm").rope_base, 10000.0);
+    assert_eq!(stretched("cogvlm").rope_base, 500.0);
+    // The first CogVLM's files have no base.
+    let first = config(&base("cogvlm")).unwrap().layers[0].clone();
+    assert_eq!(first.rope_base, 10000.0);
     assert_eq!(stretched("deepseek2-ocr").rope_dims, 8);
     let layer = stretched("sensenova_u1");
     assert_eq!((layer.rope_base, layer.rope_dims), (500.0, 4));

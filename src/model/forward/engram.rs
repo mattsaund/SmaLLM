@@ -30,6 +30,7 @@ use super::{Pass, Phase, SharedOutput, each_row, read_row, rms_norm_in_place, rm
 use crate::kernels::Kernels;
 use crate::model::engram::{EngramLayerWeights, EngramTable};
 use crate::model::matmul::Target;
+use crate::model::media::is_media;
 use crate::tensor::f16::e4m3_to_f32;
 
 /// What Hy 4 Flash's norms divide by at least.
@@ -75,6 +76,9 @@ impl Pass<'_, '_> {
         // take nothing from the table.
         s.rows.resize(rows.len() * wide, 0.0);
         let (mut picked, mut known) = (Vec::new(), vec![true; rows.len()]);
+        // Rows of media pass through untouched, as the models' codes shut
+        // their gates (DeepSeek V4.1, Hy 4 Flash).
+        let mut media = vec![false; rows.len()];
         let mut before: Vec<u32> = Vec::new();
         for part in self.parts.iter() {
             let first = rows.start.max(part.rows.start);
@@ -88,6 +92,7 @@ impl Pass<'_, '_> {
                 before.extend(&part.tokens[at.saturating_sub(engram.tokens)..at]);
                 let known = &mut known[row - rows.start];
                 *known = engram.hash(own, part.tokens[at], &before, &mut picked);
+                media[row - rows.start] = is_media(part.tokens[at]);
                 let out = &mut s.rows[(row - rows.start) * wide..][..wide];
                 for (&number, out) in picked.iter().zip(out.chunks_exact_mut(width)) {
                     match &table.table {
@@ -141,7 +146,7 @@ impl Pass<'_, '_> {
         ]
         .map(|buffer| SharedOutput(buffer.as_mut_ptr()));
         each_row(pool, count, all, &|row| {
-            if !known[row] && w.norms.is_some() {
+            if media[row] || !known[row] && w.norms.is_some() {
                 return;
             }
             // SAFETY: all of them hold a row for each token, after those kept

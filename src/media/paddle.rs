@@ -15,6 +15,11 @@
 //! dots.ocr's image is stretched to its size, with halves rounded to even as
 //! Python rounds. It has no learned positions, RMS norms in its blocks and
 //! after them, and an exact GELU in its network.
+//!
+//! dots3-note's (`dots3note_v`) is dots.ocr's, with experts in its later
+//! blocks (see `vit.rs`). Its processor is Qwen2-VL's, which stretches the
+//! image as dots.ocr's does. llama.cpp keeps the image's shape and pads it
+//! instead, and rounds halves up.
 
 use std::sync::Arc;
 
@@ -66,7 +71,7 @@ impl PaddleVision {
             _ if file.get_bool("clip.use_silu") == Some(true) => Activation::Silu,
             _ => Activation::GeluQuick,
         };
-        let dots = settings.projector == "dots_ocr";
+        let dots = matches!(settings.projector.as_str(), "dots_ocr" | "dots3note_v");
         let mut vit = Vit::bind(
             projector,
             settings.layers,
@@ -104,6 +109,7 @@ impl PaddleVision {
         let merge = match dots {
             true => file
                 .get_usize("clip.vision.projector.scale_factor")
+                .or_else(|| file.get_usize("clip.vision.spatial_merge_size"))
                 .unwrap_or(2),
             false => MERGE,
         };

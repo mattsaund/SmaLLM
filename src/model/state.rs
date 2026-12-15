@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use super::media::{Layout, Media, Span, is_media};
+use super::media::{Canvas, Layout, Media, Span, is_media};
 use super::session::{NO_TOKEN, Session};
 use crate::error::{Error, Result};
 
@@ -265,7 +265,7 @@ impl Session {
     /// must be [`NO_TOKEN`].
     fn restore_media(&self, tokens: &[u32], input: &mut Reader<'_>) -> Result<Vec<Span>> {
         let config = self.model().config();
-        let grid = config.rope_sections.is_some();
+        let grid = config.places_media();
         let count = input.count(tokens.len())?;
         let mut spans: Vec<Span> = Vec::with_capacity(count);
         for _ in 0..count {
@@ -303,10 +303,24 @@ fn save_media(out: &mut Writer<'_>, span: &Span) -> Result<()> {
         Layout::Line => (0, media.len(), 1),
         Layout::Grid { width, height } => (1, width, height),
         Layout::Framed { width, height } => (2, width, height),
+        Layout::Canvas(canvas) => (3, canvas.overview.0, canvas.overview.1),
+        Layout::Plane { width, height } => (4, width, height),
+        Layout::Joined => (5, media.len(), 1),
     };
     out.u32(kind)?;
     out.u64(width as u64)?;
     out.u64(height as u64)?;
+    if let Layout::Canvas(canvas) = media.layout() {
+        for side in [
+            canvas.slices.0,
+            canvas.slices.1,
+            canvas.slice.0,
+            canvas.slice.1,
+        ] {
+            out.u64(side as u64)?;
+        }
+        out.u32(u32::from(canvas.newline))?;
+    }
     out.u32(u32::from(media.is_together()))?;
     out.u64(media.id())?;
     out.u64(media.width() as u64)?;
@@ -320,6 +334,20 @@ fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<
     let kind = input.u32()?;
     let width = input.count(n_ctx)?;
     let height = input.count(n_ctx)?;
+    // A canvas has the shape of its slices after its whole image's, and
+    // whether it ends in a line break.
+    let mut sides = [0usize; 4];
+    let mut newline = false;
+    if kind == 3 {
+        for side in &mut sides {
+            *side = input.count(n_ctx)?;
+        }
+        newline = match input.u32()? {
+            0 => false,
+            1 => true,
+            _ => return Err(damaged()),
+        };
+    }
     let together = input.u32()?;
     let id = input.u64()?;
     if input.count(row_width)? != row_width || together > 1 {
@@ -330,6 +358,14 @@ fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<
         0 if height == 1 && width == len => Layout::Line,
         1 => Layout::Grid { width, height },
         2 => Layout::Framed { width, height },
+        3 => Layout::Canvas(Canvas {
+            overview: (width, height),
+            slices: (sides[0], sides[1]),
+            slice: (sides[2], sides[3]),
+            newline,
+        }),
+        4 => Layout::Plane { width, height },
+        5 if height == 1 && width == len => Layout::Joined,
         _ => return Err(damaged()),
     };
     let mut rows = vec![0.0; len * row_width];

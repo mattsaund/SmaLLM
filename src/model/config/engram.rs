@@ -5,6 +5,7 @@
 use super::meta::Meta;
 use super::{Config, Mixer};
 use crate::error::{Error, Result};
+use crate::model::media::is_media;
 
 /// A table of rows that each token and those before it are hashed to. Some
 /// layers add to the streams what they make of the rows.
@@ -32,6 +33,12 @@ pub struct Engram {
     /// with this many taps, which lie `tokens` positions apart. Zero for the
     /// other forms.
     pub taps: usize,
+    /// The token that a row of media is hashed as in the tokens after it
+    /// (Hy 4 Flash's image placeholder, which its code hashes). Without
+    /// one, nothing is hashed from a row of media on back, as DeepSeek
+    /// V4.1's code hashes. A row of media takes nothing from the table
+    /// either way.
+    pub media_token: Option<u32>,
 }
 
 /// How one layer hashes.
@@ -70,6 +77,10 @@ impl Engram {
 
     /// The number that stands for `token`. `None` where there is none.
     fn number(&self, token: u32) -> Option<u32> {
+        // A row of media is not a token of the map.
+        if is_media(token) {
+            return None;
+        }
         match self.token_map.is_empty() {
             true => Some(token),
             false => self.token_map.get(token as usize).copied(),
@@ -92,6 +103,10 @@ impl Engram {
         rows.clear();
         for back in 1..self.tokens {
             let there = before.len().checked_sub(back).map(|index| before[index]);
+            let there = there.map(|token| match self.media_token {
+                Some(media) if is_media(token) => media,
+                _ => token,
+            });
             // Nothing is hashed beyond the end of another text.
             let there = there.filter(|&token| !self.token_map.is_empty() || token != self.pad);
             let number = there.and_then(|token| self.number(token));
@@ -189,6 +204,7 @@ impl Config {
             pad,
             normalized,
             taps,
+            media_token: None,
         });
         Ok(())
     }
@@ -215,6 +231,7 @@ mod tests {
             pad: 4,
             normalized: false,
             taps: 0,
+            media_token: None,
         };
         assert_eq!((engram.columns(), engram.rows()), (4, 119));
         let mut rows = Vec::new();
@@ -259,5 +276,42 @@ mod tests {
         assert!(engram.hash(&layer, 4, &[7, 6], &mut rows));
         let two = (4 * 3) ^ 6u64.wrapping_mul(1 << 63 | 5);
         assert_eq!(rows[2], ((two ^ (7 * 7)) % 17 + 24) as usize);
+    }
+
+    #[test]
+    fn a_row_of_media_is_hashed_as_its_model_hashes_it() {
+        use crate::model::media::MEDIA_BIT;
+        let layer = EngramLayer {
+            layer: 0,
+            multipliers: vec![3, 5, 7],
+            offsets: vec![0, 11, 24, 100],
+            sizes: vec![11, 13, 17, 19],
+        };
+        let media = MEDIA_BIT | 1234;
+        let mut engram = Engram {
+            tokens: 3,
+            heads: 2,
+            width: 8,
+            layers: vec![layer.clone()],
+            token_map: vec![9, 1, 2, 1, 4, 3],
+            pad: 4,
+            normalized: true,
+            taps: 0,
+            media_token: Some(5),
+        };
+        let (mut ours, mut placeholder) = (Vec::new(), Vec::new());
+        // Hy 4 Flash: the row stands as its placeholder, token 5.
+        assert!(engram.hash(&layer, 2, &[1, media], &mut ours));
+        assert!(engram.hash(&layer, 2, &[1, 5], &mut placeholder));
+        assert_eq!(ours, placeholder);
+        // The row itself takes nothing from the table.
+        assert!(!engram.hash(&layer, media, &[1, 2], &mut ours));
+        // DeepSeek V4.1: nothing is hashed from the row on back, as at the
+        // start of a context.
+        (engram.normalized, engram.media_token) = (false, None);
+        let mut start = Vec::new();
+        assert!(engram.hash(&layer, 2, &[1, media], &mut ours));
+        assert!(engram.hash(&layer, 2, &[], &mut start));
+        assert_eq!(ours, start);
     }
 }

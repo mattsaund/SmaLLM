@@ -95,7 +95,9 @@ pub use encoder::ENCODERS;
 pub use head_norm::HeadNorm;
 pub use kv::CacheType;
 pub(crate) use matmul::{ActScratch, Engine, Target};
-pub use media::{Layout, MEDIA_BIT, Media, Placed, Prompt, hash_bytes, is_media, media_token};
+pub use media::{
+    Canvas, Layout, Lead, MEDIA_BIT, Media, Placed, Prompt, hash_bytes, is_media, media_token,
+};
 pub use profile::{Phase, Profile};
 pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
 pub use t5::{CrossWeights, T5Weights};
@@ -108,7 +110,7 @@ pub use weights::{
     PerLayerInputs, PerLayerWeights, SwitchedMap, Taps, TimeMix, TimeMix6, TimeMix7,
     TimeMixVersion, ValueExperts, Values, Weights,
 };
-pub(crate) use weights::{matrix, norm, optional_vector, vector};
+pub(crate) use weights::{matrix, norm, optional_vector, stacked, vector};
 
 /// The text sides of speech models, as named in `general.architecture`. What
 /// they read or put out is made by an audio side, in a file of its own.
@@ -285,12 +287,47 @@ impl Model {
     /// too.
     pub fn takes_embeddings(&self) -> bool {
         let (config, weights) = (&self.config, &self.weights);
-        config.arch != "cogvlm"
-            && config.engram.is_none()
+        // CogVLM reads images with its blocks' visual experts.
+        let experts = weights.layers.iter().all(|layer| layer.visual.is_some());
+        // DeepSeek V4's layers that route a token by its id route a row of
+        // media by its scores, with a bias of their own for such rows.
+        let routed = weights
+            .layers
+            .iter()
+            .filter_map(|layer| layer.experts())
+            .all(|experts| experts.by_token.is_none() || experts.media_bias.is_some());
+        // Engram gives a row of media nothing. DeepSeek V4.1's code hashes
+        // nothing across it, Hy 4 Flash's hashes it as its placeholder.
+        let engram = config
+            .engram
+            .as_ref()
+            .is_none_or(|engram| config.arch == "deepseek41" || engram.media_token.is_some());
+        (!config.visual_experts || experts)
+            && engram
             && config.switch.is_none()
-            && config.hash_layers == 0
+            && routed
             && weights.extras.value_embd.is_none()
             && weights.inkling.is_none()
+    }
+
+    /// The embedding of `token`, the row of the model's table, before any
+    /// scale the model gives it. A model that transcribes as it hears
+    /// (Voxtral Realtime) reads it added to a row of sound.
+    pub fn token_row(&self, token: u32) -> Result<Vec<f32>> {
+        if token as usize >= self.config.n_vocab {
+            return Err(Error::invalid(format!(
+                "token id {token} is outside the vocabulary of {}",
+                self.config.n_vocab
+            )));
+        }
+        let mut row = vec![0.0f32; self.config.n_embd];
+        forward::read_row(
+            self.gguf().mapping(),
+            &self.weights.token_embd,
+            token as usize,
+            &mut row,
+        );
+        Ok(row)
     }
 
     /// True for draft models that only guess the next tokens of another
