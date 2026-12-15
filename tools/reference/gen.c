@@ -154,7 +154,10 @@ int main(int argc, char ** argv) {
     params.use_gpu = false;
     params.print_timings = false;
     params.n_threads = threads;
-    params.warmup = false;
+    // Warmed up as llama-tts does. Without it, the first step builds its
+    // graph lazily from what it is given, and a GEN_WAV step first gives a
+    // GEN_CODE graph (Pocket TTS's, Moshi's) a placeholder too small for it.
+    params.warmup = true;
     mtmd_context * ctx = mtmd_init_from_file(argv[3], model, params);
     if (!ctx) { fprintf(stderr, "cannot load the mmproj file\n"); return 1; }
     const struct mtmd_gen_audio_info about = mtmd_gen_audio_get_info(ctx);
