@@ -20,6 +20,27 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   encoders, `smallm info` names their synthesizers, and the others that
   llama.cpp has have what they share: its random numbers to the bit, WAV
   files of two channels, the inverse STFT, and `tools/reference/gen.c`.
+- **Pocket TTS speaks, in the voice of a recording.** Its transformer reads
+  a voice, the text and a row that starts the speech, and each hidden state
+  goes through its flow, which makes a latent of 32 floats from noise, and a
+  head that scores the end of the speech. Kyutai's Mimi codec makes the
+  sound, 1,920 samples a frame at 24 kHz, as a stream. `smallm speak
+  --voice` takes the recording, which Mimi's encoder and a map read, or the
+  name of one of the file's own voices. The loop is llama.cpp's, and the
+  model's own code where llama.cpp departs from it: the frames after the end
+  come from the number of words, and letters of any script start and end the
+  text. Its waves of the same latents agree with llama.cpp's to 64 dB, its
+  whole loop ends on the same frame as llama.cpp's, and two sentences of 8.6
+  seconds, said in 0.9 seconds on six performance cores of an i7-14700K,
+  come back word for word through Qwen3-ASR. Mimi decodes 10 seconds in 0.29
+  seconds there, where llama.cpp takes 0.34.
+- **Moshi's ear and voice.** For Hibiki, Mimi's encoder and its split
+  quantizer turn each 80 ms of what it hears into eight codes, the codes
+  llama.cpp finds, and those into the rows of the language model's tables.
+  Its depformer draws the codes it speaks, the same as llama.cpp's where each
+  is the most likely one, and Mimi makes their sound. As Moshi's own code
+  does and llama.cpp does not, Mimi's networks compute the exact GELU. The
+  loop that runs them as a conversation is still to come.
 - **Youtu-VL sees.** Its encoder puts SigLIP 2's blocks, with layer norms
   and GELU networks, in Qwen2.5-VL's windows of squares, and the four blocks
   its file lists see the whole image. Its merger starts with an RMS norm. The

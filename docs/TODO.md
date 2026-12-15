@@ -119,8 +119,12 @@ The leads in speed, memory and size have to hold. These come first:
       synthesizers share: their files, its random numbers, WAV files of two channels and `tools/reference/gen.c`.
 - [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
 - [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
-- [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
-      others): their codecs, decoders and voices.
+- [x] Pocket TTS through its synthesizer, with `smallm speak --voice`: Mimi's codec both ways, the flow, its
+      encoder of voices and the file's own voices.
+- [x] Moshi's ear and voice for Hibiki: Mimi's codes of what it hears, the depformer and Mimi's decoder.
+- [ ] Moshi's loop, which listens and speaks at once, and llama.cpp's realtime server for it.
+- [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, ZONOS3 and others):
+      their codecs, decoders and voices.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
