@@ -57,13 +57,15 @@ const ROPE_BASE: f64 = 10_000.0;
 /// The epsilon of the transformer's layer norms.
 const EPS: f32 = 1e-5;
 
-/// Frames run through at a time. A call of more frames goes through in
-/// pieces of this many, the state carried from one to the next, which keeps
-/// the memory of the stages at 24 kHz small whatever the call's length.
-const BLOCK_FRAMES: usize = 4;
+/// Frames run through at a time, as many as llama.cpp's loop decodes at
+/// once. A call of more frames goes through in pieces of this many, the
+/// state carried from one to the next, which keeps the memory of the stages
+/// at 24 kHz small whatever the call's length.
+const BLOCK_FRAMES: usize = 8;
 
-/// Output steps of a convolution gathered at a time.
-const GATHER_STEPS: usize = 512;
+/// Output steps of a convolution gathered at a time: enough that the
+/// multiply has work for a dozen threads.
+const GATHER_STEPS: usize = 2048;
 
 /// Floats of a transposed convolution's taps made at a time.
 const SPREAD_FLOATS: usize = 1 << 20;
@@ -140,7 +142,8 @@ impl Conv {
     /// The convolution of `x`, steps of `inputs` channels, a whole number of
     /// strides of them, after the steps in `context`. The context becomes
     /// the last steps read. The patches each output reads are gathered a
-    /// few hundred at a time and multiplied by the kernel.
+    /// few thousand at a time, on the projector's threads, and multiplied by
+    /// the kernel.
     fn run(&self, projector: &Projector, context: &mut [f32], x: &[f32]) -> Vec<f32> {
         let (k, s, c) = (self.kernel, self.stride, self.inputs);
         let count = x.len() / c / s;
@@ -158,15 +161,21 @@ impl Conv {
         for (piece, out) in out.chunks_mut(GATHER_STEPS * outputs).enumerate() {
             let rows = out.len() / outputs;
             let patches = &mut patches[..rows * cols];
-            for (row, patch) in patches.chunks_exact_mut(cols).enumerate() {
-                let first = (piece * GATHER_STEPS + row) * s;
-                for tap in 0..k {
-                    let step = &padded[(first + tap * self.dilation) * c..][..c];
-                    for (channel, &value) in step.iter().enumerate() {
-                        patch[channel * k + tap] = value;
+            let at = super::SharedOut(patches.as_mut_ptr());
+            projector.pool().ranges(rows, 256, &|range| {
+                for row in range {
+                    // SAFETY: each row's patch is written by one thread,
+                    // inside `patches`.
+                    let patch = unsafe { at.slice(row * cols, cols) };
+                    let first = (piece * GATHER_STEPS + row) * s;
+                    for tap in 0..k {
+                        let step = &padded[(first + tap * self.dilation) * c..][..c];
+                        for (channel, &value) in step.iter().enumerate() {
+                            patch[channel * k + tap] = value;
+                        }
                     }
                 }
-            }
+            });
             vit::multiply(projector, patches, cols, &mut [(&self.map, out)]);
         }
         let kept = context.len();
@@ -1127,13 +1136,7 @@ fn transposed(
 /// The ELU of every value, `x` or `e^x - 1` below zero, as Mimi's
 /// activations are, on the projector's threads for long rows.
 fn elu(projector: &Projector, x: &mut [f32]) {
-    let each = |piece: &mut [f32]| {
-        for value in piece.iter_mut() {
-            if *value < 0.0 {
-                *value = value.exp_m1();
-            }
-        }
-    };
+    let each = |piece: &mut [f32]| piece.iter_mut().for_each(|value| *value = elu_of(*value));
     if x.len() < 1 << 16 {
         return each(x);
     }
@@ -1143,6 +1146,22 @@ fn elu(projector: &Projector, x: &mut [f32]) {
         let mut piece = pieces[index].lock().unwrap_or_else(|p| p.into_inner());
         each(&mut piece);
     });
+}
+
+/// The ELU of `x`, in operations that vectorize: `e^x - 1` from the
+/// engine's exponential below -1/2, and from the first terms of its series
+/// above, where `e^x - 1` would lose the digits of a small result. Both are
+/// within four parts in ten million of it.
+#[inline(always)]
+fn elu_of(x: f32) -> f32 {
+    let mut series = 1.0 / 40320.0;
+    for coefficient in [5040.0, 720.0, 120.0, 24.0, 6.0, 2.0, 1.0] {
+        series = series * x + 1.0 / coefficient;
+    }
+    let series = series * x;
+    let far = crate::kernels::exp_approx(x) - 1.0;
+    let below = if x > -0.5 { series } else { far };
+    if x < 0.0 { below } else { x }
 }
 
 /// The GELU of every value of `x`, rows of `width`, of the given form.
@@ -1980,6 +1999,24 @@ pub(crate) mod tests {
             decoder.decode(&projector, &[1, 5, 0]).is_err(),
             "a code past its book"
         );
+    }
+
+    #[test]
+    fn the_elu_is_close_to_the_exact_one() {
+        for step in -40_000..=10_000 {
+            let x = step as f32 / 1000.0;
+            let exact = match x < 0.0 {
+                true => f64::from(x).exp_m1(),
+                false => f64::from(x),
+            };
+            let got = f64::from(elu_of(x));
+            // A few parts in ten million of the value, or of the float's
+            // step near zero.
+            let allowed = 4e-7 * exact.abs().max(1e-3);
+            assert!((got - exact).abs() <= allowed, "{x}: {got} for {exact}");
+        }
+        assert_eq!(elu_of(-1e-30), -1e-30);
+        assert_eq!(elu_of(-200.0), -1.0);
     }
 
     #[test]
