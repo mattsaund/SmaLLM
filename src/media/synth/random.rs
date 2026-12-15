@@ -155,7 +155,9 @@ impl Normal {
     /// `2 * u - 1` is computed in double precision in libstdc++, but it is
     /// exact there, so rounding it to a float once is what floats give.
     /// The logarithm is the C library's `logf`, which Rust calls too. glibc
-    /// and musl share one; other systems may differ in the last bit.
+    /// and musl share one on Linux. musl's for 32-bit x86 runs on the x87
+    /// unit, and other systems have their own, so there a value may differ
+    /// in its last bit.
     pub fn sample(&mut self, rng: &mut Mt19937) -> f32 {
         let value = match self.saved.take() {
             Some(saved) => saved,
@@ -269,8 +271,13 @@ mod tests {
 
     /// A million values, for the rare paths: points outside the circle,
     /// and logarithms near their roundings. The sum of their bits is
-    /// libstdc++'s.
+    /// libstdc++'s. It runs where the C library's `logf` is the one glibc
+    /// and musl share, since another one moves a value by its last bit.
     #[test]
+    #[cfg_attr(
+        any(not(target_os = "linux"), target_arch = "x86"),
+        ignore = "this C library's logf differs from glibc's in the last bit"
+    )]
     fn a_million_normal_values_are_libstdcpps() {
         let mut rng = Mt19937::new(2024);
         let mut normal = Normal::new(0.0, 1.0);
