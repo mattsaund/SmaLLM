@@ -311,7 +311,8 @@ SmaLLM/
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
 │   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
-│   │   └── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
+│   │   ├── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
+│   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a recording
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

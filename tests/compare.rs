@@ -885,6 +885,99 @@ fn speech_matches_the_reference() {
     }
 }
 
+/// Compares what a model that listens as it speaks (Moshi) answers to a
+/// recording with what llama.cpp's loop answers, from `tools/reference/gen.c`,
+/// each text token and code the most likely one:
+///
+/// ```sh
+/// gen listen model.gguf mmproj.gguf heard.f32 reference.f32 > printed.txt
+/// SMALLM_COMPARE_LISTEN="model.gguf mmproj.gguf heard.f32 printed.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `heard.f32` holds raw 32-bit samples at 24 kHz. It prints where the text
+/// tokens part, if they do, and how far apart the waves and their spectra
+/// are. A sixth path is where to write this engine's wave.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn listening_matches_the_reference() {
+    use smallm::audio::wav::Sound;
+    use smallm::media::Projector;
+    use smallm::speech::Listener;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_LISTEN") else {
+        eprintln!("set SMALLM_COMPARE_LISTEN to \"model mmproj heard printed reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, projector, heard, printed, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_LISTEN needs five paths: model, mmproj, heard, printed, reference");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let listener = Listener::new(Arc::clone(&model), projector).expect("the listener binds");
+    let sound = Sound {
+        samples: floats(heard),
+        rate: 24_000,
+    };
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let theirs: Vec<u32> = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("tokens "))
+        .expect("gen printed the tokens")
+        .split_whitespace()
+        .map(|word| word.parse().unwrap())
+        .collect();
+    let mut options = listener.options();
+    options.sampler = smallm::SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let config = SessionConfig {
+        n_ctx: 2048,
+        cache: CacheType::F16,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    let start = std::time::Instant::now();
+    let answer = listener
+        .answer(&mut session, &sound, &options, |_| true)
+        .expect("an answer");
+    let took = start.elapsed();
+    let same = answer
+        .text
+        .iter()
+        .zip(&theirs)
+        .take_while(|(a, b)| a == b)
+        .count();
+    println!(
+        "{} text tokens here, {} in llama.cpp's, the same for the first {same}",
+        answer.text.len(),
+        theirs.len()
+    );
+    let spoken = &answer.spoken;
+    if let [out] = out {
+        let bytes: Vec<u8> = spoken
+            .samples
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+    }
+    let reference = floats(reference);
+    println!(
+        "{:.2} s of speech in {:.2} s: over {} samples the waves agree to {:.1} dB, their spectra \
+         to {:.1} dB",
+        spoken.seconds(),
+        took.as_secs_f64(),
+        spoken.samples.len().min(reference.len()),
+        decibels(&spoken.samples, &reference),
+        spectral_decibels(&spoken.samples, &reference),
+    );
+    assert_eq!(answer.text.len(), theirs.len(), "a token a frame");
+    assert_eq!(spoken.samples.len(), reference.len(), "as many samples");
+    assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
+}
+
 /// How far the magnitudes of the spectra of two waves are apart, as
 /// [`decibels`] measures waves: frames of 1,024 samples, 256 apart, under a
 /// Hann window. Phases are left out, which a listener does not hear.

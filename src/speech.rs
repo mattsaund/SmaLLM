@@ -27,14 +27,17 @@
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
 //! for each family. Soprano's is in `soprano.rs`, Pocket TTS's in
-//! `pocket.rs`.
+//! `pocket.rs`. Moshi listens as it speaks, and its loop is a [`Listener`]
+//! (`moshi.rs`).
 
+mod moshi;
 mod pocket;
 mod soprano;
 mod speaker;
 mod text;
 mod voice;
 
+pub use moshi::{Answer, Listener};
 pub use speaker::Speaker;
 pub use voice::Voice;
 

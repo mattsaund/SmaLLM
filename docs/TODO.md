@@ -122,7 +122,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Pocket TTS through its synthesizer, with `smallm speak --voice`: Mimi's codec both ways, the flow, its
       encoder of voices and the file's own voices.
 - [x] Moshi's ear and voice for Hibiki: Mimi's codes of what it hears, the depformer and Mimi's decoder.
-- [ ] Moshi's loop, which listens and speaks at once, and llama.cpp's realtime server for it.
+- [x] Moshi's loop, which listens and speaks at once, on a recording: `speech::Listener`.
+- [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out, and a command that runs Hibiki.
 - [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, ZONOS3 and others):
       their codecs, decoders and voices.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,

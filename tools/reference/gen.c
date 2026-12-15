@@ -14,6 +14,13 @@
 //                                             codes, and writes the hidden
 //                                             state to feed back, then any
 //                                             rows, as raw f32
+//   gen listen MODEL MMPROJ IN.f32 OUT.f32  the loop of a model that listens
+//                                             as it speaks (Moshi), as
+//                                             llama-server's realtime frames
+//                                             run it, on raw f32 samples at
+//                                             its rate, each text token and
+//                                             code the most likely one: prints
+//                                             the tokens, writes the samples
 //   gen speak MODEL MMPROJ TEXTFILE OUT.f32 [STATES.f32]
 //                                             the whole loop of llama-tts,
 //                                             each token the most likely one:
@@ -132,8 +139,9 @@ int main(int argc, char ** argv) {
     const int wav = strcmp(mode, "wav") == 0;
     const int code = strcmp(mode, "code") == 0;
     const int speak = strcmp(mode, "speak") == 0;
-    if (!info && !wav && !code && !speak) { fprintf(stderr, "the mode is info, wav, code or speak\n"); return 2; }
-    if ((wav || speak) && argc < 6) { fprintf(stderr, "%s MODEL MMPROJ IN OUT.f32\n", mode); return 2; }
+    const int listen = strcmp(mode, "listen") == 0;
+    if (!info && !wav && !code && !speak && !listen) { fprintf(stderr, "the mode is info, wav, code, speak or listen\n"); return 2; }
+    if ((wav || speak || listen) && argc < 6) { fprintf(stderr, "%s MODEL MMPROJ IN OUT.f32\n", mode); return 2; }
     if (code && argc < 7) { fprintf(stderr, "code MODEL MMPROJ CODE0 STATE.f32 OUT.f32 [CODES]\n"); return 2; }
     const char * threads_text = getenv("REF_THREADS");
     const int threads = threads_text ? atoi(threads_text) : 8;
@@ -208,6 +216,74 @@ int main(int argc, char ** argv) {
         if (out.embd) fwrite(out.embd, sizeof(float), n_embd, f);
         if (out.n_feats) fwrite(out.feats, sizeof(float), out.n_feats, f);
         fclose(f);
+        return 0;
+    }
+
+    // A model that listens as it speaks, a frame at a time, as the duplex
+    // frames of llama-server's realtime API run it: the row of the stream
+    // and of what was said last, the text token, then the codes said.
+    if (listen) {
+        struct llama_context_params cp = llama_context_default_params();
+        cp.n_threads = cp.n_threads_batch = threads;
+        cp.embeddings = true;
+        cp.no_perf = true;
+        struct llama_context * lctx = llama_init_from_model(model, cp);
+        if (!lctx) { fprintf(stderr, "cannot make context\n"); return 1; }
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        size_t size = 0;
+        const float * heard = (const float *) read_file(argv[4], &size);
+        mtmd_audio_stream * stream = mtmd_audio_stream_init(ctx, mtmd_audio_stream_params_default());
+        if (!stream) { fprintf(stderr, "the file hears no stream\n"); return 1; }
+        mtmd_audio_stream_push(stream, heard, size / sizeof(float));
+        mtmd_audio_stream_flush(stream, true);
+        mtmd_helper_gen_audio * gen = mtmd_helper_gen_audio_init(lctx, ctx);
+        if (!gen) { fprintf(stderr, "the context cannot run this synthesizer\n"); return 1; }
+        struct mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
+        inp.seq_id = 0;
+        inp.temp = 0.0f;
+        inp.seed = seed;
+        inp.stream = true;
+        inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+        if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
+        const int n_in = llama_model_n_embd_inp(model);
+        float * said = calloc((size_t) n_in, sizeof(float));
+        struct llama_batch batch = llama_batch_init(1, n_in, 1);
+        FILE * out = fopen(argv[5], "wb");
+        if (!out) { fprintf(stderr, "cannot write the output\n"); return 1; }
+        llama_token sampled = LLAMA_TOKEN_NULL;
+        int frames = 0;
+        const int64_t start = ggml_time_us();
+        printf("tokens");
+        for (;;) {
+            if (mtmd_audio_stream_step(stream, sampled) <= 0) break;
+            const float * row = mtmd_audio_stream_get_output_embd(stream);
+            for (int i = 0; i < n_in; i++) batch.embd[i] = row[i] + said[i];
+            batch.n_tokens = 1;
+            batch.pos[0] = frames;
+            batch.n_seq_id[0] = 1;
+            batch.seq_id[0][0] = 0;
+            batch.logits[0] = 1;
+            if (llama_decode(lctx, batch) != 0) { fprintf(stderr, "\nframe %d failed\n", frames); return 1; }
+            // The token that starts the stream has no logit of its own.
+            sampled = greedy(llama_get_logits_ith(lctx, -1), n_vocab - 1);
+            printf(" %d", sampled);
+            const float * next = NULL;
+            bool stop = false;
+            if (mtmd_helper_gen_audio_step_gen(gen, sampled, llama_get_embeddings_ith(lctx, -1), &next, &stop) != 0 || !next) {
+                fprintf(stderr, "\nthe codes of frame %d failed\n", frames);
+                return 1;
+            }
+            memcpy(said, next, (size_t) n_in * sizeof(float));
+            int32_t rate = 0;
+            const char * data = NULL;
+            size_t bytes = 0;
+            if (mtmd_helper_gen_audio_get_output(gen, &rate, &data, &bytes, NULL) == 0 && bytes > 0) {
+                fwrite(data, 1, bytes, out);
+            }
+            frames++;
+        }
+        printf("\n%d frames in %.2f s\n", frames, (ggml_time_us() - start) / 1e6);
+        fclose(out);
         return 0;
     }
 

@@ -366,8 +366,14 @@ of the voice that `speak` speaks in, for a model that clones one, such as
 Pocket TTS. Give it at the model's rate: llama.cpp resamples others its own
 way, and the voices would differ.
 
-`tests/compare.rs` holds SmaLLM to both. Given the same states, it compares
+`listen` runs a model that listens as it speaks, Moshi's Hibiki, on raw
+32-bit samples at 24 kHz, a frame at a time as llama-server's realtime API
+runs it, each text token and code the most likely one. It prints the text
+tokens and writes the samples.
+
+`tests/compare.rs` holds SmaLLM to these. Given the same states, it compares
 the waves of the synthesizers alone. Given the text, it compares the tokens
 and then the waves of the whole loop, and for Pocket TTS, which writes no
 tokens, the number of frames. `SMALLM_COMPARE_VOICE` gives it the voice that
-`REF_SPEAKER` gave `gen`.
+`REF_SPEAKER` gave `gen`. Given a recording, it compares what Moshi says to
+it: the text tokens, and the waves.

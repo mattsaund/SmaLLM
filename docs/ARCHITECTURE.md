@@ -925,8 +925,11 @@ language model reads the rows of those codes and of the text token it
 wrote. A depformer, a small transformer over the codebooks with weights of
 its own for each step, draws the codes it speaks, and Mimi's decoder makes
 their sound. Both sides agree with llama.cpp's: the codes of what Hibiki
-hears are the same, and so are the most likely codes it speaks. The loop
-that runs them as a conversation is still to come.
+hears are the same, and so are the most likely codes it speaks.
+`speech::Listener` runs them a frame at a time on a recording, as llama.cpp's
+realtime API does: each frame's row is the text token, the codes heard and
+the codes said last, and each frame is said two frames later, once its codes
+of sound are drawn.
 
 ## Hearing
 
