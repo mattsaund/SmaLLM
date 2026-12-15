@@ -260,7 +260,10 @@ SmaLLM/
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
 │   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
 │   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them
-│   │   └── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
+│   │   ├── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
+│   │   └── synth/           synthesizers: the sound that text-to-speech models make
+│   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
+│   │       └── codec.rs     codes to a wave: Qwen3-TTS's, Fish S2's and Drama 3's decoder
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
