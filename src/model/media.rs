@@ -198,7 +198,9 @@ pub struct Media {
 /// [`Prompt::push_media`] adds them, where the place is known.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lead {
+    /// The row each copy repeats, as wide as the media's rows.
     pub row: Vec<f32>,
+    /// The multiple of places the media's first row follows.
     pub align: usize,
 }
 
