@@ -394,6 +394,7 @@ SmaLLM/
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs
+│       ├── gen.c            the sound of llama.cpp's synthesizers, for tests/compare.rs
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image
