@@ -70,9 +70,9 @@ const GATHER_STEPS: usize = 2048;
 /// Floats of a transposed convolution's taps made at a time.
 const SPREAD_FLOATS: usize = 1 << 20;
 
-/// Queries of the transformer attended to at a time, with the keys their
-/// window reaches.
-const STRETCH: usize = 128;
+/// Queries of a head that a unit of the transformer's attention scores
+/// together.
+const QUERY_BLOCK: usize = 16;
 
 /// The GELU of the transformer's networks: Pocket TTS's is the tanh form,
 /// Moshi's the exact one, with the error function.
@@ -1227,9 +1227,15 @@ fn rotate_pairs(rows: &mut [f32], angles: &[f32], head_dim: usize) {
 /// Causal attention within a window: the queries of the rows from `first`
 /// on, of `q`, `k` and `v` together, each see the keys of its own row and
 /// of the `context - 1` rows before it. The rows before `first` are the
-/// keys and values kept from before, whose queries are not asked for. The
-/// queries go in stretches, each with the keys its window reaches, through
-/// [`vit::attend_after`]. Their outputs go to the same rows of `out`.
+/// keys and values kept from before, whose queries are not asked for. Their
+/// outputs go to the same rows of `out`.
+///
+/// The keys, values and queries are regrouped by head, each head's rows
+/// together, so that the engine's kernels of attention (`dot_rows` and
+/// `mix_rows`) read them in a line. A unit of work is a head and a few
+/// queries, which read only the keys their windows reach. A few hundred
+/// keys of 64 floats are too few for the tiled multiply of the encoders,
+/// which packs them first.
 fn attend_window(
     projector: &Projector,
     (q, k, v): (&[f32], &[f32], &[f32]),
@@ -1238,32 +1244,73 @@ fn attend_window(
     scale: f32,
     out: &mut [f32],
 ) {
-    let count = q.len() / width;
-    for start in (first..count).step_by(STRETCH) {
-        let end = (start + STRETCH).min(count);
-        let from = start.saturating_sub(context - 1);
-        let rows = from * width..end * width;
-        let mask = move |_: usize, _: usize, query: usize, scores: &mut [f32]| {
-            for (key, score) in scores.iter_mut().enumerate() {
-                if key > query || query - key >= context {
+    let head_dim = width / heads;
+    let total = k.len() / width;
+    let count = total.saturating_sub(first);
+    if count == 0 {
+        return;
+    }
+    // Each head's keys and values together, and its queries, scaled.
+    let mut keys = vec![0.0f32; heads * total * head_dim];
+    let mut values = vec![0.0f32; heads * total * head_dim];
+    let mut queries = vec![0.0f32; heads * count * head_dim];
+    for row in 0..total {
+        for head in 0..heads {
+            let from = row * width + head * head_dim;
+            let to = (head * total + row) * head_dim;
+            keys[to..to + head_dim].copy_from_slice(&k[from..from + head_dim]);
+            values[to..to + head_dim].copy_from_slice(&v[from..from + head_dim]);
+            if row >= first {
+                let to = (head * count + row - first) * head_dim;
+                for (query, &value) in queries[to..to + head_dim]
+                    .iter_mut()
+                    .zip(&q[from..from + head_dim])
+                {
+                    *query = value * scale;
+                }
+            }
+        }
+    }
+    let kernels = projector.kernels();
+    let blocks = count.div_ceil(QUERY_BLOCK);
+    let out_at = SharedOut(out.as_mut_ptr());
+    projector.pool().run(heads * blocks, &|unit| {
+        let (head, block) = (unit / blocks, unit % blocks);
+        // The block's queries, by row, and the keys their windows reach.
+        let start = first + block * QUERY_BLOCK;
+        let end = (start + QUERY_BLOCK).min(total);
+        let reach = start.saturating_sub(context - 1)..end;
+        let n = reach.len();
+        let head_keys = &keys[head * total * head_dim..][..total * head_dim];
+        let head_values = &values[head * total * head_dim..][..total * head_dim];
+        let head_queries =
+            &queries[(head * count + start - first) * head_dim..][..(end - start) * head_dim];
+        let mut scores = vec![0.0f32; (end - start) * n];
+        let reached = reach.start * head_dim..reach.end * head_dim;
+        kernels.dot_rows(
+            head_queries,
+            &head_keys[reached.clone()],
+            head_dim,
+            &mut scores,
+            n,
+        );
+        for (row, scores) in (start..end).zip(scores.chunks_exact_mut(n)) {
+            for (key, score) in reach.clone().zip(scores.iter_mut()) {
+                if key > row || row - key >= context {
                     *score = f32::NEG_INFINITY;
                 }
             }
-        };
-        let window = 0..end - from;
-        vit::attend_after(
-            projector,
-            &q[rows.clone()],
-            &k[rows.clone()],
-            &v[rows.clone()],
-            heads,
-            std::slice::from_ref(&window),
-            start - from,
-            scale,
-            Some(&mask),
-            &mut out[rows],
-        );
-    }
+            kernels.softmax(scores);
+        }
+        let mut mixed = vec![0.0f32; (end - start) * head_dim];
+        kernels.mix_rows(&scores, &head_values[reached], head_dim, &mut mixed, n);
+        for (row, mixed) in (start..end).zip(mixed.chunks_exact(head_dim)) {
+            // SAFETY: each unit writes its own head of its own rows, inside
+            // `out`.
+            let target = unsafe { out_at.slice(row * width + head * head_dim, head_dim) };
+            target.copy_from_slice(mixed);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1832,7 +1879,7 @@ pub(crate) mod tests {
         let projector = tensors.open();
         let mut transformer = Transformer::bind(&projector, "a", HEADS, Gelu::Tanh).unwrap();
         let mut rng = Rng(11);
-        let n = 3 * STRETCH + 17;
+        let n = 3 * 128 + 17;
         let x = rng.floats(n * WIDTH, -1.0, 1.0);
         let plain: Rows = x
             .chunks(WIDTH)
