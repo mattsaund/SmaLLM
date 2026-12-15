@@ -56,6 +56,8 @@
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
 //! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
 //! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
+//! | `mimi.rs`      | Kyutai's Mimi codec, both ways, as a stream.         |
+//! | `pocket.rs`    | Pocket TTS's synthesizer and encoder of voices.      |
 //! | `vibevoice.rs` | VibeVoice-ASR's two causal ConvNeXt towers.          |
 //! | `voxtralrt.rs` | Voxtral Realtime's encoder, and its transcription.   |
 //! | `transcribe.rs` | Nemotron Transcribe's encoders of speech and speakers. |
@@ -83,6 +85,7 @@ mod lfm3vl;
 mod llama4;
 mod llava;
 mod magevl;
+mod mimi;
 mod mimoaudio;
 mod mimovl;
 mod minicpmv;
@@ -92,6 +95,7 @@ mod nemotron;
 mod paddle;
 mod phi4;
 mod pixtral;
+mod pocket;
 mod projector;
 mod qwen;
 mod qwen3a;

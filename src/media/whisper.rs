@@ -45,7 +45,9 @@ use super::dots3a::{self, Dots3Audio};
 use super::gemma4a::{self, Gemma4Audio};
 use super::granite::{self, GraniteSpeech};
 use super::lfm3a::{self, Lfm3Audio};
+use super::mimi;
 use super::mimoaudio::{self, MimoAudio};
+use super::pocket::PocketVoice;
 use super::qwen3a::{self, Qwen3Audio};
 use super::spark::{self, SparkAudio};
 use super::transcribe::Transcribe;
@@ -166,6 +168,11 @@ impl Projector {
         } else if self.sound_projector() == Some("mimo_audio") {
             let encoder = MimoAudio::bind(self)?;
             pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("pockettts_spkenc") {
+            let voice = PocketVoice::bind(self)?;
+            let rows = voice.rows(self, samples);
+            let media = Media::new(rows, voice.width(), Layout::Line, id)?;
+            pieces.push(Piece::Media(Arc::new(media)));
         } else if self.sound_projector() == Some("dots3note_a") {
             let encoder = Dots3Audio::bind(self)?;
             let mel = LogMel::new(encoder.bands());
@@ -241,6 +248,10 @@ impl Projector {
         if self.sound_projector() == Some("mimo_audio") {
             return Ok(MimoAudio::bind(self)?.rows_for(samples));
         }
+        if self.sound_projector() == Some("pockettts_spkenc") {
+            let per_row = PocketVoice::bind(self)?.samples_per_row();
+            return Ok(samples.div_ceil(per_row).max(1));
+        }
         if self.sound_projector() == Some("dots3note_a") {
             // Pieces of 60 seconds, a frame every 160 samples of each.
             let size = dots3a::PIECE_SECONDS * SAMPLE_RATE as usize;
@@ -298,6 +309,7 @@ impl Projector {
             Some("muse-spark-audio") => spark::SAMPLE_RATE,
             Some("vibevoice_asr") => vibevoice::SAMPLE_RATE,
             Some("mimo_audio") => mimoaudio::SAMPLE_RATE,
+            Some("pockettts_spkenc") => mimi::SAMPLE_RATE,
             _ => SAMPLE_RATE,
         }
     }

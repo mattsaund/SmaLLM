@@ -257,6 +257,8 @@ SmaLLM/
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
+│   │   ├── mimi.rs          Kyutai's Mimi codec both ways, streaming: SEANet, a windowed transformer, codebooks
+│   │   ├── pocket.rs        Pocket TTS's synthesizer, a flow from hidden states to Mimi, and its encoder of voices
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
 │   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
 │   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them
