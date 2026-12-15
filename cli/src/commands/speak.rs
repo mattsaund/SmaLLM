@@ -27,7 +27,7 @@ use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 11] = [
     value(
         "output",
         Some('o'),
@@ -42,6 +42,12 @@ const SPECS: [Spec; 10] = [
          (default: one beside the model that makes sound)",
     ),
     SPEAKER,
+    value(
+        "voice",
+        None,
+        "The voice of a model that has several in its mmproj file, by name, such as \
+         ZONOS3's Imogen_en-British_F_1 (default: its first)",
+    ),
     value(
         "max-tokens",
         Some('n'),
@@ -96,9 +102,10 @@ pub fn help() -> String {
          Says the text with a speech model and writes the sound to a file.\n\
          Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write\n\
          codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
-         OuteTTS reads English: letters and numbers. Soprano speaks through\n\
-         the synthesizer of its mmproj file, and reads English as it is\n\
-         written: give it numbers as words.\n\n\
+         OuteTTS reads English: letters and numbers. Soprano and ZONOS3\n\
+         speak through the synthesizer of their mmproj file, and read the\n\
+         text as it is written: give them numbers as words. ZONOS3 has\n\
+         voices to choose from with --voice, and reads 43 languages.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -126,6 +133,13 @@ impl Talker {
             let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
                 .map_err(|error| error.to_string())?;
             let vocoder = Box::new(vocoder);
+            if args.has("voice") {
+                return Err(
+                    "--voice is for models with voices in their mmproj file, and \
+                            OuteTTS speaks as its --speaker"
+                        .to_string(),
+                );
+            }
             return Ok(Talker::OuteTts { speech, vocoder });
         }
         if args.has("speaker") || args.has("guide") {
@@ -142,8 +156,11 @@ impl Talker {
         let gguf = Gguf::open(&file).map_err(|error| format!("{shown}: {error}"))?;
         let projector = Projector::from_gguf(gguf, encoders::threads(args)?)
             .map_err(|error| format!("{shown}: {error}"))?;
-        let voice = Voice::new(Arc::clone(model), Arc::new(projector))
+        let mut voice = Voice::new(Arc::clone(model), Arc::new(projector))
             .map_err(|error| format!("{shown}: {error}"))?;
+        if let Some(name) = args.get("voice") {
+            voice.set_voice(name).map_err(|error| error.to_string())?;
+        }
         Ok(Talker::Voice(Box::new(voice)))
     }
 

@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use super::soprano::Soprano;
+use super::zonos3::{Speaker, Zonos3};
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
 use crate::media::Projector;
@@ -21,6 +22,7 @@ use crate::model::{Model, Session};
 /// The loop of each family.
 enum Family {
     Soprano(Soprano),
+    Zonos3(Zonos3),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -42,11 +44,7 @@ impl Voice {
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
-            Synth::Zonos3(_) => {
-                return Err(Error::unsupported(
-                    "speech with ZONOS3, whose codec SmaLLM runs but not yet its loop",
-                ));
-            }
+            Synth::Zonos3(synth) => Family::Zonos3(Zonos3::new(&model, synth)?),
         };
         Ok(Voice {
             model,
@@ -66,6 +64,7 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Zonos3(_) => "zonos3_gen",
         }
     }
 
@@ -74,6 +73,25 @@ impl Voice {
     pub fn options(&self) -> Options {
         match self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Zonos3(_) => Zonos3::options(),
+        }
+    }
+
+    /// The voices it can speak with, by name, the one it speaks with by
+    /// default first. Empty for a model of one voice.
+    pub fn voices(&self) -> Vec<&str> {
+        match &self.family {
+            Family::Soprano(_) => Vec::new(),
+            Family::Zonos3(zonos3) => zonos3.voices(),
+        }
+    }
+
+    /// Speaks with the voice `name`, one of [`voices`](Self::voices), from
+    /// now on. The case of the name does not matter.
+    pub fn set_voice(&mut self, name: &str) -> Result<()> {
+        match &mut self.family {
+            Family::Soprano(_) => Err(Error::invalid("Soprano speaks with one voice")),
+            Family::Zonos3(zonos3) => zonos3.set_speaker(Speaker::Voice(name.to_string())),
         }
     }
 
@@ -91,6 +109,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Zonos3(zonos3) => zonos3.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -112,6 +131,9 @@ impl Voice {
         match &self.family {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
+            }
+            Family::Zonos3(zonos3) => {
+                zonos3.speak(session, &self.projector, text, options, on_token)
             }
         }
     }

@@ -43,7 +43,7 @@ use crate::error::{Error, Result};
 use crate::model::{Linear, Matrix, Norm};
 
 /// The codebooks of a frame: a semantic one and nine residual ones.
-pub(crate) const CODEBOOKS: usize = 10;
+pub const CODEBOOKS: usize = 10;
 
 /// The codes of each codebook.
 pub(crate) const CODES: usize = 4096;
