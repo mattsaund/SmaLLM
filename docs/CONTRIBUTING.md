@@ -268,7 +268,12 @@ SmaLLM/
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
-│   │       └── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── conv.rs      SnakeBeta, and convolutions over time, causal and transposed
+│   │       ├── stack.rs     the small transformers inside synthesizers, with a cache
+│   │       ├── audiovae.rs  VoxCPM2's AudioVAE: latents to 48 kHz sound, and 16 kHz sound
+│   │       │                to latents
+│   │       └── voxcpm2.rs   VoxCPM2's patches of latents by flow matching, and their rows
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -304,7 +309,8 @@ SmaLLM/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
-│   │   └── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   └── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

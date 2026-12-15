@@ -32,6 +32,7 @@ mod soprano;
 mod speaker;
 mod text;
 mod voice;
+mod voxcpm2;
 
 pub use speaker::Speaker;
 pub use voice::Voice;
@@ -40,6 +41,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::model::{Model, Session, Vocoder};
@@ -74,6 +76,9 @@ pub struct Options {
     /// Start each word with the first token of the word it should be, so
     /// that none is left out or made up. llama.cpp's guide tokens.
     pub guide: bool,
+    /// Some speech of a voice to speak in, for the models that clone one
+    /// (VoxCPM2). Others refuse it.
+    pub voice: Option<Sound>,
 }
 
 impl Default for Options {
@@ -88,6 +93,7 @@ impl Default for Options {
             },
             max_tokens: 4096,
             guide: false,
+            voice: None,
         }
     }
 }

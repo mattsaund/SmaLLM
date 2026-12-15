@@ -18,12 +18,21 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `conv.rs`    | SnakeBeta, and convolutions over time, plain and transposed. |
+//! | `audiovae.rs` | VoxCPM2's AudioVAE: latents to sound, and sound to latents. |
+//! | `stack.rs`   | The blocks of the small transformers inside synthesizers. |
+//! | `voxcpm2.rs` | VoxCPM2's latents of a hidden state, and their sound.  |
 
+mod audiovae;
+mod conv;
 mod random;
 mod soprano;
+mod stack;
+pub mod voxcpm2;
 
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
+pub use voxcpm2::VoxCpm2;
 
 use super::Projector;
 use crate::error::{Error, Result};
@@ -58,10 +67,14 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// A synthesizer, bound to the weights of its file: one variant for each
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
-/// bound in.
+/// bound in. A file has one, so the sizes of the variants do not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
     Soprano(Vocos),
+    /// VoxCPM2's, which makes latents of hidden states by flow matching,
+    /// and a wave of the latents.
+    VoxCpm2(Box<VoxCpm2>),
 }
 
 impl Synth {
@@ -77,6 +90,7 @@ impl Synth {
         let kind = settings.projector.as_str();
         match kind {
             "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "voxcpm2_gen" => Ok(Synth::VoxCpm2(Box::new(VoxCpm2::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -90,6 +104,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::VoxCpm2(_) => "voxcpm2_gen",
         }
     }
 

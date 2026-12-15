@@ -27,7 +27,7 @@ use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 11] = [
     value(
         "output",
         Some('o'),
@@ -42,6 +42,12 @@ const SPECS: [Spec; 10] = [
          (default: one beside the model that makes sound)",
     ),
     SPEAKER,
+    value(
+        "voice",
+        None,
+        "Some speech of the voice to speak in, a WAV file, for a model that clones voices: \
+         VoxCPM2 reads its first 30 seconds",
+    ),
     value(
         "max-tokens",
         Some('n'),
@@ -98,7 +104,10 @@ pub fn help() -> String {
          codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
          OuteTTS reads English: letters and numbers. Soprano speaks through\n\
          the synthesizer of its mmproj file, and reads English as it is\n\
-         written: give it numbers as words.\n\n\
+         written: give it numbers as words. VoxCPM2 speaks through its\n\
+         mmproj file in many languages, in the voice of --voice, or in one\n\
+         that a description in parentheses at the start of the text\n\
+         designs, such as (A calm male narrator).\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -122,6 +131,13 @@ impl Talker {
     fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
         let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
         if args.get("vocoder").is_some() || !wants_voice {
+            if args.has("voice") {
+                return Err(
+                    "--voice is for models that clone a voice. OuteTTS speaks as its --speaker \
+                     file says"
+                        .to_string(),
+                );
+            }
             let vocoder = open_vocoder(args, path)?;
             let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
                 .map_err(|error| error.to_string())?;
@@ -325,6 +341,11 @@ fn options(args: &Args, defaults: Options) -> Result<Options, String> {
     sampler.seed = args.number("seed")?.unwrap_or(clock);
     options.max_tokens = args.number("max-tokens")?.unwrap_or(options.max_tokens);
     options.guide = args.has("guide");
+    if let Some(path) = args.get("voice") {
+        let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        let sound = wav::read_named(&bytes, path).map_err(|error| format!("{path}: {error}"))?;
+        options.voice = Some(sound);
+    }
     Ok(options)
 }
 

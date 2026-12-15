@@ -722,6 +722,7 @@ fn synth_waves_match_the_reference() {
     let start = std::time::Instant::now();
     let wave = match &synth {
         Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::VoxCpm2(voxcpm2) => voxcpm2.wave(&projector, &rows).expect("a wave"),
     };
     let took = start.elapsed();
     if let [out] = out {
@@ -751,6 +752,8 @@ fn synth_waves_match_the_reference() {
 /// SMALLM_COMPARE_SPEECH="model.gguf mmproj.gguf text.txt printed.txt reference.f32" \
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
+///
+/// `REF_SPEAKER`, as `gen` takes it, names a sound of a voice to clone.
 ///
 /// It holds the ids of the text to those `gen` printed, then prints where
 /// the tokens part, if they do, and how far apart the waves are, and their
@@ -794,7 +797,15 @@ fn speech_matches_the_reference() {
         temperature: 0.0,
         ..Default::default()
     };
-    let options = Options { ..options };
+    // The voice to clone, as `gen` was given it in REF_SPEAKER.
+    let cloned = std::env::var("REF_SPEAKER").ok().map(|path| {
+        let bytes = std::fs::read(&path).expect("the voice to clone");
+        smallm::audio::wav::read_named(&bytes, &path).expect("a sound")
+    });
+    let options = Options {
+        voice: cloned,
+        ..options
+    };
     let config = SessionConfig {
         n_ctx: 1024,
         cache: CacheType::F16,
@@ -808,12 +819,26 @@ fn speech_matches_the_reference() {
     let took = start.elapsed();
     let theirs = line("tokens ");
     let ours = &spoken.written.codes;
-    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
-    println!(
-        "{} tokens here, {} in llama.cpp's, the same for the first {same}",
-        ours.len(),
-        theirs.len().saturating_sub(1)
-    );
+    // A model that writes no tokens makes a frame of sound for each of its
+    // rows, such as VoxCPM2's patches, and `gen` prints a token of no
+    // meaning for each. Then the count of frames is compared.
+    let frames = ours.is_empty();
+    let same = match frames {
+        true => {
+            let made = spoken.written.generated_tokens;
+            println!("{made} frames here, {} in llama.cpp's", theirs.len());
+            usize::from(made == theirs.len()) * theirs.len().saturating_sub(1)
+        }
+        false => {
+            let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+            println!(
+                "{} tokens here, {} in llama.cpp's, the same for the first {same}",
+                ours.len(),
+                theirs.len().saturating_sub(1)
+            );
+            same
+        }
+    };
     if let [out] = out {
         let bytes: Vec<u8> = spoken
             .samples
@@ -833,7 +858,14 @@ fn speech_matches_the_reference() {
         spoken.samples.len().min(reference.len()),
         decibels(&spoken.samples, &reference),
     );
-    assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
+    match frames {
+        true => assert_eq!(
+            spoken.written.generated_tokens,
+            theirs.len(),
+            "as many frames"
+        ),
+        false => assert!(same * 10 >= theirs.len() * 9, "the tokens part early"),
+    }
     if same == theirs.len().saturating_sub(1) {
         assert!(spectra > 10.0, "the same tokens sound different");
     }
@@ -868,4 +900,65 @@ fn spectral_decibels(ours: &[f32], theirs: &[f32]) -> f64 {
         }
     }
     10.0 * (signal / f64::max(difference, 1e-30)).log10()
+}
+
+/// Compares the patch of latents that VoxCPM2's synthesizer makes of a
+/// hidden state, and the row its language model reads next, with
+/// llama.cpp's `GEN_CODE` step, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen code model.gguf mmproj.gguf 0 state.f32 reference.f32
+/// SMALLM_COMPARE_VOXCPM2="mmproj.gguf state.f32 reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The state is that of the last row of a prompt, which makes the first
+/// patch. The residual LM reads it alone, the patch before is zeros, and the
+/// flow starts from noise of the seed `REF_SEED` (42), as llama.cpp draws it.
+/// With `REF_FLASH=0` and the mmproj file in 32-bit floats, llama.cpp
+/// computes in floats as this engine does.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn voxcpm2_steps_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    use smallm::media::synth::voxcpm2::Flow;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_VOXCPM2") else {
+        eprintln!("set SMALLM_COMPARE_VOXCPM2 to \"mmproj state reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, state, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_VOXCPM2 needs three paths: mmproj, state, reference");
+    };
+    let seed = std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"));
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let Synth::VoxCpm2(synth) = Synth::bind(&projector).expect("the synthesizer binds") else {
+        panic!("not VoxCPM2's synthesizer");
+    };
+    let state = floats(state);
+    let start = std::time::Instant::now();
+    let mut generation = synth.start(seed);
+    let frame = synth
+        .frame(&projector, &mut generation, &state, None, &Flow::default())
+        .expect("a patch");
+    let took = start.elapsed();
+    let reference = floats(reference);
+    let (next, patch) = reference.split_at(synth.text_width());
+    for (what, ours, theirs) in [
+        ("patch", &frame.patch, patch),
+        ("next row", &frame.next, next),
+    ] {
+        let found = agreement(ours, theirs);
+        println!(
+            "{what}: max error {:.6}, cosine {:.8}",
+            found.max_error, found.cosine
+        );
+        assert!(found.cosine > 0.999, "the {what} points elsewhere");
+    }
+    println!(
+        "a patch in {:.3} s, the stop head says {}",
+        took.as_secs_f64(),
+        frame.stop
+    );
 }

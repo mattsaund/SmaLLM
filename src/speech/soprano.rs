@@ -90,6 +90,7 @@ impl Soprano {
             },
             max_tokens: 0,
             guide: false,
+            voice: None,
         }
     }
 

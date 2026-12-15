@@ -12,15 +12,19 @@
 use std::sync::Arc;
 
 use super::soprano::Soprano;
+use super::voxcpm2::VoxCpm2;
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
 use crate::media::Projector;
 use crate::media::synth::Synth;
 use crate::model::{Model, Session};
 
-/// The loop of each family.
+/// The loop of each family. A voice has one, so the sizes of the variants
+/// do not matter.
+#[allow(clippy::large_enum_variant)]
 enum Family {
     Soprano(Soprano),
+    VoxCpm2(VoxCpm2),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -42,6 +46,7 @@ impl Voice {
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
+            Synth::VoxCpm2(synth) => Family::VoxCpm2(VoxCpm2::new(&model, synth)?),
         };
         Ok(Voice {
             model,
@@ -61,6 +66,7 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::VoxCpm2(_) => "voxcpm2_gen",
         }
     }
 
@@ -69,6 +75,7 @@ impl Voice {
     pub fn options(&self) -> Options {
         match self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::VoxCpm2(_) => VoxCpm2::options(),
         }
     }
 
@@ -86,6 +93,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::VoxCpm2(voxcpm2) => voxcpm2.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -105,8 +113,14 @@ impl Voice {
             return Err(Error::invalid("the session runs another model"));
         }
         match &self.family {
+            Family::Soprano(_) if options.voice.is_some() => Err(Error::invalid(
+                "Soprano speaks in a voice of its own, and clones none",
+            )),
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
+            }
+            Family::VoxCpm2(voxcpm2) => {
+                voxcpm2.speak(session, &self.projector, text, options, on_token)
             }
         }
     }
