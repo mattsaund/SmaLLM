@@ -13,6 +13,14 @@
 //! steps. [`Synth`] binds the synthesizer of a file by its kind. The loops
 //! that run a language model and its synthesizer together are in
 //! [`speech`](crate::speech), since they sample tokens.
+//!
+//! | File        | Role                                                    |
+//! |-------------|---------------------------------------------------------|
+//! | `random.rs` | llama.cpp's noise: `std::mt19937` and its distributions. |
+
+mod random;
+
+pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 
 use super::Projector;
 use crate::error::{Error, Result};
