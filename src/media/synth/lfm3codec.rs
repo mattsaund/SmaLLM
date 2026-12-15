@@ -12,7 +12,7 @@
 //! after. An RMS norm and a map make each row the logs of the magnitudes
 //! and the phases of a spectrum of 641 bins. The inverse short-time Fourier
 //! transform of 1,280 points, a Hann window and 320 samples apart, makes
-//! each row 320 samples at 24 kHz.
+//! each row 320 samples at 24 kHz (`audio/istft.rs`, a frame at a time).
 //!
 //! A [`CodecStream`] keeps what the next frames need: the place of the next
 //! row, the last inputs of each convolution, the last keys and values of
@@ -24,11 +24,10 @@
 //! (`LiquidCodecConfig`), not written in the file. llama.cpp has it built in
 //! and its converter checks it, and so it is built in here.
 
-use std::f64::consts::PI;
-
 use super::super::{Projector, vit};
 use super::lfm3speech::{Attention, Layer, Mixer, multiply};
-use crate::audio::fft::{Complex, RealFft};
+use crate::audio::fft::Complex;
+use crate::audio::istft::Streaming;
 use crate::error::{Error, Result};
 use crate::model::Linear;
 
@@ -45,10 +44,6 @@ const HOP: usize = 320;
 
 /// The bins of a spectrum.
 const BINS: usize = N_FFT / 2 + 1;
-
-/// The samples dropped at the start and at the end: half of what the
-/// windows overlap, so each frame of the transform stands for `HOP` of them.
-const TRIM: usize = (N_FFT - HOP) / 2;
 
 /// The epsilon of every norm of the decoder.
 const EPS: f32 = 1e-5;
@@ -86,7 +81,8 @@ pub struct CodecStream {
     /// which the next rows see. Empty for a convolution.
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
-    istft: Istft,
+    /// The inverse transform of the frames so far.
+    istft: Streaming,
 }
 
 impl Codec {
@@ -168,7 +164,7 @@ impl Codec {
             tails: Vec::with_capacity(self.layers.len()),
             keys: vec![Vec::new(); self.layers.len()],
             values: vec![Vec::new(); self.layers.len()],
-            istft: Istft::new(),
+            istft: Streaming::new(N_FFT, HOP),
         };
         for (_, mixer) in &self.layers {
             stream.tails.push(match mixer {
@@ -277,9 +273,15 @@ impl Codec {
     ) -> Result<Vec<f32>> {
         let spectra = self.spectra(projector, stream, codes)?;
         let mut samples = Vec::with_capacity(spectra.len() / (2 * BINS) * HOP);
+        let mut spectrum = vec![Complex::default(); BINS];
         for frame in spectra.chunks_exact(2 * BINS) {
+            // The logs of the magnitudes, and the phases.
             let (logs, phases) = frame.split_at(BINS);
-            stream.istft.push(logs, phases, &mut samples);
+            for (bin, (log, phase)) in spectrum.iter_mut().zip(logs.iter().zip(phases)) {
+                let magnitude = log.exp();
+                *bin = Complex::new(magnitude * phase.cos(), magnitude * phase.sin());
+            }
+            stream.istft.push(&spectrum, &mut samples);
         }
         Ok(samples)
     }
@@ -323,108 +325,16 @@ fn attend_window(
     attention.output(projector, &attended)
 }
 
-/// The inverse short-time Fourier transform, a frame at a time, as the
-/// codec's `LiquidCodecISTFT` and its trims make it, and llama.cpp's
-/// streaming one: each spectrum's inverse transform (PyTorch's `irfft`)
-/// times a periodic Hann window, added where the frames overlap, and
-/// divided by the sum of the squared windows. [`TRIM`] samples are dropped
-/// at the start and at the end.
-struct Istft {
-    fft: RealFft,
-    window: Vec<f32>,
-    /// The windowed frames summed, and their squared windows, from the
-    /// first sample not yet put out on.
-    sum: Vec<f32>,
-    envelope: Vec<f32>,
-    /// The samples still to drop at the start.
-    skip: usize,
-    /// Whether a frame came since the start: the end is only put out after
-    /// one.
-    started: bool,
-    spectrum: Vec<Complex>,
-    signal: Vec<f32>,
-}
-
-impl Istft {
-    fn new() -> Istft {
-        // A periodic Hann window, computed as llama.cpp does.
-        let window = (0..N_FFT)
-            .map(|i| {
-                let angle = (2.0 * PI * i as f64 / N_FFT as f64) as f32;
-                (0.5 * (1.0 - f64::from(angle.cos()))) as f32
-            })
-            .collect();
-        Istft {
-            fft: RealFft::new(N_FFT),
-            window,
-            sum: vec![0.0; N_FFT],
-            envelope: vec![0.0; N_FFT],
-            skip: TRIM,
-            started: false,
-            spectrum: vec![Complex::default(); BINS],
-            signal: vec![0.0; N_FFT],
-        }
-    }
-
-    /// Adds the frame of `logs` of magnitudes and `phases`, and puts out the
-    /// samples no later frame adds to.
-    fn push(&mut self, logs: &[f32], phases: &[f32], out: &mut Vec<f32>) {
-        for (bin, (log, phase)) in self.spectrum.iter_mut().zip(logs.iter().zip(phases)) {
-            let magnitude = log.exp();
-            *bin = Complex::new(magnitude * phase.cos(), magnitude * phase.sin());
-        }
-        self.fft.inverse(&self.spectrum, &mut self.signal);
-        let windowed = self.signal.iter().zip(&self.window);
-        for ((sum, envelope), (value, w)) in
-            self.sum.iter_mut().zip(&mut self.envelope).zip(windowed)
-        {
-            *sum += value * w;
-            *envelope += w * w;
-        }
-        self.started = true;
-        self.put_out(HOP, out);
-    }
-
-    /// Puts out `count` samples, less those still to drop at the start, and
-    /// moves the sums on.
-    fn put_out(&mut self, count: usize, out: &mut Vec<f32>) {
-        for (sum, envelope) in self.sum[..count].iter().zip(&self.envelope[..count]) {
-            if self.skip > 0 {
-                self.skip -= 1;
-                continue;
-            }
-            // The windows' sum is never small where samples are kept. Where
-            // it is nothing, at the very first sample, llama.cpp keeps the
-            // sum rather than divide, which only matters to dropped samples.
-            out.push(match *envelope > 1e-8 {
-                true => sum / envelope,
-                false => *sum,
-            });
-        }
-        for buffer in [&mut self.sum, &mut self.envelope] {
-            buffer.copy_within(count.., 0);
-            buffer[N_FFT - count..].fill(0.0);
-        }
-    }
-
-    /// The samples the last frames hold, less those dropped at the end, and
-    /// a new start.
-    fn finish(&mut self, out: &mut Vec<f32>) {
-        if self.started {
-            self.put_out(N_FFT - HOP - TRIM, out);
-        }
-        self.sum.fill(0.0);
-        self.envelope.fill(0.0);
-        self.skip = TRIM;
-        self.started = false;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
+    use std::f64::consts::PI;
+
+    /// The samples dropped at the start and at the end: half of what the
+    /// windows overlap.
+    const TRIM: usize = (N_FFT - HOP) / 2;
     use crate::media::synth::lfm3speech::tests::{Numbers, layer, plain, projector};
 
     /// The shape of the tiny codec of the tests: two codebooks of six codes
