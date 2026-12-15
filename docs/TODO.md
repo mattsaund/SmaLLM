@@ -73,8 +73,12 @@ The leads in speed, memory and size have to hold. These come first:
       for halves), read in squares of 2 by 2 patches. With float rows it matches llama.cpp computing in floats to
       1.000000, where 8-bit rows end 0.985 from exact on a small image (one row 0.71). It encodes a photo 1.2 times as
       fast as llama.cpp, and a small image about as fast.
-- [ ] The other encoders of images that llama.cpp has: MiniCPM-V 4.7's (4.6's with a 2D canvas of positions in its
-      model) and the rest.
+- [x] The other encoders of images that llama.cpp has (0.8.1): Step3-VL, dots3-note, MiniMax-M3, MiniCPM-V 4.7 (4.6's
+      with a 2D canvas of positions in its model), GLM-5.3-Flash, Reka Edge, SenseNova U1, DeepSeek-V4, Command A,
+      Hy4, MiMo-V2.5, Nemotron Omni, CogVLM and CogVLM2, each following its model's code where llama.cpp departs.
+- [x] The language models that read images with more than rows (0.8.1): CogVLM's visual experts, SenseNova's turns
+      by line and column, DeepSeek V4's and V4.1's routing of image rows and V4's two-way block, and Hy 4 Flash's
+      M-RoPE and Engram.
 - [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
@@ -105,8 +109,9 @@ The leads in speed, memory and size have to hold. These come first:
       published.
 - [x] GLM-4V's encoder (GLM-4.1V to GLM-4.6V): Qwen's with a norm of the patches, bicubic positions and a
       convolution merger.
-- [ ] The other encoders of sounds that llama.cpp has: Granite Speech's and the rest. Gemma 3n's is named in
-      llama.cpp but has no graph there.
+- [x] The other encoders of sounds that llama.cpp has (0.8.1): VibeVoice-ASR, dots3-note, MiMo-V2.5, Nemotron
+      Transcribe and Voxtral Realtime, which transcribes as it hears. Gemma 3n's too, which llama.cpp names but has
+      no graph for, checked against transformers.
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.
@@ -187,8 +192,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
-- [ ] `clip`: llama.cpp's encoders of images and sounds. 0.8.0 takes the twelve families most used, the rest the
-      releases after it (see "Planned next").
+- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds. Left: the 21
+      kinds that make speech (the audio sides above, with Moshi's input).
 
 ## Done
 

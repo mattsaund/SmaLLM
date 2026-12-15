@@ -178,19 +178,23 @@ GPT-J, which it names but cannot run:
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
-  MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's
-  `mmproj` files, and Qwen3-ASR, Gemma 4, LFM2.5-Audio, LFM3, D1-Omni, Granite
-  Speech, Nemotron's Parakeet and Muse Spark through their own.
+  MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
+  files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
+  Speech, Nemotron's Parakeet, Nemotron Transcribe, VibeVoice-ASR, dots3-note,
+  MiMo-V2.5, Muse Spark and Voxtral Realtime, which transcribes as it hears,
+  through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL,
   Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL,
-  Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, DeepSeek-V4.1, GLM-4.1V to
-  GLM-4.6V, MiniCPM-V 2.5 to 4.6, MiniCPM-o 2.6, MiniCPM-OCR 1.0, LFM2-VL,
-  LFM3, D1-Omni, InternVL, Pixtral, Mistral Small 3.1, Ministral 3,
-  LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and MobileVLM V2,
-  moondream2, Granite Vision 3 and 4.1, GLM-Edge, Nemotron, Kimi-VL, Kimi K2.5
-  and K3.1, PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2, HunyuanOCR,
-  Mage-VL and Janus Pro, through their encoders in llama.cpp's `mmproj` files,
-  with images read from PNG and JPEG files without a library.
+  Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, DeepSeek-V4 and V4.1,
+  GLM-4.1V to GLM-4.6V, GLM-5.3-Flash, MiniCPM-V 2.5 to 4.7, MiniCPM-o 2.6,
+  MiniCPM-OCR 1.0, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral, Mistral Small 3.1,
+  Ministral 3, LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and
+  MobileVLM V2, moondream2, Granite Vision 3 and 4.1, GLM-Edge, Nemotron and
+  Nemotron Omni, Kimi-VL, Kimi K2.5 and K3.1, PaddleOCR-VL, dots.ocr,
+  dots3-note, DeepSeek-OCR and OCR 2, HunyuanOCR, Hy4, Mage-VL, Janus Pro,
+  Step3-VL, MiniMax-M3, Reka Edge, SenseNova U1, Command A, MiMo-V2.5, CogVLM
+  and CogVLM2, through their encoders in llama.cpp's `mmproj` files, with images
+  read from PNG and JPEG files without a library.
 - Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.
