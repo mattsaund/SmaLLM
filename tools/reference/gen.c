@@ -317,6 +317,7 @@ int main(int argc, char ** argv) {
         struct mtmd_helper_bitmap_wrapper clip = mtmd_helper_bitmap_init_from_file(ctx, speaker, false, mtmd_helper_init_opt_default());
         if (!clip.bitmap) { fprintf(stderr, "cannot read %s\n", speaker); return 1; }
         inp.speaker_ref = clip.bitmap;
+        printf("speaker %s\n", speaker);
     } else if (about.n_voices > 0) {
         if (!voice) voice = mtmd_gen_audio_voice_name(ctx, 0);
         inp.speaker_ref = mtmd_gen_audio_get_voice(ctx, voice);

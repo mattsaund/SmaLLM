@@ -997,7 +997,8 @@ fn zonos3_codes_match_the_reference() {
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
 ///
-/// The prompt is built as the loop builds it: the voice `gen` printed, the
+/// The prompt is built as the loop builds it: the voice `gen` printed, or
+/// the row of the speaker of the clip it printed (`REF_SPEAKER`), the
 /// condition tokens, the text and the rows of silence. Each state is held
 /// to llama.cpp's, which shows how far the arithmetic of the two engines
 /// moves the codes the heads read off them.
@@ -1058,6 +1059,20 @@ fn zonos3_states_match_the_reference() {
             .eval_hidden(Input::Embeddings(&rows), |_, _| {})
             .expect("the voice");
     }
+    if let Some(clip) = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("speaker "))
+    {
+        let mect = smallm::media::synth::Mect::bind(&projector).expect("a speaker encoder");
+        let bytes = std::fs::read(clip).expect("the clip");
+        let sound = smallm::audio::wav::read(&bytes).expect("a WAV file");
+        let row = mect
+            .speaker(&projector, &sound.samples, sound.rate)
+            .expect("a row");
+        session
+            .eval_hidden(Input::Embeddings(&row), |_, _| {})
+            .expect("the speaker");
+    }
     session
         .eval_hidden(Input::Tokens(&tokens), |_, _| {})
         .expect("the text");
@@ -1089,6 +1104,52 @@ fn zonos3_states_match_the_reference() {
         };
         ours = read(&mut session, std::slice::from_ref(row));
     }
+}
+
+/// Compares the row that ZONOS3's speaker encoder makes of a clip with
+/// llama.cpp's, from `tools/reference/media.c`:
+///
+/// ```sh
+/// media rows model.gguf mmproj.gguf clip.wav reference.bin
+/// SMALLM_COMPARE_SPEAKER="mmproj.gguf clip.wav reference.bin" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// Give both the clip at 16 kHz, which the encoder reads: each engine
+/// resamples others its own way.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn speaker_rows_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Mect;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SPEAKER") else {
+        eprintln!("set SMALLM_COMPARE_SPEAKER to \"mmproj clip reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, clip, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_SPEAKER needs three paths: mmproj, clip, reference");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let mect = Mect::bind(&projector).expect("the speaker encoder binds");
+    let bytes = std::fs::read(clip).expect("a clip");
+    let sound = smallm::audio::wav::read(&bytes).expect("a WAV file");
+    let start = std::time::Instant::now();
+    let row = mect
+        .speaker(&projector, &sound.samples, sound.rate)
+        .expect("a row");
+    let took = start.elapsed();
+    let reference = floats(reference);
+    assert_eq!(row.len(), reference.len(), "one row as wide");
+    let found = agreement(&row, &reference);
+    println!(
+        "{:.1} s of a speaker in {:.3} s: max error {:.5}, cosine {:.7}",
+        sound.seconds(),
+        took.as_secs_f64(),
+        found.max_error,
+        found.cosine
+    );
+    assert!(found.cosine > 0.999, "the rows point elsewhere");
 }
 
 /// How far the magnitudes of the spectra of two waves are apart, as
