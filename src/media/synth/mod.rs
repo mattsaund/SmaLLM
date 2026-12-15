@@ -18,6 +18,8 @@
 //! |-----------------|--------------------------------------------------------|
 //! | `random.rs`     | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs`    | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs`  | LFM3's liquid codec: speech codes to 24 kHz sound.     |
 //! | `conv.rs`       | Convolutions over time, and transposed ones.            |
 //! | `chatterbox.rs` | Chatterbox's S3Gen: speech tokens to mel frames, and a wave. |
 //! | `cfm.rs`        | Its flow: noise to mel frames, by flow matching.         |
@@ -27,11 +29,15 @@ mod cfm;
 mod chatterbox;
 mod conv;
 mod hift;
+mod lfm3codec;
+mod lfm3speech;
 mod random;
 mod soprano;
 
 pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
-pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
 use super::Projector;
@@ -67,14 +73,21 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// A synthesizer, bound to the weights of its file: one variant for each
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
-/// bound in. There is one a voice, so a small one stays inline next to a
-/// boxed large one.
-#[allow(clippy::large_enum_variant)]
+/// bound in.
+///
+/// Each variant keeps its synthesizer in a box, which keeps the enum small.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
-    Soprano(Vocos),
+    Soprano(Box<Vocos>),
+    /// LFM3's depth decoder, which picks the codes of each frame from a
+    /// hidden state of the language model, and its codec, which makes them
+    /// sound.
+    Lfm3 {
+        depth: Box<DepthDecoder>,
+        codec: Box<Codec>,
+    },
     /// Chatterbox's S3Gen, which makes a wave of speech tokens in the voice
-    /// of a reference. Boxed, as it is large.
+    /// of a reference.
     Chatterbox(Box<Chatterbox>),
 }
 
@@ -90,7 +103,20 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
-            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "lfm3a_gen" => {
+                let (depth, codec) = (DepthDecoder::bind(projector)?, Codec::bind(projector)?);
+                // The codec decodes every code but the end of the speech.
+                if depth.codebooks() != codec.codebooks() || depth.vocab() != codec.codes() + 1 {
+                    return Err(Error::format(
+                        "LFM3's depth decoder and codec have different codebooks",
+                    ));
+                }
+                Ok(Synth::Lfm3 {
+                    depth: Box::new(depth),
+                    codec: Box::new(codec),
+                })
+            }
             "chatterbox" => Ok(Synth::Chatterbox(Box::new(Chatterbox::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
@@ -105,6 +131,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Lfm3 { .. } => "lfm3a_gen",
             Synth::Chatterbox(_) => "chatterbox",
         }
     }

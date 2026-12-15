@@ -96,10 +96,13 @@ pub fn help() -> String {
          Says the text with a speech model and writes the sound to a file.\n\
          Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write\n\
          codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
-         OuteTTS reads English: letters and numbers. Soprano and Chatterbox\n\
-         Turbo speak through the synthesizer of their mmproj file, and read\n\
-         English as it is written: give them numbers as words. Chatterbox\n\
-         speaks in the voice its file keeps.\n\n\
+         OuteTTS reads English: letters and numbers. Soprano speaks through\n\
+         the synthesizer of its mmproj file, and reads English as it is\n\
+         written: give it numbers as words. LFM3-Omni speaks through its\n\
+         mmproj file too, in English with a female voice. Of the options of\n\
+         choosing, it takes --temp and --seed. Chatterbox Turbo speaks\n\
+         through its mmproj file in the voice the file keeps, and reads\n\
+         English as it is written.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )

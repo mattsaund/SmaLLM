@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use super::chatterbox::Chatterbox;
+use super::lfm3::Lfm3;
 use super::soprano::Soprano;
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
@@ -19,12 +20,11 @@ use crate::media::Projector;
 use crate::media::synth::Synth;
 use crate::model::{Model, Session};
 
-/// The loop of each family. There is one a voice, so the families stay
-/// inline whatever their sizes.
-#[allow(clippy::large_enum_variant)]
+/// The loop of each family, boxed so that each variant is small.
 enum Family {
-    Soprano(Soprano),
-    Chatterbox(Chatterbox),
+    Soprano(Box<Soprano>),
+    Lfm3(Box<Lfm3>),
+    Chatterbox(Box<Chatterbox>),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -45,8 +45,13 @@ impl Voice {
         let synth = Synth::bind(&projector)?;
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
-            Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
-            Synth::Chatterbox(synth) => Family::Chatterbox(Chatterbox::new(&model, synth)?),
+            Synth::Soprano(vocos) => Family::Soprano(Box::new(Soprano::new(&model, *vocos)?)),
+            Synth::Lfm3 { depth, codec } => {
+                Family::Lfm3(Box::new(Lfm3::new(&model, *depth, *codec)?))
+            }
+            Synth::Chatterbox(synth) => {
+                Family::Chatterbox(Box::new(Chatterbox::new(&model, synth)?))
+            }
         };
         Ok(Voice {
             model,
@@ -66,6 +71,7 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Lfm3(_) => "lfm3a_gen",
             Family::Chatterbox(_) => "chatterbox",
         }
     }
@@ -73,8 +79,9 @@ impl Voice {
     /// How the model chooses its tokens and how many it may write, as its
     /// own code has it.
     pub fn options(&self) -> Options {
-        match self.family {
+        match &self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Lfm3(lfm3) => lfm3.options(),
             Family::Chatterbox(_) => Chatterbox::options(),
         }
     }
@@ -93,6 +100,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Lfm3(lfm3) => lfm3.samples_per_token(),
             Family::Chatterbox(chatterbox) => chatterbox.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
@@ -116,6 +124,7 @@ impl Voice {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
             }
+            Family::Lfm3(lfm3) => lfm3.speak(session, &self.projector, text, options, on_token),
             Family::Chatterbox(chatterbox) => {
                 chatterbox.speak(session, &self.projector, text, options, on_token)
             }
