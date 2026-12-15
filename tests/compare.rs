@@ -703,11 +703,18 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
 /// the file's half floats they agree to 50 dB: llama.cpp then rounds the
 /// rows to 16 bits before each depthwise convolution.
+///
+/// Chatterbox's synthesizer reads speech tokens, a text file of numbers in
+/// the place of the rows, in the file's first voice, with the noise of
+/// `REF_SEED` (42 by default). llama.cpp cuts the last 8 samples of its
+/// wave, so the samples they share are compared. Given the mmproj file in
+/// floats, `standard.patch` and `REF_FLASH=0`, they agree to 94 dB: flash
+/// attention rounds the keys and values to 16 bits, which leaves 50 dB.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn synth_waves_match_the_reference() {
     use smallm::media::Projector;
-    use smallm::media::synth::Synth;
+    use smallm::media::synth::{Mt19937, Synth};
     let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH") else {
         eprintln!("set SMALLM_COMPARE_SYNTH to \"mmproj rows reference [out]\"");
         return;
@@ -718,11 +725,16 @@ fn synth_waves_match_the_reference() {
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
-    let rows = floats(rows);
     let start = std::time::Instant::now();
-    let wave = match &synth {
-        Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
-        Synth::Chatterbox(_) => panic!("Chatterbox's waves are compared by hand for now"),
+    let mut wave = match &synth {
+        Synth::Soprano(vocos) => vocos.wave(&projector, &floats(rows)).expect("a wave"),
+        Synth::Chatterbox(synth) => {
+            let seed = std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"));
+            let voice = &synth.voices()[0].reference;
+            let mut rng = Mt19937::new(seed);
+            let wave = synth.wave(&projector, &numbers(rows), voice, &mut rng);
+            wave.expect("a wave")
+        }
     };
     let took = start.elapsed();
     if let [out] = out {
@@ -730,6 +742,9 @@ fn synth_waves_match_the_reference() {
         std::fs::write(out, bytes).expect("the wave is written");
     }
     let reference = floats(reference);
+    if matches!(synth, Synth::Chatterbox(_)) && wave.len() == reference.len() + 8 {
+        wave.truncate(reference.len());
+    }
     assert_eq!(wave.len(), reference.len(), "as many samples");
     let agreement = decibels(&wave, &reference);
     println!(
@@ -887,6 +902,10 @@ fn chatterbox_matches_the_reference() {
 /// to a cosine of 0.9999 into phases that differ, and its waves of states
 /// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
 /// is where to write this engine's wave.
+///
+/// `REF_PENALTY` and `REF_SEED` are what `gen` had: Chatterbox's talker
+/// repeats itself without its penalty of 1.2, and its synthesizer draws
+/// noise. `SMALLM_THREADS` sets the threads, one per core by default.
 #[test]
 #[ignore = "needs a model, its mmproj file and reference files, see above"]
 fn speech_matches_the_reference() {
@@ -900,8 +919,12 @@ fn speech_matches_the_reference() {
     let [model, projector, text, printed, reference, ref out @ ..] = paths[..] else {
         panic!("SMALLM_COMPARE_SPEECH needs five paths: model, mmproj, text, printed, reference");
     };
+    let threads = std::env::var("SMALLM_THREADS").map_or(0, |n| n.parse().expect("a number"));
+    let penalty = std::env::var("REF_PENALTY").map_or(1.0, |p| p.parse().expect("a penalty"));
+    let seed = std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"));
     let model = Arc::new(Model::load(model).expect("model loads"));
-    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let file = smallm::gguf::Gguf::open(projector).expect("the mmproj file opens");
+    let projector = Arc::new(Projector::from_gguf(file, threads).expect("the mmproj file loads"));
     let voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
     let text = std::fs::read_to_string(text).expect("a text");
     let text = text.trim_end_matches(['\n', '\r']);
@@ -919,12 +942,17 @@ fn speech_matches_the_reference() {
     let mut options = voice.options();
     options.sampler = smallm::SamplerConfig {
         temperature: 0.0,
+        repeat_penalty: penalty,
+        repeat_last_n: usize::MAX,
+        seed,
         ..Default::default()
     };
     let options = Options { ..options };
     let config = SessionConfig {
-        n_ctx: 1024,
+        n_ctx: 2048,
         cache: CacheType::F16,
+        threads,
+        batch_threads: threads,
         ..Default::default()
     };
     let mut session = Session::new(Arc::clone(&model), config).expect("a session");

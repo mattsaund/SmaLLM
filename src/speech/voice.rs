@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use super::chatterbox::Chatterbox;
 use super::soprano::Soprano;
 use super::{Options, Spoken};
 use crate::error::{Error, Result};
@@ -18,9 +19,12 @@ use crate::media::Projector;
 use crate::media::synth::Synth;
 use crate::model::{Model, Session};
 
-/// The loop of each family.
+/// The loop of each family. There is one a voice, so the families stay
+/// inline whatever their sizes.
+#[allow(clippy::large_enum_variant)]
 enum Family {
     Soprano(Soprano),
+    Chatterbox(Chatterbox),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -42,11 +46,7 @@ impl Voice {
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
-            Synth::Chatterbox(_) => {
-                return Err(Error::unsupported(
-                    "Chatterbox's loop, which is not here yet",
-                ));
-            }
+            Synth::Chatterbox(synth) => Family::Chatterbox(Chatterbox::new(&model, synth)?),
         };
         Ok(Voice {
             model,
@@ -66,6 +66,7 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Chatterbox(_) => "chatterbox",
         }
     }
 
@@ -74,6 +75,7 @@ impl Voice {
     pub fn options(&self) -> Options {
         match self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Chatterbox(_) => Chatterbox::options(),
         }
     }
 
@@ -91,6 +93,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Chatterbox(chatterbox) => chatterbox.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -112,6 +115,9 @@ impl Voice {
         match &self.family {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
+            }
+            Family::Chatterbox(chatterbox) => {
+                chatterbox.speak(session, &self.projector, text, options, on_token)
             }
         }
     }
