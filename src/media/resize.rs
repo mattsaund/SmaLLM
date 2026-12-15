@@ -7,6 +7,10 @@
 //! in between, as Pillow and `mtmd` do it. An image that has to keep its
 //! shape is resized to fit and padded around.
 //!
+//! Every Pillow before 13.0 resizes in that order. Pillow 13.0 (October
+//! 2026) resizes columns first where an image loses more than twice as
+//! many lines as columns, which moves some bytes by a few levels.
+//!
 //! [`resize_torch`] is torchvision's resize, which `mtmd` follows for the
 //! models trained with it (LFM2-VL): the same, but for weights rounded to 16
 //! bits, with as many bits after the point as the largest weight leaves.
