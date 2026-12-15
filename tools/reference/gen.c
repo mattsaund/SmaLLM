@@ -344,9 +344,12 @@ int main(int argc, char ** argv) {
     // The state given to a step, kept: the step overwrites where it was.
     float * given = malloc((size_t) n_embd * sizeof(float));
     int frames = 0;
-    printf("tokens");
+    // The tokens are printed after the loop, so that the lines its trace
+    // prints stay whole.
+    llama_token * tokens = malloc((size_t) (most > 0 ? most + 1 : 65536) * sizeof(llama_token));
+    int n_tokens = 0;
     for (bool stop = false; !stop && (most <= 0 || frames < most);) {
-        printf(" %d", sampled);
+        if (n_tokens < (most > 0 ? most + 1 : 65536)) tokens[n_tokens++] = sampled;
         memcpy(given, hidden, (size_t) n_embd * sizeof(float));
         const float * next = NULL;
         if (mtmd_helper_gen_audio_step_gen(gen, sampled, hidden, &next, &stop) != 0) {
@@ -359,6 +362,8 @@ int main(int argc, char ** argv) {
         hidden = next;
         sampled = greedy(llama_get_logits_ith(lctx, -1), n_vocab);
     }
+    printf("tokens");
+    for (int i = 0; i < n_tokens; i++) printf(" %d", tokens[i]);
     printf("\n");
     if (states) fclose(states);
     int32_t rate = 0;

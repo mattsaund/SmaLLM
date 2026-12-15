@@ -770,6 +770,18 @@ fn synth_waves_match_the_reference() {
 /// to a cosine of 0.9999 into phases that differ, and its waves of states
 /// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
 /// is where to write this engine's wave.
+///
+/// A model whose synthesizer draws the codes of its frames (ZONOS3) is held
+/// to the `row` lines `gen` printed instead of its tokens, after the rows
+/// of silence, with its own way of drawing. `SMALLM_COMPARE_TEMP` sets the
+/// temperature, as `REF_TEMP` does for `gen` (0 by default), and
+/// `SMALLM_COMPARE_SEED` the seed, as `REF_SEED` (42 by default). Its frames
+/// part early: with ZONOS3-Mini in Q8_0, whose states agree to a cosine of
+/// 0.9995 (`zonos3_states_match_the_reference`), the first 5 rows are the
+/// same when the most likely codes are taken, and the first 2 at 0.75. A
+/// near tie among 4,098 codes is enough, and every frame after it reads it.
+/// So the first row is held, which shows the prompt is the same, and the
+/// length of the speech.
 #[test]
 #[ignore = "needs a model, its mmproj file and reference files, see above"]
 fn speech_matches_the_reference() {
@@ -800,9 +812,21 @@ fn speech_matches_the_reference() {
     assert_eq!(ids, line("text "), "the ids of the text");
 
     let mut options = voice.options();
-    options.sampler = smallm::SamplerConfig {
-        temperature: 0.0,
-        ..Default::default()
+    let draws = voice.kind() == "zonos3_gen";
+    let setting = |name: &str, default: f64| -> f64 {
+        std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
+    };
+    options.sampler = match draws {
+        // Its own settings, at llama.cpp's temperature and seed.
+        true => smallm::SamplerConfig {
+            temperature: setting("SMALLM_COMPARE_TEMP", 0.0) as f32,
+            seed: setting("SMALLM_COMPARE_SEED", 42.0) as u64,
+            ..options.sampler
+        },
+        false => smallm::SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        },
     };
     let options = Options { ..options };
     let config = SessionConfig {
@@ -816,12 +840,26 @@ fn speech_matches_the_reference() {
         .speak(&mut session, text, &options, |_| true)
         .expect("speech");
     let took = start.elapsed();
-    let theirs = line("tokens ");
+    let theirs = match draws {
+        // The rows the language model read, after those of silence. The
+        // last row, which ends the speech, is not read.
+        true => {
+            let rows = printed.lines().filter_map(|line| line.strip_prefix("row "));
+            let skip = smallm::media::synth::zonos3::PREFILL;
+            let codes = rows.skip(skip).flat_map(|line| line.split_whitespace());
+            let mut codes: Vec<u32> = codes.map(|word| word.parse().unwrap()).collect();
+            // One more, as the tokens have one more than were spoken.
+            codes.push(u32::MAX);
+            codes
+        }
+        false => line("tokens "),
+    };
     let ours = &spoken.written.codes;
     let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
     println!(
-        "{} tokens here, {} in llama.cpp's, the same for the first {same}",
+        "{} {} here, {} in llama.cpp's, the same for the first {same}",
         ours.len(),
+        if draws { "codes" } else { "tokens" },
         theirs.len().saturating_sub(1)
     );
     if let [out] = out {
@@ -843,9 +881,213 @@ fn speech_matches_the_reference() {
         spoken.samples.len().min(reference.len()),
         decibels(&spoken.samples, &reference),
     );
+    if draws {
+        let codebooks = smallm::media::synth::zonos3::CODEBOOKS;
+        assert!(same >= codebooks, "the first rows differ");
+        let ratio = ours.len() as f64 / theirs.len().saturating_sub(1).max(1) as f64;
+        assert!(
+            (ratio - 1.0).abs() < 0.25,
+            "the speech is of another length"
+        );
+        return;
+    }
     assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
     if same == theirs.len().saturating_sub(1) {
         assert!(spectra > 10.0, "the same tokens sound different");
+    }
+}
+
+/// Compares the codes ZONOS3's heads read off llama.cpp's own hidden
+/// states with the codes llama.cpp's loop read off them, from
+/// `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32 > printed.txt
+/// SMALLM_COMPARE_CODES="mmproj.gguf states.f32 printed.txt" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The states are those each frame was read off, so the heads and the
+/// draws alone are compared: each row of codes with the `row` line `gen`
+/// printed for it, and the frames the rows make with the `wav` lines.
+/// `SMALLM_COMPARE_TEMP` and `SMALLM_COMPARE_SEED` set the temperature and
+/// the seed, as `REF_TEMP` and `REF_SEED` do for `gen`. Where they draw,
+/// the noise is llama.cpp's `std::mt19937`, so the codes are the same where
+/// the scores are. With ZONOS3-Mini in Q8_0 or Q2_K, and llama.cpp given
+/// the mmproj file in 32-bit floats, every row and every frame are the
+/// same, the most likely codes and those drawn at 0.75 with seed 42. Given
+/// the file's own 16-bit floats, llama.cpp rounds each state to 16 bits for
+/// the heads, and a draw at 0.75 moves at the fifth row.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn zonos3_codes_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::zonos3::{CODEBOOKS, Draw, PREFILL, Rows, Zonos3};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_CODES") else {
+        eprintln!("set SMALLM_COMPARE_CODES to \"mmproj states printed\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, states, printed] = paths[..] else {
+        panic!("SMALLM_COMPARE_CODES needs three paths: mmproj, states, printed");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let zonos3 = Zonos3::bind(&projector).expect("ZONOS3's synthesizer binds");
+    let setting = |name: &str, default: f64| -> f64 {
+        std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
+    };
+    let temperature = setting("SMALLM_COMPARE_TEMP", 0.0) as f32;
+    let seed = setting("SMALLM_COMPARE_SEED", 42.0) as u32;
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let numbers_of = |prefix: &str| -> Vec<Vec<u32>> {
+        let lines = printed.lines().filter_map(|line| line.strip_prefix(prefix));
+        lines
+            .map(|line| {
+                line.split_whitespace()
+                    .map(|w| w.parse().unwrap())
+                    .collect()
+            })
+            .collect()
+    };
+    let theirs = numbers_of("row ");
+    let frames: Vec<u32> = numbers_of("wav ").concat();
+    let states = floats(states);
+    let width = zonos3.width();
+    let mut rows = Rows::new(Draw::new(temperature, 80, 0.69, 2.4, 96, seed));
+    assert_eq!(&theirs[..PREFILL], rows.silence(), "the rows of silence");
+    let (mut same, mut done) = (0, false);
+    for (step, state) in states.chunks_exact(width).enumerate() {
+        let logits = zonos3.logits(&projector, state).expect("logits");
+        let (row, ended) = rows.next(&logits);
+        done = ended;
+        match theirs.get(PREFILL + step) {
+            Some(their) if their[..] == row[..] => same += 1,
+            Some(their) => {
+                println!("row {step} differs: {row:?} here, {their:?} in llama.cpp's");
+                break;
+            }
+            None => {}
+        }
+    }
+    let written = rows.written().len();
+    println!(
+        "{written} rows here from {} states, {} in llama.cpp's, the same for the first {same}; \
+         the speech ended: {done}",
+        states.len() / width,
+        theirs.len() - PREFILL,
+    );
+    let ours = rows.frames();
+    println!(
+        "{} frames here, {} in llama.cpp's, the same: {}",
+        ours.len() / CODEBOOKS,
+        frames.len() / CODEBOOKS,
+        ours == frames
+    );
+    assert_eq!(same, theirs.len() - PREFILL, "the rows part");
+    assert_eq!(ours, frames, "the frames differ");
+}
+
+/// Compares the hidden states of ZONOS3's language model with those that
+/// llama.cpp's loop read each frame off, from `tools/reference/gen.c`,
+/// with the model reading llama.cpp's rows:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32 > printed.txt
+/// SMALLM_COMPARE_ZONOS3="model.gguf mmproj.gguf text.txt printed.txt states.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The prompt is built as the loop builds it: the voice `gen` printed, the
+/// condition tokens, the text and the rows of silence. Each state is held
+/// to llama.cpp's, which shows how far the arithmetic of the two engines
+/// moves the codes the heads read off them.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn zonos3_states_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::zonos3::Zonos3;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_ZONOS3") else {
+        eprintln!("set SMALLM_COMPARE_ZONOS3 to \"model mmproj text printed states\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, projector, text, printed, states] = paths[..] else {
+        panic!("SMALLM_COMPARE_ZONOS3 needs five paths: model, mmproj, text, printed, states");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let zonos3 = Zonos3::bind(&projector).expect("ZONOS3's synthesizer binds");
+    let text = std::fs::read_to_string(text).expect("a text");
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let voice = printed.lines().find_map(|line| line.strip_prefix("voice "));
+    let rows: Vec<Vec<u32>> = printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("row "))
+        .map(|line| {
+            line.split_whitespace()
+                .map(|w| w.parse().unwrap())
+                .collect()
+        })
+        .collect();
+    let theirs = floats(states);
+    let width = zonos3.width();
+    let tokenizer = model.tokenizer();
+    let mut tokens: Vec<u32> = ["<|loudness_unk|>", "<|fmax_unk|>", "<|speaking_rate_unk|>"]
+        .iter()
+        .map(|name| tokenizer.find(name.as_bytes()).expect("a condition token"))
+        .collect();
+    tokens.extend(tokenizer.encode(text.trim(), true, false));
+    let exact = std::env::var("SMALLM_COMPARE_EXACT").is_ok_and(|value| value == "1");
+    let config = SessionConfig {
+        n_ctx: 2048,
+        kernels: exact.then(smallm::kernels::exact),
+        cache: if exact {
+            CacheType::F32
+        } else {
+            CacheType::F16
+        },
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    if let Some(voice) = voice {
+        let rows = zonos3
+            .voice(&projector, voice)
+            .expect("a voice")
+            .expect("the voice");
+        session
+            .eval_hidden(Input::Embeddings(&rows), |_, _| {})
+            .expect("the voice");
+    }
+    session
+        .eval_hidden(Input::Tokens(&tokens), |_, _| {})
+        .expect("the text");
+    let prefill = smallm::media::synth::zonos3::PREFILL;
+    let mut state = vec![0.0; width];
+    let mut read = |session: &mut Session, rows: &[Vec<u32>]| {
+        let embedded: Vec<f32> = rows
+            .iter()
+            .flat_map(|row| zonos3.row(&projector, row).expect("a row"))
+            .collect();
+        session
+            .eval_hidden(Input::Embeddings(&embedded), |_, row| {
+                state.copy_from_slice(row)
+            })
+            .expect("the rows");
+        state.clone()
+    };
+    let mut ours = read(&mut session, &rows[..prefill]);
+    for (step, their) in theirs.chunks_exact(width).enumerate() {
+        let found = agreement(&ours, their);
+        let logits = |state: &[f32]| zonos3.logits(&projector, state).expect("logits");
+        let scores = agreement(&logits(&ours), &logits(their));
+        println!(
+            "state {step}: cosine {:.6}, max error {:.4}; scores: cosine {:.6}, max error {:.4}",
+            found.cosine, found.max_error, scores.cosine, scores.max_error
+        );
+        let Some(row) = rows.get(prefill + step) else {
+            break;
+        };
+        ours = read(&mut session, std::slice::from_ref(row));
     }
 }
 
