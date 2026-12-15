@@ -467,7 +467,7 @@ Delete without asking first
 .SS smallm info
 .B smallm info <model> [options]
 .PP
-Shows what a model is: its size, shape, format and tokenizer.
+Shows what a model is: its size, shape, format and tokenizer, or the encoders of a file of them (an mmproj file).
 .TP
 \fB\-m\fR, \fB\-\-metadata\fR
 List every metadata entry in the file
@@ -618,7 +618,7 @@ A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, o
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model, OuteTTS 0.2 or 0.3, and writes the sound to a file. Without a text, it reads standard input. The model writes codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers.
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers. Soprano speaks through the synthesizer of its mmproj file, and reads English as it is written: give it numbers as words.
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -626,17 +626,20 @@ The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw
 \fB\-\-vocoder\fR \fIvalue\fR
 The vocoder that makes waves of a speech model's codes, a WavTokenizer file (default: one beside the model with wavtokenizer in its name)
 .TP
+\fB\-\-mmproj\fR \fIvalue\fR
+The synthesizer that makes the sound of a model other than OuteTTS, its mmproj file (default: one beside the model that makes sound)
+.TP
 \fB\-\-speaker\fR \fIvalue\fR
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
-Stop after this many tokens, about 75 for every second of speech (default: 4096)
+Stop after this many tokens, about 75 for every second of OuteTTS's speech (default: 4096, or the model's own)
 .TP
 \fB\-\-temp\fR \fIvalue\fR
-Randomness, 0 for none (default: 1)
+Randomness, 0 for none (default: 1, or the model's own)
 .TP
 \fB\-\-top\-k\fR \fIvalue\fR
-Choose among the k most likely tokens, 0 for all (default: 4)
+Choose among the k most likely tokens, 0 for all (default: 4, or the model's own)
 .TP
 \fB\-\-seed\fR \fIvalue\fR
 Seed of the random draw (default: random)

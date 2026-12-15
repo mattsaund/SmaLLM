@@ -5,6 +5,21 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## 0.8.1 - unreleased
 
+- **Soprano speaks.** A text-to-speech model may keep its synthesizer in
+  its mmproj file, as llama.cpp's `llama-tts` runs it, and `smallm speak`
+  takes such a file with `--mmproj` or finds it beside the model. Soprano's
+  Qwen3 of 80 million parameters writes speech tokens, and the hidden state
+  that chose each goes through its Vocos decoder, 2,048 samples a token at
+  32 kHz. As Soprano's own code does and llama.cpp does not, a long text is
+  spoken a sentence at a time, each token is the most likely one after a
+  penalty on those said already, and the first and last bin of each
+  spectrum are dropped. Its tokens are llama.cpp's, its waves of the same
+  states agree with llama.cpp's to 110 dB, and a paragraph of 29 seconds,
+  said in 2.3 seconds on six efficiency cores of an i7-14700K, comes back
+  word for word through Qwen3-ASR. Files that make sound open beside their
+  encoders, `smallm info` names their synthesizers, and the others that
+  llama.cpp has have what they share: its random numbers to the bit, WAV
+  files of two channels, the inverse STFT, and `tools/reference/gen.c`.
 - **Youtu-VL sees.** Its encoder puts SigLIP 2's blocks, with layer norms
   and GELU networks, in Qwen2.5-VL's windows of squares, and the four blocks
   its file lists see the whole image. Its merger starts with an RMS norm. The

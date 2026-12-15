@@ -22,19 +22,6 @@ use super::predictor::{self, Cache, Frame, Nucleus, Sampling, Stack};
 use crate::error::{Error, Result};
 use crate::model::Linear;
 
-/// The rate of its sound.
-pub const SAMPLE_RATE: u32 = 24_000;
-
-/// How the model's code predictor draws its codes, from the model's
-/// `generation_config.json` (`subtalker_temperature`, `subtalker_top_k`,
-/// `subtalker_top_p`).
-pub const SAMPLING: Sampling = Sampling {
-    temperature: 0.9,
-    top_k: 50,
-    top_p: 1.0,
-    nucleus: Nucleus::Tempered,
-};
-
 /// The rotary base of the code predictor, from the model's
 /// `code_predictor_config`. The files do not hold it.
 const ROPE_BASE: f64 = 1_000_000.0;
@@ -56,6 +43,16 @@ pub struct Qwen3Tts {
 }
 
 impl Qwen3Tts {
+    /// How the model's code predictor draws its codes, from the model's
+    /// `generation_config.json` (`subtalker_temperature`, `subtalker_top_k`,
+    /// `subtalker_top_p`).
+    pub const SAMPLING: Sampling = Sampling {
+        temperature: 0.9,
+        top_k: 50,
+        top_p: 1.0,
+        nucleus: Nucleus::Tempered,
+    };
+
     /// Binds the synthesizer of a file whose kind is `qwen3tts_gen`.
     pub fn bind(projector: &Projector) -> Result<Qwen3Tts> {
         Qwen3Tts::bind_with(projector, Codec::bind(projector, Family::Qwen3Tts)?)

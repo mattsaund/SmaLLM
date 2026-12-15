@@ -24,19 +24,6 @@ use super::predictor::{self, Frame, Nucleus, Sampling, Stack};
 use crate::error::{Error, Result};
 use crate::model::Linear;
 
-/// The rate of its sound.
-pub const SAMPLE_RATE: u32 = 44_100;
-
-/// How Fish Audio's code draws the fast AR's codes: its SDK's defaults
-/// (`fish_speech/models/text2semantic/sampling.py`), top-k and top-p before
-/// the temperature, the code that crosses top-p left out.
-pub const SAMPLING: Sampling = Sampling {
-    temperature: 0.7,
-    top_k: 30,
-    top_p: 0.7,
-    nucleus: Nucleus::Untempered,
-};
-
 /// The rotary base of the fast AR, the backbone's (`rope_base`), which the
 /// mmproj files do not hold.
 const ROPE_BASE: f64 = 1_000_000.0;
@@ -57,6 +44,17 @@ pub struct FishS2 {
 }
 
 impl FishS2 {
+    /// How Fish Audio's code draws the fast AR's codes, and the semantic
+    /// code too: its SDK's defaults (`fish_speech/models/text2semantic/
+    /// sampling.py`), top-k and top-p before the temperature, the code that
+    /// crosses top-p left out.
+    pub const SAMPLING: Sampling = Sampling {
+        temperature: 0.7,
+        top_k: 30,
+        top_p: 0.7,
+        nucleus: Nucleus::Untempered,
+    };
+
     /// Binds the synthesizer of a file whose kind is `fish_s2_gen`.
     pub fn bind(projector: &Projector) -> Result<FishS2> {
         FishS2::bind_with(projector, Codec::bind(projector, Family::Fish)?)
@@ -266,7 +264,7 @@ mod tests {
         let mut rng = Rng(8);
         for _ in 0..20 {
             let frame = synth
-                .frame(&projector, &hidden, 1, &SAMPLING, &mut || {
+                .frame(&projector, &hidden, 1, &FishS2::SAMPLING, &mut || {
                     rng.range(0.0, 1.0)
                 })
                 .unwrap();

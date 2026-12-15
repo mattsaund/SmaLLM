@@ -670,3 +670,202 @@ fn embeddings_match_the_reference() {
         "the embedding points elsewhere"
     );
 }
+
+/// How far a wave is from a reference: the energy of the reference over
+/// that of the difference, in decibels. 60 means a difference a thousand
+/// times quieter than the sound.
+fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
+    let (mut signal, mut difference) = (0.0f64, 0.0f64);
+    for (a, b) in ours.iter().zip(theirs) {
+        signal += f64::from(*b).powi(2);
+        difference += (f64::from(*a) - f64::from(*b)).powi(2);
+    }
+    10.0 * (signal / difference.max(1e-30)).log10()
+}
+
+/// Compares the wave that the synthesizer of an mmproj file makes of rows
+/// with llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32
+/// gen wav model.gguf mmproj.gguf states.f32 reference.f32
+/// SMALLM_COMPARE_SYNTH="mmproj.gguf states.f32 reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The rows are the hidden states that `speak` gave the synthesizer, so the
+/// synthesizers alone are compared. It prints how far apart the waves are
+/// in decibels of their difference, and how long the wave took. A fourth
+/// path is where to write this engine's wave, in the same form.
+///
+/// Soprano's waves agree to 110 dB with a build of llama.cpp that has
+/// `standard.patch`, which drops the first and last bin of each spectrum
+/// as Soprano's own code does, given the mmproj file in 32-bit floats. With
+/// the file's half floats they agree to 50 dB: llama.cpp then rounds the
+/// rows to 16 bits before each depthwise convolution.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn synth_waves_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH") else {
+        eprintln!("set SMALLM_COMPARE_SYNTH to \"mmproj rows reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, rows, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let synth = Synth::bind(&projector).expect("the synthesizer binds");
+    let rows = floats(rows);
+    let start = std::time::Instant::now();
+    let wave = match &synth {
+        Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+    };
+    let took = start.elapsed();
+    if let [out] = out {
+        let bytes: Vec<u8> = wave.iter().flat_map(|value| value.to_le_bytes()).collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+    }
+    let reference = floats(reference);
+    assert_eq!(wave.len(), reference.len(), "as many samples");
+    let agreement = decibels(&wave, &reference);
+    println!(
+        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB",
+        wave.len(),
+        synth.kind(),
+        synth.rate(),
+        took.as_secs_f64(),
+        projector.pool().threads(),
+    );
+    assert!(agreement > 30.0, "the waves differ");
+}
+
+/// Compares what a model and the synthesizer of its mmproj file say with
+/// what llama.cpp's loop says, from `tools/reference/gen.c`, each token the
+/// most likely one:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt reference.f32 > printed.txt
+/// SMALLM_COMPARE_SPEECH="model.gguf mmproj.gguf text.txt printed.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// It holds the ids of the text to those `gen` printed, then prints where
+/// the tokens part, if they do, and how far apart the waves are, and their
+/// spectra, whose magnitudes are what is heard. Where the tokens are the
+/// same, the waves differ by the arithmetic of the two engines, from the
+/// language model's states on. Soprano's decoder turns states that agree
+/// to a cosine of 0.9999 into phases that differ, and its waves of states
+/// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
+/// is where to write this engine's wave.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn speech_matches_the_reference() {
+    use smallm::media::Projector;
+    use smallm::speech::{Options, Voice};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SPEECH") else {
+        eprintln!("set SMALLM_COMPARE_SPEECH to \"model mmproj text printed reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, projector, text, printed, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SPEECH needs five paths: model, mmproj, text, printed, reference");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
+    let text = std::fs::read_to_string(text).expect("a text");
+    let text = text.trim_end_matches(['\n', '\r']);
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let line = |prefix: &str| -> Vec<u32> {
+        let line = printed.lines().find_map(|line| line.strip_prefix(prefix));
+        let line = line.unwrap_or_else(|| panic!("gen printed no '{prefix}' line"));
+        line.split_whitespace()
+            .map(|word| word.parse().unwrap())
+            .collect()
+    };
+    let ids = model.tokenizer().encode_parts(&[(text, false)], false);
+    assert_eq!(ids, line("text "), "the ids of the text");
+
+    let mut options = voice.options();
+    options.sampler = smallm::SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let options = Options { ..options };
+    let config = SessionConfig {
+        n_ctx: 1024,
+        cache: CacheType::F16,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    let start = std::time::Instant::now();
+    let spoken = voice
+        .speak(&mut session, text, &options, |_| true)
+        .expect("speech");
+    let took = start.elapsed();
+    let theirs = line("tokens ");
+    let ours = &spoken.written.codes;
+    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    println!(
+        "{} tokens here, {} in llama.cpp's, the same for the first {same}",
+        ours.len(),
+        theirs.len().saturating_sub(1)
+    );
+    if let [out] = out {
+        let bytes: Vec<u8> = spoken
+            .samples
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+    }
+    let reference = floats(reference);
+    let spectra = spectral_decibels(&spoken.samples, &reference);
+    println!(
+        "{:.2} s of speech at {} Hz in {:.2} s: over {} samples the waves agree to {:.1} dB, \
+         their spectra to {spectra:.1} dB",
+        spoken.seconds(),
+        spoken.rate,
+        took.as_secs_f64(),
+        spoken.samples.len().min(reference.len()),
+        decibels(&spoken.samples, &reference),
+    );
+    assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
+    if same == theirs.len().saturating_sub(1) {
+        assert!(spectra > 10.0, "the same tokens sound different");
+    }
+}
+
+/// How far the magnitudes of the spectra of two waves are apart, as
+/// [`decibels`] measures waves: frames of 1,024 samples, 256 apart, under a
+/// Hann window. Phases are left out, which a listener does not hear.
+fn spectral_decibels(ours: &[f32], theirs: &[f32]) -> f64 {
+    use smallm::audio::fft::{Complex, RealFft};
+    const N: usize = 1024;
+    let fft = RealFft::new(N);
+    let hann: Vec<f32> = (0..N)
+        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N as f64).cos()) as f32)
+        .collect();
+    let magnitudes = |wave: &[f32], start: usize| {
+        let frame: Vec<f32> = (0..N).map(|i| wave[start + i] * hann[i]).collect();
+        let mut spectrum = vec![Complex::default(); N / 2 + 1];
+        fft.forward(&frame, &mut spectrum);
+        spectrum
+            .iter()
+            .map(|bin| f64::from(bin.norm()).sqrt())
+            .collect::<Vec<f64>>()
+    };
+    let (mut signal, mut difference) = (0.0, 0.0);
+    let len = ours.len().min(theirs.len());
+    for start in (0..len.saturating_sub(N)).step_by(N / 4) {
+        let (a, b) = (magnitudes(ours, start), magnitudes(theirs, start));
+        for (a, b) in a.iter().zip(&b) {
+            signal += b * b;
+            difference += (a - b) * (a - b);
+        }
+    }
+    10.0 * (signal / f64::max(difference, 1e-30)).log10()
+}

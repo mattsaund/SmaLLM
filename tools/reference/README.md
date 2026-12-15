@@ -15,6 +15,7 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
 | `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, and fixes to the converter for CogVLM2, SenseNova and Gemma 3n. |
 
@@ -272,6 +273,9 @@ exact GELU of Microsoft's code, where llama.cpp has the tanh form.
 - Step3-VL's learned positions shrink to a window's 36 patches a side with
   plain bilinear, as StepFun's `sample_abs_posemb` resizes them. llama.cpp
   smooths them as well, which moved the windows' rows to 0.88.
+- Soprano's decoder sets the first and the last bin of each spectrum to
+  zero before its inverse transform, as Soprano's own code does
+  (`spectral_ops.py`). llama.cpp keeps them.
 
 The patch also makes ggml's CPU backend compute the tanh GELU in single
 precision, where it reads it from a table of half floats. That moves no row
@@ -336,3 +340,29 @@ python3 to_f32.py llama.cpp/gguf-py mmproj-X-Q8_0.gguf mmproj-X-f32.gguf
 REF_FLASH=0 ./media rows model.gguf mmproj-X-f32.gguf photo.jpg rows.bin
 ```
 
+## Compare synthesizers
+
+A text-to-speech model is a language model and the synthesizer of an
+`mmproj` file, which makes sound of what the language model writes. `gen.c`
+runs those synthesizers through libmtmd's `mtmd_gen_audio_process`, as
+`llama-tts` does. It is built like `media.c`:
+
+```sh
+cc -O2 tools/reference/gen.c -o gen -Illama.cpp/include -Illama.cpp/ggml/include \
+    -Illama.cpp/tools/mtmd -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base
+./gen speak Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf text.txt wave.f32 states.f32
+./gen wav Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf states.f32 wave.f32
+```
+
+`speak` runs the whole loop, as `llama-tts --temp 0` does, with the most
+likely token at each step. It prints the ids of the text and the tokens,
+and writes the samples and the hidden states that the synthesizer was given.
+`wav` makes the wave of such states, or of codes in a text file, in one
+`GEN_WAV` step, and `code` runs one `GEN_CODE` step. The samples are raw
+32-bit floats, channels alternating. `info` names the kind, the rate and the
+channels. `REF_SEED` seeds the noise of synthesizers that draw some (42 by
+default), so that SmaLLM can draw the same.
+
+`tests/compare.rs` holds SmaLLM to both. Given the same states, it compares
+the waves of the synthesizers alone. Given the text, it compares the tokens
+and then the waves of the whole loop.
