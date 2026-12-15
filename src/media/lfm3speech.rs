@@ -987,7 +987,8 @@ fn penalize(
 ///
 /// A code of no weight is never drawn, as with LFM3-Omni's `multinomial`.
 /// llama.cpp's walk stops at the first code when the number is exactly
-/// zero, whatever that code's weight.
+/// zero, whatever that code's weight, and takes the end of the speech when
+/// rounding leaves some of the number after the last code.
 fn choose(logits: &[f32], sampling: &Sampling, uniform: &mut dyn FnMut() -> f64) -> u32 {
     let best = || {
         let mut best = 0;
@@ -1032,6 +1033,7 @@ fn choose(logits: &[f32], sampling: &Sampling, uniform: &mut dyn FnMut() -> f64)
         }
     }
     // Rounding can leave a little: the last code that could be drawn.
+    // llama.cpp takes the last code of all there, which ends the speech.
     last as u32
 }
 
