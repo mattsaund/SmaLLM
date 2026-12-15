@@ -1,0 +1,545 @@
+model speech/Kokoro-82M-F32.gguf
+case 	af_heart	
+= 
+case 	af_heart	 
+= 
+case 	af_heart		\n 
+= 
+case 	af_heart	Hello world.
+= həlˈO wˈɜɹld.
+case 	af_heart	Hello world
+= həlˈO wˈɜɹld
+case 	af_heart	hello
+= həlˈO
+case 	af_heart	Hello, world! How are you?
+= həlˈO, wˈɜɹld! hˌW ɑɹ ju?
+case 	af_heart	The quick brown fox jumps over the lazy dog.
+= ðə kwˈɪk bɹˈWn fˈɑks ʤˈʌmps ˈOvəɹ ðə lˈAzi dˈɔɡ.
+case 	af_heart	I read the book yesterday. I will read it again tomorrow.
+= ˌI ɹˈɛd ðə bˈʊk jˈɛstəɹdˌA. ˌI wɪl ɹˈid ɪt əɡˈɛn təmˈɑɹO.
+case 	af_heart	I have 3 cats and 21 dogs.
+= ˌI hæv θɹˈi kˈæts ænd twˈɛnti wˈʌn dˈɔɡz.
+case 	af_heart	1,234,567 people, 1,2345 and 12345
+= wˈʌn mˈɪljᵊn tˈu hˈʌndɹəd θˈɜɹTi fˈɔɹ θˈWzᵊnd fˈIv hˈʌndɹəd sˈɪksti sˈɛvən pˈipᵊl, wˈʌn θˈWzᵊnd tˈu hˈʌndɹəd θˈɜɹTi fˈɔɹ fˈIv ænd twˈɛlv θˈWzᵊnd θɹˈi hˈʌndɹəd fˈɔɹTi fˈIv
+case 	af_heart	$1, $0.99, $5.32 and $2.5 billion
+= wˈʌn dˈɑləɹ, nˈIndi nˈIn sˈɛnts, fˈIv dˈɑləɹz ænd θˈɜɹTi tˈu sˈɛnts ænd tˈu dˈɑləɹz ænd fˈIv sˈɛnts bˈɪljən
+case 	af_heart	€20 and £3.50
+= twˈɛnti jˈʊɹOz ænd θɹˈi pˈWndz ænd fˈɪfti pˈɛns
+case 	af_heart	¥100 and ₹500
+= wˈʌn hˈʌndɹəd ænd fˈIv hˈʌndɹəd
+case 	af_heart	3.5% then 10%
+= θɹˈi pYnt fˈIv pəɹsˈɛnt ðˈɛn tˈɛn pəɹsˈɛnt
+case 	af_heart	1st, 22nd, 103rd, 12th, 11th, 101st
+= fˈɜɹst, twˈɛnti sˈɛkənd, wˈʌn hˈʌndɹəd θˈɜɹd, twˈɛlfθ, əlˈɛvənθ, wˈʌn hˈʌndɹəd fˈɜɹst
+case 	af_heart	in 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people
+= ɪn nˌIntˈin nˈIndi, sˈɪns nˌIntˈin ˈO fˈIv, bI tˈu θˈWzᵊnd fˈIv, ɪn tˈu θˈWzᵊnd, fɹʌm nˌIntˈin hˈʌndɹəd, ðə nˌIntˈin nˈIndiz, twˈɛlv θˈɜɹTi fˈɔɹ pˈipᵊl
+case 	af_heart	at 3:30, 10:05 or 7:00, not 25:00
+= æt θɹˈi:θˈɜɹTi, tˈɛn:fˈIv ɔɹ sˈɛvən:zˈɪɹO, nˌɑt twˈɛnti fˈIv:zˈɪɹO
+case 	af_heart	pi is 3.14, it hit -5 today, range 10-20
+= pˈI ɪz θɹˈi pYnt wˈʌn fˈɔɹ, ɪt hˈɪt mˈInəs fˈIv tədˈA, ɹˈAnʤ tˈɛntwˈɛnti
+case 	af_heart	agent 007 ran 5km with an mp3
+= ˈAʤᵊnt sˈɛvən ɹˈæn fˈIv kˌAˈɛm wɪð ɐn ˌɛmpˈi θɹˈi
+case 	af_heart	café 42.
+= kæfˈA fˈɔɹTi tˈu.
+case 	af_heart	no digits here
+= nˈO dˈɪʤəts hˈɪɹ
+case 	af_heart	3000000000 and 99999999999999999999 and 2147483648 and 2147483647
+= θɹˈi bˈɪljən ænd zˈɪɹO ænd tˈu bˈɪljən wˈʌn hˈʌndɹəd fˈɔɹTi sˈɛvən mˈɪljᵊn fˈɔɹ hˈʌndɹəd ˈATi θɹˈi θˈWzᵊnd sˈɪks hˈʌndɹəd fˈɔɹTi ˈAt ænd tˈu bˈɪljən wˈʌn hˈʌndɹəd fˈɔɹTi sˈɛvən mˈɪljᵊn fˈɔɹ hˈʌndɹəd ˈATi θɹˈi θˈWzᵊnd sˈɪks hˈʌndɹəd fˈɔɹTi sˈɛvən
+case 	af_heart	123456789012345678901234567890
+= zˈɪɹO
+case 	af_heart	.5 and 0.25 and 1e5 and 3.14159265358979
+= pYnt fˈIv ænd zˈɪɹO pYnt tˈu fˈIv ænd wˈʌn ˈi fˈIv ænd θɹˈi pYnt wˈʌn fˈɔɹ wˈʌn fˈIv nˈIn tˈu sˈɪks fˈIv θɹˈi fˈIv ˈAt nˈIn sˈɛvən nˈIn
+case 	af_heart	Call 555-1234 or (800) 555-0199.
+= kˈɔl fˈIv hˈʌndɹəd fˈɪfti fˈIvtwˈɛlv θˈɜɹTi fˈɔɹ ɔɹ (ˈAt hˈʌndɹəd) fˈIv hˈʌndɹəd fˈɪfti fˈIvwˈʌn nˈIndi nˈIn.
+case 	af_heart	On 3/10/2024 and 2024-01-05 and 12/25.
+= ˌɔn θɹˈitˈɛntwˈɛnti twˈɛnti fˈɔɹ ænd twˈɛnti twˈɛnti fˈɔɹwˈʌnfˈIv ænd twˈɛlvtwˈɛnti fˈIv.
+case 	af_heart	1/2 cup, 3/4 mile, ½ and ¾
+= wˈʌntˈu kˈʌp, θɹˈifˈɔɹ mˈIl,  ænd
+case 	af_heart	Chapter IV, Louis XIV, World War II
+= ʧˈæptəɹ ˌIvˈi, lˈui ˌɛksˌIvˈi, wˈɜɹld wˈɔɹ ˌIˈI
+case 	af_heart	Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= dˈɑktəɹ smˈɪθ mˈɛt mˈɪstəɹ ʤˈOnz ænd mˈɪsɪz bɹˈWn æt fˈIv pˌiˈɛm ˌɔn ʤˈAn. fˈɪfθ.
+case 	af_heart	e.g. this, i.e. that, etc. and so on vs. them
+= ˌiʤˈi ðˈɪs, ˌIˈi ðæt, ɛtsˈɛTəɹə. ænd sˌO ˌɔn vˈiz. ðˌɛm
+case 	af_heart	NASA, FBI, U.S.A., UK and the EU.
+= nˈæsə, ˌɛfbˌiˈI, jˌuˌɛsˈA, jˌukˈA ænd ði ˌijˈu.
+case 	af_heart	don't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll
+= dˈOnt, ˌIm, jʊɹ, ɪts, ðAv, wil, hid, kˈænt, wˈOnt, jˈɔl, ɹˈɑkᵊnɹˌOl
+case 	af_heart	The dogs' bones and the dog's bone and James's car.
+= ðə dˈɔɡz” bˈOnz ænd ðə dˈɔɡz bˈOn ænd ʤˈAmzᵻz kˈɑɹ.
+case 	af_heart	well-known state-of-the-art mother-in-law self-driving cars
+= wˌɛlnˈOn stˈAtʌvðiˈɑɹt mˈʌðəɹənlˌɔ sˌɛlfdɹˈIvɪŋ kˈɑɹz
+case 	af_heart	iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= ˈIfˈOn, ˈOpᵊnˈAˌI, ʤˈɑvəskɹˌɪpt, məkdˈɑnəldz, jˈutˌub, pˈWəɹpˌYnt, mˈækˌOˈɛs
+case 	af_heart	naïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre
+= nɑˈiv ɹəzˈum zˈuɹɪk sˈæO pˈɔlO ˈæŋstɹəm lˈɑdz stɹˈAz ˈAˈɛsɪɹ ˈʊvɹə
+case 	af_heart	Привет мир
+= 
+case 	af_heart	Γειά σου κόσμε
+= 
+case 	af_heart	你好世界
+= 
+case 	af_heart	こんにちは世界
+= 
+case 	af_heart	안녕하세요
+= 
+case 	af_heart	مرحبا بالعالم
+= 
+case 	af_heart	שלום
+= 
+case 	af_heart	नमस्ते दुनिया
+= 
+case 	af_heart	สวัสดี
+= 
+case 	af_heart	Hello Привет 123 你好.
+= həlˈO  wˈʌn hˈʌndɹəd twˈɛnti θɹˈi .
+case 	af_heart	😀 I love it 👍!
+= ˌI lˈʌv ɪt !
+case 	af_heart	Smile :) and wink ;-) <3
+= smˈIl :) ænd wˈɪŋk ;) θɹˈi
+case 	af_heart	Visit https://example.com/page?id=5 or www.test.org today.
+= vˈɪzət ˌAʧtˌitˌipˌiˈɛs:ɪɡzˈæmpəl.kˈɑmpˈAʤ?ˈɪdfˈIv ɔɹ dˌʌbᵊljudˌʌbᵊljudˈʌbᵊlju.tˈɛst.ˈɔɹɡ tədˈA.
+case 	af_heart	Email john.doe@example.com or call +1-202-555-0143.
+= ˈimˌAl ʤˈɑn.dˈO æt ɪɡzˈæmpəl.kˈɑm ɔɹ kˈɔl plˈʌs wˈʌntˈu hˈʌndɹəd tˈufˈIv hˈʌndɹəd fˈɪfti fˈIvwˈʌn fˈɔɹTi θɹˈi.
+case 	af_heart	Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= ˈOpᵊn ɹəpˈɔɹt.pˌidˌiˈɛf, sˈɛTˌʌp.ˈɛks, ænd fˈOTO.ʤˈApˌɛɡ ɪn fˈOldəɹ sˈi:jˈuzəɹz.
+case 	af_heart	#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace} [bracket]
+= hˈæʃtˌæɡ æt mˈɛnʧᵊn tˌiˌɛsˌɛlˈA tˈɪldə pˈIp bˈækslˌæʃ tˈæɡ bɹˈAs bɹˈækət
+case 	af_heart	5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= fˈIv kˌAˈɛm, tˈɛn kˌAʤˈi, θɹˈi pYnt fˈIv ʤˈiˌAʧzˈi, wˈʌn hˈʌndɹəd ˌɛmpˌiˈAʧ, twˈɛnti fˈIvsˈi, nˈIndi ˈAt pYnt sˈɪksˈɛf, sˈɪksti kˌAˈɛmˈAʧ, fˈIv ˌɛftˈi tˈɛn ˈɪn, tˈu ˌɛlbˌiˈɛs
+case 	af_heart	2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5
+= tˈu plˈʌs tˈufˈɔɹ, ˈɛkstˈu, ɐbˈi, tˈɛnfˈIvtˈu, θɹˈi ˈɛks fˈɔɹ, fˈIv  sˈɪks  tˈu, fˈɪfti  fˈIv
+case 	af_heart	He said "hello" and she said 'goodbye'.
+= hˌi sˈɛd “həlˈO” ænd ʃi sˈɛd ɡˌʊdbˈI.
+case 	af_heart	“Smart quotes” and ‘single ones’.
+= “smˈɑɹt kwˈOts” ænd sˈɪŋɡᵊl wˈʌnz.
+case 	af_heart	Wait—what? No–never… Really... OK!
+= wˈAt—wˌʌt? nˈO—nˈɛvəɹ… ɹˈiᵊli... ˌOkˈA!
+case 	af_heart	(parentheses), [brackets]; semicolons: colons!
+= (pəɹˈɛnθəsiz), bɹˈækəts; sˈɛmikˌOlənz: kˈOlənz!
+case 	af_heart	HELLO WORLD, THIS IS LOUD.
+= həlˈO wˈɜɹld, tˌiˌAʧˌIˈɛs ˈɪz lˈWd.
+case 	af_heart	Hello World This Is Title Case
+= həlˈO wˈɜɹld ðˌɪs ˌɪz tˈITᵊl kˈAs
+case 	af_heart	hElLo wOrLd
+= ˈAʧˌɛllˈO dˈʌbᵊljuˌɔɹˌɛldˈi
+case 	af_heart	ＡＢＣ１２３ ﬁne x² ™ © ®
+= ˈɛks
+case 	af_heart	zero​width and non breaking and tab	here
+= zˈɪɹOwˈɪdθ ænd nˈɑn bɹˈAkɪŋ ænd tˈæb hˈɪɹ
+case 	af_heart	Line one.\nLine two.\n\nLine three.
+= lˈIn wˈʌn. lˈIn tˈu. lˈIn θɹˈi.
+case 	af_heart	The 2020s were the decade; the '90s were different. In '07 it changed.
+= ðə twˈɛnti twˈɛntiz wɜɹ ðə dˈɛkˌAd; ðə nˈIndiz wɜɹ dˈɪfəɹənt. ɪn sˈɛvən ɪt ʧˈAnʤd.
+case 	af_heart	Version 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.
+= vˈɜɹʒən tˈu pYnt zˈɪɹO pYnt wˈʌn ʌv pˈIθˌɑn θɹˈi pYnt wˈʌn tˈu ɹˈʌnz ˌɔn wˈɪndOz əlˈɛvᵊn ænd ˌIOˈɛs sˌɛvəntˈin.
+case 	af_heart	COVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P
+= kˈOvˌɪdnˌIntˈin, wˈI tˈu kˈA, fˈɔɹ kˈA tˌivˈi, fˈIv ʤˈi, ˈAʧ tˈu ˈO, kˈO tˈu, bˈi tˈu bˈi, pˈi tˈu pˈi
+case 	af_heart	It costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.
+= ˌɪt kˈɔsts θɹˈi dˈɑləɹz ænd fˈɪfti sˈɛnts, twˈɛnti pəɹsˈɛnt ˈɔf, æt tˈɛn:fˈɔɹTi fˈIv, mˈInəs fˈIv dəɡɹˈiz, sˈɛvən kˈæts.
+case 	af_heart	zorbleflax quibbitude snarfwangle blorptastic
+= zˈɔɹbəlflˌæks kwˈɪbətˌud snˈɑɹfwˌæŋɡᵊl blˌɜɹptˈæstɪk
+case 	af_heart	The live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.
+= ðə lˈIv wˈIəɹ. wˌi lˈɪv hˈɪɹ. lˈid ðə wˈA. lˈid pˈIp. ɐ mˈɪnət əmˈWnt. wˈAt ɐ mˈɪnət.
+case 	af_heart	I wound the clock after the wound healed. The bass player caught a bass.
+= ˌI wˈWnd ðə klˈɑk ˈæftəɹ ðə wˈund hˈild. ðə bˈæs plˈAəɹ kˈɔt ɐ bˈæs.
+case 	af_heart	Please read the instructions. Yesterday I read them.
+= plˈiz ɹˈɛd ði ɪnstɹˈʌkʃənz. jˈɛstəɹdˌA ˌI ɹˈɛd ðˌɛm.
+case 	af_heart	Ref #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.
+= ɹˈɛf twˈɛlv θˈWzᵊnd θɹˈi hˈʌndɹəd fˈɔɹTi fˈIv, ˈɔɹdəɹ nˈIndi ˈAt θˈWzᵊnd sˈɛvən hˈʌndɹəd sˈɪksti fˈIv, ˈɪnvˌYs ˌIˌɛnvˈitwˈɛnti twˈɛnti θɹˈiwˈʌn, flˈIt bˌiˈA wˈʌn hˈʌndɹəd twˈɛnti θɹˈi, ɹˈum fˈɔɹ bˈi.
+case 	af_heart	2am, 3 PM, 11:59pm, noon, midnight
+= tˈu æm, θɹˈi pˌiˈɛm, əlˈɛvᵊn:fˈɪfti nˈIn pˌiˈɛm, nˈun, mˈɪdnˌIt
+case 	af_heart	Mt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.
+= ˌɛmtˈi. ˈɛvəɹɪst ɪz ˈAt θˈWzᵊnd ˈAt hˈʌndɹəd fˈɔɹTi nˈIn ˈɛm tˈɔl; ˌɛstˈi. lˈui; ˈɑvˌA. ænd bˌiˌɛlvˌidˈi.
+case 	af_heart	It's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.
+= ˌɪts nˌIntˈin ˈATi fˈɔɹ. ɪn tˈu θˈWzᵊnd wˈʌn: ɐ spˈAs ˈɑdəsi. wˈʌn mˈɪljᵊn dˈɑləɹz. wˈʌn pYnt fˈIv mˈɪljᵊn.
+case 	af_heart	A B C D E F G
+= ɐ bˈi sˈi dˈi ˈi ˈɛf ʤˈi
+case 	af_heart	a b c
+= ɐ bˈi sˈi
+case 	af_heart	x
+= ˈɛks
+case 	af_heart	I
+= ˌI
+case 	af_heart	a
+= ɐ
+case 	af_heart	A.
+= ɐ.
+case 	af_heart	Q?
+= kjˈu?
+case 	af_heart	!
+= !
+case 	af_heart	...
+= ...
+case 	af_heart	?!
+= ?!
+case 	af_heart	OK ok Ok
+= ˌOkˈA ˌOkˈA ˈOkˌA
+case 	af_heart	TTS
+= tˌitˌiˈɛs
+case 	af_heart	llama.cpp and SmaLLM
+= lˈɑmə.sˌipˌipˈi ænd smˈɑˌɛlˌɛlˈɛm
+case 	af_heart	C++ C# F# .NET
+= sˈi plˈʌs plˈʌs sˈi ˈɛf .nˈɛt
+case 	af_heart	tung tung tung sahur
+= tˈʌŋ tˈʌŋ tˈʌŋ səhˈɜɹ
+case 	af_heart	brb lol idk omg tbh afk 2day gr8 b4
+= bˌiˌɑɹbˈi lˈɑl ˈIdŋk ˈɑmŋ tˌibˌiˈAʧ ˈæfŋk tˈu dˈA ʤˌiˈɑɹ ˈAt bˈi fˈɔɹ
+case 	af_heart	Wow!!! Really??? No way...
+= wˈW!!! ɹˈiᵊli??? nˈO wˈA...
+case 	af_heart	a-b-c
+= ˌAbˈisˈi
+case 	af_heart	--
+= —
+case 	af_heart	-5
+= mˈInəs fˈIv
+case 	af_heart	+5
+= plˈʌs fˈIv
+case 	af_heart	5-
+= fˈIv
+case 	af_heart	5%
+= fˈIv pəɹsˈɛnt
+case 	af_heart	%5
+= pəɹsˈɛnt fˈIv
+case 	af_heart	$
+= 
+case 	af_heart	€
+= 
+case 	af_heart	5$
+= fˈIv
+case 	af_heart	100,000.50
+= wˈʌn hˈʌndɹəd θˈWzᵊnd pYnt fˈIv zˈɪɹO
+case 	af_heart	1.000.000
+= wˈʌn pYnt zˈɪɹO zˈɪɹO zˈɪɹO pYnt zˈɪɹO zˈɪɹO zˈɪɹO
+case 	af_heart	1 000 000
+= wˈʌn zˈɪɹO zˈɪɹO
+case 	af_heart	0.0001
+= zˈɪɹO pYnt zˈɪɹO zˈɪɹO zˈɪɹO wˈʌn
+case 	af_heart	0
+= zˈɪɹO
+case 	af_heart	00
+= zˈɪɹO
+case 	af_heart	007
+= sˈɛvən
+case 	af_heart	-0
+= mˈInəs zˈɪɹO
+case 	af_heart	1e-5
+= wˈʌn ˈifˈIv
+case 	af_heart	The year 1066 and 1776 and 2023 and 0012.
+= ðə jˈɪɹ tˈɛn sˈɪksti sˈɪks ænd sˌɛvəntˈin sˈɛvənti sˈɪks ænd twˈɛnti twˈɛnti θɹˈi ænd twˈɛlv.
+case 	af_heart	Section 3.2.1, Figure 4a, Table B-2.
+= sˈɛkʃən θɹˈi pYnt tˈu pYnt wˈʌn, fˈɪɡjəɹ fˈɔɹ ɐ, tˈAbᵊl bˈitˈu.
+case 	af_heart	I've got 99 problems but a glitch ain't one.
+= ˌIv ɡɑt nˈIndi nˈIn pɹˈɑbləmz bˌʌt ɐ ɡlˈɪʧ ˈAnt wˈʌn.
+case 	af_heart	She sells seashells by the seashore.
+= ʃˌi sˈɛlz sˈiʃˌɛlz bI ðə sˈiʃˌɔɹ.
+case 	af_heart	Peter Piper picked a peck of pickled peppers.
+= pˈiTəɹ pˈIpəɹ pˈɪkt ɐ pˈɛk ʌv pˈɪkəld pˈɛpəɹz.
+case 	af_heart	To be, or not to be, that is the question.
+= tə bˈi, ɔɹ nˌɑt tə bˈi, ðˈæt ɪz ðə kwˈɛsʧᵊn.
+case 	af_heart	We hold these truths to be self-evident, that all men are created equal.
+= wˌi hˈOld ðiz tɹˈuðz tə bi sˌɛlfˈɛvədᵊnt, ðæt ˈɔl mˈɛn ɑɹ kɹiˈATᵻd ˈikwᵊl.
+case 	af_heart	"Quote at start" and end "quote"
+= “kwˈOt æt stˈɑɹt” ænd ˈɛnd “kwˈOt”
+case 	af_heart	'single' 'quotes'
+= sˈɪŋɡᵊl kwˈOts
+case 	af_heart	it's ‘fine’
+= ɪts fˈIn
+case 	af_heart	ALL-CAPS-WORD and MiXeD-CaSe-WoRd
+= ˌɔlkˈæpswˈɜɹd ænd mˈɪkstkˈAswˈɜɹd
+case 	af_heart	un-ignorable over-the-top
+= ˈʌnˈɪɡnəɹəbᵊl ˈOvəɹðətˈɑp
+case 	af_heart	e-mail, E-Mail, x-ray
+= ˈimˌAl, ˈimˌAl, ˈɛksɹˌA
+case 	af_heart	123abc abc123 a1b2c3 1a
+= wˈʌn hˈʌndɹəd twˈɛnti θɹˈi ˈæbk ˈæbk wˈʌn hˈʌndɹəd twˈɛnti θɹˈi ɐ wˈʌn bˈi tˈu sˈi θɹˈi wˈʌn ɐ
+case 	af_heart	3D 2nd-hand 24/7 9-to-5
+= θɹˈi dˈi sˈɛkəndhˈænd twˈɛnti fˈɔɹsˈɛvən nˈIntəfˈIv
+case 	af_heart	¿Qué tal? ¡Hola!
+= kwˈɛ tˈæl? ˈOlˌɑ!
+case 	af_heart	Olá, tudo bem? Você é ótimo.
+= ˈOlə, tˈudO bˈim? vOsˈɛ ˈi ˈɑTəmˌO.
+case 	af_heart	Grüß Gott, schöne Grüße!
+= ɡɹˈʌs ɡˈɑt, skˈun ɡɹˈuz!
+case 	af_heart	Ça va très bien, merci.
+= kˈæ vˈæ tɹˈɛs bIˈɛn, mɛɹsˈi.
+case 	af_heart	A very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.
+= ɐ vˈɛɹi lˈɔŋ sˈɛntᵊns ðæt kˈips ɡˈOɪŋ ænd ɡˈOɪŋ wɪð mˈɛni wˈɜɹdz ɪn ɪt sˌO ðæt ðə tˈɛkst ɪz lˈɔŋ ɪnˈʌf tə bi splˈɪt ˈɪntu sˈɛvəɹəl pˈisᵻz bI ˈɛni ˈɛnʤən ðæt splˈɪts lˈɔŋ tˈɛksts, ænd ðˈɛn ɪt ɡˈOz ˌɔn ɐ bˈɪt mˈɔɹ, wɪð kˈɑməz, sˈɛmikˌOlənz; kˈOlənz: ænd dˈæʃᵻz — ˌʌntˈɪl ɪt fˈInᵊli ˈɛndz hˈɪɹ.
+case 	bf_emma	
+= 
+case 	bf_emma	 
+= 
+case 	bf_emma		\n 
+= 
+case 	bf_emma	Hello world.
+= həlˈQ wˈɜːld.
+case 	bf_emma	Hello world
+= həlˈQ wˈɜːld
+case 	bf_emma	hello
+= həlˈQ
+case 	bf_emma	Hello, world! How are you?
+= həlˈQ, wˈɜːld! hˌW ɑː juː?
+case 	bf_emma	The quick brown fox jumps over the lazy dog.
+= ðə kwˈɪk bɹˈWn fˈɒks ʤˈʌmps ˈQvə ðə lˈAzi dˈɒɡ.
+case 	bf_emma	I read the book yesterday. I will read it again tomorrow.
+= ˌI ɹˈɛd ðə bˈʊk jˈɛstədA. ˌI wɪl ɹˈiːd ɪt əɡˈɛn tʊmˈɒɹQ.
+case 	bf_emma	I have 3 cats and 21 dogs.
+= ˌI hav θɹˈiː kˈats and twˈɛnti wˈʌn dˈɒɡz.
+case 	bf_emma	1,234,567 people, 1,2345 and 12345
+= wˈʌn mˈɪljən tˈuː hˈʌndɹəd θˈɜːti fˈɔː θˈWzᵊnd fˈIv hˈʌndɹəd sˈɪksti sˈɛvᵊn pˈiːpᵊl, wˈʌn θˈWzᵊnd tˈuː hˈʌndɹəd θˈɜːti fˈɔː fˈIv and twˈɛlv θˈWzᵊnd θɹˈiː hˈʌndɹəd fˈɔːti fˈIv
+case 	bf_emma	$1, $0.99, $5.32 and $2.5 billion
+= wˈʌn dˈɒlə, nˈInti nˈIn sˈɛnts, fˈIv dˈɒləz and θˈɜːti tˈuː sˈɛnts and tˈuː dˈɒləz and fˈIv sˈɛnts bˈɪljən
+case 	bf_emma	€20 and £3.50
+= twˈɛnti jˈʊəɹQz and θɹˈiː pˈWndz and fˈɪfti pˈɛns
+case 	bf_emma	¥100 and ₹500
+= wˈʌn hˈʌndɹəd and fˈIv hˈʌndɹəd
+case 	bf_emma	3.5% then 10%
+= θɹˈiː pYnt fˈIv pəsˈɛnt ðˈɛn tˈɛn pəsˈɛnt
+case 	bf_emma	1st, 22nd, 103rd, 12th, 11th, 101st
+= fˈɜːst, twˈɛnti sˈɛkᵊnd, wˈʌn hˈʌndɹəd θˈɜːd, twˈɛlfθ, ɪlˈɛvnθ, wˈʌn hˈʌndɹəd fˈɜːst
+case 	bf_emma	in 1990, since 1905, by 2005, in 2000, from 1900, the 1990s, 1234 people
+= ɪn nˌIntˈiːn nˈInti, sˈɪns nˌIntˈiːn ˈQ fˈIv, bI tˈuː θˈWzᵊnd fˈIv, ɪn tˈuː θˈWzᵊnd, fɹɒm nˌIntˈiːn hˈʌndɹəd, ðə nˌIntˈiːn nˈIntiz, twˈɛlv θˈɜːti fˈɔː pˈiːpᵊl
+case 	bf_emma	at 3:30, 10:05 or 7:00, not 25:00
+= at θɹˈiː:θˈɜːti, tˈɛn:fˈIv ɔː sˈɛvᵊn:zˈɪəɹQ, nˌɒt twˈɛnti fˈIv:zˈɪəɹQ
+case 	bf_emma	pi is 3.14, it hit -5 today, range 10-20
+= pˈI ɪz θɹˈiː pYnt wˈʌn fˈɔː, ɪt hˈɪt mˈInəs fˈIv tədˈA, ɹˈAnʤ tˈɛntwˈɛnti
+case 	bf_emma	agent 007 ran 5km with an mp3
+= ˈAʤᵊnt sˈɛvᵊn ɹˈan fˈIv kˌAˈɛm wɪð ɐn ˌɛmpˈiː θɹˈiː
+case 	bf_emma	café 42.
+= kˈafA fˈɔːti tˈuː.
+case 	bf_emma	no digits here
+= nˈQ dˈɪʤɪts hˈɪə
+case 	bf_emma	3000000000 and 99999999999999999999 and 2147483648 and 2147483647
+= θɹˈiː bˈɪljən and zˈɪəɹQ and tˈuː bˈɪljən wˈʌn hˈʌndɹəd fˈɔːti sˈɛvᵊn mˈɪljən fˈɔː hˈʌndɹəd ˈAti θɹˈiː θˈWzᵊnd sˈɪks hˈʌndɹəd fˈɔːti ˈAt and tˈuː bˈɪljən wˈʌn hˈʌndɹəd fˈɔːti sˈɛvᵊn mˈɪljən fˈɔː hˈʌndɹəd ˈAti θɹˈiː θˈWzᵊnd sˈɪks hˈʌndɹəd fˈɔːti sˈɛvᵊn
+case 	bf_emma	123456789012345678901234567890
+= zˈɪəɹQ
+case 	bf_emma	.5 and 0.25 and 1e5 and 3.14159265358979
+= pYnt fˈIv and zˈɪəɹQ pYnt tˈuː fˈIv and wˈʌn ˈiː fˈIv and θɹˈiː pYnt wˈʌn fˈɔː wˈʌn fˈIv nˈIn tˈuː sˈɪks fˈIv θɹˈiː fˈIv ˈAt nˈIn sˈɛvᵊn nˈIn
+case 	bf_emma	Call 555-1234 or (800) 555-0199.
+= kˈɔːl fˈIv hˈʌndɹəd fˈɪfti fˈIvtwˈɛlv θˈɜːti fˈɔː ɔː (ˈAt hˈʌndɹəd) fˈIv hˈʌndɹəd fˈɪfti fˈIvwˈʌn nˈInti nˈIn.
+case 	bf_emma	On 3/10/2024 and 2024-01-05 and 12/25.
+= ˌɒn θɹˈiːtˈɛntwˈɛnti twˈɛnti fˈɔː and twˈɛnti twˈɛnti fˈɔːwˈʌnfˈIv and twˈɛlvtwˈɛnti fˈIv.
+case 	bf_emma	1/2 cup, 3/4 mile, ½ and ¾
+= wˈʌntˈuː kˈʌp, θɹˈiːfˈɔː mˈIl,  and
+case 	bf_emma	Chapter IV, Louis XIV, World War II
+= ʧˈaptə ˌIvˈiː, lˈuːi ˌɛksˌIvˈiː, wˈɜːld wˈɔː ˌIˈI
+case 	bf_emma	Dr. Smith met Mr. Jones and Mrs. Brown at 5 p.m. on Jan. 5th.
+= dˈɒktə smˈɪθ mˈɛt mˈɪstə ʤˈQnz and mˈɪsɪz bɹˈWn at fˈIv pˌiːˈɛm ˌɒn ʤˈan. fˈɪfθ.
+case 	bf_emma	e.g. this, i.e. that, etc. and so on vs. them
+= ˌiːʤˈiː ðˈɪs, ˌIˈiː ðat, ɛtsˈɛtəɹə. and sˌQ ˌɒn vˌiːˈɛs. ðˌɛm
+case 	bf_emma	NASA, FBI, U.S.A., UK and the EU.
+= nˈasə, ˌɛfbˌiːˈI, jˌuːˌɛsˈA, jˌuːkˈA and ði ˌiːjˈuː.
+case 	bf_emma	don't, I'm, you're, it's, they've, we'll, he'd, can't, won't, y'all, rock'n'roll
+= dˈQnt, ˌIm, jɔː, ɪts, ðAv, wiːl, hiːd, kˈɑːnt, wˈQnt, jˈɔːl, ɹˈɒkᵊnɹɒl
+case 	bf_emma	The dogs' bones and the dog's bone and James's car.
+= ðə dˈɒɡz bˈQnz and ðə dˈɒɡz bˈQn and ʤˈAmzɪz kˈɑː.
+case 	bf_emma	well-known state-of-the-art mother-in-law self-driving cars
+= wˌɛlnˈQn stˈAtɒvðiˈɑːt mˈʌðəɹɪnlɔː sˌɛlfdɹˈIvɪŋ kˈɑːz
+case 	bf_emma	iPhone, OpenAI, JavaScript, McDonald's, YouTube, PowerPoint, macOS
+= ˈIfˈQn, ˈQpᵊnˈAˌI, ʤˈɑːvəskɹˌɪpt, məkdˈɒnᵊldz, jˈuːtjuːb, pˈWəpYnt, mˈakˌQˈɛs
+case 	bf_emma	naïve résumé Zürich São Paulo Ångström Łódź Straße Æsir œuvre
+= nIˈiːv ɹɪzjˈuːm zjˈʊəɹɪk sˈaQ pˈɔːlQ ˈaŋstɹəm lˈɒdz stɹˈAz ˈAɪzˈI ˈɜːvɹə
+case 	bf_emma	Привет мир
+= 
+case 	bf_emma	Γειά σου κόσμε
+= 
+case 	bf_emma	你好世界
+= 
+case 	bf_emma	こんにちは世界
+= 
+case 	bf_emma	안녕하세요
+= 
+case 	bf_emma	مرحبا بالعالم
+= 
+case 	bf_emma	שלום
+= 
+case 	bf_emma	नमस्ते दुनिया
+= 
+case 	bf_emma	สวัสดี
+= 
+case 	bf_emma	Hello Привет 123 你好.
+= həlˈQ  wˈʌn hˈʌndɹəd twˈɛnti θɹˈiː .
+case 	bf_emma	😀 I love it 👍!
+= ˌI lˈʌv ɪt !
+case 	bf_emma	Smile :) and wink ;-) <3
+= smˈIl :) and wˈɪŋk ;) θɹˈiː
+case 	bf_emma	Visit https://example.com/page?id=5 or www.test.org today.
+= vˈɪzɪt ˌAʧtˌiːtˌiːpˌiːˈɛs:ɪɡzˈɑːmpᵊl.kˈɒmpˈAʤ?ˈɪdfˈIv ɔː dˌʌbᵊljuːdˌʌbᵊljuːdˈʌbᵊljuː.tˈɛst.ˈɔːɡ tədˈA.
+case 	bf_emma	Email john.doe@example.com or call +1-202-555-0143.
+= ˈiːmAl ʤˈɒn.dˈQ at ɪɡzˈɑːmpᵊl.kˈɒm ɔː kˈɔːl plˈʌs wˈʌntˈuː hˈʌndɹəd tˈuːfˈIv hˈʌndɹəd fˈɪfti fˈIvwˈʌn fˈɔːti θɹˈiː.
+case 	bf_emma	Open report.pdf, setup.exe, and photo.jpeg in folder C:\\Users.
+= ˈQpᵊn ɹɪpˈɔːt.pˌiːdˌiːˈɛf, sˈɛtʌp.ɪɡzˈɛ, and fˈQtQ.ʤˈApɛɡ ɪn fˈQldə sˈiː:jˈuːzəz.
+case 	bf_emma	#hashtag @mention $TSLA ~tilde |pipe \\backslash <tag> {brace} [bracket]
+= hˈaʃtaɡ at mˈɛnʃᵊn tˌiːˌɛsˌɛlˈA tˈɪldə pˈIp bˈakslaʃ tˈaɡ bɹˈAs bɹˈakɪt
+case 	bf_emma	5km, 10 kg, 3.5GHz, 100mph, 25°C, 98.6°F, 60 km/h, 5 ft 10 in, 2 lbs
+= fˈIv kˌAˈɛm, tˈɛn kˌAʤˈiː, θɹˈiː pYnt fˈIv ʤˈiːˌAʧzˈiː, wˈʌn hˈʌndɹəd ˌɛmpˌiːˈAʧ, twˈɛnti fˈIvsˈiː, nˈInti ˈAt pYnt sˈɪksˈɛf, sˈɪksti kˌAˈɛmˈAʧ, fˈIv ˌɛftˈiː tˈɛn ˈɪn, tˈuː ˌɛlbˌiːˈɛs
+case 	bf_emma	2+2=4, x^2, a*b, 10/5=2, 3 x 4, 5 × 6 ÷ 2, 50 ± 5
+= tˈuː plˈʌs tˈuːfˈɔː, ˈɛkstˈuː, ɐbˈiː, tˈɛnfˈIvtˈuː, θɹˈiː ˈɛks fˈɔː, fˈIv  sˈɪks  tˈuː, fˈɪfti  fˈIv
+case 	bf_emma	He said "hello" and she said 'goodbye'.
+= hˌiː sˈɛd “həlˈQ” and ʃiː sˈɛd ɡʊdbˈI.
+case 	bf_emma	“Smart quotes” and ‘single ones’.
+= “smˈɑːt kwˈQts” and sˈɪŋɡᵊl wˈʌnz”.
+case 	bf_emma	Wait—what? No–never… Really... OK!
+= wˈAt—wˌɒt? nˈQ—nˈɛvə… ɹˈɪəli... ˌQkˈA!
+case 	bf_emma	(parentheses), [brackets]; semicolons: colons!
+= (pəɹˈɛnθɪsiːz), bɹˈakɪts; sˌɛmɪkˈQlənz: kˈQlənz!
+case 	bf_emma	HELLO WORLD, THIS IS LOUD.
+= həlˈQ wˈɜːld, tˌiːˌAʧˌIˈɛs ˈɪz lˈWd.
+case 	bf_emma	Hello World This Is Title Case
+= həlˈQ wˈɜːld ðˌɪs ˌɪz tˈItᵊl kˈAs
+case 	bf_emma	hElLo wOrLd
+= ˈAʧˌɛllˈQ dˈʌbᵊljuːˌɔːˌɛldˈiː
+case 	bf_emma	ＡＢＣ１２３ ﬁne x² ™ © ®
+= ˈɛks
+case 	bf_emma	zero​width and non breaking and tab	here
+= zˈɪəɹQwˈɪdθ and nˈɒn bɹˈAkɪŋ and tˈab hˈɪə
+case 	bf_emma	Line one.\nLine two.\n\nLine three.
+= lˈIn wˈʌn. lˈIn tˈuː. lˈIn θɹˈiː.
+case 	bf_emma	The 2020s were the decade; the '90s were different. In '07 it changed.
+= ðə twˈɛnti twˈɛntiz wɜː ðə dˈɛkAd; ðə nˈIntiz wɜː dˈɪfəɹənt. ɪn sˈɛvᵊn ɪt ʧˈAnʤd.
+case 	bf_emma	Version 2.0.1 of Python 3.12 runs on Windows 11 and iOS 17.
+= vˈɜːʃᵊn tˈuː pYnt zˈɪəɹQ pYnt wˈʌn ɒv pˈIθn θɹˈiː pYnt wˈʌn tˈuː ɹˈʌnz ˌɒn wˈɪndQz ɪlˈɛvᵊn and IQˈɛs sˌɛvntˈiːn.
+case 	bf_emma	COVID-19, Y2K, 4K TV, 5G, H2O, CO2, B2B, P2P
+= kˈQvɪdnˌIntˈiːn, wˈI tˈuː kˈA, fˈɔː kˈA tˌiːvˈiː, fˈIv ʤˈiː, ˈAʧ tˈuː ˈQ, kˈQ tˈuː, bˈiː tˈuː bˈiː, pˈiː tˈuː pˈiː
+case 	bf_emma	It costs $3.50, 20% off, at 10:45, -5 degrees, 7 cats.
+= ˌɪt kˈɒsts θɹˈiː dˈɒləz and fˈɪfti sˈɛnts, twˈɛnti pəsˈɛnt ˈɒf, at tˈɛn:fˈɔːti fˈIv, mˈInəs fˈIv dɪɡɹˈiːz, sˈɛvᵊn kˈats.
+case 	bf_emma	zorbleflax quibbitude snarfwangle blorptastic
+= zɔːbᵊlflˈaks kwˈɪbɪtjuːd snˈɑːfwaŋɡᵊl blɔːptˈastɪk
+case 	bf_emma	The live wire. We live here. Lead the way. Lead pipe. A minute amount. Wait a minute.
+= ðə lˈIv wˈIə. wˌiː lˈɪv hˈɪə. lˈiːd ðə wˈA. lˈiːd pˈIp. ɐ mˈɪnɪt əmˈWnt. wˈAt ɐ mˈɪnɪt.
+case 	bf_emma	I wound the clock after the wound healed. The bass player caught a bass.
+= ˌI wˈWnd ðə klˈɒk ˈɑːftə ðə wˈuːnd hˈiːld. ðə bˈas plˈAə kˈɔːt ɐ bˈas.
+case 	bf_emma	Please read the instructions. Yesterday I read them.
+= plˈiːz ɹˈɛd ði ɪnstɹˈʌkʃᵊnz. jˈɛstədA ˌI ɹˈɛd ðˌɛm.
+case 	bf_emma	Ref #12345, order 98765, invoice INV-2023-001, flight BA123, room 4B.
+= ɹˈɛf twˈɛlv θˈWzᵊnd θɹˈiː hˈʌndɹəd fˈɔːti fˈIv, ˈɔːdə nˈInti ˈAt θˈWzᵊnd sˈɛvᵊn hˈʌndɹəd sˈɪksti fˈIv, ˈɪnvYs ˌIˌɛnvˈiːtwˈɛnti twˈɛnti θɹˈiːwˈʌn, flˈIt bˌiːˈA wˈʌn hˈʌndɹəd twˈɛnti θɹˈiː, ɹˈuːm fˈɔː bˈiː.
+case 	bf_emma	2am, 3 PM, 11:59pm, noon, midnight
+= tˈuː am, θɹˈiː pˌiːˈɛm, ɪlˈɛvᵊn:fˈɪfti nˈIn pˌiːˈɛm, nˈuːn, mˈɪdnIt
+case 	bf_emma	Mt. Everest is 8,849 m tall; St. Louis; Ave. and Blvd.
+= ˌɛmtˈiː. ˈɛvəɹɪst ɪz ˈAt θˈWzᵊnd ˈAt hˈʌndɹəd fˈɔːti nˈIn ˈɛm tˈɔːl; ˌɛstˈiː. lˈuːi; ˈɑːvA. and bˌiːˌɛlvˌiːdˈiː.
+case 	bf_emma	It's 1984. In 2001: A Space Odyssey. 1,000,000 dollars. 1.5 million.
+= ˌɪts nˌIntˈiːn ˈAti fˈɔː. ɪn tˈuː θˈWzᵊnd wˈʌn: ɐ spˈAs ˈɒdɪsi. wˈʌn mˈɪljən dˈɒləz. wˈʌn pYnt fˈIv mˈɪljən.
+case 	bf_emma	A B C D E F G
+= ɐ bˈiː sˈiː dˈiː ˈiː ˈɛf ʤˈiː
+case 	bf_emma	a b c
+= ɐ bˈiː sˈiː
+case 	bf_emma	x
+= ˈɛks
+case 	bf_emma	I
+= ˌI
+case 	bf_emma	a
+= ɐ
+case 	bf_emma	A.
+= ɐ.
+case 	bf_emma	Q?
+= kjˈuː?
+case 	bf_emma	!
+= !
+case 	bf_emma	...
+= ...
+case 	bf_emma	?!
+= ?!
+case 	bf_emma	OK ok Ok
+= ˌQkˈA ˌQkˈA ˈQkˌA
+case 	bf_emma	TTS
+= tˌiːtˌiːˈɛs
+case 	bf_emma	llama.cpp and SmaLLM
+= lˈɑːmə.sˌiːpˌiːpˈiː and smˈɑːˌɛlˌɛlˈɛm
+case 	bf_emma	C++ C# F# .NET
+= sˈiː plˈʌs plˈʌs sˈiː ˈɛf .nˈɛt
+case 	bf_emma	tung tung tung sahur
+= tˈʌŋ tˈʌŋ tˈʌŋ səhˈɜː
+case 	bf_emma	brb lol idk omg tbh afk 2day gr8 b4
+= bˌiːˌɑːbˈiː lˈɒl ˈIdŋk ˈɒmŋ tˌiːbˌiːˈAʧ ˈafŋk tˈuː dˈA ʤˌiːˈɑː ˈAt bˈiː fˈɔː
+case 	bf_emma	Wow!!! Really??? No way...
+= wˈW!!! ɹˈɪəli??? nˈQ wˈA...
+case 	bf_emma	a-b-c
+= ˌAbˈiːsˈiː
+case 	bf_emma	--
+= —
+case 	bf_emma	-5
+= mˈInəs fˈIv
+case 	bf_emma	+5
+= plˈʌs fˈIv
+case 	bf_emma	5-
+= fˈIv
+case 	bf_emma	5%
+= fˈIv pəsˈɛnt
+case 	bf_emma	%5
+= pəsˈɛnt fˈIv
+case 	bf_emma	$
+= 
+case 	bf_emma	€
+= 
+case 	bf_emma	5$
+= fˈIv
+case 	bf_emma	100,000.50
+= wˈʌn hˈʌndɹəd θˈWzᵊnd pYnt fˈIv zˈɪəɹQ
+case 	bf_emma	1.000.000
+= wˈʌn pYnt zˈɪəɹQ zˈɪəɹQ zˈɪəɹQ pYnt zˈɪəɹQ zˈɪəɹQ zˈɪəɹQ
+case 	bf_emma	1 000 000
+= wˈʌn zˈɪəɹQ zˈɪəɹQ
+case 	bf_emma	0.0001
+= zˈɪəɹQ pYnt zˈɪəɹQ zˈɪəɹQ zˈɪəɹQ wˈʌn
+case 	bf_emma	0
+= zˈɪəɹQ
+case 	bf_emma	00
+= zˈɪəɹQ
+case 	bf_emma	007
+= sˈɛvᵊn
+case 	bf_emma	-0
+= mˈInəs zˈɪəɹQ
+case 	bf_emma	1e-5
+= wˈʌn ˈiːfˈIv
+case 	bf_emma	The year 1066 and 1776 and 2023 and 0012.
+= ðə jˈɪə tˈɛn sˈɪksti sˈɪks and sˌɛvntˈiːn sˈɛvnti sˈɪks and twˈɛnti twˈɛnti θɹˈiː and twˈɛlv.
+case 	bf_emma	Section 3.2.1, Figure 4a, Table B-2.
+= sˈɛkʃᵊn θɹˈiː pYnt tˈuː pYnt wˈʌn, fˈɪɡə fˈɔː ɐ, tˈAbᵊl bˈiːtˈuː.
+case 	bf_emma	I've got 99 problems but a glitch ain't one.
+= ˌIv ɡɒt nˈInti nˈIn pɹˈɒbləmz bˌʌt ɐ ɡlˈɪʧ ˈAnt wˈʌn.
+case 	bf_emma	She sells seashells by the seashore.
+= ʃˌiː sˈɛlz sˈiːʃɛlz bI ðə sˈiːʃɔː.
+case 	bf_emma	Peter Piper picked a peck of pickled peppers.
+= pˈiːtə pˈIpə pˈɪkt ɐ pˈɛk ɒv pˈɪkld pˈɛpəz.
+case 	bf_emma	To be, or not to be, that is the question.
+= tə bˈiː, ɔː nˌɒt tə bˈiː, ðˈat ɪz ðə kwˈɛsʧᵊn.
+case 	bf_emma	We hold these truths to be self-evident, that all men are created equal.
+= wˌiː hˈQld ðiːz tɹˈuːðz tə biː sˌɛlfˈɛvɪdᵊnt, ðat ˈɔːl mˈɛn ɑː kɹɪˈAtɪd ˈiːkwᵊl.
+case 	bf_emma	"Quote at start" and end "quote"
+= “kwˈQt at stˈɑːt” and ˈɛnd “kwˈQt”
+case 	bf_emma	'single' 'quotes'
+= sˈɪŋɡᵊl kwˈQts
+case 	bf_emma	it's ‘fine’
+= ɪts fˈIn
+case 	bf_emma	ALL-CAPS-WORD and MiXeD-CaSe-WoRd
+= ˌɔːlkˈapswˈɜːd and mˈɪkstkˈAswˈɜːd
+case 	bf_emma	un-ignorable over-the-top
+= ˈʌnˈɪɡnəɹəbᵊl ˈQvəðətˈɒp
+case 	bf_emma	e-mail, E-Mail, x-ray
+= ˈiːmˌAl, ˈiːmˌAl, ˈɛksɹA
+case 	bf_emma	123abc abc123 a1b2c3 1a
+= wˈʌn hˈʌndɹəd twˈɛnti θɹˈiː ˈabk ˈabk wˈʌn hˈʌndɹəd twˈɛnti θɹˈiː ɐ wˈʌn bˈiː tˈuː sˈiː θɹˈiː wˈʌn ɐ
+case 	bf_emma	3D 2nd-hand 24/7 9-to-5
+= θɹˈiː dˈiː sˈɛkᵊndhˈand twˈɛnti fˈɔːsˈɛvᵊn nˈIntəfˈIv
+case 	bf_emma	¿Qué tal? ¡Hola!
+= kwˈɛ tˈɑːl? ˈQla!
+case 	bf_emma	Olá, tudo bem? Você é ótimo.
+= ˈQlə, tjˈuːdQ bˈiːm? vQsˈɛ ˈiː ˈɒtɪmQ.
+case 	bf_emma	Grüß Gott, schöne Grüße!
+= ɡɹˈʌs ɡˈɒt, skˈɒn ɡɹˈuːz!
+case 	bf_emma	Ça va très bien, merci.
+= kˈɑː vˈɑː tɹˈɛs bIˈɛn, mɛːsˈiː.
+case 	bf_emma	A very long sentence that keeps going and going with many words in it so that the text is long enough to be split into several pieces by any engine that splits long texts, and then it goes on a bit more, with commas, semicolons; colons: and dashes — until it finally ends here.
+= ɐ vˈɛɹi lˈɒŋ sˈɛntᵊns ðat kˈiːps ɡˈQɪŋ and ɡˈQɪŋ wɪð mˈɛni wˈɜːdz ɪn ɪt sˌQ ðat ðə tˈɛkst ɪz lˈɒŋ ɪnˈʌf tə biː splˈɪt ˈɪntuː sˈɛvəɹəl pˈiːsɪz bI ˈɛni ˈɛnʤɪn ðat splˈɪts lˈɒŋ tˈɛksts, and ðˈɛn ɪt ɡˈQz ˌɒn ɐ bˈɪt mˈɔː, wɪð kˈɒməz, sˌɛmɪkˈQlənz; kˈQlənz: and dˈaʃɪz — əntˈɪl ɪt fˈInəli ˈɛndz hˈɪə.
+case 	ef_dora	ˈola, mˈundo.
+= ˈola, mˈundo.
+case en-gb	af_heart	Hello world, I read 3 books.
+= həlˈQ wˈɜːld, ˌI ɹˈɛd θɹˈiː bˈʊks.
+case fr	af_heart	Bonjour 3 fois.
+= Bonjour 3 fois.
+case 		Hello world, the voice is not given.
+= həlˈO wˈɜɹld, ðə vˈYs ɪz nˌɑt ɡˈɪvən.
+case british	am_adam	A colour, a flavour and a theatre.
+= A colour, a flavour and a theatre.
+case EN_US	bf_emma	Lowercase and dashes in the language.
+= lˈOəɹkˌAs ænd dˈæʃᵻz ɪn ðə lˈæŋɡwɪʤ.

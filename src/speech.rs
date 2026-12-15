@@ -29,11 +29,13 @@
 //! for each family. Soprano's is in `soprano.rs`, and LFM3's in `lfm3.rs`.
 
 mod lfm3;
+mod prompt;
 mod soprano;
 mod speaker;
 mod text;
 mod voice;
 
+pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
 pub use voice::Voice;
 
