@@ -18,10 +18,16 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.     |
 
+mod lfm3codec;
+mod lfm3speech;
 mod random;
 mod soprano;
 
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 

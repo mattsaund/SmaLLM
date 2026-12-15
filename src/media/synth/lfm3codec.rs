@@ -26,8 +26,8 @@
 
 use std::f64::consts::PI;
 
+use super::super::{Projector, vit};
 use super::lfm3speech::{Attention, Layer, Mixer, multiply};
-use super::{Projector, vit};
 use crate::audio::fft::{Complex, RealFft};
 use crate::error::{Error, Result};
 use crate::model::Linear;
@@ -53,11 +53,11 @@ const TRIM: usize = (N_FFT - HOP) / 2;
 /// The epsilon of every norm of the decoder.
 const EPS: f32 = 1e-5;
 
-/// The rate of the samples it makes.
-pub(crate) const SAMPLE_RATE: u32 = 24_000;
+/// The samples a second of the sound it makes.
+const RATE: u32 = 24_000;
 
 /// The decoder of LFM3's liquid codec.
-pub(crate) struct Codec {
+pub struct Codec {
     /// The finite scalar quantizer's numbers of each code, `dims` a code.
     table: Vec<f32>,
     dims: usize,
@@ -76,7 +76,7 @@ pub(crate) struct Codec {
 }
 
 /// What a stream of frames keeps between calls: see the module's notes.
-pub(crate) struct CodecStream {
+pub struct CodecStream {
     /// The place of the next row.
     place: usize,
     /// For each layer with a convolution, the products its last rows
@@ -92,7 +92,7 @@ pub(crate) struct CodecStream {
 impl Codec {
     /// Binds the decoder of a file whose generator of sounds is `lfm3a_gen`.
     /// Its tensors are under `a.gen.wav.`.
-    pub(crate) fn bind(projector: &Projector) -> Result<Codec> {
+    pub fn bind(projector: &Projector) -> Result<Codec> {
         let file = projector.gguf();
         let name = "a.gen.wav.quant.first.codebook.weight";
         let (dims, codes) = match file.tensor(name) {
@@ -141,17 +141,22 @@ impl Codec {
     }
 
     /// The codes of each frame, one of each codebook.
-    pub(crate) fn codebooks(&self) -> usize {
+    pub fn codebooks(&self) -> usize {
         self.codebooks
     }
 
     /// The samples each frame makes.
-    pub(crate) fn samples_per_frame(&self) -> usize {
+    pub fn samples_per_frame(&self) -> usize {
         STACK * HOP
     }
 
+    /// The samples a second of the sound it makes.
+    pub fn rate(&self) -> u32 {
+        RATE
+    }
+
     /// The start of a stream of frames.
-    pub(crate) fn stream(&self) -> CodecStream {
+    pub fn stream(&self) -> CodecStream {
         let mut stream = CodecStream {
             place: 0,
             tails: Vec::with_capacity(self.layers.len()),
@@ -169,10 +174,10 @@ impl Codec {
     }
 
     /// The spectra of the frames of `codes`, a code of each codebook a
-    /// frame, after the frames `stream` has seen: [`STACK`] rows a frame,
-    /// each the logs of [`BINS`] magnitudes and then their phases. This is
-    /// what llama.cpp's graph makes, before the transform.
-    pub(crate) fn spectra(
+    /// frame, after the frames `stream` has seen: six rows a frame, each the
+    /// logs of 641 magnitudes and then their phases. This is what
+    /// llama.cpp's graph makes, before the transform.
+    pub fn spectra(
         &self,
         projector: &Projector,
         stream: &mut CodecStream,
@@ -256,9 +261,9 @@ impl Codec {
     /// The samples of the frames of `codes`, after those `stream` has seen.
     /// The transform holds back the samples that later frames still add to,
     /// which [`finish`](Self::finish) gives at the end. So the first call
-    /// gives [`TRIM`] samples fewer than its frames make, and the others as
+    /// gives 480 samples fewer than its frames make, and the others as
     /// many.
-    pub(crate) fn decode(
+    pub fn decode(
         &self,
         projector: &Projector,
         stream: &mut CodecStream,
@@ -276,7 +281,7 @@ impl Codec {
     /// The last samples of a stream, and a new start for it: the stream
     /// forgets its frames, as llama.cpp's flush does. Nothing for a stream
     /// that had no frames.
-    pub(crate) fn finish(&self, stream: &mut CodecStream) -> Vec<f32> {
+    pub fn finish(&self, stream: &mut CodecStream) -> Vec<f32> {
         let mut samples = Vec::new();
         stream.istft.finish(&mut samples);
         *stream = self.stream();
@@ -414,7 +419,7 @@ mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
-    use crate::media::lfm3speech::tests::{Numbers, layer, plain, projector};
+    use crate::media::synth::lfm3speech::tests::{Numbers, layer, plain, projector};
 
     /// The shape of the tiny codec of the tests: two codebooks of six codes
     /// of two numbers, a quantizer 4 wide, rows of 8.

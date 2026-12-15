@@ -31,8 +31,8 @@
 
 use std::ops::Range;
 
-use super::vision::read_row;
-use super::{Projector, SharedOut, gemm, vit};
+use super::super::vision::read_row;
+use super::super::{Projector, SharedOut, gemm, vit};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use crate::model::{Linear, Matrix};
@@ -625,7 +625,7 @@ fn rope(rows: &mut [f32], width: usize, head_dim: usize, first: usize) {
 /// How the codes of a frame are drawn from their logits: LFM3-Omni's
 /// `audio_*` settings, which llama.cpp's converter writes into the file.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Sampling {
+pub struct Sampling {
     /// Zero or less picks the most likely code.
     pub temperature: f32,
     /// Only the codes that score at least the `top_k`-th best, for more
@@ -638,7 +638,7 @@ pub(crate) struct Sampling {
 
 /// What the depth decoder makes of one step of the language model.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Frame {
+pub enum Frame {
     /// The code of each codebook.
     Codes(Vec<u32>),
     /// The end of the speech: some codebook drew its last code.
@@ -646,7 +646,7 @@ pub(crate) enum Frame {
 }
 
 /// LFM3's depth decoder.
-pub(crate) struct DepthDecoder {
+pub struct DepthDecoder {
     /// The language model's hidden state to a row of each codebook.
     project: Linear,
     /// What a row adds for a code that is not known yet.
@@ -675,7 +675,7 @@ impl DepthDecoder {
     /// Binds the depth decoder of a file whose generator of sounds is
     /// `lfm3a_gen`. Its settings are under `clip.gen.audio.`, its tensors
     /// under `a.gen.code.`.
-    pub(crate) fn bind(projector: &Projector) -> Result<DepthDecoder> {
+    pub fn bind(projector: &Projector) -> Result<DepthDecoder> {
         let file = projector.gguf();
         let key = |name: &str| format!("clip.gen.audio.{name}");
         let number = |name: &str| match file.get_usize(&key(name)) {
@@ -755,35 +755,35 @@ impl DepthDecoder {
     }
 
     /// The number of codebooks of a frame.
-    pub(crate) fn codebooks(&self) -> usize {
+    pub fn codebooks(&self) -> usize {
         self.codebooks
     }
 
     /// The number of codes of each codebook, the end of the speech counted.
-    pub(crate) fn vocab(&self) -> usize {
+    pub fn vocab(&self) -> usize {
         self.vocab
     }
 
     /// The code that ends the speech, the last of every codebook.
-    pub(crate) fn end_code(&self) -> u32 {
+    pub fn end_code(&self) -> u32 {
         (self.vocab - 1) as u32
     }
 
     /// The width of the language model's hidden state, and of what it reads
     /// after a frame.
-    pub(crate) fn input_width(&self) -> usize {
+    pub fn input_width(&self) -> usize {
         self.input
     }
 
     /// How the file says to draw the codes.
-    pub(crate) fn sampling(&self) -> Sampling {
+    pub fn sampling(&self) -> Sampling {
         self.sampling
     }
 
     /// The row of each codebook that the language model's hidden state
     /// makes, which every pass of a frame starts from: the map runs once a
     /// frame, not once a pass.
-    pub(crate) fn slots(&self, projector: &Projector, hidden: &[f32]) -> Result<Vec<f32>> {
+    pub fn slots(&self, projector: &Projector, hidden: &[f32]) -> Result<Vec<f32>> {
         if hidden.len() != self.input {
             return Err(Error::invalid(format!(
                 "the hidden state has {} numbers, the depth decoder reads {}",
@@ -805,7 +805,7 @@ impl DepthDecoder {
     /// [`vocab`](Self::vocab) for each in that order, from the rows of
     /// [`slots`](Self::slots) and the codes `known` so far (`None` where a
     /// codebook's is not).
-    pub(crate) fn logits(
+    pub fn logits(
         &self,
         projector: &Projector,
         slots: &[f32],
@@ -863,7 +863,7 @@ impl DepthDecoder {
 
     /// What the language model reads after a frame of `codes`: the sum of
     /// each codebook's row for its code.
-    pub(crate) fn feedback(&self, projector: &Projector, codes: &[u32]) -> Result<Vec<f32>> {
+    pub fn feedback(&self, projector: &Projector, codes: &[u32]) -> Result<Vec<f32>> {
         if codes.len() != self.codebooks || codes.iter().any(|&code| code as usize >= self.vocab) {
             return Err(Error::invalid("the codes do not fit the depth decoder"));
         }
@@ -891,7 +891,7 @@ impl DepthDecoder {
     /// frames of `history` (frame after frame, the end left out).
     /// `uniform` gives a number in `[0, 1)` for each code drawn at a
     /// temperature, as llama.cpp's `std::uniform_real_distribution` does.
-    pub(crate) fn frame(
+    pub fn frame(
         &self,
         projector: &Projector,
         hidden: &[f32],
@@ -1062,22 +1062,10 @@ pub(super) mod tests {
         }
     }
 
-    /// A file of a generator of sounds, opened as a projector. Until files
-    /// that only speak are opened, it claims an encoder of sounds too,
-    /// whose settings are all that is read of it.
+    /// A file whose only side is LFM3's synthesizer, opened as a projector.
     pub(crate) fn projector(build: impl FnOnce(&mut Builder)) -> Projector {
         let mut builder = Builder::new();
         builder.string("general.architecture", "clip");
-        builder.bool("clip.has_audio_encoder", true);
-        builder.string("clip.audio.projector_type", "lfm3a");
-        for key in [
-            "embedding_length",
-            "feed_forward_length",
-            "block_count",
-            "attention.head_count",
-        ] {
-            builder.u32(&format!("clip.audio.{key}"), 4);
-        }
         builder.bool("clip.has_gen_audio_encoder", true);
         builder.string("clip.gen.audio.projector_type", "lfm3a_gen");
         build(&mut builder);
