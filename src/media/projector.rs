@@ -353,7 +353,7 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (
             Kind::Image,
             "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "ling3vl"
-            | "magevl",
+            | "magevl" | "youtuvl",
         ) => ("<|vision_start|>", "<|vision_end|>"),
         (Kind::Image, "lfm2") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "lfm3vl") => ("<|vision_start|>", "<|vision_end|>"),

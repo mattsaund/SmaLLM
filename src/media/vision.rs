@@ -91,7 +91,7 @@ impl Vision {
             "idefics3" => Ok(Vision::Idefics3(Idefics3::bind(projector)?)),
             // Qwen2.5-Omni's encoder of images is Qwen2.5-VL's.
             "qwen2vl_merger" | "qwen2.5vl_merger" | "qwen3vl_merger" | "qwen2.5o" | "glm4v"
-            | "exaone4_5" | "ling3vl" => Ok(Vision::Qwen(Qwen::bind(projector)?)),
+            | "exaone4_5" | "ling3vl" | "youtuvl" => Ok(Vision::Qwen(Qwen::bind(projector)?)),
             "lfm2" | "d1omni_v" => Ok(Vision::Lfm2(Lfm2::bind(projector)?)),
             "gemma4v" => Ok(Vision::Gemma4(Gemma4::bind(projector)?)),
             "internvl" => Ok(Vision::InternVl(InternVl::bind(projector)?)),

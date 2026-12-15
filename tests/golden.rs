@@ -704,6 +704,13 @@ fn mage_vl_reads() {
     check_seeing("Mage-VL");
 }
 
+/// Youtu-VL: SigLIP 2's blocks in Qwen2.5-VL's windows, before a model
+/// with latent attention, reading the text of `text.png`.
+#[test]
+fn youtu_vl_reads() {
+    check_seeing("Youtu-VL-4B-Instruct");
+}
+
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);

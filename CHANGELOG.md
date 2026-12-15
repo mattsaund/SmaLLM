@@ -3,6 +3,18 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.1 - unreleased
+
+- **Youtu-VL sees.** Its encoder puts SigLIP 2's blocks, with layer norms
+  and GELU networks, in Qwen2.5-VL's windows of squares, and the four blocks
+  its file lists see the whole image. Its merger starts with an RMS norm. The
+  image is sized and resized as Tencent's processor does it, with
+  torchvision's smoothing as it shrinks, where llama.cpp resizes without
+  smoothing. Its rows agree with llama.cpp's to 0.99999 and better, in 2.0
+  and 6.5 seconds where llama.cpp takes 2.7 and 8.9 with its 8-bit rows and
+  3.1 and 11.5 in floats, and Youtu-VL 4B reads the text of an image as
+  llama.cpp does.
+
 ## 0.8.0 - 2026-12-14
 
 - **GPT-J.** llama.cpp names the architecture but has no graph for it, so
