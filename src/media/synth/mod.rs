@@ -18,10 +18,20 @@
 //! |--------------|--------------------------------------------------------|
 //! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
 //! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `mimi.rs`    | Kyutai's Mimi codec, both ways, as a stream.            |
+//! | `pocket.rs`  | Pocket TTS's flow and Mimi, and its encoder of voices.  |
+//! | `moshi.rs`   | Moshi's ear and voice: Mimi's codes, the depformer.     |
 
+mod mimi;
+mod moshi;
+mod pocket;
 mod random;
 mod soprano;
 
+pub(crate) use mimi::SAMPLE_RATE as MIMI_RATE;
+pub use moshi::{Moshi, MoshiEar, MoshiEarState, MoshiFrame, MoshiState};
+pub(crate) use pocket::PocketVoice;
+pub use pocket::{PocketState, PocketStep, PocketTts};
 pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
@@ -59,9 +69,16 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
 /// bound in.
+/// Each is boxed, so that the enum is small whatever a family keeps.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
-    Soprano(Vocos),
+    Soprano(Box<Vocos>),
+    /// Pocket TTS's flow, which makes a latent of each hidden state, and
+    /// Mimi's decoder, which makes a wave of latents.
+    PocketTts(Box<PocketTts>),
+    /// Moshi's depformer, which makes the codes of a frame of a hidden
+    /// state, and Mimi's decoder, which makes a wave of codes.
+    Moshi(Box<Moshi>),
 }
 
 impl Synth {
@@ -76,7 +93,9 @@ impl Synth {
         };
         let kind = settings.projector.as_str();
         match kind {
-            "soprano" => Ok(Synth::Soprano(Vocos::bind(projector)?)),
+            "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "pockettts_gen" => Ok(Synth::PocketTts(Box::new(PocketTts::bind(projector)?))),
+            "moshi_gen" => Ok(Synth::Moshi(Box::new(Moshi::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -90,6 +109,8 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::PocketTts(_) => "pockettts_gen",
+            Synth::Moshi(_) => "moshi_gen",
         }
     }
 

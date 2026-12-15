@@ -33,19 +33,10 @@
 //! running sum of probabilities passes the number. Moshi's own code draws
 //! with PyTorch's multinomial, which nothing but PyTorch reproduces.
 
+use super::super::{Kind, Projector, vit};
 use super::mimi::{self, Gelu, SplitRvq};
-use super::{Kind, Projector, vit};
 use crate::error::{Error, Result};
 use crate::model::Linear;
-
-/// The temperature and the number of candidates of Hibiki's draws of
-/// codes, its `lm_gen_config`.
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) const TEMPERATURE: f32 = 0.8;
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) const TOP_K: usize = 250;
 
 /// The heads of the transformers of Moshi's Mimi (`_transformer_kwargs` of
 /// Moshi's code), where the file does not say. Its settings of the ear say,
@@ -54,9 +45,7 @@ const MIMI_HEADS: usize = 8;
 
 /// Moshi's ear: Mimi's encoder, its quantizer, and the language model's
 /// tables of the codes it hears.
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) struct MoshiEar {
+pub struct MoshiEar {
     encoder: mimi::Encoder,
     quantizer: SplitRvq,
     /// The tables, one after another: `entries` rows of `width` each.
@@ -67,14 +56,10 @@ pub(crate) struct MoshiEar {
 
 /// What the ear keeps between the calls of a stream.
 #[derive(Clone)]
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) struct EarState {
+pub struct MoshiEarState {
     encoder: mimi::EncoderState,
 }
 
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
 impl MoshiEar {
     /// Binds the ear of `projector`'s file.
     pub fn bind(projector: &Projector) -> Result<MoshiEar> {
@@ -99,8 +84,8 @@ impl MoshiEar {
     }
 
     /// A state of nothing heard.
-    pub fn start(&self) -> EarState {
-        EarState {
+    pub fn start(&self) -> MoshiEarState {
+        MoshiEarState {
             encoder: self.encoder.start(),
         }
     }
@@ -125,7 +110,7 @@ impl MoshiEar {
     pub fn codes(
         &self,
         projector: &Projector,
-        state: &mut EarState,
+        state: &mut MoshiEarState,
         samples: &[f32],
     ) -> Result<Vec<u32>> {
         if samples.len() % self.frame_samples() != 0 {
@@ -146,7 +131,7 @@ impl MoshiEar {
         let mut rows = vec![0.0f32; codes.len() * self.width];
         for (at, (row, &code)) in rows.chunks_exact_mut(self.width).zip(codes).enumerate() {
             let entry = (at % count) * self.entries + code as usize;
-            super::vision::read_row(map, &self.tables.matrix, entry, row);
+            super::super::vision::read_row(map, &self.tables.matrix, entry, row);
         }
         rows
     }
@@ -174,9 +159,7 @@ struct Block {
 }
 
 /// Moshi's voice: the depformer, and the codes' way to sound.
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) struct Moshi {
+pub struct Moshi {
     /// The maps of the hidden state, one for each set of weights.
     proj_in: Linear,
     /// The rows of the text tokens, and of each codebook's codes but the
@@ -207,25 +190,24 @@ pub(crate) struct Moshi {
 
 /// What the voice keeps between the calls of a stream: the decoder's state.
 #[derive(Clone)]
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) struct MoshiState {
+pub struct MoshiState {
     decoder: mimi::DecoderState,
 }
 
 /// What the depformer makes of a frame: its codes, one for each codebook,
 /// and the row the language model reads of them.
 #[derive(Clone, Debug)]
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
-pub(crate) struct Frame {
+pub struct MoshiFrame {
     pub codes: Vec<u32>,
     pub row: Vec<f32>,
 }
 
-// Moshi's loop, which runs this, is still to come.
-#[allow(dead_code)]
 impl Moshi {
+    /// The temperature and the number of candidates of Hibiki's draws of
+    /// codes, its `lm_gen_config`.
+    pub const TEMPERATURE: f32 = 0.8;
+    pub const TOP_K: usize = 250;
+
     /// Binds the voice of `projector`'s file.
     pub fn bind(projector: &Projector) -> Result<Moshi> {
         let file = projector.gguf();
@@ -364,7 +346,7 @@ impl Moshi {
         token: u32,
         (temperature, top_k): (f32, usize),
         random: &[f32],
-    ) -> Result<Frame> {
+    ) -> Result<MoshiFrame> {
         if hidden.len() != self.hidden {
             return Err(Error::invalid(format!(
                 "the depformer reads hidden states of {}",
@@ -394,10 +376,15 @@ impl Moshi {
         for step in 0..self.count {
             let set = step.min(self.sets - 1);
             match step {
-                0 => super::vision::read_row(map, &self.text.matrix, token as usize, &mut previous),
+                0 => super::super::vision::read_row(
+                    map,
+                    &self.text.matrix,
+                    token as usize,
+                    &mut previous,
+                ),
                 _ => {
                     let row = (step - 1) * self.entries_of_codes() + codes[step - 1] as usize;
-                    super::vision::read_row(map, &self.codes.matrix, row, &mut previous);
+                    super::super::vision::read_row(map, &self.codes.matrix, row, &mut previous);
                 }
             }
             let proj_in = self.proj_in.part(set * width, width);
@@ -416,7 +403,7 @@ impl Moshi {
             codes.push(code);
         }
         let row = self.row_of(projector, &codes)?;
-        Ok(Frame { codes, row })
+        Ok(MoshiFrame { codes, row })
     }
 
     /// The rows of each codebook's table of the depformer, where a code's
@@ -515,7 +502,7 @@ impl Moshi {
         let mut entry = vec![0.0f32; self.hidden];
         for (book, &code) in codes.iter().enumerate() {
             let index = book * self.entries + code as usize;
-            super::vision::read_row(map, &self.feedback.matrix, index, &mut entry);
+            super::super::vision::read_row(map, &self.feedback.matrix, index, &mut entry);
             vit::add(&mut row, &entry);
         }
         Ok(row)
@@ -1103,7 +1090,7 @@ mod tests {
                             &projector,
                             &row[..width],
                             row[width] as u32,
-                            (temperature, TOP_K),
+                            (temperature, Moshi::TOP_K),
                             numbers,
                         )
                         .unwrap();

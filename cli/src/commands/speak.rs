@@ -8,7 +8,9 @@
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` has them: the one `--mmproj` names, or one beside
 //! the model that makes sound. Each takes the settings of its own code for
-//! choosing tokens, which the options here change.
+//! choosing tokens, which the options here change. Those that clone a voice,
+//! such as Pocket TTS, speak in the voice `--voice` names: one of the file's
+//! own, or a recording.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,11 +25,11 @@ use smallm::model::Vocoder;
 use smallm::speech::{Options, Speaker, Speech, Spoken, Voice};
 use smallm::{Model, Session, SessionConfig};
 
-use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
+use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 11] = [
     value(
         "output",
         Some('o'),
@@ -42,6 +44,13 @@ const SPECS: [Spec; 10] = [
          (default: one beside the model that makes sound)",
     ),
     SPEAKER,
+    value(
+        "voice",
+        None,
+        "The voice to speak in, for a model that has voices of its own or clones one, such as \
+         Pocket TTS: the name of one of them, or a recording in a WAV, MP3 or FLAC file \
+         (default: the model's own default voice)",
+    ),
     value(
         "max-tokens",
         Some('n'),
@@ -122,6 +131,13 @@ impl Talker {
     fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
         let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
         if args.get("vocoder").is_some() || !wants_voice {
+            if args.has("voice") {
+                return Err(
+                    "--voice is for a model that clones a voice from a recording: OuteTTS takes \
+                     --speaker"
+                        .to_string(),
+                );
+            }
             let vocoder = open_vocoder(args, path)?;
             let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
                 .map_err(|error| error.to_string())?;
@@ -142,8 +158,20 @@ impl Talker {
         let gguf = Gguf::open(&file).map_err(|error| format!("{shown}: {error}"))?;
         let projector = Projector::from_gguf(gguf, encoders::threads(args)?)
             .map_err(|error| format!("{shown}: {error}"))?;
-        let voice = Voice::new(Arc::clone(model), Arc::new(projector))
+        let mut voice = Voice::new(Arc::clone(model), Arc::new(projector))
             .map_err(|error| format!("{shown}: {error}"))?;
+        // A file that exists is a recording, anything else the name of one
+        // of the model's voices.
+        if let Some(name) = args.get("voice") {
+            match Path::new(name).is_file() {
+                true => {
+                    let sound = sound::read_sound(name)?;
+                    voice.set_reference(&sound)
+                }
+                false => voice.set_voice(name),
+            }
+            .map_err(|error| format!("--voice {name}: {error}"))?;
+        }
         Ok(Talker::Voice(Box::new(voice)))
     }
 

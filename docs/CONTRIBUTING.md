@@ -261,9 +261,6 @@ SmaLLM/
 │   │   ├── lfm3codec.rs     LFM3's liquid codec: codes of speech to 24 kHz sound, a frame at a time
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
-│   │   ├── mimi.rs          Kyutai's Mimi codec both ways, streaming: SEANet, a windowed transformer, codebooks
-│   │   ├── pocket.rs        Pocket TTS's synthesizer, a flow from hidden states to Mimi, and its encoder of voices
-│   │   ├── moshi.rs         Moshi's ear and voice: Mimi's codes of what it hears, the depformer that speaks
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
 │   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
 │   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them
@@ -271,7 +268,13 @@ SmaLLM/
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
-│   │       └── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
+│   │       ├── mimi.rs      Kyutai's Mimi codec both ways, as a stream: SEANet, a windowed
+│   │       │                transformer, codebooks
+│   │       ├── pocket.rs    Pocket TTS's flow from hidden states to latents, Mimi's way to sound,
+│   │       │                and its encoder of voices
+│   │       └── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
+│   │                        depformer that speaks
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -307,7 +310,8 @@ SmaLLM/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
-│   │   └── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   └── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

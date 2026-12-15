@@ -45,11 +45,10 @@ use super::dots3a::{self, Dots3Audio};
 use super::gemma4a::{self, Gemma4Audio};
 use super::granite::{self, GraniteSpeech};
 use super::lfm3a::{self, Lfm3Audio};
-use super::mimi;
 use super::mimoaudio::{self, MimoAudio};
-use super::pocket::PocketVoice;
 use super::qwen3a::{self, Qwen3Audio};
 use super::spark::{self, SparkAudio};
+use super::synth::{MIMI_RATE, PocketVoice};
 use super::transcribe::Transcribe;
 use super::vibevoice::{self, VibeVoice};
 use super::{Kind, Piece, Projector, gemm};
@@ -309,7 +308,7 @@ impl Projector {
             Some("muse-spark-audio") => spark::SAMPLE_RATE,
             Some("vibevoice_asr") => vibevoice::SAMPLE_RATE,
             Some("mimo_audio") => mimoaudio::SAMPLE_RATE,
-            Some("pockettts_spkenc") => mimi::SAMPLE_RATE,
+            Some("pockettts_spkenc") => MIMI_RATE,
             _ => SAMPLE_RATE,
         }
     }

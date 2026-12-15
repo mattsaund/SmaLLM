@@ -38,7 +38,7 @@
 //! a downsampling of 16, Moshi's 4, 5, 6 and 8 and one of 2. Both make a
 //! frame of 1,920 samples.
 
-use super::{Projector, gemm, vit};
+use super::super::{Projector, SharedOut, gemm, vit};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use crate::model::{Linear, Matrix, Norm};
@@ -159,7 +159,7 @@ impl Conv {
         for (piece, out) in out.chunks_mut(GATHER_STEPS * outputs).enumerate() {
             let rows = out.len() / outputs;
             let patches = &mut patches[..rows * cols];
-            let at = super::SharedOut(patches.as_mut_ptr());
+            let at = SharedOut(patches.as_mut_ptr());
             projector.pool().ranges(rows, 256, &|range| {
                 for row in range {
                     // SAFETY: each row's patch is written by one thread,
@@ -943,7 +943,7 @@ impl SplitRvq {
         let mut rest = vec![0.0f32; frames * dim];
         let mut entry = vec![0.0f32; dim];
         for (frame, codes) in codes.chunks_exact(self.count).enumerate() {
-            super::vision::read_row(
+            super::super::vision::read_row(
                 map,
                 &self.first.matrix,
                 codes[0] as usize,
@@ -952,7 +952,7 @@ impl SplitRvq {
             let sum = &mut rest[frame * dim..][..dim];
             for (book, &code) in codes[1..].iter().enumerate() {
                 let row = book * self.bins + code as usize;
-                super::vision::read_row(map, &self.rest.matrix, row, &mut entry);
+                super::super::vision::read_row(map, &self.rest.matrix, row, &mut entry);
                 vit::add(sum, &entry);
             }
         }
@@ -1008,7 +1008,7 @@ impl SplitRvq {
             for (frame, &code) in found.iter().enumerate() {
                 codes[frame * self.count + index] = code;
                 let row = book.first_row + code as usize;
-                super::vision::read_row(map, &book.matrix, row, &mut entry);
+                super::super::vision::read_row(map, &book.matrix, row, &mut entry);
                 for (value, &taken) in residual[frame * dim..][..dim].iter_mut().zip(&entry) {
                     *value -= taken;
                 }
@@ -1026,7 +1026,7 @@ impl SplitRvq {
         let mut entry = vec![0.0f32; dim];
         let halves: Vec<f32> = (0..bins)
             .map(|bin| {
-                super::vision::read_row(map, &book.matrix, book.first_row + bin, &mut entry);
+                super::super::vision::read_row(map, &book.matrix, book.first_row + bin, &mut entry);
                 entry
                     .iter()
                     .map(|&v| f64::from(v) * f64::from(v))
@@ -1162,7 +1162,7 @@ fn elu_of(x: f32) -> f32 {
 fn gelu(projector: &Projector, x: &mut [f32], width: usize, form: Gelu) {
     let kernels = projector.kernels();
     let ones = vec![1.0f32; width];
-    let out = super::SharedOut(x.as_mut_ptr());
+    let out = SharedOut(x.as_mut_ptr());
     projector.pool().ranges(x.len() / width, 16, &|rows| {
         for row in rows {
             // SAFETY: each row is taken by one thread, inside `x`.
@@ -1171,7 +1171,7 @@ fn gelu(projector: &Projector, x: &mut [f32], width: usize, form: Gelu) {
                 Gelu::Tanh => kernels.gelu_mul(row, &ones),
                 Gelu::Erf => row
                     .iter_mut()
-                    .for_each(|value| *value = super::whisper::gelu_exact(*value)),
+                    .for_each(|value| *value = super::super::gelu_exact(*value)),
             }
         }
     });

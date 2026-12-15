@@ -36,6 +36,10 @@ mod unigram;
 mod vocab;
 mod wordpiece;
 
+/// The letters and numbers of Unicode, for code that reads text as Python
+/// does (`str.isalnum`).
+pub(crate) use unicode::{is_letter, is_number};
+
 use std::ops::Range;
 
 use crate::error::{Error, Result};

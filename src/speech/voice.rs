@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
+use super::pocket::Pocket;
 use super::soprano::Soprano;
 use super::{Options, Spoken};
+use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::media::Projector;
 use crate::media::synth::Synth;
@@ -21,6 +23,7 @@ use crate::model::{Model, Session};
 /// The loop of each family.
 enum Family {
     Soprano(Soprano),
+    Pocket(Pocket),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -41,7 +44,14 @@ impl Voice {
         let synth = Synth::bind(&projector)?;
         let (rate, channels) = (synth.rate(), synth.channels());
         let family = match synth {
-            Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, vocos)?),
+            Synth::Soprano(vocos) => Family::Soprano(Soprano::new(&model, *vocos)?),
+            Synth::PocketTts(synth) => Family::Pocket(Pocket::new(&model, &projector, synth)?),
+            Synth::Moshi(_) => {
+                return Err(Error::unsupported(
+                    "speech from a text with Moshi's synthesizer: Moshi answers a stream of \
+                     sound as it hears it",
+                ));
+            }
         };
         Ok(Voice {
             model,
@@ -61,6 +71,7 @@ impl Voice {
     pub fn kind(&self) -> &'static str {
         match self.family {
             Family::Soprano(_) => "soprano",
+            Family::Pocket(_) => "pockettts_gen",
         }
     }
 
@@ -69,6 +80,7 @@ impl Voice {
     pub fn options(&self) -> Options {
         match self.family {
             Family::Soprano(_) => Soprano::options(),
+            Family::Pocket(_) => Pocket::options(),
         }
     }
 
@@ -86,6 +98,7 @@ impl Voice {
     pub fn seconds_per_token(&self) -> f64 {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
+            Family::Pocket(pocket) => pocket.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -108,6 +121,41 @@ impl Voice {
             Family::Soprano(soprano) => {
                 soprano.speak(session, &self.projector, text, options, on_token)
             }
+            Family::Pocket(pocket) => {
+                pocket.speak(session, &self.projector, text, options, on_token)
+            }
+        }
+    }
+
+    /// The names of the voices of the synthesizer's file, for those that
+    /// have several of their own. Empty for others.
+    pub fn voices(&self) -> Vec<String> {
+        match &self.family {
+            Family::Pocket(pocket) => pocket.voices(),
+            Family::Soprano(_) => Vec::new(),
+        }
+    }
+
+    /// Speaks from now on in the voice `name`, one of [`voices`](Self::voices).
+    pub fn set_voice(&mut self, name: &str) -> Result<()> {
+        match &mut self.family {
+            Family::Pocket(pocket) => pocket.set_voice(name),
+            Family::Soprano(_) => Err(Error::unsupported(
+                "a voice to speak in, for Soprano, which has a voice of its own",
+            )),
+        }
+    }
+
+    /// Speaks from now on in the voice of `sound`, a recording of someone
+    /// speaking, where the family clones voices from one: Pocket TTS reads
+    /// it through the encoder of voices beside its synthesizer. An error
+    /// for a family that speaks in its own voice.
+    pub fn set_reference(&mut self, sound: &Sound) -> Result<()> {
+        match &mut self.family {
+            Family::Pocket(pocket) => pocket.set_reference(&self.projector, sound),
+            Family::Soprano(_) => Err(Error::unsupported(
+                "a voice to speak in, for Soprano, which has a voice of its own",
+            )),
         }
     }
 }

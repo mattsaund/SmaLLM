@@ -904,6 +904,30 @@ waves of the two engines agree to 110 dB when llama.cpp computes in floats.
 The decoder turns the smallest differences of the states into differences of
 phase, so the two engines' whole waves agree less than their spectra do.
 
+Pocket TTS writes no tokens. Its transformer reads a voice, the text and
+`<|audio_bos|>`, and each hidden state after the model's last norm goes
+through a flow: a network of six blocks, each a layer norm shifted and scaled
+by the state and two times, that turns noise into a latent of 32 floats in
+one step. A head on the state scores the end of the speech, and a map turns
+the latent into the next row the model reads. Kyutai's Mimi codec
+(`media/synth/mimi.rs`) makes the sound: a transposed convolution from 12.5
+rows a second to 200, a transformer whose rows see the 249 rows before them,
+and SEANet's transposed convolutions up to 24 kHz. Every step of Mimi is
+causal, so it streams: each convolution keeps the end of a call for the
+next, and the transformer the keys and values of its last rows. The voice is
+the rows that Mimi's encoder and a map make of a recording, or one of the
+file's own. Given the same latents, the waves of the two engines agree to
+65 dB. llama.cpp rounds the rows to 16 bits before its convolutions.
+
+Moshi listens and speaks at once. Mimi's encoder turns each 80 ms of what it
+hears into a code of each of its codebooks, eight for Hibiki, and its
+language model reads the rows of those codes and of the text token it
+wrote. A depformer, a small transformer over the codebooks with weights of
+its own for each step, draws the codes it speaks, and Mimi's decoder makes
+their sound. Both sides agree with llama.cpp's: the codes of what Hibiki
+hears are the same, and so are the most likely codes it speaks. The loop
+that runs them as a conversation is still to come.
+
 ## Hearing
 
 A sound reaches a model the way llama.cpp's `mtmd` takes it there for the

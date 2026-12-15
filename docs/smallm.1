@@ -632,6 +632,9 @@ The synthesizer that makes the sound of a model other than OuteTTS, its mmproj f
 \fB\-\-speaker\fR \fIvalue\fR
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
+\fB\-\-voice\fR \fIvalue\fR
+The voice to speak in, for a model that has voices of its own or clones one, such as Pocket TTS: the name of one of them, or a recording in a WAV, MP3 or FLAC file (default: the model's own default voice)
+.TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, about 75 for every second of OuteTTS's speech (default: 4096, or the model's own)
 .TP

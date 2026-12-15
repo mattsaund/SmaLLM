@@ -703,6 +703,11 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
 /// the file's half floats they agree to 50 dB: llama.cpp then rounds the
 /// rows to 16 bits before each depthwise convolution.
+///
+/// Pocket TTS reads latents, raw floats, and Moshi codes, a frame's after
+/// another's. Their waves agree to 65 dB and 45 dB, from the files of half
+/// floats and of bfloats that llama.cpp's converter writes: llama.cpp rounds
+/// the rows to those before each convolution and each map.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn synth_waves_match_the_reference() {
@@ -718,10 +723,28 @@ fn synth_waves_match_the_reference() {
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
-    let rows = floats(rows);
+    // Rows in raw floats, or codes written as numbers, as gen.c reads them.
+    let (codes, rows): (Vec<u32>, Vec<f32>) = match rows.ends_with(".f32") {
+        true => (Vec::new(), floats(rows)),
+        false => {
+            let text = std::fs::read_to_string(rows).expect("a file of codes");
+            let codes = text
+                .split_whitespace()
+                .map(|word| word.parse().expect("a code"));
+            (codes.collect(), Vec::new())
+        }
+    };
     let start = std::time::Instant::now();
     let wave = match &synth {
         Synth::Soprano(vocos) => vocos.wave(&projector, &rows).expect("a wave"),
+        Synth::PocketTts(pocket) => {
+            let mut state = pocket.start();
+            pocket.wave(&projector, &mut state, &rows).expect("a wave")
+        }
+        Synth::Moshi(moshi) => {
+            let mut state = moshi.start();
+            moshi.wave(&projector, &mut state, &codes).expect("a wave")
+        }
     };
     let took = start.elapsed();
     if let [out] = out {
