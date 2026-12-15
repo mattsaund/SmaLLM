@@ -30,7 +30,9 @@
 //
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
-// random numbers (42 by default).
+// random numbers (42 by default). REF_SPEAKER names a recording of the
+// voice that speak speaks in, for a model that clones one (Pocket TTS):
+// give it at the model's rate, as llama.cpp resamples others its own way.
 #include "llama.h"
 #include "ggml-backend.h"
 #include "mtmd.h"
@@ -242,6 +244,13 @@ int main(int argc, char ** argv) {
     inp.temp = 0.0f;
     inp.seed = seed;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+    const char * speaker = getenv("REF_SPEAKER");
+    if (speaker) {
+        struct mtmd_helper_bitmap_wrapper voice =
+            mtmd_helper_bitmap_init_from_file(ctx, speaker, false, mtmd_helper_init_opt_default());
+        if (!voice.bitmap) { fprintf(stderr, "cannot read the speaker %s\n", speaker); return 1; }
+        inp.speaker_ref = voice.bitmap;
+    }
     if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
     const int64_t start = ggml_time_us();
     for (;;) {

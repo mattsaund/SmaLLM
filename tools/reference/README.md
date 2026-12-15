@@ -358,8 +358,13 @@ and writes the samples and the hidden states that the synthesizer was given.
 `GEN_WAV` step, and `code` runs one `GEN_CODE` step. The samples are raw
 32-bit floats, channels alternating. `info` names the kind, the rate and the
 channels. `REF_SEED` seeds the noise of synthesizers that draw some (42 by
-default), so that SmaLLM can draw the same.
+default), so that SmaLLM can draw the same. `REF_SPEAKER` names a recording
+of the voice that `speak` speaks in, for a model that clones one, such as
+Pocket TTS. Give it at the model's rate: llama.cpp resamples others its own
+way, and the voices would differ.
 
 `tests/compare.rs` holds SmaLLM to both. Given the same states, it compares
 the waves of the synthesizers alone. Given the text, it compares the tokens
-and then the waves of the whole loop.
+and then the waves of the whole loop, and for Pocket TTS, which writes no
+tokens, the number of frames. `SMALLM_COMPARE_VOICE` gives it the voice that
+`REF_SPEAKER` gave `gen`.

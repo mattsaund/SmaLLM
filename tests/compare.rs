@@ -783,6 +783,10 @@ fn synth_waves_match_the_reference() {
 /// to a cosine of 0.9999 into phases that differ, and its waves of states
 /// with 8-bit activations and with exact ones are 11 dB apart. A sixth path
 /// is where to write this engine's wave.
+///
+/// `SMALLM_COMPARE_VOICE` names a recording of the voice to speak in, for a
+/// model that clones one, as `REF_SPEAKER` does for `gen`. A family that
+/// writes no tokens, Pocket TTS, is held to the number of frames instead.
 #[test]
 #[ignore = "needs a model, its mmproj file and reference files, see above"]
 fn speech_matches_the_reference() {
@@ -798,7 +802,12 @@ fn speech_matches_the_reference() {
     };
     let model = Arc::new(Model::load(model).expect("model loads"));
     let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
-    let voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
+    let mut voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
+    if let Ok(path) = std::env::var("SMALLM_COMPARE_VOICE") {
+        let bytes = std::fs::read(&path).expect("the recording of the voice");
+        let sound = smallm::audio::wav::read(&bytes).expect("a WAV file");
+        voice.set_reference(&sound).expect("the voice is read");
+    }
     let text = std::fs::read_to_string(text).expect("a text");
     let text = text.trim_end_matches(['\n', '\r']);
     let printed = std::fs::read_to_string(printed).expect("what gen printed");
@@ -856,6 +865,20 @@ fn speech_matches_the_reference() {
         spoken.samples.len().min(reference.len()),
         decibels(&spoken.samples, &reference),
     );
+    if ours.is_empty() {
+        // No tokens: as many frames, give or take a tenth, and the sound of
+        // the first of them alike.
+        let (frames, theirs) = (
+            spoken.written.generated_tokens,
+            theirs.len().saturating_sub(1),
+        );
+        println!("{frames} frames here, {theirs} in llama.cpp's");
+        assert!(
+            frames.abs_diff(theirs) * 10 <= theirs.max(10),
+            "the frames differ"
+        );
+        return;
+    }
     assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
     if same == theirs.len().saturating_sub(1) {
         assert!(spectra > 10.0, "the same tokens sound different");
