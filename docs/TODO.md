@@ -110,6 +110,10 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.
+- [x] Soprano through the synthesizer of its mmproj file, with `smallm speak --mmproj`, and what llama.cpp's other
+      synthesizers share: their files, its random numbers, WAV files of two channels and `tools/reference/gen.c`.
+- [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
+- [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
 - [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
       others): their codecs, decoders and voices.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
