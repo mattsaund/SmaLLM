@@ -254,10 +254,10 @@ impl Codec {
     }
 
     /// The samples of the frames of `codes`, after those `stream` has seen.
-    /// The transform holds back the last [`N_FFT`]` - `[`HOP`] samples,
-    /// which later frames add to: [`finish`](Self::finish) gives them at the
-    /// end. So the first call gives [`TRIM`] samples fewer than its frames
-    /// make, and the others as many.
+    /// The transform holds back the samples that later frames still add to,
+    /// which [`finish`](Self::finish) gives at the end. So the first call
+    /// gives [`TRIM`] samples fewer than its frames make, and the others as
+    /// many.
     pub(crate) fn decode(
         &self,
         projector: &Projector,
@@ -286,8 +286,8 @@ impl Codec {
 
 /// The attention of rows in the places from `place` on: each sees itself
 /// and the rows before it in the window, those of this call and the last
-/// of the calls before, whose keys and values `cache` keeps. The cache then
-/// keeps the last of this call's for the next.
+/// of the calls before, whose keys and values `keys` and `values` hold.
+/// They then hold the last of this call's, for the next.
 fn attend_window(
     projector: &Projector,
     attention: &Attention,

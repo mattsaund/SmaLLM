@@ -78,9 +78,24 @@ pub(super) fn multiply(
     if n > FEW || floats {
         return vit::multiply(projector, x, cols, targets);
     }
-    for (linear, out) in targets.iter_mut() {
-        multiply_few(projector, x, cols, linear, out);
+    // The units of every map share one run of the threads: waking them
+    // costs more than the work of a small map, on a busy machine most.
+    let mut units = Vec::new();
+    for (index, (linear, out)) in targets.iter().enumerate() {
+        assert!(linear.matrix.cols == cols && out.len() == n * linear.rows);
+        for start in (0..linear.rows).step_by(OUTPUTS_PER_UNIT) {
+            units.push((index, start..linear.rows.min(start + OUTPUTS_PER_UNIT)));
+        }
     }
+    let maps: Vec<(&Linear, SharedOut)> = targets
+        .iter_mut()
+        .map(|(linear, out)| (&**linear, SharedOut(out.as_mut_ptr())))
+        .collect();
+    projector.pool().run(units.len(), &|unit| {
+        let (index, range) = &units[unit];
+        let (linear, out) = &maps[*index];
+        multiply_few(projector, x, cols, linear, out, range.clone());
+    });
 }
 
 /// The rows of a matrix that [`multiply`] turns into floats together, for
@@ -107,44 +122,47 @@ fn row_of(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
     }
 }
 
-/// [`multiply`] of a few rows by one map: units of outputs spread over the
-/// threads, each unit's rows of the matrix turned into floats a block at a
-/// time. The kernel of attention's scores takes the dot products: the rows
-/// of `x` are its queries and the block its rows, so each float of the
-/// block is loaded once for four rows of `x`.
-fn multiply_few(projector: &Projector, x: &[f32], cols: usize, linear: &Linear, out: &mut [f32]) {
+/// A unit of [`multiply`] for a few rows: the outputs `range` of `linear`
+/// for every row of `x`, into `out`, a row of `linear.rows` for each. The
+/// matrix's rows are turned into floats a block at a time, and the kernel
+/// of attention's scores takes the dot products: the rows of `x` are its
+/// queries and the block its rows, so each float of the block is loaded
+/// once for four rows of `x`.
+fn multiply_few(
+    projector: &Projector,
+    x: &[f32],
+    cols: usize,
+    linear: &Linear,
+    out: &SharedOut,
+    range: Range<usize>,
+) {
     let (n, outputs) = (x.len() / cols, linear.rows);
-    assert!(linear.matrix.cols == cols && out.len() == n * outputs);
     let map = projector.gguf().mapping();
     let kernels = projector.kernels();
-    let out_at = SharedOut(out.as_mut_ptr());
-    projector
-        .pool()
-        .ranges(outputs, OUTPUTS_PER_UNIT, &|range: Range<usize>| {
-            let mut weights = vec![0.0f32; BLOCK * cols];
-            let mut scores = vec![0.0f32; n * BLOCK];
-            let mut sums = vec![0.0f32; n * range.len()];
-            for first in range.clone().step_by(BLOCK) {
-                let count = BLOCK.min(range.end - first);
-                for (index, row) in weights.chunks_exact_mut(cols).take(count).enumerate() {
-                    row_of(map, &linear.matrix, linear.first_row + first + index, row);
-                }
-                kernels.dot_rows(x, &weights[..count * cols], cols, &mut scores, BLOCK);
-                for (row, scores) in scores.chunks_exact(BLOCK).enumerate() {
-                    for (index, score) in scores[..count].iter().enumerate() {
-                        let output = first + index;
-                        let bias = linear.bias.as_ref().map_or(0.0, |bias| bias[output]);
-                        sums[row * range.len() + output - range.start] = score + bias;
-                    }
-                }
+    let mut weights = vec![0.0f32; BLOCK * cols];
+    let mut scores = vec![0.0f32; n * BLOCK];
+    let mut sums = vec![0.0f32; n * range.len()];
+    for first in range.clone().step_by(BLOCK) {
+        let count = BLOCK.min(range.end - first);
+        for (index, row) in weights.chunks_exact_mut(cols).take(count).enumerate() {
+            row_of(map, &linear.matrix, linear.first_row + first + index, row);
+        }
+        kernels.dot_rows(x, &weights[..count * cols], cols, &mut scores, BLOCK);
+        for (row, scores) in scores.chunks_exact(BLOCK).enumerate() {
+            for (index, score) in scores[..count].iter().enumerate() {
+                let output = first + index;
+                let bias = linear.bias.as_ref().map_or(0.0, |bias| bias[output]);
+                sums[row * range.len() + output - range.start] = score + bias;
             }
-            for (row, sums) in sums.chunks_exact(range.len()).enumerate() {
-                // SAFETY: each unit writes the outputs of its own range in
-                // each row, which no other unit writes.
-                let target = unsafe { out_at.slice(row * outputs + range.start, range.len()) };
-                target.copy_from_slice(sums);
-            }
-        });
+        }
+    }
+    for (row, sums) in sums.chunks_exact(range.len()).enumerate() {
+        // SAFETY: the caller checked that `out` holds a row of `outputs`
+        // for each row of `x`, and each unit writes the outputs of its own
+        // range of its own map, which no other unit writes.
+        let target = unsafe { out.slice(row * outputs + range.start, range.len()) };
+        target.copy_from_slice(sums);
+    }
 }
 
 /// How a mixer's rows are normed and how its output joins the rows, and the
