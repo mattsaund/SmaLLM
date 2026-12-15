@@ -156,7 +156,10 @@ line wins over the file.
 ## What it runs
 
 **Models.** 182 of the 183 architectures that llama.cpp b12870 names, and
-GPT-J, which it names but cannot run:
+GPT-J, which it names but cannot run. Of the 183rd, `clip`, the encoders and
+synthesizers in `mmproj` files, 80 of its 99 kinds run: every encoder of
+images and sounds but Moshi's, and the synthesizers of Soprano and
+LFM3-Omni.
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
@@ -202,7 +205,7 @@ GPT-J, which it names but cannot run:
   NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
   decoder makes embeddings with `--pooling`.
 
-The engine is tested against llama.cpp on 37 models. Tokens match exactly,
+The engine is tested against llama.cpp on 60 models. Tokens match exactly,
 and greedy output matches up to near ties between two candidates. Every
 architecture added since 0.4.0 is also compared with llama.cpp b12870 on a
 small random model ([tools/reference](tools/reference/README.md)). LFM3 is
@@ -474,7 +477,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.8.0. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.1. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

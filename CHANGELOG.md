@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## 0.8.1 - unreleased
+## 0.8.1 - 2026-12-15
 
 - **Soprano speaks.** A text-to-speech model may keep its synthesizer in
   its mmproj file, as llama.cpp's `llama-tts` runs it, and `smallm speak`

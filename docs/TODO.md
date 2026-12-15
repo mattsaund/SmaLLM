@@ -200,8 +200,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
-- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds. Left: the 21
-      kinds that make speech (the audio sides above, with Moshi's input).
+- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds, and the
+      synthesizers of Soprano and LFM3-Omni. Left: 19 kinds that make speech (the audio sides above, with Moshi's input).
 
 ## Done
 
@@ -231,7 +231,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.8.0
+- [x] Tagged releases, the latest 0.8.1
 
 ## Fixes from board testing
 

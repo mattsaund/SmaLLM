@@ -1038,8 +1038,9 @@ prompt with one.
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- Images and sounds are read on the CPU alone, and images through the
-  encoders of a few families.
+- Images and sounds are read on the CPU alone.
+- Speech comes from OuteTTS, Soprano and LFM3-Omni. llama.cpp's other
+  synthesizers are not in yet.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.
