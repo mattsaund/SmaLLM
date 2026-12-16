@@ -1,6 +1,7 @@
 # Benchmarks
 
-SmaLLM against llama.cpp and Ollama: speed, memory and size.
+SmaLLM's speed, memory and size, measured beside llama.cpp and Ollama on the
+same machines.
 [PARITY.md](PARITY.md) has the rest of the measurements, area by area, and
 [DEVELOPMENT.md](DEVELOPMENT.md) the single-board computers.
 
