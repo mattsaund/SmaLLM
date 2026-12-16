@@ -1,10 +1,11 @@
 # SmaLLM
 
-SmaLLM is an inference engine for language models in GGUF format, the format
-llama.cpp and Ollama use. It targets single-board computers, mini PCs and old
-laptops, and uses GPUs where there are some. One binary of 2.5 to 4.6 MB, no
-dependencies, no required configuration. Anonymous memory beyond the mapped
-model file is a few MB.
+SmaLLM is an inference engine for language models in GGUF format. Much of
+its design is for low-power hardware (single-board computers, mini PCs, old
+laptops), and it runs just as well on desktops and GPUs. It reads the same
+model files and serves the same APIs as llama.cpp's server and Ollama, so it
+works as a drop-in replacement for either. One binary of 2.5 to 4.6 MB, no
+dependencies, no required configuration.
 
 Website: https://msaunders.dev/smallm/
 
@@ -16,15 +17,16 @@ Website: https://msaunders.dev/smallm/
 4.63 MB Windows (x86_64), 3.63 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
-7.9 MB. llama.cpp b12870: 637 MB.
+7.9 MB beyond the mapped model file
 
 **Speed, Llama 3.2 1B Q4_K_M, prompt and generation in tokens per second:**\
-1,251 and 53.3 on 8 cores of an i7-14700K. llama.cpp b12870: 745 and 50.0\
-27,316 and 372 on an RTX 5060 Ti (Vulkan). llama.cpp's CUDA build: 19,346 and 338\
-53.7 and 11.6 on an Allwinner A733's two Cortex-A76 cores. llama.cpp: 29.2 and 10.1
+1,251 and 53.3 on 8 cores of an Intel Core i7-14700K\
+27,316 and 372 on an NVIDIA RTX 5060 Ti\
+53.7 and 11.6 on the two Cortex-A76 cores of an Allwinner A733
 
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method, Ollama, more
-hardware, and how the memory stays small.
+Comparisons with llama.cpp and Ollama on the same hardware, the details of
+each test and how the memory stays small are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -94,13 +96,12 @@ grammars, LoRA adapters, the context window, and the full list of models.
 
 ## What it runs
 
-- **Models:** 182 of the 183 architectures llama.cpp b12870 names, GPT-J
-  included, which llama.cpp names but cannot run. Transformers, mixtures of experts,
-  hybrids, Mamba, RWKV, diffusion, draft, embedding and reranking models.
+- **Models:** 182 of the 183 architectures that llama.cpp b12870 names, GPT-J
+  among them. Transformers, mixtures of experts, hybrids, Mamba, RWKV,
+  diffusion, draft, embedding and reranking models.
 - **Images and sounds:** 78 kinds of encoders, all that llama.cpp's `mmproj`
   files have but Moshi's and the voice encoders of speech models, and Gemma
-  3n's encoder of sounds, which llama.cpp lacks. PNG, JPEG and WAV are read
-  without a library.
+  3n's encoder of sounds. PNG, JPEG and WAV are read without a library.
 - **Speech:** OuteTTS, Soprano and LFM3-Omni.
 - **Weights:** 28 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
   read in place from the mapped file.
@@ -111,8 +112,8 @@ grammars, LoRA adapters, the context window, and the full list of models.
 - **APIs:** OpenAI's, Anthropic's and Ollama's, with tool calls and JSON
   schemas.
 
-Tested against llama.cpp on 60 models. [docs/FEATURES.md](docs/FEATURES.md)
-lists every model by name.
+Tested against llama.cpp's output on 60 models.
+[docs/FEATURES.md](docs/FEATURES.md) lists every model by name.
 
 ## Use it from your code
 
