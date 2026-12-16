@@ -1,0 +1,213 @@
+# Features
+
+Everything SmaLLM runs and does, in full. The [README](../README.md) has the
+short version, and `man smallm` has every command, option and chat command.
+
+## What it runs
+
+**Models.** 182 of the 183 architectures that llama.cpp b12870 names, GPT-J
+included, which llama.cpp names but cannot run. Of the 183rd, `clip`, the encoders and
+synthesizers in `mmproj` files, 80 of its 99 kinds run: every encoder of
+images and sounds but Moshi's, and the synthesizers of Soprano and
+LFM3-Omni.
+
+- Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
+  Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
+  OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
+  Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
+  Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
+- Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
+  GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
+  MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX, MiMo V2, Hunyuan V4,
+  DeepSeek from MoE to V4 with latent and sparse attention and
+  hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend over
+  the outputs of earlier blocks and whose middle layers run three times.
+- Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
+  (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
+  attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
+  attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
+  RWKV-7.
+- Diffusion models (Dream, LLaDA), decision models (Clef), draft models
+  (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
+  speech models.
+- Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
+  llama.cpp's former `tts` tool did, and Soprano and LFM3-Omni through the
+  synthesizers of their mmproj files, as `llama-tts` does.
+- Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
+  MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
+  files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
+  Speech, Nemotron's Parakeet, Nemotron Transcribe, VibeVoice-ASR, dots3-note,
+  MiMo-V2.5, Muse Spark and Voxtral Realtime, which transcribes as it hears,
+  through their own.
+- Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL,
+  Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL,
+  Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, DeepSeek-V4 and V4.1,
+  GLM-4.1V to GLM-4.6V, GLM-5.3-Flash, MiniCPM-V 2.5 to 4.7, MiniCPM-o 2.6,
+  MiniCPM-OCR 1.0, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral, Mistral Small 3.1,
+  Ministral 3, LightOnOCR, LLaVA 1.5 and 1.6, BakLLaVA, Yi-VL, MobileVLM and
+  MobileVLM V2, moondream2, Granite Vision 3 and 4.1, GLM-Edge, Nemotron and
+  Nemotron Omni, Kimi-VL, Kimi K2.5 and K3.1, PaddleOCR-VL, dots.ocr,
+  dots3-note, DeepSeek-OCR and OCR 2, HunyuanOCR, Hy4, Mage-VL, Janus Pro,
+  Step3-VL, MiniMax-M3, Reka Edge, SenseNova U1, Command A, MiMo-V2.5, CogVLM
+  and CogVLM2, through their encoders in llama.cpp's `mmproj` files, with images
+  read from PNG and JPEG files without a library.
+- Embeddings and reranking: BERT, nomic-bert, Jina's, ModernBERT, EuroBERT,
+  NeoBERT, EmbeddingGemma, Qwen3-Embedding and Qwen3-Reranker. Any other
+  decoder makes embeddings with `--pooling`.
+
+The engine is tested against llama.cpp on 60 models. Tokens match exactly,
+and greedy output matches up to near ties between two candidates. Every
+architecture added since 0.4.0 is also compared with llama.cpp b12870 on a
+small random model ([tools/reference](../tools/reference/README.md)). LFM3 is
+checked against llama.cpp's source.
+
+**Tokenizers.** SentencePiece, byte-level BPE with the word splitting rules
+of all 71 families llama.cpp knows, Gemma 4's, RWKV's World tokenizer, and
+the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa).
+llama.cpp's own tokenizer test texts pass on every vocabulary it ships that
+uses one of these, and on RWKV's.
+
+**Weights.** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
+Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+IQ3_S, IQ4_NL and IQ4_XS, the ternary TQ1_0 and TQ2_0, MXFP4, NVFP4, and the
+1- and 2-bit Q1_0 and Q2_0.
+Dequantization is bit-exact with ggml for every format, checked by
+`tests/quant.rs`. Weights stay in the file's format and are memory mapped.
+Loading takes milliseconds and allocates no memory for weights.
+
+**Platforms.** Linux, macOS and Windows. x86-64 with AVX2 and ARM64 with
+NEON get hand-written kernels, selected at startup. Everything else,
+including 32-bit ARM and RISC-V, runs portable code. GPUs run models with plain
+attention and feed-forward networks, the Llama, Qwen, Gemma 1 to 3 and Phi kind.
+They also run mixtures of experts (gpt-oss, Qwen3-MoE, Granite MoE, LFM2-MoE and
+others) and hybrids: LFM2 and LFM3, Granite 4.0 H, Falcon-H1, Nemotron-H, Mamba,
+Jamba, PLaMo 2, Qwen3.5, Qwen3-Next and MiniMax-01. Vulkan runs Gemma 3n and 4
+and latent attention (DeepSeek V2 and V3) as well. RWKV and a few others run on
+the CPU.
+
+**Chat formats.** The Jinja template in the model file, run by an interpreter
+built in. Sixteen formats are written out by hand for files without one that
+runs: ChatML, Llama 3, Llama 2, Mistral, Gemma, Gemma 4, Granite, Phi-3,
+Phi-4-mini, Zephyr, DeepSeek, DeepSeek V2, Kimi, OpenAI's Harmony (gpt-oss),
+RWKV World and Inkling.
+
+**Tool calls.** The server takes OpenAI's `tools` and answers with
+`tool_calls`. How a model writes calls is learned from its template, and they
+are held to the tools' schemas. Models whose template has no tools are told
+about them in words.
+
+## Running models
+
+`smallm <command> --help` lists the options of a command: threads and the
+CPUs to run on, context size, what to do when the context is full,
+temperature and the other sampling settings, stop strings, system message.
+Sampling settings that the model file recommends are the defaults. In a
+chat, `/clear` starts over, `/system` sets a system message, `/save` and
+`/load` keep the conversation in a file and `/exit` leaves. `--session`
+names such a file on the command line. It holds the model's cache, so a
+conversation goes on without being read again. `man smallm` has every
+command, option and chat command in one place.
+
+**GPUs.** A graphics card or Apple's GPU is used when there is one and the
+model runs on it, and the CPU runs the layers that do not fit. `--device cpu`
+stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
+`smallm devices`, and `--gpu-layers` limits the layers. It goes through Vulkan
+and Metal, without CUDA or another toolkit to install.
+
+**Reasoning output.** For models that emit reasoning before the answer
+(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss), the chat prints it
+dimmed and keeps it out of the conversation history. Piped output omits it.
+The server returns it as `reasoning_content`, the field llama.cpp uses.
+`--think off` makes Qwen3, LFM3 and RWKV-7 G1 answer without reasoning, and
+`--think on` turns it on for Gemma 4. gpt-oss always reasons and takes
+`--think low`, `medium` or `high`. Inkling 2 sets its effort from the same
+choices: off is 0, which shortens its reasoning but does not end it. In the
+server, `chat_template_kwargs.enable_thinking` and `reasoning_effort` choose
+per request. `--reasoning-budget 200` ends the reasoning after 200 tokens, so
+that the answer begins.
+
+**Structured output.** `--json-schema` (`-j`) keeps an answer to JSON that
+follows a schema, and `--grammar` to a grammar in llama.cpp's GBNF notation.
+The server takes OpenAI's `response_format` and llama.cpp's `grammar` and
+`json_schema`.
+
+```sh
+smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
+  "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+  "required": ["name", "age"]}'
+```
+
+**Adapters.** `--lora adapter.gguf` adds a LoRA adapter to a model, and
+`--lora adapter.gguf:0.5` half of it. `--control-vector` adds a control
+vector. Both are read in place.
+
+**Speech.** `smallm speak OuteTTS-0.2-500M "Hello there."` writes
+`speech.wav`. The model writes codes of sound, and a vocoder makes the wave:
+WavTokenizer, a file of its own, found beside the model or named with
+`--vocoder`. `smallm serve` says texts at `/v1/audio/speech` with the same
+two files. Soprano and LFM3-Omni speak through the synthesizer in their
+mmproj file, found beside the model or named with `--mmproj`: `smallm speak
+Soprano-1.1-80M "Hello there."`.
+
+**Hearing.** A model that hears does it through encoders in a file of their
+own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj
+mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf --audio talk.wav` writes down what
+the sound says, and with a prompt answers about it. WAV files of any rate
+are read, and raw samples at 24 kHz: 16-bit ones from a `.pcm` file and
+floats from a `.f32` one. `smallm serve` with `--mmproj` hears at
+`/v1/audio/transcriptions` and in the `input_audio` parts of chats.
+
+**Seeing.** A model that sees does it through its encoder of images, an
+`mmproj` file too, which `smallm pull` fetches with the model and which is
+found next to it, or named with `--mmproj`. `smallm run Qwen3-VL-2B --image
+photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
+`/image photo.jpg` shows one with the next message. `smallm serve` sees the
+images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
+`images`. Images on the web are not fetched. Images and sounds are read on
+the CPU, and the model with them unless `--device` names a GPU. Encoders keep
+their rows as floats against quantized weights, where llama.cpp rounds them
+to 8 bits and loses some rows of most encoders that way. A server
+that only finds a model's encoders, without `--mmproj`, keeps the model on
+its GPU and leaves them unused there.
+
+**Settings.** Every setting has a line in one file, `smallm.conf`, named like
+its command-line option. `smallm config` shows the settings in effect and
+where the file is, and writes it with the defaults the first time.
+`smallm config --reset` puts the defaults back. An option on the command
+line wins over the file.
+
+## Context
+
+The context window has no built-in limit. The key/value cache is allocated
+in 256-token chunks as the context fills, so a large window allocates
+nothing up front.
+
+```sh
+smallm run model.gguf --ctx 262144
+```
+
+Tested end to end at 262,144 tokens. The practical limit is memory, 32 KB
+per token for Llama 3.2 1B. Output quality degrades past the model's
+training length. The default window is the model's training length, capped
+at 4,096 tokens.
+
+When the window is full, `--overflow` (or the `overflow` setting) decides:
+
+| Choice | Does |
+|---|---|
+| `middle` (default) | Keeps the start, the system prompt and the first question, and drops the oldest tokens after it |
+| `slide` | Drops the oldest tokens and slides forward |
+| `stop` | Ends the answer |
+
+Kept tokens are not evaluated again. Their cached keys are rotated to their
+new positions, which takes milliseconds.
+
+## Serving
+
+Requests that come at the same time run together, four by default
+(`--parallel`). Their tokens share one pass over the weights: four answers at
+once from Llama 3.2 1B come at 132 tokens per second together, where one
+comes at 41 (i7-14700K, 8 threads). What conversations begin with, such as the
+same instructions, is read once and is in memory once.
+`smallm serve a.gguf b.gguf` serves both models, loaded when a request wants
+them. Clients made for Anthropic's and Ollama's APIs work too.

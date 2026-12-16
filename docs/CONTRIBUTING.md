@@ -414,8 +414,10 @@ SmaLLM/
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image
 ├── docs/
 │   ├── ARCHITECTURE.md      how the engine works and why
+│   ├── BENCHMARKS.md        speed, memory and size against llama.cpp and Ollama
 │   ├── CONTRIBUTING.md      this page
 │   ├── DEVELOPMENT.md       running and measuring on single-board computers
+│   ├── FEATURES.md          every model SmaLLM runs, and how each feature is used
 │   ├── PARITY.md            where SmaLLM stands against llama.cpp and Ollama
 │   ├── TODO.md              what is done and what is left
 │   └── smallm.1             the manual page, from tools/man.py

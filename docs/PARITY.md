@@ -97,7 +97,7 @@ mapped:
 | Inkling 2 Mini (UD-Q2_K_XL) | 165 MB (7,211) | 1,092 MB (9,567) | 9,506 MB (9,552) |
 
 Mapped pages can be dropped and read again, and every process that maps the
-file shares them. The README's Memory section has the trade-offs.
+file shares them. [BENCHMARKS.md](BENCHMARKS.md#trade-offs) has the trade-offs.
 
 ## Measured on ARM
 
