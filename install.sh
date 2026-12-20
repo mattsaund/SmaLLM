@@ -33,6 +33,7 @@
 #   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin)
 #   SMALLM_FROM_SOURCE=1    build even where a download is available
 #   SMALLM_GPU=1 or 0       whether the Linux program should use GPUs
+#   SMALLM_YES=1            answer yes to every question, for scripts
 
 set -eu
 
@@ -182,10 +183,14 @@ nap() {
 
 # A yes-or-no question, where Enter means yes. It reads from the terminal
 # rather than stdin, because piped from the web stdin is this script. With no
-# terminal to ask, the answer is no.
+# terminal to ask, the answer is no, unless SMALLM_YES has it already.
 ask() {
     clear_bar
     printf '%12s %s [Y/n] ' "" "$1" >&2
+    if [ -n "${SMALLM_YES:-}" ]; then
+        printf 'yes\n' >&2
+        return 0
+    fi
     if [ -t 0 ]; then reply_src=/dev/stdin; else reply_src=/dev/tty; fi
     { read -r reply < "$reply_src"; } 2>/dev/null || { reply=n; printf '\n' >&2; }
     case "${reply:-y}" in [Nn]*) return 1 ;; esac

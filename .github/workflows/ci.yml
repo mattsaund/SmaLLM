@@ -234,9 +234,9 @@ jobs:
           cargo test --locked --target ${{ matrix.target }} -p smallm -p smallm-cli
 
   # The systems GitHub has no machine for, each booted whole in a virtual one:
-  # the BSDs, and illumos. The same tests as everywhere, built by the Rust in
-  # the system's own packages, which is the one `install.sh` builds with
-  # there, and then the installer itself.
+  # the BSDs, and illumos. The installer goes first, on a system as it comes:
+  # it has to find Rust, and whatever else is missing, in the system's own
+  # packages. Then the same tests as everywhere, built by that Rust.
   elsewhere:
     name: test on ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -245,33 +245,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: FreeBSD
-            os: freebsd
-            version: '15.1'
-            packages: pkg install -y rust curl
-          - name: FreeBSD, the older one
-            os: freebsd
-            version: '14.5'
-            packages: pkg install -y rust curl
-          - name: OpenBSD
-            os: openbsd
-            version: '8.0'
-            packages: pkg_add -I rust curl
+          - { name: FreeBSD, os: freebsd, version: '15.1' }
+          - { name: 'FreeBSD, the older one', os: freebsd, version: '14.5' }
+          - { name: OpenBSD, os: openbsd, version: '8.0' }
           - name: NetBSD
             os: netbsd
             version: '11.1'
             # With no way out over IPv6, which the machine is told it has. Every
             # download would try that first, and wait a minute to find out.
-            packages: sh -c '/sbin/route -n delete -inet6 default; pkgin -y install rust curl'
+            prepare: /sbin/route -n delete -inet6 default
           - name: DragonFly BSD
             os: dragonflybsd
             version: '6.4.2'
-            # Up to date first: its Rust needs newer libraries than it comes with.
-            packages: sh -c 'pkg upgrade -y && pkg install -y rust curl'
-          - name: illumos (OmniOS)
-            os: omnios
-            version: r151056
-            packages: pkg install rust gcc14
+            # Its packages want each other's newest versions.
+            prepare: pkg upgrade -y
+          - { name: illumos (OmniOS), os: omnios, version: r151056 }
     defaults:
       run:
         # In the machine, where everything stays between steps.
@@ -294,35 +282,34 @@ jobs:
           cpu_count: 4
           shell: sh
 
-      - name: Install Rust
-        # The first one takes the checkout in with it.
+      # From outside the checkout, so that it goes the way it does for
+      # everyone: it looks for a release, and builds from source without one.
+      # The first step in the machine takes the checkout in with it.
+      - name: Run install.sh, the program, and take it away again
         shell: cpa.sh {0} --sync-files runner-to-vm
         run: |
           uname -a
           if [ "$(id -u)" -ne 0 ]; then sudo=sudo; else sudo=; fi
-          $sudo ${{ matrix.packages }}
-          cargo --version
-
-      # A BSD gives a program less memory than it may ask for, and NetBSD's
-      # quarter of a gigabyte is not enough to compile in.
-      - name: Test
-        run: |
-          ulimit -d "$(ulimit -H -d)" || true
-          SMALLM_TEST_MODELS="$PWD/models" SMALLM_TEST_REQUIRE=stories260K \
-            cargo test --locked --workspace
-
-      # From the checkout, which it builds: what the README's line comes to
-      # where no release has a program for the machine.
-      - name: Run install.sh, the program, and take it away again
-        run: |
-          sh -n install.sh
+          prepare="${{ matrix.prepare }}"
+          [ -z "$prepare" ] || $sudo $prepare || true
+          here=$PWD
           export SMALLM_PREFIX="$HOME/smallm-test/bin"
-          sh install.sh < /dev/null
+          sh -n install.sh
+          (cd "$HOME" && SMALLM_YES=1 sh "$here/install.sh" < /dev/null)
           "$SMALLM_PREFIX/smallm" version
           "$SMALLM_PREFIX/smallm" run models/stories260K.gguf "Once upon a time" -n 24 --temp 0
           "$SMALLM_PREFIX/smallm" bench models/stories260K.gguf -p 64 -n 32 -r 1
           "$SMALLM_PREFIX/smallm" uninstall --yes
           test ! -e "$SMALLM_PREFIX/smallm"
+
+      # A BSD gives a program less memory than it may ask for, and NetBSD's
+      # quarter of a gigabyte is not enough to compile in.
+      - name: Test
+        run: |
+          cargo --version
+          ulimit -d "$(ulimit -H -d)" || true
+          SMALLM_TEST_MODELS="$PWD/models" SMALLM_TEST_REQUIRE=stories260K \
+            cargo test --locked --workspace
 
   installers:
     name: parse the installers on ${{ matrix.os }}
