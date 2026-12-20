@@ -1105,6 +1105,7 @@ fn voxcpm2_steps_match_the_reference() {
         .frame(&projector, &mut generation, &state, None, &Flow::default())
         .expect("a patch");
     let took = start.elapsed();
+    for _ in 0..3 { let t = std::time::Instant::now(); let mut g = synth.start(seed); synth.frame(&projector, &mut g, &state, None, &Flow::default()).unwrap(); println!("TIME {:?}", t.elapsed()); }
     let reference = floats(reference);
     let (next, patch) = reference.split_at(synth.text_width());
     for (what, ours, theirs) in [

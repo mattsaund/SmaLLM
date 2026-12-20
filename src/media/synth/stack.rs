@@ -209,7 +209,7 @@ impl Stack {
         let kernels = projector.kernels();
         for (index, block) in self.blocks.iter().enumerate() {
             norm_rows(x, &block.attn_norm, eps, &mut h);
-            vit::multiply(
+            few(
                 projector,
                 &h,
                 d,
@@ -245,12 +245,12 @@ impl Stack {
                     );
                 }
             }
-            vit::multiply(projector, &attended, inner, &mut [(&block.out, &mut h)]);
+            few(projector, &attended, inner, &mut [(&block.out, &mut h)]);
             vit::add(x, &h);
             norm_rows(x, &block.ffn_norm, eps, &mut h);
             let n_ff = block.gate.rows;
             let (mut gate, mut up) = (vec![0.0f32; n * n_ff], vec![0.0f32; n * n_ff]);
-            vit::multiply(
+            few(
                 projector,
                 &h,
                 d,
@@ -259,7 +259,7 @@ impl Stack {
             for (gate, up) in gate.chunks_mut(n_ff).zip(up.chunks(n_ff)) {
                 kernels.silu_mul(gate, up);
             }
-            vit::multiply(projector, &gate, n_ff, &mut [(&block.down, &mut h)]);
+            few(projector, &gate, n_ff, &mut [(&block.down, &mut h)]);
             vit::add(x, &h);
         }
         if let Attention::Causal(cache) = attention {
@@ -387,5 +387,13 @@ fn rotate(rows: &mut [f32], rope: &[f32], head_dim: usize) {
                 *b = x0 * angle[1] + x1 * angle[0];
             }
         }
+    }
+}
+
+fn few(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
+    if x.len() / cols <= 64 {
+        projector.multiply(x, cols, targets)
+    } else {
+        vit::multiply(projector, x, cols, targets)
     }
 }
