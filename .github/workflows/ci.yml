@@ -306,6 +306,8 @@ jobs:
       # quarter of a gigabyte is not enough to compile in.
       - name: Test
         run: |
+          # OmniOS keeps its packages' programs off the path.
+          export PATH="$PATH:/opt/ooce/bin"
           cargo --version
           ulimit -d "$(ulimit -H -d)" || true
           SMALLM_TEST_MODELS="$PWD/models" SMALLM_TEST_REQUIRE=stories260K \

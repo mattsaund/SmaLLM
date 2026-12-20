@@ -45,6 +45,19 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 SYSTEM="$(uname -s)"
 
+# Adds the folders that packages put their programs in, where they are not on
+# the path: OmniOS's, SmartOS's, pkgsrc's and the BSDs'. Run again after a
+# package was installed, which may be the first one in its folder.
+find_packages() {
+    for dir in /opt/ooce/bin /opt/local/bin /usr/pkg/bin /usr/local/bin; do
+        case ":$PATH:" in
+            *":$dir:"*) ;;
+            *) [ ! -d "$dir" ] || PATH="$PATH:$dir" ;;
+        esac
+    done
+}
+find_packages
+
 # What there is to download with: curl, the program the BSD came with, or
 # wget. `fetch` and `ftp` are other programs altogether anywhere else.
 case "$SYSTEM" in
@@ -313,7 +326,8 @@ pkg_install() {
         pkgin) as_root pkgin -y install "$package" ;;
         pkg) if [ "$SYSTEM" = SunOS ]; then as_root pkg install "$package"; else as_root pkg install -y "$package"; fi ;;
         *) return 1 ;;
-    esac
+    esac || return 1
+    find_packages
 }
 
 # need_curl: `smallm pull` downloads models with curl.
