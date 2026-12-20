@@ -24,10 +24,16 @@
 //! than 0.69. The wave is made 3 dB quieter, and samples above -1 dBFS
 //! bend smoothly toward full scale, as ZONOS3's servers put it out.
 //!
+//! The text goes through the model's "tts" template first, as llama-tts
+//! renders it, which writes numbers, money, times and dates as words in
+//! the language it is told (English when it is told none) of English,
+//! French, German, Spanish, Italian, Portuguese, Japanese and Chinese.
+//! ZONOS3's own code normalizes text with NeMo, which also covers units,
+//! abbreviations and Korean: give those as words.
+//!
 //! This is llama.cpp's loop (`zonos3_gen_audio_pipeline` in
 //! `tools/mtmd/mtmd-helper-gen.cpp`), which draws from a `std::mt19937`
-//! seeded by the request, and ZONOS3's own (Zyphra/ZONOS3-Mini). The text
-//! is read as it is given: ZONOS3's code writes numbers as words first.
+//! seeded by the request, and ZONOS3's own (Zyphra/ZONOS3-Mini).
 
 use std::time::Instant;
 
@@ -39,6 +45,7 @@ use crate::media::synth::zonos3::{self as synth, Draw, PREFILL, Rows, SAMPLES_PE
 use crate::media::{Kind, Projector};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
+use crate::speech::TtsTemplate;
 
 /// The most frames of one speech, as ZONOS3's servers allow: 133 seconds.
 const MOST_FRAMES: usize = 2000;
@@ -66,6 +73,10 @@ pub(super) struct Zonos3 {
     synth: synth::Zonos3,
     conditions: [u32; 3],
     speaker: Speaker,
+    /// The language model's "tts" template, where its file has one.
+    template: Option<TtsTemplate>,
+    /// The language the template reads the text in: empty for English.
+    language: String,
 }
 
 impl Zonos3 {
@@ -95,11 +106,24 @@ impl Zonos3 {
             Some(name) => Speaker::Voice(name.to_string()),
             None => Speaker::Anyone,
         };
+        let text_of = |token: Option<u32>| {
+            let text = token.map(|token| tokenizer.token_text(token));
+            String::from_utf8_lossy(text.unwrap_or_default()).into_owned()
+        };
+        let (bos, eos) = (text_of(tokenizer.bos()), text_of(tokenizer.eos()));
         Ok(Zonos3 {
             synth,
             conditions,
             speaker,
+            template: TtsTemplate::of(model.gguf(), &bos, &eos)?,
+            language: String::new(),
         })
+    }
+
+    /// Reads the text in `language` from now on, a code such as `en`, `fr`
+    /// or `pt_br` (the region does not matter), as the template takes it.
+    pub(super) fn set_language(&mut self, language: &str) {
+        self.language = language.to_string();
     }
 
     /// How ZONOS3's own code draws the codes, as its registry of settings
@@ -188,15 +212,27 @@ impl Zonos3 {
         }
     }
 
-    /// The tokens of the prompt: the conditions, and the text between the
-    /// start and end tokens.
+    /// The tokens of the prompt: the conditions, and between the start and
+    /// end tokens what the "tts" template writes of the text, as llama.cpp
+    /// reads it, its control tokens read as text.
     fn prompt(&self, model: &Model, text: &str) -> Result<Vec<u32>> {
         let text = text.trim();
         if text.is_empty() {
             return Err(Error::invalid("there is nothing to say"));
         }
+        let voice = match &self.speaker {
+            Speaker::Voice(name) => name.as_str(),
+            Speaker::Anyone | Speaker::Row(_) => "",
+        };
+        let written = match &self.template {
+            Some(template) => {
+                let rendered = template.render(text, &self.language, voice, None)?;
+                rendered.as_str().to_string()
+            }
+            None => text.to_string(),
+        };
         let mut prompt = self.conditions.to_vec();
-        prompt.extend(model.tokenizer().encode(text, true, false));
+        prompt.extend(model.tokenizer().encode(&written, true, false));
         Ok(prompt)
     }
 

@@ -102,6 +102,21 @@ impl Voice {
         }
     }
 
+    /// Reads the text in `language` from now on, a code such as `en`, `fr`
+    /// or `pt_br`, for a model whose template writes numbers and the like as
+    /// words of a language (ZONOS3).
+    pub fn set_language(&mut self, language: &str) -> Result<()> {
+        match &mut self.family {
+            Family::Soprano(_) | Family::Lfm3(_) => Err(Error::invalid(
+                "this model's speech is not told a language here",
+            )),
+            Family::Zonos3(zonos3) => {
+                zonos3.set_language(language);
+                Ok(())
+            }
+        }
+    }
+
     /// Speaks from now on with the voice of `samples`, a clip of one channel
     /// at `rate` samples a second, for a model whose mmproj file has an
     /// encoder of speakers (ZONOS3). It reads the clip's first minute.

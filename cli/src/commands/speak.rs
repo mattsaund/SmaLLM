@@ -27,7 +27,7 @@ use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 11] = [
+const SPECS: [Spec; 12] = [
     value(
         "output",
         Some('o'),
@@ -48,6 +48,12 @@ const SPECS: [Spec; 11] = [
         "The voice of a model that has several in its mmproj file, by name, such as \
          ZONOS3's Imogen_en-British_F_1, or a sound file whose voice to clone, its first \
          minute (default: its first)",
+    ),
+    value(
+        "lang",
+        None,
+        "The language of the text, in which a model's template writes numbers as words: \
+         en, fr, de, es, it, pt, ja or zh for ZONOS3 (default: English)",
     ),
     value(
         "max-tokens",
@@ -108,8 +114,9 @@ pub fn help() -> String {
          written: give it numbers as words. LFM3-Omni speaks through its\n\
          mmproj file too, in English with a female voice. Of the options of\n\
          choosing, it takes --temp and --seed. ZONOS3 speaks 43 languages\n\
-         through its mmproj file, as they are written, in one of its voices\n\
-         or a voice it clones, which --voice chooses.\n\n\
+         through its mmproj file, in one of its voices or a voice it clones,\n\
+         which --voice chooses. Its template writes numbers as words in the\n\
+         language --lang names, of eight.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -137,10 +144,10 @@ impl Talker {
             let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
                 .map_err(|error| error.to_string())?;
             let vocoder = Box::new(vocoder);
-            if args.has("voice") {
+            if args.has("voice") || args.has("lang") {
                 return Err(
-                    "--voice is for models with voices in their mmproj file, and \
-                            OuteTTS speaks as its --speaker"
+                    "--voice and --lang are for models that speak through their mmproj file, \
+                     and OuteTTS speaks English as its --speaker"
                         .to_string(),
                 );
             }
@@ -171,6 +178,11 @@ impl Talker {
                 false => voice.set_voice(name),
             };
             chosen.map_err(|error| error.to_string())?;
+        }
+        if let Some(language) = args.get("lang") {
+            voice
+                .set_language(language)
+                .map_err(|error| error.to_string())?;
         }
         Ok(Talker::Voice(Box::new(voice)))
     }

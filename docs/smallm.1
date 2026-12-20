@@ -618,7 +618,7 @@ A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, o
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers. Soprano speaks through the synthesizer of its mmproj file, and reads English as it is written: give it numbers as words. LFM3\-Omni speaks through its mmproj file too, in English with a female voice. Of the options of choosing, it takes \-\-temp and \-\-seed. ZONOS3 speaks 43 languages through its mmproj file, as they are written, in one of its voices or a voice it clones, which \-\-voice chooses.
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write codes of sound, and a vocoder, WavTokenizer, makes a wave of them. OuteTTS reads English: letters and numbers. Soprano speaks through the synthesizer of its mmproj file, and reads English as it is written: give it numbers as words. LFM3\-Omni speaks through its mmproj file too, in English with a female voice. Of the options of choosing, it takes \-\-temp and \-\-seed. ZONOS3 speaks 43 languages through its mmproj file, in one of its voices or a voice it clones, which \-\-voice chooses. Its template writes numbers as words in the language \-\-lang names, of eight.
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -634,6 +634,9 @@ How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-\-voice\fR \fIvalue\fR
 The voice of a model that has several in its mmproj file, by name, such as ZONOS3's Imogen_en\-British_F_1, or a sound file whose voice to clone, its first minute (default: its first)
+.TP
+\fB\-\-lang\fR \fIvalue\fR
+The language of the text, in which a model's template writes numbers as words: en, fr, de, es, it, pt, ja or zh for ZONOS3 (default: English)
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, about 75 for every second of OuteTTS's speech (default: 4096, or the model's own)
