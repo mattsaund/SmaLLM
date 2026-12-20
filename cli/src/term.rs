@@ -126,7 +126,8 @@ mod sys {
     use std::ffi::c_int;
 
     const SIGINT: c_int = 2;
-    const SIGPIPE: c_int = 13;
+    /// Haiku numbers its signals its own way.
+    const SIGPIPE: c_int = if cfg!(target_os = "haiku") { 7 } else { 13 };
 
     unsafe extern "C" {
         fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
@@ -178,12 +179,22 @@ mod sys {
         height_pixels: u16,
     }
 
-    /// The request that reads a `WindowSize`. Linux numbers it differently
-    /// from the BSDs and macOS.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const GET_WINDOW_SIZE: std::ffi::c_ulong = 0x5413;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const GET_WINDOW_SIZE: std::ffi::c_ulong = 0x4008_7468;
+    /// The request that reads a `WindowSize`. The BSDs and macOS number it
+    /// one way, and so does Linux on the processors whose other Unix it
+    /// followed. Linux on every other processor, Solaris with illumos, and
+    /// Haiku each have a number of their own.
+    const GET_WINDOW_SIZE: std::ffi::c_ulong = if cfg!(target_os = "haiku") {
+        0x800c
+    } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
+        0x5468
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "powerpc64", target_arch = "powerpc"))
+    )) {
+        0x5413
+    } else {
+        0x4008_7468
+    };
 
     unsafe extern "C" {
         fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;

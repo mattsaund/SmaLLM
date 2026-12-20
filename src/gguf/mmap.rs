@@ -333,7 +333,9 @@ mod sys {
 
     pub const PROT_READ: c_int = 1;
     pub const MAP_PRIVATE: c_int = 2;
-    pub const MAP_FIXED: c_int = 0x10;
+    /// Haiku has two numbers of its own here. Every other Unix agrees.
+    pub const MAP_FIXED: c_int = if cfg!(target_os = "haiku") { 4 } else { 0x10 };
+    pub const MADV_DONTNEED: c_int = if cfg!(target_os = "haiku") { 5 } else { 4 };
 
     /// `off_t`. It is 32 bits wide only on 32-bit systems whose C library
     /// predates large file support by default.
@@ -361,8 +363,6 @@ mod sys {
         pub fn mlock(addr: *const c_void, len: usize) -> c_int;
         pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     }
-
-    pub const MADV_DONTNEED: c_int = 4;
 }
 
 /// The few Win32 calls a mapping needs, declared here to avoid a dependency.
