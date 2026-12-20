@@ -327,10 +327,6 @@ impl Encoder {
         let key = |suffix: &str| format!("{arch}.{suffix}");
         let (d, n_head, inner) = (sizes.d, sizes.n_head, sizes.inner());
         let voca = arch == "tiny-voca";
-        let norms = match voca {
-            true => ["attn_norm", "ffn_norm"],
-            false => ["attn_output_norm", "layer_output_norm"],
-        };
         if file.get_bool(&key("attention.causal")) == Some(true) {
             return Err(Error::unsupported("encoder models with causal attention"));
         }
@@ -359,20 +355,6 @@ impl Encoder {
         let mut layers = Vec::with_capacity(blocks);
         for index in 0..blocks {
             let name = |part: &str| format!("blk.{index}.{part}");
-            let (q, k, v) = if file.tensor(&name("attn_qkv.weight")).is_some() {
-                let fused = whole(file, &name("attn_qkv"), 3 * inner, d)?;
-                (
-                    fused.part(0, inner),
-                    fused.part(inner, inner),
-                    fused.part(2 * inner, inner),
-                )
-            } else {
-                (
-                    whole(file, &name("attn_q"), inner, d)?,
-                    whole(file, &name("attn_k"), inner, d)?,
-                    whole(file, &name("attn_v"), inner, d)?,
-                )
-            };
             let network = match &routing {
                 Some(routing) if has_experts(index) => {
                     let experts = experts(file, index, d, routing.count, true)?;
@@ -383,26 +365,7 @@ impl Encoder {
                 }
                 _ => Network::Dense(Box::new(bert_network(file, &name("ffn"), d, sizes.n_ff)?)),
             };
-            layers.push(EncoderLayer {
-                q,
-                k,
-                v,
-                q_norm: optional_norm(file, &name("attn_q_norm"), inner)?,
-                k_norm: optional_norm(file, &name("attn_k_norm"), inner)?,
-                out: whole(file, &name("attn_output"), d, inner)?,
-                attn_norm: norm(file, &name(norms[0]), d)?,
-                ffn_norm: norm(file, &name(norms[1]), d)?,
-                attn_norm_2: optional_norm(file, &name("attn_norm_2"), d)?,
-                distances: None,
-                conv: match voca {
-                    true => Some((
-                        taps_first(file, &name("ssm_conv1d.weight"), 7, d)?,
-                        vector(file, &name("ssm_conv1d.bias"), d)?,
-                    )),
-                    false => None,
-                },
-                network,
-            });
+            layers.push(bert_layer(file, &name, voca, d, inner, network)?);
         }
 
         let places = match arch {
@@ -588,6 +551,57 @@ fn rotation(file: &Gguf, arch: &str, head_dim: usize) -> Result<Places> {
             "tiny-voca" => Rope::Pairs,
             _ => Rope::Halves,
         },
+    })
+}
+
+/// Binds a block of BERT or a relative of it, whose tensors `name` names, and
+/// that has `network` after its attention. Tiny Voca's blocks normalize
+/// before their halves and convolve what their networks read.
+fn bert_layer(
+    file: &Gguf,
+    name: &dyn Fn(&str) -> String,
+    voca: bool,
+    d: usize,
+    inner: usize,
+    network: Network,
+) -> Result<EncoderLayer> {
+    let norms = match voca {
+        true => ["attn_norm", "ffn_norm"],
+        false => ["attn_output_norm", "layer_output_norm"],
+    };
+    let (q, k, v) = if file.tensor(&name("attn_qkv.weight")).is_some() {
+        let fused = whole(file, &name("attn_qkv"), 3 * inner, d)?;
+        (
+            fused.part(0, inner),
+            fused.part(inner, inner),
+            fused.part(2 * inner, inner),
+        )
+    } else {
+        (
+            whole(file, &name("attn_q"), inner, d)?,
+            whole(file, &name("attn_k"), inner, d)?,
+            whole(file, &name("attn_v"), inner, d)?,
+        )
+    };
+    Ok(EncoderLayer {
+        q,
+        k,
+        v,
+        q_norm: optional_norm(file, &name("attn_q_norm"), inner)?,
+        k_norm: optional_norm(file, &name("attn_k_norm"), inner)?,
+        out: whole(file, &name("attn_output"), d, inner)?,
+        attn_norm: norm(file, &name(norms[0]), d)?,
+        ffn_norm: norm(file, &name(norms[1]), d)?,
+        attn_norm_2: optional_norm(file, &name("attn_norm_2"), d)?,
+        distances: None,
+        conv: match voca {
+            true => Some((
+                taps_first(file, &name("ssm_conv1d.weight"), 7, d)?,
+                vector(file, &name("ssm_conv1d.bias"), d)?,
+            )),
+            false => None,
+        },
+        network,
     })
 }
 
