@@ -14,22 +14,79 @@
 //! that run a language model and its synthesizer together are in
 //! [`speech`](crate::speech), since they sample tokens.
 //!
-//! | File         | Role                                                   |
-//! |--------------|--------------------------------------------------------|
-//! | `random.rs`  | llama.cpp's noise: `std::mt19937` and its distributions. |
-//! | `soprano.rs` | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | File            | Role                                                          |
+//! |-----------------|---------------------------------------------------------------|
+//! | `random.rs`     | llama.cpp's noise: `std::mt19937` and its distributions.      |
+//! | `stack.rs`      | The blocks of the small transformers inside synthesizers.     |
+//! | `predictor.rs`  | The small transformer that picks the rest of a frame's codes. |
+//! | `conv.rs`       | Convolutions over time, and transposed ones, in one pass.     |
+//! | `waveconv.rs`   | Those that carry a signal on in pieces, and SnakeBeta.        |
+//! | `soprano.rs`    | Soprano's Vocos: hidden states to spectra, and a wave.        |
 //! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
-//! | `lfm3codec.rs` | LFM3's liquid codec: speech codes to 24 kHz sound.     |
+//! | `lfm3codec.rs`  | LFM3's liquid codec: speech codes to 24 kHz sound.            |
+//! | `mimi.rs`       | Kyutai's Mimi codec, both ways, as a stream.                  |
+//! | `pocket.rs`     | Pocket TTS's flow and Mimi, and its encoder of voices.        |
+//! | `moshi.rs`      | Moshi's ear and voice: Mimi's codes, the depformer.           |
+//! | `dac.rs`        | The decoder of codes that Qwen3-TTS and Fish S2 share.        |
+//! | `qwen3tts.rs`   | Qwen3-TTS: its code predictor and decoder.                    |
+//! | `ecapa.rs`      | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.               |
+//! | `fish.rs`       | Fish Audio S2 Pro: its fast AR and the Fish DAC.              |
+//! | `zonos3.rs`     | ZONOS3's heads of codes, its voices, and its codec.           |
+//! | `zac.rs`        | ZONOS3's codec decoder: codes to spectra.                     |
+//! | `zacwave.rs`    | ZONOS3's two spectra to one wave at 44.1 kHz.                 |
+//! | `mect.rs`       | ZONOS3's speaker encoder, MECT-B2: a clip to a row.           |
+//! | `voxcpm2.rs`    | VoxCPM2's latents of a hidden state, and their sound.         |
+//! | `audiovae.rs`   | VoxCPM2's AudioVAE: latents to sound, and sound to latents.   |
+//! | `kokoro.rs`     | Kokoro's StyleTTS 2: durations, pitch, iSTFTNet.              |
+//! | `chatterbox.rs` | Chatterbox's S3Gen: speech tokens to mel frames, and a wave.  |
+//! | `cfm.rs`        | Its flow: noise to mel frames, by flow matching.              |
+//! | `hift.rs`       | Its vocoder, HiFT: mel frames to a wave.                      |
 
+mod audiovae;
+mod cfm;
+mod chatterbox;
+mod conv;
+mod dac;
+mod ecapa;
+mod fish;
+mod hift;
+pub mod kokoro;
 mod lfm3codec;
 mod lfm3speech;
+mod mect;
+mod mimi;
+mod moshi;
+mod pocket;
+mod predictor;
+mod qwen3tts;
 mod random;
 mod soprano;
+mod stack;
+pub mod voxcpm2;
+mod waveconv;
+mod zac;
+mod zacwave;
+pub mod zonos3;
 
+pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
+pub use dac::{Dac, DacFamily, DacState};
+pub use ecapa::Ecapa;
+pub use fish::FishS2;
+pub use kokoro::Kokoro;
 pub use lfm3codec::{Codec, CodecStream};
 pub use lfm3speech::{DepthDecoder, Frame, Sampling};
+pub use mect::Mect;
+pub(crate) use mimi::SAMPLE_RATE as MIMI_RATE;
+pub use moshi::{Moshi, MoshiEar, MoshiEarState, MoshiFrame, MoshiState};
+pub(crate) use pocket::PocketVoice;
+pub use pocket::{PocketState, PocketStep, PocketTts};
+pub(crate) use predictor::sample;
+pub use predictor::{CodeFrame, CodeSampling, Nucleus};
+pub use qwen3tts::Qwen3Tts;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
+pub use voxcpm2::VoxCpm2;
+pub use zonos3::Zonos3;
 
 use super::Projector;
 use crate::error::{Error, Result};
@@ -77,6 +134,29 @@ pub enum Synth {
         depth: Box<DepthDecoder>,
         codec: Box<Codec>,
     },
+    /// Pocket TTS's flow, which makes a latent of each hidden state, and
+    /// Mimi's decoder, which makes a wave of latents.
+    PocketTts(Box<PocketTts>),
+    /// Moshi's depformer, which makes the codes of a frame of a hidden
+    /// state, and Mimi's decoder, which makes a wave of codes.
+    Moshi(Box<Moshi>),
+    /// ZONOS3's heads, which read codes off hidden states, and its codec,
+    /// which makes a wave of codes.
+    Zonos3(Box<Zonos3>),
+    /// Qwen3-TTS's code predictor, which makes the rest of a frame of codes,
+    /// and its decoder of codes.
+    Qwen3Tts(Box<Qwen3Tts>),
+    /// Fish S2 Pro's fast AR, which makes the rest of a frame of codes, and
+    /// the Fish DAC.
+    FishS2(Box<FishS2>),
+    /// VoxCPM2's, which makes latents of hidden states by flow matching,
+    /// and a wave of the latents.
+    VoxCpm2(Box<VoxCpm2>),
+    /// Kokoro's StyleTTS 2, which makes a wave of an ALBERT's states.
+    Kokoro(Box<Kokoro>),
+    /// Chatterbox's S3Gen, which makes a wave of speech tokens in the voice
+    /// of a reference.
+    Chatterbox(Box<Chatterbox>),
 }
 
 impl Synth {
@@ -105,6 +185,14 @@ impl Synth {
                     codec: Box::new(codec),
                 })
             }
+            "pockettts_gen" => Ok(Synth::PocketTts(Box::new(PocketTts::bind(projector)?))),
+            "moshi_gen" => Ok(Synth::Moshi(Box::new(Moshi::bind(projector)?))),
+            "zonos3_gen" => Ok(Synth::Zonos3(Box::new(Zonos3::bind(projector)?))),
+            "qwen3tts_gen" => Ok(Synth::Qwen3Tts(Box::new(Qwen3Tts::bind(projector)?))),
+            "fish_s2_gen" => Ok(Synth::FishS2(Box::new(FishS2::bind(projector)?))),
+            "voxcpm2_gen" => Ok(Synth::VoxCpm2(Box::new(VoxCpm2::bind(projector)?))),
+            "kokoro" => Ok(Synth::Kokoro(Box::new(Kokoro::bind(projector)?))),
+            "chatterbox" => Ok(Synth::Chatterbox(Box::new(Chatterbox::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
             ))),
@@ -119,6 +207,14 @@ impl Synth {
         match self {
             Synth::Soprano(_) => "soprano",
             Synth::Lfm3 { .. } => "lfm3a_gen",
+            Synth::PocketTts(_) => "pockettts_gen",
+            Synth::Moshi(_) => "moshi_gen",
+            Synth::Zonos3(_) => "zonos3_gen",
+            Synth::Qwen3Tts(_) => "qwen3tts_gen",
+            Synth::FishS2(_) => "fish_s2_gen",
+            Synth::VoxCpm2(_) => "voxcpm2_gen",
+            Synth::Kokoro(_) => "kokoro",
+            Synth::Chatterbox(_) => "chatterbox",
         }
     }
 
@@ -150,7 +246,7 @@ mod tests {
 
     #[test]
     fn kinds_this_engine_does_not_run_are_unsupported() {
-        for (kind, known) in [("zonos3_gen", true), ("made_up_gen", false)] {
+        for (kind, known) in [("tiny_voca", true), ("made_up_gen", false)] {
             let error = Synth::bind(&synth_of(kind)).err().expect("not bound");
             assert!(matches!(error, Error::Unsupported(_)), "{kind}: {error}");
             let message = error.to_string();

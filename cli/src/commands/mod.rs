@@ -469,12 +469,17 @@ pub fn load_model(name: &str, args: &Args) -> Result<Loaded, String> {
 /// Refuses the text side of a speech model, where a model is to answer in
 /// words.
 pub fn refuse_speech(model: &Model) -> Result<(), String> {
-    match model.is_speech() {
-        false => Ok(()),
-        true => Err(format!(
-            "this is the text side of a speech model ({}). Its audio side is in a file of its \
-             own, which SmaLLM does not run",
-            model.config().arch
+    let arch = model.config().arch.as_str();
+    match (model.is_speech(), arch) {
+        (false, _) => Ok(()),
+        (true, "moshi") => Err(
+            "this is the text side of Moshi, which listens as it speaks: the library runs it \
+             (speech::Listener), and no command does yet"
+                .to_string(),
+        ),
+        (true, _) => Err(format!(
+            "this is the text side of a speech model ({arch}). `smallm speak` runs it with the \
+             synthesizer of its mmproj file"
         )),
     }
 }

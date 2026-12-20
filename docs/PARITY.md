@@ -5,7 +5,7 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.8.1 (2026-12-15), against llama.cpp b12870 and Ollama
+State as of SmaLLM 0.8.2 (2026-12-20), against llama.cpp b12870 and Ollama
 0.40.18. The tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
 machine, but for the rows of files that were not kept (Llama 3.2 1B in the
 low-bit formats, and LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's
@@ -288,11 +288,11 @@ seconds (llama.cpp 1.3 and 2.3).
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. The 183rd is `clip`, llama.cpp's encoder files, 99 kinds: every encoder of images and sounds is in, 78 kinds, and of the 21 that make speech, Soprano's and LFM3's. Speech models other than OuteTTS, Soprano and LFM3-Omni run without their audio side | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
-| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, and 19 of the 21 speech kinds of `clip` files: the synthesizers of Qwen3-TTS, Fish S2, Drama 3, VoxCPM 2, ZONOS 3, Pocket TTS, Moshi, YuE 2, MiniMax Music 3, Chatterbox, Kokoro and tiny-voca, the speaker encoders of six of them, and Moshi's input | Has them, but GPT-J | Has some |
+| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. The 183rd is `clip`, llama.cpp's encoder files, 99 kinds: every encoder of images and sounds is in, 78 kinds, and 15 of the 21 that speech models need. Drama 3, tiny-voca, YuE 2 and MiniMax Music 3 run without their audio side | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
+| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models, and 6 of the 21 speech kinds of `clip` files: the synthesizers of Drama 3, tiny-voca, YuE 2 and MiniMax Music 3, and the speaker encoders of Fish S2 and Chatterbox | Has them, but GPT-J | Has some |
 | Image input | Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL, Phi-4-reasoning-vision, Inkling 2, Muse Glimmer and Muse Spark, DeepSeek-V4 and V4.1, GLM-4V and GLM-5.3-Flash, MiniCPM-V 2.5 to 4.7, MiniCPM-OCR 1.0, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral (with Mistral Small 3.1 and Ministral 3), LightOnOCR and LLaVA's graph (LLaVA 1.5 and 1.6, Yi-VL, MobileVLM and MobileVLM V2, moondream2, Granite Vision, GLM-Edge), Granite Vision 4.1, Nemotron, Kimi-VL, Kimi K2.5 and K3.1, PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2, HunyuanOCR, Hy4, Step3-VL, dots3-note, MiniMax-M3, Reka Edge, SenseNova U1, Command A, MiMo-V2.5, Nemotron Omni, CogVLM and CogVLM2 (whose files need the converter fix in tools/reference/standard.patch), Mage-VL, Janus Pro, PNG and JPEG, on the CPU. LLaVA 1.5's and Yi-VL's older files, which llama.cpp no longer loads, are read too. CLIP's class row and depth (LLaVA, Yi-VL, MobileVLM), MiniCPM-V's and MiniCPM-OCR's slices, Llama 4's pixel shuffle and tile separators, and DeepSeek-OCR's positions, GELU and padding follow the models and their processors, where llama.cpp departs from them. DeepSeek-OCR's rows match its own code in double precision to 1.000000, llama.cpp's 0.989, and come 1.3 times as fast. DeepSeek-OCR 2's match it to 1.000000 too, llama.cpp's 0.998, and come 1.06 to 1.09 times as fast. HunyuanOCR's match Tencent's code to 1.000000, llama.cpp's 0.996, and come 1.2 times as fast. Encoders keep their rows as floats against quantized weights, where llama.cpp rounds them to 8 bits: that way 31 of 51 encoders tried in Q8_0 leave a row of a photo or a sound under 0.95 of the float row. Encoding an image: 1.3 to 1.7 times as fast as llama.cpp's CPU build computing in floats from the same weights (SmolVLM 1.5, Qwen2.5-VL 1.7, Qwen3-VL 1.3). Against its 8-bit rows SmaLLM takes the same time with SmolVLM's encoder, 12 percent less with Qwen2.5-VL's and 28 percent more with Qwen3-VL's. With Gemma 3's in 16-bit floats it is 1.15 times as fast | Those, and MiniCPM-V and others, on GPUs too | For some models |
 | Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio, MERaLiON and Music Flamingo. Qwen3-ASR, Gemma 4 (a Conformer), LFM2.5-Audio, D1-Omni, Granite Speech and Nemotron (NVIDIA's FastConformer and Parakeet), LFM3, Muse Spark, Gemma 3n (which llama.cpp has no graph for), VibeVoice-ASR, dots3-note, MiMo-V2.5, Nemotron Transcribe and Voxtral Realtime (which transcribes as it hears) through their own. Encoding a sound: 1.4 times as fast as llama.cpp's CPU build with Ultravox's encoder in 16-bit floats, and with Voxtral's in Q8_0 1.4 times as fast as llama.cpp computing in floats, 15 percent slower than its 8-bit rows | Those, and the encoders of Gemma 3n, Granite Speech, LFM and others | For some models |
-| Text to speech | OuteTTS 0.2 and 0.3, through the WavTokenizer vocoder, and Soprano and LFM3-Omni through their mmproj files. LFM3-Omni says a paragraph twice as fast as llama.cpp on the same four cores | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
+| Text to speech | Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, LFM3-Omni and Soprano through their mmproj files, four of them in a voice cloned from a recording, and OuteTTS 0.2 and 0.3 through the WavTokenizer vocoder. Moshi's Hibiki, which listens as it speaks, through the library. Six of the eight measured are 1.2 to 2.2 times as fast as llama.cpp, ZONOS3 and VoxCPM2 take about 12 percent longer ([BENCHMARKS.md](BENCHMARKS.md#speed)) | Qwen3-TTS, Kokoro, Chatterbox and ten more, through libmtmd. OuteTTS until August 2026 | For some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
 | Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2 | Same | Same |
@@ -354,7 +354,7 @@ mixtures.
 
 **At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
 1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on
-one, and on 13 of 13 on ARM). Architectures (182 of 183 names, and of the 183rd every encoder of images and sounds but Moshi's), every common
+one, and on 13 of 13 on ARM). Architectures (182 of 183 names, and of the 183rd every encoder of images and sounds), every common
 weight format, tokenizers, chat templates, tools, grammars and JSON schemas,
 samplers, speculative decoding, LoRA and control vectors, the OpenAI, Anthropic
 and Ollama APIs, requests at the same time, several models in one server,
@@ -362,9 +362,9 @@ embeddings and reranking, reasoning output, and full-context handling.
 
 **Behind, ordered by how much each blocks users:**
 
-1. Speech through 2 of llama.cpp's 14 synthesizers (Soprano's and
-   LFM3-Omni's, beside OuteTTS), and encoders of images and sounds on the CPU
-   alone.
+1. Encoders of images and sounds, and synthesizers, on the CPU alone, and 4 of
+   llama.cpp's 14 synthesizers: Drama 3's, tiny-voca's, YuE 2's and MiniMax
+   Music 3's. No voice cloning with Fish S2 Pro and Chatterbox.
 2. Models that run on the CPU, also where there is a GPU: RWKV, sparse
    attention and encoders, and on Apple's GPUs Gemma 3n and 4, latent
    attention and media. Low-bit formats other than MXFP4 take more of a GPU's
@@ -385,9 +385,9 @@ embeddings and reranking, reasoning output, and full-context handling.
 8. The first answer after a start on a GPU with Gemma 2 2B (3.5 seconds
    against CUDA's 3.0). Llama 3.2 1B's is level, at 1.7.
 
-The other 12 synthesizers with their speaker encoders and Moshi's input, encoders
-on GPUs, NPUs, splitting models across machines, and the models that do not run
-on GPUs yet are next ([TODO.md](TODO.md)).
+The last 4 synthesizers and 2 speaker encoders, encoders on GPUs, NPUs, splitting
+models across machines, and the models that do not run on GPUs yet are next
+([TODO.md](TODO.md)).
 
 ## Keeping this page current
 
