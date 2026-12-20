@@ -10,11 +10,11 @@ dependencies, no required configuration.
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-4.01 MB Linux (x86_64), 3.07 MB Linux (arm64)\
-4.39 MB and 3.44 MB for the same with GPUs\
-3.07 MB Linux (armv7), 2.49 MB Linux (riscv64)\
-4.15 MB macOS (Intel), 3.40 MB macOS (Apple silicon)\
-4.63 MB Windows (x86_64), 3.63 MB Windows (arm64)
+4.64 MB Linux (x86_64), 3.51 MB Linux (arm64)\
+5.02 MB and 3.88 MB for the same with GPUs\
+3.53 MB Linux (armv7), 2.88 MB Linux (riscv64)\
+4.77 MB macOS (Intel), 3.83 MB macOS (Apple silicon)\
+5.28 MB Windows (x86_64), 4.10 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB beyond the mapped model file
