@@ -124,11 +124,17 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
 - [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
 - [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
-      others): their codecs, decoders and voices.
+      others): their codecs, decoders and voices. The unfinished work is on the `wip/speech-*` branches.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
 - [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
+- [ ] Ready-made programs for FreeBSD, OpenBSD and NetBSD in the releases. `install.sh` asks for them already, and
+      builds from source until they are there.
+- [ ] More systems and processors, tested and not only compiled: Haiku, Solaris, OpenIndiana, the BSDs on ARM64 and
+      RISC-V, LoongArch, POWER, older x86 and ARM chips, and Android. Physical cores counted on the BSDs and
+      illumos, where half of the hardware threads is the guess today. A page that says what is tested and what only
+      builds.
 
 ### Every model on GPUs
 
