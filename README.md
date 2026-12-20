@@ -30,10 +30,22 @@ each test and how the memory stays small are in
 
 ## Install
 
-**Linux, macOS**
+**Linux, macOS, illumos**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
+```
+
+**FreeBSD, DragonFly BSD**
+
+```sh
+fetch -qo - https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
+```
+
+**OpenBSD, NetBSD**
+
+```sh
+ftp -Vo - https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
 ```
 
 **Windows**
@@ -47,10 +59,10 @@ for the machine and verifies it against the release's SHA-256 checksums.
 Installs one binary to `~/.local/bin`. Linux binaries are static and run on
 any distribution. A static program cannot open a GPU driver, so a machine with
 a graphics card, Vulkan and glibc 2.35 gets a Linux binary that can.
-`SMALLM_GPU=0` or `1` in front of `sh` decides it by hand. Missing dependencies
-are installed after a prompt: curl for model downloads, plus Rust and a C
-compiler when no release exists for the machine and SmaLLM is built from
-source.
+`SMALLM_GPU=0` or `1` in front of `sh` decides it by hand. Where there is no
+release for the machine, as on the BSDs and illumos for now, it builds SmaLLM
+from source. What is missing is installed after a prompt: curl for model
+downloads, and Rust and a C compiler for a build.
 
 `smallm uninstall` removes the binary, downloaded models and settings.
 What changed: [CHANGELOG](CHANGELOG.md).
@@ -107,8 +119,9 @@ grammars, LoRA adapters, the context window, and the full list of models.
   read in place from the mapped file.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
-- **Platforms:** Linux, macOS and Windows. AVX2 and NEON kernels, portable code
-  elsewhere (32-bit ARM, RISC-V), GPUs through Vulkan and Metal.
+- **Platforms:** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD
+  and illumos. AVX2 and NEON kernels, portable code elsewhere (32-bit ARM,
+  RISC-V), GPUs through Vulkan and Metal.
 - **APIs:** OpenAI's, Anthropic's and Ollama's, with tool calls and JSON
   schemas.
 
