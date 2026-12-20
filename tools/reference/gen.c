@@ -4,9 +4,12 @@
 //
 //   gen info  MODEL MMPROJ                    the kind of the synthesizer,
 //                                             its rate and its channels
-//   gen wav   MODEL MMPROJ INPUT OUT.f32      one GEN_WAV step: the samples of
+//   gen wav   MODEL MMPROJ INPUT OUT.f32 [ROWS.f32]
+//                                             one GEN_WAV step: the samples of
 //                                             the wave of INPUT, as raw f32,
-//                                             channels alternating
+//                                             channels alternating. ROWS goes
+//                                             with codes, for the synthesizers
+//                                             that read both (Kokoro, tiny-voca)
 //   gen code  MODEL MMPROJ CODE0 STATE.f32 OUT.f32 [CODES]
 //                                             one GEN_CODE step from a hidden
 //                                             state of the language model and
@@ -14,6 +17,13 @@
 //                                             codes, and writes the hidden
 //                                             state to feed back, then any
 //                                             rows, as raw f32
+//   gen listen MODEL MMPROJ IN.f32 OUT.f32  the loop of a model that listens
+//                                             as it speaks (Moshi), as
+//                                             llama-server's realtime frames
+//                                             run it, on raw f32 samples at
+//                                             its rate, each text token and
+//                                             code the most likely one: prints
+//                                             the tokens, writes the samples
 //   gen speak MODEL MMPROJ TEXTFILE OUT.f32 [STATES.f32]
 //                                             the whole loop of llama-tts,
 //                                             each token the most likely one:
@@ -21,6 +31,11 @@
 //                                             tokens, writes the samples and
 //                                             the hidden states given to the
 //                                             synthesizer
+//   gen ref   MODEL MMPROJ OUT.f32            the rows that the encoder of
+//                                             the speaker gives the language
+//                                             model, as raw
+//                                             f32, and prints the codes of the
+//                                             reference that it keeps
 //
 // INPUT is a file of raw f32 rows when its name ends in .f32, and of codes,
 // numbers with spaces between, otherwise. CODES is such a file of codes, for
@@ -29,21 +44,61 @@
 // chat template of the model. A C program cannot run the template, so speak
 // writes LFM3's prompt as the template does in its own language and voice,
 // English and female. tests/compare.rs holds SmaLLM to what these write.
-// Build it as media.c is built (README.md).
+// Build it as media.c is built (README.md), with -ldl.
+//
+// ZONOS3's GEN_WAV makes its wave a piece at a time, and is flushed after
+// the step, as its loop flushes it, so that `wav` writes all of the wave.
+//
+// `speak` speaks with the model's first voice, as llama-tts does, where the
+// mmproj file has voices. Where the helper picks the codes of each frame
+// itself (ZONOS3), it shows none of them, so every step it runs is traced
+// here: `speak` prints a `row` line of the codes of each row of a frame the
+// language model reads, and a `wav` line of the codes of the frames each
+// GEN_WAV step decodes. For ZONOS3, STATES.f32 then holds the state that
+// each frame's codes were read off, the last one too.
 //
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
-// random numbers (42 by default).
+// random numbers (42 by default). REF_TEMP sets the temperature of what the
+// helper draws itself (0, the most likely, by default). Some helpers draw
+// at a temperature of their own whatever it says: REF_TOP_K=1 has
+// Qwen3-TTS's pick the most likely codes, and Fish S2's draws its main codes
+// in any case.
+//
+// Who speaks: REF_VOICE names a voice of the file, and REF_SPEAKER a
+// recording whose voice to clone instead, a sound file, or raw 32-bit
+// samples at the encoder's rate where its name ends in .f32. Give sound
+// files at the model's rate, since llama.cpp resamples others its own way.
+// Without either, the file's first voice speaks, as in llama-tts, if it has
+// one. REF_SPEED says how fast (1 by default).
+//
+// The greedy pick leaves out the model's suppressed tokens, as llama-tts's
+// sampler does. REF_PENALTY, above 1, divides the logits of the tokens
+// picked so far by it (multiplies those below zero) before each pick, as
+// Chatterbox's own code does: the speech start token before the first. The
+// context holds 4096 positions.
+//
+// REF_FLASH=0 turns off flash attention in the synthesizers' graphs and in
+// the language models, as for media.c. It rounds keys and values to 16 bits.
+//
+// REF_DUMP names a folder, and REF_DUMP_NAMES the tensors of the graphs to
+// write there as raw f32, separated by commas: name.f32 for the first time
+// a graph computes one, name.1.f32 for the second and so on. An input of a
+// graph is written when a step reads it. Without names, every tensor whose
+// name starts with "out_" or "inp_" goes there, numbered in their order.
+#define _GNU_SOURCE
 #include "llama.h"
 #include "ggml-backend.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
@@ -92,9 +147,151 @@ static void write_floats(const char * path, const float * values, size_t n) {
     fclose(out);
 }
 
+// Writes the outputs of mtmd's graphs to the folder REF_DUMP names.
+static bool dump_outputs(struct ggml_tensor * t, bool ask, void * user) {
+    const char * folder = (const char *) user;
+    const char * name = ggml_get_name(t);
+    const int wanted = (strncmp(name, "out_", 4) == 0 || strncmp(name, "inp_", 4) == 0) && t->type == GGML_TYPE_F32;
+    if (ask) return wanted;
+    if (!wanted) return true;
+    static int count = 0;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%02d-%.40s.f32", folder, count++, name);
+    const size_t n = ggml_nelements(t);
+    float * data = malloc(n * sizeof(float));
+    ggml_backend_tensor_get(t, data, 0, n * sizeof(float));
+    write_floats(path, data, n);
+    free(data);
+    return true;
+}
+
 static int ends_with(const char * text, const char * end) {
     size_t a = strlen(text), b = strlen(end);
     return a >= b && strcmp(text + a - b, end) == 0;
+}
+
+// The tensors of REF_DUMP_NAMES that were written, and how often each.
+#define MAX_DUMPS 64
+static char dump_names[MAX_DUMPS][64];
+static int dump_counts[MAX_DUMPS];
+static int dump_count = 0;
+static const char * dump_dir = NULL;
+
+// The place of `name` among the names to write, or -1.
+static int dump_index(const char * name) {
+    for (int i = 0; i < dump_count; i++) {
+        if (strcmp(dump_names[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+// Writes `t`, a tensor of floats, as the next file of its name.
+static void dump_tensor(struct ggml_tensor * t, int index) {
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        fprintf(stderr, "%s is not contiguous f32, not written\n", t->name);
+        return;
+    }
+    char path[1024];
+    if (dump_counts[index] == 0) snprintf(path, sizeof(path), "%s/%s.f32", dump_dir, t->name);
+    else snprintf(path, sizeof(path), "%s/%s.%d.f32", dump_dir, t->name, dump_counts[index]);
+    dump_counts[index]++;
+    const size_t n = ggml_nelements(t);
+    float * values = malloc(n * sizeof(float));
+    ggml_backend_tensor_get(t, values, 0, n * sizeof(float));
+    FILE * out = fopen(path, "wb");
+    if (!out || fwrite(values, sizeof(float), n, out) != n) { fprintf(stderr, "cannot write %s\n", path); exit(1); }
+    fclose(out);
+    free(values);
+    fprintf(stderr, "wrote %s: %lld x %lld x %lld\n", path, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+}
+
+// The scheduler's callback: asks to see every step, and writes the steps,
+// and the inputs they read, whose names were asked for. An input is
+// written once a graph.
+static struct ggml_tensor * dumped_inputs[MAX_DUMPS];
+static bool dump_callback(struct ggml_tensor * t, bool ask, void * user) {
+    (void) user;
+    if (ask) return true;
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        struct ggml_tensor * src = t->src[s];
+        if (!src || (src->flags & GGML_TENSOR_FLAG_INPUT) == 0) continue;
+        const int index = dump_index(src->name);
+        if (index < 0 || dumped_inputs[index] == src) continue;
+        dumped_inputs[index] = src;
+        dump_tensor(src, index);
+    }
+    const int index = dump_index(t->name);
+    if (index >= 0) dump_tensor(t, index);
+    return true;
+}
+
+// Reads REF_DUMP and REF_DUMP_NAMES.
+static void dump_setup(void) {
+    dump_dir = getenv("REF_DUMP");
+    const char * names = getenv("REF_DUMP_NAMES");
+    if (!dump_dir || !names) { dump_dir = NULL; return; }
+    mkdir(dump_dir, 0755);
+    const char * at = names;
+    while (*at && dump_count < MAX_DUMPS) {
+        const char * end = strchr(at, ',');
+        size_t len = end ? (size_t) (end - at) : strlen(at);
+        if (len > 0 && len < sizeof(dump_names[0])) {
+            memcpy(dump_names[dump_count], at, len);
+            dump_names[dump_count][len] = 0;
+            dump_count++;
+        }
+        if (!end) break;
+        at = end + 1;
+    }
+}
+
+// Who speaks, as a bitmap: the recording of REF_SPEAKER, the voice of the
+// file that REF_VOICE names, or the file's first voice. NULL where the file
+// has no voice and none is named.
+static mtmd_bitmap * speaker_bitmap(mtmd_context * ctx) {
+    const char * speaker = getenv("REF_SPEAKER");
+    if (speaker && ends_with(speaker, ".f32")) {
+        size_t size = 0;
+        float * samples = (float *) read_file(speaker, &size);
+        mtmd_bitmap * bitmap = mtmd_bitmap_init_from_audio(size / sizeof(float), samples);
+        free(samples);
+        return bitmap;
+    }
+    if (speaker) {
+        struct mtmd_helper_bitmap_wrapper clip =
+            mtmd_helper_bitmap_init_from_file(ctx, speaker, false, mtmd_helper_init_opt_default());
+        if (!clip.bitmap) { fprintf(stderr, "cannot read the speaker %s\n", speaker); exit(1); }
+        return clip.bitmap;
+    }
+    const char * voice = getenv("REF_VOICE");
+    const char * name = voice ? voice : mtmd_gen_audio_voice_name(ctx, 0);
+    mtmd_bitmap * named = name ? mtmd_gen_audio_get_voice(ctx, name) : NULL;
+    if (voice && !named) { fprintf(stderr, "no voice %s\n", voice); exit(1); }
+    return named;
+}
+
+// Encodes the speaker `bitmap` as the pipelines of llama-tts do, which keeps
+// the reference that mtmd_gen_state_set_ref() copies. Returns the rows the
+// encoder gives the language model, and their count.
+static float * encode_speaker(mtmd_context * ctx, struct llama_model * model, mtmd_bitmap * bitmap, size_t * n_rows) {
+    const char * marker = mtmd_get_marker(ctx);
+    mtmd_input_text text = { marker, strlen(marker), false, true };
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    const mtmd_bitmap * bitmaps[1] = { bitmap };
+    if (mtmd_tokenize(ctx, chunks, &text, bitmaps, 1) != 0) { fprintf(stderr, "cannot read the speaker\n"); exit(1); }
+    const size_t width = (size_t) llama_model_n_embd_inp(model);
+    for (size_t i = 0; i < mtmd_input_chunks_size(chunks); i++) {
+        const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks, i);
+        if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_AUDIO) continue;
+        if (mtmd_encode_chunk(ctx, chunk) != 0) { fprintf(stderr, "the speaker's encoder failed\n"); exit(1); }
+        *n_rows = mtmd_input_chunk_get_n_tokens(chunk);
+        float * rows = malloc(*n_rows * width * sizeof(float));
+        memcpy(rows, mtmd_get_output_embd(ctx), *n_rows * width * sizeof(float));
+        mtmd_input_chunks_free(chunks);
+        return rows;
+    }
+    fprintf(stderr, "the speaker made no sound chunk\n");
+    exit(1);
 }
 
 static const char * kind_name(enum mtmd_gen_audio_type type) {
@@ -117,13 +314,62 @@ static const char * kind_name(enum mtmd_gen_audio_type type) {
     }
 }
 
-// The most likely token. The first of equals wins, as in SmaLLM.
-static llama_token greedy(const float * logits, int n_vocab) {
-    llama_token best = 0;
-    for (int t = 1; t < n_vocab; t++) {
-        if (logits[t] > logits[best]) best = t;
+// Whether `speak` traces the steps of the helper, where the states of
+// ZONOS3's GEN_CODE steps go, and how wide they are: the language model's.
+static bool trace = false;
+static FILE * head_states = NULL;
+static int traced_width = 0;
+
+// Prints `prefix` and the codes of a step.
+static void print_codes(const char * prefix, const int32_t * codes, size_t n) {
+    printf("%s", prefix);
+    for (size_t i = 0; i < n; i++) printf(" %d", codes[i]);
+    printf("\n");
+}
+
+// Every step of a synthesizer passes through here, the helper's too: an
+// executable's definition of a function takes the place of the library's
+// for the library's own calls, which go through its procedure linkage
+// table. The step is libmtmd's, found with dlsym. While `trace` is on, it
+// prints the codes each step reads, and writes the state that a GEN_CODE
+// step without codes reads off its codes to `head_states`.
+int32_t mtmd_gen_audio_process(mtmd_context * ctx, mtmd_gen_state * state,
+                               const struct mtmd_gen_inp * inp, struct mtmd_gen_out * out) {
+    typedef int32_t (*process_fn)(mtmd_context *, mtmd_gen_state *, const struct mtmd_gen_inp *, struct mtmd_gen_out *);
+    static process_fn process = NULL;
+    if (!process) {
+        process = (process_fn) dlsym(RTLD_NEXT, "mtmd_gen_audio_process");
+        if (!process) { fprintf(stderr, "cannot find libmtmd's mtmd_gen_audio_process\n"); exit(1); }
     }
-    return best;
+    if (trace && inp->codes && inp->n_codes > 0) {
+        print_codes(inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV ? "wav" : "row", inp->codes, inp->n_codes);
+    }
+    if (trace && head_states && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE && !inp->codes && inp->embd) {
+        fwrite(inp->embd, sizeof(float), (size_t) traced_width, head_states);
+    }
+    return process(ctx, state, inp, out);
+}
+
+// The tokens that the model's sampler never picks
+// (tokenizer.ggml.suppress_tokens), as flags.
+static bool * suppressed = NULL;
+
+// The tokens that REF_PENALTY weighs down, as flags, and the penalty.
+static bool * penalized = NULL;
+static float penalty = 1.0f;
+
+// The most likely token that is not suppressed, after the penalty. The
+// first of equals wins, as in SmaLLM.
+static llama_token greedy(const float * logits, int n_vocab) {
+    llama_token best = -1;
+    float best_score = 0.0f;
+    for (int t = 0; t < n_vocab; t++) {
+        if (suppressed && suppressed[t]) continue;
+        float score = logits[t];
+        if (penalized && penalized[t]) score = score > 0.0f ? score / penalty : score * penalty;
+        if (best < 0 || score > best_score) { best = t; best_score = score; }
+    }
+    return best < 0 ? 0 : best;
 }
 
 int main(int argc, char ** argv) {
@@ -133,13 +379,21 @@ int main(int argc, char ** argv) {
     const int wav = strcmp(mode, "wav") == 0;
     const int code = strcmp(mode, "code") == 0;
     const int speak = strcmp(mode, "speak") == 0;
-    if (!info && !wav && !code && !speak) { fprintf(stderr, "the mode is info, wav, code or speak\n"); return 2; }
-    if ((wav || speak) && argc < 6) { fprintf(stderr, "%s MODEL MMPROJ IN OUT.f32\n", mode); return 2; }
+    const int listen = strcmp(mode, "listen") == 0;
+    const int ref = strcmp(mode, "ref") == 0;
+    if (!info && !wav && !code && !speak && !listen && !ref) {
+        fprintf(stderr, "the mode is info, wav, code, speak, listen or ref\n");
+        return 2;
+    }
+    if ((wav || speak || listen) && argc < 6) { fprintf(stderr, "%s MODEL MMPROJ IN OUT.f32\n", mode); return 2; }
+    if (ref && argc < 5) { fprintf(stderr, "ref MODEL MMPROJ OUT.f32\n"); return 2; }
     if (code && argc < 7) { fprintf(stderr, "code MODEL MMPROJ CODE0 STATE.f32 OUT.f32 [CODES]\n"); return 2; }
     const char * threads_text = getenv("REF_THREADS");
     const int threads = threads_text ? atoi(threads_text) : 8;
     const char * seed_text = getenv("REF_SEED");
     const uint32_t seed = seed_text ? (uint32_t) strtoul(seed_text, NULL, 10) : 42;
+    const char * speed_text = getenv("REF_SPEED");
+    const float speed = speed_text ? (float) atof(speed_text) : 1.0f;
 
     llama_log_set(quiet_log, NULL);
     mtmd_helper_log_set(quiet_log, NULL);
@@ -157,7 +411,22 @@ int main(int argc, char ** argv) {
     params.use_gpu = false;
     params.print_timings = false;
     params.n_threads = threads;
-    params.warmup = false;
+    const char * flash = getenv("REF_FLASH");
+    const int no_flash = flash && strcmp(flash, "0") == 0;
+    if (no_flash) params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    const char * dump = getenv("REF_DUMP");
+    dump_setup();
+    // Warmed up as llama-tts does. Without it, the first step builds its
+    // graph lazily from what it is given, and a GEN_WAV step first gives a
+    // GEN_CODE graph (Pocket TTS's, Moshi's) a placeholder too small for it.
+    // A warm-up would be written with the tensors that are asked for.
+    params.warmup = !dump;
+    if (dump_dir) {
+        params.cb_eval = dump_callback;
+    } else if (dump) {
+        params.cb_eval = dump_outputs;
+        params.cb_eval_user_data = (void *) dump;
+    }
     mtmd_context * ctx = mtmd_init_from_file(argv[3], model, params);
     if (!ctx) { fprintf(stderr, "cannot load the mmproj file\n"); return 1; }
     const struct mtmd_gen_audio_info about = mtmd_gen_audio_get_info(ctx);
@@ -166,11 +435,45 @@ int main(int argc, char ** argv) {
     if (info) return 0;
 
     const int n_embd = llama_model_n_embd(model);
+    {
+        const struct llama_vocab * vocab = llama_model_get_vocab(model);
+        int32_t n_suppress = 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        if (n_suppress > 0) {
+            suppressed = calloc((size_t) llama_vocab_n_tokens(vocab), sizeof(bool));
+            for (int32_t i = 0; i < n_suppress; i++) suppressed[suppress[i]] = true;
+        }
+    }
+    mtmd_bitmap * speaker = speaker_bitmap(ctx);
+    if (ref) {
+        if (!speaker) { fprintf(stderr, "no speaker: set REF_VOICE or REF_SPEAKER\n"); return 1; }
+        size_t n_rows = 0;
+        float * rows = encode_speaker(ctx, model, speaker, &n_rows);
+        write_floats(argv[4], rows, n_rows * (size_t) llama_model_n_embd_inp(model));
+        printf("%zu rows\n", n_rows);
+        struct mtmd_gen_state_params sp = mtmd_gen_state_params_default();
+        sp.seed = seed;
+        mtmd_gen_state * state = mtmd_gen_state_init(ctx, sp);
+        if (state && mtmd_gen_state_set_ref(ctx, state) == 0) {
+            size_t n_codes = 0;
+            const int32_t * codes = mtmd_gen_state_get_ref_codes(state, &n_codes);
+            printf("codes");
+            for (size_t i = 0; i < n_codes; i++) printf(" %d", codes[i]);
+            printf("\n");
+        }
+        return 0;
+    }
     if (wav || code) {
         struct mtmd_gen_state_params sp = mtmd_gen_state_params_default();
         sp.seed = seed;
         mtmd_gen_state * state = mtmd_gen_state_init(ctx, sp);
         if (!state) { fprintf(stderr, "cannot make the state\n"); return 1; }
+        // Chatterbox's synthesizer speaks in the voice of a reference.
+        if (speaker && about.type == MTMD_GEN_AUDIO_TYPE_CHATTERBOX) {
+            size_t n_rows = 0;
+            free(encode_speaker(ctx, model, speaker, &n_rows));
+            if (mtmd_gen_state_set_ref(ctx, state) != 0) { fprintf(stderr, "the speaker left no reference\n"); return 1; }
+        }
         struct mtmd_gen_inp inp = mtmd_gen_inp_default(ctx);
         struct mtmd_gen_out out;
         memset(&out, 0, sizeof(out));
@@ -183,11 +486,29 @@ int main(int argc, char ** argv) {
             } else {
                 inp.codes = read_codes(argv[4], &inp.n_codes);
             }
+            if (argc > 6) {
+                inp.feats = (const float *) read_file(argv[6], &size);
+                inp.n_feats = size / sizeof(float);
+            }
+            inp.speed = speed;
             const int64_t start = ggml_time_us();
             if (mtmd_gen_audio_process(ctx, state, &inp, &out) != 0) { fprintf(stderr, "GEN_WAV failed\n"); return 1; }
+            size_t n_samples = out.n_samples;
+            float * samples = malloc((n_samples > 0 ? n_samples : 1) * sizeof(float));
+            memcpy(samples, out.audio, n_samples * sizeof(float));
+            // Without codes, a step of ZONOS3's flushes what its stream holds.
+            if (about.type == MTMD_GEN_AUDIO_TYPE_ZONOS3) {
+                struct mtmd_gen_inp flush = mtmd_gen_inp_default(ctx);
+                flush.type = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+                memset(&out, 0, sizeof(out));
+                if (mtmd_gen_audio_process(ctx, state, &flush, &out) != 0) { fprintf(stderr, "the flush failed\n"); return 1; }
+                samples = realloc(samples, (n_samples + out.n_samples + 1) * sizeof(float));
+                memcpy(samples + n_samples, out.audio, out.n_samples * sizeof(float));
+                n_samples += out.n_samples;
+            }
             fprintf(stderr, "GEN_WAV took %.3f s\n", (ggml_time_us() - start) / 1e6);
-            write_floats(argv[5], out.audio, out.n_samples);
-            printf("%zu samples\n", out.n_samples);
+            write_floats(argv[5], samples, n_samples);
+            printf("%zu samples\n", n_samples);
             return 0;
         }
         size_t size = 0;
@@ -209,11 +530,82 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    // A model that listens as it speaks, a frame at a time, as the duplex
+    // frames of llama-server's realtime API run it: the row of the stream
+    // and of what was said last, the text token, then the codes said.
+    if (listen) {
+        struct llama_context_params cp = llama_context_default_params();
+        cp.n_threads = cp.n_threads_batch = threads;
+        cp.embeddings = true;
+        cp.no_perf = true;
+        struct llama_context * lctx = llama_init_from_model(model, cp);
+        if (!lctx) { fprintf(stderr, "cannot make context\n"); return 1; }
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        size_t size = 0;
+        const float * heard = (const float *) read_file(argv[4], &size);
+        mtmd_audio_stream * stream = mtmd_audio_stream_init(ctx, mtmd_audio_stream_params_default());
+        if (!stream) { fprintf(stderr, "the file hears no stream\n"); return 1; }
+        mtmd_audio_stream_push(stream, heard, size / sizeof(float));
+        mtmd_audio_stream_flush(stream, true);
+        mtmd_helper_gen_audio * gen = mtmd_helper_gen_audio_init(lctx, ctx);
+        if (!gen) { fprintf(stderr, "the context cannot run this synthesizer\n"); return 1; }
+        struct mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
+        inp.seq_id = 0;
+        inp.temp = 0.0f;
+        inp.seed = seed;
+        inp.stream = true;
+        inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+        if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
+        const int n_in = llama_model_n_embd_inp(model);
+        float * said = calloc((size_t) n_in, sizeof(float));
+        struct llama_batch batch = llama_batch_init(1, n_in, 1);
+        FILE * out = fopen(argv[5], "wb");
+        if (!out) { fprintf(stderr, "cannot write the output\n"); return 1; }
+        llama_token sampled = LLAMA_TOKEN_NULL;
+        int frames = 0;
+        const int64_t start = ggml_time_us();
+        printf("tokens");
+        for (;;) {
+            if (mtmd_audio_stream_step(stream, sampled) <= 0) break;
+            const float * row = mtmd_audio_stream_get_output_embd(stream);
+            for (int i = 0; i < n_in; i++) batch.embd[i] = row[i] + said[i];
+            batch.n_tokens = 1;
+            batch.pos[0] = frames;
+            batch.n_seq_id[0] = 1;
+            batch.seq_id[0][0] = 0;
+            batch.logits[0] = 1;
+            if (llama_decode(lctx, batch) != 0) { fprintf(stderr, "\nframe %d failed\n", frames); return 1; }
+            // The token that starts the stream has no logit of its own.
+            sampled = greedy(llama_get_logits_ith(lctx, -1), n_vocab - 1);
+            printf(" %d", sampled);
+            const float * next = NULL;
+            bool stop = false;
+            if (mtmd_helper_gen_audio_step_gen(gen, sampled, llama_get_embeddings_ith(lctx, -1), &next, &stop) != 0 || !next) {
+                fprintf(stderr, "\nthe codes of frame %d failed\n", frames);
+                return 1;
+            }
+            memcpy(said, next, (size_t) n_in * sizeof(float));
+            int32_t rate = 0;
+            const char * data = NULL;
+            size_t bytes = 0;
+            if (mtmd_helper_gen_audio_get_output(gen, &rate, &data, &bytes, NULL) == 0 && bytes > 0) {
+                fwrite(data, 1, bytes, out);
+            }
+            frames++;
+        }
+        printf("\n%d frames in %.2f s\n", frames, (ggml_time_us() - start) / 1e6);
+        fclose(out);
+        return 0;
+    }
+
     // The whole loop, as llama-tts runs it with --temp 0.
     struct llama_context_params cp = llama_context_default_params();
     cp.n_threads = cp.n_threads_batch = threads;
+    cp.n_ctx = 4096;
+    cp.n_batch = 4096;
     cp.embeddings = true;
     cp.no_perf = true;
+    if (no_flash) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     struct llama_context * lctx = llama_init_from_model(model, cp);
     if (!lctx) { fprintf(stderr, "cannot make context\n"); return 1; }
     const struct llama_vocab * vocab = llama_model_get_vocab(model);
@@ -222,8 +614,10 @@ int main(int argc, char ** argv) {
     size_t length = strlen(text);
     while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\r')) text[--length] = 0;
     // The text's own tokens, as a pipeline that tokenizes it without
-    // special tokens reads them.
-    {
+    // special tokens reads them. Kokoro and tiny-voca read phonemes, a
+    // token for each, which their vocabularies cannot tokenize as text.
+    const bool phonemes = about.type == MTMD_GEN_AUDIO_TYPE_KOKORO || about.type == MTMD_GEN_AUDIO_TYPE_TINY_VOCA;
+    if (!phonemes) {
         int n = -llama_tokenize(vocab, text, (int32_t) length, NULL, 0, false, false);
         llama_token * ids = malloc((size_t) (n > 0 ? n : 1) * sizeof(llama_token));
         n = llama_tokenize(vocab, text, (int32_t) length, ids, n, false, false);
@@ -259,12 +653,25 @@ int main(int argc, char ** argv) {
     mtmd_helper_gen_audio * gen = mtmd_helper_gen_audio_init(lctx, ctx);
     if (!gen) { fprintf(stderr, "the context cannot run this synthesizer\n"); return 1; }
     struct mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
+    inp.speed = speed;
     inp.seq_id = 0;
     inp.prompt = text;
     inp.prompt_len = length;
-    inp.temp = 0.0f;
+    const char * temp_text = getenv("REF_TEMP");
+    inp.temp = temp_text ? (float) atof(temp_text) : 0.0f;
+    const char * top_k_text = getenv("REF_TOP_K");
+    if (top_k_text) inp.top_k = atoi(top_k_text);
     inp.seed = seed;
+    inp.speaker_ref = speaker;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+    FILE * states = argc > 6 ? fopen(argv[6], "wb") : NULL;
+    // ZONOS3's helper reads each frame's codes off the state itself.
+    trace = true;
+    traced_width = n_embd;
+    if (about.type == MTMD_GEN_AUDIO_TYPE_ZONOS3) {
+        head_states = states;
+        states = NULL;
+    }
     if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
     const int64_t start = ggml_time_us();
     for (;;) {
@@ -272,16 +679,31 @@ int main(int argc, char ** argv) {
         if (left < 0) { fprintf(stderr, "the prompt failed\n"); return 1; }
         if (left == 0) break;
     }
-    FILE * states = argc > 6 ? fopen(argv[6], "wb") : NULL;
     const int32_t most = mtmd_helper_gen_audio_max_frames(gen);
-    llama_token sampled = greedy(llama_get_logits_ith(lctx, -1), n_vocab);
+    // Encoders that read the whole prompt at once (Kokoro, tiny-voca) have
+    // no logits, and choose no token.
+    const float * logits = llama_get_logits_ith(lctx, -1);
+    llama_token sampled = logits ? greedy(logits, n_vocab) : LLAMA_TOKEN_NULL;
+    const char * penalty_text = getenv("REF_PENALTY");
+    penalty = penalty_text ? (float) atof(penalty_text) : 1.0f;
+    if (penalty > 1.0f && logits) {
+        penalized = calloc((size_t) n_vocab, sizeof(bool));
+        // Before the first pick, the speech start token, the model's BOS.
+        penalized[llama_vocab_bos(vocab)] = true;
+        sampled = greedy(logits, n_vocab);
+        penalized[llama_vocab_bos(vocab)] = false;
+    }
     const float * hidden = llama_get_embeddings_ith(lctx, -1);
     // The state given to a step, kept: the step overwrites where it was.
     float * given = malloc((size_t) n_embd * sizeof(float));
     int frames = 0;
-    printf("tokens");
+    // The tokens are printed after the loop, so that the lines its trace
+    // prints stay whole.
+    llama_token * tokens = malloc((size_t) (most > 0 ? most + 1 : 65536) * sizeof(llama_token));
+    int n_tokens = 0;
     for (bool stop = false; !stop && (most <= 0 || frames < most);) {
-        printf(" %d", sampled);
+        if (n_tokens < (most > 0 ? most + 1 : 65536)) tokens[n_tokens++] = sampled;
+        if (penalized) penalized[sampled] = true;
         memcpy(given, hidden, (size_t) n_embd * sizeof(float));
         const float * next = NULL;
         if (mtmd_helper_gen_audio_step_gen(gen, sampled, hidden, &next, &stop) != 0) {
@@ -292,8 +714,11 @@ int main(int argc, char ** argv) {
         if (states) fwrite(given, sizeof(float), n_embd, states);
         frames++;
         hidden = next;
-        sampled = greedy(llama_get_logits_ith(lctx, -1), n_vocab);
+        logits = llama_get_logits_ith(lctx, -1);
+        sampled = logits ? greedy(logits, n_vocab) : LLAMA_TOKEN_NULL;
     }
+    printf("tokens");
+    for (int i = 0; i < n_tokens; i++) printf(" %d", tokens[i]);
     printf("\n");
     if (states) fclose(states);
     int32_t rate = 0;
@@ -301,6 +726,8 @@ int main(int argc, char ** argv) {
     size_t bytes = 0;
     int64_t samples = 0;
     if (mtmd_helper_gen_audio_get_output(gen, &rate, &data, &bytes, &samples) != 0) { fprintf(stderr, "no output\n"); return 1; }
+    trace = false;
+    if (head_states) fclose(head_states);
     write_floats(argv[5], (const float *) data, bytes / sizeof(float));
     printf("%d frames, %lld samples at %d Hz in %.2f s\n", frames, (long long) samples, rate,
            (ggml_time_us() - start) / 1e6);

@@ -8,12 +8,25 @@
 //! the synthesizer, and checks that the model is the one it was made for.
 //! A family that is added gets a variant of [`Family`] and a file beside
 //! this one.
+//!
+//! Who speaks is chosen the same way for all of them, before anything is
+//! said: a voice of the file by its name ([`Voice::set_voice`]), or that of
+//! a recording ([`Voice::clone_voice`]). So are the language and the pace. A
+//! family refuses what it cannot change.
 
 use std::sync::Arc;
 
+use super::chatterbox::Chatterbox;
+use super::fish::Fish;
+use super::kokoro::Kokoro;
 use super::lfm3::Lfm3;
+use super::pocket::Pocket;
+use super::qwen3tts::Qwen3Tts;
 use super::soprano::Soprano;
+use super::voxcpm2::VoxCpm2;
+use super::zonos3::Zonos3;
 use super::{Options, Spoken};
+use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::media::Projector;
 use crate::media::synth::Synth;
@@ -23,6 +36,13 @@ use crate::model::{Model, Session};
 enum Family {
     Soprano(Box<Soprano>),
     Lfm3(Box<Lfm3>),
+    Pocket(Box<Pocket>),
+    Zonos3(Box<Zonos3>),
+    Qwen3Tts(Box<Qwen3Tts>),
+    Fish(Box<Fish>),
+    VoxCpm2(Box<VoxCpm2>),
+    Kokoro(Box<Kokoro>),
+    Chatterbox(Box<Chatterbox>),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -30,6 +50,8 @@ pub struct Voice {
     model: Arc<Model>,
     projector: Arc<Projector>,
     family: Family,
+    /// The kind of the synthesizer, by llama.cpp's name.
+    kind: &'static str,
     /// What the synthesizer makes: samples a second and channels.
     rate: u32,
     channels: u16,
@@ -41,17 +63,35 @@ impl Voice {
     /// run, or if it was made for another model.
     pub fn new(model: Arc<Model>, projector: Arc<Projector>) -> Result<Voice> {
         let synth = Synth::bind(&projector)?;
-        let (rate, channels) = (synth.rate(), synth.channels());
+        let (kind, rate, channels) = (synth.kind(), synth.rate(), synth.channels());
         let family = match synth {
             Synth::Soprano(vocos) => Family::Soprano(Box::new(Soprano::new(&model, *vocos)?)),
             Synth::Lfm3 { depth, codec } => {
                 Family::Lfm3(Box::new(Lfm3::new(&model, *depth, *codec)?))
+            }
+            Synth::PocketTts(synth) => {
+                Family::Pocket(Box::new(Pocket::new(&model, &projector, synth)?))
+            }
+            Synth::Zonos3(synth) => Family::Zonos3(Box::new(Zonos3::new(&model, *synth)?)),
+            Synth::Qwen3Tts(synth) => Family::Qwen3Tts(Box::new(Qwen3Tts::new(&model, synth)?)),
+            Synth::FishS2(synth) => Family::Fish(Box::new(Fish::new(&model, synth)?)),
+            Synth::VoxCpm2(synth) => Family::VoxCpm2(Box::new(VoxCpm2::new(&model, synth)?)),
+            Synth::Kokoro(synth) => Family::Kokoro(Box::new(Kokoro::new(&model, *synth)?)),
+            Synth::Chatterbox(synth) => {
+                Family::Chatterbox(Box::new(Chatterbox::new(&model, synth)?))
+            }
+            Synth::Moshi(_) => {
+                return Err(Error::unsupported(
+                    "speech from a text with Moshi's synthesizer: Moshi answers a stream of \
+                     sound as it hears it",
+                ));
             }
         };
         Ok(Voice {
             model,
             projector,
             family,
+            kind,
             rate,
             channels,
         })
@@ -62,12 +102,14 @@ impl Voice {
         &self.model
     }
 
+    /// The file of its synthesizer.
+    pub fn projector(&self) -> &Arc<Projector> {
+        &self.projector
+    }
+
     /// The kind of its synthesizer, by llama.cpp's name.
     pub fn kind(&self) -> &'static str {
-        match self.family {
-            Family::Soprano(_) => "soprano",
-            Family::Lfm3(_) => "lfm3a_gen",
-        }
+        self.kind
     }
 
     /// How the model chooses its tokens and how many it may write, as its
@@ -76,6 +118,13 @@ impl Voice {
         match &self.family {
             Family::Soprano(_) => Soprano::options(),
             Family::Lfm3(lfm3) => lfm3.options(),
+            Family::Pocket(_) => Pocket::options(),
+            Family::Zonos3(_) => Zonos3::options(),
+            Family::Qwen3Tts(_) => Qwen3Tts::options(),
+            Family::Fish(_) => Fish::options(),
+            Family::VoxCpm2(_) => VoxCpm2::options(),
+            Family::Kokoro(_) => Options::default(),
+            Family::Chatterbox(_) => Chatterbox::options(),
         }
     }
 
@@ -94,8 +143,94 @@ impl Voice {
         let samples = match &self.family {
             Family::Soprano(soprano) => soprano.samples_per_token(),
             Family::Lfm3(lfm3) => lfm3.samples_per_token(),
+            Family::Pocket(pocket) => pocket.samples_per_token(),
+            Family::Zonos3(zonos3) => zonos3.samples_per_token(),
+            Family::Qwen3Tts(qwen) => qwen.samples_per_token(),
+            Family::Fish(fish) => fish.samples_per_token(),
+            Family::VoxCpm2(voxcpm2) => voxcpm2.samples_per_token(),
+            Family::Kokoro(kokoro) => kokoro.samples_per_token(),
+            Family::Chatterbox(chatterbox) => chatterbox.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
+    }
+
+    /// The names of the voices that the synthesizer's file has, the default
+    /// one first. Empty where it names none.
+    pub fn voices(&self) -> Vec<String> {
+        match &self.family {
+            Family::Pocket(pocket) => pocket.voices(),
+            Family::Zonos3(zonos3) => zonos3.voices(),
+            Family::Kokoro(kokoro) => kokoro.voices(),
+            Family::Chatterbox(chatterbox) => chatterbox.voices(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Speaks from now on in the voice `name`, one of [`voices`](Self::voices).
+    /// The case of its letters does not matter.
+    pub fn set_voice(&mut self, name: &str) -> Result<()> {
+        match &mut self.family {
+            Family::Pocket(pocket) => pocket.set_voice(name),
+            Family::Zonos3(zonos3) => zonos3.set_voice(name),
+            Family::Kokoro(kokoro) => kokoro.set_voice(name),
+            Family::Chatterbox(chatterbox) => chatterbox.set_voice(name),
+            Family::Qwen3Tts(_) | Family::VoxCpm2(_) => {
+                Err(self.refuse("a voice by its name: give it a recording of the voice instead"))
+            }
+            _ => Err(self.refuse("another voice than its own")),
+        }
+    }
+
+    /// Speaks from now on in the voice of `sound`, a recording of someone
+    /// speaking, where the file has an encoder that reads voices.
+    pub fn clone_voice(&mut self, sound: &Sound) -> Result<()> {
+        if sound.samples.is_empty() {
+            return Err(Error::invalid("the recording of the voice has no sound"));
+        }
+        match &mut self.family {
+            Family::Pocket(pocket) => pocket.clone_voice(&self.projector, sound),
+            Family::Zonos3(zonos3) => zonos3.clone_voice(&self.projector, sound),
+            Family::Qwen3Tts(qwen) => qwen.clone_voice(&self.projector, sound),
+            Family::VoxCpm2(voxcpm2) => voxcpm2.clone_voice(&self.projector, sound),
+            _ => Err(self.refuse("the voice of a recording")),
+        }
+    }
+
+    /// Reads the text in `language` from now on, by a code such as `en` or
+    /// `pt-br`, where the model speaks several and does not tell them apart
+    /// by itself.
+    pub fn set_language(&mut self, language: &str) -> Result<()> {
+        match &mut self.family {
+            Family::Zonos3(zonos3) => zonos3.set_language(language),
+            Family::Kokoro(kokoro) => kokoro.set_language(language),
+            Family::Qwen3Tts(qwen) => return qwen.set_language(&self.model, language),
+            _ => return Err(self.refuse("a choice of language")),
+        }
+        Ok(())
+    }
+
+    /// Speaks `speed` times as fast as the voice does by itself from now on.
+    pub fn set_speed(&mut self, speed: f32) -> Result<()> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(Error::invalid("the speed of speech must be above zero"));
+        }
+        match &mut self.family {
+            Family::Kokoro(kokoro) => kokoro.set_speed(speed),
+            _ => return Err(self.refuse("another speed than its own")),
+        }
+        Ok(())
+    }
+
+    /// The refusal of something that only other families can change.
+    fn refuse(&self, what: &str) -> Error {
+        Error::unsupported(format!("{what}, with the synthesizer '{}'", self.kind))
+    }
+
+    /// Whether it speaks in a [`Session`] of its model. Kokoro's model is an
+    /// encoder that reads a text at once, and it takes none:
+    /// [`say`](Self::say).
+    pub fn needs_session(&self) -> bool {
+        !matches!(self.family, Family::Kokoro(_))
     }
 
     /// Speaks `text` in `session`, which must run this voice's model. It goes
@@ -112,11 +247,35 @@ impl Voice {
         if !Arc::ptr_eq(session.model(), &self.model) {
             return Err(Error::invalid("the session runs another model"));
         }
+        let file = &self.projector;
         match &self.family {
-            Family::Soprano(soprano) => {
-                soprano.speak(session, &self.projector, text, options, on_token)
-            }
-            Family::Lfm3(lfm3) => lfm3.speak(session, &self.projector, text, options, on_token),
+            Family::Soprano(it) => it.speak(session, file, text, options, on_token),
+            Family::Lfm3(it) => it.speak(session, file, text, options, on_token),
+            Family::Pocket(it) => it.speak(session, file, text, options, on_token),
+            Family::Zonos3(it) => it.speak(session, file, text, options, on_token),
+            Family::Qwen3Tts(it) => it.speak(session, file, text, options, on_token),
+            Family::Fish(it) => it.speak(session, file, text, options, on_token),
+            Family::VoxCpm2(it) => it.speak(session, file, text, options, on_token),
+            Family::Chatterbox(it) => it.speak(session, file, text, options, on_token),
+            Family::Kokoro(_) => self.say(text, options, on_token),
+        }
+    }
+
+    /// Speaks `text` without a session, for a voice that needs none.
+    /// `on_token` is told how many pieces of the text are spoken after each,
+    /// and returning false stops there.
+    pub fn say(
+        &self,
+        text: &str,
+        options: &Options,
+        on_token: impl FnMut(usize) -> bool,
+    ) -> Result<Spoken> {
+        match &self.family {
+            Family::Kokoro(kokoro) => kokoro.say(&self.projector, text, options, on_token),
+            _ => Err(Error::invalid(format!(
+                "the synthesizer '{}' speaks in a session of its model",
+                self.kind
+            ))),
         }
     }
 }

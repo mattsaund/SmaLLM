@@ -126,7 +126,8 @@ impl Mapping {
     /// the system cannot drop the weights under memory pressure and read
     /// them again later. This gives up the on-demand loading, so it is for
     /// machines with slow storage and memory to spare. It fails when the
-    /// file is larger than the process may lock (`ulimit -l` on Linux).
+    /// file is larger than the process may lock (`ulimit -l` on Linux), and
+    /// for anyone but root on DragonFly BSD, illumos and Solaris.
     #[cfg(unix)]
     pub fn lock(&self) -> std::io::Result<()> {
         if self.len == 0 {
@@ -333,7 +334,9 @@ mod sys {
 
     pub const PROT_READ: c_int = 1;
     pub const MAP_PRIVATE: c_int = 2;
-    pub const MAP_FIXED: c_int = 0x10;
+    /// Haiku has two numbers of its own here. Every other Unix agrees.
+    pub const MAP_FIXED: c_int = if cfg!(target_os = "haiku") { 4 } else { 0x10 };
+    pub const MADV_DONTNEED: c_int = if cfg!(target_os = "haiku") { 5 } else { 4 };
 
     /// `off_t`. It is 32 bits wide only on 32-bit systems whose C library
     /// predates large file support by default.
@@ -361,8 +364,6 @@ mod sys {
         pub fn mlock(addr: *const c_void, len: usize) -> c_int;
         pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     }
-
-    pub const MADV_DONTNEED: c_int = 4;
 }
 
 /// The few Win32 calls a mapping needs, declared here to avoid a dependency.
@@ -430,14 +431,23 @@ mod tests {
     }
 
     /// A small file locks within the smallest usual limit (64 KB). A
-    /// mapping that exceeds the limit reports the system's error instead.
+    /// mapping that exceeds the limit reports the system's error instead, and
+    /// so does any where only root may lock memory.
     #[cfg(unix)]
     #[test]
     fn a_small_mapping_can_be_locked() {
         let path = std::env::temp_dir().join(format!("smallm-mmap-lock-{}", std::process::id()));
         std::fs::write(&path, vec![7u8; 16 * 1024]).unwrap();
         let map = Mapping::open(&path).unwrap();
-        map.lock().unwrap();
+        let for_root = cfg!(any(
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris"
+        ));
+        match map.lock() {
+            Err(error) if for_root && error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            locked => locked.unwrap(),
+        }
         assert_eq!(map.as_slice()[16 * 1024 - 1], 7);
         drop(map);
         std::fs::remove_file(&path).unwrap();

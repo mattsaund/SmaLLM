@@ -123,12 +123,24 @@ The leads in speed, memory and size have to hold. These come first:
       languages as options.
 - [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
 - [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
-- [ ] The audio sides of the other speech models, whose text sides run (Qwen3-TTS, Kokoro, Pocket TTS, ZONOS3 and
-      others): their codecs, decoders and voices.
+- [x] Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo and Fish S2 Pro through the synthesizers of
+      their mmproj files, with `--voice`, `--lang` and `--speed`, and voices cloned from a recording with four of them.
+- [x] Moshi's ear, voice and loop, which listens and speaks at once, on a recording: `speech::Listener`.
+- [ ] The last six kinds of speech files: the encoders of speakers of Fish S2 Pro and Chatterbox, Drama 3, tiny-voca,
+      YuE 2 and MiniMax Music 3.
+- [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out, and a command that runs Hibiki.
+- [ ] Qwen3-TTS's and Fish S2 Pro's other way to clone a voice, which also reads what is said in the recording.
+- [ ] ZONOS3 and VoxCPM2 as fast as llama.cpp, which takes 10 percent less time on eight cores of an i7-14700K.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
 - [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
+- [ ] Ready-made programs for FreeBSD, OpenBSD and NetBSD in the releases. `install.sh` asks for them already, and
+      builds from source until they are there.
+- [ ] More systems and processors, tested and not only compiled: Haiku, Solaris, OpenIndiana, the BSDs on ARM64 and
+      RISC-V, LoongArch, POWER, older x86 and ARM chips, and Android. Physical cores counted on the BSDs and
+      illumos, where half of the hardware threads is the guess today. A page that says what is tested and what only
+      builds.
 
 ### Every model on GPUs
 
@@ -196,12 +208,15 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 ### Later, for models
 
+- [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
+      them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
+      Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
 - [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
-- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds, and the
-      synthesizers of Soprano and LFM3-Omni. Left: 19 kinds that make speech (the audio sides above, with Moshi's input).
+- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds, and 15 of the
+      21 that speech models need. The last six are above.
 
 ## Done
 
@@ -231,7 +246,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] Tagged releases, the latest 0.8.1
+- [x] FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos: `install.sh` builds it there, and CI runs the tests in virtual
+      machines (x86-64)
+- [x] Tagged releases, the latest 0.8.2
 
 ## Fixes from board testing
 

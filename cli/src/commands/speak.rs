@@ -8,7 +8,8 @@
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` has them: the one `--mmproj` names, or one beside
 //! the model that makes sound. Each takes the settings of its own code for
-//! choosing tokens, which the options here change.
+//! choosing tokens, which the options here change. `--voice` says who
+//! speaks: a voice of the file by its name, or a recording to clone.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,11 +24,11 @@ use smallm::model::Vocoder;
 use smallm::speech::{Options, Speaker, Speech, Spoken, Voice};
 use smallm::{Model, Session, SessionConfig};
 
-use super::{SESSION_SPECS, describe, encoders, load_model, session_config};
+use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 13] = [
     value(
         "output",
         Some('o'),
@@ -42,6 +43,24 @@ const SPECS: [Spec; 10] = [
          (default: one beside the model that makes sound)",
     ),
     SPEAKER,
+    value(
+        "voice",
+        None,
+        "Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, \
+         or a WAV file of someone speaking, whose voice to clone (default: the first voice of \
+         the file). A name it does not have lists those it has",
+    ),
+    value(
+        "lang",
+        None,
+        "The language of the text, by a code such as en, en-gb or de, for Kokoro, Qwen3-TTS and \
+         ZONOS3 (default: the model's own, mostly English)",
+    ),
+    value(
+        "speed",
+        None,
+        "How fast to speak, 1 for the voice's own pace, for Kokoro (default: 1)",
+    ),
     value(
         "max-tokens",
         Some('n'),
@@ -94,13 +113,21 @@ pub fn help() -> String {
     format!(
         "Usage: smallm speak <model> [text] [options]\n\n\
          Says the text with a speech model and writes the sound to a file.\n\
-         Without a text, it reads standard input. OuteTTS 0.2 and 0.3 write\n\
-         codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
-         OuteTTS reads English: letters and numbers. Soprano speaks through\n\
-         the synthesizer of its mmproj file, and reads English as it is\n\
-         written: give it numbers as words. LFM3-Omni speaks through its\n\
-         mmproj file too, in English with a female voice. Of the options of\n\
-         choosing, it takes --temp and --seed.\n\n\
+         Without a text, it reads standard input.\n\n\
+         Most models speak through the synthesizer in their mmproj file:\n\n\
+           Kokoro            English, in the voices of its file, at any --speed\n\
+           Pocket TTS        in the voices of its file, or a cloned one\n\
+           Qwen3-TTS         ten languages, in a voice of its own or a cloned one\n\
+           VoxCPM2           many languages, in a cloned voice or one described in\n\
+                             parentheses first: (A calm male narrator) Hello.\n\
+           ZONOS3            43 languages, in the voices of its file or a cloned one\n\
+           Chatterbox Turbo  English, in the voice of its file\n\
+           Fish S2 Pro       many languages, in a voice of its own\n\
+           LFM3-Omni         English, in a voice of its own\n\
+           Soprano           English, in a voice of its own\n\n\
+         OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer.\n\
+         Kokoro and ZONOS3 write numbers and symbols out as words. Give the\n\
+         others words.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -124,6 +151,13 @@ impl Talker {
     fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
         let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
         if args.get("vocoder").is_some() || !wants_voice {
+            if ["voice", "lang", "speed"].iter().any(|name| args.has(name)) {
+                return Err(
+                    "--voice, --lang and --speed are for models that speak through their mmproj \
+                     file: OuteTTS speaks English as its --speaker"
+                        .to_string(),
+                );
+            }
             let vocoder = open_vocoder(args, path)?;
             let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
                 .map_err(|error| error.to_string())?;
@@ -144,8 +178,28 @@ impl Talker {
         let gguf = Gguf::open(&file).map_err(|error| format!("{shown}: {error}"))?;
         let projector = Projector::from_gguf(gguf, encoders::threads(args)?)
             .map_err(|error| format!("{shown}: {error}"))?;
-        let voice = Voice::new(Arc::clone(model), Arc::new(projector))
+        let mut voice = Voice::new(Arc::clone(model), Arc::new(projector))
             .map_err(|error| format!("{shown}: {error}"))?;
+        // A file that exists is a recording, anything else the name of one
+        // of the model's voices.
+        if let Some(name) = args.get("voice") {
+            match Path::new(name).is_file() {
+                true => {
+                    let sound = sound::read_sound(name)?;
+                    voice.clone_voice(&sound)
+                }
+                false => voice.set_voice(name),
+            }
+            .map_err(|error| format!("--voice {name}: {error}"))?;
+        }
+        if let Some(language) = args.get("lang") {
+            let set = voice.set_language(language);
+            set.map_err(|error| format!("--lang {language}: {error}"))?;
+        }
+        if let Some(speed) = args.number("speed")? {
+            let set = voice.set_speed(speed);
+            set.map_err(|error| format!("--speed {speed}: {error}"))?;
+        }
         Ok(Talker::Voice(Box::new(voice)))
     }
 
@@ -177,19 +231,33 @@ impl Talker {
         }
     }
 
-    /// Speaks `text` in `session`, as [`Speech::speak`] and [`Voice::speak`].
+    /// Whether it speaks in a session of its model. Kokoro's model is an
+    /// encoder, which reads the text at once.
+    fn needs_session(&self) -> bool {
+        match self {
+            Talker::OuteTts { .. } => true,
+            Talker::Voice(voice) => voice.needs_session(),
+        }
+    }
+
+    /// Speaks `text` in `session`, as [`Speech::speak`] and [`Voice::speak`],
+    /// or without one, as [`Voice::say`].
     fn speak(
         &mut self,
-        session: &mut Session,
+        session: Option<&mut Session>,
         text: &str,
         options: &Options,
         on_token: impl FnMut(usize) -> bool,
     ) -> smallm::Result<Spoken> {
-        match self {
-            Talker::OuteTts { speech, vocoder } => {
+        match (self, session) {
+            (Talker::OuteTts { speech, vocoder }, Some(session)) => {
                 speech.speak(session, vocoder, text, options, on_token)
             }
-            Talker::Voice(voice) => voice.speak(session, text, options, on_token),
+            (Talker::Voice(voice), Some(session)) => voice.speak(session, text, options, on_token),
+            (Talker::Voice(voice), None) => voice.say(text, options, on_token),
+            (Talker::OuteTts { .. }, None) => {
+                Err(smallm::Error::invalid("OuteTTS speaks in a session"))
+            }
         }
     }
 }
@@ -215,7 +283,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         n_ctx: args.number("ctx")?.unwrap_or(talker.context()),
         ..session_config(&args)?
     };
-    let mut session = Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?;
+    let mut session = match talker.needs_session() {
+        true => Some(Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?),
+        false => None,
+    };
     let options = options(&args, talker.options())?;
     let quiet = args.has("quiet");
     if !quiet {
@@ -227,7 +298,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let shows = !quiet && term::stderr_is_terminal();
     let per_token = talker.seconds_per_token();
     let mut shown = Instant::now();
-    let spoken = talker.speak(&mut session, &text, &options, |tokens| {
+    let spoken = talker.speak(session.as_mut(), &text, &options, |tokens| {
         if shows && shown.elapsed().as_millis() >= 100 {
             shown = Instant::now();
             eprint!("\rspeaking: {:.1} s", tokens as f64 * per_token);

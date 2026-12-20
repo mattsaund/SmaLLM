@@ -48,6 +48,7 @@ use super::lfm3a::{self, Lfm3Audio};
 use super::mimoaudio::{self, MimoAudio};
 use super::qwen3a::{self, Qwen3Audio};
 use super::spark::{self, SparkAudio};
+use super::synth::{MIMI_RATE, PocketVoice};
 use super::transcribe::Transcribe;
 use super::vibevoice::{self, VibeVoice};
 use super::{Kind, Piece, Projector, gemm};
@@ -143,6 +144,14 @@ impl Projector {
                 "sounds in a prompt for a model that transcribes as it hears",
             ));
         }
+        // Moshi's ear makes rows that its loop adds to the text and to what
+        // the model says, a frame at a time (`speech::Listener`), as
+        // llama.cpp only lets its stream read them.
+        if self.sound_projector() == Some("moshi") {
+            return Err(Error::unsupported(
+                "sounds in a prompt for Moshi, which hears as it speaks",
+            ));
+        }
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         let id = hash_bytes(&bytes);
         let (begin, end) = self.marks(Kind::Sound);
@@ -166,6 +175,11 @@ impl Projector {
         } else if self.sound_projector() == Some("mimo_audio") {
             let encoder = MimoAudio::bind(self)?;
             pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("pockettts_spkenc") {
+            let voice = PocketVoice::bind(self)?;
+            let rows = voice.rows(self, samples);
+            let media = Media::new(rows, voice.width(), Layout::Line, id)?;
+            pieces.push(Piece::Media(Arc::new(media)));
         } else if self.sound_projector() == Some("dots3note_a") {
             let encoder = Dots3Audio::bind(self)?;
             let mel = LogMel::new(encoder.bands());
@@ -241,6 +255,10 @@ impl Projector {
         if self.sound_projector() == Some("mimo_audio") {
             return Ok(MimoAudio::bind(self)?.rows_for(samples));
         }
+        if self.sound_projector() == Some("pockettts_spkenc") {
+            let per_row = PocketVoice::bind(self)?.samples_per_row();
+            return Ok(samples.div_ceil(per_row).max(1));
+        }
         if self.sound_projector() == Some("dots3note_a") {
             // Pieces of 60 seconds, a frame every 160 samples of each.
             let size = dots3a::PIECE_SECONDS * SAMPLE_RATE as usize;
@@ -298,6 +316,7 @@ impl Projector {
             Some("muse-spark-audio") => spark::SAMPLE_RATE,
             Some("vibevoice_asr") => vibevoice::SAMPLE_RATE,
             Some("mimo_audio") => mimoaudio::SAMPLE_RATE,
+            Some("pockettts_spkenc") => MIMI_RATE,
             _ => SAMPLE_RATE,
         }
     }

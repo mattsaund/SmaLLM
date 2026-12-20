@@ -36,6 +36,10 @@ mod unigram;
 mod vocab;
 mod wordpiece;
 
+/// The letters and numbers of Unicode, for code that reads text as Python
+/// does (`str.isalnum`).
+pub(crate) use unicode::{is_letter, is_number};
+
 use std::ops::Range;
 
 use crate::error::{Error, Result};
@@ -509,6 +513,14 @@ impl Tokenizer {
     /// True when `token` ends generation.
     pub fn is_end(&self, token: u32) -> bool {
         self.end_tokens.contains(&token)
+    }
+
+    /// True when `token` is an ordinary token of text, not a control,
+    /// unused, unknown or byte token.
+    pub fn is_normal(&self, token: u32) -> bool {
+        self.attrs
+            .get(token as usize)
+            .is_some_and(|flags| flags & attr::NORMAL != 0)
     }
 
     /// True when `token` is a control token, which is not shown as text.

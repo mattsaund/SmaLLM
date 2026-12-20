@@ -29,8 +29,10 @@ cargo fmt --all -- --check
 ```
 
 CI runs all of these on Linux, macOS and Windows, on x86-64 and ARM. It also
-runs the tests for 32-bit ARM and RISC-V under emulation, and checks that
-the oldest supported Rust still builds everything without warnings.
+runs the tests and `install.sh` on FreeBSD, OpenBSD, NetBSD, DragonFly BSD and
+illumos, each in a virtual machine, runs the tests for 32-bit ARM and RISC-V
+under emulation, and checks that the oldest supported Rust still builds
+everything without warnings.
 
 ### Tests that need model files
 
@@ -108,7 +110,8 @@ SmaLLM/
 │   │   ├── istft.rs         frames of a spectrum back into a wave, as vocoders end
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
-│   │   └── mel.rs           the log-mel spectrograms of Whisper's encoders
+│   │   ├── mel.rs           the log-mel spectrograms of Whisper's encoders
+│   │   └── fbank.rs         Kaldi's filter banks, which speaker encoders read
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── merge.rs         the pair merging loop both kinds share
@@ -268,8 +271,33 @@ SmaLLM/
 │   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
 │   │       ├── lfm3speech.rs  LFM3's depth decoder, which picks the codes of its speech,
 │   │       │                and the layers it shares with the codec
-│   │       └── lfm3codec.rs LFM3's liquid codec: codes of speech to 24 kHz sound, a frame
-│   │                        at a time
+│   │       ├── lfm3codec.rs LFM3's liquid codec: codes of speech to 24 kHz sound, a frame
+│   │       │                at a time
+│   │       ├── stack.rs     the small transformers inside synthesizers, with a cache
+│   │       ├── predictor.rs the small transformer that picks the rest of a frame's codes
+│   │       ├── conv.rs      convolutions over time, and transposed ones, in one pass
+│   │       ├── waveconv.rs  those that carry a signal on in pieces, and SnakeBeta
+│   │       ├── mimi.rs      Kyutai's Mimi codec both ways, as a stream: SEANet, a windowed
+│   │       │                transformer, codebooks
+│   │       ├── pocket.rs    Pocket TTS's flow from hidden states to latents, Mimi's way to sound,
+│   │       │                and its encoder of voices
+│   │       ├── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
+│   │       │                depformer that speaks
+│   │       ├── dac.rs       codes to a wave: Qwen3-TTS's and Fish S2's decoder
+│   │       ├── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
+│   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
+│   │       ├── fish.rs      Fish Audio S2 Pro: its fast AR and the Fish DAC
+│   │       ├── zonos3.rs    ZONOS3's heads of codes, its voices, and its codec
+│   │       ├── zac.rs       ZONOS3's codec decoder: codes to spectra, a piece at a time
+│   │       ├── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
+│   │       ├── mect.rs      ZONOS3's speaker encoder, MECT-B2: a clip to the row of its speaker
+│   │       ├── voxcpm2.rs   VoxCPM2's patches of latents by flow matching, and their rows
+│   │       ├── audiovae.rs  VoxCPM2's AudioVAE: latents to 48 kHz sound, and 16 kHz sound
+│   │       │                to latents
+│   │       ├── kokoro.rs    Kokoro's StyleTTS 2: durations, pitch and energy, and its iSTFTNet
+│   │       ├── chatterbox.rs  Chatterbox's S3Gen: speech tokens to mel frames, and a wave
+│   │       ├── cfm.rs       its flow: noise to mel frames, by flow matching
+│   │       └── hift.rs      its vocoder, HiFT: mel frames to a wave with a source of sines
 │   ├── gpu/                 GPUs, whatever a model asks of them
 │   │   ├── mod.rs           which there are, and what a backend does
 │   │   ├── program.rs       lists of steps, and what waits for what
@@ -308,7 +336,15 @@ SmaLLM/
 │   │   ├── prompt.rs        the prompt of a model's "tts" template, with the dictionaries
 │   │   │                    of its file
 │   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
-│   │   └── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
+│   │   ├── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
+│   │   ├── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
+│   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames
+│   │   ├── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
+│   │   ├── zonos3.rs        ZONOS3's loop: a voice, the text, and frames of ten codes
+│   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
+│   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
+│   │   ├── kokoro.rs        Kokoro's: phonemes from its template, spoken a piece at a time
+│   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a recording
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

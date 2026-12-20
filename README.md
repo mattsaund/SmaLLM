@@ -10,11 +10,11 @@ dependencies, no required configuration.
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-4.01 MB Linux (x86_64), 3.07 MB Linux (arm64)\
-4.39 MB and 3.44 MB for the same with GPUs\
-3.07 MB Linux (armv7), 2.49 MB Linux (riscv64)\
-4.15 MB macOS (Intel), 3.40 MB macOS (Apple silicon)\
-4.63 MB Windows (x86_64), 3.63 MB Windows (arm64)
+4.64 MB Linux (x86_64), 3.51 MB Linux (arm64)\
+5.02 MB and 3.88 MB for the same with GPUs\
+3.53 MB Linux (armv7), 2.88 MB Linux (riscv64)\
+4.77 MB macOS (Intel), 3.83 MB macOS (Apple silicon)\
+5.28 MB Windows (x86_64), 4.10 MB Windows (arm64)
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB beyond the mapped model file
@@ -75,7 +75,7 @@ smallm run SmolLM2-135M                            # chat with it
 smallm run SmolLM2-135M "Why is the sky blue?"     # one answer, then exit
 smallm serve SmolLM2-135M                          # an OpenAI-compatible API
 smallm run Qwen3-VL-2B --image photo.jpg "What is in it?"
-smallm speak Soprano-1.1-80M "Hello there."        # writes speech.wav
+smallm speak Kokoro-82M "Hello there."             # writes speech.wav
 ```
 
 A model is a `.gguf` file, or the name of a downloaded model. Part of the
@@ -87,7 +87,7 @@ name is enough when it singles one out.
 | `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), and `/v1/rerank`, `/tokenize`, `/detokenize`, `/apply-template` and `/slots`. Several models, or all that are downloaded, load when a request wants them |
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
-| `speak <model> [text]` | Says a text with a speech model, OuteTTS, Soprano or LFM3-Omni, into a WAV file |
+| `speak <model> [text]` | Says a text with a speech model, such as Kokoro or Qwen3-TTS, into a WAV file. `--voice` picks a voice, or clones one from a recording |
 | `pull <user/repo>` | Downloads a model from Hugging Face, all its files, and its encoder of images or sounds when the repository has one. `user/repo:q8_0` picks a quantization |
 | `list`, `rm <model>` | Lists downloaded models, deletes one |
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
@@ -112,9 +112,10 @@ grammars, LoRA adapters, the context window, and the full list of models.
   among them. Transformers, mixtures of experts, hybrids, Mamba, RWKV,
   diffusion, draft, embedding and reranking models.
 - **Images and sounds:** 78 kinds of encoders, all that llama.cpp's `mmproj`
-  files have but Moshi's and the voice encoders of speech models, and Gemma
-  3n's encoder of sounds. PNG, JPEG and WAV are read without a library.
-- **Speech:** OuteTTS, Soprano and LFM3-Omni.
+  files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
+  are read without a library.
+- **Speech:** Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox
+  Turbo, Fish S2 Pro, LFM3-Omni, Soprano and OuteTTS.
 - **Weights:** 28 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
   read in place from the mapped file.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
@@ -185,7 +186,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.8.1. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.2. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

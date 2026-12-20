@@ -69,7 +69,7 @@ impl Category {
 }
 
 /// Unicode general category L.
-pub(super) fn is_letter(c: char) -> bool {
+pub(crate) fn is_letter(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphabetic()
     } else {
@@ -78,7 +78,7 @@ pub(super) fn is_letter(c: char) -> bool {
 }
 
 /// Unicode general category N.
-pub(super) fn is_number(c: char) -> bool {
+pub(crate) fn is_number(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_digit()
     } else {

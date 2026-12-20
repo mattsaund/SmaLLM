@@ -3,6 +3,45 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.2 - 2026-12-20
+
+- **Eight more speech models.** Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2,
+  ZONOS3, Chatterbox Turbo and Fish S2 Pro say a text with `smallm speak`,
+  through the synthesizer of their mmproj file, and Moshi's Hibiki listens
+  and answers through the library (`speech::Listener`). SmaLLM runs 10 of
+  llama.cpp's 14 synthesizers now, and 15 of its 21 kinds of speech files.
+- **Choose who speaks.** `--voice` takes the name of a voice in the file, or
+  a WAV file of someone speaking, whose voice Pocket TTS, Qwen3-TTS, VoxCPM2
+  and ZONOS3 clone. `--lang` sets the language for Kokoro, Qwen3-TTS and
+  ZONOS3, and `--speed` the pace for Kokoro. Kokoro and ZONOS3 write numbers,
+  money, times and dates out as words. In the library, `speech::Voice` has
+  the same for every model: `voices`, `set_voice`, `clone_voice`,
+  `set_language` and `set_speed`.
+- **The same speech as llama.cpp's.** With the weights in 32-bit floats in
+  both engines, Qwen3-TTS, ZONOS3 and Chatterbox Turbo write llama.cpp's
+  codes to the last one, and their waves agree to 65 dB and better. Hibiki
+  answers with the same words, and Kokoro, Pocket TTS and VoxCPM2 speak
+  exactly as long. Qwen3-ASR writes a sentence said by each of the seven
+  back word for word. On eight cores of an i7-14700K, five of the seven are
+  1.2 to 2.2 times as fast as llama.cpp, and ZONOS3 and VoxCPM2 take about
+  12 percent longer ([BENCHMARKS.md](docs/BENCHMARKS.md)).
+- **As the models do it.** Where llama.cpp departs from a model's own code,
+  SmaLLM follows the model: how Fish S2 Pro and Chatterbox Turbo draw their
+  codes, the temperature of Qwen3-TTS's code predictor, and the exact GELU
+  in Moshi's codec and Qwen3-TTS's decoder.
+- **Images are resized in Pillow 13's order.** Pillow 13.0 resizes an image
+  down before across where it loses more than twice as many lines as
+  columns, and the encoders that follow Pillow now do the same, byte for
+  byte. It changes tall images that shrink a lot, by a few levels in some
+  pixels. Models released before October 2026 were trained with the old
+  order, which llama.cpp keeps.
+- **FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos.** `install.sh`
+  works on them, with the program each has for downloads and its own
+  packages, and builds SmaLLM from source there. CI runs every test on
+  them, in virtual machines. The width of the terminal is right on illumos,
+  Solaris, Haiku and Linux on POWER, which number that request their own
+  way.
+
 ## 0.8.1 - 2026-12-15
 
 - **Soprano speaks.** A text-to-speech model may keep its synthesizer in

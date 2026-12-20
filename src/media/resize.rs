@@ -2,14 +2,16 @@
 //!
 //! Resizing is Pillow's: each output pixel is a weighted sum of the input
 //! pixels near its center, with a filter that widens when the image
-//! shrinks, so that nothing aliases. Rows are resized first, then columns,
-//! each in fixed point with 22 bits after the point, and rounded to bytes
-//! in between, as Pillow and `mtmd` do it. An image that has to keep its
-//! shape is resized to fit and padded around.
+//! shrinks, so that nothing aliases. Rows are resized and columns are, each
+//! in fixed point with 22 bits after the point, and rounded to bytes in
+//! between. An image that has to keep its shape is resized to fit and
+//! padded around.
 //!
-//! Every Pillow before 13.0 resizes in that order. Pillow 13.0 (October
-//! 2026) resizes columns first where an image loses more than twice as
-//! many lines as columns, which moves some bytes by a few levels.
+//! The two passes run in the order of Pillow 13.0 (October 2026): rows
+//! first, but columns first where that leaves much less to do for the rows
+//! ([`down_first`]). Older versions of Pillow and llama.cpp's `mtmd` always
+//! begin with the rows, which gives some bytes of such an image a few levels
+//! more or less.
 //!
 //! [`resize_torch`] is torchvision's resize, which `mtmd` follows for the
 //! models trained with it (LFM2-VL): the same, but for weights rounded to 16
@@ -258,71 +260,111 @@ pub(crate) fn best_resolution(
     best
 }
 
-/// `image` resized to `width` by `height` with `filter`: across, then down.
+/// `image` resized to `width` by `height` with `filter`, as Pillow 13 does.
 pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
     resize_with(image, width, height, filter, false)
 }
 
-/// [`resize`] as torchvision does it, with weights of 16 bits.
+/// [`resize`] as torchvision does it: with weights of 16 bits, and always
+/// across before down.
 pub(crate) fn resize_torch(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
     resize_with(image, width, height, filter, true)
 }
 
-/// [`resize`], with torchvision's weights where `torch` is set.
+/// Whether Pillow 13 resizes an image of the size `from` to the size `to`
+/// down before across: where it loses lines, and more than twice as many as
+/// it loses columns. The pass across then has fewer lines to go over.
+fn down_first(from: (usize, usize), to: (usize, usize)) -> bool {
+    // An image may also grow along either side, so the losses have a sign.
+    let columns = from.0 as i64 - to.0 as i64;
+    let lines = from.1 as i64 - to.1 as i64;
+    lines > 0 && lines > columns * 2
+}
+
+/// [`resize`], or torchvision's where `torch` is set.
 fn resize_with(image: &Image, width: usize, height: usize, filter: Filter, torch: bool) -> Image {
-    let (in_width, in_height) = (image.width(), image.height());
-    if (width, height) == (in_width, in_height) {
+    let from = (image.width(), image.height());
+    if (width, height) == from {
         return image.clone();
     }
-    let mut pixels = image.pixels().to_vec();
-    let mut current = in_width;
-    if width != in_width {
-        let weights = Weights::new(in_width, width, filter, torch);
-        let mut out = vec![0u8; width * in_height * 3];
-        for y in 0..in_height {
-            let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
-            for x in 0..width {
-                let (first, count) = (weights.first[x], weights.count[x]);
-                let k = &weights.weights[x * weights.width..];
-                let mut sums = [1i32 << (PRECISION - 1); 3];
-                for (i, &weight) in k[..count].iter().enumerate() {
-                    let pixel = &row[(first + i) * 3..(first + i) * 3 + 3];
-                    for (sum, &value) in sums.iter_mut().zip(pixel) {
-                        *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
-                    }
-                }
-                let at = (y * width + x) * 3;
-                for (channel, sum) in sums.into_iter().enumerate() {
-                    out[at + channel] = to_byte(sum);
-                }
-            }
-        }
-        pixels = out;
-        current = width;
+    let pixels = image.pixels();
+    let pixels = if !torch && down_first(from, (width, height)) {
+        let short = down(pixels, from, height, filter, torch);
+        across(&short, (from.0, height), width, filter, torch)
+    } else {
+        let narrow = across(pixels, from, width, filter, torch);
+        down(&narrow, (width, from.1), height, filter, torch)
+    };
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
+/// The pass over the rows of `pixels`, an image of `in_width` by `height`:
+/// each row resized to `width` pixels and rounded to bytes.
+fn across(
+    pixels: &[u8],
+    (in_width, height): (usize, usize),
+    width: usize,
+    filter: Filter,
+    torch: bool,
+) -> Vec<u8> {
+    if width == in_width {
+        return pixels.to_vec();
     }
-    if height != in_height {
-        let weights = Weights::new(in_height, height, filter, torch);
-        let row_len = current * 3;
-        let mut out = vec![0u8; row_len * height];
-        let mut sums = vec![0i32; row_len];
-        for y in 0..height {
-            let (first, count) = (weights.first[y], weights.count[y]);
-            let k = &weights.weights[y * weights.width..];
-            sums.fill(1 << (PRECISION - 1));
+    let weights = Weights::new(in_width, width, filter, torch);
+    let mut out = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
+        for x in 0..width {
+            let (first, count) = (weights.first[x], weights.count[x]);
+            let k = &weights.weights[x * weights.width..];
+            let mut sums = [1i32 << (PRECISION - 1); 3];
             for (i, &weight) in k[..count].iter().enumerate() {
-                let row = &pixels[(first + i) * row_len..(first + i + 1) * row_len];
-                for (sum, &value) in sums.iter_mut().zip(row) {
+                let pixel = &row[(first + i) * 3..(first + i) * 3 + 3];
+                for (sum, &value) in sums.iter_mut().zip(pixel) {
                     *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
                 }
             }
-            let out_row = &mut out[y * row_len..(y + 1) * row_len];
-            for (byte, &sum) in out_row.iter_mut().zip(&sums) {
-                *byte = to_byte(sum);
+            let at = (y * width + x) * 3;
+            for (channel, sum) in sums.into_iter().enumerate() {
+                out[at + channel] = to_byte(sum);
             }
         }
-        pixels = out;
     }
-    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+    out
+}
+
+/// The pass over the columns of `pixels`, an image of `width` by
+/// `in_height`: each column resized to `height` pixels and rounded to
+/// bytes. It goes over the image row by row, as memory lies.
+fn down(
+    pixels: &[u8],
+    (width, in_height): (usize, usize),
+    height: usize,
+    filter: Filter,
+    torch: bool,
+) -> Vec<u8> {
+    if height == in_height {
+        return pixels.to_vec();
+    }
+    let weights = Weights::new(in_height, height, filter, torch);
+    let row_len = width * 3;
+    let mut out = vec![0u8; row_len * height];
+    let mut sums = vec![0i32; row_len];
+    for (y, out_row) in out.chunks_mut(row_len).enumerate() {
+        let (first, count) = (weights.first[y], weights.count[y]);
+        let k = &weights.weights[y * weights.width..];
+        sums.fill(1 << (PRECISION - 1));
+        for (i, &weight) in k[..count].iter().enumerate() {
+            let row = &pixels[(first + i) * row_len..(first + i + 1) * row_len];
+            for (sum, &value) in sums.iter_mut().zip(row) {
+                *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+            }
+        }
+        for (byte, &sum) in out_row.iter_mut().zip(&sums) {
+            *byte = to_byte(sum);
+        }
+    }
+    out
 }
 
 /// The size an image of `width` by `height` is resized to, as the
@@ -556,6 +598,47 @@ mod tests {
         let image = gradient(16, 8);
         let half = resize(&image, 8, 4, Filter::Bicubic);
         assert_eq!((half.width(), half.height()), (8, 4));
+    }
+
+    /// Every byte of a resize is Pillow 13.0.0's, whichever pass comes
+    /// first. The images are noise, and the hashes are FNV-1a of what Pillow
+    /// made of them. Pillow 12 differs on the three that go down and then
+    /// across. The fourth loses exactly twice as many lines as columns, and
+    /// so still goes across first.
+    #[test]
+    fn a_resize_has_pillow_13s_bytes() {
+        let filters = [Filter::Bilinear, Filter::Bicubic, Filter::Lanczos];
+        #[rustfmt::skip]
+        let cases = [
+            ((64, 48), (32, 20), false, [0x84a63d6a4e7217b7, 0x590a0605c7837894, 0xb277ddf5b8eeacaa]),
+            ((64, 96), (60, 20), true, [0x96b92d4c2496558c, 0x486c1fa3a9382fb6, 0xe9fcda09e911106e]),
+            ((40, 90), (56, 30), true, [0xe5214f7c195e9bf4, 0x0283cc4ba88c86af, 0xe6f170dce9531314]),
+            ((50, 100), (25, 50), false, [0x9e85052d61fa0db1, 0x0d61fc76f037e4d0, 0xcc039711eda376be]),
+            ((50, 101), (25, 50), true, [0x69e6b5ceb8292e68, 0x041aaefb72470ab7, 0xa8a7904489e4023d]),
+            ((30, 60), (30, 20), true, [0xcafacebc6fd630d0, 0x8ecae15f7d3de8c8, 0x30591ae46dab5444]),
+            ((60, 30), (20, 45), false, [0x0bfe9e99425ce2bf, 0x2cc60020e906a4e5, 0x5356fd8f64bae758u64]),
+        ];
+        for (from, to, down, hashes) in cases {
+            assert_eq!(down_first(from, to), down, "{from:?} to {to:?}");
+            let mut seed = 1u32;
+            let noise: Vec<u8> = (0..from.0 * from.1 * 3)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let image = Image::new(from.0, from.1, noise).unwrap();
+            for (filter, want) in filters.into_iter().zip(hashes) {
+                let out = resize(&image, to.0, to.1, filter);
+                let hash = out
+                    .pixels()
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325, |hash: u64, &b| {
+                        (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+                    });
+                assert_eq!(hash, want, "{from:?} to {to:?}, {filter:?}");
+            }
+        }
     }
 
     #[test]

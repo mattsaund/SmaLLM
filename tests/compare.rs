@@ -376,6 +376,12 @@ fn ref_seed() -> u64 {
     std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"))
 }
 
+/// The temperature of the codes that a synthesizer draws, `REF_TEMP`'s, as
+/// `gen` takes it: 0, the most likely codes, when it is not set.
+fn ref_temp() -> f32 {
+    std::env::var("REF_TEMP").map_or(0.0, |temp| temp.parse().expect("a temperature"))
+}
+
 /// Reads a file of numbers with spaces between them.
 fn numbers(path: &str) -> Vec<u32> {
     let text = std::fs::read_to_string(path).expect("a file of numbers");
@@ -699,9 +705,11 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// ```
 ///
 /// The rows are the hidden states that `speak` gave the synthesizer, so the
-/// synthesizers alone are compared. It prints how far apart the waves are
-/// in decibels of their difference, and how long the wave took. A fourth
-/// path is where to write this engine's wave, in the same form.
+/// synthesizers alone are compared. A synthesizer that makes waves of codes
+/// reads a text file of them instead, numbers with spaces between, a frame's
+/// after another's, as `gen wav` reads them too. It prints how far apart the
+/// waves are in decibels of their difference, and how long the wave took. A
+/// fourth path is where to write this engine's wave, in the same form.
 ///
 /// LFM3's synthesizer draws the codes of a frame from each state, and its
 /// codec makes their wave. Given the states, it draws as `speak` drew,
@@ -722,24 +730,63 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 /// as Soprano's own code does, given the mmproj file in 32-bit floats. With
 /// the file's half floats they agree to 50 dB: llama.cpp then rounds the
 /// rows to 16 bits before each depthwise convolution.
+///
+/// Pocket TTS reads latents, raw floats, and Moshi codes, a frame's after
+/// another's. Their waves agree to 65 dB and 45 dB, from the files of half
+/// floats and of bfloats that llama.cpp's converter writes: llama.cpp rounds
+/// the rows to those before each convolution and each map.
+///
+/// ZONOS3's codec makes a wave of the 171 frames of a voice's codes (a
+/// `.codes.npy` file of Zyphra/ZONOS3-Mini) that agrees to 99.6 dB with
+/// llama.cpp's, run with `REF_FLASH=0` on a copy of the mmproj file in
+/// 32-bit floats. Flash attention, which rounds keys and values to 16 bits,
+/// leaves 78 dB. With the file's own 16-bit floats, llama.cpp rounds the
+/// rows to 16 bits for each map too, and they agree to 42 dB.
+///
+/// Qwen3-TTS's waves of 50 frames of codes agree to 65 dB given the mmproj
+/// file in floats, and to 99 dB with llama.cpp's tanh GELU in place of the
+/// model's exact one. With the Q8_0 file they agree to 38 dB: llama.cpp
+/// rounds the rows to 8 bits for its maps. Fish S2 Pro's agree to 52 dB with
+/// its BF16 file.
+///
+/// Kokoro reads tokens with its rows: a file of codes comes before the
+/// rows, which are the voice's style and then the text model's states, as
+/// `gen wav` takes them. `REF_SEED` and `REF_SPEED` are those `gen` had.
+///
+/// Chatterbox's synthesizer reads speech tokens, a text file of numbers in
+/// the place of the rows, in the file's first voice, with the noise of
+/// `REF_SEED` (42 by default). llama.cpp cuts the last 8 samples of its
+/// wave, so the samples they share are compared. Given the mmproj file in
+/// floats, `standard.patch` and `REF_FLASH=0`, they agree to 94 dB: flash
+/// attention rounds the keys and values to 16 bits, which leaves 50 dB.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn synth_waves_match_the_reference() {
     use smallm::media::Projector;
-    use smallm::media::synth::Synth;
+    use smallm::media::synth::{Mt19937, Synth};
     let Ok(spec) = std::env::var("SMALLM_COMPARE_SYNTH") else {
         eprintln!("set SMALLM_COMPARE_SYNTH to \"mmproj rows reference [out]\"");
         return;
     };
-    let paths: Vec<&str> = spec.split_whitespace().collect();
-    let [projector, rows, reference, ref out @ ..] = paths[..] else {
+    let mut paths: Vec<&str> = spec.split_whitespace().collect();
+    let Some(projector) = paths.first() else {
         panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
+    // Kokoro's codes come before its rows.
+    let codes = match synth {
+        Synth::Kokoro(_) if paths.len() > 2 => Some(numbers(paths.remove(1))),
+        _ => None,
+    };
+    let [_, rows, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_SYNTH needs three paths: mmproj, rows, reference wave");
+    };
     let start = std::time::Instant::now();
-    let wave = match &synth {
+    let mut wave = match &synth {
         Synth::Soprano(vocos) => vocos.wave(&projector, &floats(rows)).expect("a wave"),
+        Synth::Qwen3Tts(synth) => decode_codes(&projector, synth.codec(), rows),
+        Synth::FishS2(synth) => decode_codes(&projector, synth.codec(), rows),
         Synth::Lfm3 { depth, codec } if rows.ends_with(".f32") => {
             use smallm::media::synth::{Frame, Mt19937, Sampling, shuffle, uniform_f64};
             let sampling = Sampling {
@@ -768,6 +815,36 @@ fn synth_waves_match_the_reference() {
         Synth::Lfm3 { codec, .. } => codec
             .decode(&projector, &mut codec.stream(), &numbers(rows))
             .expect("a wave"),
+        Synth::PocketTts(pocket) => {
+            let mut state = pocket.start();
+            pocket
+                .wave(&projector, &mut state, &floats(rows))
+                .expect("a wave")
+        }
+        Synth::Moshi(moshi) => {
+            let mut state = moshi.start();
+            moshi
+                .wave(&projector, &mut state, &numbers(rows))
+                .expect("a wave")
+        }
+        Synth::Zonos3(zonos3) => zonos3.wave(&projector, &numbers(rows)).expect("a wave"),
+        Synth::VoxCpm2(voxcpm2) => voxcpm2.wave(&projector, &floats(rows)).expect("a wave"),
+        Synth::Kokoro(kokoro) => {
+            use smallm::media::synth::{Mt19937, kokoro::STYLE};
+            let codes = codes.expect("Kokoro reads codes with its rows");
+            let rows = floats(rows);
+            let (style, states) = rows.split_at(2 * STYLE);
+            let speed = std::env::var("REF_SPEED").map_or(1.0, |v| v.parse().expect("a speed"));
+            let mut rng = Mt19937::new(ref_seed() as u32);
+            let wave = kokoro.wave(&projector, &codes, style, states, speed, &mut rng);
+            wave.expect("a wave")
+        }
+        Synth::Chatterbox(synth) => {
+            let voice = &synth.voices()[0].reference;
+            let mut rng = Mt19937::new(ref_seed() as u32);
+            let wave = synth.wave(&projector, &numbers(rows), voice, &mut rng);
+            wave.expect("a wave")
+        }
     };
     let took = start.elapsed();
     if let [out] = out {
@@ -775,15 +852,163 @@ fn synth_waves_match_the_reference() {
         std::fs::write(out, bytes).expect("the wave is written");
     }
     let reference = floats(reference);
+    if matches!(synth, Synth::Chatterbox(_)) && wave.len() == reference.len() + 8 {
+        wave.truncate(reference.len());
+    }
     assert_eq!(wave.len(), reference.len(), "as many samples");
     let agreement = decibels(&wave, &reference);
     println!(
-        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB",
+        "{} samples of {} at {} Hz in {:.3} s on {} threads: the waves agree to {agreement:.1} dB, \
+         their spectra to {:.1} dB",
         wave.len(),
         synth.kind(),
         synth.rate(),
         took.as_secs_f64(),
         projector.pool().threads(),
+        spectral_decibels(&wave, &reference),
+    );
+    assert!(agreement > 30.0, "the waves differ");
+}
+
+/// The wave of the frames of codes in the text file at `path`, which the
+/// decoder `codec` decodes from the first frame on.
+fn decode_codes(
+    projector: &smallm::media::Projector,
+    codec: &smallm::media::synth::Dac,
+    path: &str,
+) -> Vec<f32> {
+    let text = std::fs::read_to_string(path).expect("a file of codes");
+    let codes: Vec<u32> = text
+        .split_whitespace()
+        .map(|code| code.parse().expect("a code"))
+        .collect();
+    codec
+        .decode(projector, &mut codec.state(), &codes)
+        .expect("a wave")
+}
+
+/// Compares Chatterbox's synthesizer with llama.cpp's, a stage at a time,
+/// from what `tools/reference/gen.c` writes of one `GEN_WAV` step in the
+/// file's default voice, with the tensors it dumps:
+///
+/// ```sh
+/// REF_DUMP=dump REF_DUMP_NAMES=flow_mu,out_mel \
+///     gen wav model.gguf mmproj-f32.gguf codes.txt wave.f32
+/// SMALLM_COMPARE_CHATTERBOX="mmproj.gguf codes.txt dump wave.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `codes.txt` holds speech tokens, as Chatterbox's talker writes them and
+/// its loop gives them, three of silence at the end. llama.cpp computes in
+/// floats from a copy of the mmproj file in floats (`to_f32.py`), with
+/// `standard.patch`, whose convolutions keep their inputs in floats.
+/// `REF_SEED` must be the seed `gen` had (42 by default).
+///
+/// It compares the vocoder alone, from llama.cpp's mel frames and the
+/// noise after the flow's, then the encoder's `mu`, the flow's mel frames
+/// from it, and the whole wave, and prints how far apart each is.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn chatterbox_matches_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::{Mt19937, Normal, Synth};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_CHATTERBOX") else {
+        eprintln!("set SMALLM_COMPARE_CHATTERBOX to \"mmproj codes dump wave\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, codes, dump, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_CHATTERBOX needs four paths: mmproj, codes, dump, wave");
+    };
+    let seed = ref_seed() as u32;
+    // On SMALLM_THREADS threads, or one per core.
+    let threads = std::env::var("SMALLM_THREADS").map_or(0, |n| n.parse().expect("a number"));
+    let file = smallm::gguf::Gguf::open(projector).expect("the mmproj file opens");
+    let projector = Projector::from_gguf(file, threads).expect("the mmproj file loads");
+    let Synth::Chatterbox(synth) = Synth::bind(&projector).expect("the synthesizer binds") else {
+        panic!("not Chatterbox's synthesizer");
+    };
+    let codes = numbers(codes);
+    let voice = &synth.voices()[0];
+    let reference = floats(reference);
+    let theirs_mu = floats(&format!("{dump}/flow_mu.f32"));
+    let theirs_mel = floats(&format!("{dump}/out_mel.f32"));
+    let relative = |ours: &[f32], theirs: &[f32]| {
+        let scale = theirs
+            .iter()
+            .fold(1e-9f64, |m, v| m.max(f64::from(*v).abs()));
+        let error = ours.iter().zip(theirs).fold(0.0f64, |m, (a, b)| {
+            m.max((f64::from(*a) - f64::from(*b)).abs())
+        });
+        error / scale
+    };
+    // The generator as the vocoder finds it: after the flow's noise.
+    let after_flow = || {
+        let mut rng = Mt19937::new(seed);
+        let mut normal = Normal::new(0.0, 1.0);
+        (0..theirs_mu.len()).for_each(|_| {
+            normal.sample(&mut rng);
+        });
+        rng
+    };
+    let start = std::time::Instant::now();
+    let wave = synth.vocode(&projector, &theirs_mel, &mut after_flow());
+    println!(
+        "vocoder: {} samples in {:.3} s, {} in llama.cpp's: the waves agree to {:.1} dB",
+        wave.len(),
+        start.elapsed().as_secs_f64(),
+        reference.len(),
+        decibels(&wave, &reference)
+    );
+    let start = std::time::Instant::now();
+    let tokens: Vec<u32> = voice
+        .reference
+        .tokens
+        .iter()
+        .chain(&codes)
+        .copied()
+        .collect();
+    let mu = synth.encode(&projector, &tokens);
+    println!(
+        "encoder: {} rows of mu in {:.3} s, {:.2e} of the largest apart, cosine {:.8}",
+        mu.len() / 80,
+        start.elapsed().as_secs_f64(),
+        relative(&mu, &theirs_mu),
+        cosine(&mu, &theirs_mu)
+    );
+    let start = std::time::Instant::now();
+    let mel = synth
+        .mel(
+            &projector,
+            &codes,
+            &voice.reference,
+            &mut Mt19937::new(seed),
+        )
+        .expect("mel frames");
+    println!(
+        "flow: {} mel frames in {:.3} s, {:.2e} of the largest apart, cosine {:.8}",
+        mel.len() / 80,
+        start.elapsed().as_secs_f64(),
+        relative(&mel, &theirs_mel),
+        cosine(&mel, &theirs_mel)
+    );
+    let start = std::time::Instant::now();
+    let whole = synth
+        .wave(
+            &projector,
+            &codes,
+            &voice.reference,
+            &mut Mt19937::new(seed),
+        )
+        .expect("a wave");
+    let agreement = decibels(&whole, &reference);
+    println!(
+        "all: {:.2} s of speech in {:.3} s on {} threads, the waves agree to {agreement:.1} dB, \
+         their spectra to {:.1} dB",
+        whole.len() as f64 / f64::from(synth.rate()),
+        start.elapsed().as_secs_f64(),
+        projector.pool().threads(),
+        spectral_decibels(&whole, &reference),
     );
     assert!(agreement > 30.0, "the waves differ");
 }
@@ -874,6 +1099,9 @@ fn synth_steps_match_the_reference() {
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
 ///
+/// Who speaks is what `gen` was told: `REF_SPEAKER` names a recording of a
+/// voice to clone, `REF_VOICE` a voice of the file, and `REF_SPEED` the pace.
+///
 /// It holds the ids of the text to those `gen` printed, then prints where
 /// the tokens part, if they do, and how far apart the waves are, and their
 /// spectra, whose magnitudes are what is heard. Where the tokens are the
@@ -895,11 +1123,33 @@ fn synth_steps_match_the_reference() {
 /// a tie can go either way: there the two speeches part, and only their
 /// lengths can agree. `synth_waves_match_the_reference` compares the
 /// synthesizer alone, from llama.cpp's states.
+///
+/// Pocket TTS writes no tokens either, and is held to the number of frames.
+///
+/// ZONOS3 writes no tokens either: its frames are held to the `row` lines
+/// `gen` printed, after the rows of silence, drawn its own way.
+/// `REF_TEMP` sets the temperature for both (0 by default). Its frames
+/// part early too: with ZONOS3-Mini in Q8_0, whose states agree to a
+/// cosine of 0.9995 (`zonos3_states_match_the_reference`), the first 5 rows
+/// are the same when the most likely codes are taken, and the first 2 at
+/// 0.75. So the first row is held, which shows the prompt is the same, and
+/// the length of the speech.
+///
+/// Kokoro reads phonemes, which its "tts" template writes. Give `gen` the
+/// phonemes that `tools/reference/prompt.cpp` writes of the text, and this
+/// test the text itself. It writes no tokens, so only the waves compare.
+/// `SMALLM_SYNTH_INPUT` may name two files for what the synthesizer read,
+/// the codes and the rows of a text of one piece, for `gen wav` and
+/// [`synth_waves_match_the_reference`].
+///
+/// `REF_PENALTY` is what `gen` had: Chatterbox's talker repeats itself
+/// without its penalty of 1.2. `SMALLM_THREADS` sets the threads, one per
+/// core by default.
 #[test]
 #[ignore = "needs a model, its mmproj file and reference files, see above"]
 fn speech_matches_the_reference() {
     use smallm::media::Projector;
-    use smallm::speech::{Options, Voice};
+    use smallm::speech::Voice;
     let Ok(spec) = std::env::var("SMALLM_COMPARE_SPEECH") else {
         eprintln!("set SMALLM_COMPARE_SPEECH to \"model mmproj text printed reference [out]\"");
         return;
@@ -908,9 +1158,26 @@ fn speech_matches_the_reference() {
     let [model, projector, text, printed, reference, ref out @ ..] = paths[..] else {
         panic!("SMALLM_COMPARE_SPEECH needs five paths: model, mmproj, text, printed, reference");
     };
+    let threads = std::env::var("SMALLM_THREADS").map_or(0, |n| n.parse().expect("a number"));
+    let penalty = std::env::var("REF_PENALTY").map_or(1.0, |p| p.parse().expect("a penalty"));
+    let seed = ref_seed();
     let model = Arc::new(Model::load(model).expect("model loads"));
-    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
-    let voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
+    let file = smallm::gguf::Gguf::open(projector).expect("the mmproj file opens");
+    let projector = Arc::new(Projector::from_gguf(file, threads).expect("the mmproj file loads"));
+    let mut voice = Voice::new(Arc::clone(&model), projector).expect("the voice binds");
+    let given = |name: &str| std::env::var(name).ok();
+    if let Some(path) = given("REF_SPEAKER") {
+        let bytes = std::fs::read(&path).expect("the recording of the voice");
+        let sound = smallm::audio::wav::read_named(&bytes, &path).expect("a sound");
+        voice.clone_voice(&sound).expect("the voice is read");
+    }
+    if let Some(name) = given("REF_VOICE") {
+        voice.set_voice(&name).expect("a voice of the file");
+    }
+    if let Some(speed) = given("REF_SPEED") {
+        let speed = speed.parse().expect("a speed");
+        voice.set_speed(speed).expect("the speed is set");
+    }
     let text = std::fs::read_to_string(text).expect("a text");
     let text = text.trim_end_matches(['\n', '\r']);
     let printed = std::fs::read_to_string(printed).expect("what gen printed");
@@ -921,27 +1188,47 @@ fn speech_matches_the_reference() {
             .map(|word| word.parse().unwrap())
             .collect()
     };
-    let ids = model.tokenizer().encode_parts(&[(text, false)], false);
-    assert_eq!(ids, line("text "), "the ids of the text");
+    if voice.needs_session() {
+        let ids = model.tokenizer().encode_parts(&[(text, false)], false);
+        assert_eq!(ids, line("text "), "the ids of the text");
+    }
 
     let mut options = voice.options();
-    options.sampler = smallm::SamplerConfig {
-        temperature: 0.0,
-        seed: ref_seed(),
-        ..Default::default()
+    options.sampler = match voice.kind() == "zonos3_gen" {
+        // Its own settings, at llama.cpp's temperature and seed.
+        true => smallm::SamplerConfig {
+            temperature: ref_temp(),
+            seed,
+            ..options.sampler
+        },
+        false => smallm::SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: penalty,
+            repeat_last_n: usize::MAX,
+            seed,
+            ..Default::default()
+        },
     };
-    let options = Options { ..options };
     let config = SessionConfig {
-        n_ctx: 1024,
+        n_ctx: 2048,
         cache: CacheType::F16,
+        threads,
+        batch_threads: threads,
         ..Default::default()
     };
-    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
     let start = std::time::Instant::now();
-    let spoken = voice
-        .speak(&mut session, text, &options, |_| true)
-        .expect("speech");
+    let spoken = match voice.needs_session() {
+        true => {
+            let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+            voice.speak(&mut session, text, &options, |_| true)
+        }
+        false => voice.say(text, &options, |_| true),
+    };
+    let spoken = spoken.expect("speech");
     let took = start.elapsed();
+    if let Ok(paths) = std::env::var("SMALLM_SYNTH_INPUT") {
+        write_synth_input(&model, &voice, &spoken, &paths);
+    }
     let ours = &spoken.written.codes;
     if let [out] = out {
         let bytes: Vec<u8> = spoken
@@ -964,6 +1251,28 @@ fn speech_matches_the_reference() {
         spoken.samples.len().min(reference.len()),
         decibels(&spoken.samples, &reference),
     );
+    if voice.kind() == "zonos3_gen" {
+        // The rows the language model read, after those of silence. The
+        // last row, which ends the speech, is not read.
+        let rows = printed.lines().filter_map(|line| line.strip_prefix("row "));
+        let skip = smallm::media::synth::zonos3::PREFILL;
+        let codes = rows.skip(skip).flat_map(|line| line.split_whitespace());
+        let theirs: Vec<u32> = codes.map(|word| word.parse().unwrap()).collect();
+        let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+        let codebooks = smallm::media::synth::zonos3::CODEBOOKS;
+        println!(
+            "{} codes here, {} in llama.cpp's, the same for the first {same}",
+            ours.len(),
+            theirs.len() + codebooks
+        );
+        assert!(same >= codebooks, "the first rows differ");
+        let ratio = ours.len() as f64 / (theirs.len() + codebooks) as f64;
+        assert!(
+            (ratio - 1.0).abs() < 0.25,
+            "the speech is of another length"
+        );
+        return;
+    }
     if voice.kind() == "lfm3a_gen" {
         // The line "N frames, M samples ..." that ends LFM3's speech.
         let frames = printed.lines().find_map(|line| {
@@ -999,7 +1308,45 @@ fn speech_matches_the_reference() {
         }
         return;
     }
+    if voice.kind() == "voxcpm2_gen" {
+        // VoxCPM2 writes no tokens, and `gen` prints one of no meaning for
+        // each of its patches.
+        let theirs = line("tokens ").len();
+        let made = spoken.written.generated_tokens;
+        println!("{made} patches here, {theirs} in llama.cpp's");
+        assert_eq!(made, theirs, "as many patches");
+        assert!(spectra > 10.0, "the same patches sound different");
+        return;
+    }
+    if !voice.needs_session() {
+        // Kokoro writes no tokens. Where every phoneme lasts as long in
+        // both, the waves are as long.
+        let (ours, theirs) = (spoken.samples.len(), reference.len());
+        println!("{ours} samples here, {theirs} in llama.cpp's");
+        assert!(
+            ours * 10 >= theirs * 9 && ours * 9 <= theirs * 10,
+            "the speech is of another length"
+        );
+        if ours == theirs {
+            assert!(spectra > 10.0, "the same phonemes sound different");
+        }
+        return;
+    }
     let theirs = line("tokens ");
+    if voice.kind() == "pockettts_gen" {
+        // A token printed for each frame, and one for the step that ended
+        // the speech: as many frames, give or take a tenth.
+        let (frames, theirs) = (
+            spoken.written.generated_tokens,
+            theirs.len().saturating_sub(1),
+        );
+        println!("{frames} frames here, {theirs} in llama.cpp's");
+        assert!(
+            frames.abs_diff(theirs) * 10 <= theirs.max(10),
+            "the frames differ"
+        );
+        return;
+    }
     let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
     println!(
         "{} tokens here, {} in llama.cpp's, the same for the first {same}",
@@ -1010,6 +1357,389 @@ fn speech_matches_the_reference() {
     if same == theirs.len().saturating_sub(1) {
         assert!(spectra > 10.0, "the same tokens sound different");
     }
+}
+
+/// Compares what a model that listens as it speaks (Moshi) answers to a
+/// recording with what llama.cpp's loop answers, from `tools/reference/gen.c`,
+/// each text token and code the most likely one:
+///
+/// ```sh
+/// gen listen model.gguf mmproj.gguf heard.f32 reference.f32 > printed.txt
+/// SMALLM_COMPARE_LISTEN="model.gguf mmproj.gguf heard.f32 printed.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `heard.f32` holds raw 32-bit samples at 24 kHz. It prints where the text
+/// tokens part, if they do, and how far apart the waves and their spectra
+/// are. A sixth path is where to write this engine's wave.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn listening_matches_the_reference() {
+    use smallm::audio::wav::Sound;
+    use smallm::media::Projector;
+    use smallm::speech::Listener;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_LISTEN") else {
+        eprintln!("set SMALLM_COMPARE_LISTEN to \"model mmproj heard printed reference [out]\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, projector, heard, printed, reference, ref out @ ..] = paths[..] else {
+        panic!("SMALLM_COMPARE_LISTEN needs five paths: model, mmproj, heard, printed, reference");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let listener = Listener::new(Arc::clone(&model), projector).expect("the listener binds");
+    let sound = Sound {
+        samples: floats(heard),
+        rate: 24_000,
+    };
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let theirs: Vec<u32> = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("tokens "))
+        .expect("gen printed the tokens")
+        .split_whitespace()
+        .map(|word| word.parse().unwrap())
+        .collect();
+    let mut options = listener.options();
+    options.sampler = smallm::SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let config = SessionConfig {
+        n_ctx: 2048,
+        cache: CacheType::F16,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    let start = std::time::Instant::now();
+    let answer = listener
+        .answer(&mut session, &sound, &options, |_| true)
+        .expect("an answer");
+    let took = start.elapsed();
+    let same = answer
+        .text
+        .iter()
+        .zip(&theirs)
+        .take_while(|(a, b)| a == b)
+        .count();
+    println!(
+        "{} text tokens here, {} in llama.cpp's, the same for the first {same}",
+        answer.text.len(),
+        theirs.len()
+    );
+    let spoken = &answer.spoken;
+    if let [out] = out {
+        let bytes: Vec<u8> = spoken
+            .samples
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(out, bytes).expect("the wave is written");
+    }
+    let reference = floats(reference);
+    println!(
+        "{:.2} s of speech in {:.2} s: over {} samples the waves agree to {:.1} dB, their spectra \
+         to {:.1} dB",
+        spoken.seconds(),
+        took.as_secs_f64(),
+        spoken.samples.len().min(reference.len()),
+        decibels(&spoken.samples, &reference),
+        spectral_decibels(&spoken.samples, &reference),
+    );
+    assert_eq!(answer.text.len(), theirs.len(), "a token a frame");
+    assert_eq!(spoken.samples.len(), reference.len(), "as many samples");
+    assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
+}
+
+/// Compares the codes ZONOS3's heads read off llama.cpp's own hidden
+/// states with the codes llama.cpp's loop read off them, from
+/// `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32 > printed.txt
+/// SMALLM_COMPARE_CODES="mmproj.gguf states.f32 printed.txt" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The states are those each frame was read off, so the heads and the
+/// draws alone are compared: each row of codes with the `row` line `gen`
+/// printed for it, and the frames the rows make with the `wav` lines.
+/// `REF_TEMP` and `REF_SEED` set the temperature and the seed, as they do
+/// for `gen`. Where they draw,
+/// the noise is llama.cpp's `std::mt19937`, so the codes are the same where
+/// the scores are. With ZONOS3-Mini in Q8_0 or Q2_K, and llama.cpp given
+/// the mmproj file in 32-bit floats, every row and every frame are the
+/// same, the most likely codes and those drawn at 0.75 with seed 42. Given
+/// the file's own 16-bit floats, llama.cpp rounds each state to 16 bits for
+/// the heads, and a draw at 0.75 moves at the fifth row.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn zonos3_codes_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::zonos3::{CODEBOOKS, Draw, PREFILL, Rows, Zonos3};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_CODES") else {
+        eprintln!("set SMALLM_COMPARE_CODES to \"mmproj states printed\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, states, printed] = paths[..] else {
+        panic!("SMALLM_COMPARE_CODES needs three paths: mmproj, states, printed");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let zonos3 = Zonos3::bind(&projector).expect("ZONOS3's synthesizer binds");
+    let (temperature, seed) = (ref_temp(), ref_seed() as u32);
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let numbers_of = |prefix: &str| -> Vec<Vec<u32>> {
+        let lines = printed.lines().filter_map(|line| line.strip_prefix(prefix));
+        lines
+            .map(|line| {
+                line.split_whitespace()
+                    .map(|w| w.parse().unwrap())
+                    .collect()
+            })
+            .collect()
+    };
+    let theirs = numbers_of("row ");
+    let frames: Vec<u32> = numbers_of("wav ").concat();
+    let states = floats(states);
+    let width = zonos3.width();
+    let mut rows = Rows::new(Draw::new(temperature, 80, 0.69, 2.4, 96, seed));
+    assert_eq!(&theirs[..PREFILL], rows.silence(), "the rows of silence");
+    let (mut same, mut done) = (0, false);
+    for (step, state) in states.chunks_exact(width).enumerate() {
+        let logits = zonos3.logits(&projector, state).expect("logits");
+        let (row, ended) = rows.next(&logits);
+        done = ended;
+        match theirs.get(PREFILL + step) {
+            Some(their) if their[..] == row[..] => same += 1,
+            Some(their) => {
+                println!("row {step} differs: {row:?} here, {their:?} in llama.cpp's");
+                break;
+            }
+            None => {}
+        }
+    }
+    let written = rows.written().len();
+    println!(
+        "{written} rows here from {} states, {} in llama.cpp's, the same for the first {same}; \
+         the speech ended: {done}",
+        states.len() / width,
+        theirs.len() - PREFILL,
+    );
+    let ours = rows.frames();
+    println!(
+        "{} frames here, {} in llama.cpp's, the same: {}",
+        ours.len() / CODEBOOKS,
+        frames.len() / CODEBOOKS,
+        ours == frames
+    );
+    assert_eq!(same, theirs.len() - PREFILL, "the rows part");
+    assert_eq!(ours, frames, "the frames differ");
+}
+
+/// Compares the hidden states of ZONOS3's language model with those that
+/// llama.cpp's loop read each frame off, from `tools/reference/gen.c`,
+/// with the model reading llama.cpp's rows:
+///
+/// ```sh
+/// gen speak model.gguf mmproj.gguf text.txt wave.f32 states.f32 > printed.txt
+/// SMALLM_COMPARE_ZONOS3="model.gguf mmproj.gguf text.txt printed.txt states.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The prompt is built as the loop builds it: the voice `gen` printed, or
+/// the row of the speaker of the clip it printed (`REF_SPEAKER`), the
+/// condition tokens, the text and the rows of silence. Each state is held
+/// to llama.cpp's, which shows how far the arithmetic of the two engines
+/// moves the codes the heads read off them.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn zonos3_states_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::zonos3::Zonos3;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_ZONOS3") else {
+        eprintln!("set SMALLM_COMPARE_ZONOS3 to \"model mmproj text printed states\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, projector, text, printed, states] = paths[..] else {
+        panic!("SMALLM_COMPARE_ZONOS3 needs five paths: model, mmproj, text, printed, states");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let zonos3 = Zonos3::bind(&projector).expect("ZONOS3's synthesizer binds");
+    let text = std::fs::read_to_string(text).expect("a text");
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let voice = printed.lines().find_map(|line| line.strip_prefix("voice "));
+    let rows: Vec<Vec<u32>> = printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("row "))
+        .map(|line| {
+            line.split_whitespace()
+                .map(|w| w.parse().unwrap())
+                .collect()
+        })
+        .collect();
+    let theirs = floats(states);
+    let width = zonos3.width();
+    let tokenizer = model.tokenizer();
+    let mut tokens: Vec<u32> = ["<|loudness_unk|>", "<|fmax_unk|>", "<|speaking_rate_unk|>"]
+        .iter()
+        .map(|name| tokenizer.find(name.as_bytes()).expect("a condition token"))
+        .collect();
+    tokens.extend(tokenizer.encode(text.trim(), true, false));
+    let exact = std::env::var("SMALLM_COMPARE_EXACT").is_ok_and(|value| value == "1");
+    let config = SessionConfig {
+        n_ctx: 2048,
+        kernels: exact.then(smallm::kernels::exact),
+        cache: if exact {
+            CacheType::F32
+        } else {
+            CacheType::F16
+        },
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    if let Some(voice) = voice {
+        let rows = zonos3
+            .voice(&projector, voice)
+            .expect("a voice")
+            .expect("the voice");
+        session
+            .eval_hidden(Input::Embeddings(&rows), |_, _| {})
+            .expect("the voice");
+    }
+    if let Some(clip) = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("speaker "))
+    {
+        let mect = smallm::media::synth::Mect::bind(&projector).expect("a speaker encoder");
+        let bytes = std::fs::read(clip).expect("the clip");
+        let sound = smallm::audio::wav::read(&bytes).expect("a WAV file");
+        let row = mect
+            .speaker(&projector, &sound.samples, sound.rate)
+            .expect("a row");
+        session
+            .eval_hidden(Input::Embeddings(&row), |_, _| {})
+            .expect("the speaker");
+    }
+    session
+        .eval_hidden(Input::Tokens(&tokens), |_, _| {})
+        .expect("the text");
+    let prefill = smallm::media::synth::zonos3::PREFILL;
+    let mut state = vec![0.0; width];
+    let mut read = |session: &mut Session, rows: &[Vec<u32>]| {
+        let embedded: Vec<f32> = rows
+            .iter()
+            .flat_map(|row| zonos3.row(&projector, row).expect("a row"))
+            .collect();
+        session
+            .eval_hidden(Input::Embeddings(&embedded), |_, row| {
+                state.copy_from_slice(row)
+            })
+            .expect("the rows");
+        state.clone()
+    };
+    let mut ours = read(&mut session, &rows[..prefill]);
+    for (step, their) in theirs.chunks_exact(width).enumerate() {
+        let found = agreement(&ours, their);
+        let logits = |state: &[f32]| zonos3.logits(&projector, state).expect("logits");
+        let scores = agreement(&logits(&ours), &logits(their));
+        println!(
+            "state {step}: cosine {:.6}, max error {:.4}; scores: cosine {:.6}, max error {:.4}",
+            found.cosine, found.max_error, scores.cosine, scores.max_error
+        );
+        let Some(row) = rows.get(prefill + step) else {
+            break;
+        };
+        ours = read(&mut session, std::slice::from_ref(row));
+    }
+}
+
+/// Compares the row that ZONOS3's or Qwen3-TTS's speaker encoder makes of a
+/// clip with llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// REF_SPEAKER=clip.wav gen ref model.gguf mmproj.gguf reference.f32
+/// SMALLM_COMPARE_SPEAKER="mmproj.gguf clip.wav reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// Give both the clip at the rate the encoder reads, 16 kHz for ZONOS3 and
+/// 24 kHz for Qwen3-TTS: each engine resamples others its own way.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn speaker_rows_match_the_reference() {
+    use smallm::media::synth::{Ecapa, Mect};
+    use smallm::media::{Kind, Projector};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_SPEAKER") else {
+        eprintln!("set SMALLM_COMPARE_SPEAKER to \"mmproj clip reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, clip, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_SPEAKER needs three paths: mmproj, clip, reference");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let encoder = projector.settings(Kind::Sound).expect("a speaker encoder");
+    let bytes = std::fs::read(clip).expect("a clip");
+    let sound = smallm::audio::wav::read(&bytes).expect("a WAV file");
+    let start = std::time::Instant::now();
+    let row = match encoder.projector.as_str() {
+        "qwen3tts_spkenc" => Ecapa::bind(&projector).and_then(|it| it.embed(&projector, &sound)),
+        _ => {
+            Mect::bind(&projector).and_then(|it| it.speaker(&projector, &sound.samples, sound.rate))
+        }
+    };
+    let row = row.expect("a row");
+    let took = start.elapsed();
+    let reference = floats(reference);
+    assert_eq!(row.len(), reference.len(), "one row as wide");
+    let found = agreement(&row, &reference);
+    println!(
+        "{:.1} s of a speaker in {:.3} s: max error {:.5}, cosine {:.7}",
+        sound.seconds(),
+        took.as_secs_f64(),
+        found.max_error,
+        found.cosine
+    );
+    assert!(found.cosine > 0.999, "the rows point elsewhere");
+}
+
+/// Writes the codes and the rows that Kokoro's synthesizer read for a text
+/// of one piece to the two files of `paths`: the padding token around the
+/// phonemes, and the style of the voice (`REF_VOICE`, or the first) and the
+/// text model's states.
+fn write_synth_input(
+    model: &Arc<Model>,
+    voice: &smallm::speech::Voice,
+    spoken: &smallm::speech::Spoken,
+    paths: &str,
+) {
+    use smallm::media::synth::Synth;
+    use smallm::model::{Embedder, Pooling};
+    let [codes_path, rows_path] = paths.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("SMALLM_SYNTH_INPUT names two files: codes and rows");
+    };
+    let pad = model.tokenizer().bos().unwrap_or(0);
+    let mut codes = vec![pad];
+    codes.extend_from_slice(&spoken.written.codes);
+    codes.push(pad);
+    let projector = voice.projector();
+    let Synth::Kokoro(synth) = Synth::bind(projector).expect("a synthesizer") else {
+        panic!("only Kokoro's synthesizer reads codes and rows");
+    };
+    let name = std::env::var("REF_VOICE").unwrap_or_else(|_| synth.voices()[0].clone());
+    let mut rows = synth
+        .style(projector, &name, codes.len() - 2)
+        .expect("a style");
+    let mut reader = Embedder::with_pooling(Arc::clone(model), 0, Pooling::Each).unwrap();
+    rows.extend(reader.embed(&codes).expect("the text model's states"));
+    let text: Vec<String> = codes.iter().map(u32::to_string).collect();
+    std::fs::write(codes_path, text.join(" ")).expect("the codes are written");
+    let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(rows_path, bytes).expect("the rows are written");
 }
 
 /// How far the magnitudes of the spectra of two waves are apart, as
@@ -1134,4 +1864,65 @@ fn tts_prompts_match_the_reference() {
         start.elapsed().as_secs_f64()
     );
     assert_eq!(same, total, "some prompts differ");
+}
+
+/// Compares the patch of latents that VoxCPM2's synthesizer makes of a
+/// hidden state, and the row its language model reads next, with
+/// llama.cpp's `GEN_CODE` step, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// gen code model.gguf mmproj.gguf 0 state.f32 reference.f32
+/// SMALLM_COMPARE_VOXCPM2="mmproj.gguf state.f32 reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The state is that of the last row of a prompt, which makes the first
+/// patch. The residual LM reads it alone, the patch before is zeros, and the
+/// flow starts from noise of the seed `REF_SEED` (42), as llama.cpp draws it.
+/// With `REF_FLASH=0` and the mmproj file in 32-bit floats, llama.cpp
+/// computes in floats as this engine does.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn voxcpm2_steps_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::Synth;
+    use smallm::media::synth::voxcpm2::Flow;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_VOXCPM2") else {
+        eprintln!("set SMALLM_COMPARE_VOXCPM2 to \"mmproj state reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, state, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_VOXCPM2 needs three paths: mmproj, state, reference");
+    };
+    let seed = std::env::var("REF_SEED").map_or(42, |seed| seed.parse().expect("a seed"));
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let Synth::VoxCpm2(synth) = Synth::bind(&projector).expect("the synthesizer binds") else {
+        panic!("not VoxCPM2's synthesizer");
+    };
+    let state = floats(state);
+    let start = std::time::Instant::now();
+    let mut generation = synth.start(seed);
+    let frame = synth
+        .frame(&projector, &mut generation, &state, None, &Flow::default())
+        .expect("a patch");
+    let took = start.elapsed();
+    let reference = floats(reference);
+    let (next, patch) = reference.split_at(synth.text_width());
+    for (what, ours, theirs) in [
+        ("patch", &frame.patch, patch),
+        ("next row", &frame.next, next),
+    ] {
+        let found = agreement(ours, theirs);
+        println!(
+            "{what}: max error {:.6}, cosine {:.8}",
+            found.max_error, found.cosine
+        );
+        assert!(found.cosine > 0.999, "the {what} points elsewhere");
+    }
+    println!(
+        "a patch in {:.3} s, the stop head says {}",
+        took.as_secs_f64(),
+        frame.stop
+    );
 }

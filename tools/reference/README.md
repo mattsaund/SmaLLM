@@ -390,7 +390,7 @@ runs those synthesizers through libmtmd's `mtmd_gen_audio_process`, as
 
 ```sh
 cc -O2 tools/reference/gen.c -o gen -Illama.cpp/include -Illama.cpp/ggml/include \
-    -Illama.cpp/tools/mtmd -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base
+    -Illama.cpp/tools/mtmd -Lllama.cpp/build/bin -lmtmd -lllama -lggml -lggml-base -ldl
 ./gen speak Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf text.txt wave.f32 states.f32
 ./gen wav Soprano-1.1-80M-Q8_0.gguf mmproj-Soprano-1.1-80M-F16.gguf states.f32 wave.f32
 ```
@@ -404,15 +404,45 @@ and writes the samples and the hidden states that the synthesizer was given.
 channels. `REF_SEED` seeds the noise of synthesizers that draw some (42 by
 default), so that SmaLLM can draw the same.
 
+`speak` speaks with the file's first voice where it has some, as `llama-tts`
+does. `REF_VOICE` names another, and `REF_SPEAKER` a recording whose voice to
+clone. Give it at the model's rate: llama.cpp resamples others its own way,
+and the voices would differ. `ref` writes the rows that the encoder of
+speakers makes of it. `REF_SPEED` sets the pace, `REF_PENALTY` a penalty on
+repeats, which Chatterbox needs, and `REF_TEMP` the temperature of the codes
+that the helper draws itself (0, the most likely, by default). Qwen3-TTS's
+helper draws at random whatever it says, until `REF_TOP_K=1`. `REF_FLASH=0`
+turns off flash attention, as for `media.c`. With it and with both files in
+floats (`to_f32.py`), the two engines compute the same arithmetic, and their
+codes can be held to each other to the last one.
+
 LFM3's loop reads a prompt that `llama-tts` renders with the model's "tts"
 chat template. A C program cannot run the template, so `speak` writes it as
 the template does in its own language and voice, English and female, and
 prints its ids. LFM3's synthesizer draws the order of each frame's
 codebooks from the seed, even when it takes the most likely codes.
 
-`tests/compare.rs` holds SmaLLM to all three. Given the same states, it
-compares the waves of the synthesizers alone, and LFM3's codes drawn from
-them as well. Given codes, it compares a codec alone, and given a state, one
-`GEN_CODE` step. Given the text, it compares the tokens and then the waves
-of the whole loop. LFM3 writes no tokens: there it compares the prompt's
-length and the frames by their sound.
+`listen` runs a model that listens as it speaks, Moshi's Hibiki, on raw
+32-bit samples at 24 kHz, a frame at a time as llama-server's realtime API
+runs it, each text token and code the most likely one. It prints the text
+tokens and writes the samples.
+
+Some loops pick the codes of each frame in the helper, which shows none of
+them: ZONOS3's reads ten codes off each hidden state. `gen.c` defines
+`mtmd_gen_audio_process` itself, which takes the place of libmtmd's for the
+helper's calls too, and so `speak` prints a `row` line for each row of codes
+the language model reads and a `wav` line for the frames each `GEN_WAV`
+step decodes. For ZONOS3, the file of states then holds the state that
+each frame was read off, the last one too. `wav` flushes ZONOS3's
+synthesizer, which makes its wave a piece at a time, so that it writes all
+of the wave.
+
+`tests/compare.rs` holds SmaLLM to all of them. Given the same states, it
+compares the waves of the synthesizers alone, and LFM3's and ZONOS3's codes
+drawn from them as well. Given codes, it compares a codec alone, and given
+a state, one `GEN_CODE` step. Given the text, it compares the tokens and
+then the waves of the whole loop. Some models write no tokens. There it
+compares the frames by their sound (LFM3), their number (Pocket TTS,
+VoxCPM2), the rows of codes (ZONOS3), or the length of the wave (Kokoro). It
+also compares the rows of a speaker's clip, and what Moshi answers to a
+recording.
