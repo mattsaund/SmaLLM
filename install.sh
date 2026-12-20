@@ -55,6 +55,11 @@ find_packages() {
             *) [ ! -d "$dir" ] || PATH="$PATH:$dir" ;;
         esac
     done
+    # illumos's sh is ksh93. It leaves out the folders that were not there when
+    # it first used the path, until the path changes.
+    whole_path=$PATH
+    PATH=/usr/bin
+    PATH=$whole_path
 }
 find_packages
 
