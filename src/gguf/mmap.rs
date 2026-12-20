@@ -126,7 +126,8 @@ impl Mapping {
     /// the system cannot drop the weights under memory pressure and read
     /// them again later. This gives up the on-demand loading, so it is for
     /// machines with slow storage and memory to spare. It fails when the
-    /// file is larger than the process may lock (`ulimit -l` on Linux).
+    /// file is larger than the process may lock (`ulimit -l` on Linux), and
+    /// for anyone but root on DragonFly BSD, illumos and Solaris.
     #[cfg(unix)]
     pub fn lock(&self) -> std::io::Result<()> {
         if self.len == 0 {
@@ -430,14 +431,23 @@ mod tests {
     }
 
     /// A small file locks within the smallest usual limit (64 KB). A
-    /// mapping that exceeds the limit reports the system's error instead.
+    /// mapping that exceeds the limit reports the system's error instead, and
+    /// so does any where only root may lock memory.
     #[cfg(unix)]
     #[test]
     fn a_small_mapping_can_be_locked() {
         let path = std::env::temp_dir().join(format!("smallm-mmap-lock-{}", std::process::id()));
         std::fs::write(&path, vec![7u8; 16 * 1024]).unwrap();
         let map = Mapping::open(&path).unwrap();
-        map.lock().unwrap();
+        let for_root = cfg!(any(
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris"
+        ));
+        match map.lock() {
+            Err(error) if for_root && error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            locked => locked.unwrap(),
+        }
         assert_eq!(map.as_slice()[16 * 1024 - 1], 7);
         drop(map);
         std::fs::remove_file(&path).unwrap();
