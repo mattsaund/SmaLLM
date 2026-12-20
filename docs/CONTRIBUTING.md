@@ -29,8 +29,10 @@ cargo fmt --all -- --check
 ```
 
 CI runs all of these on Linux, macOS and Windows, on x86-64 and ARM. It also
-runs the tests for 32-bit ARM and RISC-V under emulation, and checks that
-the oldest supported Rust still builds everything without warnings.
+runs the tests and `install.sh` on FreeBSD, OpenBSD, NetBSD, DragonFly BSD and
+illumos, each in a virtual machine, runs the tests for 32-bit ARM and RISC-V
+under emulation, and checks that the oldest supported Rust still builds
+everything without warnings.
 
 ### Tests that need model files
 

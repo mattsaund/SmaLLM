@@ -11,6 +11,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   byte. It changes tall images that shrink a lot, by a few levels in some
   pixels. Models released before October 2026 were trained with the old
   order, which llama.cpp keeps.
+- **FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos.** `install.sh`
+  works on them, with the program each has for downloads and its own
+  packages, and builds SmaLLM from source there. CI runs every test on
+  them, in virtual machines. The width of the terminal is right on illumos,
+  Solaris, Haiku and Linux on POWER, which number that request their own
+  way.
 
 ## 0.8.1 - 2026-12-15
 

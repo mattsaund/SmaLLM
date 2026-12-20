@@ -75,7 +75,9 @@ Dequantization is bit-exact with ggml for every format, checked by
 `tests/quant.rs`. Weights stay in the file's format and are memory mapped.
 Loading takes milliseconds and allocates no memory for weights.
 
-**Platforms.** Linux, macOS and Windows. x86-64 with AVX2 and ARM64 with
+**Platforms.** Linux, macOS and Windows, each with programs in the releases, and
+FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos, where `install.sh` builds
+it from source. Those five are tested on x86-64. x86-64 with AVX2 and ARM64 with
 NEON get hand-written kernels, selected at startup. Everything else,
 including 32-bit ARM and RISC-V, runs portable code. GPUs run models with plain
 attention and feed-forward networks, the Llama, Qwen, Gemma 1 to 3 and Phi kind.
