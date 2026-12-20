@@ -20,7 +20,7 @@ use crate::args::{self, Args, Spec, switch};
 use crate::models::{self, human_bytes};
 use crate::screen::{Screen, clock};
 use crate::sha256::Sha256;
-use smallm::gguf::Part;
+use smallm::gguf::{Gguf, Part};
 use smallm::json::Json;
 
 /// Quantizations to prefer when the user names none, best first. Q4_K_M is
@@ -626,17 +626,30 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
         }
         if encoder_file.is_file() {
             match smallm::media::Projector::open(&encoder_file) {
-                Ok(_) => screen.log("Checked", "its encoder of images"),
+                Ok(file) if file.synth().is_some() => {
+                    screen.log("Checked", "the synthesizer it speaks through")
+                }
+                Ok(_) => screen.log("Checked", "its encoder of images or sounds"),
                 Err(error) => screen.warn(
                     "Warning",
-                    &format!("this version of smallm cannot read images with it yet: {error}"),
+                    &format!("this version of smallm cannot use its mmproj file yet: {error}"),
                 ),
             }
         }
         screen.log("Saved", &first.display().to_string());
     }
     screen.finish();
-    println!("Run it with: smallm run {name}");
+    // A speech model speaks and does not chat, unless it sees as well, as
+    // LFM3-Omni does.
+    let file = Gguf::open(&encoder_file).ok();
+    let has = |key: &str| file.as_ref().and_then(|file| file.get_bool(key)) == Some(true);
+    let speaks = has("clip.has_gen_audio_encoder");
+    if !speaks || has("clip.has_vision_encoder") {
+        println!("Run it with: smallm run {name}");
+    }
+    if speaks {
+        println!("Have it speak with: smallm speak {name} \"Hello there.\"");
+    }
     Ok(())
 }
 
