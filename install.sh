@@ -1,7 +1,10 @@
 #!/bin/sh
-# Install SmaLLM on Linux or macOS.
+# Install SmaLLM on Linux, macOS, illumos, a BSD, or anything like them.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
+#
+# A BSD comes without curl, and with a program of its own that does the same:
+# `fetch -qo -` on FreeBSD and DragonFly, `ftp -Vo -` on OpenBSD and NetBSD.
 #
 # Downloads the ready-made binary from the latest GitHub release and checks
 # it against the release's SHA-256 list. Linux binaries are static, so they
@@ -38,6 +41,45 @@ REF="${SMALLM_REF:-main}"
 PREFIX="${SMALLM_PREFIX:-$HOME/.local/bin}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+SYSTEM="$(uname -s)"
+
+# What there is to download with: curl, the program the BSD came with, or
+# wget. `fetch` and `ftp` are other programs altogether anywhere else.
+case "$SYSTEM" in
+    FreeBSD | DragonFly) fetchers="curl fetch wget" ;;
+    OpenBSD | NetBSD) fetchers="curl ftp wget" ;;
+    *) fetchers="curl wget" ;;
+esac
+FETCHER=""
+for program in $fetchers; do
+    if have "$program"; then
+        FETCHER=$program
+        break
+    fi
+done
+
+# download URL: writes what is at URL to standard output.
+download() {
+    case "$FETCHER" in
+        curl) curl -fsSL "$1" ;;
+        fetch) fetch -q -o - "$1" ;;
+        ftp) ftp -V -o - "$1" ;;
+        wget) wget -q -O - "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# size_at URL: how many bytes there are at URL, from its headers alone. 0
+# where the program at hand cannot ask.
+size_at() {
+    case "$FETCHER" in
+        curl) curl -fsSIL "$1" 2>/dev/null | tr -d '\r' |
+            awk 'tolower($1) == "content-length:" { size = $2 } END { print size + 0 }' ;;
+        fetch) fetch -s "$1" 2>/dev/null | awk '{ size = $1 } END { print size + 0 }' ;;
+        *) echo 0 ;;
+    esac
+}
 
 # --- the screen ----------------------------------------------------------------
 #
@@ -197,34 +239,76 @@ fi
 
 # --- what SmaLLM needs from the system -----------------------------------------
 #
-# pkg_install installs system packages with the system's package manager,
-# through sudo when this is not root. It runs in the foreground, so sudo can
-# ask for a password. It fails where there is no package manager it knows.
+# pkg_install installs system packages with the system's package manager, as
+# root. It runs in the foreground, so that whatever makes it root can ask for
+# a password. It fails where there is no package manager it knows.
 
-pkg_install() {
-    clear_bar
-    as_root=
-    if [ "$(id -u)" != 0 ]; then
-        have sudo || return 1
-        as_root=sudo
-    fi
-    if have apt-get; then
-        $as_root apt-get update -qq && $as_root apt-get install -y -qq "$@"
-    elif have dnf; then
-        $as_root dnf install -y -q "$@"
-    elif have yum; then
-        $as_root yum install -y -q "$@"
-    elif have pacman; then
-        $as_root pacman -S --noconfirm --needed "$@"
-    elif have zypper; then
-        $as_root zypper --non-interactive install "$@"
-    elif have apk; then
-        $as_root apk add --quiet "$@"
-    elif have xbps-install; then
-        $as_root xbps-install -y "$@"
+# The package manager this system has, by the name of its command.
+package_manager() {
+    case "$SYSTEM" in
+        FreeBSD | DragonFly) managers="pkg" ;;
+        OpenBSD) managers="pkg_add" ;;
+        NetBSD) managers="pkgin" ;;
+        SunOS) managers="pkgin pkg" ;;
+        *) managers="apt-get dnf yum pacman zypper apk xbps-install" ;;
+    esac
+    for manager in $managers; do
+        if have "$manager"; then
+            echo "$manager"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# package_name MANAGER NAME: what the manager calls `curl`, `rust` or `cc`,
+# which stands for a C compiler.
+package_name() {
+    case "$SYSTEM:$1:$2" in
+        *:apt-get:cc) echo build-essential ;;
+        *:apk:cc) echo build-base ;;
+        SunOS:pkg:cc) echo gcc14 ;;
+        *:cc) echo gcc ;;
+        *) echo "$2" ;;
+    esac
+}
+
+# Runs a command as root: directly when we are, and when we are not, through
+# sudo, or OpenBSD's doas if it has been set up, or su, which nearly every
+# system has.
+as_root() {
+    if [ "$(id -u)" = 0 ]; then
+        "$@"
+    elif have sudo; then
+        sudo "$@"
+    elif have doas && [ -f /etc/doas.conf ]; then
+        doas "$@"
+    elif have su && ( : < /dev/tty ) 2>/dev/null; then
+        log "" "installing needs root's password"
+        # One string for root's shell, of words that are ours: commands,
+        # options and the names of packages.
+        su root -c "$*" < /dev/tty
     else
         return 1
     fi
+}
+
+pkg_install() {
+    clear_bar
+    manager=$(package_manager) || return 1
+    package=$(package_name "$manager" "$1")
+    case "$manager" in
+        apt-get) as_root apt-get update -qq && as_root apt-get install -y -qq "$package" ;;
+        dnf | yum) as_root "$manager" install -y -q "$package" ;;
+        pacman) as_root pacman -S --noconfirm --needed "$package" ;;
+        zypper) as_root zypper --non-interactive install "$package" ;;
+        apk) as_root apk add --quiet "$package" ;;
+        xbps-install) as_root xbps-install -y "$package" ;;
+        pkg_add) as_root pkg_add -I "$package" ;;
+        pkgin) as_root pkgin -y install "$package" ;;
+        pkg) if [ "$SYSTEM" = SunOS ]; then as_root pkg install "$package"; else as_root pkg install -y "$package"; fi ;;
+        *) return 1 ;;
+    esac
 }
 
 # need_curl: `smallm pull` downloads models with curl.
@@ -241,39 +325,38 @@ need_curl() {
 # need_compiler: Rust links programs with the linker of a C compiler.
 need_compiler() {
     { have cc || have gcc || have clang; } && return 0
-    if [ "$(uname -s)" = Darwin ]; then
-        die "building needs Apple's command line tools: run 'xcode-select --install', then run this again"
-    fi
+    case "$SYSTEM" in
+        Darwin) die "building needs Apple's command line tools: run 'xcode-select --install', then run this again" ;;
+        # Theirs is a part of the system that can be left out when it is
+        # installed, and no package.
+        OpenBSD | NetBSD) die "building needs a C compiler: add the system's comp set, then run this again" ;;
+    esac
     warn "Missing" "a C compiler, whose linker the Rust build uses."
-    package=gcc
-    have apt-get && package=build-essential
-    have apk && package=build-base
-    ask "Install $package with the system's package manager?" ||
+    ask "Install one with the system's package manager?" ||
         die "a C compiler is needed: install gcc or clang, then run this again"
-    pkg_install "$package" ||
-        die "could not install $package: install gcc or clang, then run this again"
-    log "Installed" "$package"
+    pkg_install cc ||
+        die "could not install one: install gcc or clang, then run this again"
+    log "Installed" "a C compiler"
 }
 
 # --- steps that both routes share ------------------------------------------------
 
-# fetch URL FILE FROM TO: downloads URL to FILE while the bar moves from FROM
-# to TO percent. Logs what it fetches and how big it is.
-fetch() {
+# fetch_to URL FILE FROM TO: downloads URL to FILE while the bar moves from
+# FROM to TO percent. Logs what it fetches and how big it is.
+fetch_to() {
     url=$1
     file=$2
     from=$3
     to=$4
     name=$(basename "$file")
-    # The size comes first, from the headers alone, so the bar has a measure.
-    total=$(curl -fsSIL "$url" 2>/dev/null | tr -d '\r' |
-        awk 'tolower($1) == "content-length:" { size = $2 } END { print size + 0 }')
+    # The size comes first, so the bar has a measure.
+    total=$(size_at "$url")
     if [ "$total" -gt 0 ]; then
         log "Downloading" "$name ($(human "$total"))"
     else
         log "Downloading" "$name"
     fi
-    curl -fsSL "$url" -o "$file" 2>/dev/null &
+    download "$url" > "$file" 2>/dev/null &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         got=0
@@ -411,6 +494,10 @@ sha256_of() {
         sha256sum "$1" | cut -d' ' -f1
     elif have shasum; then
         shasum -a 256 "$1" | cut -d' ' -f1
+    elif have sha256; then
+        sha256 -q "$1"
+    elif have openssl; then
+        openssl dgst -sha256 "$1" | sed 's/.*= *//'
     else
         return 1
     fi
@@ -435,6 +522,12 @@ wants_gpu() {
     echo "${libc:-0}" | awk -F. '{ exit !($1 > 2 || ($1 == 2 && $2 >= 35)) }'
 }
 
+# checksum_of NAME: what the release's list says the file NAME has. Nothing
+# where the list does not have it.
+checksum_of() {
+    awk -v name="$1" '$2 == name || $2 == "*" name { print $1 }' "$sums"
+}
+
 prebuilt() {
     [ -z "${SMALLM_FROM_SOURCE:-}" ] || return 1
     case "$REF" in
@@ -442,15 +535,18 @@ prebuilt() {
         v[0-9]*) release="download/$REF" ;;
         *) return 1 ;;
     esac
-    have curl || return 1
-    case "$(uname -m)" in
+    [ -n "$FETCHER" ] || return 1
+    machine=$(uname -m)
+    # NetBSD and FreeBSD name some machines by their family here.
+    case "$machine" in evbarm | riscv) machine=$(uname -p) ;; esac
+    case "$machine" in
         arm64 | aarch64) arch=aarch64 ;;
         x86_64 | amd64) arch=x86_64 ;;
         armv7l | armv7) arch=armv7 ;;
         riscv64) arch=riscv64gc ;;
         *) return 1 ;;
     esac
-    case "$(uname -s)" in
+    case "$SYSTEM" in
         Darwin) target="$arch-apple-darwin" ;;
         Linux)
             case "$arch" in
@@ -462,41 +558,40 @@ prebuilt() {
                     ;;
             esac
             ;;
+        FreeBSD) target="$arch-unknown-freebsd" ;;
+        OpenBSD) target="$arch-unknown-openbsd" ;;
+        NetBSD) target="$arch-unknown-netbsd" ;;
         *) return 1 ;;
     esac
     slug=${REPO#https://github.com/}
     slug=${slug%.git}
     case "$slug" in *://* | */*/*) return 1 ;; */*) ;; *) return 1 ;; esac
     base="https://github.com/$slug/releases/$release"
-    archive="smallm-$target.tar.gz"
 
     log "Looking" "for a ready-made smallm for $target"
-    progress 5 "looking for a release"
+    progress 3 "looking for a release"
     WORK="$(temp_dir)" || return 1
+    # The release's list of checksums comes first. It also says which
+    # machines the release has a program for.
+    sums="$WORK/SHA256SUMS"
+    download "$base/SHA256SUMS" > "$sums" 2>/dev/null || : > "$sums"
+    # Releases before 0.7.0 have none that uses GPUs.
     case "$target" in
-        *-linux-gnu)
-            # Releases before 0.7.0 have none that uses GPUs.
-            if ! curl -fsIL "$base/$archive" >/dev/null 2>&1; then
-                target="$arch-unknown-linux-musl"
-                archive="smallm-$target.tar.gz"
-            fi
-            ;;
+        *-linux-gnu) [ -n "$(checksum_of "smallm-$target.tar.gz")" ] || target="$arch-unknown-linux-musl" ;;
     esac
-    if ! curl -fsIL "$base/$archive" >/dev/null 2>&1; then
+    archive="smallm-$target.tar.gz"
+    expected=$(checksum_of "$archive")
+    if [ -s "$sums" ] && [ -z "$expected" ]; then
         warn "Missing" "no release has one for this machine, so it will be built from source"
         return 1
     fi
-    fetch "$base/$archive" "$WORK/$archive" 10 85 || {
+    fetch_to "$base/$archive" "$WORK/$archive" 5 90 || {
         warn "Failed" "the download broke off, so it will be built from source"
         return 1
     }
-
-    # Check the download against the release's list of checksums.
-    if fetch "$base/SHA256SUMS" "$WORK/SHA256SUMS" 85 90 && actual=$(sha256_of "$WORK/$archive"); then
-        expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$WORK/SHA256SUMS")
-        if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+    if [ -n "$expected" ] && actual=$(sha256_of "$WORK/$archive"); then
+        [ "$expected" = "$actual" ] ||
             die "the download does not match its checksum. Nothing was installed."
-        fi
         log "Verified" "SHA-256 $(printf '%s' "$actual" | cut -c1-16)... matches the release"
     else
         warn "Unverified" "no checksum to compare with"
@@ -540,13 +635,21 @@ fi
 if ! have cargo; then
     if [ -x "$HOME/.cargo/bin/cargo" ]; then
         PATH="$HOME/.cargo/bin:$PATH"
+    elif [ "$SYSTEM" != Linux ] && [ "$SYSTEM" != Darwin ]; then
+        # rustup does not know every one of these systems, and their own
+        # packages have a Rust made to work there.
+        warn "Missing" "SmaLLM is written in Rust, and cargo is not installed."
+        ask "Install it with the system's package manager?" ||
+            die "cargo is required: install the rust package, then run this again"
+        pkg_install rust || die "could not install Rust: install the rust package, then run this again"
+        log "Installed" "Rust"
     else
         warn "Missing" "SmaLLM is written in Rust, and cargo is not installed."
         log "" "The Rust toolchain goes in ~/.rustup and ~/.cargo, and"
         log "" "'rustup self uninstall' removes it again."
         ask "Install it now?" || die "cargo is required: see https://rustup.rs"
-        have curl || die "curl is required to fetch rustup"
-        fetch "https://sh.rustup.rs" "$WORK/rustup-init.sh" 5 8 ||
+        [ -n "$FETCHER" ] || die "curl is required to fetch rustup"
+        fetch_to "https://sh.rustup.rs" "$WORK/rustup-init.sh" 5 8 ||
             die "could not download the Rust installer"
         run_logged 8 40 "installing Rust" sh "$WORK/rustup-init.sh" -y \
             --profile minimal --default-toolchain stable ||
@@ -575,14 +678,18 @@ else
         esac
         slug=${REPO#https://github.com/}
         slug=${slug%.git}
-        fetch "https://github.com/$slug/archive/$REF.tar.gz" "$WORK/source.tar.gz" 42 47 ||
+        fetch_to "https://github.com/$slug/archive/$REF.tar.gz" "$WORK/source.tar.gz" 42 47 ||
             die "could not download the source"
-        mkdir -p "$SRC" && tar -xzf "$WORK/source.tar.gz" -C "$SRC" --strip-components=1 ||
+        # All in one folder, whose name OpenBSD's tar cannot leave off.
+        mkdir -p "$WORK/archive" && (cd "$WORK/archive" && tar -xzf ../source.tar.gz && mv ./* "$SRC") ||
             die "could not unpack the source"
     fi
-    log "Fetched" "$REPO ($REF), $(find "$SRC" -type f -not -path '*/.git/*' | wc -l | tr -d ' ') files"
+    log "Fetched" "$REPO ($REF), $(find "$SRC" -type f ! -path '*/.git/*' | wc -l | tr -d ' ') files"
 fi
 
+# A BSD gives a program less memory than it may ask for, and NetBSD's quarter
+# of a gigabyte is not enough to compile in, so it is asked for first.
+{ ulimit -d "$(ulimit -H -d)"; } 2>/dev/null || true
 run_logged 50 97 "compiling" cargo build --release --locked --manifest-path "$SRC/Cargo.toml" --bin smallm ||
     die "the build failed: the lines above say why"
 [ -x "$SRC/target/release/smallm" ] || die "the build finished without leaving a binary"
