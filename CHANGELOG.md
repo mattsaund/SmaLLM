@@ -3,6 +3,15 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.9.0 - unreleased
+
+- **Images are resized in Pillow 13's order.** Pillow 13.0 resizes an image
+  down before across where it loses more than twice as many lines as
+  columns, and the encoders that follow Pillow now do the same, byte for
+  byte. It changes tall images that shrink a lot, by a few levels in some
+  pixels. Models released before October 2026 were trained with the old
+  order, which llama.cpp keeps.
+
 ## 0.8.1 - 2026-12-15
 
 - **Soprano speaks.** A text-to-speech model may keep its synthesizer in
