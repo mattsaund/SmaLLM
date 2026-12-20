@@ -319,6 +319,19 @@ pub fn mel_filters(
     scale: Scale,
     equal_area: bool,
 ) -> Vec<(usize, Vec<f32>)> {
+    mel_filters_to(bands, fft, rate, f64::from(rate) / 2.0, scale, equal_area)
+}
+
+/// [`mel_filters`] from nothing to `high` Hz, as librosa's `fmax` sets the
+/// top of the highest band.
+pub fn mel_filters_to(
+    bands: usize,
+    fft: usize,
+    rate: u32,
+    high: f64,
+    scale: Scale,
+    equal_area: bool,
+) -> Vec<(usize, Vec<f32>)> {
     const MIN_LOG_HZ: f64 = 1000.0;
     const LINEAR: f64 = 3.0 / 200.0;
     let min_log_mel = MIN_LOG_HZ * LINEAR;
@@ -333,7 +346,7 @@ pub fn mel_filters(
         (Scale::Slaney, true) => mel / LINEAR,
         (Scale::Slaney, false) => MIN_LOG_HZ * ((mel - min_log_mel) * log_step).exp(),
     };
-    let top = to_mel(rate as f64 / 2.0);
+    let top = to_mel(high);
     let edges: Vec<f64> = (0..bands + 2)
         .map(|i| to_hz(top * i as f64 / (bands + 1) as f64))
         .collect();
