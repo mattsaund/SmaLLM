@@ -197,7 +197,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 ### Later, for models
 
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
-      them. Experiments, taken slowly.
+      them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
+      Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
 - [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
