@@ -337,9 +337,9 @@ seconds (llama.cpp 1.3 and 2.3).
 ## Summary
 
 **Ahead:** memory (7 to 156 times less of a process's own on CPUs, 2 to 9
-times on GPUs), size (a third of llama.cpp's CPU libraries, a tenth with its
-server), and prompts. Those are 1.5 to 1.6 times as fast on average on x86,
-and 1.5 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead
+times on GPUs), size (about half of llama.cpp's CPU libraries, about a seventh
+with its server), and prompts. Those are 1.5 to 1.6 times as fast on average on
+x86, and 1.5 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead
 of the best llama.cpp build on 14 of 16 measurements of plain models, on 8 of
 11 mixtures of experts and hybrids on NVIDIA's cards and on all 6 on the M4,
 and of Ollama on all 12 it was measured on.
