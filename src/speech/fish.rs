@@ -27,7 +27,7 @@ use super::{Codes, Options, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
-use crate::media::synth::{self, Mt19937, Nucleus, Sampling, uniform_f32};
+use crate::media::synth::{self, CodeSampling, Mt19937, Nucleus, uniform_f32};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
 
@@ -165,15 +165,15 @@ impl Fish {
         let start = Instant::now();
         let sampler = &options.sampler;
         let sampling = match sampler.temperature <= 0.0 {
-            true => Sampling::GREEDY,
-            false => Sampling {
+            true => CodeSampling::GREEDY,
+            false => CodeSampling {
                 temperature: sampler.temperature,
                 top_k: sampler.top_k,
                 top_p: sampler.top_p,
                 nucleus: Nucleus::Untempered,
             },
         };
-        let again = Sampling {
+        let again = CodeSampling {
             temperature: AGAIN_TEMPERATURE,
             top_p: AGAIN_TOP_P,
             ..sampling
@@ -199,7 +199,7 @@ impl Fish {
             let fallback = synth::sample(&scores, &again, draw());
             let recent = &written[written.len().saturating_sub(RECENT)..];
             let picked = match picked > 0 && recent.contains(&(self.semantic + picked - 1)) {
-                true if sampling != Sampling::GREEDY => fallback,
+                true if sampling != CodeSampling::GREEDY => fallback,
                 _ => picked,
             };
             if picked == 0 {

@@ -98,8 +98,10 @@ pub fn help() -> String {
          codes of sound, and a vocoder, WavTokenizer, makes a wave of them.\n\
          OuteTTS reads English: letters and numbers. Soprano speaks through\n\
          the synthesizer of its mmproj file, and reads English as it is\n\
-         written: give it numbers as words. Qwen3-TTS and Fish S2 Pro speak\n\
-         through theirs too, at 24 and 44.1 kHz.\n\n\
+         written: give it numbers as words. LFM3-Omni speaks through its\n\
+         mmproj file too, in English with a female voice. Of the options of\n\
+         choosing, it takes --temp and --seed. Qwen3-TTS and Fish S2 Pro\n\
+         speak through theirs too, at 24 and 44.1 kHz.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )

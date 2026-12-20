@@ -1,3 +1,100 @@
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -865,7 +865,7 @@
+             if (is_val<value_array>(object)) {
+                 arr_size = static_cast<int64_t>(object->as_array().size());
+             } else if (is_val<value_string>(object)) {
+-                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.length());
++                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.characters().size());
+             }
+             auto s = cast_stmt<slice_expression>(this->property);
+             value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
+@@ -952,7 +952,8 @@
+                 }
+             } else { // value_string
+                 const auto * str = cast_val<value_string>(object);
+-                const auto len = str->val_str.length();
++                const auto chars = str->val_str.characters();
++                const auto len = chars.size();
+                 if (index < 0) {
+                     // Avoid negating INT64_MIN.
+                     const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
+@@ -961,10 +962,7 @@
+                         : -1;
+                 }
+                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
+-                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
+-                    if (byte) {
+-                        val = mk_val<value_string>(std::string(1, *byte));
+-                    }
++                    val = mk_val<value_string>(chars[static_cast<size_t>(index)]);
+                 }
+             }
+ 
+--- a/common/jinja/string.cpp
++++ b/common/jinja/string.cpp
+@@ -70,6 +70,18 @@
+     return {};
+ }
+ 
++std::vector<std::string> string::characters() const {
++    std::vector<std::string> out;
++    for (const char c : str()) {
++        if (out.empty() || (static_cast<unsigned char>(c) & 0xC0) != 0x80) {
++            out.emplace_back(1, c);
++        } else {
++            out.back() += c;
++        }
++    }
++    return out;
++}
++
+ bool string::equals(const string & other) const {
+     size_t part = 0, offset = 0;
+     for (const auto & left : parts) {
+--- a/common/jinja/string.h
++++ b/common/jinja/string.h
+@@ -42,6 +42,8 @@
+     bool empty() const;
+     bool equals(const string & other) const;
+     std::optional<char> byte_at(size_t index) const;
++    // the characters, as Python counts them: a lead byte and the continuation bytes after it
++    std::vector<std::string> characters() const;
+     void hash_update(hasher & hash) const noexcept;
+     bool all_parts_are_input() const;
+     bool is_uppercase() const;
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -805,7 +805,7 @@
+         {"length", [](const func_args & args) -> value {
+             args.ensure_vals<value_string>();
+             jinja::string str = args.get_pos(0)->as_string();
+-            return mk_val<value_int>(str.length());
++            return mk_val<value_int>(str.characters().size());
+         }},
+         {"startswith", [](const func_args & args) -> value {
+             args.ensure_vals<value_string, value_string>();
+@@ -954,7 +954,7 @@
+             }
+             std::string str = val_input->as_string().str();
+             try {
+-                return mk_val<value_int>(std::stoi(str, nullptr, base));
++                return mk_val<value_int>(std::stoll(str, nullptr, base));
+             } catch (...) {
+                 return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+             }
+@@ -1016,7 +1016,10 @@
+                 throw raised_exception("slice step cannot be zero");
+             }
+             auto input = args.get_pos(0);
+-            auto sliced = slice(input->as_string().str(), start, stop, step);
++            std::string sliced;
++            for (const auto & c : slice(input->as_string().characters(), start, stop, step)) {
++                sliced += c;
++            }
+             auto res = mk_val<value_string>(sliced);
+             res->val_str.mark_input_based_on(input->as_string());
+             return res;
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -4652,7 +4652,7 @@

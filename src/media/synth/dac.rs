@@ -24,7 +24,7 @@
 //! upsampling one adds what its kernel puts past a frame's rows to the next
 //! frame's, and attention looks back over a window. So the frames are
 //! decoded a few at a time, each step keeping what it needs of the frames
-//! before ([`CodecState`]), and the wave is the one a single pass over all
+//! before ([`DacState`]), and the wave is the one a single pass over all
 //! the frames makes, as the model's code decodes it. llama.cpp decodes 72
 //! frames a call and fills a shorter call with frames of code 0, whose
 //! samples it drops. Here the last chunk is as long as it is.
@@ -40,7 +40,7 @@ use crate::tensor::quant::dequantize_row;
 
 /// The decoders of the files, which differ in what the files do not say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Family {
+pub enum DacFamily {
     /// Qwen3-TTS's tokenizer (`Qwen3TTSTokenizerV2Decoder`): maps take the
     /// sums of its codebooks' rows up, and a convolution and maps go around
     /// its transformer.
@@ -64,12 +64,12 @@ pub(crate) struct Shape {
     pub eps: f32,
 }
 
-impl Family {
+impl DacFamily {
     /// llama.cpp's constants for the family.
     pub(crate) fn shape(self) -> Shape {
         let window = match self {
-            Family::Qwen3Tts => 72,
-            Family::Fish => 128,
+            DacFamily::Qwen3Tts => 72,
+            DacFamily::Fish => 128,
         };
         Shape {
             heads: 16,
@@ -187,8 +187,8 @@ struct DacBlock {
 }
 
 /// A decoder of codes, bound to the tensors of a file.
-pub struct Codec {
-    family: Family,
+pub struct Dac {
+    family: DacFamily,
     shape: Shape,
     tables: Tables,
     pre_conv: Option<Conv>,
@@ -209,28 +209,28 @@ pub struct Codec {
 /// frame, the keys and values of the last frames of each block, and what
 /// each convolution keeps of the rows before: its input's last rows, or for
 /// a transposed one, what its last rows put past them.
-pub struct CodecState {
+pub struct DacState {
     position: usize,
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
     contexts: Vec<Vec<f32>>,
 }
 
-impl Codec {
+impl Dac {
     /// Binds the decoder of a file whose kind is of `family`.
-    pub fn bind(projector: &Projector, family: Family) -> Result<Codec> {
-        Codec::bind_shaped(projector, family, family.shape())
+    pub fn bind(projector: &Projector, family: DacFamily) -> Result<Dac> {
+        Dac::bind_shaped(projector, family, family.shape())
     }
 
     /// [`bind`](Self::bind) with the constants of `shape`, which tests make
     /// small.
     pub(crate) fn bind_shaped(
         projector: &Projector,
-        family: Family,
+        family: DacFamily,
         shape: Shape,
-    ) -> Result<Codec> {
+    ) -> Result<Dac> {
         let tables = Tables::bind(projector, family)?;
-        let qwen = family == Family::Qwen3Tts;
+        let qwen = family == DacFamily::Qwen3Tts;
         let pre_conv = match qwen {
             true => Some(Conv::bind(projector, "a.gen.wav.pre_conv", 1)?),
             false => None,
@@ -280,7 +280,7 @@ impl Codec {
         let dac = (0..dacs)
             .map(|i| DacBlock::bind(projector, &format!("a.gen.wav.dac.blk.{i}")))
             .collect::<Result<Vec<_>>>()?;
-        let codec = Codec {
+        let codec = Dac {
             family,
             shape,
             tables,
@@ -403,7 +403,7 @@ impl Codec {
     /// The state of a decoder that has decoded nothing: zeros before the
     /// first frame, as the model's convolutions pad, and no frames to
     /// attend to.
-    pub fn state(&self) -> CodecState {
+    pub fn state(&self) -> DacState {
         let mut contexts = Vec::new();
         if let Some(conv) = &self.pre_conv {
             contexts.push(conv.context());
@@ -421,7 +421,7 @@ impl Codec {
             }
         }
         contexts.push(self.post_conv.context());
-        CodecState {
+        DacState {
             position: 0,
             keys: vec![Vec::new(); self.blocks.len()],
             values: vec![Vec::new(); self.blocks.len()],
@@ -442,7 +442,7 @@ impl Codec {
     pub fn decode(
         &self,
         projector: &Projector,
-        state: &mut CodecState,
+        state: &mut DacState,
         codes: &[u32],
     ) -> Result<Vec<f32>> {
         let groups = self.tables.groups;
@@ -461,8 +461,8 @@ impl Codec {
     }
 
     /// The wave of a chunk of frames.
-    fn chunk(&self, projector: &Projector, state: &mut CodecState, codes: &[u32]) -> Vec<f32> {
-        let CodecState {
+    fn chunk(&self, projector: &Projector, state: &mut DacState, codes: &[u32]) -> Vec<f32> {
+        let DacState {
             position,
             keys,
             values,
@@ -495,8 +495,8 @@ impl Codec {
         self.post_snake.apply(projector, &mut x);
         let mut wave = self.post_conv.run(projector, next(), &x);
         match self.family {
-            Family::Qwen3Tts => wave.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0)),
-            Family::Fish => wave.iter_mut().for_each(|v| *v = v.tanh()),
+            DacFamily::Qwen3Tts => wave.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0)),
+            DacFamily::Fish => wave.iter_mut().for_each(|v| *v = v.tanh()),
         }
         wave
     }
@@ -631,7 +631,7 @@ impl Codec {
 
 impl Tables {
     /// Binds the tables of a file of `family`.
-    fn bind(projector: &Projector, family: Family) -> Result<Tables> {
+    fn bind(projector: &Projector, family: DacFamily) -> Result<Tables> {
         let file = projector.gguf();
         let dims = |name: &str| -> Result<Vec<usize>> {
             file.tensor(name)
@@ -652,7 +652,7 @@ impl Tables {
             return Err(Error::format("the codebooks do not have one width"));
         }
         let maps = match family {
-            Family::Qwen3Tts => {
+            DacFamily::Qwen3Tts => {
                 let first = map(projector, "a.gen.wav.quant.first.out_proj")?;
                 let rest = map(projector, "a.gen.wav.quant.rest.out_proj")?;
                 if first.matrix.cols != width
@@ -663,7 +663,7 @@ impl Tables {
                 }
                 Some((first, rest))
             }
-            Family::Fish => None,
+            DacFamily::Fish => None,
         };
         Ok(Tables {
             first: vit::matrix_of(projector, first_name, first_entries)?,
@@ -684,7 +684,7 @@ impl Tables {
 
     /// `codes` with each one checked against its table: Qwen3-TTS's must be
     /// in it, Fish S2's and Drama 3's are kept within it.
-    fn checked(&self, family: Family, codes: &[u32]) -> Result<Vec<u32>> {
+    fn checked(&self, family: DacFamily, codes: &[u32]) -> Result<Vec<u32>> {
         let mut out = codes.to_vec();
         for (index, code) in out.iter_mut().enumerate() {
             let entries = match index % self.groups {
@@ -693,12 +693,12 @@ impl Tables {
             };
             if *code as usize >= entries {
                 match family {
-                    Family::Qwen3Tts => {
+                    DacFamily::Qwen3Tts => {
                         return Err(Error::invalid(format!(
                             "code {code} is not one of the {entries} of its codebook"
                         )));
                     }
-                    Family::Fish => *code = entries as u32 - 1,
+                    DacFamily::Fish => *code = entries as u32 - 1,
                 }
             }
         }
@@ -1295,14 +1295,14 @@ pub(crate) mod tests {
     /// transformer is 4 wide between maps. Fish's tables and transformer
     /// are 8 wide. Both then upsample by 2, and by 2 and 3 in two DAC
     /// blocks: 12 samples a frame.
-    fn tiny(family: Family, seed: u64) -> Projector {
+    fn tiny(family: DacFamily, seed: u64) -> Projector {
         tiny_with(family, seed, |_| {})
     }
 
     /// [`tiny`] with more of a file's tensors and settings, which `more`
     /// writes.
     pub(crate) fn tiny_with(
-        family: Family,
+        family: DacFamily,
         seed: u64,
         more: impl FnOnce(&mut Builder),
     ) -> Projector {
@@ -1331,7 +1331,7 @@ pub(crate) mod tests {
         };
         let f32 = TensorType::F32;
         let f16 = TensorType::F16;
-        let qwen = family == Family::Qwen3Tts;
+        let qwen = family == DacFamily::Qwen3Tts;
         let (table, width, latent) = match qwen {
             true => (4, 4, 8),
             false => (8, 8, 8),
@@ -1573,7 +1573,7 @@ pub(crate) mod tests {
 
     /// The whole decoder over all frames at once, in double precision, as
     /// the model's `forward` runs it.
-    fn oracle(projector: &Projector, family: Family, codes: &[u32]) -> Vec<f64> {
+    fn oracle(projector: &Projector, family: DacFamily, codes: &[u32]) -> Vec<f64> {
         let file = projector.gguf();
         let row = |name: &str, entries: usize, index: usize| -> Vec<f64> {
             let all = tensor(file, name);
@@ -1597,7 +1597,7 @@ pub(crate) mod tests {
             })
             .collect();
         let mut x: Vec<Vec<f64>> = match family {
-            Family::Qwen3Tts => {
+            DacFamily::Qwen3Tts => {
                 let a = apply(file, "a.gen.wav.quant.first.out_proj", &first);
                 let b = apply(file, "a.gen.wav.quant.rest.out_proj", &rest);
                 a.iter()
@@ -1605,13 +1605,13 @@ pub(crate) mod tests {
                     .map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + b).collect())
                     .collect()
             }
-            Family::Fish => first
+            DacFamily::Fish => first
                 .iter()
                 .zip(&rest)
                 .map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + b).collect())
                 .collect(),
         };
-        if family == Family::Qwen3Tts {
+        if family == DacFamily::Qwen3Tts {
             x = conv(file, "a.gen.wav.pre_conv", &x, 1);
             x = apply(file, "a.gen.wav.tfm.in_proj", &x);
         }
@@ -1705,7 +1705,7 @@ pub(crate) mod tests {
             .iter()
             .map(|r| rms(file, "a.gen.wav.tfm.output_norm.weight", r, eps))
             .collect();
-        if family == Family::Qwen3Tts {
+        if family == DacFamily::Qwen3Tts {
             x = apply(file, "a.gen.wav.tfm.out_proj", &x);
         }
         // The upsampling ConvNeXt block.
@@ -1775,8 +1775,8 @@ pub(crate) mod tests {
         let wave = conv(file, "a.gen.wav.dac.post_conv", &x, 1);
         wave.iter()
             .map(|r| match family {
-                Family::Qwen3Tts => r[0].clamp(-1.0, 1.0),
-                Family::Fish => r[0].tanh(),
+                DacFamily::Qwen3Tts => r[0].clamp(-1.0, 1.0),
+                DacFamily::Fish => r[0].tanh(),
             })
             .collect()
     }
@@ -1794,9 +1794,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_decoder_makes_the_wave_of_the_whole_sequence() {
-        for family in [Family::Qwen3Tts, Family::Fish] {
+        for family in [DacFamily::Qwen3Tts, DacFamily::Fish] {
             let projector = tiny(family, 3);
-            let codec = Codec::bind_shaped(&projector, family, SHAPE).unwrap();
+            let codec = Dac::bind_shaped(&projector, family, SHAPE).unwrap();
             assert_eq!((codec.groups(), codec.samples_per_frame()), (3, 12));
             // More frames than a chunk holds, so the chunks meet too.
             let codes = codes(CHUNK_FRAMES + 5, 11);
@@ -1814,9 +1814,9 @@ pub(crate) mod tests {
 
     #[test]
     fn frames_decoded_a_few_at_a_time_make_the_same_wave() {
-        let family = Family::Qwen3Tts;
+        let family = DacFamily::Qwen3Tts;
         let projector = tiny(family, 5);
-        let codec = Codec::bind_shaped(&projector, family, SHAPE).unwrap();
+        let codec = Dac::bind_shaped(&projector, family, SHAPE).unwrap();
         let codes = codes(9, 13);
         let whole = codec
             .decode(&projector, &mut codec.state(), &codes)
@@ -1836,16 +1836,16 @@ pub(crate) mod tests {
 
     #[test]
     fn codes_are_checked_against_their_tables() {
-        let projector = tiny(Family::Qwen3Tts, 7);
-        let codec = Codec::bind_shaped(&projector, Family::Qwen3Tts, SHAPE).unwrap();
+        let projector = tiny(DacFamily::Qwen3Tts, 7);
+        let codec = Dac::bind_shaped(&projector, DacFamily::Qwen3Tts, SHAPE).unwrap();
         let mut state = codec.state();
         assert!(codec.decode(&projector, &mut state, &[0, 0]).is_err());
         let bad = [FIRST as u32, 0, 0];
         assert!(codec.decode(&projector, &mut state, &bad).is_err());
         // Fish S2's codes past a table are its last entry, as llama.cpp
         // keeps them.
-        let projector = tiny(Family::Fish, 7);
-        let codec = Codec::bind_shaped(&projector, Family::Fish, SHAPE).unwrap();
+        let projector = tiny(DacFamily::Fish, 7);
+        let codec = Dac::bind_shaped(&projector, DacFamily::Fish, SHAPE).unwrap();
         let past = [0, 2, REST as u32 + 40];
         let last = [0, 2, REST as u32 - 1];
         let a = codec.decode(&projector, &mut codec.state(), &past).unwrap();
@@ -1855,21 +1855,21 @@ pub(crate) mod tests {
 
     #[test]
     fn broken_decoders_are_refused() {
-        let projector = tiny(Family::Qwen3Tts, 9);
+        let projector = tiny(DacFamily::Qwen3Tts, 9);
         // A Qwen3-TTS file read as Fish's has tables too narrow for its
         // transformer.
-        assert!(Codec::bind_shaped(&projector, Family::Fish, SHAPE).is_err());
+        assert!(Dac::bind_shaped(&projector, DacFamily::Fish, SHAPE).is_err());
         // Heads that do not divide the blocks' maps.
         let odd = Shape { heads: 3, ..SHAPE };
-        assert!(Codec::bind_shaped(&projector, Family::Qwen3Tts, odd).is_err());
+        assert!(Dac::bind_shaped(&projector, DacFamily::Qwen3Tts, odd).is_err());
         // A file without the decoder's tensors.
         let other = super::super::super::projector::tests::tiny();
-        assert!(Codec::bind(&other, Family::Qwen3Tts).is_err());
+        assert!(Dac::bind(&other, DacFamily::Qwen3Tts).is_err());
     }
 
     #[test]
     fn a_matrix_stored_by_inputs_multiplies() {
-        let projector = tiny(Family::Fish, 1);
+        let projector = tiny(DacFamily::Fish, 1);
         let mut rng = Rng(21);
         // Partial panels and blocks of rows and of inputs.
         for (n, inputs, outputs) in [(1, 3, 5), (200, 300, 70), (7, 64, 96)] {

@@ -424,7 +424,7 @@ mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
-    use crate::media::synth::codec::tests::tensor;
+    use crate::media::synth::dac::tests::tensor;
     use crate::testing::Rng;
 
     /// The tiny encoder's bands, channels, wide channels and row.

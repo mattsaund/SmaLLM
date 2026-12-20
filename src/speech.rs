@@ -26,16 +26,19 @@
 //!
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
-//! for each family. Soprano's is in `soprano.rs`, Qwen3-TTS's in
-//! `qwen3tts.rs` and Fish S2 Pro's in `fish.rs`.
+//! for each family. Soprano's is in `soprano.rs`, LFM3's in `lfm3.rs`,
+//! Qwen3-TTS's in `qwen3tts.rs` and Fish S2 Pro's in `fish.rs`.
 
 mod fish;
+mod lfm3;
+mod prompt;
 mod qwen3tts;
 mod soprano;
 mod speaker;
 mod text;
 mod voice;
 
+pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
 pub use voice::Voice;
 

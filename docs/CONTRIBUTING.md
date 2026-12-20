@@ -256,9 +256,6 @@ SmaLLM/
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
-│   │   ├── lfm3speech.rs    LFM3's depth decoder, which picks the codes of its speech, and
-│   │   │                    the layers it shares with the codec
-│   │   ├── lfm3codec.rs     LFM3's liquid codec: codes of speech to 24 kHz sound, a frame at a time
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
@@ -269,7 +266,11 @@ SmaLLM/
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
 │   │       ├── soprano.rs   Soprano's Vocos: hidden states to spectra, and their wave
-│   │       ├── codec.rs     codes to a wave: Qwen3-TTS's, Fish S2's and Drama 3's decoder
+│   │       ├── lfm3speech.rs  LFM3's depth decoder, which picks the codes of its speech,
+│   │       │                and the layers it shares with the codec
+│   │       ├── lfm3codec.rs LFM3's liquid codec: codes of speech to 24 kHz sound, a frame
+│   │       │                at a time
+│   │       ├── dac.rs       codes to a wave: Qwen3-TTS's, Fish S2's and Drama 3's decoder
 │   │       ├── predictor.rs the small transformer that picks the rest of a frame's codes
 │   │       ├── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
 │   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
@@ -309,7 +310,10 @@ SmaLLM/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
+│   │   ├── prompt.rs        the prompt of a model's "tts" template, with the dictionaries
+│   │   │                    of its file
 │   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
 │   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames
 │   │   └── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
 │   ├── testing.rs           synthetic models for unit tests
@@ -359,6 +363,8 @@ SmaLLM/
 │       │   ├── value.rs     values, printed and compared as Python does
 │       │   ├── eval.rs      runs the tree
 │       │   ├── filters.rs   filters, tests, methods and functions
+│       │   ├── speech.rs    the functions of llama.cpp's "tts" templates
+│       │   ├── pattern.rs   the matching language that those functions have
 │       │   ├── clock.rs     the date and time
 │       │   └── tests.rs     against what Python's jinja2 gives
 │       ├── chat.rs          messages, and the format of a conversation
@@ -381,6 +387,7 @@ SmaLLM/
 │   │   ├── images/          small PNG and JPEG files, and stb_image's hashes of them
 │   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
 │   │   ├── hear/            a sound, prompts, and what llama.cpp's encoders make of them
+│   │   ├── tts/             texts, and the prompts that speech models' templates make of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
 │   ├── images.rs            PNG and JPEG decoded to stb_image's pixels, damaged files
@@ -408,6 +415,7 @@ SmaLLM/
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs
 │       ├── gen.c            the sound of llama.cpp's synthesizers, for tests/compare.rs
+│       ├── prompt.cpp       the prompts of speech models' templates, for tests/golden/tts
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image

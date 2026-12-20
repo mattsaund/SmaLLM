@@ -40,7 +40,7 @@ use super::{Codes, Options, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
-use crate::media::synth::{self, Mt19937, Sampling, uniform_f32};
+use crate::media::synth::{self, CodeSampling, Mt19937, uniform_f32};
 use crate::model::{Input, Model, Session};
 use crate::sampler::{Sampler, SamplerConfig};
 
@@ -219,7 +219,7 @@ impl Qwen3Tts {
         let mut sampler = Sampler::for_tokenizer(options.sampler.clone(), model.tokenizer());
         let greedy = options.sampler.temperature <= 0.0;
         let frame_sampling = match greedy {
-            true => Sampling::GREEDY,
+            true => CodeSampling::GREEDY,
             false => synth::Qwen3Tts::SAMPLING,
         };
         // The code predictor's numbers, as llama.cpp draws them for it.

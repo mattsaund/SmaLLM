@@ -10,7 +10,7 @@
 //! each row after that the fast AR's row of the code picked last. One head
 //! scores the codes at every place. The backbone then reads the sum of the
 //! frame's rows in its own tables, over the root of 11. Fish's DAC
-//! ([`Codec`]) makes 2,048 samples at 44.1 kHz of each frame.
+//! ([`Dac`]) makes 2,048 samples at 44.1 kHz of each frame.
 //!
 //! llama.cpp picks the nine codes greedily, as sglang-omni does. Fish
 //! Audio's own code (`decode_one_token_ar`) draws them as it draws the
@@ -19,8 +19,8 @@
 
 use super::super::Projector;
 use super::super::vision::read_row;
-use super::codec::{Codec, Family};
-use super::predictor::{self, Frame, Nucleus, Sampling, Stack};
+use super::dac::{Dac, DacFamily};
+use super::predictor::{self, CodeFrame, CodeSampling, Nucleus, Stack};
 use crate::error::{Error, Result};
 use crate::model::Linear;
 
@@ -40,7 +40,7 @@ pub struct FishS2 {
     tables: Linear,
     entries: usize,
     first: Linear,
-    codec: Codec,
+    codec: Dac,
 }
 
 impl FishS2 {
@@ -48,7 +48,7 @@ impl FishS2 {
     /// code too: its SDK's defaults (`fish_speech/models/text2semantic/
     /// sampling.py`), top-k and top-p before the temperature, the code that
     /// crosses top-p left out.
-    pub const SAMPLING: Sampling = Sampling {
+    pub const SAMPLING: CodeSampling = CodeSampling {
         temperature: 0.7,
         top_k: 30,
         top_p: 0.7,
@@ -57,12 +57,12 @@ impl FishS2 {
 
     /// Binds the synthesizer of a file whose kind is `fish_s2_gen`.
     pub fn bind(projector: &Projector) -> Result<FishS2> {
-        FishS2::bind_with(projector, Codec::bind(projector, Family::Fish)?)
+        FishS2::bind_with(projector, Dac::bind(projector, DacFamily::Fish)?)
     }
 
     /// [`bind`](Self::bind) with a decoder bound already, which tests make
     /// small.
-    pub(crate) fn bind_with(projector: &Projector, codec: Codec) -> Result<FishS2> {
+    pub(crate) fn bind_with(projector: &Projector, codec: Dac) -> Result<FishS2> {
         let predictor = Stack::bind(projector, ROPE_BASE)?;
         let (inputs, input_width, _) = predictor::stacked(projector, "a.gen.code.tok_embd.weight")?;
         let head = predictor::map(projector, "a.gen.code.head")?;
@@ -97,7 +97,7 @@ impl FishS2 {
     }
 
     /// The decoder of its codes.
-    pub fn codec(&self) -> &Codec {
+    pub fn codec(&self) -> &Dac {
         &self.codec
     }
 
@@ -111,9 +111,9 @@ impl FishS2 {
         projector: &Projector,
         hidden: &[f32],
         code0: u32,
-        sampling: &Sampling,
+        sampling: &CodeSampling,
         draw: &mut dyn FnMut() -> f32,
-    ) -> Result<Frame> {
+    ) -> Result<CodeFrame> {
         let width = self.width();
         if hidden.len() != width {
             return Err(Error::invalid(format!(
@@ -155,7 +155,7 @@ impl FishS2 {
         }
         let scale = 1.0 / ((codes.len() + 1) as f32).sqrt();
         sum.iter_mut().for_each(|s| *s *= scale);
-        Ok(Frame { codes, row: sum })
+        Ok(CodeFrame { codes, row: sum })
     }
 }
 
@@ -163,7 +163,7 @@ impl FishS2 {
 mod tests {
     use super::*;
     use crate::gguf::testing::Builder;
-    use crate::media::synth::codec::tests::{REST, SHAPE, tensor, tiny_with};
+    use crate::media::synth::dac::tests::{REST, SHAPE, tensor, tiny_with};
     use crate::media::synth::predictor::tests::{WIDTH, stack_oracle, tiny_stack};
     use crate::testing::Rng;
 
@@ -174,7 +174,7 @@ mod tests {
     /// a frame, and a fast AR as wide as its backbone.
     fn tiny(seed: u64) -> (Projector, FishS2) {
         let mut rng = Rng(seed);
-        let projector = tiny_with(Family::Fish, seed, |file: &mut Builder| {
+        let projector = tiny_with(DacFamily::Fish, seed, |file: &mut Builder| {
             tiny_stack(file, &mut rng);
             let mut put = |name: &str, dims: &[u64]| {
                 let n = dims.iter().product::<u64>() as usize;
@@ -186,7 +186,7 @@ mod tests {
             put("a.gen.code.embd.weight", &[w, e, 3]);
             put("a.gen.code.out_embd.weight", &[w, e]);
         });
-        let codec = Codec::bind_shaped(&projector, Family::Fish, SHAPE).unwrap();
+        let codec = Dac::bind_shaped(&projector, DacFamily::Fish, SHAPE).unwrap();
         let synth = FishS2::bind_with(&projector, codec).unwrap();
         (projector, synth)
     }
@@ -198,7 +198,7 @@ mod tests {
         let hidden = Rng(4).floats(WIDTH, -1.0, 1.0);
         let mut draws = 0;
         let frame = synth
-            .frame(&projector, &hidden, 5, &Sampling::GREEDY, &mut || {
+            .frame(&projector, &hidden, 5, &CodeSampling::GREEDY, &mut || {
                 draws += 1;
                 0.5
             })
@@ -249,7 +249,7 @@ mod tests {
         let (projector, synth) = tiny(5);
         let hidden = vec![0.1; WIDTH];
         let mut draw = || 0.5;
-        let greedy = Sampling::GREEDY;
+        let greedy = CodeSampling::GREEDY;
         assert!(
             synth
                 .frame(&projector, &hidden[1..], 0, &greedy, &mut draw)

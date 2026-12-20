@@ -14,31 +14,37 @@
 //! that run a language model and its synthesizer together are in
 //! [`speech`](crate::speech), since they sample tokens.
 //!
-//! | File           | Role                                                   |
-//! |----------------|--------------------------------------------------------|
-//! | `random.rs`    | llama.cpp's noise: `std::mt19937` and its distributions. |
-//! | `soprano.rs`   | Soprano's Vocos: hidden states to spectra, and a wave.  |
-//! | `codec.rs`     | The decoder of codes that Qwen3-TTS, Fish S2 and Drama 3 share. |
-//! | `predictor.rs` | The small transformer that picks the rest of a frame's codes. |
-//! | `qwen3tts.rs`  | Qwen3-TTS: its code predictor and decoder.             |
-//! | `ecapa.rs`     | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.        |
-//! | `fish.rs`      | Fish Audio S2 Pro: its fast AR and the Fish DAC.       |
+//! | File            | Role                                                   |
+//! |-----------------|--------------------------------------------------------|
+//! | `random.rs`     | llama.cpp's noise: `std::mt19937` and its distributions. |
+//! | `soprano.rs`    | Soprano's Vocos: hidden states to spectra, and a wave.  |
+//! | `lfm3speech.rs` | LFM3's depth decoder, which picks speech codes, and its layers. |
+//! | `lfm3codec.rs`  | LFM3's liquid codec: speech codes to 24 kHz sound.     |
+//! | `dac.rs`        | The decoder of codes that Qwen3-TTS, Fish S2 and Drama 3 share. |
+//! | `predictor.rs`  | The small transformer that picks the rest of a frame's codes. |
+//! | `qwen3tts.rs`   | Qwen3-TTS: its code predictor and decoder.             |
+//! | `ecapa.rs`      | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.        |
+//! | `fish.rs`       | Fish Audio S2 Pro: its fast AR and the Fish DAC.       |
 
-mod codec;
+mod dac;
 mod ecapa;
 mod fish;
+mod lfm3codec;
+mod lfm3speech;
 mod predictor;
 mod qwen3tts;
 mod random;
 mod soprano;
 
-pub use codec::{Codec, CodecState, Family};
+pub use dac::{Dac, DacFamily, DacState};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;
+pub use lfm3codec::{Codec, CodecStream};
+pub use lfm3speech::{DepthDecoder, Frame, Sampling};
 pub(crate) use predictor::sample;
-pub use predictor::{Frame, Nucleus, Sampling};
+pub use predictor::{CodeFrame, CodeSampling, Nucleus};
 pub use qwen3tts::Qwen3Tts;
-pub use random::{DEFAULT_SEED, Mt19937, Normal, uniform_f32, uniform_f64};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 
 use super::Projector;
@@ -75,9 +81,18 @@ pub fn format_of(kind: &str) -> Option<(u32, u16)> {
 /// family this engine runs. A family's loop in [`speech`](crate::speech)
 /// matches its variant and calls its steps, which take the file they were
 /// bound in.
+///
+/// Each variant keeps its synthesizer in a box, which keeps the enum small.
 pub enum Synth {
     /// Soprano's Vocos, which makes a wave of hidden states.
     Soprano(Box<Vocos>),
+    /// LFM3's depth decoder, which picks the codes of each frame from a
+    /// hidden state of the language model, and its codec, which makes them
+    /// sound.
+    Lfm3 {
+        depth: Box<DepthDecoder>,
+        codec: Box<Codec>,
+    },
     /// Qwen3-TTS's code predictor, which makes the rest of a frame of codes,
     /// and its decoder of codes.
     Qwen3Tts(Box<Qwen3Tts>),
@@ -99,6 +114,19 @@ impl Synth {
         let kind = settings.projector.as_str();
         match kind {
             "soprano" => Ok(Synth::Soprano(Box::new(Vocos::bind(projector)?))),
+            "lfm3a_gen" => {
+                let (depth, codec) = (DepthDecoder::bind(projector)?, Codec::bind(projector)?);
+                // The codec decodes every code but the end of the speech.
+                if depth.codebooks() != codec.codebooks() || depth.vocab() != codec.codes() + 1 {
+                    return Err(Error::format(
+                        "LFM3's depth decoder and codec have different codebooks",
+                    ));
+                }
+                Ok(Synth::Lfm3 {
+                    depth: Box::new(depth),
+                    codec: Box::new(codec),
+                })
+            }
             "qwen3tts_gen" => Ok(Synth::Qwen3Tts(Box::new(Qwen3Tts::bind(projector)?))),
             "fish_s2_gen" => Ok(Synth::FishS2(Box::new(FishS2::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
@@ -114,6 +142,7 @@ impl Synth {
     pub fn kind(&self) -> &'static str {
         match self {
             Synth::Soprano(_) => "soprano",
+            Synth::Lfm3 { .. } => "lfm3a_gen",
             Synth::Qwen3Tts(_) => "qwen3tts_gen",
             Synth::FishS2(_) => "fish_s2_gen",
         }

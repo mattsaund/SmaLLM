@@ -9,7 +9,7 @@
 //! table, mapped from the talker's width to its own. Each of its 15 places
 //! has a head of its own. The talker then reads the sum of the frame's 16
 //! rows. Twelve and a half frames make a second, which the decoder
-//! ([`Codec`]) turns into 1,920 samples at 24 kHz each.
+//! ([`Dac`]) turns into 1,920 samples at 24 kHz each.
 //!
 //! llama.cpp draws the 15 codes in its graph from the best 50 without a
 //! temperature (`mtmd_gen_inp_default`: "TODO: handle this on graph"). The
@@ -17,8 +17,8 @@
 //! follows the model.
 
 use super::super::Projector;
-use super::codec::{Codec, Family};
-use super::predictor::{self, Cache, Frame, Nucleus, Sampling, Stack};
+use super::dac::{Dac, DacFamily};
+use super::predictor::{self, Cache, CodeFrame, CodeSampling, Nucleus, Stack};
 use crate::error::{Error, Result};
 use crate::model::Linear;
 
@@ -39,14 +39,14 @@ pub struct Qwen3Tts {
     entries: usize,
     /// The talker's rows of its own codes, the first codebook's among them.
     first: Linear,
-    codec: Codec,
+    codec: Dac,
 }
 
 impl Qwen3Tts {
     /// How the model's code predictor draws its codes, from the model's
     /// `generation_config.json` (`subtalker_temperature`, `subtalker_top_k`,
     /// `subtalker_top_p`).
-    pub const SAMPLING: Sampling = Sampling {
+    pub const SAMPLING: CodeSampling = CodeSampling {
         temperature: 0.9,
         top_k: 50,
         top_p: 1.0,
@@ -55,12 +55,12 @@ impl Qwen3Tts {
 
     /// Binds the synthesizer of a file whose kind is `qwen3tts_gen`.
     pub fn bind(projector: &Projector) -> Result<Qwen3Tts> {
-        Qwen3Tts::bind_with(projector, Codec::bind(projector, Family::Qwen3Tts)?)
+        Qwen3Tts::bind_with(projector, Dac::bind(projector, DacFamily::Qwen3Tts)?)
     }
 
     /// [`bind`](Self::bind) with a decoder bound already, which tests make
     /// small.
-    pub(crate) fn bind_with(projector: &Projector, codec: Codec) -> Result<Qwen3Tts> {
+    pub(crate) fn bind_with(projector: &Projector, codec: Dac) -> Result<Qwen3Tts> {
         let predictor = Stack::bind(projector, ROPE_BASE)?;
         let (heads, head_width, entries) = predictor::stacked(projector, "a.gen.code.head.weight")?;
         let (tables, talker, table_entries) =
@@ -106,7 +106,7 @@ impl Qwen3Tts {
     }
 
     /// The decoder of its codes.
-    pub fn codec(&self) -> &Codec {
+    pub fn codec(&self) -> &Dac {
         &self.codec
     }
 
@@ -120,9 +120,9 @@ impl Qwen3Tts {
         projector: &Projector,
         hidden: &[f32],
         code0: u32,
-        sampling: &Sampling,
+        sampling: &CodeSampling,
         draw: &mut dyn FnMut() -> f32,
-    ) -> Result<Frame> {
+    ) -> Result<CodeFrame> {
         let talker = self.width();
         if hidden.len() != talker {
             return Err(Error::invalid(format!(
@@ -154,7 +154,7 @@ impl Qwen3Tts {
             sum.iter_mut().zip(&row).for_each(|(s, r)| *s += r);
             codes.push(code);
         }
-        Ok(Frame { codes, row: sum })
+        Ok(CodeFrame { codes, row: sum })
     }
 
     /// The code that the head of `place` picks after the talker's row
@@ -166,7 +166,7 @@ impl Qwen3Tts {
         cache: &mut Cache,
         row: &[f32],
         place: usize,
-        sampling: &Sampling,
+        sampling: &CodeSampling,
         draw: f32,
     ) -> u32 {
         let out = self
@@ -190,7 +190,7 @@ impl Qwen3Tts {
 mod tests {
     use super::*;
     use crate::gguf::testing::Builder;
-    use crate::media::synth::codec::tests::{REST, SHAPE, apply, tensor, tiny_with};
+    use crate::media::synth::dac::tests::{REST, SHAPE, apply, tensor, tiny_with};
     use crate::media::synth::predictor::tests::{WIDTH, stack_oracle, tiny_stack};
     use crate::testing::Rng;
 
@@ -203,7 +203,7 @@ mod tests {
     /// width.
     fn tiny(seed: u64) -> (Projector, Qwen3Tts) {
         let mut rng = Rng(seed);
-        let projector = tiny_with(Family::Qwen3Tts, seed, |file: &mut Builder| {
+        let projector = tiny_with(DacFamily::Qwen3Tts, seed, |file: &mut Builder| {
             tiny_stack(file, &mut rng);
             let mut put = |name: &str, dims: &[u64], low: f32, high: f32| {
                 let n = dims.iter().product::<u64>() as usize;
@@ -221,7 +221,7 @@ mod tests {
                 1.0,
             );
         });
-        let codec = Codec::bind_shaped(&projector, Family::Qwen3Tts, SHAPE).unwrap();
+        let codec = Dac::bind_shaped(&projector, DacFamily::Qwen3Tts, SHAPE).unwrap();
         let synth = Qwen3Tts::bind_with(&projector, codec).unwrap();
         (projector, synth)
     }
@@ -233,7 +233,7 @@ mod tests {
         let hidden = Rng(4).floats(TALKER, -1.0, 1.0);
         let mut draws = 0;
         let frame = synth
-            .frame(&projector, &hidden, 2, &Sampling::GREEDY, &mut || {
+            .frame(&projector, &hidden, 2, &CodeSampling::GREEDY, &mut || {
                 draws += 1;
                 0.5
             })
@@ -282,7 +282,7 @@ mod tests {
     fn a_frame_takes_a_talker_row_and_one_of_its_codes() {
         let (projector, synth) = tiny(5);
         let hidden = vec![0.1; TALKER];
-        let greedy = Sampling::GREEDY;
+        let greedy = CodeSampling::GREEDY;
         let mut draw = || 0.5;
         assert!(
             synth
@@ -296,7 +296,7 @@ mod tests {
                 .is_err()
         );
         // Drawn codes are codes of the heads.
-        let warm = Sampling {
+        let warm = CodeSampling {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,

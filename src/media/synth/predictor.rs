@@ -27,7 +27,7 @@ use crate::model::{ActScratch, Adapters, Engine, Linear, Target};
 
 /// How a code is picked from its scores.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sampling {
+pub struct CodeSampling {
     /// The scores are divided by it. Zero or less picks the best.
     pub temperature: f32,
     /// Only the best this many are drawn from. Zero for all of them, one
@@ -55,9 +55,9 @@ pub enum Nucleus {
     Within,
 }
 
-impl Sampling {
+impl CodeSampling {
     /// Picks the best code every time.
-    pub const GREEDY: Sampling = Sampling {
+    pub const GREEDY: CodeSampling = CodeSampling {
         temperature: 0.0,
         top_k: 1,
         top_p: 1.0,
@@ -68,7 +68,7 @@ impl Sampling {
 /// What a synthesizer's step makes of a frame: its codes, the first among
 /// them, and the row the language model reads next.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Frame {
+pub struct CodeFrame {
     pub codes: Vec<u32>,
     pub row: Vec<f32>,
 }
@@ -399,7 +399,7 @@ pub(crate) fn stacked(projector: &Projector, name: &str) -> Result<(Linear, usiz
 /// they tie, cut by `top_k` and `top_p` as `sampling.nucleus` says, and the
 /// first code at which the probabilities so far pass `draw`, as llama.cpp
 /// draws in its graph.
-pub(crate) fn sample(scores: &[f32], sampling: &Sampling, draw: f32) -> u32 {
+pub(crate) fn sample(scores: &[f32], sampling: &CodeSampling, draw: f32) -> u32 {
     if scores.is_empty() {
         return 0;
     }
@@ -521,7 +521,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
-    use crate::media::synth::codec::tests::{apply, rms};
+    use crate::media::synth::dac::tests::{apply, rms};
     use crate::testing::Rng;
 
     /// The predictor's width, its heads' and its network's.
@@ -647,8 +647,8 @@ pub(crate) mod tests {
     #[test]
     fn the_blocks_see_the_rows_before() {
         let mut rng = Rng(5);
-        let projector = crate::media::synth::codec::tests::tiny_with(
-            crate::media::synth::Family::Qwen3Tts,
+        let projector = crate::media::synth::dac::tests::tiny_with(
+            crate::media::synth::DacFamily::Qwen3Tts,
             1,
             |file| tiny_stack(file, &mut rng),
         );
@@ -678,8 +678,8 @@ pub(crate) mod tests {
     fn codes_are_drawn_as_the_model_draws_them() {
         let scores = [1.0f32, 3.0, 2.0, 3.0, -1.0];
         // The best, the lower code of a tie.
-        assert_eq!(sample(&scores, &Sampling::GREEDY, 0.9), 1);
-        let warm = Sampling {
+        assert_eq!(sample(&scores, &CodeSampling::GREEDY, 0.9), 1);
+        let warm = CodeSampling {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
@@ -695,10 +695,10 @@ pub(crate) mod tests {
         assert_eq!(sample(&scores, &warm, (first - 0.01) as f32), 1);
         assert_eq!(sample(&scores, &warm, (first + 0.01) as f32), 3);
         // The best two alone.
-        let two = Sampling { top_k: 2, ..warm };
+        let two = CodeSampling { top_k: 2, ..warm };
         assert_eq!(sample(&scores, &two, 0.999), 3);
         // A low temperature makes the best one all but certain.
-        let cold = Sampling {
+        let cold = CodeSampling {
             temperature: 0.01,
             ..warm
         };
@@ -707,50 +707,50 @@ pub(crate) mod tests {
         assert_eq!(sample(&scores, &cold, 0.999), 3);
         // Top-p keeps the fewest whose probabilities reach it, the one that
         // crosses it too: 1 and 3 here.
-        let nucleus = Sampling { top_p: 0.6, ..warm };
+        let nucleus = CodeSampling { top_p: 0.6, ..warm };
         assert_eq!(sample(&scores, &nucleus, 0.999), 3);
         assert_eq!(sample(&[], &warm, 0.5), 0);
         // Fish's top-p leaves out the code that crosses it. Codes 1 and 3
         // hold 0.79 of the whole between them, so at 0.6 code 3 crosses it
         // and code 1 is left. The temperature then weighs what is left.
-        let fish = Sampling {
+        let fish = CodeSampling {
             nucleus: Nucleus::Untempered,
             ..nucleus
         };
         assert_eq!(sample(&scores, &fish, 0.999), 1);
-        let wider = Sampling { top_p: 0.8, ..fish };
+        let wider = CodeSampling { top_p: 0.8, ..fish };
         assert_eq!(sample(&scores, &wider, 0.999), 3);
         // Top-k cuts what top-p keeps: codes 1, 3 and 2 are within 0.95.
-        let widest = Sampling {
+        let widest = CodeSampling {
             top_p: 0.95,
             ..fish
         };
         assert_eq!(sample(&scores, &widest, 0.999), 2);
-        let two = Sampling { top_k: 2, ..widest };
+        let two = CodeSampling { top_k: 2, ..widest };
         assert_eq!(sample(&scores, &two, 0.999), 3);
         // Drama 3's cut reads the probabilities at the temperature. At 0.5,
         // codes 1 and 3 hold 0.93 between them and code 2 the next 0.06, so
         // a top-p of 0.9 keeps code 1 alone. Before the temperature they
         // hold 0.79, and S2 Pro's cut keeps both.
-        let within = Sampling {
+        let within = CodeSampling {
             temperature: 0.5,
             top_p: 0.9,
             nucleus: Nucleus::Within,
             ..widest
         };
         assert_eq!(sample(&scores, &within, 0.999), 1);
-        let untempered = Sampling {
+        let untempered = CodeSampling {
             nucleus: Nucleus::Untempered,
             ..within
         };
         assert_eq!(sample(&scores, &untempered, 0.999), 3);
-        let wider_within = Sampling {
+        let wider_within = CodeSampling {
             top_p: 0.95,
             ..within
         };
         assert_eq!(sample(&scores, &wider_within, 0.999), 3);
         // The best code is kept whatever top-p is.
-        let none = Sampling {
+        let none = CodeSampling {
             top_p: 0.0,
             ..wider
         };
