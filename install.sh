@@ -33,6 +33,7 @@
 #   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin)
 #   SMALLM_FROM_SOURCE=1    build even where a download is available
 #   SMALLM_GPU=1 or 0       whether the Linux program should use GPUs
+#   SMALLM_YES=1            answer yes to every question, for scripts
 
 set -eu
 
@@ -43,6 +44,24 @@ PREFIX="${SMALLM_PREFIX:-$HOME/.local/bin}"
 have() { command -v "$1" >/dev/null 2>&1; }
 
 SYSTEM="$(uname -s)"
+
+# Adds the folders that packages put their programs in, where they are not on
+# the path: OmniOS's, SmartOS's, pkgsrc's and the BSDs'. Run again after a
+# package was installed, which may be the first one in its folder.
+find_packages() {
+    for dir in /opt/ooce/bin /opt/local/bin /usr/pkg/bin /usr/local/bin; do
+        case ":$PATH:" in
+            *":$dir:"*) ;;
+            *) [ ! -d "$dir" ] || PATH="$PATH:$dir" ;;
+        esac
+    done
+    # illumos's sh is ksh93. It leaves out the folders that were not there when
+    # it first used the path, until the path changes.
+    whole_path=$PATH
+    PATH=/usr/bin
+    PATH=$whole_path
+}
+find_packages
 
 # What there is to download with: curl, the program the BSD came with, or
 # wget. `fetch` and `ftp` are other programs altogether anywhere else.
@@ -182,10 +201,14 @@ nap() {
 
 # A yes-or-no question, where Enter means yes. It reads from the terminal
 # rather than stdin, because piped from the web stdin is this script. With no
-# terminal to ask, the answer is no.
+# terminal to ask, the answer is no, unless SMALLM_YES has it already.
 ask() {
     clear_bar
     printf '%12s %s [Y/n] ' "" "$1" >&2
+    if [ -n "${SMALLM_YES:-}" ]; then
+        printf 'yes\n' >&2
+        return 0
+    fi
     if [ -t 0 ]; then reply_src=/dev/stdin; else reply_src=/dev/tty; fi
     { read -r reply < "$reply_src"; } 2>/dev/null || { reply=n; printf '\n' >&2; }
     case "${reply:-y}" in [Nn]*) return 1 ;; esac
@@ -308,7 +331,8 @@ pkg_install() {
         pkgin) as_root pkgin -y install "$package" ;;
         pkg) if [ "$SYSTEM" = SunOS ]; then as_root pkg install "$package"; else as_root pkg install -y "$package"; fi ;;
         *) return 1 ;;
-    esac
+    esac || return 1
+    find_packages
 }
 
 # need_curl: `smallm pull` downloads models with curl.
@@ -681,8 +705,12 @@ else
         fetch_to "https://github.com/$slug/archive/$REF.tar.gz" "$WORK/source.tar.gz" 42 47 ||
             die "could not download the source"
         # All in one folder, whose name OpenBSD's tar cannot leave off.
-        mkdir -p "$WORK/archive" && (cd "$WORK/archive" && tar -xzf ../source.tar.gz && mv ./* "$SRC") ||
-            die "could not unpack the source"
+        # illumos's puts a file of its own beside it and calls that a failure,
+        # so gzip says whether the archive is whole.
+        mkdir -p "$WORK/archive" &&
+            (cd "$WORK/archive" && gzip -t ../source.tar.gz &&
+                { tar -xzf ../source.tar.gz || true; } && mv ./*/ "$SRC") &&
+            [ -f "$SRC/Cargo.toml" ] || die "could not unpack the source"
     fi
     log "Fetched" "$REPO ($REF), $(find "$SRC" -type f ! -path '*/.git/*' | wc -l | tr -d ' ') files"
 fi
