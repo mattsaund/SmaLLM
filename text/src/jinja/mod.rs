@@ -14,6 +14,8 @@
 //! | `text.rs`   | Strings that remember which part came from outside.      |
 //! | `eval.rs`   | Walks the tree and writes the output.                    |
 //! | `filters.rs`| Filters, tests, methods and functions.                   |
+//! | `speech.rs` | The functions of templates that prepare a text to speak. |
+//! | `pattern.rs`| The matching language those functions have.              |
 //! | `clock.rs`  | The date and time.                                       |
 //!
 //! A template is untrusted input, like the rest of a model file. It can do
@@ -24,11 +26,14 @@ mod eval;
 mod filters;
 mod lexer;
 mod parser;
+mod pattern;
+mod speech;
 #[cfg(test)]
 mod tests;
 mod text;
 mod value;
 
+pub use speech::{Lexicon, NoLexicon};
 pub use text::Text;
 pub use value::Value;
 
@@ -54,8 +59,20 @@ impl Template {
 
     /// Runs the template with the given variables.
     pub fn render(&self, variables: Vec<(&str, Value)>) -> Result<Text> {
-        eval::render(self, variables)
+        eval::render(self, variables, None)
             .map_err(|message| Error::invalid(format!("chat template: {message}")))
+    }
+
+    /// Runs a template that prepares a text to speak, a "tts" template of
+    /// llama.cpp, with the functions such templates have: patterns, and
+    /// the dictionaries and letter-to-sound model of `lexicon`.
+    pub fn render_speech(
+        &self,
+        variables: Vec<(&str, Value)>,
+        lexicon: &dyn Lexicon,
+    ) -> Result<Text> {
+        eval::render(self, variables, Some(lexicon))
+            .map_err(|message| Error::invalid(format!("tts template: {message}")))
     }
 }
 

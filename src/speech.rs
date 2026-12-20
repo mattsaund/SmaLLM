@@ -33,12 +33,14 @@
 mod lfm3;
 mod moshi;
 mod pocket;
+mod prompt;
 mod soprano;
 mod speaker;
 mod text;
 mod voice;
 
 pub use moshi::{Answer, Listener};
+pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
 pub use voice::Voice;
 

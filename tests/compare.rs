@@ -1175,3 +1175,96 @@ fn spectral_decibels(ours: &[f32], theirs: &[f32]) -> f64 {
     }
     10.0 * (signal / f64::max(difference, 1e-30)).log10()
 }
+
+/// Reads a line of `tools/reference/prompt.cpp`'s files: `\n` is a newline
+/// and `\\` a backslash.
+fn unescape(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('\\', Some(next)) => {
+                chars.next();
+                out.push(if next == 'n' { '\n' } else { next });
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Compares the prompts that a model's "tts" template writes with
+/// llama.cpp's, from `tools/reference/prompt.cpp`:
+///
+/// ```sh
+/// prompt model.gguf - cases.txt reference.txt
+/// SMALLM_COMPARE_TTS="model.gguf cases.txt reference.txt" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// Each line of the cases is a language, a tab, a voice, a tab and a text.
+/// Each line of the reference is `= ` and llama.cpp's prompt for it, or `! `
+/// and the error. It prints every case that differs, and how many agree.
+/// Two errors agree, whatever they say. A template file, whose name ends in
+/// `.jinja`, may take the place of the model.
+#[test]
+#[ignore = "needs a model and reference files, see above"]
+fn tts_prompts_match_the_reference() {
+    use smallm::speech::TtsTemplate;
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_TTS") else {
+        eprintln!("set SMALLM_COMPARE_TTS to \"model cases reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [model, cases, reference] = paths[..] else {
+        panic!("SMALLM_COMPARE_TTS needs three paths: model, cases, reference");
+    };
+    let template = match model.ends_with(".jinja") {
+        true => {
+            let source = std::fs::read_to_string(model).expect("a template");
+            TtsTemplate::parse(&source, "", "").expect("the template parses")
+        }
+        false => {
+            let model = Model::load(model).expect("model loads");
+            let tokenizer = model.tokenizer();
+            let text_of = |token: Option<u32>| {
+                let token = token.map(|token| tokenizer.token_text(token));
+                let text = token.map(|text| String::from_utf8_lossy(text).into_owned());
+                text.unwrap_or_default()
+            };
+            let (bos, eos) = (text_of(tokenizer.bos()), text_of(tokenizer.eos()));
+            let template = TtsTemplate::of(model.gguf(), &bos, &eos);
+            let template = template.expect("the template parses");
+            template.expect("the model has a tts template")
+        }
+    };
+    let cases = std::fs::read_to_string(cases).expect("the cases");
+    let reference = std::fs::read_to_string(reference).expect("the reference");
+    let (mut same, mut total) = (0, 0);
+    let start = std::time::Instant::now();
+    for (case, expected) in cases.lines().zip(reference.lines()) {
+        let mut fields = case.splitn(3, '\t');
+        let (language, voice) = (fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+        let text = unescape(fields.next().unwrap_or(""));
+        let ours = match template.render(&text, language, voice, None) {
+            Ok(prompt) => format!("= {}", prompt.as_str()),
+            Err(error) => format!("! {error}"),
+        };
+        let expected = unescape(expected);
+        total += 1;
+        // Errors are worded by each engine its own way.
+        let both_fail = ours.starts_with("! ") && expected.starts_with("! ");
+        if ours == expected || both_fail {
+            same += 1;
+        } else {
+            println!(
+                "text:  {text:?} ({language}, {voice})\nhere:  {ours:?}\nthere: {expected:?}\n"
+            );
+        }
+    }
+    println!(
+        "{same} of {total} prompts are the same, in {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+    assert_eq!(same, total, "some prompts differ");
+}

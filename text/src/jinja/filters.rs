@@ -319,9 +319,13 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
                 Value::Float(number) => Value::Int(*number as i64),
                 Value::Str(text) => {
                     let text = text.as_str().trim();
+                    // Python's whole numbers have no end. A text whose
+                    // number does not fit in 64 bits gives the default, as
+                    // llama.cpp gives it, where its float would be cut off.
+                    let fits = |value: &f64| value.abs() < 9.2e18;
                     match (text.parse::<i64>(), text.parse::<f64>()) {
                         (Ok(value), _) => Value::Int(value),
-                        (_, Ok(value)) => Value::Int(value as i64),
+                        (_, Ok(value)) if fits(&value) => Value::Int(value as i64),
                         _ => default,
                     }
                 }

@@ -311,6 +311,8 @@ SmaLLM/
 │   │   ├── text.rs          the words of a text as OuteTTS reads them
 │   │   ├── speaker.rs       how a speaker said some words, which the prompt shows
 │   │   ├── voice.rs         models that speak through the synthesizer of an mmproj file
+│   │   ├── prompt.rs        the prompt of a model's "tts" template, with the dictionaries
+│   │   │                    of its file
 │   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
 │   │   ├── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
 │   │   ├── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
@@ -362,6 +364,8 @@ SmaLLM/
 │       │   ├── value.rs     values, printed and compared as Python does
 │       │   ├── eval.rs      runs the tree
 │       │   ├── filters.rs   filters, tests, methods and functions
+│       │   ├── speech.rs    the functions of llama.cpp's "tts" templates
+│       │   ├── pattern.rs   the matching language that those functions have
 │       │   ├── clock.rs     the date and time
 │       │   └── tests.rs     against what Python's jinja2 gives
 │       ├── chat.rs          messages, and the format of a conversation
@@ -384,6 +388,7 @@ SmaLLM/
 │   │   ├── images/          small PNG and JPEG files, and stb_image's hashes of them
 │   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
 │   │   ├── hear/            a sound, prompts, and what llama.cpp's encoders make of them
+│   │   ├── tts/             texts, and the prompts that speech models' templates make of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
 │   ├── images.rs            PNG and JPEG decoded to stb_image's pixels, damaged files
@@ -411,6 +416,7 @@ SmaLLM/
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs
 │       ├── gen.c            the sound of llama.cpp's synthesizers, for tests/compare.rs
+│       ├── prompt.cpp       the prompts of speech models' templates, for tests/golden/tts
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image
