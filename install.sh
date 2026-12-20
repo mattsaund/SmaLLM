@@ -705,9 +705,12 @@ else
         fetch_to "https://github.com/$slug/archive/$REF.tar.gz" "$WORK/source.tar.gz" 42 47 ||
             die "could not download the source"
         # All in one folder, whose name OpenBSD's tar cannot leave off.
-        # illumos's puts a file of its own beside it.
-        mkdir -p "$WORK/archive" && (cd "$WORK/archive" && tar -xzf ../source.tar.gz && mv ./*/ "$SRC") ||
-            die "could not unpack the source"
+        # illumos's puts a file of its own beside it and calls that a failure,
+        # so gzip says whether the archive is whole.
+        mkdir -p "$WORK/archive" &&
+            (cd "$WORK/archive" && gzip -t ../source.tar.gz &&
+                { tar -xzf ../source.tar.gz || true; } && mv ./*/ "$SRC") &&
+            [ -f "$SRC/Cargo.toml" ] || die "could not unpack the source"
     fi
     log "Fetched" "$REPO ($REF), $(find "$SRC" -type f ! -path '*/.git/*' | wc -l | tr -d ' ') files"
 fi
