@@ -4,7 +4,7 @@ SmaLLM is an inference engine for language models in GGUF format. Much of
 its design is for low-power hardware (single-board computers, mini PCs, old
 laptops), and it runs just as well on desktops and GPUs. It reads the same
 model files and serves the same APIs as llama.cpp's server and Ollama, so it
-works as a drop-in replacement for either. One binary of 2.5 to 4.6 MB, no
+works as a drop-in replacement for either. One binary of 2.88 to 5.28 MB, no
 dependencies, no required configuration.
 
 Website: https://msaunders.dev/smallm/
