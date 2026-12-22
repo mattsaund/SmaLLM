@@ -154,7 +154,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] RISC-V's vector kernels timed on a board, against the portable ones and llama.cpp, and with every release from
       then on. The first is to be an Orange Pi with SpacemiT's K1.
 - [ ] SpacemiT's matrix instructions, which four of the K1's eight cores have. They need the board.
-- [ ] RISC-V vectors for rows of NVFP4, Q1_0 and Q2_0, and for the low-bit formats without decoding them first.
+- [x] RISC-V vectors for rows of NVFP4, Q1_0 and Q2_0, the last formats that were left to portable code.
+- [ ] RISC-V vectors for the low-bit formats without decoding them first.
 
 ### Every model on GPUs
 
