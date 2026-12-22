@@ -197,6 +197,25 @@ impl Model {
         })
     }
 
+    /// The blocks of `file` alone, shaped as `config` says: a model that
+    /// reads rows and writes rows, without a vocabulary. A synthesizer may
+    /// keep such blocks beside its language model, whose cache they read (see
+    /// [`Session::beside`]). `file` has them under the names of a language
+    /// model.
+    pub(crate) fn of_blocks(file: Gguf, mut config: Config) -> Result<Model> {
+        config.n_vocab = 0;
+        let weights = Weights::bind(&file, &mut config)?;
+        Ok(Model {
+            file,
+            config,
+            weights,
+            encoder: None,
+            tokenizer: Tokenizer::none()?,
+            token_bytes: OnceLock::new(),
+            adapters: Adapters::default(),
+        })
+    }
+
     /// Adds a LoRA adapter, a GGUF file made for this model, to what the
     /// weights do. `scale` is how much of it, 1 being as it was trained.
     /// Several adapters add up.

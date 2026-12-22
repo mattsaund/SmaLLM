@@ -21,11 +21,13 @@ use super::drama3::Drama3;
 use super::fish::Fish;
 use super::kokoro::Kokoro;
 use super::lfm3::Lfm3;
+use super::music3::Music3;
 use super::pocket::Pocket;
 use super::qwen3tts::Qwen3Tts;
 use super::soprano::Soprano;
 use super::tinyvoca::TinyVoca;
 use super::voxcpm2::VoxCpm2;
+use super::yue2::Yue2;
 use super::zonos3::Zonos3;
 use super::{Options, Spoken};
 use crate::audio::wav::Sound;
@@ -33,6 +35,10 @@ use crate::error::{Error, Result};
 use crate::media::Projector;
 use crate::media::synth::Synth;
 use crate::model::{Model, Session};
+
+/// The most steps that a synthesizer may take, as in llama.cpp. VoxCPM2's
+/// takes 32 at most.
+const MOST_STEPS: usize = 1024;
 
 /// The loop of each family, boxed so that each variant is small.
 enum Family {
@@ -47,6 +53,8 @@ enum Family {
     Kokoro(Box<Kokoro>),
     TinyVoca(Box<TinyVoca>),
     Chatterbox(Box<Chatterbox>),
+    Yue2(Box<Yue2>),
+    Music3(Box<Music3>),
 }
 
 /// A language model and the synthesizer it speaks through.
@@ -86,6 +94,8 @@ impl Voice {
             Synth::Chatterbox(synth) => {
                 Family::Chatterbox(Box::new(Chatterbox::new(&model, synth)?))
             }
+            Synth::Yue2(synth) => Family::Yue2(Box::new(Yue2::new(&model, &projector, synth)?)),
+            Synth::Music3(synth) => Family::Music3(Box::new(Music3::new(&model, synth)?)),
             Synth::Moshi(_) => {
                 return Err(Error::unsupported(
                     "speech from a text with Moshi's synthesizer: Moshi answers a stream of \
@@ -132,6 +142,8 @@ impl Voice {
             Family::VoxCpm2(_) => VoxCpm2::options(),
             Family::Kokoro(_) | Family::TinyVoca(_) => Options::default(),
             Family::Chatterbox(_) => Chatterbox::options(),
+            Family::Yue2(_) => Yue2::options(),
+            Family::Music3(_) => Music3::options(),
         }
     }
 
@@ -159,6 +171,8 @@ impl Voice {
             Family::Kokoro(kokoro) => kokoro.samples_per_token(),
             Family::TinyVoca(voca) => voca.samples_per_token(),
             Family::Chatterbox(chatterbox) => chatterbox.samples_per_token(),
+            Family::Yue2(yue2) => yue2.samples_per_token(),
+            Family::Music3(music3) => music3.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -172,6 +186,7 @@ impl Voice {
             Family::Kokoro(kokoro) => kokoro.voices(),
             Family::TinyVoca(voca) => voca.voices(),
             Family::Chatterbox(chatterbox) => chatterbox.voices(),
+            Family::Yue2(yue2) => yue2.voices(),
             _ => Vec::new(),
         }
     }
@@ -185,6 +200,7 @@ impl Voice {
             Family::Kokoro(kokoro) => kokoro.set_voice(name),
             Family::TinyVoca(voca) => voca.set_voice(name),
             Family::Chatterbox(chatterbox) => chatterbox.set_voice(name),
+            Family::Yue2(yue2) => yue2.set_voice(name),
             Family::Qwen3Tts(_) | Family::VoxCpm2(_) => {
                 Err(self.refuse("a voice by its name: give it a recording of the voice instead"))
             }
@@ -248,9 +264,32 @@ impl Voice {
         Ok(())
     }
 
+    /// Refuses options that this voice has no use for, or that are out of
+    /// range.
+    fn check(&self, options: &Options) -> Result<()> {
+        let flows = matches!(
+            self.family,
+            Family::Yue2(_) | Family::Music3(_) | Family::VoxCpm2(_)
+        );
+        match check(options, flows)? {
+            None => Ok(()),
+            Some(what) => Err(self.refuse(what)),
+        }
+    }
+
     /// The refusal of something that only other families can change.
     fn refuse(&self, what: &str) -> Error {
         Error::unsupported(format!("{what}, with the synthesizer '{}'", self.kind))
+    }
+
+    /// The context that a session needs for what this voice says at once:
+    /// zero for what a session has by itself, or as many tokens as its model
+    /// was made for, which songs take.
+    pub fn context(&self) -> usize {
+        match self.family {
+            Family::Yue2(_) | Family::Music3(_) => self.model.config().n_ctx_train,
+            _ => 0,
+        }
     }
 
     /// Whether it speaks in a [`Session`] of its model. The models of Kokoro
@@ -274,6 +313,7 @@ impl Voice {
         if !Arc::ptr_eq(session.model(), &self.model) {
             return Err(Error::invalid("the session runs another model"));
         }
+        self.check(options)?;
         let file = &self.projector;
         match &self.family {
             Family::Soprano(it) => it.speak(session, file, text, options, on_token),
@@ -285,6 +325,8 @@ impl Voice {
             Family::Drama3(it) => it.speak(session, file, text, options, on_token),
             Family::VoxCpm2(it) => it.speak(session, file, text, options, on_token),
             Family::Chatterbox(it) => it.speak(session, file, text, options, on_token),
+            Family::Yue2(it) => it.speak(session, file, text, options, on_token),
+            Family::Music3(it) => it.speak(session, file, text, options, on_token),
             Family::Kokoro(_) | Family::TinyVoca(_) => self.say(text, options, on_token),
         }
     }
@@ -298,6 +340,7 @@ impl Voice {
         options: &Options,
         on_token: impl FnMut(usize) -> bool,
     ) -> Result<Spoken> {
+        self.check(options)?;
         match &self.family {
             Family::Kokoro(kokoro) => kokoro.say(&self.projector, text, options, on_token),
             Family::TinyVoca(voca) => voca.say(&self.projector, text, options, on_token),
@@ -305,6 +348,55 @@ impl Voice {
                 "the synthesizer '{}' speaks in a session of its model",
                 self.kind
             ))),
+        }
+    }
+}
+
+/// Checks the settings of a flow in `options`, for a synthesizer that has one
+/// or not (`flows`). What it gives is the one that a synthesizer without a
+/// flow cannot change.
+fn check(options: &Options, flows: bool) -> Result<Option<&'static str>> {
+    if options.steps > MOST_STEPS {
+        return Err(Error::invalid(format!(
+            "a synthesizer takes up to {MOST_STEPS} steps"
+        )));
+    }
+    if !options.guidance.is_finite() || options.guidance < 0.0 {
+        return Err(Error::invalid("the guidance must be above zero"));
+    }
+    Ok(match flows {
+        false if options.steps > 0 => Some("another number of steps than its own"),
+        false if options.guidance != 0.0 => Some("another guidance than its own"),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_flows_take_steps_and_guidance() {
+        let of = |steps: usize, guidance: f32| Options {
+            steps,
+            guidance,
+            ..Soprano::options()
+        };
+        // Zeros stand for the synthesizer's own.
+        assert_eq!(check(&of(0, 0.0), false).unwrap(), None);
+        for options in [of(0, 0.0), of(1, 0.0), of(MOST_STEPS, 1.0), of(30, 1.7)] {
+            assert_eq!(check(&options, true).unwrap(), None);
+        }
+        for options in [of(8, 0.0), of(0, 1.0)] {
+            assert!(check(&options, false).unwrap().is_some());
+        }
+        for options in [
+            of(MOST_STEPS + 1, 0.0),
+            of(0, -1.0),
+            of(0, f32::NAN),
+            of(0, f32::INFINITY),
+        ] {
+            assert!(check(&options, true).is_err());
         }
     }
 }

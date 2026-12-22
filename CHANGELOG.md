@@ -5,6 +5,23 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## 0.9.0 - unreleased
 
+- **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in
+  a style and with words that you give them. YuE2 writes the score first,
+  which `--score` keeps in ABC notation, or sings one of yours. With the
+  weights in 32-bit floats in both engines, every code of a song is
+  llama.cpp's, and the waves agree to 74 dB for YuE2 and 97 dB for MiniMax
+  Music 3. A second of song is about 7 seconds of work for YuE2 on 8 cores of
+  an i7-14700K, and over a minute for MiniMax Music 3.
+- **Drama 3 and tiny-voca speak.** Drama 3 says texts of any length, with up
+  to 16 speakers in them. tiny-voca makes speech over a hundred times as fast
+  as it is heard. With them SmaLLM runs all 14 of llama.cpp's synthesizers,
+  and all 99 kinds of its encoder files.
+- **More voices to clone.** `--voice` takes a recording for Fish S2 Pro,
+  Drama 3 and Chatterbox Turbo too. `--voice-text` gives the first two the
+  words of the recording, which brings them closer to the voice.
+- **`--steps` and `--guidance`** set how YuE2, MiniMax Music 3 and VoxCPM2 turn
+  noise into sound: how many steps they take, and how far they are steered
+  toward the text.
 - **Prompts of models in 16-bit and 32-bit floats are read twice as fast.**
   Blocks of their rows stay in the cache while four tokens at once meet them.
   Qwen2.5 0.5B reads 1,100 to 1,200 tokens per second on 8 cores of the

@@ -36,6 +36,7 @@ mod fish;
 mod kokoro;
 mod lfm3;
 mod moshi;
+mod music3;
 mod pocket;
 mod prompt;
 mod qwen3tts;
@@ -45,6 +46,7 @@ mod text;
 mod tinyvoca;
 mod voice;
 mod voxcpm2;
+mod yue2;
 mod zonos3;
 
 pub use moshi::{Answer, Listener};
@@ -90,6 +92,14 @@ pub struct Options {
     /// Start each word with the first token of the word it should be, so
     /// that none is left out or made up. llama.cpp's guide tokens.
     pub guide: bool,
+    /// The steps in which a synthesizer turns noise into sound, zero for as
+    /// many as the model's own code takes. Fewer are faster, and the sound is
+    /// less accurate. YuE2, MiniMax Music 3 and VoxCPM2 have a choice.
+    pub steps: usize,
+    /// How far those three are steered away from what they make of a text
+    /// that says nothing: 1 for not at all, and zero for as far as their own
+    /// code has it.
+    pub guidance: f32,
 }
 
 impl Default for Options {
@@ -104,6 +114,8 @@ impl Default for Options {
             },
             max_tokens: 4096,
             guide: false,
+            steps: 0,
+            guidance: 0.0,
         }
     }
 }
@@ -132,6 +144,8 @@ pub struct Spoken {
     pub rate: u32,
     /// The channels: one, or two for stereo.
     pub channels: u16,
+    /// The score of a song, in ABC notation, which YuE2 writes first.
+    pub score: Option<String>,
     /// What the model wrote.
     pub written: Codes,
     /// The vocoder's time, and that of the wave.
@@ -377,6 +391,7 @@ impl Speech {
             samples,
             rate,
             channels: 1,
+            score: None,
             written,
             wave_time: start.elapsed(),
         })

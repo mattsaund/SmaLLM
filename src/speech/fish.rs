@@ -178,7 +178,7 @@ impl Fish {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -333,6 +333,7 @@ impl Fish {
             samples,
             rate: synth::format_of("fish_s2_gen").map_or(44_100, |(rate, _)| rate),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: written,
                 prompt_tokens,

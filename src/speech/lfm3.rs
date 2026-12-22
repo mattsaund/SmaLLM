@@ -84,7 +84,7 @@ impl Lfm3 {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -227,6 +227,7 @@ impl Lfm3 {
             samples,
             rate: self.codec.rate(),
             channels: 1,
+            score: None,
             written: Codes {
                 codes,
                 prompt_tokens: prompt.len(),

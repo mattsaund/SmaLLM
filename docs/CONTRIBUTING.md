@@ -287,6 +287,10 @@ SmaLLM/
 │   │       │                and its encoder of voices
 │   │       ├── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
 │   │       │                depformer that speaks
+│   │       ├── oobleck.rs   latents to a wave in pieces: the decoder of YuE2 and MiniMax Music 3
+│   │       ├── yue2.rs      YuE2: from noise to latents, with a transformer that reads the
+│   │       │                language model's cache
+│   │       ├── music3.rs    MiniMax Music 3: the codes of a frame, and its flow of windows
 │   │       ├── dac.rs       codes to a wave: Qwen3-TTS's decoder, and Fish S2's and Drama 3's
 │   │       ├── windowed.rs  the transformer inside it, whose rows look back over a window
 │   │       ├── dacencoder.rs  its encoder of sound to codes, to clone a voice with
@@ -356,6 +360,8 @@ SmaLLM/
 │   │   ├── zonos3.rs        ZONOS3's loop: a voice, the text, and frames of ten codes
 │   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
 │   │   ├── drama3.rs        Drama 3's: long texts in parts, speakers, main codes, frames
+│   │   ├── yue2.rs          YuE2's: a score, the codes of a song, and its sound in one go
+│   │   ├── music3.rs        MiniMax Music 3's: a song's frames, and its sound window by window
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
 │   │   ├── kokoro.rs        Kokoro's: phonemes from its template, spoken a piece at a time
 │   │   ├── tinyvoca.rs      tiny-voca's: the same, a sentence at a time

@@ -658,8 +658,16 @@ English, in a voice of its own
 .TP
 \fBSoprano\fR
 English, in a voice of its own
+.TP
+\fBYuE2\fR
+songs in stereo, of a style and lyrics, with a score it writes first
+.TP
+\fBMiniMax Music 3\fR
+songs in stereo, of a style and lyrics, up to six minutes
 .PP
 OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro, tiny\-voca and ZONOS3 write numbers and symbols out as words. Give the others words.
+.PP
+The text of a song has a line [Tags], the style, a line [Lyrics] and the words. YuE2 also takes a score to sing, under a line [ABC].
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -674,16 +682,25 @@ The synthesizer that makes the sound of a model other than OuteTTS, its mmproj f
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-\-voice\fR \fIvalue\fR
-Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has
+Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
 .TP
 \fB\-\-voice\-text\fR \fIvalue\fR
 The words that the recording of \-\-voice says, for Drama 3 and Fish S2 Pro, which clone a voice better when they know them
+.TP
+\fB\-\-score\fR \fIvalue\fR
+Write the score of YuE2's song to this file, in ABC notation
 .TP
 \fB\-\-lang\fR \fIvalue\fR
 The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS and ZONOS3 (default: the model's own, mostly English)
 .TP
 \fB\-\-speed\fR \fIvalue\fR
 How fast to speak, 1 for the voice's own pace, for Kokoro and tiny\-voca (default: 1)
+.TP
+\fB\-\-steps\fR \fIvalue\fR
+The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2. Fewer are faster and less accurate (default: the model's own: 32, 30 and 10)
+.TP
+\fB\-\-guidance\fR \fIvalue\fR
+How far to steer those three toward the text, 1 for not at all (default: the model's own)
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, about 75 for every second of OuteTTS's speech (default: 4096, or the model's own)

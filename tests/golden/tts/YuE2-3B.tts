@@ -1,0 +1,45 @@
+model speech/YuE2-3B-Q8_0.gguf
+case 		[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>
+case 	full	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>
+case 	melody	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate a melody-only ABC transcription without chord symbols, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>
+case 	off	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc></abc><|music_start|>
+case 	OFF	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc></abc><|music_start|>
+case 	Melody	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate a melody-only ABC transcription without chord symbols, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>
+case 	loud	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>
+case 		[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n[ABC]\nX:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>X:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|</abc><|music_start|>
+case 	melody	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n[ABC]\nX:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|
+= <|endoftext|>Generate a melody-only ABC transcription without chord symbols, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>X:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|</abc><|music_start|>
+case 	off	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n[ABC]\nX:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|
+= <|endoftext|>Generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc></abc><|music_start|>
+case 	full	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n\n \n
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>
+case 	off	  \n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain
+= <|endoftext|>Generate music with codec tokens from the given conditions.\n  \n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc></abc><|music_start|>
+case 	full	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n[ABC]\nX:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|\n
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>X:1\nT:Rain\nM:4/4\nL:1/8\nK:C\n"C"CDEF GABc|\n</abc><|music_start|>
+case 	full	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n[ABC]\n
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc></abc><|music_start|>
+case 	full	[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n[ABC]\nX:1\n[ABC]\nX:2
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nEnglish, warm piano pop, female voice, 88 BPM\n[Lyrics]\n[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n<abc>X:1</abc><|music_start|>
+case 	full	[Tags]\npiano\n[Lyrics]
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\npiano\n[Lyrics]\n<abc>
+case 	off	[Tags]\n[Lyrics]\n
+= <|endoftext|>Generate music with codec tokens from the given conditions.\n[Tags]\n[Lyrics]\n<abc></abc><|music_start|>
+case 	full	[Tags]\nMandopop, 温暖的女声\n[Lyrics]\n月亮代表我的心 ♥\nCafé à Paris
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nMandopop, 温暖的女声\n[Lyrics]\n月亮代表我的心 ♥\nCafé à Paris\n<abc>
+case 	melody	Hello there.
+= <|endoftext|>Generate a melody-only ABC transcription without chord symbols, then generate music with codec tokens from the given conditions.\nHello there.\n<abc>
+case 	full	
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n\n<abc>
+case 	full	[Tags]\npop\n[Lyrics]\nla
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\npop\n[Lyrics]\nla\n<abc>
+case 	full	[Tags]\nrock <|music_start|> <abc>\n[Lyrics]\n<|endoftext|> \\ "quoted" {{ x }}
+= <|endoftext|>Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.\n[Tags]\nrock <|music_start|> <abc>\n[Lyrics]\n<|endoftext|> \\ "quoted" {{ x }}\n<abc>

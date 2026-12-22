@@ -1014,6 +1014,28 @@ the size. A small network says the words its dictionary does not have
 (`lettersound.rs`), and the wave is pulses at the pitch and noise, each through
 a filter that changes with the sound (`tinyvoca.rs`).
 
+YuE2 sings. Its language model writes a score in ABC notation, which is
+ordinary text, and then the codes of the song, 25 for a second. A second
+transformer of the same shape goes on from the first one's keys and values as
+if they were its own. It makes latents out of noise in 32 steps, each of whose
+rows attends to the whole song. `Session::beside` opens such a model on the
+cache of another, so the song is neither read nor kept twice. A stack of
+upsamplers (`oobleck.rs`) turns the latents into stereo sound, a piece at a
+time, exactly as it would the whole. Without a score the song is guided: the
+same codes are read after two prompts, and what the style adds is made
+stronger. `Session::eval_hidden_pair` reads both as one batch, which is nearly
+twice as fast as one after the other.
+
+MiniMax Music 3 sings too, a frame each 40 ms. Its language model picks the
+first of a frame's eight codes, and a small transformer the others, both guided
+as YuE2 is (`Stack::cache_of` runs the pair side by side). The sound is not
+made of the codes but of the eight hidden states behind them. A flow turns
+noise into latents beside those, in 30 steps of a transformer of 36 blocks,
+over windows of eight seconds. Each window starts from the latents that the
+one before has there, and only the middle of its sound is kept. The windows
+are made while the song is written, so a long song needs no more memory than a
+short one.
+
 A voice to clone is read by an encoder of speakers beside the synthesizer:
 Mimi's for Pocket TTS, an ECAPA-TDNN for Qwen3-TTS, MECT-B2 for ZONOS3 and
 the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and Drama
@@ -1136,8 +1158,6 @@ prompt with one.
 
 - NPUs, and some kinds of models on GPUs.
 - Images and sounds are read on the CPU alone.
-- Four of llama.cpp's 14 synthesizers are not in yet: Drama 3's, tiny-voca's,
-  YuE 2's and MiniMax Music 3's.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

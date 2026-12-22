@@ -63,6 +63,19 @@
 // STATES.f32 then holds the hidden state of each step, and after that of a
 // step that picked codes the row that the language model reads next.
 //
+// YuE2's loop draws its tokens itself, the score's always at a temperature
+// of 0.7 and the codes at REF_TEMP's. TEXTFILE holds the whole prompt, which
+// prompt.cpp writes with the model's "tts" template. The `tokens` line has
+// all that the language model reads after it, and STATES.f32 the latents of
+// the song. REF_FRAMES ends the loop after that many of its tokens, those of
+// the score too.
+//
+// MiniMax Music 3's loop is such a one too. A `frame` line has the codes of
+// each frame, the first of which is not sung, and STATES.f32 the hidden
+// states of each, one of the prompt and one of what guides it, and then its
+// condition. `wav` reads the conditions of a window. REF_STEPS sets the steps
+// of the flow for both of these models.
+//
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
 // random numbers (42 by default). REF_TEMP sets the temperature of what the
@@ -83,7 +96,7 @@
 // sampler does. REF_PENALTY, above 1, divides the logits of the tokens
 // picked so far by it (multiplies those below zero) before each pick, as
 // Chatterbox's own code does: the speech start token before the first. The
-// context holds 4096 positions.
+// context holds 4096 positions, or all that YuE2 was trained with.
 //
 // REF_FLASH=0 turns off flash attention in the synthesizers' graphs and in
 // the language models, as for media.c. It rounds keys and values to 16 bits.
@@ -330,6 +343,44 @@ static int tower_top_k = 0;
 static FILE * head_states = NULL;
 static int traced_width = 0;
 
+// Whether the model is guided by a second sequence. llama.cpp has it in a
+// header for C++ (src/llama-ext.h), so it goes by its name in C++.
+static bool is_guided(const struct llama_model * model) {
+    typedef bool (*guided_fn)(const struct llama_model *);
+    guided_fn guided = (guided_fn) dlsym(RTLD_DEFAULT, "_Z36llama_model_classifier_free_guidancePK11llama_model");
+    return guided && guided(model);
+}
+
+// Where the latents of YuE2's GEN_CODE steps go, or the hidden states and
+// the condition of MiniMax Music 3's, and whether the steps are the latter's,
+// whose codes are printed.
+static FILE * song_latents = NULL;
+static bool trace_frames = false;
+
+// The tokens given to the first sequence of the language model, while
+// `trace_read` is on, for a helper that draws its tokens itself. An
+// executable's definition takes the place of the library's here as well, see
+// mtmd_gen_audio_process() below.
+static bool trace_read = false;
+static llama_token * tokens_read = NULL;
+static size_t n_tokens_read = 0;
+
+int32_t llama_batch_ext_add_token(struct llama_batch_ext * batch, llama_seq_id seq_id, llama_token id) {
+    typedef int32_t (*add_fn)(struct llama_batch_ext *, llama_seq_id, llama_token);
+    static add_fn add = NULL;
+    if (!add) {
+        add = (add_fn) dlsym(RTLD_NEXT, "llama_batch_ext_add_token");
+        if (!add) { fprintf(stderr, "cannot find libllama's llama_batch_ext_add_token\n"); exit(1); }
+    }
+    if (trace_read && seq_id == 0) {
+        if (n_tokens_read % 4096 == 0) {
+            tokens_read = realloc(tokens_read, (n_tokens_read + 4096) * sizeof(llama_token));
+        }
+        tokens_read[n_tokens_read++] = id;
+    }
+    return add(batch, seq_id, id);
+}
+
 // Prints `prefix` and the codes of a step.
 static void print_codes(const char * prefix, const int32_t * codes, size_t n) {
     printf("%s", prefix);
@@ -374,7 +425,15 @@ int32_t mtmd_gen_audio_process(mtmd_context * ctx, mtmd_gen_state * state,
     if (trace && head_states && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE && !inp->codes && inp->embd) {
         fwrite(inp->embd, sizeof(float), (size_t) traced_width, head_states);
     }
-    return process(ctx, state, inp, out);
+    const int32_t failed = process(ctx, state, inp, out);
+    if (!failed && song_latents && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
+        if (trace_frames) fwrite(inp->feats, sizeof(float), inp->n_feats, song_latents);
+        fwrite(out->feats, sizeof(float), out->n_feats, song_latents);
+    }
+    if (!failed && trace_frames && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
+        print_codes("frame", out->codes, out->n_codes);
+    }
+    return failed;
 }
 
 // The tokens that the model's sampler never picks
@@ -421,6 +480,8 @@ int main(int argc, char ** argv) {
     const uint32_t seed = seed_text ? (uint32_t) strtoul(seed_text, NULL, 10) : 42;
     const char * speed_text = getenv("REF_SPEED");
     const float speed = speed_text ? (float) atof(speed_text) : 1.0f;
+    const char * steps_text = getenv("REF_STEPS");
+    const int32_t steps = steps_text ? atoi(steps_text) : 0;
 
     llama_log_set(quiet_log, NULL);
     mtmd_helper_log_set(quiet_log, NULL);
@@ -518,6 +579,7 @@ int main(int argc, char ** argv) {
                 inp.n_feats = size / sizeof(float);
             }
             inp.speed = speed;
+            inp.n_steps = steps;
             const int64_t start = ggml_time_us();
             if (mtmd_gen_audio_process(ctx, state, &inp, &out) != 0) { fprintf(stderr, "GEN_WAV failed\n"); return 1; }
             size_t n_samples = out.n_samples;
@@ -540,10 +602,20 @@ int main(int argc, char ** argv) {
         }
         size_t size = 0;
         float * hidden = (float *) read_file(argv[5], &size);
-        if (size != (size_t) n_embd * sizeof(float)) { fprintf(stderr, "the state is not %d floats\n", n_embd); return 1; }
+        // MiniMax Music 3's step takes a second state, which guides it.
+        const bool pair = about.type == MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3;
+        const size_t one = (size_t) n_embd * sizeof(float);
+        if (size != one && !(pair && size == 2 * one)) { fprintf(stderr, "the state is not %d floats\n", n_embd); return 1; }
         inp.type = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
         inp.code0 = atoi(argv[4]);
-        inp.embd = hidden;
+        if (pair) {
+            inp.feats = hidden;
+            inp.n_feats = size / sizeof(float);
+            const char * temp = getenv("REF_TEMP");
+            inp.temp = temp ? (float) atof(temp) : 0.0f;
+        } else {
+            inp.embd = hidden;
+        }
         if (argc > 7) inp.codes = read_codes(argv[7], &inp.n_codes);
         if (mtmd_gen_audio_process(ctx, state, &inp, &out) != 0) { fprintf(stderr, "GEN_CODE failed\n"); return 1; }
         printf("codes");
@@ -628,10 +700,17 @@ int main(int argc, char ** argv) {
     // The whole loop, as llama-tts runs it with --temp 0.
     struct llama_context_params cp = llama_context_default_params();
     cp.n_threads = cp.n_threads_batch = threads;
-    cp.n_ctx = 4096;
+    const bool music3 = about.type == MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3;
+    const bool song = about.type == MTMD_GEN_AUDIO_TYPE_YUE2 || music3;
+    cp.n_ctx = song ? (uint32_t) llama_model_n_ctx_train(model) : 4096;
     cp.n_batch = 4096;
     cp.embeddings = true;
     cp.no_perf = true;
+    if (is_guided(model)) {
+        // What guides a sequence is a second one, as in common.cpp.
+        cp.kv_unified = true;
+        cp.n_seq_max = 2;
+    }
     if (no_flash) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     struct llama_context * lctx = llama_init_from_model(model, cp);
     if (!lctx) { fprintf(stderr, "cannot make context\n"); return 1; }
@@ -690,6 +769,7 @@ int main(int argc, char ** argv) {
     if (top_k_text) inp.top_k = tower_top_k = atoi(top_k_text);
     inp.seed = seed;
     inp.speaker_ref = speaker;
+    inp.flow_steps = steps;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
     FILE * states = argc > 6 ? fopen(argv[6], "wb") : NULL;
     // ZONOS3's helper reads each frame's codes off the state itself, and
@@ -701,6 +781,12 @@ int main(int argc, char ** argv) {
         head_states = states;
         states = NULL;
     }
+    if (song) {
+        trace_read = !music3;
+        trace_frames = music3;
+        song_latents = states;
+        states = NULL;
+    }
     if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
     const int64_t start = ggml_time_us();
     for (;;) {
@@ -708,7 +794,10 @@ int main(int argc, char ** argv) {
         if (left < 0) { fprintf(stderr, "the prompt failed\n"); return 1; }
         if (left == 0) break;
     }
-    const int32_t most = mtmd_helper_gen_audio_max_frames(gen);
+    const char * frames_text = getenv("REF_FRAMES");
+    const int32_t most = frames_text ? atoi(frames_text) : mtmd_helper_gen_audio_max_frames(gen);
+    // What the helper reads from here on is what it wrote.
+    n_tokens_read = 0;
     // Encoders that read the whole prompt at once (Kokoro, tiny-voca) have
     // no logits, and choose no token.
     const float * logits = llama_get_logits_ith(lctx, -1);
@@ -746,9 +835,12 @@ int main(int argc, char ** argv) {
         logits = llama_get_logits_ith(lctx, -1);
         sampled = logits ? greedy(logits, n_vocab) : LLAMA_TOKEN_NULL;
     }
-    printf("tokens");
-    for (int i = 0; i < n_tokens; i++) printf(" %d", tokens[i]);
-    printf("\n");
+    trace_read = false;
+    if (song) {
+        print_codes("tokens", tokens_read, n_tokens_read);
+    } else {
+        print_codes("tokens", tokens, (size_t) n_tokens);
+    }
     if (states) fclose(states);
     int32_t rate = 0;
     const char * data = NULL;
@@ -757,6 +849,7 @@ int main(int argc, char ** argv) {
     if (mtmd_helper_gen_audio_get_output(gen, &rate, &data, &bytes, &samples) != 0) { fprintf(stderr, "no output\n"); return 1; }
     trace = false;
     if (head_states) fclose(head_states);
+    if (song_latents) fclose(song_latents);
     write_floats(argv[5], (const float *) data, bytes / sizeof(float));
     printf("%d frames, %lld samples at %d Hz in %.2f s\n", frames, (long long) samples, rate,
            (ggml_time_us() - start) / 1e6);

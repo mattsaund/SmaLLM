@@ -121,7 +121,7 @@ impl VoxCpm2 {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -210,9 +210,17 @@ impl VoxCpm2 {
                 needed: rows + 1,
             });
         }
+        let own = Flow::default();
         let flow = Flow {
             temperature: options.sampler.temperature.max(0.0),
-            ..Flow::default()
+            steps: match options.steps {
+                0 => own.steps,
+                steps => steps,
+            },
+            guidance: match options.guidance {
+                0.0 => own.guidance,
+                guidance => guidance,
+            },
         };
         let mut generation = self.synth.start(options.sampler.seed as u32);
 
@@ -293,6 +301,7 @@ impl VoxCpm2 {
             samples,
             rate: self.synth.rate(),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: Vec::new(),
                 prompt_tokens: rows,

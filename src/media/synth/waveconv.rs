@@ -142,7 +142,7 @@ impl Conv {
         let taps = tensor.dims.first().copied().unwrap_or(0);
         let bind = |tensor: &TensorInfo| {
             let (ty, cols) = (tensor.ty?, taps.checked_mul(inputs)?);
-            if tensor.dims != [taps, inputs, outputs] || !gemm::reads(ty) {
+            if tensor.shape() != Some([taps, inputs, outputs]) || !gemm::reads(ty) {
                 return None;
             }
             Some(Matrix {
@@ -254,12 +254,42 @@ impl Conv {
             width: self.inputs,
         };
         let out = self.run(projector, &rows);
-        // The last rows read are carried to the next piece.
-        if context > 0 {
-            let mut all = std::mem::take(carried);
-            all.extend_from_slice(piece);
-            carried.extend_from_slice(&all[all.len() - context..]);
-        }
+        carry(carried, piece, context);
+        out
+    }
+
+    /// Whether it can be centered: every row out has as many rows after it as
+    /// before it, and there is one for each row in.
+    pub fn is_centered(&self) -> bool {
+        self.stride == 1 && self.context() % 2 == 0
+    }
+
+    /// The centered convolution of a signal that comes in pieces: over all of
+    /// them a row out for each row in, of as many rows after it as before it,
+    /// with zeros past the two ends of the signal. A row out waits for the
+    /// rows after it, so that a piece may give fewer rows than it has, or
+    /// none. The `last` piece gives those that still wait. `held` keeps the
+    /// rows that the next rows out read, and is `None` before the first
+    /// piece. Any way to cut the signal gives the same rows.
+    pub fn centered(
+        &self,
+        projector: &Projector,
+        piece: &[f32],
+        held: &mut Option<Vec<f32>>,
+        last: bool,
+    ) -> Vec<f32> {
+        debug_assert!(self.is_centered());
+        let half = self.context() / 2;
+        let held = held.get_or_insert_with(|| vec![0.0; half * self.inputs]);
+        let rows = Rows {
+            zeros_before: 0,
+            carried: held,
+            piece,
+            zeros_after: if last { half } else { 0 },
+            width: self.inputs,
+        };
+        let out = self.run(projector, &rows);
+        carry(held, piece, self.context() * self.inputs);
         out
     }
 
@@ -344,6 +374,19 @@ impl Conv {
             }
         });
     }
+}
+
+/// Leaves the last `count` floats of `carried` and the piece after it in
+/// `carried`, for the next piece, or all of them where there are fewer.
+fn carry(carried: &mut Vec<f32>, piece: &[f32], count: usize) {
+    if piece.len() >= count {
+        carried.clear();
+        carried.extend_from_slice(&piece[piece.len() - count..]);
+        return;
+    }
+    let before = (count - piece.len()).min(carried.len());
+    carried.drain(..carried.len() - before);
+    carried.extend_from_slice(piece);
 }
 
 /// A transposed convolution whose kernel is twice its stride, as the
@@ -437,17 +480,56 @@ impl UpConv {
     /// piece's last row. The rows that the last row in adds to after the
     /// piece wait for the next piece, as the causal decoders keep them.
     pub fn causal(&self, projector: &Projector, piece: &[f32], last: &mut Vec<f32>) -> Vec<f32> {
-        let inputs = self.inputs;
-        if last.len() != inputs {
+        if last.len() != self.inputs {
             last.clear();
-            last.resize(inputs, 0.0);
+            last.resize(self.inputs, 0.0);
         }
+        self.run(projector, piece, last, false)
+    }
+
+    /// The centered transposed convolution of a signal that comes in pieces:
+    /// what all of its rows add up to, less half the stride at each end,
+    /// rounded up, which is PyTorch's `padding` in the decoders that center.
+    /// That is `stride` rows out for each row in, or one less over the whole
+    /// signal where the stride is odd. `last` holds the row before the piece,
+    /// `None` before the first piece, and the piece that is the `end` gives
+    /// the rows that the signal's last row still adds to.
+    pub fn centered(
+        &self,
+        projector: &Projector,
+        piece: &[f32],
+        last: &mut Option<Vec<f32>>,
+        end: bool,
+    ) -> Vec<f32> {
+        if piece.is_empty() && last.is_none() {
+            return Vec::new();
+        }
+        let cut = self.stride.div_ceil(2) * self.outputs;
+        let starts = last.is_none();
+        let last = last.get_or_insert_with(|| vec![0.0; self.inputs]);
+        let mut out = self.run(projector, piece, last, end);
+        if end {
+            out.truncate(out.len().saturating_sub(cut));
+        }
+        if starts {
+            out.drain(..cut.min(out.len()));
+        }
+        out
+    }
+
+    /// The rows out of the rows of `piece`, each of it and the row before,
+    /// and those of one more row of zeros where the signal `ends`. `last` is
+    /// the row before the piece, and is left holding the piece's last row.
+    fn run(&self, projector: &Projector, piece: &[f32], last: &mut [f32], ends: bool) -> Vec<f32> {
+        let inputs = self.inputs;
         let n = piece.len() / inputs;
         let cols = 2 * inputs;
-        let mut gathered = vec![0.0f32; n * cols];
+        let mut gathered = vec![0.0f32; (n + usize::from(ends)) * cols];
         for (row, place) in gathered.chunks_exact_mut(cols).enumerate() {
             let (now, before) = place.split_at_mut(inputs);
-            now.copy_from_slice(&piece[row * inputs..(row + 1) * inputs]);
+            if row < n {
+                now.copy_from_slice(&piece[row * inputs..(row + 1) * inputs]);
+            }
             match row {
                 0 => before.copy_from_slice(last),
                 _ => before.copy_from_slice(&piece[(row - 1) * inputs..row * inputs]),
@@ -456,7 +538,7 @@ impl UpConv {
         if n > 0 {
             last.copy_from_slice(&piece[(n - 1) * inputs..]);
         }
-        let mut out = vec![0.0f32; n * self.stride * self.outputs];
+        let mut out = vec![0.0f32; gathered.len() / cols * self.stride * self.outputs];
         multiply_in(
             projector,
             &self.map,
@@ -660,6 +742,103 @@ mod tests {
         let mut got = up.causal(&projector, &x[..2 * 5], &mut last);
         got.extend(up.causal(&projector, &x[2 * 5..], &mut last));
         close(&got, &want, "transposed");
+    }
+
+    /// Cuts `x`, rows of `width`, into pieces of the lengths `cuts`, the rest
+    /// last, and joins what `run` makes of each. It is told which is last.
+    fn in_pieces(
+        x: &[f32],
+        width: usize,
+        cuts: &[usize],
+        mut run: impl FnMut(&[f32], bool) -> Vec<f32>,
+    ) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut rest = x;
+        for &cut in cuts {
+            let (piece, more) = rest.split_at(cut * width);
+            out.extend(run(piece, false));
+            rest = more;
+        }
+        out.extend(run(rest, true));
+        out
+    }
+
+    #[test]
+    fn centered_convolutions_follow_their_definition_in_any_pieces() {
+        let projector = file();
+        let mut rng = Rng(8);
+        let x = rng.floats(23 * 5, -1.0, 1.0);
+        let wide: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        let cuts: [&[usize]; 4] = [&[], &[1, 1, 1, 1, 1], &[0, 9, 2, 0], &[22, 1]];
+        let weights = doubles(&projector, "dw.weight");
+        let bias = doubles(&projector, "dw.bias");
+        for dilation in [1, 3, 4] {
+            let conv = Conv::depthwise(&projector, "dw", 5, dilation).unwrap();
+            assert!(conv.is_centered());
+            let ends = (dilation, dilation);
+            let want = plain(&weights, &bias, &wide, (5, 5, 3), (dilation, 1), ends, true);
+            assert_eq!(want.len(), wide.len());
+            for cuts in cuts {
+                let mut held = None;
+                let got = in_pieces(&x, 5, cuts, |piece, last| {
+                    conv.centered(&projector, piece, &mut held, last)
+                });
+                close(&got, &want, "centered");
+            }
+        }
+        // Four taps have no middle, unless the rows between them give one.
+        let four = |dilation| Conv::dense(&projector, "dense", 5, 3, dilation, 1).unwrap();
+        assert!(!four(1).is_centered());
+        assert!(four(2).is_centered());
+        // A signal shorter than the convolution reaches.
+        let short = &x[..2 * 5];
+        let weights = doubles(&projector, "dense.weight");
+        let bias = doubles(&projector, "dense.bias");
+        let want = plain(
+            &weights,
+            &bias,
+            &wide[..10],
+            (5, 3, 4),
+            (2, 1),
+            (3, 3),
+            false,
+        );
+        let mut held = None;
+        let got = in_pieces(short, 5, &[1], |piece, last| {
+            four(2).centered(&projector, piece, &mut held, last)
+        });
+        close(&got, &want, "short");
+    }
+
+    #[test]
+    fn centered_transposed_convolutions_follow_their_definition_in_any_pieces() {
+        let projector = file();
+        let up = UpConv::bind(&projector, "up", 5, 2).unwrap();
+        let weights = doubles(&projector, "up.weight");
+        let bias = doubles(&projector, "up.bias");
+        let x = Rng(5).floats(9 * 5, -1.0, 1.0);
+        let mut full = vec![0.0f64; (9 * 3 + 3) * 2];
+        for (at, value) in x.iter().enumerate() {
+            let (m, i) = (at / 5, at % 5);
+            for k in 0..6 {
+                for o in 0..2 {
+                    full[(m * 3 + k) * 2 + o] += weights[(i * 2 + o) * 6 + k] * f64::from(*value);
+                }
+            }
+        }
+        for (index, value) in full.iter_mut().enumerate() {
+            *value += bias[index % 2];
+        }
+        // Two rows are cut off each end, half of three rounded up.
+        let want = &full[4..full.len() - 4];
+        assert_eq!(want.len(), (9 * 3 - 1) * 2);
+        for cuts in [&[][..], &[1, 1, 1], &[0, 4, 0, 5], &[8]] {
+            let mut last = None;
+            let got = in_pieces(&x, 5, cuts, |piece, end| {
+                up.centered(&projector, piece, &mut last, end)
+            });
+            close(&got, want, "transposed");
+        }
     }
 
     #[test]

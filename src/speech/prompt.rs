@@ -16,9 +16,28 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gguf::{Gguf, Mapping, ValueType};
 use crate::jinja::{Lexicon, Template, Text, Value};
+
+/// The style and the words of a `song`, by the headings that its text has on
+/// lines of their own: `[Tags]`, which it starts with, and `[Lyrics]`. YuE2
+/// and MiniMax Music 3 share this form. Either part may be empty.
+pub(super) fn song_parts(song: &str) -> Result<(&str, &str)> {
+    let parts = song.strip_prefix("[Tags]\n").and_then(|rest| {
+        // Without a style, the second heading is on the next line.
+        let words = rest.strip_prefix("[Lyrics]\n").map(|words| ("", words));
+        words
+            .or_else(|| rest.split_once("\n[Lyrics]\n"))
+            .or_else(|| Some((rest.strip_suffix("\n[Lyrics]")?, "")))
+    });
+    parts.ok_or_else(|| {
+        Error::invalid(
+            "a song has a line [Tags], its style on the next, a line [Lyrics], and the words \
+             after it",
+        )
+    })
+}
 
 /// A letter-to-sound model: the phonemes of a word, with spaces between,
 /// or none.
@@ -220,6 +239,32 @@ mod tests {
         builder.strings("tokenizer.tts_dict.lex.values", values);
         builder.strings("tokenizer.tts_dict.broken.keys", &[b"a"]);
         Gguf::from_bytes(builder.build()).unwrap()
+    }
+
+    #[test]
+    fn songs_have_a_style_and_words() {
+        let song = "[Tags]\npop,\n90 BPM\n[Lyrics]\n[verse]\nLa\n[Lyrics]\nla";
+        let words = "[verse]\nLa\n[Lyrics]\nla";
+        assert_eq!(song_parts(song).unwrap(), ("pop,\n90 BPM", words));
+        for (song, parts) in [
+            ("[Tags]\npiano\n[Lyrics]", ("piano", "")),
+            ("[Tags]\npiano\n[Lyrics]\n", ("piano", "")),
+            ("[Tags]\n[Lyrics]\nLa", ("", "La")),
+            ("[Tags]\n\n[Lyrics]\nLa", ("", "La")),
+        ] {
+            assert_eq!(song_parts(song).unwrap(), parts, "{song:?}");
+        }
+        for wrong in [
+            "",
+            "Hello there.",
+            "[Tags]\npop",
+            "[Tags] pop\n[Lyrics]\nLa",
+            "[Tags]\npop [Lyrics]\nLa",
+            "[Tags]\npop\n[Lyrics] La",
+            "[Lyrics]\nLa\n[Tags]\npop",
+        ] {
+            assert!(song_parts(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

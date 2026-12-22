@@ -173,7 +173,7 @@ impl Drama3 {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -296,6 +296,7 @@ impl Drama3 {
             samples: Vec::new(),
             rate: synth::format_of("drama3_gen").map_or(44_100, |(rate, _)| rate),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: Vec::new(),
                 prompt_tokens: 0,

@@ -157,7 +157,7 @@ impl Pocket {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -370,6 +370,7 @@ impl Pocket {
             samples,
             rate: MIMI_RATE,
             channels: 1,
+            score: None,
             written: Codes {
                 codes: Vec::new(),
                 prompt_tokens,

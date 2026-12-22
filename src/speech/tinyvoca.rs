@@ -205,6 +205,7 @@ impl TinyVoca {
             samples,
             rate: self.synth.rate(),
             channels: 1,
+            score: None,
             written: Codes {
                 prompt_tokens: codes.len(),
                 codes,

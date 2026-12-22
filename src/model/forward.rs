@@ -897,9 +897,10 @@ impl Worker {
         score(&engine, acts, model.config(), model.weights(), hidden, out);
     }
 
-    /// Writes the logits of the tokens of `ranges` alone to `out`, one range
-    /// after another, from one row of the final hidden state. Only their rows
-    /// of the output matrix are read, where that has a row for each token.
+    /// Writes the logits of the tokens of `ranges` alone to `out`: for each
+    /// row of the final hidden state, one range after another. Only their
+    /// rows of the output matrix are read, where that has a row for each
+    /// token.
     pub fn logits_among(&mut self, hidden: &[f32], ranges: &[Range<usize>], out: &mut [f32]) {
         let (model, acts) = (&self.model, &mut self.scratch.acts);
         let engine = Engine {
@@ -909,26 +910,37 @@ impl Worker {
             adapters: model.adapters(),
         };
         let (config, weights) = (model.config(), model.weights());
+        let rows = hidden.len() / config.n_embd;
         if weights.output.rows < config.n_vocab || !config.masked_tokens.is_empty() {
-            let mut all = vec![0.0; config.n_vocab];
+            let mut all = vec![0.0; rows * config.n_vocab];
             score(&engine, acts, config, weights, hidden, &mut all);
-            let picked = ranges.iter().flat_map(|range| &all[range.clone()]);
+            let picked = all
+                .chunks_exact(config.n_vocab)
+                .flat_map(|all| ranges.iter().flat_map(|range| &all[range.clone()]));
             out.iter_mut().zip(picked).for_each(|(o, p)| *o = *p);
             return;
         }
         // An empty range has no rows to multiply by.
         let parts = ranges.iter().filter(|range| !range.is_empty());
-        let parts: Vec<Linear> = parts
-            .map(|range| weights.output.part(range.start, range.len()))
+        let mut parts: Vec<(Linear, Vec<f32>)> = parts
+            .map(|range| {
+                let part = weights.output.part(range.start, range.len());
+                (part, vec![0.0; rows * range.len()])
+            })
             .collect();
-        let mut rest = &mut *out;
-        let mut targets = Vec::with_capacity(parts.len());
-        for part in &parts {
-            let (scores, after) = rest.split_at_mut(part.rows);
-            targets.push(Target::new(part, scores));
-            rest = after;
-        }
+        let mut targets: Vec<Target<'_>> = parts
+            .iter_mut()
+            .map(|(part, scores)| Target::new(part, scores))
+            .collect();
         engine.multiply(acts, hidden, config.n_embd, &mut targets);
+        let mut rest = &mut *out;
+        for row in 0..rows {
+            for (part, scores) in &parts {
+                let (here, after) = rest.split_at_mut(part.rows);
+                here.copy_from_slice(&scores[row * part.rows..(row + 1) * part.rows]);
+                rest = after;
+            }
+        }
         soften(&engine, config, out);
     }
 

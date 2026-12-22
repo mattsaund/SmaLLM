@@ -146,7 +146,7 @@ impl Chatterbox {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -245,6 +245,7 @@ impl Chatterbox {
             samples,
             rate: self.synth.rate(),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: written,
                 prompt_tokens: prompt,

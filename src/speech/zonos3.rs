@@ -141,7 +141,7 @@ impl Zonos3 {
                 ..SamplerConfig::default()
             },
             max_tokens: MOST_FRAMES,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -324,6 +324,7 @@ impl Zonos3 {
             samples,
             rate: self.synth.rate(),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: rows.written().iter().flatten().copied().collect(),
                 prompt_tokens: prompt_len,

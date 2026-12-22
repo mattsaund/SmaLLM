@@ -229,6 +229,7 @@ impl Kokoro {
             samples,
             rate: self.synth.rate(),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: tokens,
                 prompt_tokens: phonemes.chars().count(),

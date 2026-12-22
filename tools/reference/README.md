@@ -149,7 +149,8 @@ the program writes a line for each: `=` and the prompt, or `!` and an error.
 A newline in a text is `\n`. A template file may take the place of the model.
 `tests/golden/tts` holds cases and prompts for Kokoro, tiny-voca, ZONOS3 and
 MiniMax Music 3: texts with numbers, money, dates, abbreviations, symbols,
-accents, other scripts, emoji and nothing at all, a few hundred for each.
+accents, other scripts, emoji and nothing at all, a few hundred for each. YuE2
+has a few songs, with and without a score.
 SmaLLM writes every one of them as the patched llama.cpp does, and
 `tests/compare.rs` compares any other list (`SMALLM_COMPARE_TTS`).
 

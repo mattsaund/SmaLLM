@@ -212,6 +212,108 @@ fn rows_that_see_each_other_differ_from_rows_that_do_not() {
 }
 
 #[test]
+fn blocks_beside_a_model_go_on_from_what_it_keeps() {
+    // The blocks are the model's own once more, so that the oracle can read
+    // both as one model whose last rows see each other.
+    for arch in ["llama", "qwen3"] {
+        let model = load(&spec(arch));
+        let d = model.config().n_embd;
+        let alone = |spec: &TinyModel, config: &Config| {
+            let file = Gguf::from_bytes(spec.build()).unwrap();
+            Arc::new(Model::of_blocks(file, config.clone()).unwrap())
+        };
+        let blocks = alone(&spec(arch), model.config());
+        assert_eq!(blocks.config().n_vocab, 0);
+        assert_eq!(blocks.tokenizer().n_tokens(), 0);
+        let mut first = session(&model, 2, 4, None);
+        first.eval(&HEAD).unwrap();
+        let mut beside = first.beside(&blocks).unwrap();
+        let rows = embeddings(&model, &MIDDLE);
+        let tokens = [&HEAD[..], &MIDDLE].concat();
+        let mut places = Places::default();
+        places.together.push(HEAD.len()..tokens.len());
+        let expected = oracle::logits_placed(&model, &tokens, places);
+        // Every pass starts from the same cache, as a flow's do.
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            let mut states = Vec::new();
+            beside
+                .eval_together(&rows, |index, row| {
+                    assert_eq!(index * d, states.len());
+                    states.extend_from_slice(row);
+                })
+                .unwrap();
+            let last = first.logits_of(&states[states.len() - d..]).unwrap();
+            let error = relative_error(&last, &expected);
+            assert!(error < 2e-4, "{arch}: error {error}");
+            assert_eq!(beside.tokens(), &HEAD);
+            passes.push(states);
+        }
+        assert_eq!(passes[0], passes[1]);
+        assert_eq!(passes[0], passes[2]);
+        // The first session goes on as if there had been no other.
+        let mut lone = session(&model, 2, 4, None);
+        lone.eval(&HEAD).unwrap();
+        for session in [&mut first, &mut lone] {
+            session.eval(&TAIL).unwrap();
+        }
+        assert_eq!(first.logits(), lone.logits());
+        // Blocks that keep something else cannot read its cache.
+        let mut wider = spec(arch);
+        wider.n_embd *= 2;
+        let other = alone(&wider, load(&wider).config());
+        assert!(first.beside(&other).is_err());
+    }
+}
+
+#[test]
+fn a_pair_of_sessions_reads_what_each_reads_alone() {
+    // Batches of four hold two rows of each session, and those of one none.
+    for batch in [1, 4, 32] {
+        let model = load(&spec("llama"));
+        let d = model.config().n_embd;
+        let mut one = session(&model, 2, batch, None);
+        one.eval(&HEAD).unwrap();
+        let mut two = one.sibling();
+        two.eval(&TAIL).unwrap();
+        let rows = embeddings(&model, &MIDDLE);
+        for input in [Input::Tokens(&TAIL), Input::Embeddings(&rows)] {
+            let count = input.positions(d).unwrap();
+            let mut pair = vec![Vec::new(), Vec::new()];
+            one.eval_hidden_pair(&mut two, input, |which, index, state| {
+                assert_eq!(pair[which].len(), index * d);
+                pair[which].extend_from_slice(state);
+            })
+            .unwrap();
+            for (session, states) in [&mut one, &mut two].into_iter().zip(&pair) {
+                let held = session.tokens().len() - count;
+                session.truncate(held);
+                let mut alone = Vec::new();
+                let each = |_: usize, state: &[f32]| alone.extend_from_slice(state);
+                session.eval_hidden(input, each).unwrap();
+                let alone: Vec<f64> = alone.iter().map(|&value| f64::from(value)).collect();
+                let error = relative_error(states, &alone);
+                assert!(error < 1e-5, "batches of {batch}: error {error}");
+            }
+            // The scores of both at once are those of each.
+            let last: Vec<f32> = pair
+                .iter()
+                .flat_map(|states| states[states.len() - d..].to_vec())
+                .collect();
+            let ranges = [3..9, 12..13];
+            let both = one.logits_among(&last, &ranges).unwrap();
+            let each = last.chunks(d);
+            let each = each.flat_map(|state| one.logits_among(state, &ranges).unwrap());
+            assert_eq!(both, each.collect::<Vec<f32>>());
+        }
+        // A pair is refused as a whole where one of them has no room.
+        let long = vec![1; one.n_ctx()];
+        let input = Input::Tokens(&long);
+        assert!(one.eval_hidden_pair(&mut two, input, |_, _, _| ()).is_err());
+    }
+}
+
+#[test]
 fn a_conversation_reads_its_media_once() {
     use crate::generate::{Options, run_prompt};
     use crate::sampler::SamplerConfig;

@@ -33,7 +33,8 @@ images and sounds, and 15 of the 21 kinds that speech models need.
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS,
   VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni and Soprano
   speak through the synthesizers of their mmproj files, as `llama-tts` has them.
-  Moshi's Hibiki listens and answers, through the library alone.
+  YuE2 and MiniMax Music 3 sing with theirs. Moshi's Hibiki listens and answers,
+  through the library alone.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
@@ -165,6 +166,7 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Fish S2 Pro | Many | Cloned, or one it makes up |
 | Drama 3 | Many | Cloned, or up to 16 it makes up |
 | LFM3-Omni, Soprano | English | Their own |
+| YuE2, MiniMax Music 3 | Songs in many | What they make of the style |
 
 `--voice` takes the name of a voice, and a name the file does not have lists
 those it has. It also takes a WAV file of someone speaking, for the models
@@ -177,6 +179,32 @@ Drama 3 has several people speak in one text: `"<|speaker:0|> Did you hear?
 <|speaker:1|> [laughs] No."` It and Fish S2 Pro take directions in brackets.
 A long text is spoken in parts of about 300 bytes, each with the last one and
 the first in mind, so that it can be as long as it needs to be.
+
+YuE2 and MiniMax Music 3 write songs of up to six minutes, in stereo. Their text
+has the style and the words under headings of their own:
+
+```text
+[Tags]
+English, warm piano pop, expressive female voice, acoustic piano, 88 BPM
+[Lyrics]
+[Verse]
+Neon fades along the lane
+Footsteps keep the time of rain
+```
+
+`smallm speak YuE2-3B "$(cat song.txt)" -o song.wav --score song.abc` writes the
+score first, in ABC notation, and then sings it. `--voice melody` has it write
+the melody without chords, and `--voice off` no score. A score of your own goes
+at the end of the text, under a line `[ABC]`. A second of song is 25 codes, so
+`-n 750` stops after half a minute, and it takes about seven seconds of work on
+8 cores of a desktop.
+
+MiniMax Music 3 likes a long and detailed style. A song without a voice has the
+line `[instrumental]` for its words. It is a far larger model, made for GPUs: a
+second of song is over a minute of work on the same 8 cores. `--steps 10` takes
+a third of that and gives a rougher sound, which is enough to hear how a style
+works out. `--steps` and `--guidance`, how far the sound is steered toward the
+text, are for YuE2 and VoxCPM2 too.
 
 **Hearing.** A model that hears does it through encoders in a file of their
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj

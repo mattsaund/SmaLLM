@@ -90,9 +90,9 @@ impl Conv {
             .gguf()
             .tensor(&full)
             .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-        let taps = match tensor.dims[..] {
-            [i, o] if i == inputs && o == outputs => 1,
-            [taps, i, o] if i == inputs && o == outputs && taps > 0 => taps,
+        let taps = match tensor.shape() {
+            Some([i, o, 1]) if i == inputs && o == outputs => 1,
+            Some([taps, i, o]) if i == inputs && o == outputs && taps > 0 => taps,
             _ => {
                 return Err(Error::format(format!(
                     "tensor {full} has shape {:?}, not a convolution of {inputs} channels to \

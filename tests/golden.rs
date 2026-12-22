@@ -952,3 +952,10 @@ fn zonos3_tts_template() {
 fn music3_tts_template() {
     check_tts("MiniMax-Music3");
 }
+
+/// YuE2's template, which tells the model whether to write a score before a
+/// song, or gives it one.
+#[test]
+fn yue2_tts_template() {
+    check_tts("YuE2-3B");
+}
