@@ -218,10 +218,13 @@ fn probe() -> Option<Unit> {
             0usize,
         )
     };
-    let (vectors, half) = match status == 0 && pair[0] == EXTENSIONS {
-        true => (pair[1] >> 2 & 1 == 1, pair[1] >> 31 & 1 == 1),
-        false => ask_cpuinfo(),
+    let extensions = if status == 0 && pair[0] == EXTENSIONS {
+        pair[1]
+    } else {
+        0
     };
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let (vectors, half) = understand(extensions, &cpuinfo);
     if !vectors {
         return None;
     }
@@ -235,23 +238,31 @@ fn probe() -> Option<Unit> {
     })
 }
 
-/// For systems too old to be asked (before Linux 6.5): whether their list of
-/// CPUs names vectors that only version 1.0 has, or the maker of a chip that
-/// is known to have it, SpacemiT.
+/// Whether there are vectors of version 1.0, and whether they convert 16-bit
+/// floats. `extensions` is Linux's answer about them, or 0 where it has none,
+/// and `cpuinfo` its list of CPUs. Either is enough.
+///
+/// The answer has no word about vectors before Linux 6.5, and none about
+/// those floats before 6.8. Later ones may name the larger extension alone
+/// (Zvfh, which includes Zvfhmin), as they do for SpacemiT's K1. The list
+/// names parts that only version 1.0 has, or the maker of a chip that is
+/// known to have it, SpacemiT.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn ask_cpuinfo() -> (bool, bool) {
-    let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
-        return (false, false);
-    };
+fn understand(extensions: u64, cpuinfo: &str) -> (bool, bool) {
     let value = |name: &str| {
-        let line = text.lines().find(|line| line.starts_with(name));
+        let line = cpuinfo.lines().find(|line| line.starts_with(name));
         line.and_then(|line| line.split(':').nth(1))
             .unwrap_or("")
             .trim()
     };
     let isa = value("isa");
     let known = value("mvendorid") == "0x710";
-    (known || isa.contains("_zv"), known || isa.contains("_zvfh"))
+    let vectors = extensions >> 2 & 1 == 1;
+    let half = extensions >> 30 & 0b11 != 0;
+    (
+        vectors || known || isa.contains("_zv"),
+        half || known || isa.contains("_zvfh"),
+    )
 }
 
 /// Other systems are not asked yet. They run the portable kernels.
@@ -2298,3 +2309,48 @@ const _: () = assert!(GEMM_COLS == 16);
 block_kernels!(v128, "m2", "m4", "m8", "m1", "m2", "m4");
 block_kernels!(v256, "m1", "m2", "m4", "mf2", "m1", "m2");
 block_kernels!(v512, "mf2", "m1", "m2", "mf4", "mf2", "m1");
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::understand;
+
+    /// The kernels for 16-bit floats give way to portable code without a
+    /// word, so a system that is misunderstood would only be slow.
+    #[test]
+    fn linux_is_understood_whatever_its_age() {
+        const VECTORS: u64 = 1 << 2;
+        const ZVFH: u64 = 1 << 30;
+        const ZVFHMIN: u64 = 1 << 31;
+        let cpu = |isa: &str, maker: &str| {
+            format!(
+                "processor\t: 0\nhart\t\t: 0\nisa\t\t: {isa}\nmmu\t\t: sv39\nmvendorid\t: {maker}\n"
+            )
+        };
+        let k1 = cpu("rv64imafdcv", "0x710");
+        let other = cpu("rv64imafdcv", "0x489");
+        let named = cpu("rv64imafdcv_zfhmin_zve64d_zvfhmin", "0x489");
+        // Its vectors are of version 0.7, under the same letter.
+        let early = cpu("rv64imafdcvu", "0x5b7");
+        for (extensions, cpuinfo, expected) in [
+            // Linux 6.8 and later, with either word for the floats.
+            (VECTORS | ZVFHMIN, &other, (true, true)),
+            (VECTORS | ZVFH, &other, (true, true)),
+            (VECTORS, &other, (true, false)),
+            // 6.5 to 6.7, which has none.
+            (VECTORS, &k1, (true, true)),
+            (VECTORS, &named, (true, true)),
+            // Before, when only the list says it.
+            (0, &k1, (true, true)),
+            (0, &named, (true, true)),
+            (0, &early, (false, false)),
+            // Without /proc, as in some containers.
+            (VECTORS | ZVFH, &String::new(), (true, true)),
+        ] {
+            assert_eq!(
+                understand(extensions, cpuinfo),
+                expected,
+                "{extensions:#x}, {cpuinfo}"
+            );
+        }
+    }
+}
