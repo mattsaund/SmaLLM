@@ -201,15 +201,14 @@ impl Speaking {
 
     /// Who speaks for a request, `None` for `own`, the server's voice.
     fn voice(&self, own: &Voice, body: &Body) -> Result<Option<Voice>, String> {
-        // OpenAI's clients send a name, or an object with it. They always do,
-        // so a model without names for its voices ignores it.
+        // OpenAI's clients send a name, or an object with it.
         let name = match body.get("voice") {
             Some(Json::Object(_)) => body.get("voice").and_then(|voice| voice.get("id")),
             voice => voice,
         };
         let names = own.voices();
         let name = match name.map(|name| name.as_str().ok_or("'voice' must be a name")) {
-            Some(name) => Some(name?).filter(|name| !name.is_empty() && !names.is_empty()),
+            Some(name) => Some(name?).filter(|name| !name.is_empty()),
             None => None,
         };
         let recording = match (body.file("speaker_ref"), body.text("speaker_ref_b64")?) {
@@ -221,20 +220,26 @@ impl Speaking {
             (None, None) => None,
         };
         let mut voice = match (recording, name) {
-            (Some(_), Some(_)) => {
+            (Some(_), Some(_)) if !names.is_empty() => {
                 return Err("'voice' and 'speaker_ref' cannot be used together".to_string());
             }
-            (Some(recording), None) => {
+            (Some(recording), _) => {
                 let said = body.text("speaker_ref_text")?.unwrap_or_default();
                 Some(self.clone_of(own, recording, said)?)
             }
             (None, Some(name)) => {
                 let mut voice = own.clone();
-                voice.set_voice(name).map_err(|_| {
-                    let names = names.join(", ");
-                    format!("unknown voice '{name}': this model has {names}")
-                })?;
-                Some(voice)
+                match voice.set_voice(name) {
+                    Ok(()) => Some(voice),
+                    // OpenAI's clients always send a name, one of OpenAI's. A
+                    // model without voices in its file goes on with its own,
+                    // as in llama.cpp's server.
+                    Err(_) if names.is_empty() => None,
+                    Err(_) => {
+                        let names = names.join(", ");
+                        return Err(format!("unknown voice '{name}': this model has {names}"));
+                    }
+                }
             }
             (None, None) => None,
         };
@@ -671,6 +676,24 @@ mod tests {
         ] {
             assert_eq!(say("/v1/audio/speech", more).2, file, "{more}");
         }
+        // It speaks as a woman or a man, in the languages that it learned.
+        let other = |more: &str| {
+            let body = format!(r#"{{"input": "Hello there.", "seed": 42, "n_predict": 8{more}}}"#);
+            ask(&server, "/v1/audio/speech", JSON, body.as_bytes())
+        };
+        assert_eq!(other(r#", "voice": "Female""#).2, file);
+        for more in [
+            r#", "voice": "male""#,
+            r#", "voice": {"id": "male"}"#,
+            r#", "lang": "de""#,
+            r#", "lang": "en-GB""#,
+        ] {
+            let (status, _, changed) = other(more);
+            assert!(status == 200 && changed != file, "{more}");
+        }
+        let (status, _, answer) = other(r#", "lang": "tlh""#);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(status == 400 && answer.contains("en-gb"), "{answer}");
         let (status, ..) = ask(&server, "/v1/audio/speech", JSON, br#"{"input": ""}"#);
         assert_eq!(status, 400);
     }

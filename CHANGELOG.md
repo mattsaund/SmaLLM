@@ -49,6 +49,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   other families as `é`, which is how they were trained. File names on a Mac
   are written apart, for one. Unigram files that ask for it load now.
   llama.cpp composes for those and for Raon.
+- **LFM3-Omni speaks 18 languages**, in a female or a male voice, with
+  `--lang` and `--voice`.
 - RISC-V's vectors take NVFP4, Q1_0 and Q2_0 as well now, so every weight
   format has kernels for them.
 

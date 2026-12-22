@@ -301,13 +301,13 @@ Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with
 The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
 .TP
 \fB\-\-voice\fR \fIvalue\fR
-Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
+Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
 .TP
 \fB\-\-voice\-text\fR \fIvalue\fR
 The words that the recording of \-\-voice says, for Drama 3 and Fish S2 Pro, which clone a voice better when they know them
 .TP
 \fB\-\-lang\fR \fIvalue\fR
-The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS and ZONOS3 (default: the model's own, mostly English)
+The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3 and LFM3\-Omni (default: the model's own, mostly English)
 .TP
 \fB\-\-vocoder\fR \fIvalue\fR
 The vocoder that makes waves of a speech model's codes, a WavTokenizer file (default: one beside the model with wavtokenizer in its name)
@@ -666,7 +666,7 @@ many languages, several speakers in a text, or a cloned voice
 many languages, up to 16 speakers in a text, or a cloned voice
 .TP
 \fBLFM3\-Omni\fR
-English, in a voice of its own
+18 languages, in a female or a male voice
 .TP
 \fBSoprano\fR
 English, in a voice of its own
@@ -694,7 +694,7 @@ The synthesizer that makes the sound of a model other than OuteTTS, its mmproj f
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-\-voice\fR \fIvalue\fR
-Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
+Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
 .TP
 \fB\-\-voice\-text\fR \fIvalue\fR
 The words that the recording of \-\-voice says, for Drama 3 and Fish S2 Pro, which clone a voice better when they know them
@@ -703,7 +703,7 @@ The words that the recording of \-\-voice says, for Drama 3 and Fish S2 Pro, whi
 Write the score of YuE2's song to this file, in ABC notation
 .TP
 \fB\-\-lang\fR \fIvalue\fR
-The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS and ZONOS3 (default: the model's own, mostly English)
+The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3 and LFM3\-Omni (default: the model's own, mostly English)
 .TP
 \fB\-\-speed\fR \fIvalue\fR
 How fast to speak, 1 for the voice's own pace, for Kokoro, tiny\-voca and ZONOS3 (default: 1)

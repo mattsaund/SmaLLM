@@ -164,7 +164,8 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Chatterbox Turbo | English | The one of its file, or cloned |
 | Fish S2 Pro | Many | Cloned, or as many as speak in the text |
 | Drama 3 | Many | Cloned, or up to 16 it makes up |
-| LFM3-Omni, Soprano | English | Their own |
+| LFM3-Omni | 18, with `--lang` | `female` or `male` |
+| Soprano | English | Its own |
 | YuE2, MiniMax Music 3 | Songs in many | What they make of the style |
 
 `--voice` takes the name of a voice, and a name the file does not have lists

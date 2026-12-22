@@ -196,7 +196,8 @@ impl Voice {
     }
 
     /// Speaks from now on in the voice `name`, one of [`voices`](Self::voices).
-    /// The case of its letters does not matter.
+    /// The case of its letters does not matter. LFM3-Omni has no voices in its
+    /// file, but speaks as `female` or `male`.
     pub fn set_voice(&mut self, name: &str) -> Result<()> {
         match &mut self.family {
             Family::Pocket(pocket) => pocket.set_voice(name),
@@ -205,6 +206,7 @@ impl Voice {
             Family::TinyVoca(voca) => voca.set_voice(name),
             Family::Chatterbox(chatterbox) => chatterbox.set_voice(name),
             Family::Yue2(yue2) => yue2.set_voice(name),
+            Family::Lfm3(lfm3) => lfm3.set_voice(name),
             Family::Qwen3Tts(_) | Family::VoxCpm2(_) => {
                 Err(self.refuse("a voice by its name: give it a recording of the voice instead"))
             }
@@ -253,6 +255,7 @@ impl Voice {
             _ => return Err(self.refuse("a choice of language")),
         }
         Ok(())
+            Family::Lfm3(lfm3) => return lfm3.set_language(language),
     }
 
     /// Speaks `speed` times as fast as the voice does by itself from now on.

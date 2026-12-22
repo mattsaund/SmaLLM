@@ -117,8 +117,9 @@ pub const VOICE: Spec = value(
     None,
     "Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a \
      WAV file of someone speaking, whose voice to clone (default: the first voice of the file). \
-     A name it does not have lists those it has. For YuE2, what it writes before it sings: a \
-     score with chords (full, the default), the melody alone (melody), or nothing (off)",
+     A name it does not have lists those it has. LFM3-Omni speaks as female (the default) or \
+     male. For YuE2, what it writes before it sings: a score with chords (full, the default), \
+     the melody alone (melody), or nothing (off)",
 );
 pub const VOICE_TEXT: Spec = value(
     "voice-text",
@@ -129,8 +130,8 @@ pub const VOICE_TEXT: Spec = value(
 pub const LANG: Spec = value(
     "lang",
     None,
-    "The language of the text, by a code such as en, en-gb or de, for Kokoro, Qwen3-TTS and \
-     ZONOS3 (default: the model's own, mostly English)",
+    "The language of the text, by a code such as en, en-gb or de, for Kokoro, Qwen3-TTS, \
+     ZONOS3 and LFM3-Omni (default: the model's own, mostly English)",
 );
 
 /// Shared with `smallm serve`.
@@ -192,7 +193,7 @@ const FAMILIES: [(&str, &str); 13] = [
         "Drama 3",
         "many languages, up to 16 speakers in a text, or a cloned voice",
     ),
-    ("LFM3-Omni", "English, in a voice of its own"),
+    ("LFM3-Omni", "18 languages, in a female or a male voice"),
     ("Soprano", "English, in a voice of its own"),
     (
         "YuE2",

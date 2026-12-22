@@ -961,7 +961,8 @@ own code makes "covid minus nineteen" of "COVID-19". llama.cpp leaves a text as
 it is.
 
 LFM3-Omni speaks in frames of 80 ms, each twelve codes of a liquid codec.
-After its "tts" prompt, every step of the language model is a frame. A depth
+After its "tts" prompt, which names a language and a female or a male voice,
+every step of the language model is a frame. A depth
 decoder (`media/synth/lfm3speech.rs`) maps the hidden state to a row for each
 codebook, adds the embedding of each code that is known and a mask where it
 is not, and runs three LFM3 layers in which every row sees every other. Each

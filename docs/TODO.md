@@ -122,8 +122,8 @@ The leads in speed, memory and size have to hold. These come first:
       synthesizers share: their files, its random numbers, WAV files of two channels and `tools/reference/gen.c`.
 - [x] LFM3-Omni through its mmproj file: its depth decoder, its liquid codec a frame at a time, and the orders of
       `std::shuffle`.
-- [ ] LFM3-Omni's other modes of speech: text that turns into speech in a conversation, and its voices and
-      languages as options.
+- [x] LFM3-Omni's voices and languages as options: `--voice male`, `--lang de`.
+- [ ] LFM3-Omni's other modes of speech: text that turns into speech in a conversation.
 - [x] `/v1/audio/speech` and llama.cpp's `/tts` through the synthesizers of mmproj files, as `smallm speak` speaks,
       with the voice, a recording to clone, the language, pace and loudness of each request. The sound is streamed as
       it is made, by `smallm speak -o - --stream` too.
