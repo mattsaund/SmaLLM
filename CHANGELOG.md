@@ -16,16 +16,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and illumos on x86-64. `install.sh` takes them, where it built from source
   before. Each runs on its system before it is released.
 - **Tested in more places.** CI runs the BSDs on ARM64, FreeBSD on RISC-V,
-  OpenIndiana, Solaris and Android, and LoongArch, POWER, ARMv6, 32-bit x86,
-  and x86-64 as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says what is
-  tested where. A big-endian machine is refused when SmaLLM is built, since it
+  OpenIndiana, Solaris, Haiku and Android, and LoongArch, POWER, ARMv6, 32-bit
+  x86, and x86-64 as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says
+  what is tested where. A big-endian machine is refused when SmaLLM is built, since it
   would read every weight wrong.
 - **An installer for more systems.** CI runs `install.sh` on nine Linux
   distributions, which found three faults: it ended in an error where `SHELL`
   is not set, as in a container, and it could not install on an image without
   `tar` and `gzip`, or on Arch Linux before its first `pacman -Sy`. It knows the
-  packages of OpenIndiana and Solaris, and names the right file for the path in
-  the shells of the BSDs. `SMALLM_RELEASES` takes a release from a folder or a
+  packages of OpenIndiana, Solaris and Haiku, and names the right file for the
+  path in the shells of the BSDs. `SMALLM_RELEASES` takes a release from a folder or a
   mirror, for a machine without internet.
 - **Cores are counted on the BSDs and illumos.** Half of the hardware threads
   was the guess there, which left half of the cores idle on CPUs that run one

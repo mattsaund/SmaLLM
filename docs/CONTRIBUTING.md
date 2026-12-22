@@ -29,8 +29,8 @@ cargo fmt --all -- --check
 ```
 
 CI runs all of these on Linux, macOS and Windows, on x86-64 and ARM. It also
-runs the tests and `install.sh` on the BSDs, illumos and Solaris, each in a
-virtual machine, and `install.sh` on nine Linux distributions. The processors
+runs the tests and `install.sh` on the BSDs, illumos, Solaris and Haiku, each
+in a virtual machine, and `install.sh` on nine Linux distributions. The processors
 that GitHub has no machine for are emulated, RISC-V's vectors at four sizes.
 The oldest supported Rust has to build everything without warnings.
 [PLATFORMS.md](PLATFORMS.md) lists all of it.

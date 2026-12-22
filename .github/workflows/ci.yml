@@ -4,7 +4,7 @@
 # Windows file mapping and the macOS core count are code that machine never
 # runs, so this is where they are run: natively on ARM, on macOS and on
 # Windows, under emulation for the processors GitHub has none of, and in
-# virtual machines for the BSDs, illumos, Solaris and Android.
+# virtual machines for the BSDs, illumos, Solaris, Haiku and Android.
 # docs/PLATFORMS.md is the list that comes of it.
 name: ci
 
@@ -347,6 +347,7 @@ jobs:
             # Its packages want each other's newest versions.
             prepare: pkg upgrade -y
           - { name: illumos (OmniOS), os: omnios, version: r151056 }
+          - { name: Haiku, os: haiku, version: r1beta6 }
     steps:
       - uses: actions/checkout@v7
 

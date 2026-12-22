@@ -138,8 +138,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Ready-made programs for FreeBSD, OpenBSD and NetBSD on x86-64 and ARM64, and for DragonFly BSD and illumos on
       x86-64, each run on its system before it is released.
 - [x] More systems and processors, tested and not only compiled ([PLATFORMS.md](PLATFORMS.md)): the BSDs on ARM64,
-      FreeBSD on RISC-V, OpenIndiana, Solaris, Android, LoongArch, POWER, ARMv6, 32-bit x86, and x86-64 without AVX2.
-      Physical cores counted on the BSDs and illumos, where half of the hardware threads was the guess.
+      FreeBSD on RISC-V, OpenIndiana, Solaris, Haiku, Android, LoongArch, POWER, ARMv6, 32-bit x86, and x86-64 without
+      AVX2. Physical cores counted on the BSDs and illumos, where half of the hardware threads was the guess.
+      `install.sh` tried on nine Linux distributions with every change.
 - [ ] RISC-V's vector kernels timed on a board, against the portable ones and llama.cpp, and with every release from
       then on. The first is to be an Orange Pi with SpacemiT's K1.
 - [ ] SpacemiT's matrix instructions, which four of the K1's eight cores have. They need the board.

@@ -30,7 +30,7 @@ each test and how the memory stays small are in
 
 ## Install
 
-**Linux, macOS, illumos, Solaris**
+**Linux, macOS, illumos, Solaris, Haiku**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
@@ -122,9 +122,9 @@ grammars, LoRA adapters, the context window, and the full list of models.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
 - **Platforms:** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly
-  BSD, illumos and Solaris ([docs/PLATFORMS.md](docs/PLATFORMS.md)). AVX2,
-  NEON and RISC-V vector kernels, portable code elsewhere, GPUs through Vulkan
-  and Metal.
+  BSD, illumos, Solaris and Haiku ([docs/PLATFORMS.md](docs/PLATFORMS.md)).
+  AVX2, NEON and RISC-V vector kernels, portable code elsewhere, GPUs through
+  Vulkan and Metal.
 - **APIs:** OpenAI's, Anthropic's and Ollama's, with tool calls and JSON
   schemas.
 
