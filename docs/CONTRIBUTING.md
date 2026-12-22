@@ -29,11 +29,11 @@ cargo fmt --all -- --check
 ```
 
 CI runs all of these on Linux, macOS and Windows, on x86-64 and ARM. It also
-runs the tests and `install.sh` on the BSDs and illumos, each in a virtual
-machine, runs the tests for six more processors under emulation, those of
-RISC-V's vectors at four sizes, and checks that the oldest supported Rust
-still builds everything without warnings. [PLATFORMS.md](PLATFORMS.md) lists
-all of it.
+runs the tests and `install.sh` on the BSDs, illumos and Solaris, each in a
+virtual machine, and `install.sh` on nine Linux distributions. The processors
+that GitHub has no machine for are emulated, RISC-V's vectors at four sizes.
+The oldest supported Rust has to build everything without warnings.
+[PLATFORMS.md](PLATFORMS.md) lists all of it.
 
 ### Tests that need model files
 
@@ -529,13 +529,15 @@ engine and explains the design choices.
 
 ## Releases
 
-1. Set `version` in `Cargo.toml` (and its `smallm-text` line),
-   `capi/Cargo.toml` and `text/Cargo.toml`, and give the version
-   a section in `CHANGELOG.md`.
+1. Set `version` in the five `Cargo.toml` files (and in the `smallm-text` line
+   of the first), run `cargo build` for `Cargo.lock` and `python3 tools/man.py`
+   for the manual page, and give the version a section in `CHANGELOG.md`.
 2. Push to `main`, and wait for `ci` and `release` to pass. Every push runs
    the release build without publishing it.
 3. Tag it: `git tag v0.1.0 && git push origin v0.1.0`.
 
 The release workflow builds the program and the C library for every
 platform, writes `SHA256SUMS`, and publishes them with the changelog section
-as the notes. The installers download from the newest release.
+as the notes. The packages for the BSDs and illumos are first installed with
+`install.sh`, each on its own system. The installers download from the newest
+release.

@@ -122,8 +122,9 @@ grammars, LoRA adapters, the context window, and the full list of models.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
 - **Platforms:** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly
-  BSD, illumos and Solaris ([docs/PLATFORMS.md](docs/PLATFORMS.md)). AVX2, NEON and RISC-V
-  vector kernels, portable code elsewhere, GPUs through Vulkan and Metal.
+  BSD, illumos and Solaris ([docs/PLATFORMS.md](docs/PLATFORMS.md)). AVX2,
+  NEON and RISC-V vector kernels, portable code elsewhere, GPUs through Vulkan
+  and Metal.
 - **APIs:** OpenAI's, Anthropic's and Ollama's, with tool calls and JSON
   schemas.
 

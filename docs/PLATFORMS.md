@@ -33,6 +33,18 @@ developer's machine before a release.
 SmaLLM from source elsewhere. A build needs Rust 1.85 or newer and a C
 compiler to link with, and nothing else.
 
+The program for Linux is static, so it needs nothing of the distribution. The
+installer does both on nine of them with every change, the download and the
+build: Debian 13, Ubuntu 22.04, Fedora, AlmaLinux 9, Amazon Linux 2023, Arch
+Linux, openSUSE Tumbleweed, Alpine Linux and Void Linux.
+
+A machine without internet can install from a folder with a release's
+`SHA256SUMS` and the package for that machine:
+
+```sh
+SMALLM_RELEASES=file:///media/usb/smallm sh install.sh
+```
+
 ## Processors
 
 | Processor | Kernels |
