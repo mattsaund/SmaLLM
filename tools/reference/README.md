@@ -438,6 +438,13 @@ codebooks from the seed, even when it takes the most likely codes.
 runs it, each text token and code the most likely one. It prints the text
 tokens and writes the samples.
 
+`reply` has LFM3-Omni answer a whole prompt from a file, in text, in speech or
+in both by turns, as llama-server's realtime API runs it. `ref` writes no such
+prompt, so render it with the model's chat template first. It prints a line for
+each token and each frame, with the codes of the frames, and writes the samples
+and the state that each was picked from. `REF_FRAMES` is the most of both, and
+`REF_TEMP=-1` takes the temperature of the codes from the file.
+
 Some loops pick the codes of each frame in the helper, which shows none of
 them: ZONOS3's reads ten codes off each hidden state. `gen.c` defines
 `mtmd_gen_audio_process` itself, which takes the place of libmtmd's for the
@@ -455,5 +462,5 @@ a state, one `GEN_CODE` step. Given the text, it compares the tokens and
 then the waves of the whole loop. Some models write no tokens. There it
 compares the frames by their sound (LFM3), their number (Pocket TTS,
 VoxCPM2), the rows of codes (ZONOS3), or the length of the wave (Kokoro). It
-also compares the rows of a speaker's clip, and what Moshi answers to a
-recording.
+also compares the rows of a speaker's clip, what Moshi answers to a
+recording, and what LFM3-Omni answers in a conversation.

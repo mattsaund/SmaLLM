@@ -694,6 +694,102 @@ fn hibiki_hears_a_stream() {
     assert_eq!(longer[..16], text[..16]);
 }
 
+/// LFM3-Omni answers a conversation in speech and its text by turns, and what
+/// it said goes into the next turn's prompt: the context goes on from it, and
+/// one that has lost it reads it again.
+#[test]
+fn lfm3_omni_2b_answers_aloud() {
+    use smallm::chat::{Message, Role};
+    use smallm::generate::{Finish, Options, chat_prompt};
+    use smallm::media::{Attachment, Piece, Projector};
+    use smallm::model::Prompt;
+    use smallm::speech::{Form, Voice};
+    let name = "LFM3-Omni-2B";
+    let (Some(model), Some(synth)) = (
+        find_model(name, "LFM3-Omni-2B-Q4_K_M.gguf"),
+        find_model(name, "mmproj-LFM3-Omni-2B-Q8_0.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let file = smallm::gguf::Gguf::open(&synth).unwrap();
+    let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+    let voice = Voice::new(Arc::clone(&model), projector).unwrap();
+    assert!(voice.replies());
+    let format = model.chat_format().unwrap();
+    let session = || Session::new(Arc::clone(&model), SessionConfig::default()).unwrap();
+    let options = |max_tokens: usize| Options {
+        max_tokens,
+        sampler: SamplerConfig {
+            temperature: 0.0,
+            seed: 1,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let system = voice.system_prompt("", Form::Speech);
+    let mut messages = vec![
+        Message::new(Role::System, system),
+        Message::new(Role::User, "Name a famous bridge in San Francisco."),
+    ];
+    let prompt = |messages: &[Message], media: &[Attachment]| {
+        chat_prompt(model.tokenizer(), &format, messages, media).unwrap()
+    };
+    let first = prompt(&messages, &[]);
+    // Text and samples of an answer, and how it went.
+    let answer = |session: &mut Session, prompt: &Prompt, form: Form, most: usize| {
+        let (mut text, mut samples) = (String::new(), 0);
+        let reply = voice.reply(session, prompt, form, &options(most), |piece| {
+            text.push_str(piece.text);
+            samples += piece.samples.len();
+            true
+        });
+        (text, samples, reply.unwrap())
+    };
+    let mut talk = session();
+    let (text, samples, reply) = answer(&mut talk, &first, Form::Speech, 400);
+    assert!(text.contains("Golden Gate"), "{text}");
+    assert_eq!(reply.stats.finish, Finish::End);
+    // A row for each frame of 80 ms, and one for the end of the speech.
+    let pieces = reply.said.pieces();
+    let rows = pieces.iter().filter(|p| matches!(p, Piece::Media(_)));
+    assert_eq!(samples, (rows.count() - 1) * 1920);
+    // The opening token is said, and does not count.
+    assert_eq!(pieces.len(), reply.stats.generated_tokens + 1);
+
+    // The next turn goes on from what was said.
+    messages.push(Message::new(Role::Assistant, reply.said.marker()));
+    messages.push(Message::new(Role::User, "In which country is it?"));
+    let second = prompt(&messages, std::slice::from_ref(&reply.said));
+    let held = first.len() + pieces.len();
+    let (text, _, reply) = answer(&mut talk, &second, Form::Speech, 400);
+    assert_eq!(reply.stats.reused_tokens, held);
+    assert!(text.contains("United States"), "{text}");
+    // Read anew, it says the same, for as long as no codes are drawn.
+    let (again, _, reply) = answer(&mut session(), &second, Form::Speech, 6);
+    assert_eq!(reply.stats.reused_tokens, 0);
+    assert!(!again.is_empty() && text.starts_with(&again), "{again}");
+
+    // The model goes by the system prompt where the form is its own to pick,
+    // and is held to text where it is not.
+    let (_, samples, _) = answer(&mut talk, &first, Form::Any, 40);
+    assert!(samples > 0);
+    assert_eq!(voice.system_prompt("", Form::Text), "");
+    let plain = prompt(&messages[1..2], &[]);
+    let (text, samples, reply) = answer(&mut talk, &plain, Form::Text, 40);
+    assert!(text.contains("Golden Gate") && samples == 0, "{text}");
+    assert!(reply.said.media().next().is_none());
+
+    // A limit ends an answer within its speech, and so does whoever hears it.
+    let (_, samples, reply) = answer(&mut talk, &first, Form::Speech, 10);
+    assert_eq!(reply.stats.finish, Finish::Length);
+    assert_eq!((reply.stats.generated_tokens, samples), (10, 4 * 1920));
+    let canceled = voice.reply(&mut talk, &first, Form::Speech, &options(400), |piece| {
+        piece.samples.is_empty()
+    });
+    assert_eq!(canceled.unwrap().stats.finish, Finish::Canceled);
+}
+
 /// Chatterbox Turbo's sound comes a sentence at a time when it is streamed.
 /// A text of one sentence is the same sound either way, and one that is too
 /// long for its talker is said to the end.

@@ -17,12 +17,13 @@
 //! drawn as the file says, at its temperature and after its penalty on what
 //! each codebook took in recent frames, as LFM3-Omni's own settings have
 //! it. Only the temperature can be changed, as in llama.cpp. At zero, each
-//! code is the most likely one. The other modes of the model, text that
-//! turns into speech in a conversation, are not run here.
+//! code is the most likely one. How the model answers a conversation, in text
+//! and speech by turns, is in `reply.rs`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::reply::{self, Form, Orator, Switches};
 use super::{Codes, Options, Reporter, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -90,10 +91,12 @@ pub(super) struct Lfm3 {
     codec: Arc<Codec>,
     /// The text model's "tts" template.
     template: Arc<Template>,
-    /// Who speaks, one of [`VOICES`].
+    /// Who reads texts, one of [`VOICES`].
     voice: &'static str,
-    /// The code of the language, one of [`LANGUAGES`].
-    language: &'static str,
+    /// The code of the language, one of [`LANGUAGES`], where that was chosen.
+    language: Option<&'static str>,
+    /// The tokens that switch between text and speech in an answer.
+    switches: Option<Switches>,
 }
 
 impl Lfm3 {
@@ -121,7 +124,8 @@ impl Lfm3 {
             codec: Arc::new(codec),
             template: Arc::new(Template::parse(source)?),
             voice: VOICES[0],
-            language: LANGUAGES[0].0,
+            language: None,
+            switches: Switches::of(model.tokenizer()),
         })
     }
 
@@ -141,14 +145,42 @@ impl Lfm3 {
     /// `en-gb`, or a name in English. A region that the model does not tell
     /// apart, as in `pt-br`, does not matter.
     pub(super) fn set_language(&mut self, language: &str) -> Result<()> {
-        self.language = code_of(language).ok_or_else(|| {
+        let code = code_of(language).ok_or_else(|| {
             let codes: Vec<&str> = LANGUAGES.iter().map(|&(code, _)| code).collect();
             Error::invalid(format!(
                 "this model does not speak '{language}': it speaks {}",
                 codes.join(", ")
             ))
         })?;
+        self.language = Some(code);
         Ok(())
+    }
+
+    /// Whether the model answers in a conversation: its vocabulary has the
+    /// tokens that switch between text and speech.
+    pub(super) fn replies(&self) -> bool {
+        self.switches.is_some()
+    }
+
+    /// The system prompt of a conversation, `system` with what the model has to
+    /// be told for the form of `form` and for the language, where one was
+    /// chosen.
+    pub(super) fn system_prompt(&self, system: &str, form: Form) -> String {
+        let name = |code: &str| LANGUAGES.iter().find(|known| known.0 == code);
+        let language = self.language.and_then(name).map(|&(_, name)| name);
+        reply::system_prompt(system, language, form)
+    }
+
+    /// What makes the speech of an answer in the form of `form`, with codes
+    /// drawn from `seed`. `None` for a model without the tokens for it.
+    pub(super) fn orator<'a>(
+        &'a self,
+        projector: &'a Projector,
+        form: Form,
+        seed: u64,
+    ) -> Option<Orator<'a>> {
+        let parts = (&*self.depth, &*self.codec);
+        Some(Orator::new(projector, parts, self.switches?, form, seed))
     }
 
     /// How the codes are drawn when the options do not say: at the
@@ -190,7 +222,10 @@ impl Lfm3 {
         let rendered = self.template.render(vec![
             ("messages", Value::list(vec![message])),
             ("bos_token", Value::own(bos)),
-            ("language", Value::own(self.language)),
+            (
+                "language",
+                Value::own(self.language.unwrap_or(LANGUAGES[0].0)),
+            ),
             ("voice", Value::own(self.voice)),
         ])?;
         let parts: Vec<(&str, bool)> = rendered

@@ -1757,6 +1757,213 @@ fn listening_matches_the_reference() {
     assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
 }
 
+/// Compares the answer of a model that writes and speaks in turns (LFM3-Omni)
+/// with llama.cpp's, from `tools/reference/gen.c`, each text token the most
+/// likely one:
+///
+/// ```sh
+/// REF_TEMP=-1 gen reply model.gguf mmproj.gguf prompt.txt mixed reference.f32 > printed.txt
+/// SMALLM_COMPARE_REPLY="model.gguf mmproj.gguf prompt.txt mixed printed.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `prompt.txt` holds the whole prompt, control tokens and all, and the fourth
+/// word is what `gen` was given: auto, text or mixed. The codes of the
+/// speech are drawn at the temperature of the file, which a `REF_TEMP` below
+/// zero has `gen` do too, from the seed in `REF_SEED`. A draw goes the other way
+/// where two engines round differently, and the rest of the answer with it. A
+/// seventh word names the hidden states that `gen` wrote: llama.cpp's own
+/// answer is read here then, the state after each part of it compared, and the
+/// codes drawn from llama.cpp's states.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn replies_match_the_reference() {
+    use smallm::generate::Options;
+    use smallm::media::synth::{DepthDecoder, Frame, Mt19937, shuffle, uniform_f64};
+    use smallm::media::{Piece, Projector};
+    use smallm::model::{Input, Prompt, hash_bytes};
+    use smallm::speech::{Form, Voice};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_REPLY") else {
+        eprintln!("set SMALLM_COMPARE_REPLY to \"model mmproj prompt form printed reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [
+        model,
+        projector,
+        prompt,
+        form,
+        printed,
+        reference,
+        ref states @ ..,
+    ] = paths[..]
+    else {
+        panic!("SMALLM_COMPARE_REPLY needs six words: model, mmproj, prompt, form, printed, wave");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let depth = DepthDecoder::bind(&projector).expect("LFM3's synthesizer");
+    let voice = Voice::new(Arc::clone(&model), Arc::clone(&projector)).expect("the voice binds");
+    let prompt = std::fs::read_to_string(prompt).expect("the prompt");
+    let prompt = Prompt::from_tokens(model.tokenizer().encode(&prompt, false, true));
+    let form = match form {
+        "text" => Form::Text,
+        "mixed" => Form::Speech,
+        "auto" => Form::Any,
+        other => panic!("no form is called {other}"),
+    };
+    // Each slot of the answer: a token, or the number that the row of a frame
+    // has, which comes of its codes.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    enum Slot {
+        Token(u32),
+        Frame(u64),
+    }
+    let number = |codes: &[u32]| {
+        let bytes: Vec<u8> = codes.iter().flat_map(|code| code.to_le_bytes()).collect();
+        Slot::Frame(hash_bytes(&bytes))
+    };
+    let end = number(&vec![depth.end_code(); depth.codebooks()]);
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let mut theirs: Vec<Slot> = Vec::new();
+    // The codes of each frame, none for a token.
+    let mut codes_of: Vec<Vec<u32>> = Vec::new();
+    for line in printed.lines() {
+        if let Some(token) = line.strip_prefix("token ") {
+            theirs.push(Slot::Token(token.trim().parse().unwrap()));
+            codes_of.push(Vec::new());
+        } else if line == "frame" {
+            theirs.push(end);
+            codes_of.push(vec![depth.end_code(); depth.codebooks()]);
+        } else if let Some(codes) = line.strip_prefix("wav ") {
+            let codes: Vec<u32> = codes
+                .split_whitespace()
+                .map(|c| c.parse().unwrap())
+                .collect();
+            *theirs.last_mut().expect("a frame before its codes") = number(&codes);
+            *codes_of.last_mut().expect("a frame before its codes") = codes;
+        }
+    }
+    let options = Options {
+        max_tokens: theirs.len(),
+        sampler: smallm::SamplerConfig {
+            temperature: 0.0,
+            seed: ref_seed(),
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let config = SessionConfig {
+        cache: CacheType::F16,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    if let [states] = states {
+        let width = model.config().n_embd;
+        let states = floats(states);
+        let mut hidden = vec![0.0f32; width];
+        let mut tokens = prompt.tokens().to_vec();
+        let opening = model.tokenizer().find(b"<|mixed_start|>");
+        tokens.extend(opening.filter(|_| form == Form::Speech));
+        session
+            .eval_hidden(Input::Tokens(&tokens), |_, row| hidden.copy_from_slice(row))
+            .expect("the prompt");
+        let mut rng = Mt19937::new(ref_seed() as u32);
+        let (mut history, mut worst) = (Vec::new(), f64::INFINITY);
+        let (mut drawn, mut all) = ([0, 0], 0);
+        for ((slot, codes), state) in theirs.iter().zip(&codes_of).zip(states.chunks_exact(width)) {
+            worst = worst.min(decibels(&hidden, state));
+            if let Slot::Token(token) = slot {
+                let keep = |_: usize, row: &[f32]| hidden.copy_from_slice(row);
+                session.eval_hidden(Input::Tokens(&[*token]), keep).unwrap();
+                continue;
+            }
+            let mut order: Vec<usize> = (0..depth.codebooks()).collect();
+            shuffle(&mut rng, &mut order);
+            let draws: Vec<f64> = (0..depth.codebooks())
+                .map(|_| uniform_f64(&mut rng, 0.0, 1.0))
+                .collect();
+            for (state, drawn) in [state, &hidden].into_iter().zip(&mut drawn) {
+                let mut draws = draws.iter();
+                let mut uniform = || *draws.next().expect("a draw for each codebook");
+                let sampling = depth.sampling();
+                let frame = depth
+                    .frame(&projector, state, &order, &history, &sampling, &mut uniform)
+                    .expect("a frame");
+                let frame = match frame {
+                    Frame::Codes(codes) => codes,
+                    Frame::End => vec![depth.end_code(); depth.codebooks()],
+                };
+                *drawn += frame.iter().zip(codes).filter(|(a, b)| a == b).count();
+            }
+            all += codes.len();
+            if codes[0] != depth.end_code() {
+                history.extend_from_slice(codes);
+            }
+            let row = depth.feedback(&projector, codes).expect("a row");
+            let keep = |_: usize, row: &[f32]| hidden.copy_from_slice(row);
+            session.eval_hidden(Input::Embeddings(&row), keep).unwrap();
+        }
+        println!(
+            "along llama.cpp's answer the states agree to {worst:.1} dB at worst. {} of {all} codes \
+             drawn from its states are the same, and {} of those drawn from the states here",
+            drawn[0], drawn[1]
+        );
+        assert!(drawn[0] * 100 >= all * 98, "the codes differ");
+        session.clear();
+    }
+    let mut samples = Vec::new();
+    let start = std::time::Instant::now();
+    let reply = voice
+        .reply(&mut session, &prompt, form, &options, |piece| {
+            samples.extend_from_slice(piece.samples);
+            true
+        })
+        .expect("an answer");
+    let took = start.elapsed();
+    let mut ours: Vec<Slot> = reply
+        .said
+        .pieces()
+        .iter()
+        .map(|piece| match piece {
+            Piece::Token(token) => Slot::Token(*token),
+            Piece::Media(media) => Slot::Frame(media.id()),
+            _ => unreachable!("an answer has tokens and rows"),
+        })
+        .collect();
+    // The token that llama.cpp adds to the prompt for the form.
+    if form == Form::Speech {
+        ours.remove(0);
+    }
+    // The token that ends an answer is not part of it here.
+    if reply.stats.finish == smallm::generate::Finish::End && theirs.len() == ours.len() + 1 {
+        theirs.pop();
+    }
+    let frames = |slots: &[Slot]| {
+        let speech = slots.iter().filter(|slot| matches!(slot, Slot::Frame(_)));
+        speech.count()
+    };
+    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    println!(
+        "{} slots here with {} frames, {} with {} in llama.cpp's, the same for the first {same}, \
+         in {:.2} s, {:?}",
+        ours.len(),
+        frames(&ours),
+        theirs.len(),
+        frames(&theirs),
+        took.as_secs_f64(),
+        reply.stats.finish,
+    );
+    let reference = floats(reference);
+    println!(
+        "{} samples here and {} there: the waves agree to {:.1} dB, their spectra to {:.1} dB",
+        samples.len(),
+        reference.len(),
+        decibels(&samples, &reference),
+        spectral_decibels(&samples, &reference),
+    );
+}
+
 /// Compares the codes ZONOS3's heads read off llama.cpp's own hidden
 /// states with the codes llama.cpp's loop read off them, from
 /// `tools/reference/gen.c`:

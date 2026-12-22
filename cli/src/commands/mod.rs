@@ -1,5 +1,6 @@
 //! The commands of the `smallm` program, and what they share.
 
+pub mod aloud;
 pub mod bench;
 pub mod config;
 pub mod devices;

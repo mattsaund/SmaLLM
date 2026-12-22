@@ -360,6 +360,7 @@ SmaLLM/
 │   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
 │   │   ├── clean.rs         its texts: numbers, abbreviations and symbols as words
 │   │   ├── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
+│   │   ├── reply.rs         its answers to a conversation, in text and speech by turns
 │   │   ├── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
 │   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames
 │   │   ├── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
@@ -381,10 +382,11 @@ SmaLLM/
 │       ├── args.rs          option parsing
 │       ├── commands/        run, serve, embed, speak, pull, info, bench, devices,
 │       │                    perplexity, config, uninstall, diffuse, which run
-│       │                    answers with for diffusion models, sound and image,
-│       │                    which give run and serve the sounds a model hears and
-│       │                    the images it sees, and encoders, which finds and
-│       │                    opens a model's mmproj file for both
+│       │                    answers with for diffusion models, aloud, which has it
+│       │                    say its answers, sound and image, which give run and
+│       │                    serve the sounds a model hears and the images it sees,
+│       │                    and encoders, which finds and opens a model's mmproj
+│       │                    file for both
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── hub.rs       the models, loaded when a request wants them

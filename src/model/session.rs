@@ -794,6 +794,19 @@ impl Session {
         self.eval_prompt(&prompt, 0)
     }
 
+    /// Like [`eval_media`](Self::eval_media), but `each` gets the final hidden
+    /// states of the rows, as [`eval_hidden`](Self::eval_hidden) has them. The
+    /// logits are stale then.
+    pub fn eval_media_hidden(
+        &mut self,
+        media: &Arc<Media>,
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        let mut prompt = Prompt::default();
+        prompt.push_media_after(Arc::clone(media), self.tokens().len());
+        self.read_prompt(&prompt, 0, Goal::Hidden(&mut each))
+    }
+
     /// Appends places `from..` of `prompt` to the context: its tokens, and
     /// the rows of its media where they stand. Computes the logits after the
     /// last of them.
@@ -806,6 +819,12 @@ impl Session {
     /// grow, they have to fit into a batch. Media cannot run with a draft
     /// model, nor on Metal's GPUs yet.
     pub fn eval_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
+        self.read_prompt(prompt, from, Goal::Last)
+    }
+
+    /// [`eval_prompt`](Self::eval_prompt) for a goal of the last place, or of
+    /// the media that ends the prompt.
+    fn read_prompt(&mut self, prompt: &Prompt, from: usize, goal: Goal<'_>) -> Result<()> {
         if from >= prompt.len() {
             return Err(Error::invalid("nothing to evaluate"));
         }
@@ -835,7 +854,7 @@ impl Session {
         self.check_room(tokens.len())?;
         let needed = self.tokens().len() + tokens.len();
         self.context_mut().kv.reserve_devices(needed)?;
-        self.run_prompt(prompt, from, Goal::Last);
+        self.run_prompt(prompt, from, goal);
         Ok(())
     }
 

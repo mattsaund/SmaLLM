@@ -24,6 +24,7 @@ use super::lfm3::Lfm3;
 use super::music3::Music3;
 use super::pocket::Pocket;
 use super::qwen3tts::Qwen3Tts;
+use super::reply::{Form, Reply};
 use super::soprano::Soprano;
 use super::tinyvoca::TinyVoca;
 use super::voxcpm2::VoxCpm2;
@@ -32,9 +33,10 @@ use super::zonos3::Zonos3;
 use super::{Options, Progress, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
+use crate::generate::{self, Piece};
 use crate::media::Projector;
 use crate::media::synth::Synth;
-use crate::model::{Model, Session};
+use crate::model::{Model, Prompt, Session};
 
 /// The most steps that a synthesizer may take, as in llama.cpp. VoxCPM2's
 /// takes 32 at most.
@@ -197,7 +199,7 @@ impl Voice {
 
     /// Speaks from now on in the voice `name`, one of [`voices`](Self::voices).
     /// The case of its letters does not matter. LFM3-Omni has no voices in its
-    /// file, but speaks as `female` or `male`.
+    /// file, but reads a text as `female` or `male`.
     pub fn set_voice(&mut self, name: &str) -> Result<()> {
         match &mut self.family {
             Family::Pocket(pocket) => pocket.set_voice(name),
@@ -363,6 +365,52 @@ impl Voice {
         }?;
         report.end(&spoken.samples);
         Ok(spoken)
+    }
+
+    /// Whether the model takes part in a conversation, and does not only read
+    /// texts aloud ([`reply`](Self::reply)). LFM3-Omni does.
+    pub fn replies(&self) -> bool {
+        matches!(&self.family, Family::Lfm3(lfm3) if lfm3.replies())
+    }
+
+    /// The system prompt of a conversation that is answered in the form of
+    /// `form`: `system`, and what the model has to be told for that form, and
+    /// for the language of [`set_language`](Self::set_language) if one was
+    /// chosen. [`set_voice`](Self::set_voice) is for reading texts aloud. In a
+    /// conversation LFM3-Omni speaks as itself.
+    pub fn system_prompt(&self, system: &str, form: Form) -> String {
+        match &self.family {
+            Family::Lfm3(lfm3) => lfm3.system_prompt(system, form),
+            _ => system.to_string(),
+        }
+    }
+
+    /// Answers `prompt`, a conversation as
+    /// [`chat_prompt`](crate::generate::chat_prompt) writes it, in the form of
+    /// `form`. The text comes as [`run_prompt_with`] gives it, `options` and
+    /// all, and between its pieces come those of the sound, at
+    /// [`rate`](Self::rate). A token and a frame of speech, 80 ms of it, count
+    /// the same for `options.max_tokens`. The codes of the speech are drawn as
+    /// the synthesizer's file says, from the seed of the options.
+    ///
+    /// [`run_prompt_with`]: crate::generate::run_prompt_with
+    pub fn reply(
+        &self,
+        session: &mut Session,
+        prompt: &Prompt,
+        form: Form,
+        options: &generate::Options,
+        mut on_piece: impl FnMut(Piece<'_>) -> bool,
+    ) -> Result<Reply> {
+        if !Arc::ptr_eq(session.model(), &self.model) {
+            return Err(Error::invalid("the session runs another model"));
+        }
+        let orator = match &self.family {
+            Family::Lfm3(lfm3) => lfm3.orator(&self.projector, form, options.sampler.seed),
+            _ => None,
+        };
+        let orator = orator.ok_or_else(|| self.refuse("answers in a conversation"))?;
+        orator.answer(session, prompt, options, &mut on_piece)
     }
 
     /// Speaks `text` without a session, for a voice that needs none. `listen`

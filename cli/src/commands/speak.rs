@@ -426,7 +426,7 @@ pub fn choose_voice(args: &Args, voice: &mut Voice) -> Result<(), String> {
 
 /// Where the sound goes: into a file once it is whole, or to standard output,
 /// with `--stream` as it is made.
-struct Output<'a> {
+pub struct Output<'a> {
     path: &'a str,
     streams: bool,
     /// The bytes that wait to go out, the header of the stream first, and what
@@ -438,23 +438,29 @@ struct Output<'a> {
 impl<'a> Output<'a> {
     /// The output that `--output` and `--stream` ask for, of sound with `rate`
     /// samples a second in `channels` channels.
-    fn new(args: &'a Args, (rate, channels): (u32, u16)) -> Result<Output<'a>, String> {
+    fn new(args: &'a Args, format: (u32, u16)) -> Result<Output<'a>, String> {
         let path = args.get("output").unwrap_or("speech.wav");
         let streams = args.has("stream");
         if streams && path != "-" {
             return Err("--stream goes with -o -, which writes to standard output".to_string());
         }
-        Ok(Output {
+        Ok(Output::to(path, streams, format))
+    }
+
+    /// An output into the file at `path`, or to standard output for `-`, as
+    /// the sound is made if it `streams`.
+    pub fn to(path: &'a str, streams: bool, (rate, channels): (u32, u16)) -> Output<'a> {
+        Output {
             path,
             streams,
             waiting: wav::header(rate, channels, None),
             written: Ok(()),
-        })
+        }
     }
 
     /// Takes `samples` more, which go out at once in a stream. False once
     /// nobody reads them.
-    fn take(&mut self, samples: &[f32]) -> bool {
+    pub fn take(&mut self, samples: &[f32]) -> bool {
         if self.streams && !samples.is_empty() && self.written.is_ok() {
             self.waiting.extend(wav::pcm16(samples));
             self.written = write_out(&self.waiting);
@@ -463,14 +469,14 @@ impl<'a> Output<'a> {
         self.written.is_ok()
     }
 
-    /// Writes all of `spoken`, unless it went out as it was made.
-    fn finish(mut self, spoken: &Spoken) -> Result<(), String> {
+    /// Writes all of the sound, `samples`, unless it went out as it was made.
+    pub fn finish(mut self, samples: &[f32], (rate, channels): (u32, u16)) -> Result<(), String> {
         let path = self.path;
         if !self.streams {
             let raw = [".pcm", ".raw"].iter().any(|end| path.ends_with(end));
             let bytes = match raw {
-                true => wav::pcm16(&spoken.samples),
-                false => wav::write_channels(&spoken.samples, spoken.rate, spoken.channels),
+                true => wav::pcm16(samples),
+                false => wav::write_channels(samples, rate, channels),
             };
             match path {
                 "-" => self.written = write_out(&bytes),
@@ -564,7 +570,7 @@ fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
         }
     }
     let spoken = answer.map_err(|error| error.to_string())?.spoken;
-    output.finish(&spoken)?;
+    output.finish(&spoken.samples, (spoken.rate, spoken.channels))?;
     if !quiet {
         let took = spoken.written.generate_time + spoken.wave_time;
         let file = if path == "-" { "" } else { " | " };
@@ -653,7 +659,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     }
 
     let path = output.path;
-    output.finish(&spoken)?;
+    output.finish(&spoken.samples, (spoken.rate, spoken.channels))?;
     if !quiet {
         eprintln!("{}", report(&spoken, path));
     }

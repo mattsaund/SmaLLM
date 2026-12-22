@@ -52,6 +52,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   other families as `é`, which is how they were trained. File names on a Mac
   are written apart, for one. Unigram files that ask for it load now.
   llama.cpp composes for those and for Raon.
+- **LFM3-Omni answers aloud**: `smallm run LFM3-Omni-2B --speech answer.wav`
+  has it write an answer and say it, by turns of about a second. The question may
+  be a recording (`--audio`), and `--session` keeps the conversation going. On 8
+  cores of an i7-14700K a second of the answer takes about 0.55 seconds.
 - **LFM3-Omni speaks 18 languages**, in a female or a male voice, with
   `--lang` and `--voice`.
 - **Qwen3-TTS clones a voice better when it knows the words** of the recording:
@@ -66,12 +70,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   first of four after 1.5 s, where all of them take 5.1.
 - RISC-V's vectors take NVFP4, Q1_0 and Q2_0 as well now, so every weight
   format has kernels for them.
+- An argument that is not valid UTF-8 is refused with a message. It used to
+  crash the program.
 
 ## 0.8.3 - 2026-12-22
 
 - **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in
-- An argument that is not valid UTF-8 is refused with a message. It used to
-  crash the program.
   a style and with words that you give them. YuE2 writes the score first,
   which `--score` keeps in ABC notation, or sings one of yours. With the
   weights in 32-bit floats in both engines, every code of a song is

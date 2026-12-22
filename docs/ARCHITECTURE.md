@@ -976,6 +976,19 @@ rows, and runs eight LFM3 layers of short convolutions and attention to the
 what it keeps of the frames before. Each row ends as a spectrum of 641 bins,
 and the inverse transform makes it 320 samples at 24 kHz.
 
+It answers a conversation in the same way (`speech/reply.rs`), and switches
+between text and speech by itself. The token `<|mixed_start|>` starts six tokens
+of text and twelve frames of speech by turns, `<|text_end|>` ends the text and
+leaves the speech to go on alone, and the end of the speech brings back text, most
+often only the token that ends the answer. The text is the same loop as every
+other answer's, with its sampling, stop strings and tools. A caller who wants
+speech has the answer open with `<|mixed_start|>`, and one who wants text alone
+bars it. The context keeps the row of each frame as it keeps those of an image,
+under a number made from its codes. So the next question goes on from the answer
+without reading it again, and a context that lost it can read it anew. Along
+llama.cpp's own answer, with both engines in floats, the states of the two agree
+to 77 dB and every code drawn from them is the same.
+
 These models run a few rows at a time, 12 in the depth decoder and 6 a frame
 in the codec, against weights in Q8_0. Their multiply turns each row of the
 weights into floats once and takes its dot products with every row there,

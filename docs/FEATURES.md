@@ -209,6 +209,18 @@ a third of that and gives a rougher sound, which is enough to hear how a style
 works out. `--steps` and `--guidance`, how far the sound is steered toward the
 text, are for YuE2 and VoxCPM2 too.
 
+LFM3-Omni also takes part in a conversation: it writes an answer and says it, by
+turns of about a second. The question is a text, or a recording of someone who
+asks it:
+
+```sh
+smallm run LFM3-Omni-2B "Name a famous bridge in San Francisco." --speech answer.wav
+smallm run LFM3-Omni-2B --audio question.wav --speech - | mpv -
+```
+
+`--session talk` keeps the conversation, so that the next question can go on from
+the answer. For another language, ask for it: `-s "Always answer in German."`
+
 Hibiki and Moshi speak while they listen. `--audio` gives them a recording in
 place of a text: `smallm speak hibiki-1b --audio talk.wav -o english.wav` prints
 the English of someone who speaks French, and says it. Hibiki 1B needs 0.8

@@ -27,8 +27,9 @@
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
 //! for each family in a file of its name: Soprano's is in `soprano.rs`,
-//! Kokoro's in `kokoro.rs`, and so on. Moshi listens as it speaks, and its
-//! loop is a [`Listener`] (`moshi.rs`).
+//! Kokoro's in `kokoro.rs`, and so on. LFM3-Omni also answers a conversation,
+//! in text and speech by turns ([`Voice::reply`], `reply.rs`). Moshi listens
+//! as it speaks, and its loop is a [`Listener`] (`moshi.rs`).
 
 mod chatterbox;
 mod clean;
@@ -41,6 +42,7 @@ mod music3;
 mod pocket;
 mod prompt;
 mod qwen3tts;
+mod reply;
 mod soprano;
 mod speaker;
 mod text;
@@ -53,6 +55,7 @@ mod zonos3;
 
 pub use moshi::{Answer, Exchange, Listener, Said};
 pub use prompt::{Sounds, TtsTemplate};
+pub use reply::{Form, Reply};
 pub use speaker::Speaker;
 pub use voice::Voice;
 

@@ -31,6 +31,18 @@
 //                                             tokens, writes the samples and
 //                                             the hidden states given to the
 //                                             synthesizer
+//   gen reply MODEL MMPROJ PROMPTFILE MODE OUT.f32 [STATES.f32]
+//                                             the loop of a model that answers
+//                                             a conversation in text and
+//                                             speech (LFM3-Omni), as
+//                                             llama-server's realtime API runs
+//                                             it: MODE is auto, text, audio or
+//                                             mixed, each text token the most
+//                                             likely one. Prints a line for
+//                                             each token and each frame, and
+//                                             writes the samples and the
+//                                             hidden state that each was
+//                                             picked from
 //   gen ref   MODEL MMPROJ OUT.f32            the rows that the encoder of
 //                                             the speaker gives the language
 //                                             model, as raw
@@ -45,6 +57,13 @@
 // writes LFM3's prompt as the template does in its own language and voice,
 // English and female. tests/compare.rs holds SmaLLM to what these write.
 // Build it as media.c is built (README.md), with -ldl.
+//
+// PROMPTFILE holds a whole prompt, control tokens and all, that starts with the
+// model's BOS. `reply` reads that token itself, since the helper goes on only
+// from a context that holds something. It prints `token` and its id for a token
+// of the answer, and `frame` for a frame of speech, which a `wav` line with its
+// codes follows, unless it is the end of the speech. REF_FRAMES is the most of
+// both.
 //
 // ZONOS3's GEN_WAV makes its wave a piece at a time, and is flushed after
 // the step, as its loop flushes it, so that `wav` writes all of the wave.
@@ -468,10 +487,12 @@ int main(int argc, char ** argv) {
     const int speak = strcmp(mode, "speak") == 0;
     const int listen = strcmp(mode, "listen") == 0;
     const int ref = strcmp(mode, "ref") == 0;
-    if (!info && !wav && !code && !speak && !listen && !ref) {
-        fprintf(stderr, "the mode is info, wav, code, speak, listen or ref\n");
+    const int reply = strcmp(mode, "reply") == 0;
+    if (!info && !wav && !code && !speak && !listen && !ref && !reply) {
+        fprintf(stderr, "the mode is info, wav, code, speak, listen, reply or ref\n");
         return 2;
     }
+    if (reply && argc < 7) { fprintf(stderr, "reply MODEL MMPROJ PROMPTFILE MODE OUT.f32\n"); return 2; }
     if ((wav || speak || listen) && argc < 6) { fprintf(stderr, "%s MODEL MMPROJ IN OUT.f32\n", mode); return 2; }
     if (ref && argc < 5) { fprintf(stderr, "ref MODEL MMPROJ OUT.f32\n"); return 2; }
     if (code && argc < 7) { fprintf(stderr, "code MODEL MMPROJ CODE0 STATE.f32 OUT.f32 [CODES]\n"); return 2; }
@@ -695,6 +716,84 @@ int main(int argc, char ** argv) {
         }
         printf("\n%d frames in %.2f s\n", frames, (ggml_time_us() - start) / 1e6);
         fclose(out);
+        return 0;
+    }
+
+    // The answer of a model that writes and speaks in turns, as llama-server's
+    // realtime API runs it.
+    if (reply) {
+        struct llama_context_params cp = llama_context_default_params();
+        cp.n_threads = cp.n_threads_batch = threads;
+        cp.n_ctx = cp.n_batch = 4096;
+        cp.embeddings = true;
+        cp.no_perf = true;
+        if (no_flash) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        struct llama_context * lctx = llama_init_from_model(model, cp);
+        if (!lctx) { fprintf(stderr, "cannot make context\n"); return 1; }
+        const struct llama_vocab * vocab = llama_model_get_vocab(model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        const char * prompt = read_file(argv[4], NULL);
+        char bos[64];
+        llama_token first = llama_vocab_bos(vocab);
+        const int n = llama_token_to_piece(vocab, first, bos, sizeof(bos) - 1, 0, true);
+        bos[n > 0 ? n : 0] = 0;
+        if (n <= 0 || strncmp(prompt, bos, (size_t) n) != 0) { fprintf(stderr, "the prompt does not start with %s\n", bos); return 1; }
+        if (llama_decode(lctx, llama_batch_get_one(&first, 1)) != 0) { fprintf(stderr, "the first token failed\n"); return 1; }
+        mtmd_helper_gen_audio * gen = mtmd_helper_gen_audio_init(lctx, ctx);
+        if (!gen) { fprintf(stderr, "the context cannot run this synthesizer\n"); return 1; }
+        struct mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
+        inp.seq_id = 0;
+        inp.n_past = 1;
+        inp.prompt = prompt + n;
+        inp.prompt_len = strlen(prompt + n);
+        const char * form = argv[5];
+        inp.out_mode = strcmp(form, "text") == 0    ? MTMD_HELPER_GEN_AUDIO_OUT_TEXT
+                       : strcmp(form, "audio") == 0 ? MTMD_HELPER_GEN_AUDIO_OUT_AUDIO
+                       : strcmp(form, "mixed") == 0 ? MTMD_HELPER_GEN_AUDIO_OUT_MIXED
+                                                    : MTMD_HELPER_GEN_AUDIO_OUT_AUTO;
+        const char * temp = getenv("REF_TEMP");
+        inp.temp = temp ? (float) atof(temp) : 0.0f;
+        inp.seed = seed;
+        inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+        if (mtmd_helper_gen_audio_set_input(gen, &inp) != 0) { fprintf(stderr, "set_input failed\n"); return 1; }
+        const int64_t start = ggml_time_us();
+        for (;;) {
+            const int32_t left = mtmd_helper_gen_audio_step_prompt(gen, (int32_t) llama_n_batch(lctx));
+            if (left < 0) { fprintf(stderr, "the prompt failed\n"); return 1; }
+            if (left == 0) break;
+        }
+        size_t n_bias = 0;
+        const llama_logit_bias * bias = mtmd_helper_gen_audio_get_logit_bias(gen, &n_bias);
+        float * logits = malloc((size_t) n_vocab * sizeof(float));
+        const float * hidden = llama_get_embeddings_ith(lctx, -1);
+        const char * most_text = getenv("REF_FRAMES");
+        const int most = most_text ? atoi(most_text) : 1024;
+        int slots = 0;
+        FILE * states = argc > 7 ? fopen(argv[7], "wb") : NULL;
+        trace = true;
+        for (bool stop = false; !stop && slots < most; slots++) {
+            llama_token sampled = LLAMA_TOKEN_NULL;
+            if (mtmd_helper_gen_audio_next_is_text(gen)) {
+                memcpy(logits, llama_get_logits_ith(lctx, -1), (size_t) n_vocab * sizeof(float));
+                for (size_t i = 0; i < n_bias; i++) logits[bias[i].token] += bias[i].bias;
+                sampled = greedy(logits, n_vocab);
+                printf("token %d\n", sampled);
+            } else {
+                printf("frame\n");
+            }
+            if (states) fwrite(hidden, sizeof(float), (size_t) n_embd, states);
+            const float * next = NULL;
+            if (mtmd_helper_gen_audio_step_gen(gen, sampled, hidden, &next, &stop) != 0) { fprintf(stderr, "slot %d failed\n", slots); return 1; }
+            hidden = next;
+        }
+        trace = false;
+        if (states) fclose(states);
+        int32_t rate = 0;
+        const char * data = NULL;
+        size_t bytes = 0;
+        if (mtmd_helper_gen_audio_get_output(gen, &rate, &data, &bytes, NULL) != 0) { fprintf(stderr, "no output\n"); return 1; }
+        write_floats(argv[6], (const float *) data, bytes / sizeof(float));
+        printf("%d slots, %zu samples in %.2f s\n", slots, bytes / sizeof(float), (ggml_time_us() - start) / 1e6);
         return 0;
     }
 

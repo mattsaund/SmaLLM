@@ -60,7 +60,7 @@ Each command's options, as 'smallm <command> \-\-help' lists them.
 .SS smallm run
 .B smallm run <model> [prompt] [options]
 .PP
-Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-image, a model that sees answers about images, and with \-\-audio, a model that hears writes sounds down when there is no prompt. Their encoders, an mmproj file, are found next to the model, or named with \-\-mmproj. In a chat, /image shows an image with the next message.
+Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-image, a model that sees answers about images, and with \-\-audio, a model that hears writes sounds down when there is no prompt. Their encoders, an mmproj file, are found next to the model, or named with \-\-mmproj. In a chat, /image shows an image with the next message. With \-\-speech, a model that speaks says its answer as well.
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, reasoning included unless \-\-reasoning\-budget is given (default: no limit)
@@ -268,6 +268,9 @@ A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .p
 .TP
 \fB\-\-image\fR \fIvalue\fR
 An image for the model to see, a PNG or JPEG file. May be repeated. Each <__media__> in the prompt says where the next one goes, and the others go first
+.TP
+\fB\-\-speech\fR \fIvalue\fR
+Have a model that speaks as well as it writes, such as LFM3\-Omni, say its answer too: into this WAV file, or to standard output (\-) as it is made
 .SS smallm serve
 .B smallm serve [model...] [options]
 .PP
