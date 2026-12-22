@@ -29,10 +29,11 @@ cargo fmt --all -- --check
 ```
 
 CI runs all of these on Linux, macOS and Windows, on x86-64 and ARM. It also
-runs the tests and `install.sh` on FreeBSD, OpenBSD, NetBSD, DragonFly BSD and
-illumos, each in a virtual machine, runs the tests for 32-bit ARM and RISC-V
-under emulation, and checks that the oldest supported Rust still builds
-everything without warnings.
+runs the tests and `install.sh` on the BSDs and illumos, each in a virtual
+machine, runs the tests for six more processors under emulation, those of
+RISC-V's vectors at four sizes, and checks that the oldest supported Rust
+still builds everything without warnings. [PLATFORMS.md](PLATFORMS.md) lists
+all of it.
 
 ### Tests that need model files
 
@@ -457,6 +458,7 @@ SmaLLM/
 │   ├── DEVELOPMENT.md       running and measuring on single-board computers
 │   ├── FEATURES.md          every model SmaLLM runs, and how each feature is used
 │   ├── PARITY.md            where SmaLLM stands against llama.cpp and Ollama
+│   ├── PLATFORMS.md         the systems and processors it runs on, and how each is tested
 │   ├── TODO.md              what is done and what is left
 │   └── smallm.1             the manual page, from tools/man.py
 ├── install.sh, install.ps1  the one-line installers

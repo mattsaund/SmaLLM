@@ -722,7 +722,8 @@ mod library {
 
     /// Finds a symbol of the first Vulkan loader there is.
     pub fn find(symbol: &CStr) -> Option<*mut c_void> {
-        const RTLD_NOW: c_int = 2;
+        // Haiku numbers it its own way.
+        const RTLD_NOW: c_int = if cfg!(target_os = "haiku") { 1 } else { 2 };
         const NAMES: [&CStr; 2] = [c"libvulkan.so.1", c"libvulkan.so"];
         NAMES.iter().find_map(|name| {
             // SAFETY: both calls get strings that end in a zero byte, and
