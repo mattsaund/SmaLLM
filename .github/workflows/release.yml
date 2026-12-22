@@ -353,7 +353,9 @@ jobs:
         shell: cpa.sh {0} --sync-files runner-to-vm
         run: |
           uname -a
-          ldd built/smallm
+          # NetBSD's cannot read a program that lld laid out. It runs all the
+          # same.
+          ldd built/smallm || true
           got=$(built/smallm version)
           echo "$got"
           [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
