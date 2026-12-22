@@ -34,6 +34,9 @@ developer's machine before a release.
 SmaLLM from source elsewhere. A build needs Rust 1.85 or newer and a C
 compiler to link with, and nothing else.
 
+It goes to `~/.local/bin`. On Haiku that is `~/config/non-packaged/bin`, which
+the system looks in on its own. `SMALLM_PREFIX` names another folder.
+
 The program for Linux is static, so it needs nothing of the distribution. The
 installer does both on nine of them with every change, the download and the
 build: Debian 13, Ubuntu 22.04, Fedora, AlmaLinux 9, Amazon Linux 2023, Arch

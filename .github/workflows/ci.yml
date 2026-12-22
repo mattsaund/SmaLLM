@@ -591,7 +591,8 @@ jobs:
         include:
           - { name: Debian 13, image: 'debian:13', prepare: apt-get update -qq && apt-get install -y -qq curl ca-certificates }
           - { name: Ubuntu 22.04, image: 'ubuntu:22.04', prepare: apt-get update -qq && apt-get install -y -qq curl ca-certificates }
-          - { name: Fedora, image: 'fedora:latest', prepare: 'true' }
+          # One of its mirrors can be slow enough to use up the job's time.
+          - { name: Fedora, image: 'fedora:latest', prepare: '(echo minrate=100k; echo timeout=15) >> /etc/dnf/dnf.conf' }
           - { name: AlmaLinux 9, image: 'almalinux:9', prepare: 'true' }
           - { name: Amazon Linux 2023, image: 'amazonlinux:2023', prepare: 'true' }
           - { name: Arch Linux, image: 'archlinux:latest', prepare: 'true' }
