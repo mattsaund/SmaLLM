@@ -112,6 +112,7 @@ SmaLLM/
 │   │   ├── istft.rs         frames of a spectrum back into a wave, as vocoders end
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
+│   │   ├── loudness.rs      how loud speech is (BS.1770), and where it starts and ends
 │   │   ├── mel.rs           the log-mel spectrograms of Whisper's encoders
 │   │   └── fbank.rs         Kaldi's filter banks, which speaker encoders read
 │   ├── tokenizer/           text to tokens and back
@@ -166,6 +167,7 @@ SmaLLM/
 │   │   ├── decide/tests.rs  its tests
 │   │   ├── encoder.rs       encoder models (BERT), and T5's encoder
 │   │   ├── encoder/pass.rs  the pass through an encoder's blocks
+│   │   ├── encoder/stack.rs blocks of one that another file keeps, for tiny-voca
 │   │   ├── encoder/tests.rs its tests
 │   │   ├── distance.rs      attention scores that change with the distance
 │   │   ├── t5.rs            T5: its encoder, and what the decoder attends to it with
@@ -299,6 +301,8 @@ SmaLLM/
 │   │       ├── audiovae.rs  VoxCPM2's AudioVAE: latents to 48 kHz sound, and 16 kHz sound
 │   │       │                to latents
 │   │       ├── kokoro.rs    Kokoro's StyleTTS 2: durations, pitch and energy, and its iSTFTNet
+│   │       ├── tinyvoca.rs  tiny-voca: durations and pitch, and pulses and noise in filters
+│   │       ├── lettersound.rs  its network that says words no dictionary has
 │   │       ├── chatterbox.rs  Chatterbox's S3Gen: speech tokens to mel frames, and a wave
 │   │       ├── chattervoice.rs  the voice of a recording, for Chatterbox
 │   │       ├── voiceencoder.rs  its LSTM that tells the talker who is speaking
@@ -352,6 +356,7 @@ SmaLLM/
 │   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
 │   │   ├── kokoro.rs        Kokoro's: phonemes from its template, spoken a piece at a time
+│   │   ├── tinyvoca.rs      tiny-voca's: the same, a sentence at a time
 │   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a recording
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have

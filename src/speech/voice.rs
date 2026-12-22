@@ -23,6 +23,7 @@ use super::lfm3::Lfm3;
 use super::pocket::Pocket;
 use super::qwen3tts::Qwen3Tts;
 use super::soprano::Soprano;
+use super::tinyvoca::TinyVoca;
 use super::voxcpm2::VoxCpm2;
 use super::zonos3::Zonos3;
 use super::{Options, Spoken};
@@ -42,6 +43,7 @@ enum Family {
     Fish(Box<Fish>),
     VoxCpm2(Box<VoxCpm2>),
     Kokoro(Box<Kokoro>),
+    TinyVoca(Box<TinyVoca>),
     Chatterbox(Box<Chatterbox>),
 }
 
@@ -77,6 +79,7 @@ impl Voice {
             Synth::FishS2(synth) => Family::Fish(Box::new(Fish::new(&model, synth)?)),
             Synth::VoxCpm2(synth) => Family::VoxCpm2(Box::new(VoxCpm2::new(&model, synth)?)),
             Synth::Kokoro(synth) => Family::Kokoro(Box::new(Kokoro::new(&model, *synth)?)),
+            Synth::TinyVoca(synth) => Family::TinyVoca(Box::new(TinyVoca::new(&model, *synth)?)),
             Synth::Chatterbox(synth) => {
                 Family::Chatterbox(Box::new(Chatterbox::new(&model, synth)?))
             }
@@ -123,7 +126,7 @@ impl Voice {
             Family::Qwen3Tts(_) => Qwen3Tts::options(),
             Family::Fish(_) => Fish::options(),
             Family::VoxCpm2(_) => VoxCpm2::options(),
-            Family::Kokoro(_) => Options::default(),
+            Family::Kokoro(_) | Family::TinyVoca(_) => Options::default(),
             Family::Chatterbox(_) => Chatterbox::options(),
         }
     }
@@ -149,6 +152,7 @@ impl Voice {
             Family::Fish(fish) => fish.samples_per_token(),
             Family::VoxCpm2(voxcpm2) => voxcpm2.samples_per_token(),
             Family::Kokoro(kokoro) => kokoro.samples_per_token(),
+            Family::TinyVoca(voca) => voca.samples_per_token(),
             Family::Chatterbox(chatterbox) => chatterbox.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
@@ -161,6 +165,7 @@ impl Voice {
             Family::Pocket(pocket) => pocket.voices(),
             Family::Zonos3(zonos3) => zonos3.voices(),
             Family::Kokoro(kokoro) => kokoro.voices(),
+            Family::TinyVoca(voca) => voca.voices(),
             Family::Chatterbox(chatterbox) => chatterbox.voices(),
             _ => Vec::new(),
         }
@@ -173,6 +178,7 @@ impl Voice {
             Family::Pocket(pocket) => pocket.set_voice(name),
             Family::Zonos3(zonos3) => zonos3.set_voice(name),
             Family::Kokoro(kokoro) => kokoro.set_voice(name),
+            Family::TinyVoca(voca) => voca.set_voice(name),
             Family::Chatterbox(chatterbox) => chatterbox.set_voice(name),
             Family::Qwen3Tts(_) | Family::VoxCpm2(_) => {
                 Err(self.refuse("a voice by its name: give it a recording of the voice instead"))
@@ -229,6 +235,7 @@ impl Voice {
         }
         match &mut self.family {
             Family::Kokoro(kokoro) => kokoro.set_speed(speed),
+            Family::TinyVoca(voca) => return voca.set_speed(speed),
             _ => return Err(self.refuse("another speed than its own")),
         }
         Ok(())
@@ -239,11 +246,11 @@ impl Voice {
         Error::unsupported(format!("{what}, with the synthesizer '{}'", self.kind))
     }
 
-    /// Whether it speaks in a [`Session`] of its model. Kokoro's model is an
-    /// encoder that reads a text at once, and it takes none:
-    /// [`say`](Self::say).
+    /// Whether it speaks in a [`Session`] of its model. The models of Kokoro
+    /// and tiny-voca are encoders that read a text at once, and they take
+    /// none: [`say`](Self::say).
     pub fn needs_session(&self) -> bool {
-        !matches!(self.family, Family::Kokoro(_))
+        !matches!(self.family, Family::Kokoro(_) | Family::TinyVoca(_))
     }
 
     /// Speaks `text` in `session`, which must run this voice's model. It goes
@@ -270,7 +277,7 @@ impl Voice {
             Family::Fish(it) => it.speak(session, file, text, options, on_token),
             Family::VoxCpm2(it) => it.speak(session, file, text, options, on_token),
             Family::Chatterbox(it) => it.speak(session, file, text, options, on_token),
-            Family::Kokoro(_) => self.say(text, options, on_token),
+            Family::Kokoro(_) | Family::TinyVoca(_) => self.say(text, options, on_token),
         }
     }
 
@@ -285,6 +292,7 @@ impl Voice {
     ) -> Result<Spoken> {
         match &self.family {
             Family::Kokoro(kokoro) => kokoro.say(&self.projector, text, options, on_token),
+            Family::TinyVoca(voca) => voca.say(&self.projector, text, options, on_token),
             _ => Err(Error::invalid(format!(
                 "the synthesizer '{}' speaks in a session of its model",
                 self.kind

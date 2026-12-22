@@ -49,6 +49,24 @@ def commands(help_text):
     return found
 
 
+def description(lines):
+    """The text above a command's options: paragraphs, and tables of a name
+    and what it is, which are indented and have two spaces between."""
+    out, paragraph = [], []
+    for line in lines + [""]:
+        row = re.match(r"  (\S+(?: \S+)*)\s{2,}(\S.*)$", line)
+        if line.strip() and not row:
+            paragraph.append(line.strip())
+            continue
+        if paragraph:
+            out += [".PP", roff(" ".join(paragraph))]
+            paragraph = []
+        if row:
+            out += [".TP", "\\fB" + roff(row.group(1)) + "\\fR", roff(row.group(2))]
+    # The usage above starts the first paragraph.
+    return out[1:]
+
+
 def section(name, text):
     """A command's help as a subsection: usage, description and options."""
     lines = text.rstrip("\n").splitlines()
@@ -61,9 +79,7 @@ def section(name, text):
     if "Options:" in rest:
         at = rest.index("Options:")
         rest, options = rest[:at], rest[at + 1:]
-    paragraph = " ".join(line.strip() for line in rest if line.strip())
-    if paragraph:
-        out.append(roff(paragraph))
+    out += description(rest)
     for line in options:
         match = re.match(r"\s+(?:-(\w), )?--([\w-]+)( <value>)?\s+(.*)$", line)
         if not match:

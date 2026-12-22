@@ -751,7 +751,8 @@ fn decibels(ours: &[f32], theirs: &[f32]) -> f64 {
 ///
 /// Kokoro reads tokens with its rows: a file of codes comes before the
 /// rows, which are the voice's style and then the text model's states, as
-/// `gen wav` takes them. `REF_SEED` and `REF_SPEED` are those `gen` had.
+/// `gen wav` takes them. `REF_SEED` and `REF_SPEED` are those `gen` had. So
+/// does tiny-voca, with the two rows of its voice in the style's place.
 ///
 /// Chatterbox's synthesizer reads speech tokens, a text file of numbers in
 /// the place of the rows, in the file's first voice, with the noise of
@@ -774,9 +775,9 @@ fn synth_waves_match_the_reference() {
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
     let synth = Synth::bind(&projector).expect("the synthesizer binds");
-    // Kokoro's codes come before its rows.
+    // Kokoro's codes come before its rows, and tiny-voca's.
     let codes = match synth {
-        Synth::Kokoro(_) if paths.len() > 2 => Some(numbers(paths.remove(1))),
+        Synth::Kokoro(_) | Synth::TinyVoca(_) if paths.len() > 2 => Some(numbers(paths.remove(1))),
         _ => None,
     };
     let [_, rows, reference, ref out @ ..] = paths[..] else {
@@ -837,6 +838,18 @@ fn synth_waves_match_the_reference() {
             let speed = std::env::var("REF_SPEED").map_or(1.0, |v| v.parse().expect("a speed"));
             let mut rng = Mt19937::new(ref_seed() as u32);
             let wave = kokoro.wave(&projector, &codes, style, states, speed, &mut rng);
+            wave.expect("a wave")
+        }
+        Synth::TinyVoca(synth) => {
+            let codes = codes.expect("tiny-voca reads codes with its rows");
+            // The stress is in the states already.
+            let tokens: Vec<(u32, u8)> = codes.iter().map(|&code| (code, 0)).collect();
+            let rows = floats(rows);
+            let (voice, states) = rows.split_at(2 * synth.inputs());
+            let speed = std::env::var("REF_SPEED").map_or(1.0, |v| v.parse().expect("a speed"));
+            let mut rng = Mt19937::new(ref_seed() as u32);
+            let frames = synth.frames(&projector, &tokens, states, speed);
+            let wave = synth.wave(&projector, &tokens, states, &frames, voice, &mut rng);
             wave.expect("a wave")
         }
         Synth::Chatterbox(synth) => {
@@ -1140,7 +1153,8 @@ fn synth_steps_match_the_reference() {
 /// test the text itself. It writes no tokens, so only the waves compare.
 /// `SMALLM_SYNTH_INPUT` may name two files for what the synthesizer read,
 /// the codes and the rows of a text of one piece, for `gen wav` and
-/// [`synth_waves_match_the_reference`].
+/// [`synth_waves_match_the_reference`]. All of this goes for tiny-voca too,
+/// whose sentences share the noise of one seed.
 ///
 /// `REF_PENALTY` is what `gen` had: Chatterbox's talker repeats itself
 /// without its penalty of 1.2. `SMALLM_THREADS` sets the threads, one per
@@ -1319,8 +1333,8 @@ fn speech_matches_the_reference() {
         return;
     }
     if !voice.needs_session() {
-        // Kokoro writes no tokens. Where every phoneme lasts as long in
-        // both, the waves are as long.
+        // Kokoro and tiny-voca write no tokens. Where every phoneme lasts
+        // as long in both, the waves are as long.
         let (ours, theirs) = (spoken.samples.len(), reference.len());
         println!("{ours} samples here, {theirs} in llama.cpp's");
         assert!(
@@ -1795,7 +1809,9 @@ fn codec_codes_match_the_reference() {
 /// Writes the codes and the rows that Kokoro's synthesizer read for a text
 /// of one piece to the two files of `paths`: the padding token around the
 /// phonemes, and the style of the voice (`REF_VOICE`, or the first) and the
-/// text model's states.
+/// text model's states. For tiny-voca, the tokens of a sentence and those
+/// around it, without their stress, and the rows of the voice in the place
+/// of the style.
 fn write_synth_input(
     model: &Arc<Model>,
     voice: &smallm::speech::Voice,
@@ -1803,24 +1819,37 @@ fn write_synth_input(
     paths: &str,
 ) {
     use smallm::media::synth::Synth;
-    use smallm::model::{Embedder, Pooling};
+    use smallm::model::{Embedder, Input, Pooling};
     let [codes_path, rows_path] = paths.split_whitespace().collect::<Vec<_>>()[..] else {
         panic!("SMALLM_SYNTH_INPUT names two files: codes and rows");
     };
-    let pad = model.tokenizer().bos().unwrap_or(0);
-    let mut codes = vec![pad];
+    let tokenizer = model.tokenizer();
+    let mut codes = vec![tokenizer.bos().unwrap_or(0)];
     codes.extend_from_slice(&spoken.written.codes);
-    codes.push(pad);
     let projector = voice.projector();
-    let Synth::Kokoro(synth) = Synth::bind(projector).expect("a synthesizer") else {
-        panic!("only Kokoro's synthesizer reads codes and rows");
-    };
-    let name = std::env::var("REF_VOICE").unwrap_or_else(|_| synth.voices()[0].clone());
-    let mut rows = synth
-        .style(projector, &name, codes.len() - 2)
-        .expect("a style");
     let mut reader = Embedder::with_pooling(Arc::clone(model), 0, Pooling::Each).unwrap();
-    rows.extend(reader.embed(&codes).expect("the text model's states"));
+    let name = |voices: &[String]| std::env::var("REF_VOICE").unwrap_or_else(|_| voices[0].clone());
+    let rows = match Synth::bind(projector).expect("a synthesizer") {
+        Synth::Kokoro(synth) => {
+            codes.push(codes[0]);
+            let name = name(synth.voices());
+            let mut rows = synth
+                .style(projector, &name, codes.len() - 2)
+                .expect("a style");
+            rows.extend(reader.embed(&codes).expect("the text model's states"));
+            rows
+        }
+        Synth::TinyVoca(synth) => {
+            codes.push(tokenizer.eos().unwrap_or(0));
+            let mut rows = synth.voice(projector, &name(synth.voices())).unwrap();
+            let tokens: Vec<(u32, u8)> = codes.iter().map(|&code| (code, 0)).collect();
+            let read = synth.rows(projector, &tokens, &rows);
+            let states = reader.embed_input(Input::Embeddings(&read));
+            rows.extend(states.expect("the text model's states"));
+            rows
+        }
+        _ => panic!("only Kokoro's and tiny-voca's synthesizers read codes and rows"),
+    };
     let text: Vec<String> = codes.iter().map(u32::to_string).collect();
     std::fs::write(codes_path, text.join(" ")).expect("the codes are written");
     let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();

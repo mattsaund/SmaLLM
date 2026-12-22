@@ -92,6 +92,7 @@ pub use decide::{Asked, DecisionHead, QuestionKind};
 pub use draft::{DraftWeights, Pick};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
+pub(crate) use encoder::{Stack, StackShape};
 pub use head_norm::HeadNorm;
 pub use kv::CacheType;
 pub(crate) use matmul::{ActScratch, Engine, Target};

@@ -1139,7 +1139,7 @@ fn read_row(projector: &Projector, matrix: &Matrix, row: usize, out: &mut [f32])
 
 /// The names of the file's voices, its tensors `voice.<name>`: the default
 /// one first, then the rest by their bytes, as llama.cpp lists them.
-fn voices(projector: &Projector) -> Vec<String> {
+pub(super) fn voices(projector: &Projector) -> Vec<String> {
     let file = projector.gguf();
     let mut names: Vec<String> = file
         .tensors()

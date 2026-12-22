@@ -982,11 +982,19 @@ speech tokens first, then `cfm.rs` makes the spectrogram of them and
 Kokoro is no language model. Its template turns the text into phonemes, an
 ALBERT reads them at once, and StyleTTS 2 predicts how long each lasts, its
 pitch and its energy, and makes the wave (`kokoro.rs`). It needs no session,
-so `Voice::say` speaks without one.
+so `Voice::say` speaks without one. tiny-voca works the same way at a tenth of
+the size. A small network says the words its dictionary does not have
+(`lettersound.rs`), and the wave is pulses at the pitch and noise, each through
+a filter that changes with the sound (`tinyvoca.rs`).
 
 A voice to clone is read by an encoder of speakers beside the synthesizer:
 Mimi's for Pocket TTS, an ECAPA-TDNN for Qwen3-TTS, MECT-B2 for ZONOS3 and
-the AudioVAE's own for VoxCPM2. Its rows go into the prompt.
+the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro reads
+the recording as codes of its own codec (`dacencoder.rs`), as if it had said it
+itself. Chatterbox Turbo needs three encoders: one tells the talker who speaks
+(`voiceencoder.rs`), one writes the recording as speech tokens
+(`s3tokenizer.rs`), and one tells the flow whose voice to make
+(`campplus.rs`).
 
 ## Hearing
 

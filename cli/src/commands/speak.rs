@@ -65,7 +65,7 @@ const SPECS: [Spec; 14] = [
     value(
         "speed",
         None,
-        "How fast to speak, 1 for the voice's own pace, for Kokoro (default: 1)",
+        "How fast to speak, 1 for the voice's own pace, for Kokoro and tiny-voca (default: 1)",
     ),
     value(
         "max-tokens",
@@ -115,26 +115,55 @@ fn specs() -> Vec<Spec> {
     SPECS.into_iter().chain(SESSION_SPECS).collect()
 }
 
+/// The families that speak through the synthesizer in their mmproj file, and
+/// what each speaks.
+const FAMILIES: [(&str, &str); 10] = [
+    (
+        "Kokoro",
+        "English, in the voices of its file, at any --speed",
+    ),
+    (
+        "tiny-voca",
+        "English, in the two voices of its file, at any --speed",
+    ),
+    ("Pocket TTS", "in the voices of its file, or a cloned one"),
+    (
+        "Qwen3-TTS",
+        "ten languages, in a voice of its own or a cloned one",
+    ),
+    (
+        "VoxCPM2",
+        "many languages, in a cloned voice or one described in parentheses",
+    ),
+    (
+        "ZONOS3",
+        "43 languages, in the voices of its file or a cloned one",
+    ),
+    (
+        "Chatterbox Turbo",
+        "English, in the voice of its file or a cloned one",
+    ),
+    (
+        "Fish S2 Pro",
+        "many languages, in a voice of its own or a cloned one",
+    ),
+    ("LFM3-Omni", "English, in a voice of its own"),
+    ("Soprano", "English, in a voice of its own"),
+];
+
 pub fn help() -> String {
+    let families = FAMILIES.map(|(name, what)| format!("  {name:<18}{what}\n"));
     format!(
         "Usage: smallm speak <model> [text] [options]\n\n\
          Says the text with a speech model and writes the sound to a file.\n\
          Without a text, it reads standard input.\n\n\
          Most models speak through the synthesizer in their mmproj file:\n\n\
-           Kokoro            English, in the voices of its file, at any --speed\n\
-           Pocket TTS        in the voices of its file, or a cloned one\n\
-           Qwen3-TTS         ten languages, in a voice of its own or a cloned one\n\
-           VoxCPM2           many languages, in a cloned voice or one described in\n\
-                             parentheses first: (A calm male narrator) Hello.\n\
-           ZONOS3            43 languages, in the voices of its file or a cloned one\n\
-           Chatterbox Turbo  English, in the voice of its file or a cloned one\n\
-           Fish S2 Pro       many languages, in a voice of its own or a cloned one\n\
-           LFM3-Omni         English, in a voice of its own\n\
-           Soprano           English, in a voice of its own\n\n\
+         {}\n\
          OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer.\n\
-         Kokoro and ZONOS3 write numbers and symbols out as words. Give the\n\
-         others words.\n\n\
+         Kokoro, tiny-voca and ZONOS3 write numbers and symbols out as words.\n\
+         Give the others words.\n\n\
          Options:\n{}",
+        families.concat(),
         args::describe(&specs())
     )
 }
@@ -245,8 +274,8 @@ impl Talker {
         }
     }
 
-    /// Whether it speaks in a session of its model. Kokoro's model is an
-    /// encoder, which reads the text at once.
+    /// Whether it speaks in a session of its model. The models of Kokoro and
+    /// tiny-voca are encoders, which read the text at once.
     fn needs_session(&self) -> bool {
         match self {
             Talker::OuteTts { .. } => true,

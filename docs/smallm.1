@@ -452,7 +452,11 @@ A small model with the same vocabulary that guesses tokens ahead
 .SS smallm pull
 .B smallm pull <user/repo>[:quantization]
 .PP
-smallm pull <url> Downloads a GGUF model from Hugging Face, or from any URL. A repository's encoder of images, its mmproj file, comes with the model. Examples: smallm pull bartowski/SmolLM2\-135M\-Instruct\-GGUF smallm pull Qwen/Qwen2.5\-0.5B\-Instruct\-GGUF:q8_0
+smallm pull <url>
+.PP
+Downloads a GGUF model from Hugging Face, or from any URL. A repository's encoder of images, its mmproj file, comes with the model.
+.PP
+Examples: smallm pull bartowski/SmolLM2\-135M\-Instruct\-GGUF smallm pull Qwen/Qwen2.5\-0.5B\-Instruct\-GGUF:q8_0
 .SS smallm list
 .B smallm list
 .PP
@@ -618,7 +622,41 @@ A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, o
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. Most models speak through the synthesizer in their mmproj file: Kokoro            English, in the voices of its file, at any \-\-speed Pocket TTS        in the voices of its file, or a cloned one Qwen3\-TTS         ten languages, in a voice of its own or a cloned one VoxCPM2           many languages, in a cloned voice or one described in parentheses first: (A calm male narrator) Hello. ZONOS3            43 languages, in the voices of its file or a cloned one Chatterbox Turbo  English, in the voice of its file or a cloned one Fish S2 Pro       many languages, in a voice of its own or a cloned one LFM3\-Omni         English, in a voice of its own Soprano           English, in a voice of its own OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro and ZONOS3 write numbers and symbols out as words. Give the others words.
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input.
+.PP
+Most models speak through the synthesizer in their mmproj file:
+.TP
+\fBKokoro\fR
+English, in the voices of its file, at any \-\-speed
+.TP
+\fBtiny\-voca\fR
+English, in the two voices of its file, at any \-\-speed
+.TP
+\fBPocket TTS\fR
+in the voices of its file, or a cloned one
+.TP
+\fBQwen3\-TTS\fR
+ten languages, in a voice of its own or a cloned one
+.TP
+\fBVoxCPM2\fR
+many languages, in a cloned voice or one described in parentheses
+.TP
+\fBZONOS3\fR
+43 languages, in the voices of its file or a cloned one
+.TP
+\fBChatterbox Turbo\fR
+English, in the voice of its file or a cloned one
+.TP
+\fBFish S2 Pro\fR
+many languages, in a voice of its own or a cloned one
+.TP
+\fBLFM3\-Omni\fR
+English, in a voice of its own
+.TP
+\fBSoprano\fR
+English, in a voice of its own
+.PP
+OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro, tiny\-voca and ZONOS3 write numbers and symbols out as words. Give the others words.
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -642,7 +680,7 @@ The words that the recording of \-\-voice says, for Fish S2 Pro, which clones a 
 The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS and ZONOS3 (default: the model's own, mostly English)
 .TP
 \fB\-\-speed\fR \fIvalue\fR
-How fast to speak, 1 for the voice's own pace, for Kokoro (default: 1)
+How fast to speak, 1 for the voice's own pace, for Kokoro and tiny\-voca (default: 1)
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, about 75 for every second of OuteTTS's speech (default: 4096, or the model's own)

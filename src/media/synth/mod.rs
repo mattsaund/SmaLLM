@@ -40,6 +40,8 @@
 //! | `voxcpm2.rs`    | VoxCPM2's latents of a hidden state, and their sound.         |
 //! | `audiovae.rs`   | VoxCPM2's AudioVAE: latents to sound, and sound to latents.   |
 //! | `kokoro.rs`     | Kokoro's StyleTTS 2: durations, pitch, iSTFTNet.              |
+//! | `tinyvoca.rs`   | tiny-voca: durations, pitch, and pulses and noise in filters. |
+//! | `lettersound.rs` | Its network that says words no dictionary has.               |
 //! | `chatterbox.rs` | Chatterbox's S3Gen: speech tokens to mel frames, and a wave.  |
 //! | `cfm.rs`        | Its flow: noise to mel frames, by flow matching.              |
 //! | `hift.rs`       | Its vocoder, HiFT: mel frames to a wave.                      |
@@ -60,6 +62,7 @@ mod ecapa;
 mod fish;
 mod hift;
 pub mod kokoro;
+mod lettersound;
 mod lfm3codec;
 mod lfm3speech;
 mod mect;
@@ -72,6 +75,7 @@ mod random;
 mod s3tokenizer;
 mod soprano;
 mod stack;
+pub mod tinyvoca;
 mod voiceencoder;
 pub mod voxcpm2;
 mod waveconv;
@@ -99,6 +103,7 @@ pub use predictor::{CodeFrame, CodeSampling, Nucleus};
 pub use qwen3tts::Qwen3Tts;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
+pub use tinyvoca::TinyVoca;
 pub use voxcpm2::VoxCpm2;
 pub use zonos3::Zonos3;
 
@@ -168,6 +173,8 @@ pub enum Synth {
     VoxCpm2(Box<VoxCpm2>),
     /// Kokoro's StyleTTS 2, which makes a wave of an ALBERT's states.
     Kokoro(Box<Kokoro>),
+    /// tiny-voca's, which makes a wave of its encoder's states.
+    TinyVoca(Box<TinyVoca>),
     /// Chatterbox's S3Gen, which makes a wave of speech tokens in the voice
     /// of a reference.
     Chatterbox(Box<Chatterbox>),
@@ -206,6 +213,7 @@ impl Synth {
             "fish_s2_gen" => Ok(Synth::FishS2(Box::new(FishS2::bind(projector)?))),
             "voxcpm2_gen" => Ok(Synth::VoxCpm2(Box::new(VoxCpm2::bind(projector)?))),
             "kokoro" => Ok(Synth::Kokoro(Box::new(Kokoro::bind(projector)?))),
+            "tiny_voca" => Ok(Synth::TinyVoca(Box::new(TinyVoca::bind(projector)?))),
             "chatterbox" => Ok(Synth::Chatterbox(Box::new(Chatterbox::bind(projector)?))),
             _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
                 "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
@@ -228,6 +236,7 @@ impl Synth {
             Synth::FishS2(_) => "fish_s2_gen",
             Synth::VoxCpm2(_) => "voxcpm2_gen",
             Synth::Kokoro(_) => "kokoro",
+            Synth::TinyVoca(_) => "tiny_voca",
             Synth::Chatterbox(_) => "chatterbox",
         }
     }
@@ -260,7 +269,7 @@ mod tests {
 
     #[test]
     fn kinds_this_engine_does_not_run_are_unsupported() {
-        for (kind, known) in [("tiny_voca", true), ("made_up_gen", false)] {
+        for (kind, known) in [("drama3_gen", true), ("made_up_gen", false)] {
             let error = Synth::bind(&synth_of(kind)).err().expect("not bound");
             assert!(matches!(error, Error::Unsupported(_)), "{kind}: {error}");
             let message = error.to_string();

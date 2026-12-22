@@ -30,10 +30,10 @@ images and sounds, and 15 of the 21 kinds that speech models need.
   (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
   speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
-  llama.cpp's former `tts` tool did. Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2,
-  ZONOS3, Chatterbox Turbo, Fish S2 Pro, LFM3-Omni and Soprano speak through
-  the synthesizers of their mmproj files, as `llama-tts` has them. Moshi's
-  Hibiki listens and answers, through the library alone.
+  llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS,
+  VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, LFM3-Omni and Soprano speak
+  through the synthesizers of their mmproj files, as `llama-tts` has them.
+  Moshi's Hibiki listens and answers, through the library alone.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
@@ -156,19 +156,21 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Model | Languages | Voices |
 |---|---|---|
 | Kokoro | English, American and British | Those of its file, at any `--speed` |
+| tiny-voca | English | The two of its file, at any `--speed` |
 | Pocket TTS | Those of the file | Those of its file, or cloned |
 | Qwen3-TTS | 10, with `--lang` | Cloned, or one it makes up |
 | VoxCPM2 | Many | Cloned, or described in parentheses before the text |
 | ZONOS3 | 43 | Those of its file, or cloned |
-| Chatterbox Turbo | English | The one of its file |
-| Fish S2 Pro | Many | One it makes up |
+| Chatterbox Turbo | English | The one of its file, or cloned |
+| Fish S2 Pro | Many | Cloned, or one it makes up |
 | LFM3-Omni, Soprano | English | Their own |
 
 `--voice` takes the name of a voice, and a name the file does not have lists
 those it has. It also takes a WAV file of someone speaking, for the models
-that clone a voice: ten seconds are plenty. Clone your own voice, or that of
-someone who agreed to it. Kokoro and ZONOS3 write numbers, money, times and
-dates out as words. Give the others words.
+that clone a voice: ten seconds are plenty. Fish S2 Pro clones it better when
+`--voice-text` gives the words of the recording. Clone your own voice, or that
+of someone who agreed to it. Kokoro, tiny-voca and ZONOS3 write numbers, money,
+times and dates out as words. Give the others words.
 
 **Hearing.** A model that hears does it through encoders in a file of their
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj

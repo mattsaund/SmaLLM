@@ -41,6 +41,7 @@ mod qwen3tts;
 mod soprano;
 mod speaker;
 mod text;
+mod tinyvoca;
 mod voice;
 mod voxcpm2;
 mod zonos3;
