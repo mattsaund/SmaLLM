@@ -184,8 +184,19 @@ impl Voice {
     /// Speaks from now on in the voice of `sound`, a recording of someone
     /// speaking, where the file has an encoder that reads voices.
     pub fn clone_voice(&mut self, sound: &Sound) -> Result<()> {
+        self.clone_voice_saying(sound, "")
+    }
+
+    /// [`clone_voice`](Self::clone_voice) of someone who says the words
+    /// `said`, which Fish S2 Pro reads beside the sound. It speaks closer to
+    /// the voice when it knows them. The others are for the sound alone, and
+    /// refuse words.
+    pub fn clone_voice_saying(&mut self, sound: &Sound, said: &str) -> Result<()> {
         if sound.samples.is_empty() {
             return Err(Error::invalid("the recording of the voice has no sound"));
+        }
+        if !said.trim().is_empty() && !matches!(self.family, Family::Fish(_)) {
+            return Err(self.refuse("the words of a recording"));
         }
         match &mut self.family {
             Family::Pocket(pocket) => pocket.clone_voice(&self.projector, sound),
@@ -193,6 +204,7 @@ impl Voice {
             Family::Qwen3Tts(qwen) => qwen.clone_voice(&self.projector, sound),
             Family::VoxCpm2(voxcpm2) => voxcpm2.clone_voice(&self.projector, sound),
             Family::Chatterbox(chatterbox) => chatterbox.clone_voice(&self.projector, sound),
+            Family::Fish(fish) => fish.clone_voice(&self.model, &self.projector, sound, said),
             _ => Err(self.refuse("the voice of a recording")),
         }
     }

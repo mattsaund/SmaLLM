@@ -1727,6 +1727,71 @@ fn speaker_rows_match_the_reference() {
     assert!(found.cosine > 0.999, "the rows point elsewhere");
 }
 
+/// Compares the codes that the encoder of Fish Audio's codec makes of a
+/// recording with llama.cpp's, from `tools/reference/gen.c`:
+///
+/// ```sh
+/// REF_SPEAKER=clip.f32 gen ref model.gguf mmproj.gguf rows.f32 > reference.txt
+/// SMALLM_COMPARE_DAC="mmproj.gguf clip.f32 reference.txt rows.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The clip is raw samples at 44.1 kHz, so that both read the same ones.
+/// llama.cpp prints the codes, and the rows are those its backbone reads of
+/// them. A code that is a near tie may differ, and then those after it in
+/// its frame do.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn codec_codes_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::{DacEncoder, Synth};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_DAC") else {
+        eprintln!("set SMALLM_COMPARE_DAC to \"mmproj clip reference rows\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, clip, reference, rows] = paths[..] else {
+        panic!("SMALLM_COMPARE_DAC needs four paths: mmproj, clip, reference, rows");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let encoder = DacEncoder::bind(&projector).expect("an encoder");
+    let samples = floats(clip);
+    let start = std::time::Instant::now();
+    let codes = encoder.encode(&projector, &samples);
+    let took = start.elapsed().as_secs_f64();
+    let printed = std::fs::read_to_string(reference).expect("the printed codes");
+    let line = printed.lines().find_map(|line| line.strip_prefix("codes "));
+    let theirs: Vec<u32> = line
+        .expect("a line of codes")
+        .split_whitespace()
+        .map(|code| code.parse().expect("a code"))
+        .collect();
+    assert_eq!(codes.len(), theirs.len(), "as many frames");
+    let groups = encoder.groups();
+    let same = codes.iter().zip(&theirs).filter(|(a, b)| a == b).count();
+    let frames = codes.chunks(groups).zip(theirs.chunks(groups));
+    let whole = frames.clone().filter(|(a, b)| a == b).count();
+    println!(
+        "{:.1} s in {took:.2} s: {same} of {} codes are the same, {whole} of {} frames",
+        samples.len() as f64 / 44_100.0,
+        codes.len(),
+        codes.len() / groups
+    );
+    for (frame, (a, b)) in frames.enumerate().filter(|(_, (a, b))| a != b).take(8) {
+        println!("frame {frame}: {a:?}, not {b:?}");
+    }
+    if let Ok(Synth::FishS2(synth)) = Synth::bind(&projector) {
+        let reference = floats(rows);
+        let row = synth.row(&projector, &theirs[..groups]);
+        let found = agreement(&row, &reference[..synth.width()]);
+        println!(
+            "the backbone's row of the first frame: cosine {:.7}",
+            found.cosine
+        );
+    }
+    assert!(same * 100 >= codes.len() * 95, "the codes differ");
+}
+
 /// Writes the codes and the rows that Kokoro's synthesizer read for a text
 /// of one piece to the two files of `paths`: the padding token around the
 /// phonemes, and the style of the voice (`REF_VOICE`, or the first) and the

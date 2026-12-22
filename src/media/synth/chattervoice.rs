@@ -179,3 +179,53 @@ impl ChatterVoice {
         sums.into_iter().map(|v| v.max(1e-5).ln() as f32).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prints how alike the voices of recordings are, for a listener that
+    /// cannot hear: the cosine between the first one's vectors and each of
+    /// the others', by the voice encoder and by CAM++. Two recordings of one
+    /// person are above 0.8 and 0.5 or so, two people well below.
+    ///
+    /// ```sh
+    /// SMALLM_VOICES="mmproj-chatterbox.gguf person.wav cloned.wav other.wav" \
+    ///     cargo test --release --lib voices_are_alike -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs Chatterbox's mmproj file and recordings, see above"]
+    fn voices_are_alike() {
+        let Ok(spec) = std::env::var("SMALLM_VOICES") else {
+            eprintln!("set SMALLM_VOICES to \"mmproj person others\"");
+            return;
+        };
+        let mut paths = spec.split_whitespace();
+        let projector = Projector::open(paths.next().expect("an mmproj file")).unwrap();
+        let encoders = ChatterVoice::bind(&projector).unwrap();
+        let cosine = |a: &[f32], b: &[f32]| {
+            let dot = |a: &[f32], b: &[f32]| -> f64 {
+                let pairs = a.iter().zip(b);
+                pairs.map(|(a, b)| f64::from(*a) * f64::from(*b)).sum()
+            };
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        };
+        let mut first = None;
+        for path in paths {
+            let sound = crate::audio::wav::read(&std::fs::read(path).unwrap()).unwrap();
+            let mut speech = sound.at_rate(SPEECH_RATE).samples;
+            if let Some(loudness) = loudness::integrated(&speech, SPEECH_RATE) {
+                let gain = 10f64.powf((LOUDNESS - loudness) / 20.0) as f32;
+                speech.iter_mut().for_each(|v| *v *= gain);
+            }
+            let voice = encoders.voice.embed(&projector, &speech).unwrap();
+            let xvector = encoders.camplus.xvector(&projector, &speech).unwrap();
+            let (v, x) = first.get_or_insert_with(|| (voice.clone(), xvector.clone()));
+            println!(
+                "{path}: voice encoder {:.3}, CAM++ {:.3}",
+                cosine(v, &voice),
+                cosine(x, &xvector)
+            );
+        }
+    }
+}

@@ -618,7 +618,7 @@ A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, o
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. Most models speak through the synthesizer in their mmproj file: Kokoro            English, in the voices of its file, at any \-\-speed Pocket TTS        in the voices of its file, or a cloned one Qwen3\-TTS         ten languages, in a voice of its own or a cloned one VoxCPM2           many languages, in a cloned voice or one described in parentheses first: (A calm male narrator) Hello. ZONOS3            43 languages, in the voices of its file or a cloned one Chatterbox Turbo  English, in the voice of its file or a cloned one Fish S2 Pro       many languages, in a voice of its own LFM3\-Omni         English, in a voice of its own Soprano           English, in a voice of its own OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro and ZONOS3 write numbers and symbols out as words. Give the others words.
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. Most models speak through the synthesizer in their mmproj file: Kokoro            English, in the voices of its file, at any \-\-speed Pocket TTS        in the voices of its file, or a cloned one Qwen3\-TTS         ten languages, in a voice of its own or a cloned one VoxCPM2           many languages, in a cloned voice or one described in parentheses first: (A calm male narrator) Hello. ZONOS3            43 languages, in the voices of its file or a cloned one Chatterbox Turbo  English, in the voice of its file or a cloned one Fish S2 Pro       many languages, in a voice of its own or a cloned one LFM3\-Omni         English, in a voice of its own Soprano           English, in a voice of its own OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro and ZONOS3 write numbers and symbols out as words. Give the others words.
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -634,6 +634,9 @@ How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-\-voice\fR \fIvalue\fR
 Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has
+.TP
+\fB\-\-voice\-text\fR \fIvalue\fR
+The words that the recording of \-\-voice says, for Fish S2 Pro, which clones a voice better when it knows them
 .TP
 \fB\-\-lang\fR \fIvalue\fR
 The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS and ZONOS3 (default: the model's own, mostly English)

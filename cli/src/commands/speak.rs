@@ -28,7 +28,7 @@ use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 13] = [
+const SPECS: [Spec; 14] = [
     value(
         "output",
         Some('o'),
@@ -49,6 +49,12 @@ const SPECS: [Spec; 13] = [
         "Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, \
          or a WAV file of someone speaking, whose voice to clone (default: the first voice of \
          the file). A name it does not have lists those it has",
+    ),
+    value(
+        "voice-text",
+        None,
+        "The words that the recording of --voice says, for Fish S2 Pro, which clones a voice \
+         better when it knows them",
     ),
     value(
         "lang",
@@ -122,7 +128,7 @@ pub fn help() -> String {
                              parentheses first: (A calm male narrator) Hello.\n\
            ZONOS3            43 languages, in the voices of its file or a cloned one\n\
            Chatterbox Turbo  English, in the voice of its file or a cloned one\n\
-           Fish S2 Pro       many languages, in a voice of its own\n\
+           Fish S2 Pro       many languages, in a voice of its own or a cloned one\n\
            LFM3-Omni         English, in a voice of its own\n\
            Soprano           English, in a voice of its own\n\n\
          OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer.\n\
@@ -151,7 +157,8 @@ impl Talker {
     fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
         let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
         if args.get("vocoder").is_some() || !wants_voice {
-            if ["voice", "lang", "speed"].iter().any(|name| args.has(name)) {
+            let options = ["voice", "voice-text", "lang", "speed"];
+            if options.iter().any(|name| args.has(name)) {
                 return Err(
                     "--voice, --lang and --speed are for models that speak through their mmproj \
                      file: OuteTTS speaks English as its --speaker"
@@ -182,11 +189,18 @@ impl Talker {
             .map_err(|error| format!("{shown}: {error}"))?;
         // A file that exists is a recording, anything else the name of one
         // of the model's voices.
+        let said = args.get("voice-text");
+        let recorded = args
+            .get("voice")
+            .is_some_and(|name| Path::new(name).is_file());
+        if said.is_some() && !recorded {
+            return Err("--voice-text goes with a recording, given to --voice".into());
+        }
         if let Some(name) = args.get("voice") {
-            match Path::new(name).is_file() {
+            match recorded {
                 true => {
                     let sound = sound::read_sound(name)?;
-                    voice.clone_voice(&sound)
+                    voice.clone_voice_saying(&sound, said.unwrap_or_default())
                 }
                 false => voice.set_voice(name),
             }

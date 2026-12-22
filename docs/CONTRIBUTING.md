@@ -286,6 +286,8 @@ SmaLLM/
 │   │       ├── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
 │   │       │                depformer that speaks
 │   │       ├── dac.rs       codes to a wave: Qwen3-TTS's and Fish S2's decoder
+│   │       ├── windowed.rs  the transformer inside it, whose rows look back over a window
+│   │       ├── dacencoder.rs  Fish S2's encoder of sound to codes, to clone a voice with
 │   │       ├── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
 │   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
 │   │       ├── fish.rs      Fish Audio S2 Pro: its fast AR and the Fish DAC

@@ -28,6 +28,8 @@
 //! | `pocket.rs`     | Pocket TTS's flow and Mimi, and its encoder of voices.        |
 //! | `moshi.rs`      | Moshi's ear and voice: Mimi's codes, the depformer.           |
 //! | `dac.rs`        | The decoder of codes that Qwen3-TTS and Fish S2 share.        |
+//! | `windowed.rs`   | The transformer inside it, whose rows look back over a window. |
+//! | `dacencoder.rs` | Fish S2's encoder of sound to codes, to clone a voice with.   |
 //! | `qwen3tts.rs`   | Qwen3-TTS: its code predictor and decoder.                    |
 //! | `ecapa.rs`      | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.               |
 //! | `fish.rs`       | Fish Audio S2 Pro: its fast AR and the Fish DAC.              |
@@ -53,6 +55,7 @@ mod chatterbox;
 mod chattervoice;
 mod conv;
 mod dac;
+mod dacencoder;
 mod ecapa;
 mod fish;
 mod hift;
@@ -72,6 +75,7 @@ mod stack;
 mod voiceencoder;
 pub mod voxcpm2;
 mod waveconv;
+mod windowed;
 mod zac;
 mod zacwave;
 pub mod zonos3;
@@ -79,6 +83,7 @@ pub mod zonos3;
 pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
 pub use chattervoice::ChatterVoice;
 pub use dac::{Dac, DacFamily, DacState};
+pub use dacencoder::{DAC_RATE, DacEncoder};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;
 pub use kokoro::Kokoro;
