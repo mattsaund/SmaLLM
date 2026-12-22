@@ -461,21 +461,54 @@ fn score_keys_sort_like_scores() {
 }
 
 #[test]
-fn most_files_may_ask_for_composed_characters() {
-    let composes = |builder: &mut Builder| {
-        builder.bool("tokenizer.ggml.normalizer.nfc", true);
+fn text_is_composed_where_the_model_does() {
+    // An e, the two bytes of an accent and those of é, spelled as the
+    // byte-level alphabet spells them.
+    let tokens = ["e", "\u{CC}", "\u{123}", "\u{C3}", "\u{A9}"];
+    let (apart, whole) = ([0, 1, 2], [3, 4]);
+    let encode = |family: &str, says: Option<bool>| {
+        let tokenizer = bpe(&tokens, &[], family, |builder| {
+            if let Some(says) = says {
+                builder.bool("tokenizer.ggml.normalizer.nfc", says);
+            }
+        });
+        tokenizer.encode("e\u{301}", false, false)
     };
-    let qwen = bpe(&["a", "b", "ab"], &["a b"], "qwen2", composes);
-    assert_eq!(qwen.encode("ab", false, false), [2]);
-    let mut builder = Builder::new();
-    builder
-        .string("tokenizer.ggml.model", "t5")
-        .strings("tokenizer.ggml.tokens", &[b"a", b"b"])
-        .f32s("tokenizer.ggml.scores", &[0.0; 2]);
-    composes(&mut builder);
-    let file = Gguf::from_bytes(builder.build()).unwrap();
-    let error = Tokenizer::from_gguf(&file).err().unwrap().to_string();
-    assert!(error.contains("NFC"), "{error}");
+    // By the family, and by what the file says where it does.
+    assert_eq!(encode("qwen2", None), whole);
+    assert_eq!(encode("llama-bpe", None), apart);
+    assert_eq!(encode("qwen2", Some(false)), apart);
+    assert_eq!(encode("llama-bpe", Some(true)), whole);
+
+    let unigram = |says: bool| {
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "t5")
+            .strings(
+                "tokenizer.ggml.tokens",
+                &[b"<pad>", b"</s>", b"<unk>", "\u{E9}".as_bytes(), b"e"],
+            )
+            .f32s("tokenizer.ggml.scores", &[0.0, 0.0, 0.0, -1.0, -1.0])
+            .bool("tokenizer.ggml.add_space_prefix", false)
+            .bool("tokenizer.ggml.normalizer.nfc", says);
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&file).unwrap();
+        tokenizer.encode("e\u{301}", false, false)
+    };
+    assert_eq!(unigram(true), [3]);
+    assert_eq!(unigram(false), [4, 2]);
+}
+
+#[test]
+fn nemotrons_brackets_lose_their_joiner() {
+    let encode = |family: &str, text: &str| {
+        let tokens = ["<", "[", "a", "\u{E2}", "\u{122}", "\u{12E}"];
+        bpe(&tokens, &[], family, |_| {}).encode(text, false, false)
+    };
+    let text = "<\u{200C}a[\u{200C}a\u{200C}";
+    assert_eq!(encode("nemotron-3.5-embed", text), [0, 2, 1, 2, 3, 4, 5]);
+    let apart = [0, 3, 4, 5, 2, 1, 3, 4, 5, 2, 3, 4, 5];
+    assert_eq!(encode("llama-bpe", text), apart);
 }
 
 #[test]

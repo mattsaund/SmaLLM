@@ -984,3 +984,32 @@
          ),
  
          MODEL_TENSOR.A_ENC_INP_PROJ: (
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -691,9 +691,8 @@
+                 }
+             }
+             word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+-        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
+-            // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
+-            // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
++        } else if (vocab.get_normalizer_opts().nfc) {
++            // The model's own tokenizer applies an NFC normalizer before pre-tokenization.
+             std::string normalized_text;
+             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
+                 normalized_text += unicode_cpt_to_utf8(cpt);
+@@ -3023,6 +3022,14 @@
+         }
+ 
+         // Tokenizer normalizer options
++        // Files that do not say it are of these families where their own tokenizers compose characters.
++        static const std::set<std::string> composing = {
++            "bailingmoe", "bailingmoe2", "command-r", "deepseek-r1-qwen", "exaone-moe", "f2llmv2", "jina-v1-en",
++            "k2-horizon", "kormo", "megrez", "minimax-m2", "modern-bert", "mpt", "olmo", "qwen2", "qwen35", "raon",
++            "seed-coder",
++        };
++        normalizer_opts.nfc = type == LLAMA_VOCAB_TYPE_BPE && ml.get_arch() != LLM_ARCH_KOLIBRI1 &&
++            composing.count(tokenizer_pre) > 0;
+         ml.get_key(LLM_KV_TOKENIZER_NORMALIZER_NFC, normalizer_opts.nfc, false);
+         ml.get_key(LLM_KV_TOKENIZER_NORMALIZER_LOWERCASE,     normalizer_opts.lowercase,     false);
+         normalizer_opts.strip_accents = normalizer_opts.lowercase;

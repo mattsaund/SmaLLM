@@ -101,6 +101,10 @@ test checks every scanner against its expression on thousands of texts.
 Gemma 4 has a family of its own: it splits only at newlines and merges raw
 UTF-8 bytes with spaces written as `▁`.
 
+Eighteen families have tokenizers that compose characters before anything
+else (NFC), so that an `e` and an accent after it are one `é`. `compose.rs`
+does the same, and leaves text that is composed already where it is.
+
 Embedding models bring two more kinds. WordPiece (BERT) cleans the text,
 lowercasing it and stripping accents with tables taken from llama.cpp, cuts
 it into words, and covers each word from the left with the longest tokens

@@ -297,7 +297,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Text to speech | All 14 of llama.cpp's synthesizers through their mmproj files: Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano, songs with YuE2 and MiniMax Music 3, and Moshi's Hibiki, which listens as it speaks, through the library. Seven of them clone a voice from a recording. OuteTTS 0.2 and 0.3 speak through the WavTokenizer vocoder. ZONOS3 and VoxCPM2 take about 12 percent longer than in llama.cpp, and the others measured are 1.2 to 2.2 times as fast ([BENCHMARKS.md](BENCHMARKS.md#speed)) | The same 14, through libmtmd. OuteTTS until August 2026 | For some models |
 | Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
-| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2 | Same | Same |
+| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2. Composes characters (NFC) for all 18 families whose own tokenizers do | Same, but composes for one of those 18 | Same |
 | Embeddings | BERT, nomic-bert, Jina's, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same | Yes |
 | Reranking | Yes | Yes | No |
 

@@ -14,7 +14,7 @@
 //! Both start from characters and merge adjacent pairs (see `merge.rs`). They
 //! differ in how text is prepared and how a pair is ranked. BPE models also
 //! split text into words first, each family in its own way (see
-//! `pretok.rs`).
+//! `pretok.rs`), many of them after composing its characters (`compose.rs`).
 //!
 //! RWKV World vocabularies (`rwkv`, used by RWKV-6 and RWKV-7) merge
 //! nothing. They take the longest token that matches (see `rwkv.rs`). PLaMo's
@@ -23,6 +23,7 @@
 //!
 //! The vocabulary is never copied out of the model file. See `vocab.rs`.
 
+mod compose;
 mod merge;
 mod plamo;
 mod pretok;
@@ -40,6 +41,7 @@ mod wordpiece;
 /// does (`str.isalnum`).
 pub(crate) use unicode::{is_letter, is_number};
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
@@ -117,6 +119,9 @@ enum Fragment {
     Token(u32),
 }
 
+/// The zero width character that keeps two others from joining.
+const JOINER: char = '\u{200C}';
+
 /// A model's tokenizer.
 pub struct Tokenizer {
     kind: Kind,
@@ -151,6 +156,8 @@ pub struct Tokenizer {
     max_token_len: usize,
     /// How WordPiece cleans text.
     normalizer: wordpiece::Normalizer,
+    /// Whether the characters of a text are composed first (NFC).
+    composes: bool,
     /// Whitespace only parts words, and has no tokens (the Chinese
     /// jina-embeddings-v2).
     drops_whitespace: bool,
@@ -215,6 +222,7 @@ impl Tokenizer {
                 lowercase: false,
                 strip_accents: false,
             },
+            composes: false,
             drops_whitespace: false,
             soprano: false,
             unigram: None,
@@ -359,14 +367,10 @@ impl Tokenizer {
                 .get_bool("tokenizer.ggml.normalizer.strip_accents")
                 .unwrap_or(lowercase),
         };
-        // llama.cpp composes characters for this kind alone. Files of the other
-        // kinds may ask for it as well, as the converter writes them.
-        let composes = file.get_bool("tokenizer.ggml.normalizer.nfc") == Some(true);
-        if composes && kind == Kind::Unigram {
-            return Err(Error::unsupported(
-                "tokenizers that compose characters (NFC)",
-            ));
-        }
+        let architecture = file.get_str("general.architecture").unwrap_or("");
+        let composes = file
+            .get_bool("tokenizer.ggml.normalizer.nfc")
+            .unwrap_or(kind == Kind::Bpe && compose::composes(&pre_name, architecture));
         let add_space_prefix = file
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(kind == Kind::SentencePiece);
@@ -399,6 +403,7 @@ impl Tokenizer {
                 .unwrap_or(kind == Kind::WordPiece || separates),
             max_token_len: 0,
             normalizer,
+            composes,
             drops_whitespace,
             soprano,
             unigram: None,
@@ -638,12 +643,13 @@ impl Tokenizer {
                     after_special = true;
                 }
                 Fragment::Text(range) => {
+                    let text = self.normalized(&bytes[range]);
                     match self.kind {
                         Kind::SentencePiece => {
-                            self.encode_sentencepiece(&bytes[range], after_special, &mut out);
+                            self.encode_sentencepiece(&text, after_special, &mut out);
                         }
                         Kind::Bpe if self.drops_whitespace => {
-                            let text = String::from_utf8_lossy(&bytes[range]);
+                            let text = String::from_utf8_lossy(&text);
                             for word in text.split(unicode::is_whitespace) {
                                 match self.normalizer.lowercase {
                                     true => {
@@ -656,30 +662,28 @@ impl Tokenizer {
                             }
                         }
                         Kind::Bpe if self.soprano => {
-                            let text = String::from_utf8_lossy(&bytes[range]);
+                            let text = String::from_utf8_lossy(&text);
                             self.encode_bpe(&soprano_text(&text), &mut out)
                         }
-                        Kind::Bpe => {
-                            self.encode_bpe(&String::from_utf8_lossy(&bytes[range]), &mut out)
-                        }
+                        Kind::Bpe => self.encode_bpe(&String::from_utf8_lossy(&text), &mut out),
                         Kind::WordPiece => self.encode_wordpiece(
-                            &String::from_utf8_lossy(&bytes[range]),
+                            &String::from_utf8_lossy(&text),
                             self.normalizer,
                             &mut out,
                         ),
                         Kind::Unigram => {
                             if let Some(unigram) = &self.unigram {
-                                self.encode_unigram(unigram, &bytes[range], &mut out);
+                                self.encode_unigram(unigram, &text, &mut out);
                             }
                         }
                         Kind::Rwkv => {
                             if let Some(escaped) = &self.rwkv {
-                                self.encode_rwkv(escaped, &bytes[range], &mut out);
+                                self.encode_rwkv(escaped, &text, &mut out);
                             }
                         }
                         Kind::Plamo => {
                             if let Some(plamo) = &self.plamo {
-                                let text = String::from_utf8_lossy(&bytes[range]);
+                                let text = String::from_utf8_lossy(&text);
                                 self.encode_plamo(plamo, &text, &mut out);
                             }
                         }
@@ -696,6 +700,24 @@ impl Tokenizer {
             out.extend(self.sep);
         }
         out
+    }
+
+    /// `text` as the vocabulary has it: its characters composed, where the
+    /// model's own tokenizer composes them.
+    fn normalized<'a>(&self, text: &'a [u8]) -> Cow<'a, [u8]> {
+        match std::str::from_utf8(text) {
+            Ok(text) if self.composes => match compose::compose(text) {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            },
+            // Nemotron's embedding model takes out the joiners that part a
+            // bracket from what follows it.
+            Ok(text) if self.pre_name == "nemotron-3.5-embed" && text.contains(JOINER) => {
+                let text = text.replace(&format!("[{JOINER}"), "[");
+                Cow::Owned(text.replace(&format!("<{JOINER}"), "<").into_bytes())
+            }
+            _ => Cow::Borrowed(text),
+        }
     }
 
     /// The tokens of a pair of texts, such as a query and a document for a

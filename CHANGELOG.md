@@ -9,6 +9,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   earlier ones, with several speakers in a text: `<|speaker:0|>`,
   `<|speaker:1|>` and so on before what each says. It used to stop after 48
   seconds. Between two parts, Drama 3's codec now goes on where it was.
+- **Text is composed where a model's own tokenizer does so.** An `e` and an
+  accent after it reach Qwen, OLMo, Command R, MiniMax, ModernBERT and a dozen
+  other families as `é`, which is how they were trained. File names on a Mac
+  are written apart, for one. Unigram files that ask for it load now.
+  llama.cpp composes for those and for Raon.
 
 ## 0.8.3 - 2026-12-22
 

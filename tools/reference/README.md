@@ -18,7 +18,7 @@ side of that comparison.
 | `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
 | `prompt.cpp` | The prompts that speech models' "tts" templates write, rendered by llama.cpp's own Jinja engine, for `tests/golden/tts`. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
-| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine. |
+| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine, and the characters of a text composed for the models that compose them. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -329,6 +329,13 @@ engine's `int` of a text reads 32 bits, so 3000000000 was "zero". With the
 patch strings are measured in characters and `int` reads 64 bits, and
 SmaLLM writes every prompt of `tests/golden/tts` as the patched build does.
 Three of Kokoro's 272 differ without it.
+
+The tokenizers of 18 BPE families compose characters before anything else
+(NFC), Qwen's and GPT-NeoX's among them, as the `normalizer` of their
+`tokenizer.json` says. llama.cpp does so for Raon alone. The patch does it for
+all of them, and for files that ask for it. `texts/mixed.txt` has an `é` that is
+written as two characters, so the token lines of their golden files are the
+patched build's.
 
 Build it beside the release's libraries and point the harness at it:
 

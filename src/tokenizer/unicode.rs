@@ -1,7 +1,7 @@
 //! Character classes, case and accent mappings, and the byte-level
 //! alphabet used by BPE tokenizers.
 
-use super::unicode_maps::{LOWERCASE, NFD};
+use super::unicode_maps::LOWERCASE;
 use super::unicode_tables::{BY_NUMBER, RUNS};
 
 pub(super) use super::unicode_tables::Category;
@@ -124,22 +124,6 @@ pub(super) fn to_lower(c: char) -> char {
     let distance = code_point - first;
     if distance % step as u32 == 0 && distance / (step as u32) < count as u32 {
         char::from_u32(code_point.wrapping_add_signed(offset)).unwrap_or(c)
-    } else {
-        c
-    }
-}
-
-/// The first code point of the canonical decomposition of `c`, which for
-/// an accented letter is the letter without its accent. llama.cpp
-/// decomposes only this far.
-pub(super) fn decompose_first(c: char) -> char {
-    let code_point = c as u32;
-    let index = NFD.partition_point(|&(first, _)| first <= code_point);
-    let Some(&(first, packed)) = index.checked_sub(1).map(|i| &NFD[i]) else {
-        return c;
-    };
-    if code_point - first <= packed >> 21 {
-        char::from_u32(packed & ((1 << 21) - 1)).unwrap_or(c)
     } else {
         c
     }
