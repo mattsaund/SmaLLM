@@ -49,6 +49,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::fish::codes_of;
+use super::turns::{PART_BYTES, Style};
 use super::{Codes, Options, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
@@ -62,13 +63,16 @@ use crate::sampler::SamplerConfig;
 /// seconds of speech.
 const MOST_FRAMES: usize = 600;
 
-/// How long a part of a text may be in bytes, and how many may speak in it
-/// (`DRAMA3_CHUNK_BYTES`, `DRAMA3_CHUNK_MAX_SPEAKERS`).
-const PART_BYTES: usize = 300;
-const PART_SPEAKERS: usize = 3;
-
-/// The last speaker there is a tag for.
-const LAST_SPEAKER: u32 = 15;
+/// How a text is cut into parts: with up to three speakers in each
+/// (`DRAMA3_CHUNK_MAX_SPEAKERS`).
+pub(super) const STYLE: Style = Style {
+    last: 15,
+    gap: " ",
+    turns: usize::MAX,
+    speakers: 3,
+    whole: PART_BYTES,
+    trims: false,
+};
 
 /// The rows a draw looks back over, and the second draw's settings
 /// (`RAS_WINDOW_FRAMES`, `RAS_TEMPERATURE`, `RAS_TOP_P`).
@@ -154,7 +158,7 @@ impl Drama3 {
         sound: &Sound,
         said: &str,
     ) -> Result<()> {
-        check_tags(said)?;
+        STYLE.check_tags(said)?;
         self.voice = Some(Turn {
             text: said.trim().to_string(),
             codes: codes_of(projector, self.synth.codec(), sound)?,
@@ -270,8 +274,8 @@ impl Drama3 {
         mut on_token: impl FnMut(usize) -> bool,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
-        check_tags(text)?;
-        let parts = parts(text.trim());
+        STYLE.check_tags(text)?;
+        let parts = STYLE.parts(text.trim());
         if parts.is_empty() {
             return Err(Error::invalid("there is nothing to say"));
         }
@@ -292,6 +296,9 @@ impl Drama3 {
             most => most,
         };
         let codec = self.synth.codec();
+        // The codec goes on from one part to the next, as in Fish Audio's
+        // code, which decodes the codes of all parts as one.
+        let mut wave = codec.state();
         let mut spoken = Spoken {
             samples: Vec::new(),
             rate: synth::format_of("drama3_gen").map_or(44_100, |(rate, _)| rate),
@@ -343,11 +350,15 @@ impl Drama3 {
             spoken.written.codes.extend(main.map(|codes| codes[0]));
             spoken.written.generated_tokens += usize::from(matches!(finish, Finish::End));
             let start = Instant::now();
-            let wave = codec.decode(projector, &mut codec.state(), &answer.codes)?;
-            spoken.samples.extend(wave);
+            spoken
+                .samples
+                .extend(codec.decode(projector, &mut wave, &answer.codes)?);
             spoken.wave_time += start.elapsed();
 
-            spoken.written.finish = finish;
+            // The first part that was cut off is the one to tell of.
+            if spoken.written.finish == Finish::End {
+                spoken.written.finish = finish;
+            }
             let full = spoken.written.codes.len() >= most;
             if full || matches!(finish, Finish::Canceled) {
                 break;
@@ -472,7 +483,7 @@ struct Answer {
 fn prompt(text: &str, voice: Option<&Turn>, before: &[&Turn]) -> Vec<Part> {
     let own = |text: &str| Part::Text(vec![(text.to_string(), true)]);
     let plain = |text: &str| (text.to_string(), false);
-    let speaker = voice.and_then(|voice| tag_at(&voice.text));
+    let speaker = voice.and_then(|voice| STYLE.tag_at(&voice.text));
     let speaker = speaker.map_or(0, |(speaker, _)| speaker);
     let mut parts = vec![own("<|im_start|>system\n")];
     match voice {
@@ -514,12 +525,12 @@ fn prompt(text: &str, voice: Option<&Turn>, before: &[&Turn]) -> Vec<Part> {
 fn tagged(text: &str, speaker: u32) -> Vec<(String, bool)> {
     let mut pieces = Vec::new();
     let mut rest = text;
-    if tag_at(text.trim_start()).is_none() {
+    if STYLE.tag_at(text.trim_start()).is_none() {
         pieces.push((format!("<|speaker:{speaker}|>"), true));
         pieces.push((" ".to_string(), false));
     }
     while let Some(at) = rest.find("<|speaker:") {
-        let Some((_, len)) = tag_at(&rest[at..]) else {
+        let Some((_, len)) = STYLE.tag_at(&rest[at..]) else {
             break;
         };
         pieces.push((rest[..at].to_string(), false));
@@ -529,195 +540,6 @@ fn tagged(text: &str, speaker: u32) -> Vec<(String, bool)> {
     pieces.push((rest.to_string(), false));
     pieces.retain(|(text, _)| !text.is_empty());
     pieces
-}
-
-/// The speaker of the tag that `text` starts with, and the tag's length.
-fn tag_at(text: &str) -> Option<(u32, usize)> {
-    let digits = text.strip_prefix("<|speaker:")?;
-    let end = digits.find("|>")?;
-    let number = &digits[..end];
-    let canonical = number == "0" || !number.starts_with('0');
-    let plain = number.bytes().all(|b| b.is_ascii_digit());
-    let speaker = number.parse().ok()?;
-    (plain && canonical && speaker <= LAST_SPEAKER)
-        .then_some((speaker, "<|speaker:".len() + end + "|>".len()))
-}
-
-/// An error where `text` has a speaker tag that the model does not know.
-fn check_tags(text: &str) -> Result<()> {
-    let mut rest = text;
-    while let Some(at) = rest.find("<|speaker") {
-        rest = &rest[at..];
-        let Some((_, len)) = tag_at(rest) else {
-            let tag: String = rest.chars().take(20).collect();
-            return Err(Error::invalid(format!(
-                "'{tag}' is no speaker: there are <|speaker:0|> to <|speaker:{LAST_SPEAKER}|>"
-            )));
-        };
-        rest = &rest[len..];
-    }
-    Ok(())
-}
-
-/// The parts that `text` is spoken in, in order (`split_drama3_text`). One
-/// without tags is cut by its length alone. In one with tags, what each
-/// speaker says is a line of its own that starts with the tag, long ones cut
-/// further. A part ends where another line would make it too long, or bring
-/// in one speaker too many.
-fn parts(text: &str) -> Vec<String> {
-    if !text.contains("<|speaker:") {
-        return cut(text, PART_BYTES);
-    }
-    let mut lines = Vec::new();
-    let (mut speaker, mut rest) = (0, text);
-    loop {
-        let next = rest.find("<|speaker:");
-        let said = &rest[..next.unwrap_or(rest.len())];
-        for piece in cut(said, PART_BYTES) {
-            lines.push((speaker, format!("<|speaker:{speaker}|> {piece}")));
-        }
-        let Some((number, len)) = next.and_then(|at| tag_at(&rest[at..])) else {
-            break;
-        };
-        speaker = number;
-        rest = &rest[said.len() + len..];
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let (mut speakers, mut size) = (Vec::new(), 0);
-    for (speaker, line) in lines {
-        let new = !speakers.contains(&speaker);
-        let too_many = new && speakers.len() >= PART_SPEAKERS;
-        match parts.last_mut() {
-            Some(part) if !too_many && size + line.len() <= PART_BYTES => {
-                part.push('\n');
-                part.push_str(&line);
-            }
-            _ => {
-                parts.push(line.clone());
-                speakers.clear();
-                size = 0;
-            }
-        }
-        if !speakers.contains(&speaker) {
-            speakers.push(speaker);
-        }
-        size += line.len();
-    }
-    parts
-}
-
-/// Cuts `text` into parts of at most `length` bytes (`split_by_length`): at
-/// the ends of sentences, a longer sentence at its commas, then at its
-/// spaces, and then anywhere. What [`protected`] finds stays whole, however
-/// long it is.
-fn cut(text: &str, length: usize) -> Vec<String> {
-    if text.trim().is_empty() {
-        return Vec::new();
-    }
-    if text.len() <= length {
-        return vec![text.to_string()];
-    }
-    let mut pieces = Vec::new();
-    let mut last = 0;
-    while let Some(range) = protected(text, last) {
-        pieces.push((&text[last..range.start], false));
-        pieces.push((&text[range.clone()], true));
-        last = range.end;
-    }
-    pieces.push((&text[last..], false));
-    pieces.retain(|(piece, _)| !piece.is_empty());
-    // Marks of the ends of sentences, of clauses, and of words.
-    let cuts = [(".!?;。！？；…\n", 0), (",:，：、", length), (" ", length)];
-    for (marks, longer) in cuts {
-        pieces = pieces
-            .into_iter()
-            .flat_map(|(piece, whole)| match whole || piece.len() <= longer {
-                true => vec![(piece, whole)],
-                false => after_marks(piece, marks),
-            })
-            .collect();
-    }
-    let mut parts = vec![String::new()];
-    let mut join = |piece: &str| {
-        let part = parts.last_mut().expect("one at least");
-        match !part.is_empty() && part.len() + piece.len() > length {
-            true => parts.push(piece.to_string()),
-            false => part.push_str(piece),
-        }
-    };
-    for (mut piece, whole) in pieces {
-        while !whole && piece.len() > length {
-            let mut end = length.min(piece.len());
-            while !piece.is_char_boundary(end) {
-                end -= 1;
-            }
-            // A character that is longer than a part stays whole.
-            let end = match end {
-                0 => piece.chars().next().map_or(piece.len(), char::len_utf8),
-                end => end,
-            };
-            join(&piece[..end]);
-            piece = &piece[end..];
-        }
-        join(piece);
-    }
-    let parts = parts.iter().map(|part| part.trim().to_string());
-    parts.filter(|part| !part.is_empty()).collect()
-}
-
-/// `piece` cut after each of `marks`, but not after the point of a number.
-fn after_marks<'a>(piece: &'a str, marks: &str) -> Vec<(&'a str, bool)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut before = None;
-    let mut chars = piece.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        let digit = |c: Option<char>| c.is_some_and(char::is_numeric);
-        let decimal = c == '.' && digit(before) && digit(chars.peek().map(|&(_, c)| c));
-        if marks.contains(c) && !decimal {
-            let end = at + c.len_utf8();
-            out.push((&piece[start..end], false));
-            start = end;
-        }
-        before = Some(c);
-    }
-    if start < piece.len() {
-        out.push((&piece[start..], false));
-    }
-    out
-}
-
-/// The next part of `text` from `from` on that is never cut
-/// (`PROTECTED_SPAN`): a control token, a description in brackets, or a pair
-/// of tags such as `<whisper>` and `</whisper>` with what is between them.
-fn protected(text: &str, from: usize) -> Option<std::ops::Range<usize>> {
-    let starts = text[from..].char_indices();
-    let mut starts = starts.filter(|(_, c)| ['<', '['].contains(c));
-    starts.find_map(|(at, open)| {
-        let start = from + at;
-        let rest = &text[start + 1..];
-        let len = match open {
-            '[' => {
-                let end = rest.find(['[', ']'])?;
-                rest[end..].starts_with(']').then_some(end + 1)
-            }
-            _ if rest.starts_with('|') => {
-                let end = rest[1..].find(['|', '>'])?;
-                rest[1 + end..].starts_with("|>").then_some(end + 3)
-            }
-            _ if rest.starts_with(|c: char| c.is_ascii_alphabetic()) => {
-                let name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-                let end = rest.find(|c| !name(c))?;
-                let close = format!("</{}>", rest[..end].trim_end_matches('-'));
-                let opened = rest.find('>')? + 1;
-                rest[opened..]
-                    .find(&close)
-                    .map(|at| opened + at + close.len())
-            }
-            _ => None,
-        }?;
-        Some(start..start + 1 + len)
-    })
 }
 
 #[cfg(test)]
@@ -793,96 +615,9 @@ mod tests {
             "<|speaker:|>",
             "<|speaker 1|>",
         ] {
-            assert!(check_tags(&format!("Hi. {wrong} You.")).is_err(), "{wrong}");
+            let text = format!("Hi. {wrong} You.");
+            assert!(STYLE.check_tags(&text).is_err(), "{wrong}");
         }
-        assert!(check_tags("<|speaker:15|> Hi <|speaker:0|>").is_ok());
-    }
-
-    // The cases of Fish Audio's own tests (`tests/test_drama3_chunking.py`).
-
-    #[test]
-    fn short_texts_are_one_part() {
-        assert_eq!(cut("  Hello there.  ", 300), ["  Hello there.  "]);
-        assert!(cut(" \n ", 300).is_empty());
-        assert_eq!(parts("Hello."), ["Hello."]);
-        assert!(parts("  ").is_empty());
-    }
-
-    #[test]
-    fn long_texts_are_cut_at_the_ends_of_sentences() {
-        let sentences: Vec<String> = (0..40)
-            .map(|i| format!("Sentence number {i} is here."))
-            .collect();
-        let text = sentences.join(" ");
-        let pieces = cut(&text, 100);
-        assert!(pieces.len() > 1);
-        assert!(pieces.iter().all(|p| p.len() <= 100 && p.ends_with('.')));
-        assert_eq!(pieces.join(" "), text);
-
-        let text = "今天天气很好，我们去公园散步。".repeat(20);
-        let pieces = cut(&text, 100);
-        assert!(pieces.iter().all(|p| p.len() <= 100 && p.ends_with('。')));
-        assert_eq!(pieces.concat(), text);
-    }
-
-    #[test]
-    fn long_sentences_are_cut_at_commas_then_spaces_then_anywhere() {
-        let clauses = ["这是一个很长的分句"; 20].join("，");
-        let pieces = cut(&clauses, 60);
-        let (last, others) = pieces.split_last().unwrap();
-        assert!(others.iter().all(|p| p.ends_with('，')), "{last}");
-        assert_eq!(pieces.concat(), clauses);
-
-        let words = ["word"; 100].join(" ");
-        let pieces = cut(&words, 50);
-        assert!(pieces.iter().all(|p| p.len() <= 50));
-        assert_eq!(pieces.join(" "), words);
-
-        let unbroken = "字".repeat(100);
-        let pieces = cut(&unbroken, 50);
-        assert!(pieces.iter().all(|p| p.len() <= 50));
-        assert_eq!(pieces.concat(), unbroken);
-    }
-
-    #[test]
-    fn numbers_and_what_is_between_tags_stay_whole() {
-        let whisper = format!("<whisper>{}</whisper>", "secret words. ".repeat(10));
-        let pi = "Pi is 3.14159 roughly. ".repeat(10);
-        let pieces = cut(&format!("{pi}{whisper} [laughing] done."), 60);
-        assert!(pieces.contains(&whisper), "{pieces:?}");
-        assert!(!pieces.iter().any(|p| p.ends_with("3.")));
-        assert!(pieces.iter().any(|p| p.contains("[laughing]")));
-        // What opens and does not close protects nothing.
-        assert_eq!(protected("a <b c [d", 0), None);
-        assert_eq!(protected("a <b> c [d]", 0), Some(8..11));
-        assert_eq!(protected("<|im_end|> x", 0), Some(0..10));
-        assert_eq!(protected("<b-c x=1>y</b-c>z", 0), Some(0..16));
-    }
-
-    #[test]
-    fn a_part_starts_at_the_fourth_speaker() {
-        let text = "<|speaker:0|>A1<|speaker:1|>B1<|speaker:0|>A2<|speaker:2|>C1<|speaker:3|>D1";
-        assert_eq!(
-            parts(text),
-            [
-                "<|speaker:0|> A1\n<|speaker:1|> B1\n<|speaker:0|> A2\n<|speaker:2|> C1",
-                "<|speaker:3|> D1",
-            ]
-        );
-        assert_eq!(
-            parts("intro <|speaker:1|>Hi<|speaker:2|> Yo"),
-            ["<|speaker:0|> intro \n<|speaker:1|> Hi\n<|speaker:2|>  Yo"]
-        );
-    }
-
-    #[test]
-    fn long_lines_are_cut_and_keep_their_tag() {
-        let long = "This sentence is long enough. ".repeat(25);
-        let parts = parts(&format!("<|speaker:4|>{long}<|speaker:4|>Short."));
-        assert!(parts.len() > 2);
-        let lines = parts.iter().flat_map(|part| part.split('\n'));
-        assert!(lines.clone().all(|line| line.starts_with("<|speaker:4|> ")));
-        assert!(parts.last().unwrap().ends_with("Short."));
-        assert!(parts.iter().all(|part| part.len() <= PART_BYTES + 20));
+        assert!(STYLE.check_tags("<|speaker:15|> Hi <|speaker:0|>").is_ok());
     }
 }

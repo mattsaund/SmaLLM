@@ -44,6 +44,7 @@ mod soprano;
 mod speaker;
 mod text;
 mod tinyvoca;
+mod turns;
 mod voice;
 mod voxcpm2;
 mod yue2;

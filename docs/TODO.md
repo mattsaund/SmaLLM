@@ -132,6 +132,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
       `--voice-text`.
 - [ ] The same for Qwen3-TTS.
+- [x] Long texts of Fish S2 Pro in parts, with several speakers, as Drama 3's.
 - [ ] ZONOS3 and VoxCPM2 as fast as llama.cpp, which takes 10 percent less time on eight cores of an i7-14700K.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The

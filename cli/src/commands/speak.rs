@@ -166,7 +166,7 @@ const FAMILIES: [(&str, &str); 13] = [
     ),
     (
         "Fish S2 Pro",
-        "many languages, in a voice of its own or a cloned one",
+        "many languages, several speakers in a text, or a cloned voice",
     ),
     (
         "Drama 3",
@@ -257,7 +257,10 @@ impl Talker {
             .get("voice")
             .is_some_and(|name| Path::new(name).is_file());
         if said.is_some() && !recorded {
-            return Err("--voice-text goes with a recording, given to --voice".into());
+            return Err(match args.get("voice") {
+                Some(name) => format!("--voice-text goes with a recording, and {name} is no file"),
+                None => "--voice-text goes with a recording, given to --voice".to_string(),
+            });
         }
         if let Some(name) = args.get("voice") {
             match recorded {

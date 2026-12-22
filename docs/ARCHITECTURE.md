@@ -999,6 +999,12 @@ of the frame. The language model writes 4,096 codes and the end of its turn,
 out of a vocabulary of 252,288 tokens, so `Session::logits_among` scores
 those alone.
 
+Both of Fish Audio's models say a long text in parts, as turns of one
+conversation (`speech/turns.rs`). Fish S2 Pro goes on in the same session, and
+drops the parts between the first and the latest when the context is full.
+Drama 3 always reads those two again before the next, as its makers' servers
+do.
+
 VoxCPM2 and Chatterbox Turbo match flows: noise becomes latents, or a mel
 spectrogram, in a few steps of a small transformer. VoxCPM2 does that for
 each hidden state of its language model, 0.16 seconds at a time, and its

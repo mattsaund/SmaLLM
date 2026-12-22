@@ -163,7 +163,7 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | VoxCPM2 | Many | Cloned, or described in parentheses before the text |
 | ZONOS3 | 43 | Those of its file, or cloned |
 | Chatterbox Turbo | English | The one of its file, or cloned |
-| Fish S2 Pro | Many | Cloned, or one it makes up |
+| Fish S2 Pro | Many | Cloned, or as many as speak in the text |
 | Drama 3 | Many | Cloned, or up to 16 it makes up |
 | LFM3-Omni, Soprano | English | Their own |
 | YuE2, MiniMax Music 3 | Songs in many | What they make of the style |
@@ -175,10 +175,10 @@ better when `--voice-text` gives the words of the recording. Clone your own
 voice, or that of someone who agreed to it. Kokoro, tiny-voca and ZONOS3 write
 numbers, money, times and dates out as words. Give the others words.
 
-Drama 3 has several people speak in one text: `"<|speaker:0|> Did you hear?
-<|speaker:1|> [laughs] No."` It and Fish S2 Pro take directions in brackets.
-A long text is spoken in parts of about 300 bytes, each with the last one and
-the first in mind, so that it can be as long as it needs to be.
+Drama 3 and Fish S2 Pro have several people speak in one text, and take
+directions in brackets: `"<|speaker:0|> Did you hear? <|speaker:1|> [laughs]
+No."` They speak a long text in parts of about 300 bytes, each with earlier
+ones in mind, so that it can be as long as it needs to be.
 
 YuE2 and MiniMax Music 3 write songs of up to six minutes, in stereo. Their text
 has the style and the words under headings of their own:

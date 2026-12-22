@@ -3,6 +3,13 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## Unreleased
+
+- **Fish S2 Pro says texts of any length**, in parts that each follow the
+  earlier ones, with several speakers in a text: `<|speaker:0|>`,
+  `<|speaker:1|>` and so on before what each says. It used to stop after 48
+  seconds. Between two parts, Drama 3's codec now goes on where it was.
+
 ## 0.8.3 - 2026-12-22
 
 - **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in

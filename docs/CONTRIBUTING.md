@@ -358,8 +358,9 @@ SmaLLM/
 │   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames
 │   │   ├── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
 │   │   ├── zonos3.rs        ZONOS3's loop: a voice, the text, and frames of ten codes
+│   │   ├── turns.rs         the parts that Fish Audio's models say a text in, by its speakers
 │   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
-│   │   ├── drama3.rs        Drama 3's: long texts in parts, speakers, main codes, frames
+│   │   ├── drama3.rs        Drama 3's: main codes, and the codebook tower's frames
 │   │   ├── yue2.rs          YuE2's: a score, the codes of a song, and its sound in one go
 │   │   ├── music3.rs        MiniMax Music 3's: a song's frames, and its sound window by window
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
