@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use super::Projector;
+use super::convolve::{Conv, Walk, rows_of_bands};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use crate::audio::mel::LogMel;
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media};
@@ -29,17 +29,10 @@ pub(crate) const WINDOW: usize = 800;
 /// Rows a whole chunk makes: 100 frames halved three times.
 const PER_CHUNK: usize = 13;
 
-/// One convolution: its kernels as rows of a matrix, `channels` inputs of 3
-/// by 3 each, a column after another within a line, and its bias.
-struct Convolution {
-    kernels: Linear,
-    channels: usize,
-}
-
 /// Qwen3-ASR's encoder.
 pub(crate) struct Qwen3Audio {
     bands: usize,
-    convolutions: [Convolution; 3],
+    convolutions: [Conv; 3],
     /// What makes each row of the convolutions the encoder's width.
     project: Linear,
     /// The learned positions of a chunk's rows.
@@ -69,26 +62,18 @@ impl Qwen3Audio {
         let file = projector.gguf();
         let bands = file.get_usize("clip.audio.num_mel_bins").unwrap_or(128);
         let width = settings.width;
-        let convolution = |index: usize, inputs: usize| -> Result<Convolution> {
+        let convolution = |index: usize, inputs: usize| -> Result<Conv> {
             let name = format!("a.conv2d.{index}");
-            let tensor = file
-                .tensor(&format!("{name}.weight"))
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}.weight")))?;
-            let outputs = tensor.dims.get(3).copied().unwrap_or(0);
-            let mut kernels = vit::matrix_of(projector, &format!("{name}.weight"), outputs)?;
-            if kernels.matrix.cols != inputs * 9 {
-                return Err(Error::format(format!("{name} is not a 3 by 3 convolution")));
+            let conv = Conv::bind(projector, &name, 3)?;
+            match conv.inputs == inputs {
+                true => Ok(conv),
+                false => Err(Error::format(format!("{name} is not a 3 by 3 convolution"))),
             }
-            kernels.bias = Some(projector.vector(&format!("{name}.bias"), outputs)?);
-            Ok(Convolution {
-                kernels,
-                channels: outputs,
-            })
         };
         let first = convolution(1, 1)?;
-        let second = convolution(2, first.channels)?;
-        let third = convolution(3, second.channels)?;
-        let features = third.channels * bands.div_ceil(2).div_ceil(2).div_ceil(2);
+        let second = convolution(2, first.kernels.rows)?;
+        let third = convolution(3, second.kernels.rows)?;
+        let features = third.kernels.rows * bands.div_ceil(2).div_ceil(2).div_ceil(2);
         let project = projector.linear("a.conv_out", width, features)?;
         let table = file
             .tensor("a.position_embd.weight")
@@ -175,58 +160,21 @@ impl Qwen3Audio {
                 }
             }
         }
-        for convolution in &self.convolutions {
-            let (out_h, out_w) = ((height + 2 - 3) / 2 + 1, (width + 2 - 3) / 2 + 1);
-            let cols = channels * 9;
-            let mut patches = vec![0.0f32; chunks * out_h * out_w * cols];
-            for chunk in 0..chunks {
-                for oh in 0..out_h {
-                    for ow in 0..out_w {
-                        let row = ((chunk * out_h + oh) * out_w + ow) * cols;
-                        for c in 0..channels {
-                            for kh in 0..3 {
-                                let h = (2 * oh + kh).wrapping_sub(1);
-                                if h >= height {
-                                    continue;
-                                }
-                                for kw in 0..3 {
-                                    let w = (2 * ow + kw).wrapping_sub(1);
-                                    if w >= width {
-                                        continue;
-                                    }
-                                    let value =
-                                        x[((chunk * height + h) * width + w) * channels + c];
-                                    patches[row + c * 9 + kh * 3 + kw] = value;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let outputs = convolution.channels;
-            let mut y = vec![0.0f32; chunks * out_h * out_w * outputs];
-            vit::multiply(
-                projector,
-                &patches,
-                cols,
-                &mut [(&convolution.kernels, &mut y)],
-            );
-            y.iter_mut().for_each(|value| *value = gelu_exact(*value));
-            (x, height, width, channels) = (y, out_h, out_w, outputs);
+        for conv in &self.convolutions {
+            let sides = (width, height);
+            let walk = Walk::padded(sides, conv.size, 2, 1);
+            x = conv.apply(projector, &x, chunks, sides, walk);
+            (width, height) = walk.out;
+            vit::activate(projector, Activation::GeluErf, &mut x);
+            channels = conv.kernels.rows;
         }
         // Each row of a chunk: its bands, channel after channel.
         let features = height * channels;
-        let mut rows = vec![0.0f32; chunks * width * features];
-        for chunk in 0..chunks {
-            for w in 0..width {
-                let row = &mut rows[(chunk * width + w) * features..][..features];
-                for c in 0..channels {
-                    for h in 0..height {
-                        row[c * height + h] = x[((chunk * height + h) * width + w) * channels + c];
-                    }
-                }
-            }
-        }
+        let steps = (chunks * width, height);
+        let rows = rows_of_bands(projector, &x, steps, channels, |step, band| {
+            let (chunk, column) = (step / width, step % width);
+            (chunk * height + band) * width + column
+        });
         let d = self.vit.width;
         let mut h = vec![0.0f32; chunks * width * d];
         vit::multiply(projector, &rows, features, &mut [(&self.project, &mut h)]);
@@ -241,9 +189,7 @@ impl Qwen3Audio {
         let n = h.len() / d;
         let mut hidden = vec![0.0f32; n * self.up.rows];
         vit::multiply(projector, &h, d, &mut [(&self.up, &mut hidden)]);
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden);
         let mut out = vec![0.0f32; n * self.down.rows];
         let hidden_width = self.up.rows;
         vit::multiply(

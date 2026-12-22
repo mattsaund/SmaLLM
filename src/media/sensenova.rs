@@ -22,9 +22,10 @@
 
 use std::sync::Arc;
 
+use super::convolve::Conv;
 use super::resize::{self, Filter};
-use super::vision::{Common, Conv, PatchEmbedding, convolve, media_id};
-use super::whisper::gelu_exact;
+use super::vision::{Common, PatchEmbedding, convolve, media_id};
+use super::vit;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -104,7 +105,7 @@ impl SenseNova {
         drop(resized);
         let mut x = self.patches.apply(projector, &planes, width, height);
         drop(planes);
-        x.iter_mut().for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut x);
         let (across, down) = (width / p, height / p);
         let half = self.width / 2;
         let freqs: Vec<f64> = (0..half / 2)

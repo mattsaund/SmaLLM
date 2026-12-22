@@ -31,8 +31,10 @@ pub static KERNELS: Kernels = Kernels {
     to_half,
     silu_mul,
     gelu_mul,
+    gelu_exact,
     softmax,
     gemm,
+    to_panel,
     quantize,
     mul_f32,
     mul_f16,
@@ -40,6 +42,7 @@ pub static KERNELS: Kernels = Kernels {
     lone_rows: 1,
     widen_f16,
     widen_bf16,
+    widen_q8,
     row_quant,
     row_quant4: |_| None,
     // The portable tile kernel is the definition, not a fast path.
@@ -73,8 +76,10 @@ pub static EXACT: Kernels = Kernels {
     to_half,
     silu_mul,
     gelu_mul,
+    gelu_exact,
     softmax,
     gemm,
+    to_panel,
     quantize,
     mul_f32,
     mul_f16,
@@ -82,6 +87,7 @@ pub static EXACT: Kernels = Kernels {
     lone_rows: 1,
     widen_f16,
     widen_bf16,
+    widen_q8,
     row_quant: exact::row_quant,
     row_quant4: |_| None,
     tile_rows: 0,
@@ -666,6 +672,41 @@ pub(super) unsafe fn gelu_mul_impl(gate: *mut f32, up: *const f32, n: usize) {
     }
 }
 
+/// The approximation of the error function by Abramowitz and Stegun (7.1.26),
+/// good to 1.5e-7: `1 - p(t) t exp(-z^2)` for a positive `z`, with
+/// `t = 1 / (1 + 0.3275911 z)`. The slope here is for `x = sqrt(2) z`, and the
+/// factors of `p` begin with that of the highest power.
+pub(super) const ERF_SLOPE: f32 = 0.231_641_89;
+pub(super) const ERF: [f32; 5] = [
+    1.061_405_4,
+    -1.453_152_1,
+    1.421_413_8,
+    -0.284_496_73,
+    0.254_829_6,
+];
+
+/// See [`Kernels::gelu_exact`]: `x / 2 * (1 + erf(x / sqrt(2)))`.
+///
+/// What the approximation takes off one for a positive `x` is all there is
+/// for a negative one. So both are `max(x, 0)` less half of `|x|` times that,
+/// and small results keep their digits.
+#[inline(always)]
+pub(super) unsafe fn gelu_exact_impl(x: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees the pointer is valid for `n` reads and
+    // writes.
+    let x = unsafe { slice::from_raw_parts_mut(x, n) };
+    for value in x.iter_mut() {
+        let size = value.abs();
+        let t = 1.0 / (1.0 + ERF_SLOPE * size);
+        let mut p = ERF[0];
+        for factor in &ERF[1..] {
+            p = p * t + factor;
+        }
+        let rest = 0.5 * size * (p * t) * exp_approx(-0.5 * size * size);
+        *value = value.max(0.0) - rest;
+    }
+}
+
 /// See [`Kernels::softmax`].
 #[inline(always)]
 pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
@@ -927,6 +968,11 @@ pub(super) unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
     unsafe { gelu_mul_impl(gate, up, n) }
 }
 
+pub(super) unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { gelu_exact_impl(x, n) }
+}
+
 pub(super) unsafe fn softmax(x: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { softmax_impl(x, n) }
@@ -962,6 +1008,17 @@ pub(super) unsafe fn gemm(
             // SAFETY: the caller guarantees `cols` floats in each of the
             // `rows` rows of `c`.
             unsafe { *c.add(i * c_stride + j) += sum };
+        }
+    }
+}
+
+/// See [`Kernels::to_panel`].
+pub(super) unsafe fn to_panel(rows: *const f32, stride: usize, depth: usize, panel: *mut f32) {
+    for k in 0..depth {
+        for lane in 0..GEMM_COLS {
+            // SAFETY: the caller guarantees `GEMM_COLS` rows of `depth`
+            // floats, `stride` apart, and a panel of `depth` steps.
+            unsafe { *panel.add(k * GEMM_COLS + lane) = *rows.add(lane * stride + k) };
         }
     }
 }
@@ -1117,6 +1174,33 @@ pub(super) unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
 pub(super) unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { widen(row, out, n, bf16_to_f32) }
+}
+
+/// See [`Widen`](super::Widen): blocks of a scale, a half float, and 32
+/// signed bytes (`Q8_0`).
+#[inline(always)]
+pub(super) unsafe fn widen_q8_impl(row: *const u8, out: *mut f32, n: usize) {
+    const LEN: usize = 32;
+    for index in 0..n / LEN {
+        // SAFETY: the caller guarantees whole blocks of `n` elements behind
+        // `row` and room for `n` floats at `out`.
+        let (block, out) = unsafe {
+            (
+                slice::from_raw_parts(row.add(index * (LEN + 2)), LEN + 2),
+                slice::from_raw_parts_mut(out.add(index * LEN), LEN),
+            )
+        };
+        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (value, &q) in out.iter_mut().zip(&block[2..]) {
+            *value = scale * f32::from(q as i8);
+        }
+    }
+}
+
+/// See [`Widen`](super::Widen).
+pub(super) unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { widen_q8_impl(row, out, n) }
 }
 
 /// Dot product of a quantized row and quantized activations, for any format.

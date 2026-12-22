@@ -21,7 +21,6 @@ use super::vision::{
     Common, PatchEmbedding, bilinear_positions, media_id, merge_patches, read_row,
 };
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -177,9 +176,7 @@ impl Inkling {
         let count = merged.len() / cols;
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut hidden)]);
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden);
         let mut rows = vec![0.0f32; count * self.down.rows];
         let hidden_width = self.up.rows;
         vit::multiply(

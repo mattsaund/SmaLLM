@@ -25,7 +25,7 @@
 //! where Soprano keeps floats.
 
 use super::super::vit::{self, layer_norm_rows};
-use super::super::{Projector, SharedOut, gelu_exact};
+use super::super::{Projector, SharedOut};
 use crate::audio::fft::Complex;
 use crate::audio::istft::{Istft, Padding};
 use crate::error::{Error, Result};
@@ -381,9 +381,7 @@ fn gelu(projector: &Projector, x: &mut [f32]) {
     projector.pool().ranges(len, 16 * 1024, &|range| {
         // SAFETY: the ranges are disjoint and lie inside `x`.
         let values = unsafe { shared.slice(range.start, range.len()) };
-        values
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        projector.kernels().gelu_exact(values);
     });
 }
 

@@ -42,7 +42,7 @@ use crate::threads::{ThreadPool, default_batch_threads};
 use super::config::{Activation, Config, Gating, LayerSpec, MAX_RUNS, Rope, Routing};
 use super::distance::{Distances, slopes};
 use super::embed::Pooling;
-use super::forward::{gelu_exact, read_row};
+use super::forward::read_row;
 use super::matmul::{ActScratch, Engine, Target};
 use super::session::Input;
 use super::weights::{
@@ -743,12 +743,15 @@ impl Head {
         }
         if let Some(classifier) = &self.classifier {
             pooled = apply(classifier, &pooled);
-            for value in &mut pooled {
-                *value = match self.classifier_activation {
-                    ClassifierActivation::Tanh => value.tanh(),
-                    ClassifierActivation::Gelu => gelu_exact(*value),
-                    ClassifierActivation::Silu => *value / (1.0 + (-*value).exp()),
-                };
+            let each = |pooled: &mut [f32], activation: fn(f32) -> f32| {
+                pooled
+                    .iter_mut()
+                    .for_each(|value| *value = activation(*value));
+            };
+            match self.classifier_activation {
+                ClassifierActivation::Tanh => each(&mut pooled, f32::tanh),
+                ClassifierActivation::Gelu => kernels::best().gelu_exact(&mut pooled),
+                ClassifierActivation::Silu => each(&mut pooled, |x| x / (1.0 + (-x).exp())),
             }
         }
         match &self.classifier_out {

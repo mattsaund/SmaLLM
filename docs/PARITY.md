@@ -34,6 +34,7 @@ llama.cpp with `OMP_WAIT_POLICY=active`, `OMP_PROC_BIND=true` and
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.55 times as fast on average, 1.53 times tuned | SmaLLM is 1.60 times as fast |
 | Generation speed | Ahead of llama.cpp on 28, of llama.cpp tuned on 21, of Ollama on 21 and level on 1 | SmaLLM is 1.18 times as fast on average, 1.04 times tuned | SmaLLM is 1.05 times as fast |
 | Four clients at once, Llama 3.2 1B | 174 tokens per second together | 169, 169 tuned | 155 |
+| Reading a photo or a sound, 16 encoders | [Ahead on all 16](BENCHMARKS.md#speed) (after 0.8.3) | SmaLLM is 1.46 times as fast on average | Not measured |
 
 Tokens per second, the fastest in bold:
 
@@ -347,12 +348,13 @@ of the best llama.cpp build on 14 of 16 measurements of plain models, on 8 of
 and of Ollama on all 12 it was measured on.
 Generation is ahead of llama.cpp's release on 28 of 29 models and formats on
 x86, on all 14 on the A733 and on all 4 on the Raspberry Pi 5, and with four
-clients. On NVIDIA's cards it is ahead of the best llama.cpp build on all 12
-measurements of plain models, by 3 to 29 percent, and of Ollama on all 8, and
-on 8 of 11 mixtures of experts and hybrids, by up to 38 percent. Where a card
-is behind a slow bus, as these are, only the most likely tokens' logits cross
-it. On the M4 it is ahead on Llama 3.2 1B, SmolLM2 and all six hybrids and
-mixtures.
+clients. Encoders of images and sounds are ahead on all 16 measured on x86,
+1.46 times as fast on average. On NVIDIA's cards it is ahead of the best
+llama.cpp build on all 12 measurements of plain models, by 3 to 29 percent, and
+of Ollama on all 8, and on 8 of 11 mixtures of experts and hybrids, by up to 38
+percent. Where a card is behind a slow bus, as these are, only the most likely
+tokens' logits cross it. On the M4 it is ahead on Llama 3.2 1B, SmolLM2 and all
+six hybrids and mixtures.
 
 **At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
 1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on

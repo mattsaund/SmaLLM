@@ -31,7 +31,6 @@
 
 use super::super::vision::read_row;
 use super::super::vit;
-use super::super::whisper::gelu_exact;
 use super::super::{Projector, SharedOut};
 use super::windowed::{Shape, Transformer, WindowState};
 use crate::error::{Error, Result};
@@ -883,7 +882,7 @@ impl ConvNext {
         projector.pool().ranges(len, 4096, &|range| {
             // SAFETY: the ranges are disjoint and inside `wide`.
             let values = unsafe { at.slice(range.start, range.len()) };
-            values.iter_mut().for_each(|v| *v = gelu_exact(*v));
+            projector.kernels().gelu_exact(values);
         });
         let mut narrow = multiply(projector, &wide, &self.pw2);
         drop(wide);

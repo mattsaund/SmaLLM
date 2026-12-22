@@ -32,12 +32,11 @@
 //! attention to the 128 rows either side past 8,192 rows. An RMS norm and a
 //! network of squared ReLU make its language model's rows.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use super::vision::read_row;
-use super::whisper::gelu_exact;
-use super::{Kind, Projector, SharedOut, vit};
+use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
+use super::vit::{self, Activation};
+use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, Scale, hann, mel_filters};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media, Norm};
@@ -77,6 +76,30 @@ enum BatchNorm {
     },
 }
 
+impl BatchNorm {
+    /// The norm of a row, a value for each channel.
+    fn apply(&self, row: &mut [f32]) {
+        match self {
+            BatchNorm::Folded { scale, shift } => {
+                for ((value, scale), shift) in row.iter_mut().zip(scale).zip(shift) {
+                    *value = *value * scale + shift;
+                }
+            }
+            BatchNorm::Running {
+                mean,
+                deviation,
+                gain,
+                bias,
+            } => {
+                let learned = mean.iter().zip(deviation).zip(gain.iter().zip(bias));
+                for (value, ((mean, deviation), (gain, bias))) in row.iter_mut().zip(learned) {
+                    *value = (*value - mean) / deviation * gain + bias;
+                }
+            }
+        }
+    }
+}
+
 /// The network after the encoder.
 enum Adapter {
     /// A layer norm, a map, GELU and a map (LFM2-Audio).
@@ -91,13 +114,6 @@ enum Adapter {
         up: Linear,
         down: Linear,
     },
-}
-
-/// A depthwise convolution of 3 by 3 with a bias: nine weights a channel,
-/// a line of the kernel after another.
-struct Depthwise {
-    weights: Vec<f32>,
-    bias: Vec<f32>,
 }
 
 /// Half a feed-forward network.
@@ -122,10 +138,7 @@ struct Block {
     position: Linear,
     conv_norm: Norm,
     pw1: Linear,
-    /// The depthwise kernel: `taps` weights a channel, and its bias.
-    depthwise: Vec<f32>,
-    depthwise_bias: Option<Vec<f32>>,
-    taps: usize,
+    depthwise: Depthwise,
     batch_norm: BatchNorm,
     pw2: Linear,
     second: Half,
@@ -186,11 +199,7 @@ pub(crate) fn nemo_logs(mel: &MagnitudeMel, samples: &[f32]) -> (Vec<f32>, usize
 pub(crate) struct Conformer {
     mel: MagnitudeMel,
     bands: usize,
-    /// The first convolution, over one channel, with its bias.
-    first: Linear,
-    channels: usize,
-    /// The two pairs of depthwise and pointwise convolutions.
-    pairs: [(Depthwise, Linear); 2],
+    subsampling: Subsampling,
     input: Linear,
     blocks: Vec<Block>,
     width: usize,
@@ -244,51 +253,13 @@ impl Conformer {
             }
             Ok(linear)
         };
-        let optional = |name: &str| -> Result<Option<Vec<f32>>> {
-            match file.tensor(name) {
-                Some(_) => Ok(Some(projector.vector(name, width)?)),
-                None => Ok(None),
-            }
-        };
         let rows = |name: &str| -> Result<usize> {
             file.tensor(name)
                 .map(|tensor| tensor.rows())
                 .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
         };
-        let channels = file
-            .tensor("a.conv1d.0.weight")
-            .and_then(|tensor| tensor.dims.get(3).copied())
-            .ok_or_else(|| Error::format("missing tensor: a.conv1d.0.weight"))?;
-        let mut first = vit::matrix_of(projector, "a.conv1d.0.weight", channels)?;
-        if first.matrix.cols != 9 {
-            return Err(Error::format("the first convolution is not 3 by 3"));
-        }
-        first.bias = Some(projector.vector("a.conv1d.0.bias", channels)?);
-        let depthwise = |index: usize| -> Result<Depthwise> {
-            let name = format!("a.conv1d.{index}.weight");
-            let matrix = vit::matrix_of(projector, &name, channels)?.matrix;
-            if matrix.cols != 9 {
-                return Err(Error::format(format!("{name} is not 3 by 3")));
-            }
-            let mut weights = vec![0.0f32; channels * 9];
-            for (channel, row) in weights.chunks_mut(9).enumerate() {
-                read_row(file.mapping(), &matrix, channel, row);
-            }
-            Ok(Depthwise {
-                weights,
-                bias: projector.vector(&format!("a.conv1d.{index}.bias"), channels)?,
-            })
-        };
-        let pointwise = |index: usize| -> Result<Linear> {
-            let name = format!("a.conv1d.{index}.weight");
-            let mut map = vit::matrix_of(projector, &name, channels)?;
-            map.bias = Some(projector.vector(&format!("a.conv1d.{index}.bias"), channels)?);
-            Ok(map)
-        };
-        let pairs = [
-            (depthwise(2)?, pointwise(3)?),
-            (depthwise(5)?, pointwise(6)?),
-        ];
+        let subsampling = Subsampling::bind(projector)?;
+        let channels = subsampling.channels();
         let freq = bands.div_ceil(2).div_ceil(2).div_ceil(2);
         let input = projector.linear("a.pre_encode.out", width, freq * channels)?;
         let mut blocks = Vec::with_capacity(settings.layers);
@@ -303,16 +274,10 @@ impl Conformer {
                     down: map(&name(&format!("ffn_down{suffix}")), width, n_ff)?,
                 })
             };
-            let dw_name = name("conv_dw.weight");
             let taps = file
-                .tensor(&dw_name)
+                .tensor(&name("conv_dw.weight"))
                 .and_then(|tensor| tensor.dims.first().copied())
-                .ok_or_else(|| Error::format(format!("missing tensor: {dw_name}")))?;
-            let matrix = vit::matrix_of(projector, &dw_name, width)?.matrix;
-            let mut kernel = vec![0.0f32; width * taps];
-            for (channel, row) in kernel.chunks_mut(taps).enumerate() {
-                read_row(file.mapping(), &matrix, channel, row);
-            }
+                .ok_or_else(|| Error::format(format!("block {index} has no convolution")))?;
             let batch_norm = match flavor {
                 Flavor::Lfm2 => BatchNorm::Folded {
                     scale: projector.vector(&name("conv_norm.weight"), width)?,
@@ -345,9 +310,7 @@ impl Conformer {
                 position: projector.linear(&name("linear_pos"), width, positions)?,
                 conv_norm: projector.norm(&name("norm_conv"), width)?,
                 pw1: map(&name("conv_pw1"), 2 * width, width)?,
-                depthwise: kernel,
-                depthwise_bias: optional(&name("conv_dw.bias"))?,
-                taps,
+                depthwise: Depthwise::bind(projector, &name("conv_dw"), width, (taps, 1))?,
                 batch_norm,
                 pw2: map(&name("conv_pw2"), width, width)?,
                 second: half("_1")?,
@@ -393,9 +356,7 @@ impl Conformer {
             residual,
             mel: MagnitudeMel::of_power(FFT, &window, HOP, filters, 5.960_464_5e-8),
             bands,
-            first,
-            channels,
-            pairs,
+            subsampling,
             input,
             blocks,
             width,
@@ -467,84 +428,28 @@ impl Conformer {
 
     /// The rows of a spectrogram of `frames` frames, band after band.
     fn rows(&self, projector: &Projector, mel: &[f32], frames: usize) -> Vec<f32> {
-        let c = self.channels;
-        // Frames as lines of bands, one channel, into the first convolution.
-        let (time, freq) = (frames, self.bands);
-        let (out_time, out_freq) = ((time - 1) / 2 + 1, (freq - 1) / 2 + 1);
-        let mut patches = vec![0.0f32; out_time * out_freq * 9];
-        for ot in 0..out_time {
-            for of in 0..out_freq {
-                let row = &mut patches[(ot * out_freq + of) * 9..][..9];
-                for kt in 0..3 {
-                    let t = (2 * ot + kt).wrapping_sub(1);
-                    if t >= time {
-                        continue;
-                    }
-                    for kf in 0..3 {
-                        let f = (2 * of + kf).wrapping_sub(1);
-                        if f < freq {
-                            row[kt * 3 + kf] = mel[f * frames + t];
-                        }
-                    }
-                }
-            }
+        // Frames as lines of bands.
+        let mut x = vec![0.0f32; frames * self.bands];
+        for (band, logs) in mel.chunks(frames).enumerate() {
+            let places = x[band..].iter_mut().step_by(self.bands);
+            places.zip(logs).for_each(|(to, &value)| *to = value);
         }
-        let mut x = vec![0.0f32; out_time * out_freq * c];
-        vit::multiply(projector, &patches, 9, &mut [(&self.first, &mut x)]);
-        x.iter_mut().for_each(|value| *value = value.max(0.0));
-        let (mut time, mut freq) = (out_time, out_freq);
-        for (dw, pw) in &self.pairs {
-            let (t2, f2) = ((time - 1) / 2 + 1, (freq - 1) / 2 + 1);
-            let mut y = vec![0.0f32; t2 * f2 * c];
-            for ot in 0..t2 {
-                for of in 0..f2 {
-                    let out = &mut y[(ot * f2 + of) * c..][..c];
-                    out.copy_from_slice(&dw.bias);
-                    for kt in 0..3 {
-                        let t = (2 * ot + kt).wrapping_sub(1);
-                        if t >= time {
-                            continue;
-                        }
-                        for kf in 0..3 {
-                            let f = (2 * of + kf).wrapping_sub(1);
-                            if f >= freq {
-                                continue;
-                            }
-                            let input = &x[(t * freq + f) * c..][..c];
-                            let tap = kt * 3 + kf;
-                            for (channel, (out, value)) in out.iter_mut().zip(input).enumerate() {
-                                *out += dw.weights[channel * 9 + tap] * value;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut z = vec![0.0f32; t2 * f2 * c];
-            vit::multiply(projector, &y, c, &mut [(pw, &mut z)]);
-            z.iter_mut().for_each(|value| *value = value.max(0.0));
-            (x, time, freq) = (z, t2, f2);
-        }
-        // Each row: the bands of a channel, channel after channel.
-        let features = freq * c;
-        let mut flat = vec![0.0f32; time * features];
-        for t in 0..time {
-            for f in 0..freq {
-                for channel in 0..c {
-                    flat[t * features + channel * freq + f] = x[(t * freq + f) * c + channel];
-                }
-            }
-        }
+        let sides = (self.bands, frames);
+        let (x, (freq, n)) = self
+            .subsampling
+            .apply(projector, &x, sides, Activation::Relu);
+        let c = self.subsampling.channels();
+        let flat = rows_of_bands(projector, &x, (n, freq), c, |t, band| t * freq + band);
         let d = self.width;
-        let n = time;
         let mut h = vec![0.0f32; n * d];
-        vit::multiply(projector, &flat, features, &mut [(&self.input, &mut h)]);
+        vit::multiply(projector, &flat, freq * c, &mut [(&self.input, &mut h)]);
         // Parakeet attends to a window of rows either side of each past
         // 8,192 rows, and to every row before.
         let reach = match self.flavor == Flavor::Parakeet && n > LOCAL_FROM {
             true => LOCAL_REACH,
             false => n - 1,
         };
-        let sines = sines(self.flavor, reach, self.width);
+        let sines = sines(projector, self.flavor, reach, self.width);
         for block in &self.blocks {
             self.half(projector, &block.first, &mut h);
             self.attend(projector, block, &sines, reach, &mut h, n);
@@ -561,9 +466,7 @@ impl Conformer {
             }
             Adapter::ReluSquared { gains, up, down } => {
                 let mut normed = h;
-                for row in normed.chunks_mut(d) {
-                    vit::rms_norm(row, gains, 1e-6);
-                }
+                vit::rms_norm_rows(projector, &mut normed, d, Some(gains), 1e-6);
                 (normed, up, down)
             }
         };
@@ -571,7 +474,7 @@ impl Conformer {
         let mut up = vec![0.0f32; n * hidden];
         vit::multiply(projector, &normed, d, &mut [(up_map, &mut up)]);
         match self.adapter {
-            Adapter::Gelu { .. } => up.iter_mut().for_each(|value| *value = gelu_exact(*value)),
+            Adapter::Gelu { .. } => vit::activate(projector, Activation::GeluErf, &mut up),
             Adapter::ReluSquared { .. } => up.iter_mut().for_each(|value| {
                 let relu = value.max(0.0);
                 *value = relu * relu;
@@ -586,7 +489,7 @@ impl Conformer {
             let inner = up_map.rows;
             let mut h = vec![0.0f32; n * inner];
             vit::multiply(projector, &normed, width, &mut [(up_map, &mut h)]);
-            h.iter_mut().for_each(|value| *value = gelu_exact(*value));
+            vit::activate(projector, Activation::GeluErf, &mut h);
             let mut added = vec![0.0f32; n * width];
             vit::multiply(projector, &h, inner, &mut [(down_map, &mut added)]);
             vit::add(&mut out, &added);
@@ -603,11 +506,10 @@ impl Conformer {
         let n_ff = net.up.rows;
         let mut up = vec![0.0f32; n * n_ff];
         vit::multiply(projector, &normed, d, &mut [(&net.up, &mut up)]);
-        up.iter_mut()
-            .for_each(|value| *value = *value / (1.0 + (-*value).exp()));
+        vit::activate(projector, Activation::Silu, &mut up);
         let mut down = vec![0.0f32; n * d];
         vit::multiply(projector, &up, n_ff, &mut [(&net.down, &mut down)]);
-        x.iter_mut().zip(&down).for_each(|(x, y)| *x += 0.5 * y);
+        vit::add_scaled(projector, x, &down, 0.5);
     }
 
     /// Attention of every row to every row, with relative positions.
@@ -646,52 +548,47 @@ impl Conformer {
             positions,
             &mut [(&block.position, &mut p)],
         );
+        // The keys of the distances of each head together, for a query to
+        // meet those of the rows it sees in a line.
+        let mut far = vec![0.0f32; distances * d];
+        vit::in_pieces(projector, &mut far, distances * head_dim, &|head, far| {
+            for (key, row) in far.chunks_exact_mut(head_dim).zip(p.chunks_exact(d)) {
+                key.copy_from_slice(&row[head * head_dim..][..head_dim]);
+            }
+        });
+        // The queries with their bias against the distances, and against the
+        // keys.
+        let mut with_v = q.clone();
+        for (rows, bias) in [(&mut q, &block.bias_u), (&mut with_v, &block.bias_v)] {
+            vit::in_pieces(projector, rows, d, &|_, row| vit::add(row, bias));
+        }
         let scale = 1.0 / (head_dim as f32).sqrt();
+        let kernels = projector.kernels();
+        let near = |head: usize, query: usize, key: usize, scores: &mut [f32]| {
+            let first = head * distances + reach + key - query;
+            let seen = scores.len();
+            let keys = &far[first * head_dim..(first + seen) * head_dim];
+            let query = &with_v[query * d + head * head_dim..][..head_dim];
+            let mut more = vec![0.0f32; seen];
+            kernels.dot_rows(query, keys, head_dim, &mut more, seen);
+            let sums = scores.iter_mut().zip(&more);
+            sums.for_each(|(score, more)| *score += scale * more);
+        };
         let mut attended = vec![0.0f32; n * d];
-        let out = SharedOut(attended.as_mut_ptr());
-        projector
-            .pool()
-            .ranges(n * heads, 8, &|range: Range<usize>| {
-                let mut scores = vec![0.0f32; n];
-                let (mut with_u, mut with_v) = (vec![0.0f32; head_dim], vec![0.0f32; head_dim]);
-                for item in range {
-                    let (query, head) = (item / heads, item % heads);
-                    let at = head * head_dim;
-                    let qh = &q[query * d + at..][..head_dim];
-                    for i in 0..head_dim {
-                        with_u[i] = qh[i] + block.bias_u[at + i];
-                        with_v[i] = qh[i] + block.bias_v[at + i];
-                    }
-                    let keys = query.saturating_sub(reach)..(query + reach + 1).min(n);
-                    let scores = &mut scores[..keys.len()];
-                    let mut top = f32::NEG_INFINITY;
-                    for (score, key) in scores.iter_mut().zip(keys.clone()) {
-                        let kh = &k[key * d + at..][..head_dim];
-                        let ph = &p[(reach + key - query) * d + at..][..head_dim];
-                        let ac: f32 = with_u.iter().zip(kh).map(|(a, b)| a * b).sum();
-                        let bd: f32 = with_v.iter().zip(ph).map(|(a, b)| a * b).sum();
-                        *score = (ac + bd) * scale;
-                        top = top.max(*score);
-                    }
-                    let mut sum = 0.0f32;
-                    for score in scores.iter_mut() {
-                        *score = (*score - top).exp();
-                        sum += *score;
-                    }
-                    // SAFETY: each query's head is written by one thread.
-                    let row = unsafe { out.slice(query * d + at, head_dim) };
-                    for (&score, key) in scores.iter().zip(keys) {
-                        let weight = score / sum;
-                        let vh = &v[key * d + at..][..head_dim];
-                        row.iter_mut()
-                            .zip(vh)
-                            .for_each(|(out, v)| *out += weight * v);
-                    }
-                }
-            });
+        vit::attend_band(
+            projector,
+            &q,
+            &k,
+            &v,
+            (heads, n),
+            (reach, reach),
+            scale,
+            Some(&near),
+            &mut attended,
+        );
         let mut o = vec![0.0f32; n * d];
         vit::multiply(projector, &attended, d, &mut [(&block.out, &mut o)]);
-        vit::add(x, &o);
+        vit::add_all(projector, x, &o);
     }
 
     /// The convolution module.
@@ -701,43 +598,19 @@ impl Conformer {
         vit::layer_norm_rows(projector, x, &block.conv_norm, EPS, &mut normed);
         let mut doubled = vec![0.0f32; n * 2 * d];
         vit::multiply(projector, &normed, d, &mut [(&block.pw1, &mut doubled)]);
-        let mut glu = vec![0.0f32; n * d];
-        for (out, row) in glu.chunks_mut(d).zip(doubled.chunks(2 * d)) {
-            let (value, gate) = row.split_at(d);
-            for ((out, value), gate) in out.iter_mut().zip(value).zip(gate) {
-                *out = value * (1.0 / (1.0 + (-gate).exp()));
-            }
-        }
-        // Each channel over the rows either side of each, zeros past the ends.
-        let taps = block.taps;
-        let reach = taps / 2;
-        let mut y = vec![0.0f32; n * d];
-        for t in 0..n {
-            for c in 0..d {
-                let kernel = &block.depthwise[c * taps..(c + 1) * taps];
-                let mut sum = 0.0f32;
-                for (tap, weight) in kernel.iter().enumerate() {
-                    let at = (t + tap).wrapping_sub(reach);
-                    if at < n {
-                        sum += weight * glu[at * d + c];
-                    }
-                }
-                let sum = sum + block.depthwise_bias.as_ref().map_or(0.0, |bias| bias[c]);
-                let value = match &block.batch_norm {
-                    BatchNorm::Folded { scale, shift } => sum * scale[c] + shift[c],
-                    BatchNorm::Running {
-                        mean,
-                        deviation,
-                        gain,
-                        bias,
-                    } => (sum - mean[c]) / deviation[c] * gain[c] + bias[c],
-                };
-                y[t * d + c] = value / (1.0 + (-value).exp());
-            }
-        }
+        let gated = vit::glu(projector, &doubled, d);
+        // Each channel over the rows either side of each, zeros past the
+        // ends.
+        let walk = Walk::over_time(n, block.depthwise.across() / 2);
+        let mut y = block.depthwise.apply(projector, &gated, (n, 1), walk);
+        let kernels = projector.kernels();
+        vit::in_pieces(projector, &mut y, d, &|_, row| {
+            block.batch_norm.apply(row);
+            Activation::Silu.apply(kernels, row);
+        });
         let mut out = vec![0.0f32; n * d];
         vit::multiply(projector, &y, d, &mut [(&block.pw2, &mut out)]);
-        vit::add(x, &out);
+        vit::add_all(projector, x, &out);
     }
 }
 
@@ -745,7 +618,7 @@ impl Conformer {
 /// a sine and a cosine, as llama.cpp computes them: for LFM2-Audio a row of
 /// 512, in double precision until the angle, and for Parakeet a row of the
 /// encoder's `width`, in single precision.
-fn sines(flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
+fn sines(projector: &Projector, flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
     let rows = 2 * reach + 1;
     match flavor {
         Flavor::Lfm2 => {
@@ -755,14 +628,14 @@ fn sines(flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
                 .map(|i| (step * f64::from(2.0f32 * i as f32)).exp())
                 .collect();
             let mut out = vec![0.0f32; rows * POSITIONS];
-            for (row, values) in out.chunks_mut(POSITIONS).enumerate() {
+            vit::in_pieces(projector, &mut out, POSITIONS, &|row, values| {
                 let distance = reach as f64 - row as f64;
                 for (i, frequency) in frequencies.iter().enumerate() {
                     let angle = (distance * frequency) as f32;
                     values[2 * i] = angle.sin();
                     values[2 * i + 1] = angle.cos();
                 }
-            }
+            });
             out
         }
         Flavor::Parakeet => {
@@ -772,14 +645,14 @@ fn sines(flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
                 .map(|k| (-((2 * k) as f32 * log / width as f32)).exp())
                 .collect();
             let mut out = vec![0.0f32; rows * width];
-            for (row, values) in out.chunks_mut(width).enumerate() {
+            vit::in_pieces(projector, &mut out, width, &|row, values| {
                 let distance = reach as f32 - row as f32;
                 for (i, frequency) in frequencies.iter().enumerate() {
                     let angle = frequency * distance;
                     values[2 * i] = angle.sin();
                     values[2 * i + 1] = angle.cos();
                 }
-            }
+            });
             out
         }
     }

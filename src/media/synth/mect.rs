@@ -32,7 +32,7 @@
 use std::ops::Range;
 
 use super::super::vit::{self, layer_norm_rows};
-use super::super::{Projector, SharedOut, gelu_exact};
+use super::super::{Projector, SharedOut};
 use crate::audio::fbank::{self, Fbank, Window};
 use crate::audio::resample::resample;
 use crate::error::{Error, Result};
@@ -769,8 +769,7 @@ impl Block {
             }
         });
         self.places.bn.apply(&mut conv);
-        conv.iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut conv);
         let mut out = vec![0.0; h.len()];
         let targets = &mut [(&self.places.pointwise, &mut out[..])];
         vit::multiply(projector, &conv, HIDDEN, targets);

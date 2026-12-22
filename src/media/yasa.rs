@@ -23,11 +23,11 @@
 
 use std::sync::Arc;
 
+use super::convolve::{Conv, Depthwise, Walk};
 use super::minicpmv::{best_resize, refine_size, sliced_grid};
 use super::resize::{self, Filter};
-use super::vision::{Common, Conv, PatchEmbedding, convolve, media_id};
+use super::vision::{Common, PatchEmbedding, convolve, media_id};
 use super::vit;
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -48,10 +48,7 @@ const POOLED: usize = 8;
 
 /// A ConvNeXt V2 block.
 struct Block {
-    /// The depthwise convolution's taps, each tap's weights for every
-    /// channel together.
-    taps: Vec<f32>,
-    bias: Vec<f32>,
+    depthwise: Depthwise,
     norm: Norm,
     up: Linear,
     grn_gain: Vec<f32>,
@@ -118,19 +115,9 @@ impl Yasa {
                 if file.tensor(&name("dw.weight")).is_none() {
                     break;
                 }
-                let weights = projector.vector(&name("dw.weight"), 49 * channels)?;
-                // From a channel's 49 taps after another's to each tap's
-                // channels together.
-                let mut taps = vec![0.0f32; 49 * channels];
-                for (channel, own) in weights.chunks(49).enumerate() {
-                    for (tap, &weight) in own.iter().enumerate() {
-                        taps[tap * channels + channel] = weight;
-                    }
-                }
                 let hidden = rows(&name("pw1.weight"))?;
                 blocks.push(Block {
-                    taps,
-                    bias: projector.vector(&name("dw.bias"), channels)?,
+                    depthwise: Depthwise::bind(projector, &name("dw"), channels, (7, 7))?,
                     norm: projector.norm(&name("ln"), channels)?,
                     up: projector.linear(&name("pw1"), hidden, channels)?,
                     grn_gain: projector.vector(&name("grn.weight"), hidden)?,
@@ -252,9 +239,7 @@ impl Yasa {
         let hidden = self.up.rows;
         let mut middle = vec![0.0f32; rows * hidden];
         vit::multiply(projector, &pooled, channels, &mut [(&self.up, &mut middle)]);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut middle);
         let mut out = vec![0.0f32; rows * self.width()];
         vit::multiply(projector, &middle, hidden, &mut [(&self.down, &mut out)]);
         Ok(out)
@@ -267,37 +252,16 @@ impl Yasa {
         projector: &Projector,
         block: &Block,
         x: &mut [f32],
-        (across, down): (usize, usize),
+        sides: (usize, usize),
         channels: usize,
     ) {
         // The depthwise convolution of 7 by 7, zeros past the edges.
-        let mut h = vec![0.0f32; x.len()];
-        for y in 0..down {
-            for column in 0..across {
-                let out = &mut h[(y * across + column) * channels..][..channels];
-                out.copy_from_slice(&block.bias);
-                for ky in 0..7 {
-                    let Some(sy) = (y + ky).checked_sub(3).filter(|&sy| sy < down) else {
-                        continue;
-                    };
-                    for kx in 0..7 {
-                        let Some(sx) = (column + kx).checked_sub(3).filter(|&sx| sx < across)
-                        else {
-                            continue;
-                        };
-                        let input = &x[(sy * across + sx) * channels..][..channels];
-                        let taps = &block.taps[(ky * 7 + kx) * channels..][..channels];
-                        for ((out, &value), &tap) in out.iter_mut().zip(input).zip(taps) {
-                            *out += tap * value;
-                        }
-                    }
-                }
-            }
-        }
+        let walk = Walk::padded(sides, 7, 1, 3);
+        let h = block.depthwise.apply(projector, x, sides, walk);
         let mut normed = vec![0.0f32; h.len()];
         vit::layer_norm_rows(projector, &h, &block.norm, EPS, &mut normed);
         drop(h);
-        let places = across * down;
+        let places = sides.0 * sides.1;
         let hidden = block.up.rows;
         let mut middle = vec![0.0f32; places * hidden];
         vit::multiply(
@@ -307,9 +271,7 @@ impl Yasa {
             &mut [(&block.up, &mut middle)],
         );
         drop(normed);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut middle);
         // Global response normalization: each channel's norm over the grid,
         // over the mean of the channels' norms.
         let mut norms = vec![0.0f64; hidden];
@@ -321,18 +283,14 @@ impl Yasa {
         norms.iter_mut().for_each(|sum| *sum = sum.sqrt());
         let mean = norms.iter().sum::<f64>() / hidden as f64;
         let scale: Vec<f32> = norms.iter().map(|&n| (n / (mean + 1e-6)) as f32).collect();
-        for row in middle.chunks_mut(hidden) {
-            for (((value, &scale), &gain), &bias) in row
-                .iter_mut()
-                .zip(&scale)
-                .zip(&block.grn_gain)
-                .zip(&block.grn_bias)
-            {
+        vit::in_pieces(projector, &mut middle, hidden, &|_, row| {
+            let learned = block.grn_gain.iter().zip(&block.grn_bias);
+            for ((value, scale), (gain, bias)) in row.iter_mut().zip(&scale).zip(learned) {
                 *value += gain * (*value * scale) + bias;
             }
-        }
+        });
         let mut out = vec![0.0f32; places * channels];
         vit::multiply(projector, &middle, hidden, &mut [(&block.down, &mut out)]);
-        vit::add(x, &out);
+        vit::add_all(projector, x, &out);
     }
 }

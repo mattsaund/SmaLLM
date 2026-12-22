@@ -21,7 +21,6 @@ use std::sync::Arc;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, read_row, resize_positions};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -137,9 +136,7 @@ impl Phi4 {
         let count = x.len() / d;
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &x, d, &mut [(&self.up, &mut hidden)]);
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden);
         let mut rows = vec![0.0f32; count * self.down.rows];
         let hidden_width = self.up.rows;
         vit::multiply(

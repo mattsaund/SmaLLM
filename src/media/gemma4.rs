@@ -192,12 +192,12 @@ impl Gemma4 {
         let count = out_across * out_down;
         let mut rows = vec![0.0f32; count * self.projection.rows];
         let input = match self.projection_clamp {
-            Some(clamp) => clamp.input(&pooled),
-            None => pooled,
+            Some(clamp) => clamp.input(projector, &pooled),
+            None => pooled.into(),
         };
         vit::multiply(projector, &input, d, &mut [(&self.projection, &mut rows)]);
         if let Some(clamp) = self.projection_clamp {
-            clamp.output(&mut rows);
+            clamp.output(projector, &mut rows);
         }
         let layout = Layout::Grid {
             width: out_across,

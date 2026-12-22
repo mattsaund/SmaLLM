@@ -14,41 +14,66 @@
 //! to 8 bits for quantized weights, as llama.cpp does, which is fast but
 //! leaves rows of most encoders far from what floats give.
 //!
-//! A unit of work is a block of rows of `x` and a block of panels. Its
-//! packed panels stay in the first-level cache while every row of the block
+//! A unit of work is some blocks of rows of `x` and a block of panels. Its
+//! packed panels stay in the first-level cache while every row of a block
 //! meets them, and the rows stay in the second-level cache while every
-//! panel meets them.
+//! panel meets them. Packing costs a unit about as much as a dozen rows, so
+//! where there are many rows a unit takes several blocks of them.
 //!
 //! [`Kernels::gemm`]: crate::kernels::Kernels::gemm
 
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 use super::{Projector, SharedOut};
 use crate::gguf::Mapping;
-use crate::kernels::{GEMM_COLS, GEMM_ROWS};
+use crate::kernels::{GEMM_COLS, GEMM_ROWS, Kernels};
 use crate::model::Linear;
 use crate::tensor::TensorType;
-use crate::tensor::quant::dequantize_row;
 
 /// Inputs packed at a time. A panel of them is 16 KiB.
 const DEPTH: usize = 256;
 
-/// Rows of `x` in a unit: 192 rows of a block of inputs are 192 KiB.
+/// Rows of `x` in a block: 192 rows of a block of inputs are 192 KiB.
 const ROWS: usize = 32 * GEMM_ROWS;
 
-/// Panels in a unit: 64 outputs.
+/// The most blocks of rows in a unit. With four, packing is a fiftieth of
+/// the work.
+const ROW_BLOCKS: usize = 4;
+
+/// The most panels in a unit: 64 outputs.
 const PANELS: usize = 4;
+
+/// The units there should be for each thread, so that none waits long for
+/// the last ones.
+const UNITS: usize = 4;
 
 /// What a thread keeps between its units.
 #[derive(Default)]
 struct Scratch {
     /// The unit's panels, a block of inputs of each.
     packed: Vec<f32>,
-    /// The unit's outputs, a row of `PANELS * GEMM_COLS` for each of its
-    /// rows of `x`.
+    /// The unit's outputs, a row of whole panels for each of its rows of
+    /// `x`.
     sums: Vec<f32>,
-    /// A block of inputs of a row of the matrix, as floats.
-    row: Vec<f32>,
+    /// The rows of the matrix that a panel is made of, as floats: a block of
+    /// inputs of each.
+    rows: Vec<f32>,
+}
+
+thread_local! {
+    /// Kept from one multiply to the next, as an encoder has hundreds.
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
+}
+
+/// How the work of `n` rows and `outputs` outputs is cut: the rows and the
+/// panels of a unit.
+fn unit_of(n: usize, outputs: usize, threads: usize) -> (usize, usize) {
+    let wanted = UNITS * threads;
+    let (row_blocks, panels) = (n.div_ceil(ROWS), outputs.div_ceil(GEMM_COLS));
+    let across = (panels * row_blocks / wanted).clamp(1, PANELS);
+    let units = row_blocks * panels.div_ceil(across);
+    let down = (units / wanted).clamp(1, ROW_BLOCKS);
+    (down * ROWS, across)
 }
 
 /// Whether a matrix of this type holds floats of 32 or 16 bits, which the
@@ -77,33 +102,25 @@ pub(crate) fn multiply(
 ) {
     let (n, outputs, matrix) = (x.len() / cols, linear.rows, &linear.matrix);
     assert!(reads(matrix.ty) && matrix.cols == cols && out.len() == n * outputs);
-    // Where the inputs from a place on start in a row, in bytes: a block of
-    // packed inputs is whole blocks of the format.
-    let bytes_of = |inputs: usize| matrix.ty.row_bytes(inputs).expect("whole blocks");
-    let block = PANELS * GEMM_COLS;
-    let (row_blocks, col_blocks) = (n.div_ceil(ROWS), outputs.div_ceil(block));
+    let pool = projector.pool();
+    let (unit_rows, panels) = unit_of(n, outputs, pool.threads());
+    let block = panels * GEMM_COLS;
+    let (row_parts, col_parts) = (n.div_ceil(unit_rows), outputs.div_ceil(block));
     let kernels = projector.kernels();
     let bytes = map.as_slice();
     let out_at = SharedOut(out.as_mut_ptr());
-    let slots: Vec<Mutex<Scratch>> = (0..projector.pool().threads())
-        .map(|_| Mutex::default())
-        .collect();
-    projector
-        .pool()
-        .run_slotted(row_blocks * col_blocks, &|unit, slot| {
-            let mut scratch = slots[slot].lock().unwrap_or_else(|p| p.into_inner());
-            let Scratch { packed, sums, row } = &mut *scratch;
-            packed.resize(PANELS * DEPTH * GEMM_COLS, 0.0);
-            row.resize(DEPTH, 0.0);
-            // The block of rows, and the block of outputs.
-            let first = (unit / col_blocks) * ROWS;
-            let rows = first..(first + ROWS).min(n);
-            let start = (unit % col_blocks) * block;
+    pool.run(row_parts * col_parts, &|unit| {
+        SCRATCH.with_borrow_mut(|scratch| {
+            let Scratch { packed, sums, rows } = scratch;
+            // The unit's rows of `x`, and its outputs.
+            let first = (unit / col_parts) * unit_rows;
+            let taken = first..(first + unit_rows).min(n);
+            let start = (unit % col_parts) * block;
             let count = block.min(outputs - start);
-            let panels = count.div_ceil(GEMM_COLS);
+            packed.resize(PANELS * DEPTH * GEMM_COLS, 0.0);
             // The sums start from the bias, or from nothing.
             sums.clear();
-            for _ in rows.clone() {
+            for _ in taken.clone() {
                 match &linear.bias {
                     Some(bias) => sums.extend_from_slice(&bias[start..start + count]),
                     None => sums.extend(std::iter::repeat_n(0.0, count)),
@@ -112,43 +129,84 @@ pub(crate) fn multiply(
             }
             for from in (0..cols).step_by(DEPTH) {
                 let depth = DEPTH.min(cols - from);
-                // Each output's inputs `from..from + depth`, a lane of its
-                // panel, zero for the lanes past the matrix.
-                for output in 0..panels * GEMM_COLS {
-                    let values = &mut row[..depth];
-                    if output < count {
-                        let index = linear.first_row + start + output;
-                        let at = matrix.offset + index * matrix.row_bytes + bytes_of(from);
-                        dequantize_row(matrix.ty, &bytes[at..at + bytes_of(depth)], values);
-                    } else {
-                        values.fill(0.0);
+                let size = depth * GEMM_COLS;
+                for (index, panel) in packed.chunks_mut(size).enumerate() {
+                    let output = index * GEMM_COLS;
+                    if output >= count {
+                        break;
                     }
-                    let (panel, lane) = (output / GEMM_COLS, output % GEMM_COLS);
-                    let packed = &mut packed[panel * DEPTH * GEMM_COLS..];
-                    for (k, &value) in values.iter().enumerate() {
-                        packed[k * GEMM_COLS + lane] = value;
-                    }
+                    let lanes = GEMM_COLS.min(count - output);
+                    let first = linear.first_row + start + output;
+                    pack(
+                        kernels,
+                        bytes,
+                        linear,
+                        first..first + lanes,
+                        from,
+                        rows,
+                        panel,
+                    );
                 }
-                for panel in 0..panels {
-                    let at = panel * DEPTH * GEMM_COLS;
-                    let steps = &packed[at..at + depth * GEMM_COLS];
-                    let width = GEMM_COLS.min(count - panel * GEMM_COLS);
-                    for group in rows.clone().step_by(GEMM_ROWS) {
-                        let size = GEMM_ROWS.min(rows.end - group);
-                        let a = &x[group * cols + from..(group + size - 1) * cols + from + depth];
-                        let at = (group - first) * block + panel * GEMM_COLS;
-                        let c = &mut sums[at..at + (size - 1) * block + width];
-                        kernels.gemm(a, cols, size, steps, c, block, width);
+                // A block of rows meets every panel before the next does.
+                for block_first in taken.clone().step_by(ROWS) {
+                    let block_end = (block_first + ROWS).min(taken.end);
+                    for (index, panel) in packed.chunks(size).enumerate() {
+                        let output = index * GEMM_COLS;
+                        if output >= count {
+                            break;
+                        }
+                        let width = GEMM_COLS.min(count - output);
+                        for group in (block_first..block_end).step_by(GEMM_ROWS) {
+                            let size = GEMM_ROWS.min(block_end - group);
+                            let last = (group + size - 1) * cols + from + depth;
+                            let a = &x[group * cols + from..last];
+                            let at = (group - first) * block + output;
+                            let c = &mut sums[at..at + (size - 1) * block + width];
+                            kernels.gemm(a, cols, size, panel, c, block, width);
+                        }
                     }
                 }
             }
-            for (index, r) in rows.enumerate() {
-                // SAFETY: each unit writes the outputs of its own block of
-                // rows and outputs, which no other unit writes.
+            for (index, r) in taken.enumerate() {
+                // SAFETY: each unit writes the outputs of its own rows and
+                // its own block of them, which no other unit writes.
                 let target = unsafe { out_at.slice(r * outputs + start, count) };
                 target.copy_from_slice(&sums[index * block..index * block + count]);
             }
         });
+    });
+}
+
+/// Packs inputs of a few rows of a matrix, `from` on, as many as `panel` has
+/// steps for: each row is a lane of the panel, and lanes without a row are
+/// zeros. `rows` holds the rows as floats in between.
+fn pack(
+    kernels: &Kernels,
+    bytes: &[u8],
+    linear: &Linear,
+    taken: std::ops::Range<usize>,
+    from: usize,
+    rows: &mut Vec<f32>,
+    panel: &mut [f32],
+) {
+    let matrix = &linear.matrix;
+    let depth = panel.len() / GEMM_COLS;
+    // Where the inputs from a place on start in a row, in bytes: a block of
+    // packed inputs is whole blocks of the format.
+    let bytes_of = |inputs: usize| matrix.ty.row_bytes(inputs).expect("whole blocks");
+    let (skipped, len) = (bytes_of(from), bytes_of(depth));
+    rows.resize(GEMM_COLS * DEPTH, 0.0);
+    for lane in 0..GEMM_COLS {
+        let row = &mut rows[lane * DEPTH..][..depth];
+        match taken.start + lane {
+            index if index < taken.end => {
+                let at = matrix.offset + index * matrix.row_bytes + skipped;
+                kernels.floats(matrix.ty, &bytes[at..at + len], row);
+            }
+            _ => row.fill(0.0),
+        }
+    }
+    kernels.to_panel(rows, DEPTH, panel);
 }
 
 #[cfg(test)]
@@ -158,10 +216,29 @@ mod tests {
     use crate::tensor::f16::f32_to_f16;
 
     #[test]
+    fn work_is_cut_into_units() {
+        // Few rows leave a panel to a unit, and many pack once for several
+        // blocks of them.
+        assert_eq!(unit_of(143, 896, 8), (ROWS, 1));
+        assert_eq!(unit_of(550, 896, 8), (ROWS, 4));
+        assert_eq!(unit_of(1025, 1024, 8), (3 * ROWS, 4));
+        assert_eq!(unit_of(50_000, 1024, 8), (4 * ROWS, 4));
+        assert_eq!(unit_of(1, 1, 1), (ROWS, 1));
+    }
+
+    #[test]
     fn many_rows_times_a_matrix_of_floats() {
         let projector = super::super::projector::tests::tiny();
-        // Shapes with partial blocks of rows, inputs and outputs.
-        for (n, cols, outputs) in [(1, 3, 5), (7, 300, 70), (200, 33, 17), (13, 512, 64)] {
+        // Shapes with partial blocks of rows, inputs and outputs, and one
+        // with several blocks of rows in a unit.
+        let shapes = [
+            (1, 3, 5),
+            (7, 300, 70),
+            (200, 33, 17),
+            (13, 512, 64),
+            (1700, 5, 33),
+        ];
+        for (n, cols, outputs) in shapes {
             let value = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 64.0;
             let weights: Vec<f32> = (0..outputs * cols).map(value).collect();
             let x: Vec<f32> = (0..n * cols).map(|i| value(i * 3 + 1)).collect();

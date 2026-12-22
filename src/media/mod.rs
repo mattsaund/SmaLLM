@@ -65,6 +65,7 @@
 mod cogvlm;
 mod cohere;
 mod conformer;
+mod convolve;
 mod deepseekocr;
 mod deepseekv4;
 mod dots3a;
@@ -108,8 +109,6 @@ mod vit;
 mod voxtralrt;
 mod whisper;
 mod yasa;
-
-pub(crate) use whisper::gelu_exact;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

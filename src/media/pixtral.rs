@@ -238,10 +238,7 @@ impl Pixtral {
         let count = x.len() / cols;
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &x, cols, &mut [(&self.up, &mut hidden)]);
-        let ones = vec![1.0f32; self.up.rows];
-        for row in hidden.chunks_mut(self.up.rows) {
-            projector.kernels().gelu_mul(row, &ones);
-        }
+        vit::activate(projector, Activation::Gelu, &mut hidden);
         let output = self.down.rows;
         let mut rows = vec![0.0f32; count * output];
         let hidden_width = self.up.rows;

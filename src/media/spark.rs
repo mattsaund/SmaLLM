@@ -14,7 +14,6 @@
 use std::sync::Arc;
 
 use super::vit;
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media};
@@ -199,9 +198,7 @@ impl SparkAudio {
         let mut middle = vec![0.0f32; steps * hidden];
         vit::multiply(projector, &conv, width, &mut [(&block.up, &mut middle)]);
         drop(conv);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut middle);
         let mut out = vec![0.0f32; steps * width];
         vit::multiply(projector, &middle, hidden, &mut [(&block.down, &mut out)]);
         vit::add(x, &out);

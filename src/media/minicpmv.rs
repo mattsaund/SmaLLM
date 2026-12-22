@@ -42,11 +42,12 @@
 //! pads the slices' image instead of stretching it, rounds halves away from
 //! zero and leaves out the image's number. SmaLLM follows the processor.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, merge_patches, read_row};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, Heads, Pass, Sight, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -424,9 +425,7 @@ impl MiniCpmV {
                 let count = merged.len() / cols;
                 let mut hidden = vec![0.0f32; count * up.rows];
                 vit::multiply(projector, &normed, cols, &mut [(up, &mut hidden)]);
-                hidden
-                    .iter_mut()
-                    .for_each(|value| *value = super::whisper::gelu_exact(*value));
+                vit::activate(projector, Activation::GeluErf, &mut hidden);
                 let mut rows = vec![0.0f32; count * down.rows];
                 vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut rows)]);
                 rows
@@ -487,45 +486,32 @@ impl InnerMerger {
             d,
             &mut [(&self.q, &mut q), (&self.k, &mut k), (&self.v, &mut v)],
         );
-        // Each row attends to the four of its square, a head at a time:
-        // sixteen scores, too few to share among threads.
-        let scale = 1.0 / (head_dim as f64).sqrt();
-        for square in 0..n / 4 {
-            let (line, column) = (square / (across / 2), square % (across / 2));
-            let first = 2 * line * across + 2 * column;
-            let rows = [first, first + 1, first + across, first + across + 1];
-            for head in 0..heads {
-                let at = |values: &[f32], row: usize| -> Vec<f64> {
-                    values[row * d + head * head_dim..][..head_dim]
-                        .iter()
-                        .map(|&value| f64::from(value))
-                        .collect()
-                };
-                let keys: Vec<Vec<f64>> = rows.iter().map(|&row| at(&k, row)).collect();
-                let values: Vec<Vec<f64>> = rows.iter().map(|&row| at(&v, row)).collect();
-                for &row in &rows {
-                    let query = at(&q, row);
-                    let mut scores: Vec<f64> = keys
-                        .iter()
-                        .map(|key| query.iter().zip(key).map(|(a, b)| a * b).sum::<f64>() * scale)
-                        .collect();
-                    let most = scores.iter().copied().fold(f64::MIN, f64::max);
-                    scores
-                        .iter_mut()
-                        .for_each(|score| *score = (*score - most).exp());
-                    let total: f64 = scores.iter().sum();
-                    let out = &mut h[row * d + head * head_dim..][..head_dim];
-                    for (i, value) in out.iter_mut().enumerate() {
-                        let mixed: f64 = scores.iter().zip(&values).map(|(s, v)| s * v[i]).sum();
-                        *value = (mixed / total) as f32;
-                    }
-                }
-            }
+        // Each row attends to the four of its square: the rows by squares,
+        // each square a window.
+        let order: Vec<usize> = (0..n / 4)
+            .flat_map(|square| {
+                let (line, column) = (square / (across / 2), square % (across / 2));
+                let first = 2 * line * across + 2 * column;
+                [first, first + 1, first + across, first + across + 1]
+            })
+            .collect();
+        for rows in [&mut q, &mut k, &mut v] {
+            let by_line = rows.clone();
+            vit::in_pieces(projector, rows, d, &|at, row| {
+                row.copy_from_slice(&by_line[order[at] * d..][..d]);
+            });
+        }
+        let squares: Vec<Range<usize>> = (0..n / 4).map(|at| 4 * at..4 * at + 4).collect();
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut mixed = vec![0.0f32; n * d];
+        vit::attend(projector, &q, &k, &v, heads, &squares, scale, &mut mixed);
+        for (row, &place) in mixed.chunks_exact(d).zip(&order) {
+            h[place * d..][..d].copy_from_slice(row);
         }
         let mut attended = vec![0.0f32; n * d];
         vit::multiply(projector, &h, d, &mut [(&self.out, &mut attended)]);
         drop((h, q, k, v));
-        vit::add(&mut attended, x);
+        vit::add_all(projector, &mut attended, x);
         // Each square's four rows side by side, normalized, through the
         // network (GELU with tanh), plus their mean.
         let merged = merge_patches(&attended, d, across, down, 2);
@@ -536,10 +522,7 @@ impl InnerMerger {
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &normed, 4 * d, &mut [(&self.up, &mut hidden)]);
         drop(normed);
-        let ones = vec![1.0f32; self.up.rows];
-        for row in hidden.chunks_mut(self.up.rows) {
-            projector.kernels().gelu_mul(row, &ones);
-        }
+        vit::activate(projector, Activation::Gelu, &mut hidden);
         let mut out = vec![0.0f32; count * d];
         vit::multiply(
             projector,
@@ -632,29 +615,22 @@ impl Resampler {
         vit::multiply(projector, &values, out_width, &mut [(&self.v, &mut v)]);
         let heads = out_width / HEAD_DIM;
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
-        let kernels = projector.kernels();
         let mut attended = vec![0.0f32; count * out_width];
-        let mut scores = vec![0.0f32; n];
-        for query in 0..count {
-            for head in 0..heads {
-                let at = head * HEAD_DIM;
-                let qh = &q[query * out_width + at..][..HEAD_DIM];
-                let mut top = f32::NEG_INFINITY;
-                for (key, score) in scores.iter_mut().enumerate() {
-                    *score = kernels.dot(qh, &k[key * out_width + at..][..HEAD_DIM]) * scale;
-                    top = top.max(*score);
-                }
-                let mut sum = 0.0f32;
-                for score in scores.iter_mut() {
-                    *score = (*score - top).exp();
-                    sum += *score;
-                }
-                let target = &mut attended[query * out_width + at..][..HEAD_DIM];
-                for (key, &score) in scores.iter().enumerate() {
-                    kernels.axpy(score / sum, &v[key * out_width + at..][..HEAD_DIM], target);
-                }
-            }
-        }
+        let sight = Sight {
+            queries: 0..count,
+            keys: 0..n,
+        };
+        vit::attend_sights(
+            projector,
+            &q,
+            &k,
+            &v,
+            Heads::of(out_width, out_width, heads),
+            &[sight],
+            scale,
+            None,
+            &mut attended,
+        );
         let mut outs = vec![0.0f32; count * out_width];
         vit::multiply(
             projector,

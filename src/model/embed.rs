@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use super::encoder::Runner;
-use super::forward::gelu_exact;
 use super::rwkv::layer_norm;
 use super::{CacheType, Input, Model, Session, SessionConfig};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
+use crate::kernels;
 
 /// How the token outputs become one result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,9 +200,7 @@ impl Embedder {
         if pooling == Pooling::Rank {
             if let Some((linear, norm)) = &head.prediction {
                 pooled = session.apply(linear, &pooled);
-                pooled
-                    .iter_mut()
-                    .for_each(|value| *value = gelu_exact(*value));
+                kernels::best().gelu_exact(&mut pooled);
                 layer_norm(&mut pooled, &norm.gain, &norm.bias, config.norm_eps);
             }
             if let Some(classifier) = &head.classifier {

@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use super::vit;
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media};
@@ -379,9 +378,7 @@ impl VibeVoice {
         let mut middle = vec![0.0f32; steps * hidden];
         vit::multiply(projector, &h, width, &mut [(&block.up, &mut middle)]);
         drop(h);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut middle);
         let mut out = vec![0.0f32; steps * width];
         vit::multiply(projector, &middle, hidden, &mut [(&block.down, &mut out)]);
         for (row, out) in x.chunks_mut(width).zip(out.chunks(width)) {

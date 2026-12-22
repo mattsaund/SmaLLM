@@ -34,6 +34,31 @@ impl Rng {
     }
 }
 
+/// The error function to 13 digits: its series near zero, and the continued
+/// fraction of what is left of one further out.
+pub(crate) fn erf(x: f64) -> f64 {
+    let z = x.abs();
+    let slope = 2.0 / std::f64::consts::PI.sqrt();
+    let value = if z < 3.0 {
+        let (mut term, mut sum, mut n) = (z, z, 0.0);
+        while term.abs() > 1e-17 {
+            n += 1.0;
+            term *= -z * z / n;
+            sum += term / (2.0 * n + 1.0);
+        }
+        slope * sum
+    } else {
+        let fraction = (1..60).rev().fold(0.0, |f, k| k as f64 / 2.0 / (z + f));
+        1.0 - (-z * z).exp() / ((z + fraction) * std::f64::consts::PI.sqrt())
+    };
+    value.copysign(x)
+}
+
+/// GELU with that error function.
+pub fn gelu_exact(x: f64) -> f64 {
+    0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))
+}
+
 /// Byte offsets of the half-float fields inside one block of `ty`.
 fn half_offsets(ty: TensorType) -> &'static [usize] {
     match ty {

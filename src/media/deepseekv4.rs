@@ -33,7 +33,6 @@ use super::qwen::rope_angles;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -181,9 +180,7 @@ impl DeepseekV4 {
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &squares, cols, &mut [(&self.up, &mut hidden)]);
         drop(squares);
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden);
         let mut grid = vec![0.0f32; count * self.down.rows];
         let hidden_width = self.up.rows;
         vit::multiply(

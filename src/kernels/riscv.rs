@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::scalar;
 use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors, Widen};
 use crate::tensor::TensorType;
+use crate::tensor::f16::f16_to_f32;
 use crate::tensor::quant::{self, Group, Tile};
 
 /// Assembly with the vector extension: the lines, then the operands. Every
@@ -318,8 +319,10 @@ fn table(unit: Unit) -> Kernels {
         to_half,
         silu_mul,
         gelu_mul,
+        gelu_exact,
         softmax,
         gemm,
+        to_panel: scalar::to_panel,
         quantize,
         mul_f32,
         mul_f16,
@@ -327,6 +330,7 @@ fn table(unit: Unit) -> Kernels {
         lone_rows: 1,
         widen_f16,
         widen_bf16,
+        widen_q8,
         row_quant,
         row_quant4: |_| None,
         // A row for each byte of a register, 64 at the most.
@@ -911,6 +915,57 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
     }
 }
 
+/// See [`Kernels::gelu_exact`] and the portable version, whose steps these
+/// are.
+unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    if n == 0 {
+        return;
+    }
+    // SAFETY: the caller guarantees `n` floats behind the pointer.
+    unsafe {
+        with_exp!([
+            "2:",
+            "vsetvli {t}, {n}, e32, m4, ta, ma",
+            "vle32.v v24, ({x})",
+            "vfsgnjx.vv v28, v24, v24",
+            // `t` in v0, and `p(t) t` in v4.
+            "vfmul.vf v0, v28, {slope}",
+            "vfadd.vf v0, v0, {one}",
+            "vfrdiv.vf v0, v0, {one}",
+            "vfmul.vf v4, v0, {p5}",
+            "vfadd.vf v4, v4, {p4}",
+            "vfmul.vv v4, v4, v0",
+            "vfadd.vf v4, v4, {p3}",
+            "vfmul.vv v4, v4, v0",
+            "vfadd.vf v4, v4, {p2}",
+            "vfmul.vv v4, v4, v0",
+            "vfadd.vf v4, v4, {p1}",
+            "vfmul.vv v4, v4, v0",
+            "vfmul.vf v0, v28, {minus_half}",
+            "vfmul.vv v8, v0, v28",
+            exp!(),
+            // What comes off is half of `|x|` times that, whose sign is
+            // turned already.
+            "vfmul.vv v4, v4, v0",
+            "vfmul.vv v4, v4, v8",
+            "vfmax.vf v24, v24, {zero}",
+            "vfadd.vv v24, v24, v4",
+            "vse32.v v24, ({x})",
+            "slli {s}, {t}, 2",
+            "add {x}, {x}, {s}",
+            "sub {n}, {n}, {t}",
+            "bnez {n}, 2b",
+        ],
+            x = inout(reg) x => _, n = inout(reg) n => _,
+            slope = in(freg) scalar::ERF_SLOPE, p5 = in(freg) scalar::ERF[0],
+            p4 = in(freg) scalar::ERF[1], p3 = in(freg) scalar::ERF[2],
+            p2 = in(freg) scalar::ERF[3], p1 = in(freg) scalar::ERF[4],
+            minus_half = in(freg) -0.5f32, zero = in(freg) 0.0f32,
+            t = out(reg) _, s = out(reg) _,
+        );
+    }
+}
+
 /// See [`Kernels::softmax`].
 unsafe fn softmax(x: *mut f32, n: usize) {
     if n == 0 {
@@ -1157,6 +1212,30 @@ unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
             row = inout(reg) row => _, out = inout(reg) out => _, n = inout(reg) n => _,
             t = out(reg) _, s = out(reg) _,
         );
+    }
+}
+
+/// See [`Widen`](super::Widen): blocks of a scale and 32 signed bytes, whose
+/// floats fill eight registers of any size.
+unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
+    for block in 0..n / 32 {
+        // SAFETY: the caller guarantees whole blocks of `n` elements behind
+        // `row` and room for `n` floats at `out`.
+        unsafe {
+            let block_at = row.add(block * 34);
+            let scale = f16_to_f32((block_at as *const u16).read_unaligned());
+            rvv!([
+                "vsetvli zero, {len}, e32, m8, ta, ma",
+                "vle8.v v4, ({q})",
+                "vsext.vf4 v8, v4",
+                "vfcvt.f.x.v v8, v8",
+                "vfmul.vf v8, v8, {scale}",
+                "vse32.v v8, ({out})",
+            ],
+                q = in(reg) block_at.add(2), out = in(reg) out.add(block * 32),
+                len = in(reg) 32usize, scale = in(freg) scale,
+            );
+        }
     }
 }
 

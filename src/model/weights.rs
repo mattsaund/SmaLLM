@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, Mapping, TensorInfo};
+use crate::kernels;
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
 
@@ -2797,10 +2798,8 @@ fn delay_scale(
             })
             .collect()
     };
-    let inner: Vec<f32> = product(&down, &time)
-        .into_iter()
-        .map(crate::media::gelu_exact)
-        .collect();
+    let mut inner = product(&down, &time);
+    kernels::best().gelu_exact(&mut inner);
     Ok(Some(product(&up, &inner)))
 }
 

@@ -4,7 +4,7 @@
 use super::*;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{Tile, dequantize_row};
-use crate::testing::{Rng, random_weights, set_scales};
+use crate::testing::{Rng, erf, gelu_exact, random_weights, set_scales};
 
 const QUANT_TYPES: [TensorType; 25] = [
     TensorType::Q4_0,
@@ -469,6 +469,94 @@ fn gates_match_the_definition() {
                 let z = (2.0 / std::f64::consts::PI).sqrt() * x * (1.0 + 0.044715 * x * x);
                 let expected_gelu = 0.5 * x * (1.0 + z.tanh()) * up[i] as f64;
                 assert_close(gelu[i], expected_gelu, 1.0, kernels.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_exact_gelu_is_exact() {
+    assert!((erf(0.5) - 0.520_499_877_813_046_5).abs() < 1e-13);
+    assert!((erf(-3.5) + 0.999_999_256_901_627_7).abs() < 1e-13);
+    let mut rng = Rng(31);
+    for kernels in available() {
+        for n in [0, 1, 3, 4, 7, 8, 9, 33, 1000] {
+            let x = rng.floats(n, -9.0, 9.0);
+            let mut gelu = x.clone();
+            kernels.gelu_exact(&mut gelu);
+            for (&x, &got) in x.iter().zip(&gelu) {
+                let x = f64::from(x);
+                let expected = gelu_exact(x);
+                let error = (f64::from(got) - expected).abs();
+                assert!(
+                    error <= 2e-7 * x.abs().max(1e-3),
+                    "{}: gelu({x}) = {got}, not {expected}",
+                    kernels.name
+                );
+            }
+        }
+        // Far out it is the input or nothing, and it has no surprises.
+        let mut x = [
+            0.0,
+            -0.0,
+            50.0,
+            -50.0,
+            1e30,
+            -1e30,
+            1e-30,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        kernels.gelu_exact(&mut x);
+        assert_eq!(x[..3], [0.0, 0.0, 50.0]);
+        assert!(x[3].abs() < 1e-30 && x[4] == 1e30 && x[5].abs() < 1e-7);
+        assert!((x[6] - 0.5e-30).abs() < 1e-36 && x[7].is_nan(), "{x:?}");
+    }
+}
+
+#[test]
+fn rows_turn_into_panels() {
+    let mut rng = Rng(32);
+    for kernels in available() {
+        for depth in [0, 1, 3, 4, 7, 8, 9, 16, 31, 64, 256] {
+            for stride in [depth.max(1), depth + 5] {
+                let rows = rng.floats(GEMM_COLS * stride, -1.0, 1.0);
+                let mut panel = vec![0.0; depth * GEMM_COLS];
+                kernels.to_panel(&rows, stride, &mut panel);
+                for (at, &value) in panel.iter().enumerate() {
+                    let (k, row) = (at / GEMM_COLS, at % GEMM_COLS);
+                    assert_eq!(value, rows[row * stride + k], "{} {depth}", kernels.name);
+                }
+            }
+        }
+    }
+}
+
+/// Parts of rows turn into the floats that `dequantize_row` makes of them,
+/// for a format with a kernel of its own and one without.
+#[test]
+fn rows_of_any_type_turn_into_floats() {
+    let mut rng = Rng(33);
+    for ty in [TensorType::Q8_0, TensorType::Q4_0, TensorType::F16] {
+        for n in [32, 64, 320] {
+            let bytes = match ty {
+                TensorType::F16 => stored(ty, &rng.floats(n, -2.0, 2.0)),
+                _ => {
+                    let len = n / ty.block_len() * ty.block_bytes();
+                    let mut bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    // Scales that are numbers.
+                    for block in bytes.chunks_mut(ty.block_bytes()) {
+                        block[..2].copy_from_slice(&f32_to_f16(0.37).to_le_bytes());
+                    }
+                    bytes
+                }
+            };
+            let mut plain = vec![0.0; n];
+            dequantize_row(ty, &bytes, &mut plain);
+            for kernels in available() {
+                let mut floats = vec![0.0; n];
+                kernels.floats(ty, &bytes, &mut floats);
+                assert_eq!(floats, plain, "{} {ty:?} {n}", kernels.name);
             }
         }
     }

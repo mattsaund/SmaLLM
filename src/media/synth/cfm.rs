@@ -25,7 +25,7 @@
 //! ten steps on a cosine schedule, each asking the estimator twice, with
 //! and without the conditions, for guidance of 0.7.
 
-use super::super::{Projector, SharedOut, gelu_exact, vit};
+use super::super::{Projector, SharedOut, vit};
 use super::conv::{Conv, Walk};
 use crate::error::{Error, Result};
 use crate::model::{Linear, Norm};
@@ -445,7 +445,7 @@ fn transformer(projector: &Projector, block: &Transformer, x: &mut [f32], width:
     let mut up = vec![0.0; rows * block.up.rows];
     vit::multiply(projector, &normed, width, &mut [(&block.up, &mut up)]);
     let up_width = block.up.rows;
-    map(projector, &mut up, up_width, &gelu_exact);
+    vit::activate(projector, vit::Activation::GeluErf, &mut up);
     vit::multiply(projector, &up, up_width, &mut [(&block.down, &mut out)]);
     vit::add(x, &out);
 }

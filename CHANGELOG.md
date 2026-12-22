@@ -5,6 +5,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Photos and sounds are read 1.1 to 3.3 times as fast** on the CPU, and faster
+  than llama.cpp reads them on all 16 encoders measured, 1.46 times on average.
+  Qwen3-ASR takes 138 ms for 11 seconds of speech on 8 cores of an i7-14700K,
+  from 293, and Gemma 4 507 ms for a photo, from 898. Attention, convolutions,
+  activations and norms run on the vector kernels and on all threads now, and
+  what an encoder makes is the same as before.
 - **Gaps in code are filled**, for editors that write at the cursor. `/infill`
   takes the requests of llama.vim and other plugins for llama.cpp's server, and
   OpenAI's completions and Ollama's `/api/generate` take a `suffix`. The

@@ -79,8 +79,10 @@ const fn kernels(
         mix_rows_q8,
         silu_mul,
         gelu_mul,
+        gelu_exact,
         softmax,
         gemm,
+        to_panel,
         quantize,
         mul_f32: mul_floats::<F32>,
         mul_f16: mul_floats::<F16>,
@@ -88,6 +90,7 @@ const fn kernels(
         lone_rows: 2,
         widen_f16: widen::<F16>,
         widen_bf16: widen::<BF16>,
+        widen_q8: scalar::widen_q8,
         row_quant,
         row_quant4,
         tile_rows: 4,
@@ -823,6 +826,33 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
     }
 }
 
+/// See [`Kernels::gelu_exact`] and the portable version, whose steps these
+/// are.
+unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees the pointer is valid for `n` reads and
+    // writes.
+    unsafe {
+        let one = vdupq_n_f32(1.0);
+        let mut i = 0;
+        while i + 4 <= n {
+            let value = vld1q_f32(x.add(i));
+            let size = vabsq_f32(value);
+            let t = vdivq_f32(one, vfmaq_n_f32(one, size, scalar::ERF_SLOPE));
+            let mut p = vdupq_n_f32(scalar::ERF[0]);
+            for &factor in &scalar::ERF[1..] {
+                p = vfmaq_f32(vdupq_n_f32(factor), p, t);
+            }
+            let half = vmulq_n_f32(size, 0.5);
+            let power = exp4(vnegq_f32(vmulq_f32(half, size)));
+            let rest = vmulq_f32(vmulq_f32(half, vmulq_f32(p, t)), power);
+            let positive = vmaxq_f32(value, vdupq_n_f32(0.0));
+            vst1q_f32(x.add(i), vsubq_f32(positive, rest));
+            i += 4;
+        }
+        scalar::gelu_exact_impl(x.add(i), n - i);
+    }
+}
+
 /// See [`Kernels::softmax`].
 unsafe fn softmax(x: *mut f32, n: usize) {
     // SAFETY: the caller guarantees the pointer is valid for `n` reads and
@@ -926,6 +956,43 @@ unsafe fn gemm_rows<const R: usize>((a, a_stride, panel, depth, c, c_stride, col
             }
             for (j, lane) in lanes.iter().enumerate().take(cols) {
                 *out.add(j) += lane;
+            }
+        }
+    }
+}
+
+/// See [`Kernels::to_panel`]. Four rows at a time are turned in squares of
+/// four floats.
+unsafe fn to_panel(rows: *const f32, stride: usize, depth: usize, panel: *mut f32) {
+    let whole = depth / 4 * 4;
+    // SAFETY: the caller guarantees 16 rows of `depth` floats, `stride`
+    // apart, and a panel of `depth` steps of 16 floats.
+    unsafe {
+        for four in (0..16).step_by(4) {
+            let (rows, panel) = (rows.add(four * stride), panel.add(four));
+            for k in (0..whole).step_by(4) {
+                let row = |r: usize| vld1q_f32(rows.add(r * stride + k));
+                let (a, b, c, d) = (row(0), row(1), row(2), row(3));
+                // Pairs of floats of two rows, then pairs of those pairs.
+                let pairs = |a, b| {
+                    let (even, odd) = (vtrn1q_f32(a, b), vtrn2q_f32(a, b));
+                    (vreinterpretq_f64_f32(even), vreinterpretq_f64_f32(odd))
+                };
+                let ((ab, ab2), (cd, cd2)) = (pairs(a, b), pairs(c, d));
+                let steps = [
+                    vtrn1q_f64(ab, cd),
+                    vtrn1q_f64(ab2, cd2),
+                    vtrn2q_f64(ab, cd),
+                    vtrn2q_f64(ab2, cd2),
+                ];
+                for (j, step) in steps.into_iter().enumerate() {
+                    vst1q_f32(panel.add((k + j) * 16), vreinterpretq_f32_f64(step));
+                }
+            }
+        }
+        for k in whole..depth {
+            for lane in 0..16 {
+                *panel.add(k * 16 + lane) = *rows.add(lane * stride + k);
             }
         }
     }

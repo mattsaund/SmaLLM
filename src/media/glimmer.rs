@@ -19,7 +19,6 @@ use std::sync::Arc;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, bilinear_positions, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -198,7 +197,7 @@ impl Glimmer {
             let mut out = vec![0.0f32; count * map.rows];
             vit::multiply(projector, &rows, cols, &mut [(map, &mut out)]);
             if index < 2 {
-                out.iter_mut().for_each(|value| *value = gelu_exact(*value));
+                vit::activate(projector, Activation::GeluErf, &mut out);
             }
             (rows, cols) = (out, map.rows);
         }

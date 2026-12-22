@@ -38,7 +38,7 @@ use std::ops::Range;
 
 use super::super::vision::read_row;
 use super::super::vit::{self, layer_norm_rows};
-use super::super::{Projector, SharedOut, gelu_exact};
+use super::super::{Projector, SharedOut};
 use crate::error::{Error, Result};
 use crate::model::{Linear, Matrix, Norm};
 
@@ -674,9 +674,7 @@ fn gelu(projector: &Projector, x: &mut [f32]) {
         .ranges(len, 16 * 1024, &|range: Range<usize>| {
             // SAFETY: the ranges are disjoint and lie inside `x`.
             let values = unsafe { shared.slice(range.start, range.len()) };
-            values
-                .iter_mut()
-                .for_each(|value| *value = gelu_exact(*value));
+            projector.kernels().gelu_exact(values);
         });
 }
 

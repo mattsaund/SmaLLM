@@ -28,7 +28,7 @@ mod x86;
 use std::sync::OnceLock;
 
 use crate::tensor::TensorType;
-use crate::tensor::quant::Tile;
+use crate::tensor::quant::{Tile, dequantize_row};
 
 /// A fast `exp` that loops vectorize, for model code outside the kernels:
 /// the Mamba scan and RWKV's decays.
@@ -96,7 +96,8 @@ pub struct Vectors {
 pub type MulFloats =
     unsafe fn(rows: FloatRows, vectors: Vectors, n: usize, out: *mut f32, out_stride: usize);
 
-/// Turns a row of 16-bit floats, stored as bytes, into 32-bit ones.
+/// Turns a row of 16-bit floats, stored as bytes, into 32-bit ones. Also a
+/// row of `Q8_0` blocks, of which `n` elements are a whole number.
 pub type Widen = unsafe fn(row: *const u8, out: *mut f32, n: usize);
 
 /// Reduces every row of a [`Tile`] against one quantized activation vector:
@@ -159,8 +160,10 @@ pub struct Kernels {
     to_half: unsafe fn(x: *const f32, out: *mut u16, n: usize),
     silu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
     gelu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
+    gelu_exact: unsafe fn(x: *mut f32, n: usize),
     softmax: unsafe fn(x: *mut f32, n: usize),
     gemm: GemmFn,
+    to_panel: ToPanelFn,
     quantize: QuantizeFn,
     mul_f32: MulFloats,
     mul_f16: MulFloats,
@@ -171,6 +174,7 @@ pub struct Kernels {
     lone_rows: usize,
     widen_f16: Widen,
     widen_bf16: Widen,
+    widen_q8: Widen,
     row_quant: fn(TensorType) -> DotQuant,
     row_quant4: fn(TensorType) -> Option<DotQuant4>,
     /// Rows this backend multiplies at once in the batched route. Zero when
@@ -205,6 +209,9 @@ type GemmFn = unsafe fn(
     c_stride: usize,
     cols: usize,
 );
+
+/// See [`Kernels::to_panel`].
+type ToPanelFn = unsafe fn(rows: *const f32, stride: usize, depth: usize, panel: *mut f32);
 
 /// See [`Kernels::scan_row`].
 type ScanRowFn =
@@ -519,6 +526,19 @@ impl Kernels {
         }
     }
 
+    /// Lays [`GEMM_COLS`] rows side by side, as the panels of
+    /// [`gemm`](Self::gemm) hold them:
+    /// `panel[k * GEMM_COLS + r] = rows[r * stride + k]`, for as many steps
+    /// `k` as the panel has.
+    #[inline]
+    pub fn to_panel(&self, rows: &[f32], stride: usize, panel: &mut [f32]) {
+        let depth = panel.len() / GEMM_COLS;
+        assert!(stride >= depth && rows.len() >= (GEMM_COLS - 1) * stride + depth);
+        // SAFETY: the assert above bounds every read, and the panel holds
+        // `depth` steps.
+        unsafe { (self.to_panel)(rows.as_ptr(), stride, depth, panel.as_mut_ptr()) }
+    }
+
     /// Adds a weighted sum of the rows to each output:
     /// `outs[h] += sum over j of weights[h * stride + j] * rows[j]`.
     ///
@@ -646,6 +666,14 @@ impl Kernels {
         unsafe { (self.gelu_mul)(gate.as_mut_ptr(), up.as_ptr(), n) }
     }
 
+    /// `x[i] = gelu(x[i])`, with the error function rather than the tanh that
+    /// [`gelu_mul`](Self::gelu_mul) takes for it. Within 2e-7 times `x`.
+    #[inline]
+    pub fn gelu_exact(&self, x: &mut [f32]) {
+        // SAFETY: the pointer is valid for `x.len()` reads and writes.
+        unsafe { (self.gelu_exact)(x.as_mut_ptr(), x.len()) }
+    }
+
     /// Replaces `x` with its softmax.
     #[inline]
     pub fn softmax(&self, x: &mut [f32]) {
@@ -771,6 +799,22 @@ impl Kernels {
         assert_eq!(bytes.len(), out.len() * 2);
         // SAFETY: `bytes` holds two bytes for each float of `out`.
         unsafe { widen(bytes.as_ptr(), out.as_mut_ptr(), out.len()) }
+    }
+
+    /// Turns `bytes`, a part of a row of type `ty` of whole blocks, into
+    /// 32-bit floats, as [`dequantize_row`] does. The formats that encoders
+    /// of images and sounds come in take the backend's instructions.
+    pub fn floats(&self, ty: TensorType, bytes: &[u8], out: &mut [f32]) {
+        match ty {
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 => self.widen(ty, bytes, out),
+            TensorType::Q8_0 => {
+                let (len, size) = (ty.block_len(), ty.block_bytes());
+                assert!(out.len() % len == 0 && bytes.len() == out.len() / len * size);
+                // SAFETY: `bytes` holds the blocks of all elements of `out`.
+                unsafe { (self.widen_q8)(bytes.as_ptr(), out.as_mut_ptr(), out.len()) }
+            }
+            _ => dequantize_row(ty, bytes, out),
+        }
     }
 
     /// Adds the products of `x` with rows of floats of type `ty` to `out`.

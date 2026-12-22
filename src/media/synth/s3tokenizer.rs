@@ -17,7 +17,7 @@
 //! which Resemble AI's `s3tokenizer.py` wraps with the spectrogram, as
 //! llama.cpp's `build_s3tok` and `mtmd_audio_s3tok_log_mel` have it.
 
-use super::super::{Projector, SharedOut, gelu_exact, vit};
+use super::super::{Projector, vit};
 use super::conv::{Conv, Walk};
 use crate::audio::mel::{MirroredMel, Scale, mel_filters};
 use crate::error::{Error, Result};
@@ -170,9 +170,9 @@ impl S3Tokenizer {
     /// four of them.
     fn encode(&self, projector: &Projector, mel: &[f32]) -> Vec<u32> {
         let mut x = self.conv1.apply(projector, mel, stride_two());
-        map(projector, &mut x, &gelu_exact);
+        vit::activate(projector, vit::Activation::GeluErf, &mut x);
         let mut x = self.conv2.apply(projector, &x, stride_two());
-        map(projector, &mut x, &gelu_exact);
+        vit::activate(projector, vit::Activation::GeluErf, &mut x);
         let rows = x.len() / self.width;
         let rope = rope(rows);
         for block in &self.blocks {
@@ -231,7 +231,7 @@ impl S3Tokenizer {
         vit::layer_norm_rows(projector, x, &block.mlp_ln, EPS, &mut normed);
         let mut up = vec![0.0; rows * block.up.rows];
         vit::multiply(projector, &normed, width, &mut [(&block.up, &mut up)]);
-        map(projector, &mut up, &gelu_exact);
+        vit::activate(projector, vit::Activation::GeluErf, &mut up);
         vit::multiply(
             projector,
             &up,
@@ -303,17 +303,6 @@ fn rotate(x: &mut [f32], rope: &[(f32, f32)], width: usize) {
             }
         }
     }
-}
-
-/// `f` on every value of `x`, on the projector's threads.
-fn map(projector: &Projector, x: &mut [f32], f: &(dyn Fn(f32) -> f32 + Sync)) {
-    let len = x.len();
-    let shared = SharedOut(x.as_mut_ptr());
-    projector.pool().ranges(len, 64 * 1024, &|range| {
-        // SAFETY: the ranges are disjoint and lie inside `x`.
-        let values = unsafe { shared.slice(range.start, range.len()) };
-        values.iter_mut().for_each(|v| *v = f(*v));
-    });
 }
 
 #[cfg(test)]

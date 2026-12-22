@@ -28,7 +28,6 @@
 //! long the sound.
 
 use super::vit::{self, attend_after};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::audio::mel::LogMel;
 use crate::audio::wav::Sound;
@@ -263,9 +262,7 @@ impl VoxtralRealtime {
             d * self.stack,
             &mut [(&self.up, &mut hidden)],
         );
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut hidden);
         let mut out = vec![0.0f32; rows * self.down.rows];
         vit::multiply(projector, &hidden, output, &mut [(&self.down, &mut out)]);
         out
@@ -549,7 +546,7 @@ fn causal(
     }
     let mut out = vec![0.0f32; count * conv.rows];
     vit::multiply(projector, &patches, cols, &mut [(conv, &mut out)]);
-    out.iter_mut().for_each(|value| *value = gelu_exact(*value));
+    vit::activate(projector, vit::Activation::GeluErf, &mut out);
     out
 }
 

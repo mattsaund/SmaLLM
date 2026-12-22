@@ -661,7 +661,7 @@ impl Transformer {
             values.drain(..(total - kept) * d);
             vit::layer_norm_rows(projector, x, &layer.norm2, EPS, &mut h);
             vit::multiply(projector, &h, d, &mut [(&layer.up, &mut middle)]);
-            gelu(projector, &mut middle, self.n_ff, self.gelu);
+            gelu(projector, &mut middle, self.gelu);
             vit::multiply(
                 projector,
                 &middle,
@@ -1158,23 +1158,13 @@ fn elu_of(x: f32) -> f32 {
     if x < 0.0 { below } else { x }
 }
 
-/// The GELU of every value of `x`, rows of `width`, of the given form.
-fn gelu(projector: &Projector, x: &mut [f32], width: usize, form: Gelu) {
-    let kernels = projector.kernels();
-    let ones = vec![1.0f32; width];
-    let out = SharedOut(x.as_mut_ptr());
-    projector.pool().ranges(x.len() / width, 16, &|rows| {
-        for row in rows {
-            // SAFETY: each row is taken by one thread, inside `x`.
-            let row = unsafe { out.slice(row * width, width) };
-            match form {
-                Gelu::Tanh => kernels.gelu_mul(row, &ones),
-                Gelu::Erf => row
-                    .iter_mut()
-                    .for_each(|value| *value = super::super::gelu_exact(*value)),
-            }
-        }
-    });
+/// The GELU of every value of `x`, of the given form.
+fn gelu(projector: &Projector, x: &mut [f32], form: Gelu) {
+    let activation = match form {
+        Gelu::Tanh => vit::Activation::Gelu,
+        Gelu::Erf => vit::Activation::GeluErf,
+    };
+    vit::activate(projector, activation, x);
 }
 
 /// `x += y * scale`, `scale` a factor for each channel of a row.

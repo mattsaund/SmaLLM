@@ -124,12 +124,11 @@ impl Cohere {
         // The value, then the gate.
         let half = hidden / 2;
         let mut gated = vec![0.0f32; count * half];
-        for (out, row) in gated.chunks_mut(half).zip(both.chunks(hidden)) {
-            let (value, gate) = row.split_at(half);
-            for ((out, &value), &gate) in out.iter_mut().zip(value).zip(gate) {
-                *out = gate / (1.0 + (-gate).exp()) * value;
-            }
-        }
+        vit::in_pieces(projector, &mut gated, half, &|row, out| {
+            let (value, gate) = both[row * hidden..][..hidden].split_at(half);
+            out.copy_from_slice(gate);
+            projector.kernels().silu_mul(out, value);
+        });
         drop(both);
         let mut rows = vec![0.0f32; count * self.width()];
         vit::multiply(projector, &gated, half, &mut [(&self.down, &mut rows)]);

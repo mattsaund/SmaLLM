@@ -75,6 +75,32 @@ best of three runs (two for the last four), the engines taking turns. tiny-voca
 and Drama 3 are of SmaLLM 0.8.3, and tiny-voca said 76 seconds, since a sentence
 takes it 0.04.
 
+Images and sounds, in milliseconds until the encoder has read one:
+
+| Encoder | Reads a | SmaLLM | llama.cpp |
+|---|---|---|---|
+| LFM2.5-Audio 1.5B (Q8_0) | sound | **60** | 82 |
+| Qwen3-ASR 0.6B (Q8_0) | sound | **138** | 240 |
+| Gemma 4 E2B (Q8_0) | sound | **207** | 250 |
+| Granite Speech 4.1 2B (F16) | sound | **604** | 1,077 |
+| Voxtral Mini 3B (Q8_0) | sound | **2,460** | 3,497 |
+| Ultravox 0.5 1B (F16) | sound | **2,526** | 4,713 |
+| LFM2-VL 450M (Q8_0) | photo | **268** | 282 |
+| Janus Pro 1B (Q8_0) | photo | **481** | 525 |
+| Gemma 4 E2B (Q8_0) | photo | **507** | 860 |
+| Gemma 3n E2B (F16) | photo | **1,412** | 4,169 |
+| LightOnOCR 2 1B (Q8_0) | photo | **1,677** | 2,970 |
+| MiniCPM-V 4.6 (Q8_0) | photo | **1,867** | 1,940 |
+| PaddleOCR-VL 1.8 (BF16) | photo | **2,057** | 3,114 |
+| InternVL3 1B (Q8_0) | photo | **3,807** | 5,300 |
+| dots.ocr (Q8_0) | photo | **4,349** | 5,864 |
+| MiniCPM-V 4 (F16) | photo | **5,651** | 6,158 |
+
+SmaLLM after 0.8.3 and llama.cpp b12870, on the same 8 cores, with a photo of
+640 by 488 pixels or 11 seconds of speech, the best of four runs, the engines
+taking turns. llama.cpp rounds what an encoder's 8-bit weights meet to 8 bits,
+and SmaLLM keeps it in floats ([why](ARCHITECTURE.md#seeing)).
+
 ## Memory
 
 Weights are never copied out of the model file, and nothing is allocated

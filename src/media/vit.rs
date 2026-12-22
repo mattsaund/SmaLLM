@@ -11,11 +11,13 @@
 //! Attention splits into units of a head and a few queries, one unit per
 //! thread at a time.
 
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Projector, gemm};
 use crate::error::{Error, Result};
-use crate::kernels::{GEMM_COLS, GEMM_ROWS};
+use crate::kernels::{GEMM_COLS, GEMM_ROWS, Kernels, exp_approx};
 use crate::model::{Linear, Norm};
 
 /// Queries that a unit of attention scores together: whole groups of the
@@ -45,6 +47,60 @@ pub(crate) enum Activation {
     Silu,
     /// GELU with the error function (`gelu_erf`).
     GeluErf,
+    /// ReLU, `max(x, 0)`.
+    Relu,
+}
+
+impl Activation {
+    /// The activation of every value of `row`.
+    pub fn apply(self, kernels: &Kernels, row: &mut [f32]) {
+        static ONES: [f32; 1024] = [1.0; 1024];
+        match self {
+            Activation::GeluErf => kernels.gelu_exact(row),
+            _ => {
+                for piece in row.chunks_mut(ONES.len()) {
+                    let ones = &ONES[..piece.len()];
+                    self.gate(kernels, piece, ones);
+                }
+            }
+        }
+    }
+
+    /// The activation of every value of `row`, times that of `by`.
+    fn gate(self, kernels: &Kernels, row: &mut [f32], by: &[f32]) {
+        let times = |row: &mut [f32], factor: f32| row.iter_mut().for_each(|v| *v *= factor);
+        match self {
+            Activation::Gelu => kernels.gelu_mul(row, by),
+            Activation::Silu => kernels.silu_mul(row, by),
+            Activation::GeluQuick => {
+                // The SiLU of a multiple, over that multiple.
+                times(row, 1.702);
+                kernels.silu_mul(row, by);
+                times(row, 1.0 / 1.702);
+            }
+            Activation::GeluErf => {
+                kernels.gelu_exact(row);
+                row.iter_mut().zip(by).for_each(|(value, by)| *value *= by);
+            }
+            Activation::Relu => row
+                .iter_mut()
+                .zip(by)
+                .for_each(|(value, by)| *value = value.max(0.0) * by),
+        }
+    }
+}
+
+/// The SiLU of `row` capped at `limit`, times `by` within `limit` of zero.
+fn silu_within(kernels: &Kernels, row: &mut [f32], by: &[f32], limit: f32) {
+    let mut within = [0.0f32; 256];
+    for (row, by) in row.chunks_mut(256).zip(by.chunks(256)) {
+        let within = &mut within[..row.len()];
+        row.iter_mut().for_each(|value| *value = value.min(limit));
+        for (within, by) in within.iter_mut().zip(by) {
+            *within = by.clamp(-limit, limit);
+        }
+        kernels.silu_mul(row, within);
+    }
 }
 
 /// The limits of a clamped linear map (Gemma 4's `Gemma4ClippableLinear`):
@@ -57,17 +113,38 @@ pub(crate) struct Clamp {
 }
 
 impl Clamp {
-    /// `x` clamped to the limits of the input.
-    pub fn input(self, x: &[f32]) -> Vec<f32> {
-        x.iter()
-            .map(|v| v.clamp(self.input.0, self.input.1))
-            .collect()
+    /// `x` clamped to the limits of the input: `x` itself where all of it is
+    /// within them, and a copy otherwise.
+    pub fn input<'a>(self, projector: &Projector, x: &'a [f32]) -> Cow<'a, [f32]> {
+        let (low, high) = self.input;
+        let outside = AtomicBool::new(false);
+        projector.pool().ranges(x.len(), PIECE, &|range| {
+            // Every value is looked at, which takes less than a branch each.
+            let any = x[range]
+                .iter()
+                .fold(false, |any, &v| any | (v < low) | (v > high));
+            if any {
+                outside.store(true, Ordering::Relaxed);
+            }
+        });
+        if !outside.into_inner() {
+            return Cow::Borrowed(x);
+        }
+        let mut copy = vec![0.0f32; x.len()];
+        in_pieces(projector, &mut copy, PIECE, &|index, piece| {
+            for (out, &v) in piece.iter_mut().zip(&x[index * PIECE..]) {
+                *out = v.clamp(low, high);
+            }
+        });
+        Cow::Owned(copy)
     }
 
     /// `x` clamped to the limits of the output, in place.
-    pub fn output(self, x: &mut [f32]) {
-        x.iter_mut()
-            .for_each(|v| *v = v.clamp(self.output.0, self.output.1));
+    pub fn output(self, projector: &Projector, x: &mut [f32]) {
+        let (low, high) = self.output;
+        in_pieces(projector, x, PIECE, &|_, piece| {
+            piece.iter_mut().for_each(|v| *v = v.clamp(low, high));
+        });
     }
 }
 
@@ -146,6 +223,14 @@ const OUT: usize = 3;
 const UP: usize = 4;
 const GATE: usize = 5;
 const DOWN: usize = 6;
+
+/// The middle of a block's network, kept from one block to the next: up to
+/// [`NETWORK_ROWS`] rows of its up projection, and of its gate.
+#[derive(Default)]
+struct Wide {
+    up: Vec<f32>,
+    gate: Vec<f32>,
+}
 
 /// The blocks of an encoder, and how they run.
 pub(crate) struct Vit {
@@ -457,13 +542,7 @@ impl Vit {
             vec![0.0; n * kv_inner],
         );
         let mut attended = vec![0.0f32; n * inner];
-        // Keys and values repeated for each query head that shares them,
-        // where there are fewer of them.
-        let grouped = self.kv_heads < self.heads;
-        let (mut wide_k, mut wide_v) = match grouped {
-            true => (vec![0.0f32; n * inner], vec![0.0f32; n * inner]),
-            false => (Vec::new(), Vec::new()),
-        };
+        let mut wide = Wide::default();
         // The window of blocks that see the whole image.
         let whole_image = 0..n;
         let scale = self.score_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
@@ -508,51 +587,52 @@ impl Vit {
                 }
             }
             if let Some(rope) = pass.rope {
-                if pass.rope_split {
-                    rotate_split(&mut q, rope, head_dim);
-                    rotate_split(&mut k, rope, head_dim);
-                } else if pass.rope_pairs {
-                    rotate_pairs(&mut q, rope, head_dim);
-                    rotate_pairs(&mut k, rope, head_dim);
-                } else {
-                    let span = pass.rope_span.clone().unwrap_or(0..head_dim);
-                    let parts = pass.rope_parts.max(1);
-                    rotate_rows(&mut q, rope, head_dim, span.clone(), parts);
-                    rotate_rows(&mut k, rope, head_dim, span, parts);
+                let turning = rope.len() / n;
+                for rows in [&mut q, &mut k] {
+                    let width = rows.len() / n;
+                    in_pieces(projector, rows, TURNED * width, &|index, rows| {
+                        let count = rows.len() / width;
+                        let rope = &rope[index * TURNED * turning..][..count * turning];
+                        if pass.rope_split {
+                            rotate_split(rows, rope, head_dim);
+                        } else if pass.rope_pairs {
+                            rotate_pairs(rows, rope, head_dim);
+                        } else {
+                            let span = pass.rope_span.clone().unwrap_or(0..head_dim);
+                            rotate_rows(rows, rope, head_dim, span, pass.rope_parts.max(1));
+                        }
+                    });
                 }
             }
             if self.value_norm {
-                for head in v.chunks_mut(head_dim) {
-                    rms_norm_plain(head, self.eps);
-                }
+                rms_norm_rows(projector, &mut v, head_dim, None, self.eps);
             }
             let all = std::slice::from_ref(&whole_image);
             let windows: &[Range<usize>] = match pass.windows {
                 Some((windows, whole)) if !whole[index] => windows,
                 _ => all,
             };
-            let (keys, values) = match grouped {
-                true => {
-                    let group = self.heads / self.kv_heads;
-                    widen(&k, &mut wide_k, head_dim, self.kv_heads, group);
-                    widen(&v, &mut wide_v, head_dim, self.kv_heads, group);
-                    (&wide_k[..], &wide_v[..])
-                }
-                false => (&k[..], &v[..]),
-            };
             let first_bias = extras.first_bias.as_deref();
             match pass.band.filter(|(_, banded)| banded[index]) {
-                Some((radius, _)) => attend_band(
-                    projector,
-                    &q,
-                    keys,
-                    values,
-                    (self.heads, n),
-                    radius,
-                    scale,
-                    first_bias,
-                    &mut attended,
-                ),
+                Some((radius, _)) => {
+                    // The first row's bias, where a query sees that row.
+                    let near = |head: usize, _: usize, key: usize, scores: &mut [f32]| {
+                        if let (Some(first), 0) = (first_bias, key) {
+                            scores[0] += first[head];
+                        }
+                    };
+                    attend_band(
+                        projector,
+                        &q,
+                        &k,
+                        &v,
+                        (self.heads, n),
+                        (radius, radius),
+                        scale,
+                        Some(&near),
+                        &mut attended,
+                    );
+                }
                 None => {
                     // The first row's bias, where there is one, joins any
                     // other.
@@ -571,8 +651,8 @@ impl Vit {
                     attend_biased(
                         projector,
                         &q,
-                        keys,
-                        values,
+                        &k,
+                        &v,
                         self.heads,
                         windows,
                         scale,
@@ -590,7 +670,7 @@ impl Vit {
                 &mut h,
             );
             if let Some(scales) = &extras.ls1 {
-                scale_rows(&mut h, scales);
+                scale_rows(projector, &mut h, scales);
             }
             if let Some(norm) = &extras.attn_post_norm {
                 let input = h.clone();
@@ -600,12 +680,12 @@ impl Vit {
                 let input = h.clone();
                 self.norm(projector, &input, &block.norm1, &mut h);
             }
-            add(x, &h);
+            add_all(projector, x, &h);
             match self.norm_after {
                 false => self.norm(projector, x, &block.norm2, &mut h),
                 true => h.copy_from_slice(x),
             }
-            self.network(projector, block, &mut h);
+            self.network(projector, block, &mut h, &mut wide);
             if self.norm_after {
                 let input = h.clone();
                 self.norm(projector, &input, &block.norm2, &mut h);
@@ -615,11 +695,11 @@ impl Vit {
                 self.norm(projector, &input, norm, &mut h);
             }
             if let Some(scales) = &extras.ls2 {
-                scale_rows(&mut h, scales);
+                scale_rows(projector, &mut h, scales);
             }
-            add(x, &h);
+            add_all(projector, x, &h);
             if let Some(scales) = &extras.ls_out {
-                scale_rows(x, scales);
+                scale_rows(projector, x, scales);
             }
             if pass.taps.contains(&index) {
                 tap(index, x)?;
@@ -640,13 +720,17 @@ impl Vit {
     fn norm(&self, projector: &Projector, x: &[f32], norm: &Norm, out: &mut [f32]) {
         match self.rms {
             true => {
-                out.copy_from_slice(x);
-                for row in out.chunks_mut(norm.gain.len()) {
-                    rms_norm(row, &norm.gain, self.eps);
-                    if !norm.bias.is_empty() {
-                        add(row, &norm.bias);
+                let d = norm.gain.len();
+                let len = whole_rows(d);
+                in_pieces(projector, out, len, &|index, rows| {
+                    rows.copy_from_slice(&x[index * len..][..rows.len()]);
+                    for row in rows.chunks_mut(d) {
+                        rms_norm(row, &norm.gain, self.eps);
+                        if !norm.bias.is_empty() {
+                            add(row, &norm.bias);
+                        }
                     }
-                }
+                });
             }
             false => layer_norm_rows(projector, x, norm, self.eps, out),
         }
@@ -656,24 +740,24 @@ impl Vit {
     /// [`NETWORK_ROWS`] at a time so that its wide middle stays small. With a
     /// gate, the activation of the gate times the up projection, as
     /// llama.cpp's `build_ffn` does. Without, the activation of the up
-    /// projection alone.
-    fn network(&self, projector: &Projector, block: &Block, h: &mut [f32]) {
+    /// projection alone. `wide` keeps that middle for the next block.
+    fn network(&self, projector: &Projector, block: &Block, h: &mut [f32], wide: &mut Wide) {
         let (up_map, gate_map, down_map) = match &block.network {
             Network::Dense { up, gate, down } => (up, gate, down),
             Network::Experts(experts) => return self.experts(projector, experts, h),
         };
         let (d, n_ff) = (self.width, up_map.rows);
-        let rows = NETWORK_ROWS;
+        let rows = NETWORK_ROWS.min(h.len() / d);
         let kernels = projector.kernels();
-        let mut up = vec![0.0f32; rows * n_ff];
-        let mut gate = vec![0.0f32; if gate_map.is_some() { rows * n_ff } else { 0 }];
-        let ones = vec![1.0f32; n_ff];
+        let Wide { up, gate } = wide;
+        up.resize(rows * n_ff, 0.0);
+        gate.resize(if gate_map.is_some() { rows * n_ff } else { 0 }, 0.0);
         for chunk in h.chunks_mut(rows * d) {
             let count = chunk.len() / d;
             let up = &mut up[..count * n_ff];
             // What the activation is taken of, and what it is multiplied by.
             let clamps = &block.extras.clamps;
-            let (active, by): (&mut [f32], &[f32]) = match gate_map {
+            let (active, by): (&mut [f32], Option<&[f32]>) = match gate_map {
                 Some(gate_map) if clamps[UP].is_none() && clamps[GATE].is_none() => {
                     let gate = &mut gate[..count * n_ff];
                     multiply(
@@ -682,53 +766,28 @@ impl Vit {
                         d,
                         &mut [(gate_map, &mut *gate), (up_map, &mut *up)],
                     );
-                    (gate, up)
+                    (gate, Some(up))
                 }
                 Some(gate_map) => {
                     let gate = &mut gate[..count * n_ff];
                     clamped(projector, chunk, d, gate_map, clamps[GATE], gate);
                     clamped(projector, chunk, d, up_map, clamps[UP], up);
-                    (gate, up)
+                    (gate, Some(up))
                 }
                 None => {
                     clamped(projector, chunk, d, up_map, clamps[UP], up);
-                    (up, &ones)
+                    (up, None)
                 }
             };
-            // The activation, a few rows on each thread.
-            let gated = gate_map.is_some();
-            let clamp = self.swiglu_clamp.filter(|_| gated);
-            let (activation, active_at) = (self.activation, super::SharedOut(active.as_mut_ptr()));
-            projector.pool().ranges(count, 16, &|rows: Range<usize>| {
-                for index in rows {
-                    // SAFETY: each row is taken by one thread, inside `active`.
-                    let row = unsafe { active_at.slice(index * n_ff, n_ff) };
-                    let by = match gated {
-                        true => &by[index * n_ff..(index + 1) * n_ff],
-                        false => by,
-                    };
-                    match activation {
-                        Activation::Gelu => kernels.gelu_mul(row, by),
-                        Activation::Silu => match clamp {
-                            Some(limit) => {
-                                for (value, &by) in row.iter_mut().zip(by) {
-                                    let gate = value.min(limit);
-                                    *value = gate / (1.0 + (-gate).exp()) * by.clamp(-limit, limit);
-                                }
-                            }
-                            None => kernels.silu_mul(row, by),
-                        },
-                        Activation::GeluQuick => {
-                            for (value, by) in row.iter_mut().zip(by) {
-                                *value = *value / (1.0 + (-1.702 * *value).exp()) * by;
-                            }
-                        }
-                        Activation::GeluErf => {
-                            for (value, by) in row.iter_mut().zip(by) {
-                                *value = super::whisper::gelu_exact(*value) * by;
-                            }
-                        }
+            let (activation, limit) = (self.activation, self.swiglu_clamp);
+            in_pieces(projector, active, PIECE, &|index, piece| {
+                let by = by.map(|by| &by[index * PIECE..][..piece.len()]);
+                match (by, activation, limit) {
+                    (Some(by), Activation::Silu, Some(limit)) => {
+                        silu_within(kernels, piece, by, limit);
                     }
+                    (Some(by), ..) => activation.gate(kernels, piece, by),
+                    (None, ..) => activation.apply(kernels, piece),
                 }
             });
             let out = match gate_map {
@@ -822,9 +881,9 @@ fn clamped(
     match clamp {
         None => multiply(projector, x, cols, &mut [(map, out)]),
         Some(clamp) => {
-            let input = clamp.input(x);
+            let input = clamp.input(projector, x);
             multiply(projector, &input, cols, &mut [(map, &mut *out)]);
-            clamp.output(out);
+            clamp.output(projector, out);
         }
     }
 }
@@ -855,9 +914,114 @@ pub(crate) fn multiply(
     }
 }
 
+/// Floats a thread takes at a time where each is changed by itself. Fewer
+/// are not worth waking a thread for.
+const PIECE: usize = 16 * 1024;
+
+/// Rows whose heads a thread turns at a time.
+const TURNED: usize = 32;
+
+/// As many whole rows of `width` as make a [`PIECE`], in floats.
+fn whole_rows(width: usize) -> usize {
+    (PIECE / width.max(1)).max(1) * width.max(1)
+}
+
+/// Calls `each` with the pieces of `x`, `len` floats long but for the last,
+/// and the number of each, on the projector's threads.
+pub(crate) fn in_pieces(
+    projector: &Projector,
+    x: &mut [f32],
+    len: usize,
+    each: &(dyn Fn(usize, &mut [f32]) + Sync),
+) {
+    let (total, len) = (x.len(), len.max(1));
+    let at = super::SharedOut(x.as_mut_ptr());
+    projector.pool().ranges(total, len, &|range: Range<usize>| {
+        // SAFETY: the ranges are disjoint and lie inside `x`.
+        let piece = unsafe { at.slice(range.start, range.len()) };
+        each(range.start / len, piece);
+    });
+}
+
+/// The activation of every value of `x`, on the projector's threads.
+pub(crate) fn activate(projector: &Projector, activation: Activation, x: &mut [f32]) {
+    let kernels = projector.kernels();
+    in_pieces(projector, x, PIECE, &|_, piece| {
+        activation.apply(kernels, piece)
+    });
+}
+
+/// The activation of every value of `x`, times that of `by`, on the
+/// projector's threads: the middle of a gated network.
+pub(crate) fn gate(projector: &Projector, activation: Activation, x: &mut [f32], by: &[f32]) {
+    let kernels = projector.kernels();
+    in_pieces(projector, x, PIECE, &|index, piece| {
+        let by = &by[index * PIECE..][..piece.len()];
+        activation.gate(kernels, piece, by);
+    });
+}
+
+/// [`gate`] with SiLU, both sides kept within `limit` where there is one.
+pub(crate) fn gate_within(projector: &Projector, limit: Option<f32>, x: &mut [f32], by: &[f32]) {
+    let Some(limit) = limit else {
+        return gate(projector, Activation::Silu, x, by);
+    };
+    in_pieces(projector, x, PIECE, &|index, piece| {
+        let by = &by[index * PIECE..][..piece.len()];
+        silu_within(projector.kernels(), piece, by, limit);
+    });
+}
+
+/// The gated linear unit of rows of `2 * width`: the first half of each
+/// times the sigmoid of the second.
+pub(crate) fn glu(projector: &Projector, x: &[f32], width: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len() / 2];
+    let len = whole_rows(width);
+    in_pieces(projector, &mut out, len, &|index, rows| {
+        let x = &x[2 * index * len..];
+        for (out, row) in rows.chunks_mut(width).zip(x.chunks(2 * width)) {
+            let (values, gates) = row.split_at(width);
+            for ((out, value), gate) in out.iter_mut().zip(values).zip(gates) {
+                *out = value / (1.0 + exp_approx(-gate));
+            }
+        }
+    });
+    out
+}
+
 /// `x += y`.
 pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+}
+
+/// `x += y` for many rows, on the projector's threads.
+pub(crate) fn add_all(projector: &Projector, x: &mut [f32], y: &[f32]) {
+    in_pieces(projector, x, PIECE, &|index, piece| {
+        add(piece, &y[index * PIECE..]);
+    });
+}
+
+/// `x += by * y` for many rows, on the projector's threads.
+pub(crate) fn add_scaled(projector: &Projector, x: &mut [f32], y: &[f32], by: f32) {
+    in_pieces(projector, x, PIECE, &|index, piece| {
+        let y = &y[index * PIECE..];
+        piece.iter_mut().zip(y).for_each(|(x, y)| *x += by * y);
+    });
+}
+
+/// The sum of `f` of every value of `x` in double precision, eight sums
+/// side by side, which the compiler turns into vectors.
+#[inline(always)]
+fn sum_of(x: &[f32], f: impl Fn(f64) -> f64) -> f64 {
+    let mut sums = [0.0f64; 8];
+    let mut eights = x.chunks_exact(8);
+    for eight in &mut eights {
+        for (sum, &value) in sums.iter_mut().zip(eight) {
+            *sum += f(f64::from(value));
+        }
+    }
+    let rest = eights.remainder().iter().map(|&value| f(f64::from(value)));
+    sums.iter().sum::<f64>() + rest.sum::<f64>()
 }
 
 /// LayerNorm of each row of `x` into `out`, with what was learned. The sums
@@ -891,32 +1055,49 @@ pub(crate) fn layer_norm_rows(
 /// gains, plus the biases.
 pub(crate) fn layer_norm(x: &[f32], norm: &Norm, eps: f32, out: &mut [f32]) {
     let n = x.len() as f64;
-    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-    let variance = x
-        .iter()
-        .map(|&v| (f64::from(v) - mean).powi(2))
-        .sum::<f64>()
-        / n;
+    let mean = sum_of(x, |value| value) / n;
+    let variance = sum_of(x, |value| (value - mean) * (value - mean)) / n;
     let scale = 1.0 / (variance + f64::from(eps)).sqrt();
-    for (i, (out, &v)) in out.iter_mut().zip(x).enumerate() {
-        let mut value = ((f64::from(v) - mean) * scale) as f32;
-        if let Some(gain) = norm.gain.get(i) {
-            value *= gain;
-        }
-        if let Some(bias) = norm.bias.get(i) {
-            value += bias;
-        }
-        *out = value;
+    for (out, &value) in out.iter_mut().zip(x) {
+        *out = ((f64::from(value) - mean) * scale) as f32;
     }
+    out.iter_mut()
+        .zip(&norm.gain)
+        .for_each(|(v, gain)| *v *= gain);
+    add(out, &norm.bias);
 }
 
 /// RMS norm of one row, times the gains.
 pub(crate) fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
-    let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
-    let scale = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
+    let scale = rms_scale(x, eps);
     for (value, gain) in x.iter_mut().zip(gain) {
         *value *= scale * gain;
     }
+}
+
+/// What brings a row to a mean square of one.
+fn rms_scale(x: &[f32], eps: f32) -> f32 {
+    let mean = sum_of(x, |value| value * value) / x.len() as f64;
+    (1.0 / (mean + f64::from(eps)).sqrt()) as f32
+}
+
+/// RMS norm of each row of `x`, `width` wide, in place and times the gains
+/// where there are some, on the projector's threads.
+pub(crate) fn rms_norm_rows(
+    projector: &Projector,
+    x: &mut [f32],
+    width: usize,
+    gains: Option<&[f32]>,
+    eps: f32,
+) {
+    in_pieces(projector, x, whole_rows(width), &|_, rows| {
+        for row in rows.chunks_mut(width) {
+            match gains {
+                Some(gains) => rms_norm(row, gains, eps),
+                None => rms_norm_plain(row, eps),
+            }
+        }
+    });
 }
 
 /// Turns the dimensions `span` of each head of each row of `rows` by its
@@ -943,6 +1124,27 @@ fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, span: Range<usiz
             }
         }
     }
+}
+
+/// Turns every head of the rows of `rows`, `width` wide, by the angles of
+/// their row in `rope`, a cosine and a sine for each pair, in NEOX's layout:
+/// the first half of a head pairs with its second. Where the rope has fewer
+/// rows it starts over. On the projector's threads.
+pub(crate) fn rotate(
+    projector: &Projector,
+    rows: &mut [f32],
+    width: usize,
+    rope: &[f32],
+    head_dim: usize,
+) {
+    let places = rope.len() / head_dim;
+    in_pieces(projector, rows, TURNED * width, &|index, rows| {
+        for (row, values) in rows.chunks_mut(width).enumerate() {
+            let place = (index * TURNED + row) % places;
+            let angles = &rope[place * head_dim..][..head_dim];
+            rotate_rows(values, angles, head_dim, 0..head_dim, 1);
+        }
+    });
 }
 
 /// Turns each head of each row with two angles a pair: the first half of a
@@ -983,18 +1185,19 @@ fn rotate_pairs(rows: &mut [f32], rope: &[f32], head_dim: usize) {
 
 /// RMS norm of one row without gains.
 fn rms_norm_plain(x: &mut [f32], eps: f32) {
-    let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
-    let scale = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
+    let scale = rms_scale(x, eps);
     x.iter_mut().for_each(|value| *value *= scale);
 }
 
 /// Each row of `x` times `scales`, element by element.
-fn scale_rows(x: &mut [f32], scales: &[f32]) {
-    for row in x.chunks_mut(scales.len()) {
-        row.iter_mut()
-            .zip(scales)
-            .for_each(|(value, scale)| *value *= scale);
-    }
+pub(crate) fn scale_rows(projector: &Projector, x: &mut [f32], scales: &[f32]) {
+    in_pieces(projector, x, whole_rows(scales.len()), &|_, rows| {
+        for row in rows.chunks_mut(scales.len()) {
+            row.iter_mut()
+                .zip(scales)
+                .for_each(|(value, scale)| *value *= scale);
+        }
+    });
 }
 
 /// The clamps of the map `{name}.weight`, from the scalars beside it where
@@ -1028,6 +1231,10 @@ type Buffers = (Vec<f32>, Vec<f32>);
 
 /// Keys or values met in a step of the depth of [`attend`]'s mix.
 const KEYS_AT_ONCE: usize = 256;
+
+/// The least weight of a key that attention still counts where a bias may
+/// hide some.
+const LEAST_WEIGHT: f32 = 1e-30;
 
 /// Attention of each row of `q` to the rows of `k` and `v` in its window,
 /// every head apart, into `out`. Windows cover the rows in order.
@@ -1095,31 +1302,111 @@ pub(crate) fn attend_after(
     bias: Option<Bias<'_>>,
     out: &mut [f32],
 ) {
-    let n = windows.last().map_or(0, |window| window.end);
-    let width = q.len() / n.max(1);
-    let head_dim = width / heads;
+    let n = windows.last().map_or(0, |window| window.end).max(1);
+    let heads = Heads::of(q.len() / n, k.len() / n, heads);
+    let sights: Vec<Sight> = windows
+        .iter()
+        .map(|window| Sight {
+            queries: window.start + skip.min(window.len())..window.end,
+            keys: window.clone(),
+        })
+        .collect();
+    attend_sights(projector, q, k, v, heads, &sights, scale, bias, out);
+}
+
+/// Queries that see the same keys: rows of the one, and rows of the other.
+#[derive(Clone, Debug)]
+pub(crate) struct Sight {
+    pub queries: Range<usize>,
+    pub keys: Range<usize>,
+}
+
+/// The heads of an attention.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Heads {
+    /// Heads of the queries, `dim` wide each.
+    count: usize,
+    /// Heads of the keys and the values, each read by as many of the
+    /// queries' in turn.
+    shared: usize,
+    dim: usize,
+}
+
+impl Heads {
+    /// `count` heads of queries in rows of `width`, with keys and values in
+    /// rows of `kv_width`, which is less where heads share them.
+    pub fn of(width: usize, kv_width: usize, count: usize) -> Heads {
+        let dim = width / count;
+        Heads {
+            count,
+            shared: (kv_width / dim.max(1)).max(1),
+            dim,
+        }
+    }
+}
+
+/// What says which rows of its sight's keys a query sees, where it does not
+/// see them all. A later query sees no earlier ones than those before it.
+type Seen<'a> = &'a (dyn Fn(usize) -> Range<usize> + Sync);
+
+/// Attention of the queries of each of `sights` to its keys, with `bias` on
+/// their scores where it is given. The rows of `out` that no sight has as
+/// queries are left as they are.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_sights(
+    projector: &Projector,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: Heads,
+    sights: &[Sight],
+    scale: f32,
+    bias: Option<Bias<'_>>,
+    out: &mut [f32],
+) {
+    attend_seen(projector, q, k, v, heads, sights, None, scale, bias, out);
+}
+
+/// The attention that the others are cases of: [`attend_sights`], where
+/// each query sees the part of its sight's keys that `seen` says. The
+/// scores that `bias` gets are those of that part.
+#[allow(clippy::too_many_arguments)]
+fn attend_seen(
+    projector: &Projector,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: Heads,
+    sights: &[Sight],
+    seen: Option<Seen<'_>>,
+    scale: f32,
+    bias: Option<Bias<'_>>,
+    out: &mut [f32],
+) {
+    let head_dim = heads.dim;
+    let (width, kv_width) = (heads.count * head_dim, heads.shared * head_dim);
     let dim_panels = head_dim.div_ceil(GEMM_COLS);
-    // Where the panels of each window start, for one head.
+    // Where the panels of each sight start, for one head.
     let (mut key_at, mut value_at) = (Vec::new(), Vec::new());
     let (mut keys_size, mut values_size) = (0, 0);
-    for window in windows {
+    for sight in sights {
         key_at.push(keys_size);
         value_at.push(values_size);
-        keys_size += window.len().div_ceil(GEMM_COLS) * GEMM_COLS * head_dim;
-        values_size += dim_panels * window.len() * GEMM_COLS;
+        keys_size += sight.keys.len().div_ceil(GEMM_COLS) * GEMM_COLS * head_dim;
+        values_size += dim_panels * sight.keys.len() * GEMM_COLS;
     }
-    let mut keys = vec![0.0f32; heads * keys_size];
-    let mut values = vec![0.0f32; heads * values_size];
-    let pool = projector.pool();
+    let mut keys = vec![0.0f32; heads.shared * keys_size];
+    let mut values = vec![0.0f32; heads.shared * values_size];
+    let (pool, kernels) = (projector.pool(), projector.kernels());
     let (keys_at, values_at) = (
         super::SharedOut(keys.as_mut_ptr()),
         super::SharedOut(values.as_mut_ptr()),
     );
-    pool.run(heads * windows.len(), &|unit| {
-        let (head, index) = (unit / windows.len(), unit % windows.len());
-        let window = &windows[index];
-        let len = window.len();
-        // SAFETY: each unit packs the panels of its own head and window.
+    pool.run(heads.shared * sights.len(), &|unit| {
+        let (head, index) = (unit / sights.len(), unit % sights.len());
+        let seen = &sights[index].keys;
+        let len = seen.len();
+        // SAFETY: each unit packs the panels of its own head and sight.
         let (keys, values) = unsafe {
             let keys_len = len.div_ceil(GEMM_COLS) * GEMM_COLS * head_dim;
             let keys = keys_at.slice(head * keys_size + key_at[index], keys_len);
@@ -1129,52 +1416,76 @@ pub(crate) fn attend_after(
             );
             (keys, values)
         };
-        for (t, row) in window.clone().enumerate() {
-            let from = row * width + head * head_dim;
-            let (panel, lane) = (t / GEMM_COLS, t % GEMM_COLS);
-            let panel = &mut keys[panel * head_dim * GEMM_COLS..];
-            for (d, &value) in k[from..from + head_dim].iter().enumerate() {
-                panel[d * GEMM_COLS + lane] = value;
+        // The keys of sixteen rows side by side in a panel, for a query to
+        // score them at once.
+        let row_at = |t: usize| (seen.start + t) * kv_width + head * head_dim;
+        for (index, panel) in keys.chunks_exact_mut(head_dim * GEMM_COLS).enumerate() {
+            let first = index * GEMM_COLS;
+            if first + GEMM_COLS <= len {
+                kernels.to_panel(&k[row_at(first)..], kv_width, panel);
+                continue;
             }
-            for (d, &value) in v[from..from + head_dim].iter().enumerate() {
-                let (panel, lane) = (d / GEMM_COLS, d % GEMM_COLS);
-                values[(panel * len + t) * GEMM_COLS + lane] = value;
+            for (lane, t) in (first..len).enumerate() {
+                let row = &k[row_at(t)..][..head_dim];
+                let places = panel[lane..].iter_mut().step_by(GEMM_COLS);
+                places.zip(row).for_each(|(to, &value)| *to = value);
+            }
+        }
+        // The values as they are, sixteen of each row after sixteen.
+        for (index, panel) in values.chunks_exact_mut(len.max(1) * GEMM_COLS).enumerate() {
+            let dims = index * GEMM_COLS..((index + 1) * GEMM_COLS).min(head_dim);
+            for (t, to) in panel.chunks_exact_mut(GEMM_COLS).enumerate() {
+                let row = &v[row_at(t)..][..head_dim];
+                to[..dims.len()].copy_from_slice(&row[dims.clone()]);
             }
         }
     });
-    // Units: a head and up to `QUERIES` queries of one window.
+    // Units: a head and up to `QUERIES` queries of one sight.
     let mut units = Vec::new();
-    for (index, window) in windows.iter().enumerate() {
-        let first = window.start + skip.min(window.len());
-        for start in (first..window.end).step_by(QUERIES) {
-            let queries = start..(start + QUERIES).min(window.end);
-            for head in 0..heads {
+    for (index, sight) in sights.iter().enumerate() {
+        for start in sight.queries.clone().step_by(QUERIES) {
+            let queries = start..(start + QUERIES).min(sight.queries.end);
+            for head in 0..heads.count {
                 units.push((head, queries.clone(), index));
             }
         }
     }
-    let kernels = projector.kernels();
     let out_at = super::SharedOut(out.as_mut_ptr());
     let slots: Vec<std::sync::Mutex<Buffers>> = (0..pool.threads())
         .map(|_| std::sync::Mutex::default())
         .collect();
     let mixed_width = dim_panels * GEMM_COLS;
+    // The queries' heads that read one head of keys and values.
+    let group = heads.count / heads.shared;
     pool.run_slotted(units.len(), &|unit, slot| {
         let (head, queries, index) = &units[unit];
         let (head, index) = (*head, *index);
-        let window = &windows[index];
+        let kv_head = head / group;
         let mut buffers = slots[slot].lock().unwrap_or_else(|p| p.into_inner());
         let (scores, mixed) = &mut *buffers;
-        let (count, len) = (queries.len(), window.len());
+        let all = &sights[index].keys;
+        let (count, len) = (queries.len(), all.len());
         let padded = len.div_ceil(GEMM_COLS) * GEMM_COLS;
+        // The keys that the queries from one of the unit's to another see.
+        let reach = |from: usize, to: usize| match seen {
+            Some(seen) => {
+                let (first, last) = (seen(queries.start + from), seen(queries.start + to));
+                first.start - all.start..last.end - all.start
+            }
+            None => 0..len,
+        };
         scores.clear();
         scores.resize(count * padded, 0.0);
-        let keys = &keys[head * keys_size + key_at[index]..];
+        let keys = &keys[kv_head * keys_size + key_at[index]..];
         for panel in 0..len.div_ceil(GEMM_COLS) {
             let steps = &keys[panel * head_dim * GEMM_COLS..(panel + 1) * head_dim * GEMM_COLS];
             let cols = GEMM_COLS.min(len - panel * GEMM_COLS);
             for group in (0..count).step_by(GEMM_ROWS) {
                 let size = GEMM_ROWS.min(count - group);
+                let reached = reach(group, group + size - 1);
+                if (panel + 1) * GEMM_COLS <= reached.start || panel * GEMM_COLS >= reached.end {
+                    continue;
+                }
                 let first = (queries.start + group) * width + head * head_dim;
                 let a = &q[first..first + (size - 1) * width + head_dim];
                 let at = group * padded + panel * GEMM_COLS;
@@ -1182,26 +1493,43 @@ pub(crate) fn attend_after(
                 kernels.gemm(a, width, size, steps, c, padded, cols);
             }
         }
-        for (at, row) in scores.chunks_mut(padded).enumerate() {
-            let row = &mut row[..len];
+        for (at, row) in scores.chunks_mut(padded.max(1)).enumerate() {
+            let reached = reach(at, at);
+            row[..reached.start].fill(0.0);
+            row[reached.end..].fill(0.0);
+            let row = &mut row[reached];
             row.iter_mut().for_each(|score| *score *= scale);
             if let Some(bias) = bias {
                 bias(head, index, queries.start + at, row);
             }
             kernels.softmax(row);
+            // A bias that hides a key leaves it a weight so small that its
+            // products have no full precision, which processors are slow at.
+            if bias.is_some() {
+                for weight in row.iter_mut() {
+                    *weight = if *weight < LEAST_WEIGHT { 0.0 } else { *weight };
+                }
+            }
         }
         mixed.clear();
         mixed.resize(count * mixed_width, 0.0);
-        let values = &values[head * values_size + value_at[index]..];
+        let values = &values[kv_head * values_size + value_at[index]..];
         for panel in 0..dim_panels {
             let cols = GEMM_COLS.min(head_dim - panel * GEMM_COLS);
             for from in (0..len).step_by(KEYS_AT_ONCE) {
-                let depth = KEYS_AT_ONCE.min(len - from);
-                let at = (panel * len + from) * GEMM_COLS;
-                let steps = &values[at..at + depth * GEMM_COLS];
                 for group in (0..count).step_by(GEMM_ROWS) {
                     let size = GEMM_ROWS.min(count - group);
-                    let first = group * padded + from;
+                    // The keys of this stretch that the group sees.
+                    let reached = reach(group, group + size - 1);
+                    let from_key = from.max(reached.start);
+                    let to_key = (from + KEYS_AT_ONCE).min(reached.end);
+                    if from_key >= to_key {
+                        continue;
+                    }
+                    let depth = to_key - from_key;
+                    let at = (panel * len + from_key) * GEMM_COLS;
+                    let steps = &values[at..at + depth * GEMM_COLS];
+                    let first = group * padded + from_key;
                     let a = &scores[first..first + (size - 1) * padded + depth];
                     let at = group * mixed_width + panel * GEMM_COLS;
                     let c = &mut mixed[at..at + (size - 1) * mixed_width + cols];
@@ -1221,12 +1549,16 @@ pub(crate) fn attend_after(
 /// their bands reach.
 const BAND_ROWS: usize = 128;
 
-/// Attention within a band, as MiMo-V2.5's windowed blocks attend: each of
-/// the `n` rows sees the rows no more than `radius` places before or after
-/// it. The rows go in stretches of [`BAND_ROWS`], each with the keys its
-/// band reaches, through [`attend_after`], whose queries past the stretch
-/// are left out of `out`. `first` adds each head's bias to the score of the
-/// first row, where a query's band reaches it.
+/// What [`attend_band`] calls to change the scores of a query: with the
+/// head, the query's row, the first key it sees and its scaled scores, one
+/// for each key it sees.
+pub(crate) type Near<'a> = &'a (dyn Fn(usize, usize, usize, &mut [f32]) + Sync);
+
+/// Attention within a band: each of the `n` rows sees the rows no more than
+/// `reach` places before and after it, as MiMo-V2.5's windowed blocks and
+/// the encoders of sounds attend. The queries go in stretches of
+/// [`BAND_ROWS`], each with the keys its bands reach. `near` changes a
+/// query's scores where it is given.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attend_band(
     projector: &Projector,
@@ -1234,47 +1566,53 @@ pub(crate) fn attend_band(
     k: &[f32],
     v: &[f32],
     (heads, n): (usize, usize),
-    radius: usize,
+    reach: (usize, usize),
     scale: f32,
-    first: Option<&[f32]>,
+    near: Option<Near<'_>>,
     out: &mut [f32],
 ) {
-    let width = q.len() / n.max(1);
-    let mut part = Vec::new();
-    for start in (0..n).step_by(BAND_ROWS) {
-        let end = (start + BAND_ROWS).min(n);
-        let (from, to) = (start.saturating_sub(radius), (end + radius).min(n));
-        let len = to - from;
-        part.clear();
-        part.resize(len * width, 0.0);
-        let band = |head: usize, _: usize, row: usize, scores: &mut [f32]| {
-            let at = from + row;
-            for (key, score) in scores.iter_mut().enumerate() {
-                if (from + key).abs_diff(at) > radius {
-                    *score = f32::NEG_INFINITY;
-                }
+    let rows = n.max(1);
+    let heads = Heads::of(q.len() / rows, k.len() / rows, heads);
+    let seen = |query: usize| {
+        let end = query.saturating_add(reach.1).saturating_add(1);
+        query.saturating_sub(reach.0)..end.min(n)
+    };
+    // Where every row sees every row, all queries are one stretch.
+    let stretch = match reach.0.min(reach.1).saturating_add(1) >= n {
+        true => rows,
+        false => BAND_ROWS,
+    };
+    let sights: Vec<Sight> = (0..n)
+        .step_by(stretch)
+        .map(|start| {
+            let end = (start + stretch).min(n);
+            Sight {
+                queries: start..end,
+                keys: seen(start).start..seen(end - 1).end,
             }
-            if let Some(first) = first.filter(|_| from == 0 && at <= radius) {
-                scores[0] += first[head];
-            }
-        };
-        let rows = from * width..to * width;
-        let window = 0..len;
-        attend_after(
-            projector,
-            &q[rows.clone()],
-            &k[rows.clone()],
-            &v[rows],
-            heads,
-            std::slice::from_ref(&window),
-            start - from,
-            scale,
-            Some(&band),
-            &mut part,
-        );
-        out[start * width..end * width]
-            .copy_from_slice(&part[(start - from) * width..(end - from) * width]);
-    }
+        })
+        .collect();
+    let biased = |head: usize, _: usize, query: usize, scores: &mut [f32]| {
+        if let Some(near) = near {
+            near(head, query, seen(query).start, scores);
+        }
+    };
+    let bias: Option<Bias<'_>> = match near {
+        Some(_) => Some(&biased),
+        None => None,
+    };
+    attend_seen(
+        projector,
+        q,
+        k,
+        v,
+        heads,
+        &sights,
+        Some(&seen),
+        scale,
+        bias,
+        out,
+    );
 }
 
 /// A matrix of the file whose stored shape is not the one the multiply
@@ -1316,23 +1654,271 @@ pub(crate) fn matrix_of(projector: &Projector, name: &str, rows: usize) -> Resul
     })
 }
 
-/// Rows of `kv_heads` heads of `head_dim` in `rows`, each head repeated
-/// `group` times into `out`, for the query heads that share it.
-fn widen(rows: &[f32], out: &mut [f32], head_dim: usize, kv_heads: usize, group: usize) {
-    let width = kv_heads * head_dim;
-    for (row, wide) in rows.chunks(width).zip(out.chunks_mut(width * group)) {
-        for (head, values) in row.chunks(head_dim).enumerate() {
-            for copy in 0..group {
-                let at = (head * group + copy) * head_dim;
-                wide[at..at + head_dim].copy_from_slice(values);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::projector::tests::tiny_on;
     use super::*;
+    use crate::testing::Rng;
+
+    /// Attention a number at a time, in double precision: of `rows` queries,
+    /// each to the keys that `seen` gives it, with `more` added to the
+    /// scores. `heads` of queries read `shared` of keys and values in turn.
+    #[allow(clippy::too_many_arguments)]
+    fn plain(
+        [q, k, v]: [&[f32]; 3],
+        rows: usize,
+        (heads, shared, dim): (usize, usize, usize),
+        scale: f32,
+        seen: impl Fn(usize) -> Range<usize>,
+        more: impl Fn(usize, usize, usize) -> f32,
+    ) -> Vec<f64> {
+        let mut out = vec![0.0f64; rows * heads * dim];
+        for query in 0..rows {
+            for head in 0..heads {
+                let kv_head = head * shared / heads;
+                let part = |rows: &[f32], row: usize, heads: usize, head: usize| -> Vec<f64> {
+                    let at = (row * heads + head) * dim;
+                    rows[at..at + dim].iter().map(|&v| f64::from(v)).collect()
+                };
+                let own = part(q, query, heads, head);
+                let scores: Vec<f64> = seen(query)
+                    .map(|key| {
+                        let key_part = part(k, key, shared, kv_head);
+                        let dot: f64 = own.iter().zip(&key_part).map(|(a, b)| a * b).sum();
+                        dot * f64::from(scale) + f64::from(more(head, query, key))
+                    })
+                    .collect();
+                let top = scores.iter().copied().fold(f64::MIN, f64::max);
+                let total: f64 = scores.iter().map(|score| (score - top).exp()).sum();
+                let target = &mut out[(query * heads + head) * dim..][..dim];
+                for (key, score) in seen(query).zip(&scores) {
+                    let weight = (score - top).exp() / total;
+                    for (out, value) in target.iter_mut().zip(part(v, key, shared, kv_head)) {
+                        *out += weight * value;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn close(got: &[f32], want: &[f64], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (index, (&got, want)) in got.iter().zip(want).enumerate() {
+            let off = (f64::from(got) - want).abs();
+            assert!(off < 1e-5, "{what} at {index}: {got} for {want}");
+        }
+    }
+
+    #[test]
+    fn attention_matches_a_plain_one() {
+        let projector = tiny_on(3);
+        let mut rng = Rng(21);
+        let n = 150;
+        let nothing = |_: usize, _: usize, _: usize| 0.0f32;
+        // Heads of a whole panel and of a part of one, each with its own
+        // keys and with keys that two share.
+        for (heads, shared, dim) in [(3, 3, 16), (4, 2, 20), (4, 1, 5)] {
+            let q = rng.floats(n * heads * dim, -1.0, 1.0);
+            let k = rng.floats(n * shared * dim, -1.0, 1.0);
+            let v = rng.floats(n * shared * dim, -1.0, 1.0);
+            let (rows, shape) = ([&q[..], &k[..], &v[..]], (heads, shared, dim));
+            let what = |form: &str| format!("{form}, heads {shape:?}");
+            // Windows, and the queries of each after its first ten rows.
+            let windows = [0..70, 70..n];
+            let window_of = |query: usize| windows[usize::from(query >= 70)].clone();
+            let mut got = vec![0.0f32; q.len()];
+            attend(&projector, &q, &k, &v, heads, &windows, 0.5, &mut got);
+            let want = plain(rows, n, shape, 0.5, window_of, nothing);
+            close(&got, &want, &what("windows"));
+            let mut after = vec![7.0f32; q.len()];
+            attend_after(
+                &projector, &q, &k, &v, heads, &windows, 10, 0.5, None, &mut after,
+            );
+            let width = heads * dim;
+            assert!(after[..10 * width].iter().all(|&value| value == 7.0));
+            assert_eq!(after[10 * width..70 * width], got[10 * width..70 * width]);
+            assert!(after[70 * width..80 * width].iter().all(|&v| v == 7.0));
+            // A band, with something added for the head and the distance.
+            let bias = |head: usize, far: usize| (head as f32 - far as f32) * 0.1;
+            for (before, ahead) in [(5, 2), (12, 0), (n, 3), (n, n)] {
+                let seen = |query: usize| query.saturating_sub(before)..(query + ahead + 1).min(n);
+                let near = |head: usize, query: usize, key: usize, scores: &mut [f32]| {
+                    assert_eq!(scores.len(), seen(query).len());
+                    for (slot, score) in scores.iter_mut().enumerate() {
+                        *score += bias(head, query.abs_diff(key + slot));
+                    }
+                };
+                attend_band(
+                    &projector,
+                    &q,
+                    &k,
+                    &v,
+                    (heads, n),
+                    (before, ahead),
+                    0.5,
+                    Some(&near),
+                    &mut got,
+                );
+                let more = |head: usize, query: usize, key: usize| bias(head, query.abs_diff(key));
+                let want = plain(rows, n, shape, 0.5, seen, more);
+                close(&got, &want, &what("a band"));
+            }
+            // Three queries for every fifty keys.
+            let sights: Vec<Sight> = (0..3)
+                .map(|at| Sight {
+                    queries: 3 * at..3 * at + 3,
+                    keys: 50 * at..50 * at + 50,
+                })
+                .collect();
+            let few = &q[..9 * width];
+            let mut got = vec![0.0f32; few.len()];
+            attend_sights(
+                &projector,
+                few,
+                &k,
+                &v,
+                Heads::of(width, shared * dim, heads),
+                &sights,
+                0.5,
+                None,
+                &mut got,
+            );
+            let keys = |query: usize| query / 3 * 50..query / 3 * 50 + 50;
+            let want = plain([few, &k, &v], 9, shape, 0.5, keys, nothing);
+            close(&got, &want, &what("sights"));
+        }
+    }
+
+    #[test]
+    fn a_hidden_key_has_no_weight_at_all() {
+        let projector = tiny_on(2);
+        // The first of two keys is hidden, and its value is large.
+        let (q, k, v) = ([1.0f32, 1.0], [1.0f32, 1.0], [1e30f32, 2.0]);
+        let hide = |_: usize, _: usize, _: usize, scores: &mut [f32]| {
+            scores[0] = f32::NEG_INFINITY;
+        };
+        let mut out = [0.0f32; 2];
+        attend_biased(
+            &projector,
+            &q,
+            &k,
+            &v,
+            1,
+            std::slice::from_ref(&(0..2)),
+            1.0,
+            Some(&hide),
+            &mut out,
+        );
+        assert_eq!(out, [2.0, 2.0]);
+    }
+
+    #[test]
+    fn steps_on_threads_match_plain_ones() {
+        let projector = tiny_on(3);
+        let mut rng = Rng(22);
+        // More floats than a thread takes at a time, in rows that do not
+        // divide it.
+        let width = 37;
+        let rows = 3 * PIECE / width;
+        let x = rng.floats(rows * width, -4.0, 4.0);
+        let by = rng.floats(rows * width, -1.0, 1.0);
+        let near = |got: &[f32], want: &dyn Fn(usize) -> f64, what: &str| {
+            for (index, &got) in got.iter().enumerate() {
+                let want = want(index);
+                let off = (f64::from(got) - want).abs();
+                assert!(
+                    off < 2e-6 * (1.0 + want.abs()),
+                    "{what} {index}: {got} {want}"
+                );
+            }
+        };
+        let value = |index: usize| f64::from(x[index]);
+        let gelu = |x: f64| {
+            let slope = (2.0 / std::f64::consts::PI).sqrt();
+            0.5 * x * (1.0 + (slope * (x + 0.044715 * x * x * x)).tanh())
+        };
+        let forms: [(Activation, &dyn Fn(f64) -> f64); 4] = [
+            (Activation::Gelu, &gelu),
+            (Activation::GeluQuick, &|x| x / (1.0 + (-1.702 * x).exp())),
+            (Activation::Silu, &|x| x / (1.0 + (-x).exp())),
+            (Activation::Relu, &|x| x.max(0.0)),
+        ];
+        for (activation, form) in forms {
+            let mut got = x.clone();
+            activate(&projector, activation, &mut got);
+            near(&got, &|i| form(value(i)), &format!("{activation:?}"));
+            let mut got = x.clone();
+            gate(&projector, activation, &mut got, &by);
+            let gated = |i: usize| form(value(i)) * f64::from(by[i]);
+            near(&got, &gated, &format!("{activation:?} gate"));
+        }
+        let mut got = x.clone();
+        activate(&projector, Activation::GeluErf, &mut got);
+        near(&got, &|i| crate::testing::gelu_exact(value(i)), "exact");
+        let mut got = x.clone();
+        add_scaled(&projector, &mut got, &by, 0.5);
+        near(&got, &|i| value(i) + 0.5 * f64::from(by[i]), "a scaled sum");
+        // The gated linear unit: rows of twice the width.
+        let half = width / 2;
+        let pairs = &x[..rows * 2 * half];
+        let got = glu(&projector, pairs, half);
+        let want = |i: usize| {
+            let (row, at) = (i / half, i % half);
+            let from = 2 * row * half + at;
+            value(from) / (1.0 + (-value(from + half)).exp())
+        };
+        near(&got, &want, "glu");
+        // The norms of rows.
+        let gains = rng.floats(width, 0.5, 1.5);
+        let mut got = x.clone();
+        rms_norm_rows(&projector, &mut got, width, Some(&gains), 1e-6);
+        let mean = |row: usize| {
+            let row = &x[row * width..][..width];
+            row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / width as f64
+        };
+        let normed = |i: usize| value(i) / (mean(i / width) + 1e-6).sqrt();
+        let want = |i: usize| normed(i) * f64::from(gains[i % width]);
+        near(&got, &want, "rms");
+        let mut got = x.clone();
+        rms_norm_rows(&projector, &mut got, width, None, 1e-6);
+        near(&got, &normed, "rms without gains");
+        // A rope of two places starts over at the third row.
+        let rope: Vec<f32> = [0.3f32, 0.7]
+            .iter()
+            .flat_map(|angle| [angle.cos(), angle.sin()])
+            .collect();
+        let pairs = &x[..rows * 2];
+        let mut got = pairs.to_vec();
+        rotate(&projector, &mut got, 2, &rope, 2);
+        let want = |i: usize| {
+            let (row, angle) = (i / 2, if i / 2 % 2 == 0 { 0.3f64 } else { 0.7 });
+            let (a, b) = (value(2 * row), value(2 * row + 1));
+            match i % 2 {
+                0 => a * angle.cos() - b * angle.sin(),
+                _ => a * angle.sin() + b * angle.cos(),
+            }
+        };
+        near(&got, &want, "a rope");
+    }
+
+    #[test]
+    fn a_clamp_copies_only_what_it_changes() {
+        let projector = tiny_on(2);
+        let clamp = Clamp {
+            input: (-1.0, 1.0),
+            output: (-0.5, 0.25),
+        };
+        let within = vec![0.5f32; 40_000];
+        assert!(matches!(clamp.input(&projector, &within), Cow::Borrowed(_)));
+        let mut past = within.clone();
+        past[33_000] = 3.0;
+        past[7] = -2.0;
+        let clamped = clamp.input(&projector, &past);
+        assert_eq!((clamped[33_000], clamped[7], clamped[8]), (1.0, -1.0, 0.5));
+        clamp.output(&projector, &mut past);
+        assert_eq!((past[33_000], past[7], past[8]), (0.25, -0.5, 0.25));
+    }
 
     #[test]
     fn a_split_pair_takes_two_angles() {

@@ -201,15 +201,9 @@ impl Llama4 {
             }
         }
         let count = patches / (m * m);
-        let gelu = |rows: &mut [f32], width: usize| {
-            let ones = vec![1.0f32; width];
-            for row in rows.chunks_mut(width) {
-                projector.kernels().gelu_mul(row, &ones);
-            }
-        };
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut hidden)]);
-        gelu(&mut hidden, self.up.rows);
+        vit::activate(projector, Activation::Gelu, &mut hidden);
         let mut inner = vec![0.0f32; count * self.down.rows];
         vit::multiply(
             projector,
@@ -217,7 +211,7 @@ impl Llama4 {
             self.up.rows,
             &mut [(&self.down, &mut inner)],
         );
-        gelu(&mut inner, self.down.rows);
+        vit::activate(projector, Activation::Gelu, &mut inner);
         let mut rows = vec![0.0f32; count * self.projection.rows];
         vit::multiply(
             projector,

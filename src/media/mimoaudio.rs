@@ -26,11 +26,12 @@
 //! zeros, and its small Qwen2's norms take the file's epsilon, 10^-5, where
 //! the model's take Qwen2's, 10^-6.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::vision::read_row;
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::{convolution, convolve, gelu_exact};
+use super::whisper::{convolution, convolve};
 use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, Scale, mel_filters};
 use crate::error::{Error, Result};
@@ -302,9 +303,7 @@ impl MimoAudio {
         let mut middle = vec![0.0f32; groups * hidden];
         vit::multiply(projector, &x, cols, &mut [(&self.up, &mut middle)]);
         drop(x);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut middle);
         let mut rows = vec![0.0f32; groups * self.down.rows];
         vit::multiply(projector, &middle, hidden, &mut [(&self.down, &mut rows)]);
         Ok(Arc::new(Media::new(
@@ -320,9 +319,9 @@ impl MimoAudio {
     fn segment_codes(&self, projector: &Projector, mel: &[f32]) -> Result<Vec<usize>> {
         let d = self.vit.width;
         let mut x = convolve(projector, &self.conv1, mel, self.bands, 1);
-        x.iter_mut().for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut x);
         let mut x = convolve(projector, &self.conv2, &x, d, 2);
-        x.iter_mut().for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut x);
         let n = x.len() / d;
         let head_dim = self.vit.head_dim;
         let rope = line_angles(n, head_dim, ROPE_BASE);
@@ -376,9 +375,7 @@ impl MimoAudio {
             &mut [(&self.pool, &mut pooled)],
         );
         drop(gathered);
-        pooled
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut pooled);
         let mut residual = vec![0.0f32; pooled.len()];
         vit::layer_norm_rows(
             projector,
@@ -449,62 +446,28 @@ impl MimoAudio {
             vec![0.0f32; x.len()],
         );
         let mut mixed = vec![0.0f32; x.len()];
-        let mut scores = vec![0.0f32; self.group];
+        let groups: Vec<Range<usize>> = (0..n)
+            .step_by(self.group)
+            .map(|first| first..first + self.group)
+            .collect();
         for block in &self.local {
             h.copy_from_slice(x);
-            for row in h.chunks_mut(d) {
-                vit::rms_norm(row, &block.norm1, LOCAL_EPS);
-            }
+            vit::rms_norm_rows(projector, &mut h, d, Some(&block.norm1), LOCAL_EPS);
             vit::multiply(
                 projector,
                 &h,
                 d,
                 &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
             );
-            for (at, (q_row, k_row)) in q.chunks_mut(d).zip(k.chunks_mut(d)).enumerate() {
-                let angles = &rope[(at % self.group) * head_dim..][..head_dim];
-                for head in 0..heads {
-                    turn_halves(&mut q_row[head * head_dim..][..head_dim], angles);
-                    turn_halves(&mut k_row[head * head_dim..][..head_dim], angles);
-                }
-            }
-            // Attention within each group, both ways.
-            for first in (0..n).step_by(self.group) {
-                for head in 0..heads {
-                    // The floats of the head in row `at`.
-                    let part = |at: usize| at * d + head * head_dim..at * d + (head + 1) * head_dim;
-                    for query in first..first + self.group {
-                        let mut top = f32::NEG_INFINITY;
-                        for (key, score) in scores.iter_mut().enumerate() {
-                            let dot: f32 = q[part(query)]
-                                .iter()
-                                .zip(&k[part(first + key)])
-                                .map(|(a, b)| a * b)
-                                .sum();
-                            *score = dot * scale;
-                            top = top.max(*score);
-                        }
-                        let mut sum = 0.0f32;
-                        for score in scores.iter_mut() {
-                            *score = (*score - top).exp();
-                            sum += *score;
-                        }
-                        let out = &mut mixed[query * d + head * head_dim..][..head_dim];
-                        out.fill(0.0);
-                        for (key, &weight) in scores.iter().enumerate() {
-                            for (value, &from) in out.iter_mut().zip(&v[part(first + key)]) {
-                                *value += weight / sum * from;
-                            }
-                        }
-                    }
-                }
-            }
+            // Attention within each group, both ways, each turned by its
+            // places in the group.
+            vit::rotate(projector, &mut q, d, &rope, head_dim);
+            vit::rotate(projector, &mut k, d, &rope, head_dim);
+            vit::attend(projector, &q, &k, &v, heads, &groups, scale, &mut mixed);
             vit::multiply(projector, &mixed, d, &mut [(&block.out, &mut h)]);
             vit::add(x, &h);
             h.copy_from_slice(x);
-            for row in h.chunks_mut(d) {
-                vit::rms_norm(row, &block.norm2, LOCAL_EPS);
-            }
+            vit::rms_norm_rows(projector, &mut h, d, Some(&block.norm2), LOCAL_EPS);
             let n_ff = block.gate.rows;
             let (mut gate, mut up) = (vec![0.0f32; n * n_ff], vec![0.0f32; n * n_ff]);
             vit::multiply(
@@ -513,15 +476,11 @@ impl MimoAudio {
                 d,
                 &mut [(&block.gate, &mut gate), (&block.up, &mut up)],
             );
-            for (gate, &up) in gate.iter_mut().zip(&up) {
-                *gate = *gate / (1.0 + (-*gate).exp()) * up;
-            }
+            vit::gate(projector, Activation::Silu, &mut gate, &up);
             vit::multiply(projector, &gate, n_ff, &mut [(&block.down, &mut h)]);
             vit::add(x, &h);
         }
-        for row in x.chunks_mut(d) {
-            vit::rms_norm(row, &self.local_norm, LOCAL_EPS);
-        }
+        vit::rms_norm_rows(projector, x, d, Some(&self.local_norm), LOCAL_EPS);
     }
 }
 
@@ -542,18 +501,6 @@ fn line_angles(n: usize, head_dim: usize, base: f64) -> Vec<f32> {
     out
 }
 
-/// Turns a head by `angles`, its first half paired with its second, as
-/// `rotate_half` does.
-fn turn_halves(head: &mut [f32], angles: &[f32]) {
-    let half = head.len() / 2;
-    let (low, high) = head.split_at_mut(half);
-    for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks_exact(2)) {
-        let (x0, x1) = (*a, *b);
-        *a = x0 * angle[0] - x1 * angle[1];
-        *b = x0 * angle[1] + x1 * angle[0];
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,12 +508,13 @@ mod tests {
     #[test]
     fn a_turn_by_place_zero_keeps_a_head() {
         let angles = line_angles(3, 4, 10_000.0);
+        let projector = super::super::projector::tests::tiny();
         let mut head = [1.0f32, 2.0, 3.0, 4.0];
-        turn_halves(&mut head, &angles[..4]);
+        vit::rotate(&projector, &mut head, 4, &angles[..4], 4);
         assert_eq!(head, [1.0, 2.0, 3.0, 4.0]);
         // Place 1: the first pair turns by one radian.
         let mut head = [1.0f32, 0.0, 0.0, 0.0];
-        turn_halves(&mut head, &angles[4..8]);
+        vit::rotate(&projector, &mut head, 4, &angles[4..8], 4);
         assert!((head[0] - 1f32.cos()).abs() < 1e-6 && (head[2] - 1f32.sin()).abs() < 1e-6);
     }
 }

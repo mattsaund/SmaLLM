@@ -35,11 +35,10 @@
 
 use std::sync::Arc;
 
+use super::convolve::Conv;
 use super::pixtral::two_axis_angles;
 use super::resize::{self, Filter};
-use super::vision::{
-    Common, Conv, PatchEmbedding, bilinear_positions, convolve, media_id, read_row,
-};
+use super::vision::{Common, PatchEmbedding, bilinear_positions, convolve, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};

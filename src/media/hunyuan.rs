@@ -41,8 +41,9 @@
 
 use std::sync::Arc;
 
+use super::convolve::Conv;
 use super::resize::{self, Filter};
-use super::vision::{Common, Conv, PatchEmbedding, convolve, media_id, read_row};
+use super::vision::{Common, PatchEmbedding, convolve, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
@@ -252,9 +253,7 @@ impl HunyuanOcr {
         let (mut merged, (columns, lines)) =
             convolve(projector, &x, (across, down), &self.squares, self.merge, 0);
         drop(x);
-        merged
-            .iter_mut()
-            .for_each(|value| *value = super::whisper::gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut merged);
         let (wide, _) = convolve(projector, &merged, (columns, lines), &self.widen, 1, 0);
         drop(merged);
         // Each line of squares ends in the newline row.

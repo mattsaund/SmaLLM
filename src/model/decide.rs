@@ -20,7 +20,7 @@ use crate::gguf::Gguf;
 use crate::kernels::{self, Kernels};
 
 use super::config::{Config, Decision};
-use super::forward::{gelu_exact, read_row};
+use super::forward::read_row;
 use super::rwkv::layer_norm;
 use super::weights::{Linear, Norm, vector, whole};
 use super::{Input, Session};
@@ -214,7 +214,7 @@ impl EachHead {
         let shared = session.apply(&self.query_mlp, &query);
         for row in mixed.chunks_exact_mut(width) {
             add(row, &shared);
-            row.iter_mut().for_each(|value| *value = gelu_exact(*value));
+            kernels.gelu_exact(row);
         }
         let residuals = session.apply(&self.scorer_out, &mixed);
         let scale = 1.0 / (width as f32).sqrt();
@@ -330,9 +330,7 @@ impl JointHead {
         let mut h = rows.to_vec();
         normalize(&mut h, &network.norm, eps);
         let mut inner = session.apply(&network.up, &h);
-        inner
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        kernels::best().gelu_exact(&mut inner);
         add(rows, &session.apply(&network.down, &inner));
     }
 
@@ -431,9 +429,7 @@ impl JointHead {
             features.extend(pairs().map(|(a, b)| (a - b).abs()));
         }
         let mut mixed = session.apply(&self.scorer, &features);
-        mixed
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        kernels.gelu_exact(&mut mixed);
         let residuals = session.apply(&self.scorer_out, &mixed);
         options.chunks_exact_mut(width).for_each(unit);
         fields.chunks_exact_mut(width).for_each(unit);

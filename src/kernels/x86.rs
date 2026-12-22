@@ -56,8 +56,10 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         to_half,
         silu_mul,
         gelu_mul,
+        gelu_exact,
         softmax,
         gemm,
+        to_panel,
         quantize,
         mul_f32: mul_floats::<F32>,
         mul_f16: mul_floats::<F16>,
@@ -65,6 +67,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         lone_rows: 4,
         widen_f16: widen::<F16>,
         widen_bf16: widen::<BF16>,
+        widen_q8,
         row_quant,
         row_quant4,
         tile_rows: 8,
@@ -1591,6 +1594,12 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::gelu_exact_impl(x, n) }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn softmax(x: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { scalar::softmax_impl(x, n) }
@@ -1658,6 +1667,46 @@ unsafe fn gemm_rows<const R: usize>((a, a_stride, panel, depth, c, c_stride, col
             _mm256_storeu_ps(lanes.as_mut_ptr().add(8), sums[1]);
             for (j, lane) in lanes.iter().enumerate().take(cols) {
                 *out.add(j) += lane;
+            }
+        }
+    }
+}
+
+/// See [`Kernels::to_panel`]. Eight rows at a time are turned in squares of
+/// eight floats. Each register is loaded from two rows four apart, so that
+/// two shuffles a register are left to do.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn to_panel(rows: *const f32, stride: usize, depth: usize, panel: *mut f32) {
+    let whole = depth / 8 * 8;
+    // SAFETY: the caller guarantees 16 rows of `depth` floats, `stride`
+    // apart, and a panel of `depth` steps of 16 floats.
+    unsafe {
+        for half in [0, 8] {
+            let (rows, panel) = (rows.add(half * stride), panel.add(half));
+            for k in (0..whole).step_by(4) {
+                // Floats `k..k + 4` of row `r`, and of row `r + 4`.
+                let pair = |r: usize| {
+                    let low = _mm_loadu_ps(rows.add(r * stride + k));
+                    let high = _mm_loadu_ps(rows.add((r + 4) * stride + k));
+                    _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(low), high)
+                };
+                let (a, b, c, d) = (pair(0), pair(1), pair(2), pair(3));
+                let (ab, cd) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
+                let (ab2, cd2) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
+                let steps = [
+                    _mm256_shuffle_ps::<0x44>(ab, cd),
+                    _mm256_shuffle_ps::<0xee>(ab, cd),
+                    _mm256_shuffle_ps::<0x44>(ab2, cd2),
+                    _mm256_shuffle_ps::<0xee>(ab2, cd2),
+                ];
+                for (j, step) in steps.into_iter().enumerate() {
+                    _mm256_storeu_ps(panel.add((k + j) * 16), step);
+                }
+            }
+        }
+        for k in whole..depth {
+            for lane in 0..16 {
+                *panel.add(k * 16 + lane) = *rows.add(lane * stride + k);
             }
         }
     }
@@ -1907,6 +1956,13 @@ unsafe fn widen<const KIND: u8>(row: *const u8, out: *mut f32, n: usize) {
             i += 1;
         }
     }
+}
+
+/// See [`Widen`](super::Widen).
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::widen_q8_impl(row, out, n) }
 }
 
 // ---------------------------------------------------------------------------

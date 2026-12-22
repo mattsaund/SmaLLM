@@ -9,6 +9,7 @@ use crate::gguf::testing::Builder;
 use crate::gguf::{Gguf, TensorInfo, Value, ValueType};
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
+pub use crate::testing::gelu_exact;
 use crate::testing::{Rng, fitting, random_weights, type_id};
 
 /// Tokens in the vocabulary of a small model.
@@ -208,18 +209,6 @@ pub fn softmax(scores: &[f64]) -> Vec<f64> {
 pub fn gelu(x: f64) -> f64 {
     let z = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x.powi(3));
     0.5 * x * (1.0 + z.tanh())
-}
-
-/// GELU by the series of the error function, which a test's small numbers
-/// are fine for.
-pub fn gelu_exact(x: f64) -> f64 {
-    let z = x / std::f64::consts::SQRT_2;
-    let (mut term, mut sum) = (z, z);
-    for n in 1..200 {
-        term *= -z * z / n as f64;
-        sum += term / (2 * n + 1) as f64;
-    }
-    0.5 * x * (1.0 + sum * 2.0 / std::f64::consts::PI.sqrt())
 }
 
 /// Attention of `queries` to `keys`, with heads of `width` side by side.

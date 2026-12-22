@@ -13,7 +13,7 @@
 //! The expert with the best score plus bias computes the token, weighed by its
 //! score, unless the score of none is better.
 
-use super::{NO_EXPERT, Pass, Phase, Target, gelu_exact, rms_norm_in_place};
+use super::{NO_EXPERT, Pass, Phase, Target, rms_norm_in_place};
 use crate::model::weights::{DepthRouter, Experts};
 
 /// Buffers of the routers, sized for a full batch. Empty for other models.
@@ -75,16 +75,13 @@ impl Pass<'_, '_> {
         }
         let next = &mut s.next[..rows * width];
         self.multiply(hidden, width, &mut [Target::new(&router.first, &mut *next)]);
-        next.iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        kernels.gelu_exact(next);
         self.multiply(
             next,
             width,
             &mut [Target::new(&router.second, &mut *hidden)],
         );
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        kernels.gelu_exact(hidden);
         let scores = &mut s.scores[..rows * count];
         self.multiply(hidden, width, &mut [Target::new(&router.out, &mut *scores)]);
         for scores in scores.chunks_exact_mut(count) {

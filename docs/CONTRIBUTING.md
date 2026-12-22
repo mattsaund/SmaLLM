@@ -258,6 +258,7 @@ SmaLLM/
 │   │   ├── paddle.rs        PaddleOCR-VL's and dots.ocr's, with a 2D rope
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
 │   │   ├── gemm.rs          many rows times a matrix of any format, the rows kept as floats
+│   │   ├── convolve.rs      convolutions over images and over time, for all encoders
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
 │   │   │                    torchvision resize
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it

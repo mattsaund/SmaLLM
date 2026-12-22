@@ -1097,9 +1097,8 @@ The rows of each 30 seconds are media of their own, between the markup the
 model expects around a sound, such as Voxtral's `[BEGIN_AUDIO]`. How many
 rows a sound makes is known from its length alone, so the server and the
 command line refuse a sound too long for the context before the work.
-Weights stored as floats take the matrix multiply of the encoders of
-images (`media/gemm.rs`, see Seeing). Quantized weights take the tiles of
-the engine's multiply.
+The maps take the matrix multiply of the encoders of images
+(`media/gemm.rs`, see Seeing), whatever their weights are stored as.
 
 The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
 llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media
@@ -1171,9 +1170,19 @@ for an encoder's quantized weights, and that leaves some rows of most
 encoders far from what floats give: of 51 encoders tried in Q8_0, 31 had a
 row of a photo or a sound under 0.95 of the float row, LLaVA 1.5's at
 -0.02. Ollama keeps the weights of encoders unquantized for the same
-reason, in files twice the size. Floats take about twice the time of 8-bit
-rows. Attention takes the same steps as the maps, against keys and values
-packed the same way.
+reason, in files twice the size. The step runs at about 90 percent of what a
+core can do, which makes up for the floats: photos and sounds are read faster
+than llama.cpp reads them ([BENCHMARKS.md](BENCHMARKS.md#speed)).
+
+Attention takes the same steps as the maps, against keys and values packed the
+same way (`media/vit.rs`). A group of queries comes with the keys it can see:
+all of them, a window, or a band of rows around each. Keys that a query cannot
+see are left out, not scored at minus infinity. What the softmax makes of such
+a score is a number so small that many CPUs multiply with it at a fraction of
+their speed. Convolutions (`media/convolve.rs`) gather what each place reads
+into rows for the matrix multiply, or go tap by tap where every channel has a
+kernel of its own. Activations, norms and sums take the vector kernels, and all
+of it runs on all threads.
 
 `tests/compare.rs` holds the encoders to llama.cpp's, with
 `tools/reference/media.c`: the rows of an image, and the logits after a

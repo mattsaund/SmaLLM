@@ -12,7 +12,7 @@
 //! x       = sum over taps of w[taps + tap] * input[tap]
 //! ```
 
-use super::{LayerRun, Pass, Phase, SharedOutput, Target, each_row, gelu_exact, normalize_rows};
+use super::{LayerRun, Pass, Phase, SharedOutput, Target, each_row, normalize_rows};
 use crate::model::config::{Config, MAX_TAPS};
 use crate::model::weights::{Layer, Norm, Weights};
 
@@ -110,7 +110,7 @@ impl Pass<'_, '_> {
         let rank = taps.down.rows;
         let low = &mut s.low[..self.count * rank];
         self.multiply(source, d, &mut [Target::new(&taps.down, &mut *low)]);
-        low.iter_mut().for_each(|value| *value = gelu_exact(*value));
+        kernels.gelu_exact(low);
         let wide = taps.up.rows;
         let weights = &mut s.weights[..self.count * wide];
         self.multiply(low, rank, &mut [Target::new(&taps.up, &mut *weights)]);

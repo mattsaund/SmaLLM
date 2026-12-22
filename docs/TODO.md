@@ -113,7 +113,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] The other encoders of sounds that llama.cpp has (0.8.1): VibeVoice-ASR, dots3-note, MiMo-V2.5, Nemotron
       Transcribe and Voxtral Realtime, which transcribes as it hears. Gemma 3n's too, which llama.cpp names but has
       no graph for, checked against transformers.
-- [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
+- [x] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones, and every encoder measured ahead
+      of llama.cpp ([the table](BENCHMARKS.md#speed)): attention, convolutions, activations and norms on the vector
+      kernels and on all threads.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.
 - [x] Soprano through the synthesizer of its mmproj file, with `smallm speak --mmproj`, and what llama.cpp's other

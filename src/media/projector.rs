@@ -476,6 +476,14 @@ pub(crate) mod tests {
         file(vision).unwrap()
     }
 
+    /// [`tiny`] on a few threads.
+    pub(crate) fn tiny_on(threads: usize) -> Projector {
+        let mut builder = Builder::new();
+        builder.string("general.architecture", "clip");
+        vision(&mut builder);
+        Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), threads).unwrap()
+    }
+
     fn file(build: impl FnOnce(&mut Builder)) -> Result<Projector> {
         let mut builder = Builder::new();
         builder.string("general.architecture", "clip");

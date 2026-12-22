@@ -16,9 +16,9 @@
 
 use std::sync::Arc;
 
-use super::vision::read_row;
-use super::whisper::gelu_exact;
-use super::{Kind, Projector, vit};
+use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
+use super::vit::{self, Activation};
+use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, Scale, hann, mel_filters};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media, Norm};
@@ -33,21 +33,13 @@ const ROPE_BASE: f32 = 1_000_000.0;
 /// The epsilon of the projector's layer norm.
 const PROJECTOR_EPS: f32 = 1e-5;
 
-/// A depthwise convolution of 3 by 3 with a bias: nine weights a channel,
-/// a line of the kernel (a band) after another.
-struct Depthwise {
-    weights: Vec<f32>,
-    bias: Vec<f32>,
-}
-
 /// How a block mixes its rows.
 enum Mixer {
     /// LFM2's short convolution: a map to `b`, `c` and `x`, the causal
-    /// depthwise kernel of `taps` weights a channel, and the map back.
+    /// depthwise convolution, and the map back.
     Conv {
         into: Linear,
-        kernel: Vec<f32>,
-        taps: usize,
+        kernel: Depthwise,
         out: Linear,
     },
     /// Attention to a window of the rows before each.
@@ -75,9 +67,7 @@ struct Block {
 pub(crate) struct Lfm3Audio {
     mel: MagnitudeMel,
     bands: usize,
-    first: Linear,
-    channels: usize,
-    pairs: [(Depthwise, Linear); 2],
+    subsampling: Subsampling,
     input: Linear,
     blocks: Vec<Block>,
     width: usize,
@@ -129,40 +119,8 @@ impl Lfm3Audio {
                 .map(|tensor| tensor.rows())
                 .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
         };
-        let channels = file
-            .tensor("a.conv1d.0.weight")
-            .and_then(|tensor| tensor.dims.get(3).copied())
-            .ok_or_else(|| Error::format("missing tensor: a.conv1d.0.weight"))?;
-        let mut first = vit::matrix_of(projector, "a.conv1d.0.weight", channels)?;
-        if first.matrix.cols != 9 {
-            return Err(Error::format("the first convolution is not 3 by 3"));
-        }
-        first.bias = Some(projector.vector("a.conv1d.0.bias", channels)?);
-        let depthwise = |index: usize| -> Result<Depthwise> {
-            let name = format!("a.conv1d.{index}.weight");
-            let matrix = vit::matrix_of(projector, &name, channels)?.matrix;
-            if matrix.cols != 9 {
-                return Err(Error::format(format!("{name} is not 3 by 3")));
-            }
-            let mut weights = vec![0.0f32; channels * 9];
-            for (channel, row) in weights.chunks_mut(9).enumerate() {
-                read_row(file.mapping(), &matrix, channel, row);
-            }
-            Ok(Depthwise {
-                weights,
-                bias: projector.vector(&format!("a.conv1d.{index}.bias"), channels)?,
-            })
-        };
-        let pointwise = |index: usize| -> Result<Linear> {
-            let name = format!("a.conv1d.{index}.weight");
-            let mut map = vit::matrix_of(projector, &name, channels)?;
-            map.bias = Some(projector.vector(&format!("a.conv1d.{index}.bias"), channels)?);
-            Ok(map)
-        };
-        let pairs = [
-            (depthwise(2)?, pointwise(3)?),
-            (depthwise(5)?, pointwise(6)?),
-        ];
+        let subsampling = Subsampling::bind(projector)?;
+        let channels = subsampling.channels();
         let freq = bands.div_ceil(2).div_ceil(2).div_ceil(2);
         let input = projector.linear("a.pre_encode.out", width, freq * channels)?;
         let mut blocks = Vec::with_capacity(settings.layers);
@@ -171,15 +129,9 @@ impl Lfm3Audio {
             let mixer = match file.tensor(&name("conv_dw.weight")) {
                 Some(tensor) => {
                     let taps = tensor.dims.first().copied().unwrap_or(0);
-                    let matrix = vit::matrix_of(projector, &name("conv_dw.weight"), width)?.matrix;
-                    let mut kernel = vec![0.0f32; width * taps];
-                    for (channel, row) in kernel.chunks_mut(taps).enumerate() {
-                        read_row(file.mapping(), &matrix, channel, row);
-                    }
                     Mixer::Conv {
                         into: projector.linear(&name("conv_pw1"), 3 * width, width)?,
-                        kernel,
-                        taps,
+                        kernel: Depthwise::bind(projector, &name("conv_dw"), width, (taps, 1))?,
                         out: projector.linear(&name("conv_pw2"), width, width)?,
                     }
                 }
@@ -214,9 +166,7 @@ impl Lfm3Audio {
         Ok(Lfm3Audio {
             mel,
             bands,
-            first,
-            channels,
-            pairs,
+            subsampling,
             input,
             blocks,
             width,
@@ -251,92 +201,23 @@ impl Lfm3Audio {
 
     /// The rows of a spectrogram of `frames` frames, band after band.
     fn rows(&self, projector: &Projector, mel: &[f32], frames: usize) -> Vec<f32> {
-        let c = self.channels;
-        // Places of time and band, channels together, into the first
-        // convolution: a frame of silence on either side in time, a band on
-        // either side in frequency.
-        let (time, freq) = (frames, self.bands);
-        let (out_time, out_freq) = ((time - 1) / 2 + 1, (freq - 1) / 2 + 1);
-        let mut patches = vec![0.0f32; out_time * out_freq * 9];
-        for ot in 0..out_time {
-            for of in 0..out_freq {
-                let row = &mut patches[(ot * out_freq + of) * 9..][..9];
-                for kf in 0..3 {
-                    let f = (2 * of + kf).wrapping_sub(1);
-                    if f >= freq {
-                        continue;
-                    }
-                    for kt in 0..3 {
-                        let t = (2 * ot + kt).wrapping_sub(1);
-                        if t < time {
-                            row[kf * 3 + kt] = mel[f * frames + t];
-                        }
-                    }
-                }
-            }
-        }
-        let silu = |value: f32| value / (1.0 + (-value).exp());
-        let mut x = vec![0.0f32; out_time * out_freq * c];
-        vit::multiply(projector, &patches, 9, &mut [(&self.first, &mut x)]);
-        x.iter_mut().for_each(|value| *value = silu(*value));
-        let (mut time, mut freq) = (out_time, out_freq);
-        for (dw, pw) in &self.pairs {
-            let (t2, f2) = ((time - 1) / 2 + 1, (freq - 1) / 2 + 1);
-            let mut y = vec![0.0f32; t2 * f2 * c];
-            for ot in 0..t2 {
-                for of in 0..f2 {
-                    let out = &mut y[(ot * f2 + of) * c..][..c];
-                    out.copy_from_slice(&dw.bias);
-                    for kf in 0..3 {
-                        let f = (2 * of + kf).wrapping_sub(1);
-                        if f >= freq {
-                            continue;
-                        }
-                        for kt in 0..3 {
-                            let t = (2 * ot + kt).wrapping_sub(1);
-                            if t >= time {
-                                continue;
-                            }
-                            let input = &x[(t * freq + f) * c..][..c];
-                            let tap = kf * 3 + kt;
-                            for (channel, (out, value)) in out.iter_mut().zip(input).enumerate() {
-                                *out += dw.weights[channel * 9 + tap] * value;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut z = vec![0.0f32; t2 * f2 * c];
-            vit::multiply(projector, &y, c, &mut [(pw, &mut z)]);
-            z.iter_mut().for_each(|value| *value = silu(*value));
-            (x, time, freq) = (z, t2, f2);
-        }
-        // Each row: the bands of a channel, channel after channel.
-        let features = freq * c;
-        let mut flat = vec![0.0f32; time * features];
-        for t in 0..time {
-            for f in 0..freq {
-                for channel in 0..c {
-                    flat[t * features + channel * freq + f] = x[(t * freq + f) * c + channel];
-                }
-            }
-        }
+        // Bands as lines of frames, as the spectrogram comes.
+        let sides = (frames, self.bands);
+        let (x, (n, freq)) = self
+            .subsampling
+            .apply(projector, mel, sides, Activation::Silu);
+        let c = self.subsampling.channels();
+        let flat = rows_of_bands(projector, &x, (n, freq), c, |t, band| band * n + t);
         let d = self.width;
-        let n = time;
         let mut h = vec![0.0f32; n * d];
-        vit::multiply(projector, &flat, features, &mut [(&self.input, &mut h)]);
+        vit::multiply(projector, &flat, freq * c, &mut [(&self.input, &mut h)]);
         for block in &self.blocks {
             let mut normed = h.clone();
-            for row in normed.chunks_mut(d) {
-                vit::rms_norm(row, &block.first_norm, self.eps);
-            }
+            vit::rms_norm_rows(projector, &mut normed, d, Some(&block.first_norm), self.eps);
             let mixed = match &block.mixer {
-                Mixer::Conv {
-                    into,
-                    kernel,
-                    taps,
-                    out,
-                } => self.short_conv(projector, &normed, into, kernel, *taps, out),
+                Mixer::Conv { into, kernel, out } => {
+                    self.short_conv(projector, &normed, into, kernel, out)
+                }
                 Mixer::Attention {
                     q,
                     k,
@@ -346,11 +227,15 @@ impl Lfm3Audio {
                     k_norm,
                 } => self.attend(projector, &normed, [q, k, v, out], [q_norm, k_norm]),
             };
-            vit::add(&mut h, &mixed);
+            vit::add_all(projector, &mut h, &mixed);
             let mut normed = h.clone();
-            for row in normed.chunks_mut(d) {
-                vit::rms_norm(row, &block.second_norm, self.eps);
-            }
+            vit::rms_norm_rows(
+                projector,
+                &mut normed,
+                d,
+                Some(&block.second_norm),
+                self.eps,
+            );
             let n_ff = block.up.rows;
             let (mut gates, mut ups) = (vec![0.0f32; n * n_ff], vec![0.0f32; n * n_ff]);
             vit::multiply(
@@ -359,22 +244,18 @@ impl Lfm3Audio {
                 d,
                 &mut [(&block.gate, &mut gates), (&block.up, &mut ups)],
             );
-            for (row, by) in gates.chunks_mut(n_ff).zip(ups.chunks(n_ff)) {
-                projector.kernels().silu_mul(row, by);
-            }
+            vit::gate(projector, Activation::Silu, &mut gates, &ups);
             let mut net = vec![0.0f32; n * d];
             vit::multiply(projector, &gates, n_ff, &mut [(&block.down, &mut net)]);
-            vit::add(&mut h, &net);
+            vit::add_all(projector, &mut h, &net);
         }
-        for row in h.chunks_mut(d) {
-            vit::rms_norm(row, &self.post_norm, self.eps);
-        }
+        vit::rms_norm_rows(projector, &mut h, d, Some(&self.post_norm), self.eps);
         let mut normed = vec![0.0f32; h.len()];
         vit::layer_norm_rows(projector, &h, &self.norm, PROJECTOR_EPS, &mut normed);
         let hidden = self.up.rows;
         let mut up = vec![0.0f32; n * hidden];
         vit::multiply(projector, &normed, d, &mut [(&self.up, &mut up)]);
-        up.iter_mut().for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut up);
         let mut out = vec![0.0f32; n * self.down.rows];
         vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut out)]);
         out
@@ -386,8 +267,7 @@ impl Lfm3Audio {
         projector: &Projector,
         x: &[f32],
         into: &Linear,
-        kernel: &[f32],
-        taps: usize,
+        kernel: &Depthwise,
         out: &Linear,
     ) -> Vec<f32> {
         let d = self.width;
@@ -395,25 +275,19 @@ impl Lfm3Audio {
         let mut bcx = vec![0.0f32; n * 3 * d];
         vit::multiply(projector, x, d, &mut [(into, &mut bcx)]);
         let mut bx = vec![0.0f32; n * d];
-        for (row, parts) in bx.chunks_mut(d).zip(bcx.chunks(3 * d)) {
-            for (i, value) in row.iter_mut().enumerate() {
-                *value = parts[i] * parts[2 * d + i];
+        vit::in_pieces(projector, &mut bx, d, &|t, row| {
+            let (b, rest) = bcx[t * 3 * d..][..3 * d].split_at(d);
+            for ((value, b), x) in row.iter_mut().zip(b).zip(&rest[d..]) {
+                *value = b * x;
             }
-        }
-        let mut mixed = vec![0.0f32; n * d];
-        for t in 0..n {
-            for channel in 0..d {
-                let weights = &kernel[channel * taps..(channel + 1) * taps];
-                let mut sum = 0.0f32;
-                for (tap, weight) in weights.iter().enumerate() {
-                    let back = taps - 1 - tap;
-                    if t >= back {
-                        sum += weight * bx[(t - back) * d + channel];
-                    }
-                }
-                mixed[t * d + channel] = bcx[t * 3 * d + d + channel] * sum;
-            }
-        }
+        });
+        // Each row and the rows just before it.
+        let walk = Walk::over_time(n, kernel.across() - 1);
+        let mut mixed = kernel.apply(projector, &bx, (n, 1), walk);
+        vit::in_pieces(projector, &mut mixed, d, &|t, row| {
+            let c = &bcx[(3 * t + 1) * d..][..d];
+            row.iter_mut().zip(c).for_each(|(value, c)| *value *= c);
+        });
         let mut result = vec![0.0f32; n * d];
         vit::multiply(projector, &mixed, d, &mut [(out, &mut result)]);
         result
@@ -443,62 +317,34 @@ impl Lfm3Audio {
             &mut [(q_map, &mut q), (k_map, &mut k), (v_map, &mut v)],
         );
         for (values, gains) in [(&mut q, q_norm), (&mut k, k_norm)] {
-            for head in values.chunks_mut(head_dim) {
-                vit::rms_norm(head, gains, self.eps);
-            }
+            vit::rms_norm_rows(projector, values, head_dim, Some(gains), self.eps);
         }
         // NEOX's rope by each row's place, as ggml computes the angles.
-        let half = head_dim / 2;
         let step = ROPE_BASE.powf(-2.0 / head_dim as f32);
-        for (values, width) in [(&mut q, d), (&mut k, kv)] {
-            for (place, row) in values.chunks_mut(width).enumerate() {
-                let mut angles = Vec::with_capacity(half);
-                let mut theta = place as f32;
-                for _ in 0..half {
-                    angles.push((theta.cos(), theta.sin()));
-                    theta *= step;
-                }
-                for head in row.chunks_mut(head_dim) {
-                    let (low, high) = head.split_at_mut(half);
-                    for ((a, b), &(cos, sin)) in low.iter_mut().zip(high).zip(&angles) {
-                        let (x0, x1) = (*a, *b);
-                        *a = x0 * cos - x1 * sin;
-                        *b = x0 * sin + x1 * cos;
-                    }
-                }
+        let mut rope = Vec::with_capacity(n * head_dim);
+        for place in 0..n {
+            let mut theta = place as f32;
+            for _ in 0..head_dim / 2 {
+                rope.extend([theta.cos(), theta.sin()]);
+                theta *= step;
             }
         }
-        let group = self.heads / self.kv_heads;
+        vit::rotate(projector, &mut q, d, &rope, head_dim);
+        vit::rotate(projector, &mut k, kv, &rope, head_dim);
+        // Each row sees itself and the rows of the window before it.
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut attended = vec![0.0f32; n * d];
-        let mut scores = vec![0.0f32; self.window];
-        for query in 0..n {
-            let first = (query + 1).saturating_sub(self.window);
-            for head in 0..self.heads {
-                let kv_head = head / group;
-                let qh = &q[query * d + head * head_dim..][..head_dim];
-                let count = query + 1 - first;
-                let mut top = f32::NEG_INFINITY;
-                for (slot, key) in (first..=query).enumerate() {
-                    let kh = &k[key * kv + kv_head * head_dim..][..head_dim];
-                    scores[slot] = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
-                    top = top.max(scores[slot]);
-                }
-                let mut sum = 0.0f32;
-                for score in &mut scores[..count] {
-                    *score = (*score - top).exp();
-                    sum += *score;
-                }
-                let out = &mut attended[query * d + head * head_dim..][..head_dim];
-                for (slot, key) in (first..=query).enumerate() {
-                    let weight = scores[slot] / sum;
-                    let vh = &v[key * kv + kv_head * head_dim..][..head_dim];
-                    out.iter_mut()
-                        .zip(vh)
-                        .for_each(|(out, v)| *out += weight * v);
-                }
-            }
-        }
+        vit::attend_band(
+            projector,
+            &q,
+            &k,
+            &v,
+            (self.heads, n),
+            (self.window - 1, 0),
+            scale,
+            None,
+            &mut attended,
+        );
         let mut result = vec![0.0f32; n * d];
         vit::multiply(projector, &attended, d, &mut [(out_map, &mut result)]);
         result

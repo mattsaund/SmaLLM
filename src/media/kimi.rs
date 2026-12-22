@@ -261,15 +261,11 @@ impl KimiVision {
         let hidden = self.up.rows;
         let mut up = vec![0.0f32; count * hidden];
         vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut up)]);
-        let ones = vec![1.0f32; hidden];
-        for row in up.chunks_mut(hidden) {
-            match self.k25 {
-                true => row
-                    .iter_mut()
-                    .for_each(|value| *value = super::whisper::gelu_exact(*value)),
-                false => projector.kernels().gelu_mul(row, &ones),
-            }
-        }
+        let activation = match self.k25 {
+            true => Activation::GeluErf,
+            false => Activation::Gelu,
+        };
+        vit::activate(projector, activation, &mut up);
         let mut rows = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
         if let Some(gains) = &self.post_norm {
