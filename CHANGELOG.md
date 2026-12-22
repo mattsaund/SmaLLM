@@ -18,6 +18,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   (`post_sampling_probs`). For 55 settings, the odds are llama.cpp's within
   0.4 percent, which a new test keeps so.
 - `usage` says how many tokens of a prompt were in the context already.
+- Llama 4 gets its images in the tiles of Meta's own processor: up to 16, in
+  the grid that enlarges the image least.
 - **The server speaks with every model that `smallm speak` has**, at
   `/v1/audio/speech` and at llama.cpp's `/tts`. A request chooses the voice,
   the language, the pace and the loudness, or sends a recording to clone. The

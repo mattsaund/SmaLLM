@@ -349,9 +349,11 @@ export LD_LIBRARY_PATH=build-standard/bin
 export REF_CPU_BACKEND=build-standard/bin/libggml-cpu.so
 ```
 
-The separators that Llama 4's processor writes between tiles are not in the
-patch, as they change no rows. llama.cpp writes none, and SmaLLM writes
-them.
+Llama 4's tiles are not in the patch. SmaLLM cuts them as Meta's processor
+does, up to 16 in the grid that enlarges the image least, and writes that
+processor's separators between them. llama.cpp cuts them as LLaVA 1.6's and
+writes none. An image of 336 by 336 pixels is one tile for both, so its rows
+can be compared.
 
 ## Compare images and sounds
 

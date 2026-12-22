@@ -260,6 +260,36 @@ pub(crate) fn best_resolution(
     best
 }
 
+/// The tiles across and down that Cohere's and Llama 4's processors cut an
+/// image of `width` by `height` into, as `get_optimal_tiled_canvas` and
+/// `get_best_fit` pick them: of the grids of at most `most` tiles, by count
+/// and then by width, the first that grows the image least, or where every
+/// one shrinks it, the first that shrinks it least.
+pub(crate) fn grid_of_tiles(
+    width: usize,
+    height: usize,
+    tile: usize,
+    most: usize,
+) -> (usize, usize) {
+    let mut shrunk = (-1.0f64, (1, 1));
+    let mut grown: Option<(f64, (usize, usize))> = None;
+    for count in 1..=most {
+        for across in (1..=count).filter(|across| count % across == 0) {
+            let down = count / across;
+            let scale =
+                ((across * tile) as f64 / width as f64).min((down * tile) as f64 / height as f64);
+            if scale < 1.0 {
+                if scale > shrunk.0 {
+                    shrunk = (scale, (across, down));
+                }
+            } else if grown.is_none_or(|(least, _)| scale < least) {
+                grown = Some((scale, (across, down)));
+            }
+        }
+    }
+    grown.map_or(shrunk.1, |(_, grid)| grid)
+}
+
 /// `image` resized to `width` by `height` with `filter`, as Pillow 13 does.
 pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
     resize_with(image, width, height, filter, false)
@@ -482,6 +512,18 @@ pub(crate) fn pillow_pad(
     Image::new(width, height, pixels).expect("the sizes were made for the pixels")
 }
 
+/// `image` at the top left of a black canvas of `width` by `height`.
+pub(crate) fn on_canvas(image: &Image, width: usize, height: usize) -> Image {
+    if (image.width(), image.height()) == (width, height) {
+        return image.clone();
+    }
+    let mut pixels = vec![0u8; width * height * 3];
+    for (line, row) in image.pixels().chunks(image.width() * 3).enumerate() {
+        pixels[line * width * 3..][..row.len()].copy_from_slice(row);
+    }
+    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
+}
+
 /// A grid of `width` by `height` places of `d` floats each, line by line,
 /// resized to `new_width` by `new_height` with Pillow's weights, across and
 /// then down, without rounding: what PyTorch's
@@ -639,6 +681,20 @@ mod tests {
                 assert_eq!(hash, want, "{from:?} to {to:?}, {filter:?}");
             }
         }
+    }
+
+    #[test]
+    fn images_are_cut_into_the_grid_that_fits_them() {
+        // Cohere's tiles. A small image fits one of them.
+        assert_eq!(grid_of_tiles(300, 200, 512, 12), (1, 1));
+        // A photo of 640 by 488 needs some growth: two tiles across grow it
+        // by 1.05, less than one tile down would need.
+        assert_eq!(grid_of_tiles(640, 488, 512, 12), (2, 1));
+        // A wide image takes a wide grid.
+        assert_eq!(grid_of_tiles(2000, 500, 512, 12), (4, 1));
+        // An image larger than 12 tiles can hold shrinks least in the grid
+        // of its shape.
+        assert_eq!(grid_of_tiles(8000, 6000, 512, 12), (4, 3));
     }
 
     #[test]

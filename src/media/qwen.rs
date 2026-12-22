@@ -391,7 +391,7 @@ impl Qwen {
                     true => image.clone(),
                     false => resize::resize_torch(image, inner_w, inner_h, Filter::Bicubic),
                 };
-                (width, height, on_canvas(&inner, width, height))
+                (width, height, resize::on_canvas(&inner, width, height))
             }
             false if self.youtu => {
                 let (width, height) = youtu_size(
@@ -684,18 +684,6 @@ fn glm5_canvas(
     let inner_h = ((height as f64 * scale).floor() as usize).clamp(1, canvas_h);
     let inner_w = ((width as f64 * scale).floor() as usize).clamp(1, canvas_w);
     ((canvas_w, canvas_h), (inner_w, inner_h))
-}
-
-/// `image` at the top left of a black canvas of `width` by `height`.
-fn on_canvas(image: &Image, width: usize, height: usize) -> Image {
-    if (image.width(), image.height()) == (width, height) {
-        return image.clone();
-    }
-    let mut pixels = vec![0u8; width * height * 3];
-    for (line, row) in image.pixels().chunks(image.width() * 3).enumerate() {
-        pixels[line * width * 3..][..row.len()].copy_from_slice(row);
-    }
-    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
 }
 
 /// The size Youtu-VL's processor resizes an image to: each side scaled

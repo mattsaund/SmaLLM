@@ -1,19 +1,26 @@
-//! Llama 4's encoder of images (`llama4`), as llama.cpp's `mtmd` runs it.
+//! Llama 4's encoder of images (`llama4`).
 //!
-//! An image larger than a tile of 336 pixels is cut into tiles: resized to
-//! fit the best grid of up to 3 by 3 tiles with its shape kept, padded with
-//! black, and cut. The whole image, stretched to one tile, comes after the
-//! tiles. Between them goes the text of Llama 4's processor: a separator
-//! between the tiles of a line, another after each line, and `<|image|>`
-//! before the whole image. Each tile's patches go through a ViT with the
-//! class row last, learned positions, layer norms before and after the
-//! blocks, and a 2D rope: the first half of each head turns by the patch's
-//! column and the second by its line, both counted from one, and the class
-//! row's by nothing. Squares of 2 by 2 patches are put side by side, line
-//! by line, and two GELU maps and a projection make the language model's
-//! rows.
+//! An image larger than a tile of 336 pixels is cut into tiles as Meta's
+//! `VariableSizeImageTransform` cuts it. Of all grids of up to 16 tiles, it
+//! takes the one that has to enlarge the image least, or to shrink it least.
+//! The image goes to the top left of that grid with its shape and, where it
+//! fits, its size kept, and the rest is black. The whole image, stretched to
+//! one tile, comes after the tiles. Between them goes the text of Llama 4's
+//! processor: a separator between the tiles of a line, another after each
+//! line, and `<|image|>` before the whole image. An image that fits one tile
+//! is enlarged to touch two of its edges, and there is nothing else.
 //!
-//! llama.cpp leaves out the separators and the last turn of Llama 4's pixel
+//! Each tile's patches go through a ViT with the class row last, learned
+//! positions, layer norms before and after the blocks, and a 2D rope: the
+//! first half of each head turns by the patch's column and the second by its
+//! line, both counted from one, and the class row's by nothing. Squares of 2
+//! by 2 patches are put side by side, line by line, and two GELU maps and a
+//! projection make the language model's rows. This is as llama.cpp's `mtmd`
+//! computes it, except for the order of the squares.
+//!
+//! llama.cpp cuts the tiles as it cuts LLaVA 1.6's: at most 3 by 3, the image
+//! in the middle and always enlarged to fill them, with another filter. It
+//! leaves out the separators too, and the last turn of Llama 4's pixel
 //! shuffle, so its rows read the squares down each column. SmaLLM reads the
 //! image as the model learned it.
 
@@ -30,8 +37,8 @@ use crate::model::{Layout, Linear, Media, hash_bytes};
 /// The base of the rotary angles.
 const ROPE_BASE: f32 = 10_000.0;
 
-/// The most tiles a side of the grid has.
-const MOST_TILES: usize = 3;
+/// The most tiles of an image, in a grid of any shape (`max_patches`).
+const MOST_TILES: usize = 16;
 
 /// Llama 4's encoder of images.
 pub(crate) struct Llama4 {
@@ -47,8 +54,6 @@ pub(crate) struct Llama4 {
     up: Linear,
     down: Linear,
     projection: Linear,
-    /// The sizes of the grids of tiles, in pixels, in llama.cpp's order.
-    resolutions: Vec<(usize, usize)>,
 }
 
 impl Llama4 {
@@ -99,15 +104,6 @@ impl Llama4 {
         };
         let hidden = rows("mm.model.mlp.1.weight")?;
         let inner = rows("mm.model.mlp.2.weight")?;
-        let size = common.image_size;
-        let mut resolutions = Vec::new();
-        for across in 1..=MOST_TILES {
-            for down in 1..=MOST_TILES {
-                if (across, down) != (1, 1) {
-                    resolutions.push((across * size, down * size));
-                }
-            }
-        }
         Ok(Llama4 {
             class: projector.vector("v.class_embd", width)?,
             up: projector.linear("mm.model.mlp.1", hidden, width * merge * merge)?,
@@ -118,7 +114,6 @@ impl Llama4 {
             positions,
             vit,
             merge,
-            resolutions,
         })
     }
 
@@ -134,12 +129,19 @@ impl Llama4 {
         let id = media_id(projector, image);
         let mut pieces = Vec::new();
         let markup = |text: &str| Piece::Markup(text.to_string());
-        if image.width() > size || image.height() > size {
-            let (width, height) =
-                resize::best_resolution(image.width(), image.height(), &self.resolutions);
-            let refined = resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]);
-            let across = width / size;
-            for y in 0..height / size {
+        let (width, height) = (image.width(), image.height());
+        let (across, down) = resize::grid_of_tiles(width, height, size, MOST_TILES);
+        let (fitted_w, fitted_h) = fitted(width, height, (across, down), size);
+        let refined = resize::on_canvas(
+            &resize::resize(image, fitted_w, fitted_h, Filter::Bilinear),
+            across * size,
+            down * size,
+        );
+        // An image in one tile is the whole image already.
+        let overview = if across * down == 1 {
+            refined
+        } else {
+            for y in 0..down {
                 for x in 0..across {
                     let part = resize::crop(&refined, x * size, y * size, size, size);
                     let index = 1 + y * across + x;
@@ -150,9 +152,9 @@ impl Llama4 {
                 }
                 pieces.push(markup("<|tile_y_separator|>"));
             }
-        }
+            resize::resize(image, size, size, Filter::Bilinear)
+        };
         pieces.push(markup("<|image|>"));
-        let overview = resize::resize(image, size, size, Filter::Bicubic);
         pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));
         Ok(pieces)
     }
@@ -228,6 +230,25 @@ impl Llama4 {
     }
 }
 
+/// The size an image of `width` by `height` gets in a grid of tiles of `tile`
+/// pixels, across and down. It keeps its shape, and is not enlarged beyond
+/// one tile. In double precision and rounded down, as Meta's code does it.
+fn fitted(width: usize, height: usize, grid: (usize, usize), tile: usize) -> (usize, usize) {
+    let most_w = width.max(tile).min(grid.0 * tile);
+    let most_h = height.max(tile).min(grid.1 * tile);
+    let scale_w = most_w as f64 / width as f64;
+    let scale_h = most_h as f64 / height as f64;
+    let scaled = |side: usize, scale: f64, most: usize| {
+        let side = (side as f64 * scale).floor() as usize;
+        side.clamp(1, most)
+    };
+    if scale_w < scale_h {
+        (most_w, scaled(height, scale_w, most_h))
+    } else {
+        (scaled(width, scale_h, most_w), most_h)
+    }
+}
+
 /// The angles of the 2D rope of a tile of `side` by `side` patches and then
 /// the class row: for a head of `head_dim`, the first half's pairs turn by
 /// the patch's column and the second half's by its line, counted from one,
@@ -251,4 +272,41 @@ fn angles(side: usize, head_dim: usize) -> Vec<f32> {
     }
     push(0.0, 0.0);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The grid and the size in it of an image, as `encode` picks them.
+    fn placed(width: usize, height: usize) -> ((usize, usize), (usize, usize)) {
+        let grid = resize::grid_of_tiles(width, height, 336, MOST_TILES);
+        (grid, fitted(width, height, grid, 336))
+    }
+
+    #[test]
+    fn images_are_cut_as_metas_processor_cuts_them() {
+        // What fits a tile is enlarged to it, and not more than that.
+        assert_eq!(placed(300, 200), ((1, 1), (336, 224)));
+        assert_eq!(placed(2, 900), ((1, 3), (2, 900)));
+        // An image larger than a tile keeps its size where it can.
+        assert_eq!(placed(640, 488), ((2, 2), (640, 488)));
+        assert_eq!(placed(1000, 200), ((3, 1), (1000, 200)));
+        // The grids are not only squares, and a large image is shrunk.
+        assert_eq!(placed(1920, 1080), ((5, 3), (1680, 945)));
+        assert_eq!(placed(8000, 100), ((16, 1), (5376, 67)));
+
+        // For many sizes, the FNV-1a hash of what Meta's `get_best_fit` and
+        // `get_max_res_without_distortion` find, computed in Python.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for width in (1..6000).step_by(37) {
+            for height in (1..6000).step_by(41) {
+                let (grid, size) = placed(width, height);
+                for value in [grid.0, grid.1, size.0, size.1] {
+                    hash = (hash ^ value as u64).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        assert_eq!(hash, 0x88c7_9f4d_42c1_c4ca);
+    }
 }

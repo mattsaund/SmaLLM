@@ -82,7 +82,7 @@ impl Cohere {
     /// whole image's last where there are tiles.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let tile = self.siglip.image_size();
-        let (across, down) = grid(image.width(), image.height(), tile, self.most);
+        let (across, down) = resize::grid_of_tiles(image.width(), image.height(), tile, self.most);
         let refined = resize::resize_torch(image, across * tile, down * tile, Filter::Bicubic);
         let mut tiles = Vec::with_capacity(across * down + 1);
         for y in 0..down {
@@ -141,49 +141,5 @@ impl Cohere {
         let id =
             crate::model::hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
         Ok(Arc::new(Media::new(rows, self.width(), layout, id)?))
-    }
-}
-
-/// The tiles across and down Cohere's processor cuts an image of `width`
-/// by `height` into, as its `get_optimal_tiled_canvas` picks them: of the
-/// grids of at most `most` tiles, by count and then by width, the first
-/// that grows the image least, or where every one shrinks it, the first
-/// that shrinks it least.
-fn grid(width: usize, height: usize, tile: usize, most: usize) -> (usize, usize) {
-    let mut shrunk = (-1.0f64, (1, 1));
-    let mut grown: Option<(f64, (usize, usize))> = None;
-    for count in 1..=most {
-        for across in (1..=count).filter(|across| count % across == 0) {
-            let down = count / across;
-            let scale =
-                ((across * tile) as f64 / width as f64).min((down * tile) as f64 / height as f64);
-            if scale < 1.0 {
-                if scale > shrunk.0 {
-                    shrunk = (scale, (across, down));
-                }
-            } else if grown.is_none_or(|(least, _)| scale < least) {
-                grown = Some((scale, (across, down)));
-            }
-        }
-    }
-    grown.map_or(shrunk.1, |(_, grid)| grid)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn images_are_cut_as_cohere_cuts_them() {
-        // A small image fits one tile.
-        assert_eq!(grid(300, 200, 512, 12), (1, 1));
-        // A photo of 640 by 488 needs some growth: two tiles across grow it
-        // by 1.05, less than one tile down would need.
-        assert_eq!(grid(640, 488, 512, 12), (2, 1));
-        // A wide image takes a wide grid.
-        assert_eq!(grid(2000, 500, 512, 12), (4, 1));
-        // An image larger than 12 tiles can hold shrinks least in the grid
-        // of its shape.
-        assert_eq!(grid(8000, 6000, 512, 12), (4, 3));
     }
 }

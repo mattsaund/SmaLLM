@@ -38,7 +38,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] CLIP's class row first, all the blocks of CLIP's files, Llama 4's pixel shuffle and separators, and MiniCPM-V's
       slices and image numbers as the models and their processors have them, where llama.cpp departs from them
       (`tools/reference/standard.patch` for the comparisons).
-- [ ] Check Llama 4's tiles against Meta's own processor. llama.cpp cuts them as it cuts LLaVA 1.6's.
+- [x] Llama 4's tiles as Meta's own processor cuts them: up to 16, in the grid that enlarges the image least, with its
+      size kept where it fits. llama.cpp cuts them as it cuts LLaVA 1.6's.
 - [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
 - [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.
 - [x] Granite Vision 4.1: SigLIP, eight Q-Former streams, and the deepstack the language model adds them with.

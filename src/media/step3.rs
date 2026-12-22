@@ -264,11 +264,7 @@ fn square_pad(image: &Image) -> Option<Image> {
         return None;
     }
     let side = w.max(h);
-    let mut pixels = vec![0u8; side * side * 3];
-    for (line, row) in image.pixels().chunks(w * 3).enumerate() {
-        pixels[line * side * 3..][..w * 3].copy_from_slice(row);
-    }
-    Some(Image::new(side, side, pixels).expect("the sizes were made for the pixels"))
+    Some(resize::on_canvas(image, side, side))
 }
 
 /// The side of the windows of an image of sides `long` and `short`: none
