@@ -518,6 +518,7 @@ fn outetts_0_2_500m_q8_0_speaks() {
 fn voices_stream_what_they_say_at_once() {
     use smallm::media::Projector;
     use smallm::speech::{Options, Voice};
+    const WITH_ENCODER: &str = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-enc-bf16";
     // The model, its mmproj file, the tokens to write and whether its sound
     // comes before the end.
     let voices = [
@@ -549,16 +550,22 @@ fn voices_stream_what_they_say_at_once() {
             20,
             true,
         ),
+        // A file of the same synthesizer that also has the encoder with which
+        // it reads a recording and its words. It goes on from those.
+        ("Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M", WITH_ENCODER, 20, true),
         ("VoxCPM2-Q8_0", "mmproj-VoxCPM2-BF16", 7, true),
         ("s2-pro.Q3_K_M", "s2-pro.mmproj-bf16", 20, true),
     ];
     let recording = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
     let recording = wav::read(&recording).unwrap();
-    for (name, synth, max_tokens, early) in voices {
+    let said = "And so, my fellow Americans, ask not what your country can do for you, \
+                ask what you can do for your country.";
+    for (name, projector, max_tokens, early) in voices {
         let find = |file: &str| find_model(name, &format!("speech/{file}.gguf"));
-        let (Some(model), Some(synth)) = (find(name), find(synth)) else {
+        let (Some(model), Some(synth)) = (find(name), find(projector)) else {
             continue;
         };
+        let reads_words = projector == WITH_ENCODER;
         let model = Arc::new(Model::load(&model).unwrap());
         let file = smallm::gguf::Gguf::open(&synth).unwrap();
         let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
@@ -566,6 +573,9 @@ fn voices_stream_what_they_say_at_once() {
         if voice.kind() == "pockettts_gen" {
             // It has no voice of its own.
             voice.clone_voice(&recording).unwrap();
+        }
+        if reads_words {
+            voice.clone_voice_saying(&recording, said).unwrap();
         }
         let mut session = voice.needs_session().then(|| {
             let config = SessionConfig {

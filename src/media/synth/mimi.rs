@@ -22,8 +22,7 @@
 //! keeps what spills past the end of a call to add to the start of the next,
 //! and the transformer keeps the keys and values of the 249 rows before.
 //! Its blocks are pre-norm, with a layer scale on both residual paths, a
-//! rope on pairs of neighbors, and attention that sees a row and the 249
-//! before it. A stream started from nothing gives what the model's code
+//! rope, and attention that sees a row and the 249 before it. A stream started from nothing gives what the model's code
 //! gives for the whole sound at once: zeros before the first step, and the
 //! first row repeated before the downsampling convolution, whose padding
 //! repeats its edge.
@@ -31,7 +30,9 @@
 //! Moshi's Mimi quantizes the rows with a split residual quantizer: one
 //! codebook of meaning on a projection of the row, and residual codebooks
 //! of sound on another, nearest entry by entry ([`SplitRvq`]). Pocket TTS
-//! has no codebooks: its rows are continuous.
+//! has no codebooks: its rows are continuous. Qwen3-TTS reads the codes of
+//! a recording with an encoder and a quantizer of the same build, in the
+//! layout of the `transformers` library.
 //!
 //! The ratios and strides come from the kernels' shapes, each twice its
 //! stride, as Mimi builds them: Pocket TTS's SEANet has ratios 4, 5 and 6 and
@@ -80,6 +81,17 @@ const QUERY_BLOCK: usize = 16;
 pub(crate) enum Gelu {
     Tanh,
     Erf,
+}
+
+/// Which two numbers of a head turn together in the rope of a transformer.
+/// The rows of a file's queries and keys are ordered for one of them.
+#[derive(Clone, Copy)]
+pub(crate) enum Rope {
+    /// Neighbors, as Mimi's own code pairs them, and ggml's normal rope.
+    Neighbors,
+    /// Each with the one half a head further, as the `transformers` library
+    /// pairs them.
+    Halves,
 }
 
 /// A causal convolution over time, as Mimi's `StreamingConv1d`. Each output
@@ -137,23 +149,25 @@ impl Conv {
         vec![0.0; self.context() * self.inputs]
     }
 
-    /// The convolution of `x`, steps of `inputs` channels, a whole number of
-    /// strides of them, after the steps in `context`. The context becomes
-    /// the last steps read. The patches each output reads are gathered a
-    /// few thousand at a time, on the projector's threads, and multiplied by
-    /// the kernel.
+    /// The convolution of `x`, steps of `inputs` channels, after the steps in
+    /// `context`. The context becomes the last steps read. A sound may end
+    /// within a stride, which zeros fill up. The patches each output reads
+    /// are gathered a few thousand at a time, on the projector's threads, and
+    /// multiplied by the kernel.
     fn run(&self, projector: &Projector, context: &mut [f32], x: &[f32]) -> Vec<f32> {
         let (k, s, c) = (self.kernel, self.stride, self.inputs);
-        let count = x.len() / c / s;
+        let count = (x.len() / c).div_ceil(s);
         let outputs = self.outputs();
         let mut out = vec![0.0f32; count * outputs];
         if k == 1 && s == 1 {
             vit::multiply(projector, x, c, &mut [(&self.map, &mut out)]);
             return out;
         }
-        let mut padded = Vec::with_capacity(context.len() + x.len());
+        let steps = context.len() + count * s * c;
+        let mut padded = Vec::with_capacity(steps);
         padded.extend_from_slice(context);
         padded.extend_from_slice(x);
+        padded.resize(steps, 0.0);
         let cols = c * k;
         let mut patches = vec![0.0f32; GATHER_STEPS.min(count) * cols];
         for (piece, out) in out.chunks_mut(GATHER_STEPS * outputs).enumerate() {
@@ -462,7 +476,7 @@ impl Seanet {
     }
 
     /// The encoder's rows of `x`, steps of sound, a whole number of hops of
-    /// them.
+    /// them but at the end of the sound.
     fn encode(&self, projector: &Projector, state: &mut SeanetState, x: &[f32]) -> Vec<f32> {
         let mut x = self.conv_in.run(projector, &mut state.conv_in, x);
         for (stage, (scale, residual)) in self.stages.iter().zip(&mut state.stages) {
@@ -519,13 +533,14 @@ struct Layer {
 }
 
 /// Mimi's transformer: causal, each row seeing itself and the rows before
-/// it within the context, with a rope on pairs of neighbors.
+/// it within the context, with a rope.
 struct Transformer {
     layers: Vec<Layer>,
     width: usize,
     heads: usize,
     n_ff: usize,
     gelu: Gelu,
+    rope: Rope,
     /// The rows attention sees, 250 in Mimi.
     context: usize,
 }
@@ -586,6 +601,7 @@ impl Transformer {
             heads,
             n_ff,
             gelu,
+            rope: Rope::Neighbors,
             context: CONTEXT,
         })
     }
@@ -637,8 +653,8 @@ impl Transformer {
                     (&layer.v, &mut values[before * d..]),
                 ],
             );
-            rotate_pairs(&mut q[before * d..], &angles, head_dim);
-            rotate_pairs(&mut keys[before * d..], &angles, head_dim);
+            rotate_pairs(&mut q[before * d..], &angles, head_dim, self.rope);
+            rotate_pairs(&mut keys[before * d..], &angles, head_dim, self.rope);
             let mut mixed = vec![0.0f32; total * d];
             attend_window(
                 projector,
@@ -698,8 +714,21 @@ impl Encoder {
     /// The encoder of the file: its SEANet under `a.seanet`, its transformer
     /// under `a.blk` with `heads` heads, and its downsampling `a.downsample.conv`.
     pub fn bind(projector: &Projector, heads: usize, gelu: Gelu) -> Result<Encoder> {
+        Encoder::bind_with(projector, "a", heads, gelu, Rope::Neighbors)
+    }
+
+    /// [`bind`](Self::bind) with the transformer under `{prefix}.blk` and its
+    /// rope.
+    pub fn bind_with(
+        projector: &Projector,
+        prefix: &str,
+        heads: usize,
+        gelu: Gelu,
+        rope: Rope,
+    ) -> Result<Encoder> {
         let seanet = Seanet::bind(projector, "a.seanet", false)?;
-        let transformer = Transformer::bind(projector, "a", heads, gelu)?;
+        let mut transformer = Transformer::bind(projector, prefix, heads, gelu)?;
+        transformer.rope = rope;
         let weight = "a.downsample.conv.weight";
         let (kernel, ..) = kernel_shape(projector, weight)?;
         if kernel % 2 != 0 {
@@ -748,23 +777,44 @@ impl Encoder {
         state: &mut EncoderState,
         samples: &[f32],
     ) -> Vec<f32> {
+        let whole = samples.len() - samples.len() % self.frame_samples();
+        self.encode_blocks(projector, state, &samples[..whole])
+    }
+
+    /// The rows of `samples`, a sound from its start to its end, a frame of
+    /// which the end may cut short. The model's code fills such a frame up in
+    /// front of each convolution by itself, with zeros, and in front of the
+    /// downsampling with its last row, which is not the same as a sound with
+    /// silence after it.
+    pub fn encode_clip(&self, projector: &Projector, samples: &[f32]) -> Vec<f32> {
+        self.encode_blocks(projector, &mut self.start(), samples)
+    }
+
+    /// [`encode`](Self::encode) of samples whose last frame may be cut short,
+    /// after which `state` has reached the end of its sound.
+    fn encode_blocks(
+        &self,
+        projector: &Projector,
+        state: &mut EncoderState,
+        samples: &[f32],
+    ) -> Vec<f32> {
         let frame = self.frame_samples();
-        let mut rows = Vec::with_capacity(samples.len() / frame * self.width());
+        let width = self.transformer.width;
+        let mut rows = Vec::with_capacity(samples.len().div_ceil(frame) * self.width());
         for block in samples.chunks(BLOCK_FRAMES * frame) {
-            let block = &block[..block.len() / frame * frame];
-            if block.is_empty() {
-                break;
-            }
             let mut x = self.seanet.encode(projector, &mut state.seanet, block);
             self.transformer
                 .run(projector, &mut state.transformer, &mut x);
-            // The padding of the downsampling repeats its first row.
+            // The padding of the downsampling repeats its first row, and its
+            // last one.
             if !state.started {
-                let width = self.transformer.width;
                 for step in state.down.chunks_exact_mut(width) {
                     step.copy_from_slice(&x[..width]);
                 }
                 state.started = true;
+            }
+            while x.len() / width % self.down.stride != 0 {
+                x.extend_from_within(x.len() - width..);
             }
             rows.extend(self.down.run(projector, &mut state.down, &x));
         }
@@ -1196,19 +1246,34 @@ fn rope_angles(position: usize, n: usize, head_dim: usize) -> Vec<f32> {
     angles
 }
 
-/// Turns each head of each row by its row's angles, the two numbers of a
-/// pair next to each other, as Mimi's rope and ggml's normal one pair them.
-fn rotate_pairs(rows: &mut [f32], angles: &[f32], head_dim: usize) {
+/// Turns each head of each row by its row's angles, the numbers paired as
+/// `rope` says.
+fn rotate_pairs(rows: &mut [f32], angles: &[f32], head_dim: usize, rope: Rope) {
     let width = rows.len() / (angles.len() / head_dim).max(1);
     for (row, angles) in rows
         .chunks_exact_mut(width)
         .zip(angles.chunks_exact(head_dim))
     {
+        let turn = |x: &mut f32, y: &mut f32, angle: &[f32]| {
+            let (x0, y0) = (*x, *y);
+            *x = x0 * angle[0] - y0 * angle[1];
+            *y = x0 * angle[1] + y0 * angle[0];
+        };
         for head in row.chunks_exact_mut(head_dim) {
-            for (pair, angle) in head.chunks_exact_mut(2).zip(angles.chunks_exact(2)) {
-                let (x0, x1) = (pair[0], pair[1]);
-                pair[0] = x0 * angle[0] - x1 * angle[1];
-                pair[1] = x0 * angle[1] + x1 * angle[0];
+            let angles = angles.chunks_exact(2);
+            match rope {
+                Rope::Neighbors => {
+                    for (pair, angle) in head.chunks_exact_mut(2).zip(angles) {
+                        let (x, y) = pair.split_at_mut(1);
+                        turn(&mut x[0], &mut y[0], angle);
+                    }
+                }
+                Rope::Halves => {
+                    let (low, high) = head.split_at_mut(head_dim / 2);
+                    for ((x, y), angle) in low.iter_mut().zip(high).zip(angles) {
+                        turn(x, y, angle);
+                    }
+                }
             }
         }
     }
@@ -1555,19 +1620,22 @@ pub(crate) mod tests {
 
     /// The causal convolution `name` of `x`, from steps before the first
     /// that are zeros or, for `replicate`, the first step repeated, as the
-    /// model's code pads them for a whole sound.
+    /// model's code pads them for a whole sound. The steps after the last
+    /// that fill up its stride are zeros or the last step in the same way.
     fn conv(values: &Values, name: &str, x: &[Vec<f64>], stride: usize, replicate: bool) -> Rows {
         let (dims, w) = &values[&format!("{name}.weight")];
         let (k, ic, oc) = (dims[0], dims[1], dims[2]);
         let bias = values.get(&format!("{name}.bias")).map(|(_, b)| b);
-        let before = match replicate {
-            true => x[0].clone(),
-            false => vec![0.0; ic],
+        let (before, after) = match replicate {
+            true => (x[0].clone(), x[x.len() - 1].clone()),
+            false => (vec![0.0; ic], vec![0.0; ic]),
         };
+        let count = x.len().div_ceil(stride);
         let padded: Rows = std::iter::repeat_n(before, k - stride)
             .chain(x.iter().cloned())
+            .chain(std::iter::repeat_n(after, count * stride - x.len()))
             .collect();
-        (0..x.len() / stride)
+        (0..count)
             .map(|t| {
                 (0..oc)
                     .map(|o| {
@@ -1676,6 +1744,7 @@ pub(crate) mod tests {
         x: &[Vec<f64>],
         context: usize,
         form: Gelu,
+        rope: Rope,
     ) -> Rows {
         let n = x.len();
         let head_dim = WIDTH / HEADS;
@@ -1691,12 +1760,16 @@ pub(crate) mod tests {
                     .enumerate()
                     .map(|(at, mut row)| {
                         for head in row.chunks_mut(head_dim) {
-                            for (pair, values) in head.chunks_mut(2).enumerate() {
+                            for pair in 0..head_dim / 2 {
                                 let angle =
                                     at as f64 * 10000f64.powf(-2.0 * pair as f64 / head_dim as f64);
-                                let (a, b) = (values[0], values[1]);
-                                values[0] = a * angle.cos() - b * angle.sin();
-                                values[1] = a * angle.sin() + b * angle.cos();
+                                let (i, j) = match rope {
+                                    Rope::Neighbors => (2 * pair, 2 * pair + 1),
+                                    Rope::Halves => (pair, pair + head_dim / 2),
+                                };
+                                let (a, b) = (head[i], head[j]);
+                                head[i] = a * angle.cos() - b * angle.sin();
+                                head[j] = a * angle.sin() + b * angle.cos();
                             }
                         }
                         row
@@ -1773,7 +1846,8 @@ pub(crate) mod tests {
             }
         }
         up.truncate(rows.len() * stride);
-        let x = transformer_plain(values, "a.gen.wav.tfm", &up, context, form);
+        let rope = Rope::Neighbors;
+        let x = transformer_plain(values, "a.gen.wav.tfm", &up, context, form, rope);
         let sound = seanet_plain(values, "a.gen.wav.seanet", true, &x);
         sound.into_iter().map(|step| step[0]).collect()
     }
@@ -1785,9 +1859,20 @@ pub(crate) mod tests {
         context: usize,
         form: Gelu,
     ) -> Rows {
+        encode_plain_with(values, samples, context, form, Rope::Neighbors)
+    }
+
+    /// [`encode_plain`] with the rope of its transformer.
+    fn encode_plain_with(
+        values: &Values,
+        samples: &[f32],
+        context: usize,
+        form: Gelu,
+        rope: Rope,
+    ) -> Rows {
         let x: Rows = samples.iter().map(|&s| vec![f64::from(s)]).collect();
         let x = seanet_plain(values, "a.seanet", false, &x);
-        let x = transformer_plain(values, "a", &x, context, form);
+        let x = transformer_plain(values, "a", &x, context, form, rope);
         conv(values, "a.downsample.conv", &x, 2, true)
     }
 
@@ -1860,6 +1945,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// A recording ends where it does. The rows of its last frame are those of
+    /// the model's code, which pads each convolution's input by itself.
+    #[test]
+    fn a_clip_is_encoded_to_its_end() {
+        let mut tensors = Tensors::new(8);
+        codec(&mut tensors, 6);
+        let projector = tensors.open();
+        let (form, rope) = (Gelu::Erf, Rope::Halves);
+        let encoder = Encoder::bind_with(&projector, "a", HEADS, form, rope).unwrap();
+        let mut rng = Rng(11);
+        // More frames than go through at a time, too.
+        for length in [
+            1,
+            FRAME - 1,
+            FRAME,
+            FRAME + 1,
+            5 * FRAME + 7,
+            8 * FRAME + 3,
+            19 * FRAME - 2,
+        ] {
+            let samples = rng.floats(length, -0.8, 0.8);
+            let expected = encode_plain_with(&tensors.values, &samples, CONTEXT, form, rope);
+            let got = encoder.encode_clip(&projector, &samples);
+            assert_eq!(got.len() / 6, length.div_ceil(FRAME));
+            let expected: Vec<f64> = expected.into_iter().flatten().collect();
+            let error = error(&got, &expected);
+            assert!(error < 1e-4, "{length} samples: {error}");
+        }
+    }
+
     /// More rows than a stretch of queries, at once and in calls, against
     /// the whole sequence: the windows of stretches and of calls meet.
     #[test]
@@ -1877,11 +1992,17 @@ pub(crate) mod tests {
             .collect();
         for context in [7, 150] {
             transformer.context = context;
-            let expected: Vec<f64> =
-                transformer_plain(&tensors.values, "a", &plain, context, Gelu::Tanh)
-                    .into_iter()
-                    .flatten()
-                    .collect();
+            let expected: Vec<f64> = transformer_plain(
+                &tensors.values,
+                "a",
+                &plain,
+                context,
+                Gelu::Tanh,
+                Rope::Neighbors,
+            )
+            .into_iter()
+            .flatten()
+            .collect();
             for per_call in [n, 100] {
                 let mut state = transformer.start();
                 let mut got = Vec::new();

@@ -221,21 +221,24 @@ impl Voice {
     }
 
     /// [`clone_voice`](Self::clone_voice) of someone who says the words
-    /// `said`, which Fish S2 Pro and Drama 3 read beside the sound. They speak
-    /// closer to the voice when they know them. The others are for the sound
-    /// alone, and refuse words.
+    /// `said`, which Fish S2 Pro, Drama 3 and Qwen3-TTS read beside the sound.
+    /// They speak closer to the voice when they know them. The others are for
+    /// the sound alone, and refuse words.
     pub fn clone_voice_saying(&mut self, sound: &Sound, said: &str) -> Result<()> {
         if sound.samples.is_empty() {
             return Err(Error::invalid("the recording of the voice has no sound"));
         }
-        let reads_words = matches!(self.family, Family::Fish(_) | Family::Drama3(_));
+        let reads_words = matches!(
+            self.family,
+            Family::Fish(_) | Family::Drama3(_) | Family::Qwen3Tts(_)
+        );
         if !said.trim().is_empty() && !reads_words {
             return Err(self.refuse("the words of a recording"));
         }
         match &mut self.family {
             Family::Pocket(pocket) => pocket.clone_voice(&self.projector, sound),
             Family::Zonos3(zonos3) => zonos3.clone_voice(&self.projector, sound),
-            Family::Qwen3Tts(qwen) => qwen.clone_voice(&self.projector, sound),
+            Family::Qwen3Tts(qwen) => qwen.clone_voice(&self.model, &self.projector, sound, said),
             Family::VoxCpm2(voxcpm2) => voxcpm2.clone_voice(&self.projector, sound),
             Family::Chatterbox(chatterbox) => chatterbox.clone_voice(&self.projector, sound),
             Family::Fish(fish) => fish.clone_voice(&self.model, &self.projector, sound, said),
@@ -252,10 +255,10 @@ impl Voice {
             Family::Zonos3(zonos3) => zonos3.set_language(language),
             Family::Kokoro(kokoro) => kokoro.set_language(language),
             Family::Qwen3Tts(qwen) => return qwen.set_language(&self.model, language),
+            Family::Lfm3(lfm3) => return lfm3.set_language(language),
             _ => return Err(self.refuse("a choice of language")),
         }
         Ok(())
-            Family::Lfm3(lfm3) => return lfm3.set_language(language),
     }
 
     /// Speaks `speed` times as fast as the voice does by itself from now on.

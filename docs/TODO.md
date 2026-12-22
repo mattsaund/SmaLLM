@@ -138,7 +138,7 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out, and a command that runs Hibiki.
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
       `--voice-text`.
-- [ ] The same for Qwen3-TTS.
+- [x] The same for Qwen3-TTS, with the `mmproj` files that have the encoder of its codes.
 - [x] Long texts of Fish S2 Pro in parts, with several speakers, as Drama 3's.
 - [ ] ZONOS3 and VoxCPM2 as fast as llama.cpp, which takes 10 percent less time on eight cores of an i7-14700K.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,

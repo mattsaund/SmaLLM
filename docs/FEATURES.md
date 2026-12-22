@@ -170,8 +170,9 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 
 `--voice` takes the name of a voice, and a name the file does not have lists
 those it has. It also takes a WAV file of someone speaking, for the models
-that clone a voice: ten seconds are plenty. Fish S2 Pro and Drama 3 clone it
-better when `--voice-text` gives the words of the recording. Clone your own
+that clone a voice: ten seconds are plenty. Fish S2 Pro, Drama 3 and Qwen3-TTS
+clone it better when `--voice-text` gives the words of the recording, which
+Qwen3-TTS takes with a file that has the encoder for them. Clone your own
 voice, or that of someone who agreed to it. Kokoro, tiny-voca and ZONOS3 write
 numbers, money, times and dates out as words. Give the others words.
 

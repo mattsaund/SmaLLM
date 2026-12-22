@@ -89,8 +89,9 @@
 // recording whose voice to clone instead, a sound file, or raw 32-bit
 // samples at the encoder's rate where its name ends in .f32. Give sound
 // files at the model's rate, since llama.cpp resamples others its own way.
-// Without either, the file's first voice speaks, as in llama-tts, if it has
-// one. REF_SPEED says how fast (1 by default).
+// REF_SPEAKER_TEXT has the words of the recording, for the models that read
+// them. Without either, the file's first voice speaks, as in llama-tts, if it
+// has one. REF_SPEED says how fast (1 by default).
 //
 // The greedy pick leaves out the model's suppressed tokens, as llama-tts's
 // sampler does. REF_PENALTY, above 1, divides the logits of the tokens
@@ -769,6 +770,7 @@ int main(int argc, char ** argv) {
     if (top_k_text) inp.top_k = tower_top_k = atoi(top_k_text);
     inp.seed = seed;
     inp.speaker_ref = speaker;
+    inp.speaker_ref_text = getenv("REF_SPEAKER_TEXT");
     inp.flow_steps = steps;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
     FILE * states = argc > 6 ? fopen(argv[6], "wb") : NULL;

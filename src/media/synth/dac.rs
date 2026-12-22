@@ -185,6 +185,7 @@ pub struct Dac {
 /// seen of them, and what each convolution keeps of the rows before: its
 /// input's last rows, or for a transposed one, what its last rows put past
 /// them.
+#[derive(Clone)]
 pub struct DacState {
     window: WindowState,
     contexts: Vec<Vec<f32>>,

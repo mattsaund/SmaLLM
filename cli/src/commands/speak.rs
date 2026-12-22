@@ -124,8 +124,8 @@ pub const VOICE: Spec = value(
 pub const VOICE_TEXT: Spec = value(
     "voice-text",
     None,
-    "The words that the recording of --voice says, for Drama 3 and Fish S2 Pro, which clone a \
-     voice better when they know them",
+    "The words that the recording of --voice says, for Drama 3, Fish S2 Pro and Qwen3-TTS, \
+     which clone a voice better when they know them",
 );
 pub const LANG: Spec = value(
     "lang",

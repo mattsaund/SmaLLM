@@ -58,6 +58,7 @@ pub(crate) struct Transformer {
 /// What a transformer keeps between rows that come a few at a time: the
 /// place of the next one, and the keys and values of the last rows of each
 /// block.
+#[derive(Clone)]
 pub(crate) struct WindowState {
     position: usize,
     keys: Vec<Vec<f32>>,

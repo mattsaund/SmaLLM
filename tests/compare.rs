@@ -1229,7 +1229,8 @@ fn tower_codes_match_the_reference() {
 /// ```
 ///
 /// Who speaks is what `gen` was told: `REF_SPEAKER` names a recording of a
-/// voice to clone, `REF_VOICE` a voice of the file, and `REF_SPEED` the pace.
+/// voice to clone, `REF_SPEAKER_TEXT` has the words of it, `REF_VOICE` names a
+/// voice of the file, and `REF_SPEED` the pace.
 ///
 /// It holds the ids of the text to those `gen` printed, then prints where
 /// the tokens part, if they do, and how far apart the waves are, and their
@@ -1299,7 +1300,10 @@ fn speech_matches_the_reference() {
     if let Some(path) = given("REF_SPEAKER") {
         let bytes = std::fs::read(&path).expect("the recording of the voice");
         let sound = smallm::audio::wav::read_named(&bytes, &path).expect("a sound");
-        voice.clone_voice(&sound).expect("the voice is read");
+        let said = given("REF_SPEAKER_TEXT").unwrap_or_default();
+        voice
+            .clone_voice_saying(&sound, &said)
+            .expect("the voice is read");
     }
     if let Some(name) = given("REF_VOICE") {
         voice.set_voice(&name).expect("a voice of the file");

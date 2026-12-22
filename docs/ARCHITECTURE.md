@@ -1071,12 +1071,14 @@ short one.
 
 A voice to clone is read by an encoder of speakers beside the synthesizer:
 Mimi's for Pocket TTS, an ECAPA-TDNN for Qwen3-TTS, MECT-B2 for ZONOS3 and
-the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and Drama
-3 read the recording as codes of their own codec (`dacencoder.rs`), as if they
-had said it themselves. Chatterbox Turbo needs three encoders: one tells the talker who speaks
-(`voiceencoder.rs`), one writes the recording as speech tokens
-(`s3tokenizer.rs`), and one tells the flow whose voice to make
-(`campplus.rs`).
+the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and
+Drama 3 read the recording as codes of their own codec (`dacencoder.rs`), as if
+they had said it themselves. Qwen3-TTS does so too where the words of the
+recording are given, with an encoder and a quantizer built like Mimi's. Its
+decoder goes on from the recording as well, so that the new speech follows the
+old without a seam. Chatterbox Turbo needs three encoders: one tells the talker
+who speaks (`voiceencoder.rs`), one writes the recording as speech tokens
+(`s3tokenizer.rs`), and one tells the flow whose voice to make (`campplus.rs`).
 
 ## Hearing
 
