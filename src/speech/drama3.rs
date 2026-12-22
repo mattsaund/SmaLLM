@@ -46,11 +46,11 @@
 //! model picks it at times.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::fish::codes_of;
+use super::fish::{STREAM_FRAMES, codes_of};
 use super::turns::{PART_BYTES, Style};
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -109,8 +109,9 @@ struct Rows {
 }
 
 /// Drama 3's backbone and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Drama3 {
-    synth: Box<synth::Drama3>,
+    synth: Arc<synth::Drama3>,
     /// The backbone's token of main code 0, and the end of its turn.
     semantic: u32,
     end: u32,
@@ -145,7 +146,7 @@ impl Drama3 {
         Ok(Drama3 {
             semantic,
             end: find("<|im_end|>")?,
-            synth,
+            synth: synth.into(),
             voice: None,
         })
     }
@@ -261,17 +262,16 @@ impl Drama3 {
         Ok(state)
     }
 
-    /// Speaks `text` in `session`, a part after another. `on_token` is told
-    /// how many frames there are after each, and returning false stops
-    /// there. A temperature of zero picks the best code everywhere, the
-    /// tower's too.
+    /// Speaks `text` in `session`, a part after another. `report` is told how
+    /// many frames there are after each, and says when to stop. A temperature
+    /// of zero picks the best code everywhere, the tower's too.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         STYLE.check_tags(text)?;
@@ -299,6 +299,8 @@ impl Drama3 {
         // The codec goes on from one part to the next, as in Fish Audio's
         // code, which decodes the codes of all parts as one.
         let mut wave = codec.state();
+        let groups = codec.groups();
+        let (mut samples, mut wave_time) = (Vec::new(), Duration::ZERO);
         let mut spoken = Spoken {
             samples: Vec::new(),
             rate: synth::format_of("drama3_gen").map_or(44_100, |(rate, _)| rate),
@@ -336,6 +338,7 @@ impl Drama3 {
                 codes: Vec::new(),
                 most: most.saturating_sub(said).min(MOST_FRAMES),
             };
+            let (mut heard, mut waited) = (0, Duration::ZERO);
             let finish = self.answer(
                 session,
                 projector,
@@ -343,17 +346,26 @@ impl Drama3 {
                 &mut answer,
                 &sampling,
                 &mut draw,
-                &mut |frames| on_token(said + frames),
+                &mut |codes| {
+                    if options.stream && codes.len() - heard >= STREAM_FRAMES * groups {
+                        let start = Instant::now();
+                        samples.extend(codec.decode(projector, &mut wave, &codes[heard..])?);
+                        heard = codes.len();
+                        waited += start.elapsed();
+                    }
+                    Ok(report.tell(said + codes.len() / groups, &samples))
+                },
             )?;
-            spoken.written.generate_time += start.elapsed();
-            let main = answer.codes.chunks_exact(codec.groups());
+            spoken.written.generate_time += start.elapsed().saturating_sub(waited);
+            let main = answer.codes.chunks_exact(groups);
             spoken.written.codes.extend(main.map(|codes| codes[0]));
             spoken.written.generated_tokens += usize::from(matches!(finish, Finish::End));
             let start = Instant::now();
-            spoken
-                .samples
-                .extend(codec.decode(projector, &mut wave, &answer.codes)?);
-            spoken.wave_time += start.elapsed();
+            if answer.codes.len() > heard {
+                let rest = &answer.codes[heard..];
+                samples.extend(codec.decode(projector, &mut wave, rest)?);
+            }
+            wave_time += waited + start.elapsed();
 
             // The first part that was cut off is the one to tell of.
             if spoken.written.finish == Finish::End {
@@ -376,6 +388,7 @@ impl Drama3 {
             return Err(Error::invalid("the backbone wrote no speech"));
         }
         spoken.written.generated_tokens += spoken.written.codes.len();
+        (spoken.samples, spoken.wave_time) = (samples, wave_time);
         Ok(spoken)
     }
 
@@ -413,7 +426,7 @@ impl Drama3 {
         answer: &mut Answer,
         sampling: &CodeSampling,
         draw: &mut dyn FnMut() -> f32,
-        on_frame: &mut dyn FnMut(usize) -> bool,
+        on_frame: &mut dyn FnMut(&[u32]) -> Result<bool>,
     ) -> Result<Finish> {
         let groups = self.synth.codec().groups();
         let again = CodeSampling {
@@ -452,7 +465,7 @@ impl Drama3 {
             )?;
             answer.recent.push(self.semantic + picked);
             answer.codes.extend_from_slice(&frame.codes);
-            if !on_frame(frames + 1) {
+            if !on_frame(&answer.codes)? {
                 return Ok(Finish::Canceled);
             }
             if session.tokens().len() >= session.n_ctx() {

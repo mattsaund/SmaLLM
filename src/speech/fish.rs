@@ -39,10 +39,10 @@
 //! ten it wrote. The fast AR draws the same way, without the second draw.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::turns::Style;
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::resample::torchaudio;
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
@@ -55,6 +55,10 @@ use crate::sampler::SamplerConfig;
 /// The most frames the backbone writes, Fish's default for a part of a
 /// text: 48 seconds of speech.
 const MOST_FRAMES: usize = 1024;
+
+/// The frames that are made into sound at a time where it is heard as it
+/// comes, a third of a second, as in llama.cpp.
+pub(super) const STREAM_FRAMES: usize = 7;
 
 /// How a text is cut into parts: with up to five turns in each, as
 /// `generate_long` groups them. That leaves a turn whole however long it is.
@@ -79,8 +83,9 @@ const AGAIN_TEMPERATURE: f32 = 1.0;
 const AGAIN_TOP_P: f32 = 0.9;
 
 /// Fish S2 Pro's backbone and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Fish {
-    synth: Box<synth::FishS2>,
+    synth: Arc<synth::FishS2>,
     /// The backbone's token of semantic code 0, and the end of its turn.
     semantic: u32,
     end: u32,
@@ -90,6 +95,7 @@ pub(super) struct Fish {
 
 /// The system message with a recording: the tokens before its rows, the
 /// rows, and the tokens that close the message.
+#[derive(Clone)]
 struct Recording {
     before: Vec<u32>,
     rows: Vec<f32>,
@@ -144,7 +150,7 @@ impl Fish {
         Ok(Fish {
             semantic,
             end: find("<|im_end|>")?,
-            synth,
+            synth: synth.into(),
             voice: None,
         })
     }
@@ -229,16 +235,16 @@ impl Fish {
     }
 
     /// Speaks `text` in `session`, which goes on from what it holds of the
-    /// prompt, a part after another. `on_token` is told how many frames there
-    /// are after each, and returning false stops there. A temperature of zero
-    /// picks the best code everywhere, the fast AR's too.
+    /// prompt, a part after another. `report` is told how many frames there are
+    /// after each, and says when to stop. A temperature of zero picks the best
+    /// code everywhere, the fast AR's too.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         STYLE.check_tags(text)?;
@@ -269,9 +275,11 @@ impl Fish {
             most => most,
         };
         let codec = self.synth.codec();
+        let groups = codec.groups();
         // The codec goes on from one part to the next, as in Fish Audio's
         // code, which decodes the codes of all parts as one.
         let mut wave = codec.state();
+        let (mut samples, mut wave_time) = (Vec::new(), Duration::ZERO);
         let mut spoken = Spoken {
             samples: Vec::new(),
             rate: synth::format_of("fish_s2_gen").map_or(44_100, |(rate, _)| rate),
@@ -297,24 +305,33 @@ impl Fish {
 
             let start = Instant::now();
             let said = spoken.written.codes.len();
+            let (mut heard, mut waited) = (0, Duration::ZERO);
             let (codes, finish) = self.answer(
                 session,
                 projector,
                 state,
                 (&sampling, most.saturating_sub(said).min(MOST_FRAMES)),
                 &mut draw,
-                &mut |frames| on_token(said + frames),
+                &mut |codes| {
+                    if options.stream && codes.len() - heard >= STREAM_FRAMES * groups {
+                        let start = Instant::now();
+                        samples.extend(codec.decode(projector, &mut wave, &codes[heard..])?);
+                        heard = codes.len();
+                        waited += start.elapsed();
+                    }
+                    Ok(report.tell(said + codes.len() / groups, &samples))
+                },
             )?;
-            spoken.written.generate_time += start.elapsed();
-            let main = codes.chunks_exact(codec.groups()).map(|codes| codes[0]);
+            spoken.written.generate_time += start.elapsed().saturating_sub(waited);
+            let main = codes.chunks_exact(groups).map(|codes| codes[0]);
             let main = main.map(|code| self.semantic + code);
             spoken.written.codes.extend(main);
             spoken.written.generated_tokens += usize::from(matches!(finish, Finish::End));
             let start = Instant::now();
-            spoken
-                .samples
-                .extend(codec.decode(projector, &mut wave, &codes)?);
-            spoken.wave_time += start.elapsed();
+            if codes.len() > heard {
+                samples.extend(codec.decode(projector, &mut wave, &codes[heard..])?);
+            }
+            wave_time += waited + start.elapsed();
             talk.said(session, part, codes);
 
             // The first part that was cut off is the one to tell of.
@@ -331,6 +348,7 @@ impl Fish {
             return Err(Error::invalid("the backbone wrote no speech"));
         }
         spoken.written.generated_tokens += spoken.written.codes.len();
+        (spoken.samples, spoken.wave_time) = (samples, wave_time);
         Ok(spoken)
     }
 
@@ -441,7 +459,8 @@ impl Fish {
 
     /// Writes the frames of an answer from the hidden `state` after its
     /// prompt, until the backbone ends it: their codes, up to `most` frames
-    /// of them, and why there are no more.
+    /// of them, and why there are no more. `on_frame` is given the codes so far
+    /// after each.
     fn answer(
         &self,
         session: &mut Session,
@@ -449,7 +468,7 @@ impl Fish {
         mut state: Vec<f32>,
         (sampling, most): (&CodeSampling, usize),
         draw: &mut dyn FnMut() -> f32,
-        on_frame: &mut dyn FnMut(usize) -> bool,
+        on_frame: &mut dyn FnMut(&[u32]) -> Result<bool>,
     ) -> Result<(Vec<u32>, Finish)> {
         let again = CodeSampling {
             temperature: AGAIN_TEMPERATURE,
@@ -480,7 +499,7 @@ impl Fish {
                 .synth
                 .frame(projector, &state, picked - 1, sampling, &mut *draw)?;
             codes.extend_from_slice(&frame.codes);
-            if !on_frame(written.len()) {
+            if !on_frame(&codes)? {
                 break Finish::Canceled;
             }
             if session.tokens().len() >= session.n_ctx() {

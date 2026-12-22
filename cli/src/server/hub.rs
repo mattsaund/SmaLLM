@@ -23,6 +23,7 @@ use std::time::Duration;
 use smallm::json::Json;
 
 use super::api::{Server, send_error, send_json};
+use super::form;
 use super::http::{self, Client, Request};
 use super::ollama;
 use crate::models;
@@ -218,6 +219,9 @@ impl Hub {
         if let Some(name) = request.query_value("model") {
             return Some(name.to_string());
         }
+        if form::is_form(request) {
+            return form::text(&form::read(request).ok()?, "model");
+        }
         let body = std::str::from_utf8(&request.body).ok()?;
         let body = Json::parse(body).ok()?;
         Some(body.get("model")?.as_str()?.to_string())
@@ -264,12 +268,21 @@ impl Hub {
                 Some(_) => "loaded",
                 None => "unloaded",
             };
-            Json::object([
+            let mut model = vec![
                 ("id", Json::string(&entry.id)),
                 ("object", Json::string("model")),
                 ("owned_by", Json::string("smallm")),
                 ("status", Json::object([("value", Json::string(status))])),
-            ])
+            ];
+            if let Some(server) = &entry.server {
+                model.push(("architecture", server.modalities()));
+            }
+            let model = model.into_iter();
+            Json::Object(
+                model
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            )
         });
         Json::object([
             ("object", Json::string("list")),

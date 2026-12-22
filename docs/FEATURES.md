@@ -149,10 +149,9 @@ vector. Both are read in place.
 **Speech.** `smallm speak OuteTTS-0.2-500M "Hello there."` writes
 `speech.wav`. The model writes codes of sound, and a vocoder makes the wave:
 WavTokenizer, a file of its own, found beside the model or named with
-`--vocoder`. `smallm serve` says texts at `/v1/audio/speech` with the same
-two files. The others speak through the synthesizer in their mmproj file,
+`--vocoder`. The others speak through the synthesizer in their mmproj file,
 found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
-"Hello there."`.
+"Hello there."`. `smallm serve` says texts with the same files, see below.
 
 | Model | Languages | Voices |
 |---|---|---|
@@ -161,7 +160,7 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Pocket TTS | Those of the file | Those of its file, or cloned |
 | Qwen3-TTS | 10, with `--lang` | Cloned, or one it makes up |
 | VoxCPM2 | Many | Cloned, or described in parentheses before the text |
-| ZONOS3 | 43 | Those of its file, or cloned |
+| ZONOS3 | 43 | Those of its file, or cloned, at any `--speed` and `--loudness` |
 | Chatterbox Turbo | English | The one of its file, or cloned |
 | Fish S2 Pro | Many | Cloned, or as many as speak in the text |
 | Drama 3 | Many | Cloned, or up to 16 it makes up |
@@ -205,6 +204,35 @@ second of song is over a minute of work on the same 8 cores. `--steps 10` takes
 a third of that and gives a rougher sound, which is enough to hear how a style
 works out. `--steps` and `--guidance`, how far the sound is steered toward the
 text, are for YuE2 and VoxCPM2 too.
+
+`-o - --stream` writes the sound to standard output while the rest is still
+made, so that a player at the other end of a pipe starts early:
+`smallm speak ZONOS3-Mini "Hello there." -o - --stream | mpv -`. Fish S2 Pro,
+Drama 3, Qwen3-TTS, Pocket TTS, VoxCPM2, ZONOS3 and LFM3-Omni come a third to
+half a second at a time, Kokoro and Soprano a sentence or so, and MiniMax
+Music 3 a window of the song. The others need all of the speech for its sound,
+and send it at the end.
+
+**A server that speaks.** `smallm serve ZONOS3-Mini` says texts at
+`/v1/audio/speech` in OpenAI's shape and at `/tts` in llama.cpp's, a WAV file
+unless the request asks for bare samples:
+
+```sh
+curl http://127.0.0.1:8080/v1/audio/speech -o hello.wav \
+  -d '{"input": "Hello there.", "voice": "Cillian_en-Irish_M_1", "speed": 1.2}'
+```
+
+A request may give what the options of `smallm speak` give: `voice` a name
+(`GET /props` lists those there are), `lang`, `speed`, `loudness`,
+`temperature`, `top_k`, `top_p`, `seed`, `n_predict`, `flow_steps` and
+`cfg_scale`. A recording to clone comes as base64 in `speaker_ref_b64`, or as
+the file `speaker_ref` of a form, with its words in `speaker_ref_text`. The
+last one is kept, so that the next request with it does not wait for its
+encoder. `"raw_prompt": true` takes the text as the model's template would
+write it, such as phonemes for Kokoro. With `"stream_format": "audio"`, or
+`"stream": true` at `/tts`, the sound is sent as it is made. ZONOS3's starts
+after a quarter of a second on 8 cores of an i7-14700K. `--voice`,
+`--voice-text` and `--lang` of `smallm serve` are for requests that do not say.
 
 **Hearing.** A model that hears does it through encoders in a file of their
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj

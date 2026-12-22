@@ -423,6 +423,112 @@ fn outetts_0_2_500m_q8_0_speaks() {
     check_speech("OuteTTS-0.2-500M-Q8_0");
 }
 
+/// What a voice says is heard as it is made, piece by piece, and it is the
+/// sound that it makes all at once: the same samples, but for the rounding of
+/// a codec that convolves a few frames at a time. Models are run for a second
+/// or two of speech each.
+#[test]
+fn voices_stream_what_they_say_at_once() {
+    use smallm::media::Projector;
+    use smallm::speech::{Options, Voice};
+    // The model, its mmproj file, the tokens to write and whether its sound
+    // comes before the end.
+    let voices = [
+        // Kokoro says as many sentences at once as it can read.
+        ("Kokoro-82M-F32", "mmproj-Kokoro-82M-F16", 0, false),
+        ("tiny-voca-F32", "mmproj-tiny-voca-F32", 0, false),
+        (
+            "Soprano-1.1-80M-Q8_0",
+            "mmproj-Soprano-1.1-80M-F16",
+            0,
+            true,
+        ),
+        (
+            "tinyLFM3-Omni-for-testing-Q2_K",
+            "mmproj-tinyLFM3-Omni-for-testing-Q2_K",
+            24,
+            true,
+        ),
+        (
+            "pocket-tts-multilingual-q8_0",
+            "mmproj-pocket-tts-multilingual-f32",
+            24,
+            true,
+        ),
+        ("ZONOS3-Mini.Q2_K", "ZONOS3-Mini.mmproj-bf16", 40, true),
+        (
+            "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M",
+            "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0",
+            20,
+            true,
+        ),
+        ("VoxCPM2-Q8_0", "mmproj-VoxCPM2-BF16", 7, true),
+        ("s2-pro.Q3_K_M", "s2-pro.mmproj-bf16", 20, true),
+    ];
+    let recording = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
+    let recording = wav::read(&recording).unwrap();
+    for (name, synth, max_tokens, early) in voices {
+        let find = |file: &str| find_model(name, &format!("speech/{file}.gguf"));
+        let (Some(model), Some(synth)) = (find(name), find(synth)) else {
+            continue;
+        };
+        let model = Arc::new(Model::load(&model).unwrap());
+        let file = smallm::gguf::Gguf::open(&synth).unwrap();
+        let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+        let mut voice = Voice::new(Arc::clone(&model), projector).unwrap();
+        if voice.kind() == "pockettts_gen" {
+            // It has no voice of its own.
+            voice.clone_voice(&recording).unwrap();
+        }
+        let mut session = voice.needs_session().then(|| {
+            let config = SessionConfig {
+                n_ctx: 1024,
+                ..Default::default()
+            };
+            Session::new(Arc::clone(&model), config).unwrap()
+        });
+        let mut say = |stream: bool| {
+            let mut options = Options {
+                max_tokens,
+                stream,
+                ..voice.options()
+            };
+            options.sampler.seed = 7;
+            let (mut heard, mut pieces) = (Vec::new(), 0);
+            let text = "It was a bright cold day in April. The clocks were striking thirteen.";
+            let listen = |progress: smallm::speech::Progress<'_>| {
+                heard.extend_from_slice(progress.samples);
+                pieces += usize::from(!progress.samples.is_empty());
+                true
+            };
+            let spoken = match &mut session {
+                Some(session) => {
+                    // With the prompt still in the context, its last token
+                    // would be read alone, by the kernels of small batches,
+                    // whose sums end in other digits.
+                    session.truncate(0);
+                    voice.speak(session, text, &options, listen)
+                }
+                None => voice.say(text, &options, listen),
+            };
+            assert_eq!(heard, spoken.unwrap().samples, "{name}: what was heard");
+            (heard, pieces)
+        };
+        let ((whole, _), (stream, pieces)) = (say(false), say(true));
+        assert_eq!(whole.len(), stream.len(), "{name}: the length");
+        assert_eq!(pieces > 1, early, "{name}: {pieces} pieces");
+        let power: f64 = whole.iter().map(|&x| f64::from(x).powi(2)).sum();
+        let apart = whole.iter().zip(&stream).map(|(&x, &y)| f64::from(x - y));
+        let apart: f64 = apart.map(|by| by.powi(2)).sum();
+        let decibels = 10.0 * (power / apart.max(1e-30)).log10();
+        println!("{name}: {pieces} pieces, {decibels:.0} dB");
+        assert!(
+            decibels > 80.0,
+            "{name}: the stream is off, {decibels:.1} dB"
+        );
+    }
+}
+
 /// How many steps of a speech may differ within the margin. Thousands of
 /// codes compete at each step, so near ties are more common than in text:
 /// five of 282 steps on an i7-14700K.

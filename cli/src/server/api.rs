@@ -12,8 +12,10 @@
 //! | POST   | `/v1/embeddings`       | Embeds texts.                     |
 //! | POST   | `/v1/rerank`           | Scores documents.                 |
 //! | POST   | `/v1/systemone`        | Answers questions about a state.  |
-//! | POST   | `/v1/audio/speech`     | Says a text, see `audio.rs`.      |
+//! | POST   | `/v1/audio/speech`     | Says a text, see `speech.rs`.     |
+//! | POST   | `/tts`                 | The same in llama.cpp's shape.    |
 //! | POST   | `/v1/audio/transcriptions` | Writes down a sound, see `audio.rs`. |
+//! | GET    | `/props`               | What the model is and can do.     |
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
@@ -41,10 +43,10 @@ use smallm::model::{Embedder, Pooling, Prompt, normalize};
 use smallm::request::{Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
-use super::audio::Speaking;
 use super::http::{self, Client, Request};
 use super::pool::{Pool, Taken};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
+use super::speech::{Format as SpeechFormat, Speaking};
 
 /// The longest answer to a request that sets no limit, in contexts.
 const LONGEST: usize = 10;
@@ -72,7 +74,7 @@ pub struct Server {
     pub speaking: Option<Speaking>,
     /// The encoders that a model sees images and hears sounds through, from
     /// its mmproj file.
-    pub encoders: Option<Projector>,
+    pub encoders: Option<Arc<Projector>>,
     /// The model any of them runs.
     pub(super) model: Arc<Model>,
     /// The chat format, with the server's choice about thinking, which a
@@ -127,6 +129,20 @@ impl Server {
     /// Sends a request to its handler.
     pub fn route(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         match (request.method.as_str(), request.path.as_str()) {
+            (
+                "POST",
+                "/v1/chat/completions"
+                | "/v1/completions"
+                | "/v1/messages"
+                | "/api/chat"
+                | "/api/generate"
+                | "/v1/audio/transcriptions"
+                | "/audio/transcriptions",
+            ) if self.model.is_speech() => {
+                let message = "this model speaks, and answers nothing in words: use \
+                               /v1/audio/speech";
+                send_error(out, 501, message)
+            }
             ("POST", "/v1/chat/completions") => self.generate(request, out, Kind::Chat),
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
             ("POST", "/v1/messages") => self.messages(request, out),
@@ -144,7 +160,11 @@ impl Server {
             ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
             ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
             ("POST", "/v1/systemone") => self.decide(request, out),
-            ("POST", "/v1/audio/speech" | "/audio/speech") => self.speech(request, out),
+            ("POST", "/v1/audio/speech" | "/audio/speech") => {
+                self.speech(request, out, SpeechFormat::Pcm16)
+            }
+            ("POST", "/tts") => self.speech(request, out, SpeechFormat::Floats),
+            ("GET", "/props") => send_json(out, 200, &self.props()),
             ("POST", "/v1/audio/transcriptions" | "/audio/transcriptions") => {
                 self.transcription(request, out)
             }
@@ -171,6 +191,8 @@ impl Server {
                 | "/v1/systemone"
                 | "/v1/audio/speech"
                 | "/audio/speech"
+                | "/tts"
+                | "/props"
                 | "/v1/audio/transcriptions"
                 | "/audio/transcriptions",
             ) => send_error(out, 405, "method not allowed"),
@@ -183,6 +205,15 @@ impl Server {
         let model = Arc::clone(embedder.model());
         Server {
             embedder: Some(Mutex::new(embedder)),
+            ..Server::without_text(model)
+        }
+    }
+
+    /// A server for a model that speaks without a context, whose text side is
+    /// an encoder.
+    pub fn for_speech(model: Arc<Model>, speaking: Speaking) -> Server {
+        Server {
+            speaking: Some(speaking),
             ..Server::without_text(model)
         }
     }
@@ -571,15 +602,118 @@ impl Server {
     /// Notes what an answer took, on the terminal and for `/metrics`.
     pub(super) fn log(&self, id: &str, stats: &Stats) {
         eprintln!("{id}: {}", crate::commands::stats_line(stats));
+        self.count(
+            stats.prompt_tokens - stats.reused_tokens,
+            stats.prompt_time,
+            stats.generated_tokens,
+            stats.generate_time,
+        );
+    }
+
+    /// Adds a request to the counts of `/metrics`: the tokens it read and
+    /// wrote, and how long each took.
+    pub(super) fn count(&self, read: usize, reading: Duration, wrote: usize, writing: Duration) {
         let mut totals = self
             .totals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         totals.requests += 1.0;
-        totals.prompt_tokens += (stats.prompt_tokens - stats.reused_tokens) as f64;
-        totals.prompt_seconds += stats.prompt_time.as_secs_f64();
-        totals.tokens += stats.generated_tokens as f64;
-        totals.seconds += stats.generate_time.as_secs_f64();
+        totals.prompt_tokens += read as f64;
+        totals.prompt_seconds += reading.as_secs_f64();
+        totals.tokens += wrote as f64;
+        totals.seconds += writing.as_secs_f64();
+    }
+
+    /// What `GET /props` says of this model, with the fields of llama.cpp's
+    /// server that have a meaning here.
+    fn props(&self) -> Json {
+        let tokenizer = self.model.tokenizer();
+        let text_of = |token: Option<u32>| {
+            let text = token.map(|token| tokenizer.token_text(token));
+            Json::string(String::from_utf8_lossy(text.unwrap_or_default()))
+        };
+        let count = |n: usize| Json::Number(n as f64);
+        let reads = |kind| Json::Bool(self.reads(kind));
+        let mut settings = vec![(
+            "params".to_string(),
+            Json::object([
+                (
+                    "temperature",
+                    Json::Number(f64::from(self.sampler.temperature)),
+                ),
+                ("top_k", count(self.sampler.top_k)),
+                ("top_p", Json::Number(f64::from(self.sampler.top_p))),
+                ("min_p", Json::Number(f64::from(self.sampler.min_p))),
+            ]),
+        )];
+        if let Some(pool) = &self.pool {
+            settings.push(("n_ctx".to_string(), count(pool.n_ctx())));
+        }
+        let slots = self.pool.as_ref().map_or(0, Pool::len);
+        let mut props = vec![
+            ("default_generation_settings", Json::Object(settings)),
+            ("total_slots", count(slots)),
+            ("model_alias", Json::string(&self.model_id)),
+            (
+                "modalities",
+                Json::object([
+                    ("vision", reads(MediaKind::Image)),
+                    ("audio", reads(MediaKind::Sound)),
+                ]),
+            ),
+            (
+                "chat_template",
+                Json::string(self.model.chat_template().unwrap_or_default()),
+            ),
+            ("bos_token", text_of(tokenizer.bos())),
+            ("eos_token", text_of(tokenizer.eos())),
+            (
+                "build_info",
+                Json::string(format!("smallm {}", smallm::VERSION)),
+            ),
+        ];
+        let voices = self.speaking.as_ref().map(Speaking::voices);
+        if let Some(voices) = voices.filter(|voices| !voices.is_empty()) {
+            let voices = voices.into_iter().map(Json::string).collect();
+            props.push(("voices", Json::Array(voices)));
+        }
+        let props = props.into_iter();
+        Json::Object(
+            props
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        )
+    }
+
+    /// Whether requests may hold images or sounds. A speech model's encoder of
+    /// sounds is for the voices it clones.
+    pub(super) fn reads(&self, kind: MediaKind) -> bool {
+        let encoders = self.encoders.as_ref();
+        encoders.is_some_and(|encoders| encoders.reads(kind))
+    }
+
+    /// What requests may hold and what answers do, for the list of models:
+    /// llama.cpp's `architecture`.
+    pub fn modalities(&self) -> Json {
+        let names = |list: Vec<(bool, &str)>| {
+            let have = list.into_iter().filter(|(has, _)| *has);
+            Json::Array(have.map(|(_, name)| Json::string(name)).collect())
+        };
+        // Models of embeddings count as text there.
+        let output = vec![
+            (self.decider.is_some(), "decisions"),
+            (self.decider.is_none() && !self.model.is_speech(), "text"),
+            (self.speaking.is_some(), "audio"),
+        ];
+        let input = vec![
+            (true, "text"),
+            (self.reads(MediaKind::Image), "image"),
+            (self.reads(MediaKind::Sound), "audio"),
+        ];
+        Json::object([
+            ("input_modalities", names(input)),
+            ("output_modalities", names(output)),
+        ])
     }
 
     /// What `/metrics` says of this model, as Prometheus reads it.

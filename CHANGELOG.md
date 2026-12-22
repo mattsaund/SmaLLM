@@ -5,6 +5,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **The server speaks with every model that `smallm speak` has**, at
+  `/v1/audio/speech` and at llama.cpp's `/tts`. A request chooses the voice,
+  the language, the pace and the loudness, or sends a recording to clone. The
+  sound is sent as it is made when the request asks for a stream: the first of
+  ZONOS3's after a quarter of a second on 8 cores of an i7-14700K, where the
+  whole takes 1.1. `smallm speak -o - --stream` does the same into a pipe.
+- **ZONOS3 speaks at another pace or loudness** with `--speed` and
+  `--loudness`.
+- `GET /props` says what a model can do, as llama.cpp's server does, and
+  `/v1/models` what goes into it and comes out. A form may name one of several
+  models.
 - **Fish S2 Pro says texts of any length**, in parts that each follow the
   earlier ones, with several speakers in a text: `<|speaker:0|>`,
   `<|speaker:1|>` and so on before what each says. It used to stop after 48

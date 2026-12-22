@@ -231,14 +231,23 @@ pub fn write(samples: &[f32], rate: u32) -> Vec<u8> {
 /// left and right, for two. A frame cut short at the end is left out, and
 /// zero channels are taken for one.
 pub fn write_channels(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
+    let whole = samples.len() - samples.len() % channels.max(1) as usize;
+    let mut out = header(rate, channels, Some((2 * whole) as u32));
+    out.extend_from_slice(&pcm16(&samples[..whole]));
+    out
+}
+
+/// The start of a WAV file of 16-bit samples at `rate`, up to where they
+/// begin. There are `bytes` bytes of them. `None` is for a stream, whose
+/// length nobody knows when it starts: its sizes are the largest there are,
+/// as FFmpeg writes them into a pipe, and players read on to the end.
+pub fn header(rate: u32, channels: u16, bytes: Option<u32>) -> Vec<u8> {
     let channels = channels.max(1);
-    let whole = samples.len() - samples.len() % channels as usize;
-    let samples = &samples[..whole];
     let frame = 2 * u32::from(channels);
-    let data = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data as usize);
+    let size = bytes.map_or(u32::MAX, |bytes| bytes.saturating_add(36));
+    let mut out = Vec::with_capacity(44 + bytes.unwrap_or(0) as usize);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&PCM.to_le_bytes());
@@ -248,8 +257,7 @@ pub fn write_channels(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
     out.extend_from_slice(&(frame as u16).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
-    out.extend_from_slice(&data.to_le_bytes());
-    out.extend_from_slice(&pcm16(samples));
+    out.extend_from_slice(&bytes.unwrap_or(u32::MAX).to_le_bytes());
     out
 }
 
@@ -285,6 +293,20 @@ mod tests {
         let want = [0.0, 16383.0, -16383.0, 32767.0, -32767.0, 32767.0].map(|v| v / 32768.0);
         assert_eq!(sound.samples, want);
         assert_eq!(&pcm16(&samples)[..4], &[0, 0, 0xFF, 0x3F]);
+    }
+
+    #[test]
+    fn a_stream_starts_without_its_length() {
+        let samples = [0.5, -0.5, 0.25];
+        let mut bytes = header(24_000, 1, None);
+        assert_eq!(bytes[4..8], [0xFF; 4]);
+        assert_eq!(bytes[40..44], [0xFF; 4]);
+        bytes.extend(pcm16(&samples));
+        // All that follows is its sound.
+        let whole = write(&samples, 24_000);
+        assert_eq!(read(&bytes).unwrap(), read(&whole).unwrap());
+        assert_eq!(bytes[8..40], whole[8..40]);
+        assert_eq!(header(24_000, 1, Some(6)), whole[..44]);
     }
 
     #[test]

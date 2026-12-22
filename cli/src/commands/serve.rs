@@ -9,12 +9,14 @@ use smallm::decide::Decider;
 use smallm::gguf::Part;
 use smallm::media::{Kind, Projector};
 use smallm::model::{Embedder, Pooling};
-use smallm::speech::Speech;
+use smallm::speech::{Options, Speech, Voice};
 
 use super::embed::{POOLING, pooling};
 use super::encoders;
 use super::sound::{MMPROJ, hearing_config};
-use super::speak::{SPEAKER, VOCODER, open_vocoder, speaker};
+use super::speak::{
+    LANG, SPEAKER, VOCODER, VOICE, VOICE_TEXT, choose_voice, open_vocoder, open_voice, speaker,
+};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
     describe, load_model, overflow_options, sampler_config, session_config,
@@ -22,9 +24,9 @@ use super::{
 use crate::args::{self, Args, Spec, value};
 use crate::models;
 use crate::server::api::Server;
-use crate::server::audio::Speaking;
 use crate::server::hub::Hub;
 use crate::server::pool::Pool;
+use crate::server::speech::{Speaking, Talker};
 
 /// Requests answered at once when the command line does not say.
 const PARALLEL: usize = 4;
@@ -32,7 +34,7 @@ const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 13] = [
     value(
         "host",
         None,
@@ -56,9 +58,12 @@ const SPECS: [Spec; 10] = [
         "Folder that clients may save the context to and load it from (default: none)",
     ),
     POOLING,
+    MMPROJ,
+    VOICE,
+    VOICE_TEXT,
+    LANG,
     VOCODER,
     SPEAKER,
-    MMPROJ,
 ];
 
 fn specs() -> Vec<Spec> {
@@ -82,11 +87,12 @@ pub fn help() -> String {
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
-         /v1/systemone. A speech model, OuteTTS, speaks at /v1/audio/speech\n\
-         with its vocoder. A model served with its encoders, an mmproj file\n\
+         /v1/systemone. A model served with its encoders, an mmproj file\n\
          found next to it or named with --mmproj, sees the images of chats\n\
-         and hears sounds at /v1/audio/transcriptions and in chats. The\n\
-         sampling options set the defaults for requests that do not give\n\
+         and hears sounds at /v1/audio/transcriptions and in chats. A model\n\
+         whose mmproj file has a synthesizer speaks at /v1/audio/speech and\n\
+         /tts, as smallm speak does, and so does OuteTTS with its vocoder.\n\
+         The sampling options set the defaults for requests that do not give\n\
          their own.\n\n\
          Options:\n{}",
         args::describe(&specs())
@@ -124,7 +130,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if list.is_empty() {
         return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
     }
-    for option in ["lora", "control-vector", "model-draft", "mmproj"] {
+    for option in ["lora", "control-vector", "model-draft", "mmproj", "voice"] {
         if list.len() > 1 && args.given(option) {
             return Err(format!(
                 "--{option} is for one model, and there are several"
@@ -161,8 +167,20 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
 fn open(name: &str, args: &Args) -> Result<Server, String> {
     let loaded = load_model(name, args)?;
     let model = &loaded.model;
-    super::refuse_speech(model)?;
+    let path = models::resolve(name)?;
+    let voice = voice(args, model, &path)?;
+    if voice.is_none() {
+        super::refuse_speech(model)?;
+    }
     eprintln!("{}", describe(model));
+
+    // The text sides of Kokoro and tiny-voca are encoders. They speak without
+    // a context.
+    if let Some((_, voice)) = voice.as_ref().filter(|(_, voice)| !voice.needs_session()) {
+        let mut server = Server::for_speech(model.clone(), speaking(args, voice.clone())?);
+        server.seed = args.number("seed")?;
+        return Ok(server);
+    }
 
     // A decision model answers questions without generating anything.
     if model.is_decision() {
@@ -203,18 +221,22 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     // found next to it. They run on the CPU. With --mmproj the model runs
     // there too unless --device names a GPU. Encoders that were only found
     // leave the device to the usual choice, and go unused on a GPU.
+    // Those of a model that only speaks are for the voices it clones.
     let encoders = match args.get("mmproj") {
-        Some(path) => Some(PathBuf::from(path)),
+        _ if model.is_speech() => None,
+        Some(path) => Some(models::resolve(path)?),
         None => {
-            let path = models::resolve(name)?;
             let found = |kind| encoders::find(&path, model, kind);
             found(Kind::Image).or_else(|| found(Kind::Sound))
         }
     };
-    let config = match args.given("mmproj") {
+    let mut config = match args.given("mmproj") && encoders.is_some() {
         true => hearing_config(args)?,
         false => session_config(args)?,
     };
+    if let Some((_, voice)) = voice.as_ref().filter(|_| !args.given("ctx")) {
+        config.n_ctx = voice.context();
+    }
     let mut session = Session::new(model.clone(), config).map_err(|error| error.to_string())?;
     super::add_drafter(&mut session, args)?;
     eprintln!(
@@ -231,10 +253,15 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     let refused = encoders::refused(&session);
     let pool = Pool::new(session, count, parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
-    server.speaking = speaking(name, args, model)?;
+    let own = voice.as_ref();
+    let own = own.map(|(file, voice)| (file.as_path(), voice.projector()));
     if let Some(path) = encoders {
-        server.encoders = open_encoders(&path, args, model, refused)?;
+        server.encoders = open_encoders(&path, args, model, refused, own)?;
     }
+    server.speaking = match voice {
+        Some((_, voice)) => Some(speaking(args, voice)?),
+        None => outetts(args, model, &path)?,
+    };
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_config(args, model)?;
     server.seed = args.number("seed")?;
@@ -246,18 +273,25 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
 
 /// The encoders at `path` that the model sees and hears through, unless
 /// the model runs where their rows cannot be read (`refused`). Encoders
-/// that were found rather than named, and do not open, are left out.
+/// that were found rather than named, and do not open, are left out. `own` is
+/// what the model speaks through and where that is from, which may be the same
+/// file.
 fn open_encoders(
     path: &Path,
     args: &Args,
     model: &smallm::Model,
     refused: Option<String>,
-) -> Result<Option<Projector>, String> {
+    own: Option<(&Path, &Arc<Projector>)>,
+) -> Result<Option<Arc<Projector>>, String> {
     if let Some(reason) = refused {
         eprintln!("smallm: {} is not used: {reason}", path.display());
         return Ok(None);
     }
-    let projector = match encoders::open(path, model, encoders::threads(args)?) {
+    let opened = match own {
+        Some((file, projector)) if file == path => Ok(Arc::clone(projector)),
+        _ => encoders::open(path, model, encoders::threads(args)?).map(Arc::new),
+    };
+    let projector = match opened {
         Ok(projector) => projector,
         Err(error) if !args.given("mmproj") => {
             eprintln!("smallm: the encoders next to the model are not used: {error}");
@@ -274,17 +308,83 @@ fn open_encoders(
     Ok(Some(projector))
 }
 
-/// What a speech model speaks with: its vocoder, from `--vocoder` or found
-/// beside it. A speech model without one is served as one that writes text.
-fn speaking(
-    name: &str,
+/// The voice of a model that speaks through a synthesizer: that of the mmproj
+/// file which `--mmproj` names, or of one found beside the model, with that
+/// file. `None` for a model that does not, and for OuteTTS, which has a
+/// vocoder.
+fn voice(
     args: &Args,
     model: &Arc<smallm::Model>,
+    path: &Path,
+) -> Result<Option<(PathBuf, Voice)>, String> {
+    if args.given("vocoder") || (Speech::is_in(model) && !args.given("mmproj")) {
+        return Ok(None);
+    }
+    let named = match args.get("mmproj") {
+        Some(name) => Some(models::resolve(name)?),
+        None => None,
+    };
+    let file = match &named {
+        Some(file) => encoders::is_synth(file).then(|| file.clone()),
+        None => encoders::find_synth(path),
+    };
+    let Some(file) = file else {
+        return match args.given("voice") {
+            true => Err(
+                "--voice is for a model that speaks through the synthesizer of its \
+                         mmproj file"
+                    .to_string(),
+            ),
+            false => Ok(None),
+        };
+    };
+    let mut voice = match open_voice(&file, model, encoders::threads(args)?) {
+        Ok(voice) => voice,
+        // A synthesizer that was only found, and is for another model.
+        Err(_) if named.is_none() && !model.is_speech() && !args.given("voice") => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    choose_voice(args, &mut voice)?;
+    Ok(Some((file, voice)))
+}
+
+/// What a model with a voice speaks with.
+fn speaking(args: &Args, voice: Voice) -> Result<Speaking, String> {
+    let names = match &voice.voices()[..] {
+        [] => String::new(),
+        [name] => format!(", in the voice {name}"),
+        [first, rest @ ..] => format!(", in {} voices, {first} first", rest.len() + 1),
+    };
+    eprintln!("speaks at /v1/audio/speech and /tts{names}");
+    let options = speech_options(args, voice.options())?;
+    Ok(Speaking::new(Talker::Voice(Box::new(voice)), options))
+}
+
+/// How a model that speaks chooses its tokens where a request does not say:
+/// by `own`, its own settings, but for those the command line gives.
+fn speech_options(args: &Args, own: Options) -> Result<Options, String> {
+    let mut options = own;
+    let sampler = &mut options.sampler;
+    sampler.temperature = args.number("temp")?.unwrap_or(sampler.temperature);
+    sampler.top_k = args.number("top-k")?.unwrap_or(sampler.top_k);
+    sampler.top_p = args.number("top-p")?.unwrap_or(sampler.top_p);
+    Ok(options)
+}
+
+/// What OuteTTS speaks with: its vocoder, from `--vocoder` or found beside
+/// it. Without one it is served as a model that writes text. `None` for other
+/// models.
+fn outetts(
+    args: &Args,
+    model: &Arc<smallm::Model>,
+    path: &Path,
 ) -> Result<Option<Speaking>, String> {
     if !Speech::is_in(model) {
         return Ok(None);
     }
-    let vocoder = match open_vocoder(args, &models::resolve(name)?) {
+    let vocoder = match open_vocoder(args, path) {
         Ok(vocoder) => vocoder,
         Err(error) if !args.given("vocoder") => {
             eprintln!("smallm: a speech model, without a vocoder: {error}");
@@ -294,9 +394,9 @@ fn speaking(
     };
     let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
         .map_err(|error| error.to_string())?;
-    eprintln!("a speech model, speaking at /v1/audio/speech");
-    Ok(Some(Speaking {
-        speech,
-        vocoder: Mutex::new(vocoder),
-    }))
+    eprintln!("speaks at /v1/audio/speech and /tts");
+    let vocoder = Box::new(Mutex::new(vocoder));
+    let options = speech_options(args, Options::default())?;
+    let talker = Talker::OuteTts { speech, vocoder };
+    Ok(Some(Speaking::new(talker, options)))
 }

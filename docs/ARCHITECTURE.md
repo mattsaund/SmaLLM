@@ -923,6 +923,16 @@ draw noise draw it from `std::mt19937` and libstdc++'s distributions, which
 `media/synth/random.rs` follows to the bit, so that a seed makes the noise
 llama.cpp makes.
 
+A loop tells a `Reporter` of every token, with the sound there is so far, and
+whoever listens gets what is new of it. With `Options::stream`, the loops of
+codecs that decode as a stream make the sound in pieces of a third to half a
+second between the tokens. The pieces are the samples that the whole speech
+has, to the last bit or the one before it. The server's `/v1/audio/speech` and
+`smallm speak --stream` pass them on. A `Voice` is cloned for a request that
+speaks as someone else: the copies share the model and the synthesizer, and
+each has a speaker, a language and a pace of its own
+(`cli/src/server/speech.rs`).
+
 Soprano is a Qwen3 of 80 million parameters whose vocabulary is 8,000
 tokens of speech and some letters. After `[STOP][TEXT]`, the text and
 `[START]`, it writes speech tokens until `[STOP]`. What is spoken is not the

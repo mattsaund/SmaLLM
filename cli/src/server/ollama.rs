@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use smallm::chat::ToolCall;
 use smallm::generate::{Finish, Stats};
 use smallm::json::Json;
+use smallm::media::Kind as MediaKind;
 use smallm::model::{Pooling, normalize};
 use smallm::request::{Job, Kind};
 
@@ -212,8 +213,11 @@ impl Server {
                 }
                 capabilities.push(Json::string("tools"));
             }
-            None if self.pool.is_none() => capabilities = vec![Json::string("embedding")],
+            None if self.embedder.is_some() => capabilities = vec![Json::string("embedding")],
             None => {}
+        }
+        if self.reads(MediaKind::Image) {
+            capabilities.push(Json::string("vision"));
         }
         let number = |count: usize| Json::Number(count as f64);
         let info = Json::Object(vec![

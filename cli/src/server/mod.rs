@@ -7,7 +7,9 @@
 //! | `api.rs`      | The OpenAI-compatible endpoints of a model.       |
 //! | `anthropic.rs` | Anthropic's Messages API.                        |
 //! | `ollama.rs`   | Ollama's API.                                     |
-//! | `audio.rs`    | OpenAI's audio endpoints: speech.                 |
+//! | `speech.rs`   | Says texts: `/v1/audio/speech` and `/tts`.        |
+//! | `audio.rs`    | Writes down sounds, and hears those of chats.     |
+//! | `form.rs`     | Reads forms, which files come in.                 |
 //! | `response.rs` | Builds the responses to one.                      |
 //! | `pool.rs`     | The contexts, and which request gets which.       |
 //! | `slots.rs`    | Shows, saves and loads the contexts.              |
@@ -15,9 +17,13 @@
 mod anthropic;
 pub mod api;
 pub mod audio;
+mod form;
 pub mod http;
 pub mod hub;
 mod ollama;
 pub mod pool;
 mod response;
 mod slots;
+pub mod speech;
+#[cfg(test)]
+mod testing;

@@ -41,9 +41,9 @@
 //! up, another one for each seed.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -56,14 +56,19 @@ use crate::sampler::{Sampler, SamplerConfig};
 /// allows: 11 minutes of speech.
 const MOST_FRAMES: usize = 8192;
 
+/// The frames that are made into sound at a time where it is heard as it
+/// comes, two thirds of a second.
+const STREAM_FRAMES: usize = 8;
+
 /// The codes of the first codebook, which the talker's table starts with.
 /// Its last 1,024 codes are its control tokens.
 const CODES: u32 = 2048;
 const CONTROLS: u32 = 1024;
 
 /// Qwen3-TTS's talker and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Qwen3Tts {
-    synth: Box<synth::Qwen3Tts>,
+    synth: Arc<synth::Qwen3Tts>,
     /// The talker's token of code 0, and of its control tokens.
     codec_0: u32,
     codec_eos: u32,
@@ -136,7 +141,7 @@ impl Qwen3Tts {
             tts_pad: find("<tts_pad>")?,
             tts_bos: find("<tts_text_bos>")?,
             tts_eos: find("<tts_text_eod>")?,
-            synth,
+            synth: synth.into(),
             voice: Vec::new(),
         })
     }
@@ -249,16 +254,16 @@ impl Qwen3Tts {
         Ok(rows)
     }
 
-    /// Speaks `text` in `session`. `on_token` is told how many frames there
-    /// are after each, and returning false stops there. A temperature of
-    /// zero picks the best code everywhere, the code predictor's too.
+    /// Speaks `text` in `session`. `report` is told how many frames there are
+    /// after each, and says when to stop. A temperature of zero picks the
+    /// best code everywhere, the code predictor's too.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         let width = model.config().n_embd;
@@ -300,6 +305,9 @@ impl Qwen3Tts {
             most => most.min(MOST_FRAMES),
         };
         let (mut written, mut codes) = (Vec::new(), Vec::new());
+        let codec = self.synth.codec();
+        let (mut decoder, mut heard) = (codec.state(), 0);
+        let (mut samples, mut wave_time) = (Vec::new(), Duration::ZERO);
         let finish = loop {
             if written.len() >= most {
                 break Finish::Length;
@@ -330,7 +338,13 @@ impl Qwen3Tts {
                 .synth
                 .frame(projector, &state, code0, &frame_sampling, &mut draw)?;
             codes.extend_from_slice(&frame.codes);
-            if !on_token(written.len()) {
+            if options.stream && codes.len() - heard >= STREAM_FRAMES * codec.groups() {
+                let start = Instant::now();
+                samples.extend(codec.decode(projector, &mut decoder, &codes[heard..])?);
+                heard = codes.len();
+                wave_time += start.elapsed();
+            }
+            if !report.tell(written.len(), &samples) {
                 break Finish::Canceled;
             }
             if session.tokens().len() >= n_ctx {
@@ -343,14 +357,15 @@ impl Qwen3Tts {
             })?;
         };
         session.rest();
-        let generate_time = start.elapsed();
+        let generate_time = start.elapsed().saturating_sub(wave_time);
         if written.is_empty() {
             return Err(Error::invalid("the talker wrote no speech"));
         }
         let start = Instant::now();
-        let codec = self.synth.codec();
-        let samples = codec.decode(projector, &mut codec.state(), &codes)?;
-        let wave_time = start.elapsed();
+        if codes.len() > heard {
+            samples.extend(codec.decode(projector, &mut decoder, &codes[heard..])?);
+        }
+        wave_time += start.elapsed();
         let generated = written.len() + usize::from(matches!(finish, Finish::End));
         Ok(Spoken {
             samples,

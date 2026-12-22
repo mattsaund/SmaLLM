@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::prompt::{TtsTemplate, song_parts};
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
@@ -53,9 +53,10 @@ const MOST_FRAMES: usize = 9000;
 const BEST: usize = 50;
 
 /// MiniMax Music 3's language model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Music3 {
-    synth: Box<synth::Music3>,
-    template: TtsTemplate,
+    synth: Arc<synth::Music3>,
+    template: Arc<TtsTemplate>,
     /// The first token of the prompt and its last, and the one that says
     /// nothing.
     start: u32,
@@ -126,13 +127,13 @@ impl Music3 {
         let template = TtsTemplate::of(model.gguf(), &bos, &eos)?
             .ok_or_else(|| Error::invalid("this model has no \"tts\" template for its prompt"))?;
         Ok(Music3 {
-            template,
+            template: Arc::new(template),
             start: find("<|im_start|>")?,
             audio: find("<|audio_start|>")?,
             nothing: find("<|audio_cfg|>")?,
             end: find("<|audio_end|>")?,
             code,
-            synth,
+            synth: synth.into(),
         })
     }
 
@@ -156,8 +157,12 @@ impl Music3 {
         self.synth.samples_per_frame()
     }
 
-    /// The tokens of the prompt for `text`.
-    fn prompt(&self, model: &Model, text: &str) -> Result<Vec<u32>> {
+    /// The tokens of the prompt for `text`, or of the prompt it is when it is
+    /// `raw`.
+    fn prompt(&self, model: &Model, text: &str, raw: bool) -> Result<Vec<u32>> {
+        if raw {
+            return self.checked(model.tokenizer().encode(text, false, true));
+        }
         let text = text.replace("\r\n", "\n");
         let text = text.trim_start();
         let (style, words) = song_parts(text)?;
@@ -177,7 +182,11 @@ impl Music3 {
             .into_iter()
             .map(|(piece, outside)| (piece, !outside))
             .collect();
-        let prompt = model.tokenizer().encode_parts(&parts, false);
+        self.checked(model.tokenizer().encode_parts(&parts, false))
+    }
+
+    /// `prompt`, which must have the form of a song's.
+    fn checked(&self, prompt: Vec<u32>) -> Result<Vec<u32>> {
         if prompt.len() < 3 || prompt[0] != self.start || prompt.last() != Some(&self.audio) {
             return Err(Error::format(
                 "the model's \"tts\" template makes no prompt for a song",
@@ -194,8 +203,9 @@ impl Music3 {
     }
 
     /// Writes and sings `text` in `session`, which goes on from what it holds
-    /// of the prompt. `on_token` is told how many frames there are after each
-    /// one and each step of the synthesizer, and returning false stops there.
+    /// of the prompt. `report` is told how many frames there are after each
+    /// one and each step of the synthesizer, and says when to stop. It hears
+    /// the song a window at a time.
     /// `options.max_tokens` is the most frames, 9,000 for zero.
     pub(super) fn speak(
         &self,
@@ -203,10 +213,10 @@ impl Music3 {
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
-        let prompt = self.prompt(&model, text)?;
+        let prompt = self.prompt(&model, text, options.raw)?;
         let n_ctx = session.n_ctx();
         // A song has two frames at least, the first of which is not sung.
         if prompt.len() + 2 > n_ctx {
@@ -308,14 +318,14 @@ impl Music3 {
                 break Finish::Context;
             }
             writer.read(&frame.row)?;
-            if !on_token(frames) {
+            if !report.tell(frames, &samples) {
                 break Finish::Canceled;
             }
             // A window has its sound once there is a frame after it.
             if frames > song.next() + WINDOW {
                 let start = Instant::now();
                 let rows = &waiting[..WINDOW * width];
-                let mut on_step = |_| on_token(frames);
+                let mut on_step = |_| report.tell(frames, &samples);
                 let made =
                     self.synth
                         .window(projector, rows, &mut song, steps, false, &mut on_step)?;
@@ -336,7 +346,7 @@ impl Music3 {
         while finish != Finish::Canceled && !last {
             last = song.next() + 2 * HOP >= frames;
             let rows = &waiting[..waiting.len().min(WINDOW * width)];
-            let mut on_step = |_| on_token(frames);
+            let mut on_step = |_| report.tell(frames, &samples);
             let made = self
                 .synth
                 .window(projector, rows, &mut song, steps, last, &mut on_step)?;

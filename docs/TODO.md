@@ -121,7 +121,10 @@ The leads in speed, memory and size have to hold. These come first:
       `std::shuffle`.
 - [ ] LFM3-Omni's other modes of speech: text that turns into speech in a conversation, and its voices and
       languages as options.
-- [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
+- [x] `/v1/audio/speech` and llama.cpp's `/tts` through the synthesizers of mmproj files, as `smallm speak` speaks,
+      with the voice, a recording to clone, the language, pace and loudness of each request. The sound is streamed as
+      it is made, by `smallm speak -o - --stream` too.
+- [ ] Streams of YuE2's songs by the part and Chatterbox's speech by the sentence, whose sound comes at the end today.
 - [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
 - [x] Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo and Fish S2 Pro through the synthesizers of
       their mmproj files, with `--voice`, `--lang` and `--speed`, and voices cloned from a recording with four of them.

@@ -23,7 +23,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::jinja::{Template, Value};
@@ -41,11 +41,12 @@ const MOST_FRAMES: usize = 512;
 const CHUNK: usize = 8;
 
 /// LFM3's synthesizer and the prompt of its language model.
+#[derive(Clone)]
 pub(super) struct Lfm3 {
-    depth: DepthDecoder,
-    codec: Codec,
+    depth: Arc<DepthDecoder>,
+    codec: Arc<Codec>,
     /// The text model's "tts" template.
-    template: Template,
+    template: Arc<Template>,
 }
 
 impl Lfm3 {
@@ -69,9 +70,9 @@ impl Lfm3 {
             )
         })?;
         Ok(Lfm3 {
-            depth,
-            codec,
-            template: Template::parse(source)?,
+            depth: Arc::new(depth),
+            codec: Arc::new(codec),
+            template: Arc::new(Template::parse(source)?),
         })
     }
 
@@ -95,12 +96,16 @@ impl Lfm3 {
 
     /// The prompt that has the model speak `text`: what the "tts" template
     /// makes of it, in its own language and voice. The text is read without
-    /// control tokens, and the template's own parts with them.
-    fn prompt(&self, model: &Model, text: &str) -> Result<Vec<u32>> {
+    /// control tokens, and the template's own parts with them. A `raw` text
+    /// is the whole prompt.
+    fn prompt(&self, model: &Model, text: &str, raw: bool) -> Result<Vec<u32>> {
         if text.trim().is_empty() {
             return Err(Error::invalid("there is nothing to say"));
         }
         let tokenizer = model.tokenizer();
+        if raw {
+            return Ok(tokenizer.encode(text, false, true));
+        }
         let bos = tokenizer.bos().map(|token| tokenizer.token_text(token));
         let bos = String::from_utf8_lossy(bos.unwrap_or_default()).into_owned();
         let message = Value::dict(vec![
@@ -120,8 +125,8 @@ impl Lfm3 {
     }
 
     /// Speaks `text` in `session`, which goes on from what it holds of the
-    /// prompt. `on_token` is told how many frames there are after each,
-    /// and returning false stops there. `options.max_tokens` is the most
+    /// prompt. `report` is told how many frames there are after each, and
+    /// says when to stop. `options.max_tokens` is the most
     /// frames, 512 for zero. The order of the codebooks is drawn from
     /// `options.sampler.seed`, as llama.cpp draws it from its seed.
     pub(super) fn speak(
@@ -130,10 +135,10 @@ impl Lfm3 {
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
-        let prompt = self.prompt(&model, text)?;
+        let prompt = self.prompt(&model, text, options.raw)?;
         let n_ctx = session.n_ctx();
         if prompt.len() >= n_ctx {
             return Err(Error::ContextFull {
@@ -197,7 +202,7 @@ impl Lfm3 {
                 wave_time += at.elapsed();
                 pending = 0;
             }
-            if !on_token(codes.len() / books) {
+            if !report.tell(codes.len() / books, &samples) {
                 break Finish::Canceled;
             }
             if session.tokens().len() >= n_ctx {

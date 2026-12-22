@@ -213,9 +213,7 @@ impl Zonos3 {
     pub fn wave(&self, projector: &Projector, codes: &[u32]) -> Result<Vec<f32>> {
         let mut decoder = self.decoder();
         let mut out = Vec::with_capacity(codes.len() / CODEBOOKS * SAMPLES_PER_FRAME);
-        for piece in codes.chunks(PIECE * CODEBOOKS) {
-            decoder.push(self, projector, piece, &mut out)?;
-        }
+        decoder.push(self, projector, codes, &mut out)?;
         decoder.finish(self, &mut out);
         Ok(out)
     }
@@ -246,12 +244,14 @@ impl Decoder {
         codes: &[u32],
         out: &mut Vec<f32>,
     ) -> Result<()> {
-        let spectra = synth.zac.spectra(projector, &mut self.zac, codes)?;
-        debug_assert_eq!(
-            spectra.len(),
-            codes.len() / CODEBOOKS * ROWS_PER_FRAME * synth.zac.row_width()
-        );
-        synth.wave.push(&mut self.wave, &spectra, out);
+        for piece in codes.chunks(PIECE * CODEBOOKS) {
+            let spectra = synth.zac.spectra(projector, &mut self.zac, piece)?;
+            debug_assert_eq!(
+                spectra.len(),
+                piece.len() / CODEBOOKS * ROWS_PER_FRAME * synth.zac.row_width()
+            );
+            synth.wave.push(&mut self.wave, &spectra, out);
+        }
         Ok(())
     }
 
@@ -451,10 +451,20 @@ impl Rows {
     /// before it may still hold in a codebook, becomes the last code, as
     /// llama.cpp makes it.
     pub fn frames(&self) -> Vec<u32> {
+        self.frames_from(0)
+    }
+
+    /// How many frames the rows know whole, the silence's among them.
+    pub fn known(&self) -> usize {
         let known = (self.rows.len() + 1).saturating_sub(CODEBOOKS);
-        let frames = self.end.map_or(known, |end| known.min(end));
-        let mut codes = Vec::with_capacity(frames * CODEBOOKS);
-        for frame in 0..frames {
+        self.end.map_or(known, |end| known.min(end))
+    }
+
+    /// The codes of [`frames`](Self::frames) from the frame `first` on.
+    pub fn frames_from(&self, first: usize) -> Vec<u32> {
+        let frames = self.known();
+        let mut codes = Vec::with_capacity(frames.saturating_sub(first) * CODEBOOKS);
+        for frame in first..frames {
             for book in 0..CODEBOOKS {
                 codes.push(self.rows[frame + book][book].min(CODES as u32 - 1));
             }

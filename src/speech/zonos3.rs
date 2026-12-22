@@ -35,14 +35,15 @@
 //! `tools/mtmd/mtmd-helper-gen.cpp`), which draws from a `std::mt19937`
 //! seeded by the request, and ZONOS3's own (Zyphra/ZONOS3-Mini).
 
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::synth::Mect;
-use crate::media::synth::zonos3::{self as synth, Draw, PREFILL, Rows, SAMPLES_PER_FRAME};
+use crate::media::synth::zonos3::{self as synth, Decoder, Draw, PREFILL, Rows, SAMPLES_PER_FRAME};
 use crate::media::{Kind, Projector};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
@@ -59,7 +60,27 @@ const KNEE_DB: f32 = -1.0;
 /// The condition tokens of the prompt, each bucket left unknown.
 const CONDITIONS: [&str; 3] = ["<|loudness_unk|>", "<|fmax_unk|>", "<|speaking_rate_unk|>"];
 
+/// Where the buckets of loudness end, in LUFS, and those of the speaking
+/// rate, in bytes of text a second, as the model's `params.json` has them. A
+/// value's bucket is the number of these that are not above it.
+const LOUDNESS: [f32; 9] = [
+    -29.778, -26.947, -25.047, -23.3, -21.743, -20.386, -19.186, -17.851, -15.967,
+];
+const RATES: [f32; 29] = [
+    6.546, 8.182, 9.273, 10.31, 11.054, 11.667, 12.193, 12.656, 13.083, 13.476, 13.846, 14.196,
+    14.53, 14.887, 15.193, 15.517, 15.865, 16.208, 16.579, 16.972, 17.411, 17.898, 18.434, 19.069,
+    19.818, 20.816, 22.286, 24.722, 29.25,
+];
+
+/// The speaking rate that counts as a speed of 1, the middle of the buckets.
+const TYPICAL_RATE: f32 = 15.0;
+
+/// The frames that are made into sound at a time where it is heard as it
+/// comes, half a second.
+const STREAM_FRAMES: usize = 8;
+
 /// Who speaks.
+#[derive(Clone)]
 enum Speaker {
     /// No one: the model picks a voice.
     Anyone,
@@ -70,12 +91,13 @@ enum Speaker {
 }
 
 /// ZONOS3's language model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Zonos3 {
-    synth: synth::Zonos3,
+    synth: Arc<synth::Zonos3>,
     conditions: [u32; 3],
     speaker: Speaker,
     /// The language model's "tts" template, where its file has one.
-    template: Option<TtsTemplate>,
+    template: Option<Arc<TtsTemplate>>,
     /// The language the template reads the text in: empty for English.
     language: String,
 }
@@ -97,11 +119,7 @@ impl Zonos3 {
         let tokenizer = model.tokenizer();
         let mut conditions = [0; 3];
         for (token, name) in conditions.iter_mut().zip(CONDITIONS) {
-            *token = tokenizer.find(name.as_bytes()).ok_or_else(|| {
-                Error::invalid(format!(
-                    "this model has no {name} token: ZONOS3's synthesizer needs ZONOS3's model"
-                ))
-            })?;
+            *token = condition(model, name)?;
         }
         let speaker = match synth.voices().first() {
             Some(name) => Speaker::Voice(name.to_string()),
@@ -113,10 +131,10 @@ impl Zonos3 {
         };
         let (bos, eos) = (text_of(tokenizer.bos()), text_of(tokenizer.eos()));
         Ok(Zonos3 {
-            synth,
+            synth: Arc::new(synth),
             conditions,
             speaker,
-            template: TtsTemplate::of(model.gguf(), &bos, &eos)?,
+            template: TtsTemplate::of(model.gguf(), &bos, &eos)?.map(Arc::new),
             language: String::new(),
         })
     }
@@ -125,6 +143,29 @@ impl Zonos3 {
     /// or `pt_br` (the region does not matter), as the template takes it.
     pub(super) fn set_language(&mut self, language: &str) {
         self.language = language.to_string();
+    }
+
+    /// Speaks from now on at `speed` times a typical pace, or as fast as the
+    /// model likes for 1. The model was trained with the pace of each text in
+    /// 30 buckets, and is told the one that is meant.
+    pub(super) fn set_speed(&mut self, model: &Model, speed: f32) -> Result<()> {
+        let name = match speed == 1.0 {
+            true => CONDITIONS[2].to_string(),
+            false => format!("<|speaking_rate_{}|>", bucket(&RATES, speed * TYPICAL_RATE)),
+        };
+        self.conditions[2] = condition(model, &name)?;
+        Ok(())
+    }
+
+    /// Speaks from now on `loudness` LUFS loud, or as loud as the model likes
+    /// for 0.
+    pub(super) fn set_loudness(&mut self, model: &Model, loudness: f32) -> Result<()> {
+        let name = match loudness == 0.0 {
+            true => CONDITIONS[0].to_string(),
+            false => format!("<|loudness_{}|>", bucket(&LOUDNESS, loudness)),
+        };
+        self.conditions[0] = condition(model, &name)?;
+        Ok(())
     }
 
     /// How ZONOS3's own code draws the codes, as its registry of settings
@@ -208,8 +249,9 @@ impl Zonos3 {
 
     /// The tokens of the prompt: the conditions, and between the start and
     /// end tokens what the "tts" template writes of the text, as llama.cpp
-    /// reads it, its control tokens read as text.
-    fn prompt(&self, model: &Model, text: &str) -> Result<Vec<u32>> {
+    /// reads it, its control tokens read as text. A `raw` text goes there as
+    /// it is.
+    fn prompt(&self, model: &Model, text: &str, raw: bool) -> Result<Vec<u32>> {
         let text = text.trim();
         if text.is_empty() {
             return Err(Error::invalid("there is nothing to say"));
@@ -219,11 +261,11 @@ impl Zonos3 {
             Speaker::Anyone | Speaker::Row(_) => "",
         };
         let written = match &self.template {
-            Some(template) => {
+            Some(template) if !raw => {
                 let rendered = template.render(text, &self.language, voice, None)?;
                 rendered.as_str().to_string()
             }
-            None => text.to_string(),
+            _ => text.to_string(),
         };
         let mut prompt = self.conditions.to_vec();
         prompt.extend(model.tokenizer().encode(&written, true, false));
@@ -232,18 +274,18 @@ impl Zonos3 {
 
     /// Speaks `text` in `session`, which it clears first: the prompt starts
     /// with rows of floats, which a session cannot tell apart to keep.
-    /// `on_token` is told how many frames there are after each, and
-    /// returning false stops there.
+    /// `report` is told how many frames there are after each, and says when
+    /// to stop.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = std::sync::Arc::clone(session.model());
-        let tokens = self.prompt(&model, text)?;
+        let tokens = self.prompt(&model, text, options.raw)?;
         let speaker = self.speaker_rows(projector)?;
         let width = self.synth.width();
         let sampler = &options.sampler;
@@ -291,6 +333,7 @@ impl Zonos3 {
             0 => MOST_FRAMES,
             most => most,
         };
+        let mut sound = Sounding::new(&self.synth);
         let finish = loop {
             let logits = self.synth.logits(projector, &state)?;
             let (row, done) = rows.next(&logits);
@@ -301,7 +344,10 @@ impl Zonos3 {
             if frames >= most {
                 break Finish::Length;
             }
-            if !on_token(frames) {
+            if options.stream && rows.known() >= sound.frames + STREAM_FRAMES {
+                sound.add(&self.synth, projector, &rows)?;
+            }
+            if !report.tell(frames, &sound.samples) {
                 break Finish::Canceled;
             }
             if session.tokens().len() >= n_ctx {
@@ -313,15 +359,12 @@ impl Zonos3 {
             })?;
         };
         session.rest();
-        let generate_time = start.elapsed();
+        let generate_time = start.elapsed().saturating_sub(sound.time);
 
-        let start = Instant::now();
-        let mut samples = self.synth.wave(projector, &rows.frames())?;
-        // The silence was context: its sound goes.
-        samples.drain(..(PREFILL * SAMPLES_PER_FRAME).min(samples.len()));
-        put_out(&mut samples);
+        sound.add(&self.synth, projector, &rows)?;
+        sound.end(&self.synth);
         Ok(Spoken {
-            samples,
+            samples: sound.samples,
             rate: self.synth.rate(),
             channels: 1,
             score: None,
@@ -334,8 +377,78 @@ impl Zonos3 {
                 generate_time,
                 finish,
             },
-            wave_time: start.elapsed(),
+            wave_time: sound.time,
         })
+    }
+}
+
+/// The token `name` of `model`, one of the conditions.
+fn condition(model: &Model, name: &str) -> Result<u32> {
+    let found = model.tokenizer().find(name.as_bytes());
+    found.ok_or_else(|| {
+        Error::invalid(format!(
+            "this model has no {name} token: ZONOS3's synthesizer needs ZONOS3's model"
+        ))
+    })
+}
+
+/// The bucket of `value`: how many of `edges`, which rise, are not above it.
+fn bucket(edges: &[f32], value: f32) -> usize {
+    edges.partition_point(|&edge| edge <= value)
+}
+
+/// The sound of a speech as it grows.
+struct Sounding {
+    decoder: Decoder,
+    /// The frames that are decoded, the silence's with them.
+    frames: usize,
+    /// The samples of the silence that are still to come. It was context, and
+    /// its sound goes.
+    silent: usize,
+    samples: Vec<f32>,
+    /// What it took.
+    time: Duration,
+}
+
+impl Sounding {
+    fn new(synth: &synth::Zonos3) -> Sounding {
+        Sounding {
+            decoder: synth.decoder(),
+            frames: 0,
+            silent: PREFILL * SAMPLES_PER_FRAME,
+            samples: Vec::new(),
+            time: Duration::ZERO,
+        }
+    }
+
+    /// Decodes the frames of `rows` that are known whole and were not yet.
+    fn add(&mut self, synth: &synth::Zonos3, projector: &Projector, rows: &Rows) -> Result<()> {
+        let start = Instant::now();
+        let codes = rows.frames_from(self.frames);
+        let mut made = Vec::new();
+        self.decoder.push(synth, projector, &codes, &mut made)?;
+        self.frames = rows.known().max(self.frames);
+        self.keep(made);
+        self.time += start.elapsed();
+        Ok(())
+    }
+
+    /// Takes the rest of the sound out of the decoder.
+    fn end(&mut self, synth: &synth::Zonos3) {
+        let start = Instant::now();
+        let mut made = Vec::new();
+        self.decoder.finish(synth, &mut made);
+        self.keep(made);
+        self.time += start.elapsed();
+    }
+
+    /// Adds the samples of `made` that are not the silence's.
+    fn keep(&mut self, mut made: Vec<f32>) {
+        let silent = self.silent.min(made.len());
+        self.silent -= silent;
+        made.drain(..silent);
+        put_out(&mut made);
+        self.samples.extend(made);
     }
 }
 
@@ -357,6 +470,24 @@ fn put_out(samples: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paces_and_loudness_have_buckets() {
+        // An edge is in the bucket above it, as `std::upper_bound` has it.
+        for (value, expected) in [
+            (-40.0, 0),
+            (-29.778, 1),
+            (-23.0, 4),
+            (-15.967, 9),
+            (-3.0, 9),
+        ] {
+            assert_eq!(bucket(&LOUDNESS, value), expected, "{value} LUFS");
+        }
+        for (speed, expected) in [(0.1, 0), (0.75, 5), (1.25, 23), (3.0, 29)] {
+            assert_eq!(bucket(&RATES, speed * TYPICAL_RATE), expected, "{speed}");
+        }
+        assert!(LOUDNESS.is_sorted() && RATES.is_sorted());
+    }
 
     #[test]
     fn the_wave_goes_out_quieter_and_bent_under_full_scale() {

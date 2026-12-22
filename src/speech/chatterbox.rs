@@ -29,7 +29,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -47,8 +47,9 @@ const MOST_TOKENS: usize = 1001;
 const SPEECH_CODES: u32 = 6561;
 
 /// Chatterbox's talker and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Chatterbox {
-    synth: Box<S3Gen>,
+    synth: Arc<S3Gen>,
     /// The first speech token, and the tokens that start and stop speech.
     speech: u32,
     start: u32,
@@ -92,7 +93,7 @@ impl Chatterbox {
         };
         let (rows, reference) = (voice.rows.clone(), voice.reference.clone());
         Ok(Chatterbox {
-            synth,
+            synth: synth.into(),
             speech,
             start,
             stop,
@@ -156,15 +157,16 @@ impl Chatterbox {
     }
 
     /// Speaks `text` in `session`, which is cleared first: the talker's
-    /// tokens, then S3Gen's wave of them. `on_token` is told how many tokens
-    /// of speech there are after each, and returning false stops there.
+    /// tokens, then S3Gen's wave of them. `report` is told how many tokens
+    /// of speech there are after each, and says when to stop. The wave comes
+    /// at the end, since S3Gen's flow works on the whole speech.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         let text = clean(text);
@@ -215,7 +217,7 @@ impl Chatterbox {
                 break Finish::End;
             }
             written.push(token);
-            if !on_token(written.len()) {
+            if !report.tell(written.len(), &[]) {
                 break Finish::Canceled;
             }
             if session.tokens().len() >= n_ctx {

@@ -388,9 +388,12 @@ SmaLLM/
 │       │   ├── response.rs  the responses in OpenAI's form
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
-│       │   ├── audio.rs     OpenAI's audio endpoints: speech and transcriptions
+│       │   ├── speech.rs    says texts: /v1/audio/speech and /tts
+│       │   ├── audio.rs     writes down sounds, and hears those of chats
+│       │   ├── form.rs      reads forms, which files come in
 │       │   ├── pool.rs      the contexts, and which request gets which
-│       │   └── slots.rs     shows, saves and loads the contexts
+│       │   ├── slots.rs     shows, saves and loads the contexts
+│       │   └── testing.rs   requests and servers for the tests of the endpoints
 │       ├── models.rs        where downloaded models live
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads

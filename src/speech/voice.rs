@@ -29,7 +29,7 @@ use super::tinyvoca::TinyVoca;
 use super::voxcpm2::VoxCpm2;
 use super::yue2::Yue2;
 use super::zonos3::Zonos3;
-use super::{Options, Spoken};
+use super::{Options, Progress, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::media::Projector;
@@ -41,6 +41,7 @@ use crate::model::{Model, Session};
 const MOST_STEPS: usize = 1024;
 
 /// The loop of each family, boxed so that each variant is small.
+#[derive(Clone)]
 enum Family {
     Soprano(Box<Soprano>),
     Lfm3(Box<Lfm3>),
@@ -57,7 +58,10 @@ enum Family {
     Music3(Box<Music3>),
 }
 
-/// A language model and the synthesizer it speaks through.
+/// A language model and the synthesizer it speaks through. A clone shares
+/// both, and can speak as someone else, in another language and at another
+/// pace.
+#[derive(Clone)]
 pub struct Voice {
     model: Arc<Model>,
     projector: Arc<Projector>,
@@ -259,9 +263,27 @@ impl Voice {
         match &mut self.family {
             Family::Kokoro(kokoro) => kokoro.set_speed(speed),
             Family::TinyVoca(voca) => return voca.set_speed(speed),
+            Family::Zonos3(zonos3) => return zonos3.set_speed(&self.model, speed),
+            _ if speed == 1.0 => {}
             _ => return Err(self.refuse("another speed than its own")),
         }
         Ok(())
+    }
+
+    /// Speaks as loud as `loudness` from now on, in LUFS below full scale such
+    /// as -23, or as loud as the voice does by itself for 0. ZONOS3 has a
+    /// choice.
+    pub fn set_loudness(&mut self, loudness: f32) -> Result<()> {
+        if !loudness.is_finite() || loudness > 0.0 {
+            return Err(Error::invalid(
+                "the loudness of speech is in LUFS, below zero",
+            ));
+        }
+        match &mut self.family {
+            Family::Zonos3(zonos3) => zonos3.set_loudness(&self.model, loudness),
+            _ if loudness == 0.0 => Ok(()),
+            _ => Err(self.refuse("another loudness than its own")),
+        }
     }
 
     /// Refuses options that this voice has no use for, or that are out of
@@ -300,55 +322,64 @@ impl Voice {
     }
 
     /// Speaks `text` in `session`, which must run this voice's model. It goes
-    /// on from what the session holds of the prompt. `on_token` is told how
-    /// many tokens of speech there are after each, and returning false stops
-    /// there.
+    /// on from what the session holds of the prompt. `listen` is told how many
+    /// tokens of speech there are after each, and hears the sound as it is
+    /// made. Returning false stops there.
     pub fn speak(
         &self,
         session: &mut Session,
         text: &str,
         options: &Options,
-        on_token: impl FnMut(usize) -> bool,
+        mut listen: impl FnMut(Progress<'_>) -> bool,
     ) -> Result<Spoken> {
+        if !self.needs_session() {
+            return self.say(text, options, listen);
+        }
         if !Arc::ptr_eq(session.model(), &self.model) {
             return Err(Error::invalid("the session runs another model"));
         }
         self.check(options)?;
         let file = &self.projector;
-        match &self.family {
-            Family::Soprano(it) => it.speak(session, file, text, options, on_token),
-            Family::Lfm3(it) => it.speak(session, file, text, options, on_token),
-            Family::Pocket(it) => it.speak(session, file, text, options, on_token),
-            Family::Zonos3(it) => it.speak(session, file, text, options, on_token),
-            Family::Qwen3Tts(it) => it.speak(session, file, text, options, on_token),
-            Family::Fish(it) => it.speak(session, file, text, options, on_token),
-            Family::Drama3(it) => it.speak(session, file, text, options, on_token),
-            Family::VoxCpm2(it) => it.speak(session, file, text, options, on_token),
-            Family::Chatterbox(it) => it.speak(session, file, text, options, on_token),
-            Family::Yue2(it) => it.speak(session, file, text, options, on_token),
-            Family::Music3(it) => it.speak(session, file, text, options, on_token),
-            Family::Kokoro(_) | Family::TinyVoca(_) => self.say(text, options, on_token),
-        }
+        let mut report = Reporter::new(&mut listen);
+        let spoken = match &self.family {
+            Family::Soprano(it) => it.speak(session, file, text, options, &mut report),
+            Family::Lfm3(it) => it.speak(session, file, text, options, &mut report),
+            Family::Pocket(it) => it.speak(session, file, text, options, &mut report),
+            Family::Zonos3(it) => it.speak(session, file, text, options, &mut report),
+            Family::Qwen3Tts(it) => it.speak(session, file, text, options, &mut report),
+            Family::Fish(it) => it.speak(session, file, text, options, &mut report),
+            Family::Drama3(it) => it.speak(session, file, text, options, &mut report),
+            Family::VoxCpm2(it) => it.speak(session, file, text, options, &mut report),
+            Family::Chatterbox(it) => it.speak(session, file, text, options, &mut report),
+            Family::Yue2(it) => it.speak(session, file, text, options, &mut report),
+            Family::Music3(it) => it.speak(session, file, text, options, &mut report),
+            Family::Kokoro(_) | Family::TinyVoca(_) => unreachable!("they need no session"),
+        }?;
+        report.end(&spoken.samples);
+        Ok(spoken)
     }
 
-    /// Speaks `text` without a session, for a voice that needs none.
-    /// `on_token` is told how many pieces of the text are spoken after each,
-    /// and returning false stops there.
+    /// Speaks `text` without a session, for a voice that needs none. `listen`
+    /// is told how many pieces of the text are spoken after each, and hears
+    /// their sound. Returning false stops there.
     pub fn say(
         &self,
         text: &str,
         options: &Options,
-        on_token: impl FnMut(usize) -> bool,
+        mut listen: impl FnMut(Progress<'_>) -> bool,
     ) -> Result<Spoken> {
         self.check(options)?;
-        match &self.family {
-            Family::Kokoro(kokoro) => kokoro.say(&self.projector, text, options, on_token),
-            Family::TinyVoca(voca) => voca.say(&self.projector, text, options, on_token),
+        let mut report = Reporter::new(&mut listen);
+        let spoken = match &self.family {
+            Family::Kokoro(it) => it.say(&self.projector, text, options, &mut report),
+            Family::TinyVoca(it) => it.say(&self.projector, text, options, &mut report),
             _ => Err(Error::invalid(format!(
                 "the synthesizer '{}' speaks in a session of its model",
                 self.kind
             ))),
-        }
+        }?;
+        report.end(&spoken.samples);
+        Ok(spoken)
     }
 }
 
