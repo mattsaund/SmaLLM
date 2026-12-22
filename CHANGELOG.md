@@ -16,8 +16,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and illumos on x86-64. `install.sh` takes them, where it built from source
   before. Each runs on its system before it is released.
 - **Tested in more places.** CI runs the BSDs on ARM64, FreeBSD on RISC-V,
-  OpenIndiana and Android, and LoongArch, POWER, ARMv6, 32-bit x86, and x86-64
-  as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says what is tested
+  OpenIndiana, Solaris and Android, and LoongArch, POWER, ARMv6, 32-bit x86,
+  and x86-64 as it was in 2006. `install.sh` knows OpenIndiana's and
+  Solaris's packages. [PLATFORMS.md](docs/PLATFORMS.md) says what is tested
   where. A big-endian machine is refused when SmaLLM is built, since it would
   read every weight wrong.
 - **Cores are counted on the BSDs and illumos.** Half of the hardware threads

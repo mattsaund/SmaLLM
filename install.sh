@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install SmaLLM on Linux, macOS, illumos, a BSD, or anything like them.
+# Install SmaLLM on Linux, macOS, illumos, Solaris, a BSD, or anything like them.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
 #

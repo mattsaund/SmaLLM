@@ -24,7 +24,8 @@ developer's machine before a release.
 | NetBSD 11.1 | x86-64 | Every test, in a virtual machine | Yes, for 10 and later |
 | NetBSD 11.1 | ARM64 | Kernels, threads, file mapping and the program, emulated | Yes, for 10 and later |
 | DragonFly BSD 6.4 | x86-64 | Every test, in a virtual machine | Yes |
-| illumos: OmniOS, OpenIndiana | x86-64 | Every test, in a virtual machine | Yes |
+| illumos: OmniOS, OpenIndiana | x86-64 | Every test, in virtual machines | Yes |
+| Solaris 11.4 | x86-64 | Every test, in a virtual machine | No |
 | Android 14 | x86-64 | The engine's tests and the program, in the emulator | No |
 | Android | ARM64 | Built, and not run | No |
 

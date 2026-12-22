@@ -77,7 +77,7 @@ Dequantization is bit-exact with ggml for every format, checked by
 Loading takes milliseconds and allocates no memory for weights.
 
 **Platforms.** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD and
-illumos, each with programs in the releases. [PLATFORMS.md](PLATFORMS.md) says
+illumos, each with programs in the releases, and Solaris from source. [PLATFORMS.md](PLATFORMS.md) says
 which processors, and how each is tested. x86-64 with AVX2, ARM64 with NEON and
 RISC-V with vectors of version 1.0 get hand-written kernels, selected at
 startup. Everything else, such as 32-bit ARM, LoongArch and POWER, runs portable
