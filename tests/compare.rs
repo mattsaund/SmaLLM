@@ -1959,7 +1959,8 @@ fn zonos3_states_match_the_reference() {
 }
 
 /// Compares the row that ZONOS3's or Qwen3-TTS's speaker encoder makes of a
-/// clip with llama.cpp's, from `tools/reference/gen.c`:
+/// clip with llama.cpp's, or the rows that Chatterbox's makes, from
+/// `tools/reference/gen.c`:
 ///
 /// ```sh
 /// REF_SPEAKER=clip.wav gen ref model.gguf mmproj.gguf reference.f32
@@ -1968,7 +1969,7 @@ fn zonos3_states_match_the_reference() {
 /// ```
 ///
 /// Give both the clip at the rate the encoder reads, 16 kHz for ZONOS3 and
-/// 24 kHz for Qwen3-TTS: each engine resamples others its own way.
+/// 24 kHz for the others: each engine resamples others its own way.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn speaker_rows_match_the_reference() {

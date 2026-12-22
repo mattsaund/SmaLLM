@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## 0.9.0 - unreleased
+## 0.8.3 - 2026-12-22
 
 - **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in
   a style and with words that you give them. YuE2 writes the score first,
@@ -54,6 +54,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Cores are counted on the BSDs and illumos.** Half of the hardware threads
   was the guess there, which left half of the cores idle on CPUs that run one
   thread each, and always on OpenBSD.
+- **For the library.** `speech::Voice::clone_voice_saying` takes the words of a
+  recording, `Spoken::score` has a song's score, and `Voice::context` the
+  context that a session needs for a song. `Session::logits_among` scores a
+  few ranges of tokens alone, and `Session::eval_hidden_pair` reads the same
+  rows in two sessions as one batch.
 
 ## 0.8.2 - 2026-12-20
 

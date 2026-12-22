@@ -5,7 +5,7 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.8.2 (2026-12-20), against llama.cpp b12870 and Ollama
+State as of SmaLLM 0.8.3 (2026-12-22), against llama.cpp b12870 and Ollama
 0.40.18. The tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
 machine, but for the rows of files that were not kept (Llama 3.2 1B in the
 low-bit formats, and LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's
