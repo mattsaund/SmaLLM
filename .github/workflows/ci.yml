@@ -241,7 +241,7 @@ jobs:
         include:
           - { name: 32-bit ARM (ARMv7), target: armv7-unknown-linux-musleabihf, qemu: qemu-arm }
           - { name: 32-bit ARM (ARMv6), target: arm-unknown-linux-musleabihf, qemu: qemu-arm -cpu arm1176 }
-          - { name: RISC-V, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true' }
+          - { name: RISC-V, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true' }
           - { name: RISC-V without vectors, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=false' }
           - { name: LoongArch, target: loongarch64-unknown-linux-musl, qemu: qemu-loongarch64 }
           - { name: POWER, target: powerpc64le-unknown-linux-musl, qemu: qemu-ppc64le }
@@ -282,6 +282,9 @@ jobs:
   # size runs every kernel against the portable one and two models against
   # llama.cpp's results. The size is in the name of the kernels that a
   # benchmark reports, which shows that they were the ones that ran.
+  #
+  # A processor may overwrite the lanes that an instruction leaves out. QEMU
+  # keeps them unless it is told to fill them with ones, as it is here.
   vectors:
     name: test RISC-V vectors of ${{ matrix.bits }} bits
     needs: models
@@ -293,7 +296,7 @@ jobs:
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
-      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: qemu-riscv64 -cpu rv64,v=true,vlen=${{ matrix.bits }},zvfhmin=true
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: qemu-riscv64 -cpu rv64,v=true,vlen=${{ matrix.bits }},zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true
     steps:
       - uses: actions/checkout@v7
 

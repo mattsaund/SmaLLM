@@ -631,9 +631,13 @@ To run the tests with vectors, with QEMU's `qemu-riscv64`:
 ```sh
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
-export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER="qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER="qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true"
 cargo test --release --target riscv64gc-unknown-linux-musl -p smallm --lib kernels::
 ```
+
+The last two settings fill the lanes that an instruction leaves out with ones,
+which a processor is free to do. Without them QEMU keeps what was there, and
+hides a kernel that relies on it.
 
 What a board with vectors of version 1.0 has to answer first:
 
