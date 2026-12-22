@@ -11,6 +11,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   from 293, and Gemma 4 507 ms for a photo, from 898. Attention, convolutions,
   activations and norms run on the vector kernels and on all threads now, and
   what an encoder makes is the same as before.
+- **Speech is made up to 1.7 times as fast**: ZONOS3 and Pocket TTS take 30
+  percent less time than in 0.8.3, Kokoro 25 and tiny-voca 40. All ten models
+  measured are ahead of llama.cpp now, ZONOS3 and VoxCPM2 too.
 - **Gaps in code are filled**, for editors that write at the cursor. `/infill`
   takes the requests of llama.vim and other plugins for llama.cpp's server, and
   OpenAI's completions and Ollama's `/api/generate` take a `suffix`. The

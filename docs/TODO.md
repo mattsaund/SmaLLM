@@ -142,7 +142,8 @@ The leads in speed, memory and size have to hold. These come first:
       `--voice-text`.
 - [x] The same for Qwen3-TTS, with the `mmproj` files that have the encoder of its codes.
 - [x] Long texts of Fish S2 Pro in parts, with several speakers, as Drama 3's.
-- [ ] ZONOS3 and VoxCPM2 as fast as llama.cpp, which takes 10 percent less time on eight cores of an i7-14700K.
+- [x] ZONOS3 and VoxCPM2 as fast as llama.cpp: they are 1.1 and 1.3 times as fast now, on eight cores of an i7-14700K,
+      by the faster multiply of floats and the activations on the vector kernels. The ten measured are all ahead.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
