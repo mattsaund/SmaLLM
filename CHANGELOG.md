@@ -8,20 +8,25 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **RISC-V vectors.** CPUs with version 1.0 of the vector extension get
   kernels of their own: rows of 25 of the 28 weight formats, attention, the
   gates, softmax, and tiles of all formats for prompts, which meet four tokens
-  at once. One program
-  serves registers of any size and finds them when it starts. QEMU holds every
-  kernel to the portable one at 128, 256, 512 and 1024 bits. How fast they
-  are waits for a board.
+  at once. One program serves registers of any size and finds them when it
+  starts. QEMU holds every kernel to the portable one at 128, 256, 512 and
+  1024 bits. How fast they are waits for a board.
 - **Programs for the BSDs and illumos.** Releases have one for FreeBSD,
   OpenBSD and NetBSD, for x86-64 and for ARM64 boards, and for DragonFly BSD
   and illumos on x86-64. `install.sh` takes them, where it built from source
   before. Each runs on its system before it is released.
 - **Tested in more places.** CI runs the BSDs on ARM64, FreeBSD on RISC-V,
   OpenIndiana, Solaris and Android, and LoongArch, POWER, ARMv6, 32-bit x86,
-  and x86-64 as it was in 2006. `install.sh` knows OpenIndiana's and
-  Solaris's packages. [PLATFORMS.md](docs/PLATFORMS.md) says what is tested
-  where. A big-endian machine is refused when SmaLLM is built, since it would
-  read every weight wrong.
+  and x86-64 as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says what is
+  tested where. A big-endian machine is refused when SmaLLM is built, since it
+  would read every weight wrong.
+- **An installer for more systems.** CI runs `install.sh` on nine Linux
+  distributions, which found three faults: it ended in an error where `SHELL`
+  is not set, as in a container, and it could not install on an image without
+  `tar` and `gzip`, or on Arch Linux before its first `pacman -Sy`. It knows the
+  packages of OpenIndiana and Solaris, and names the right file for the path in
+  the shells of the BSDs. `SMALLM_RELEASES` takes a release from a folder or a
+  mirror, for a machine without internet.
 - **Cores are counted on the BSDs and illumos.** Half of the hardware threads
   was the guess there, which left half of the cores idle on CPUs that run one
   thread each, and always on OpenBSD.
