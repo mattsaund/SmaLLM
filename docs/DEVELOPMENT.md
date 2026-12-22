@@ -631,13 +631,16 @@ To run the tests with vectors, with QEMU's `qemu-riscv64`:
 ```sh
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
-export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER="qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER="qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true,rvv_vl_half_avl=true,rvv_vsetvl_x0_vill=true"
 cargo test --release --target riscv64gc-unknown-linux-musl -p smallm --lib kernels::
 ```
 
-The last two settings fill the lanes that an instruction leaves out with ones,
-which a processor is free to do. Without them QEMU keeps what was there, and
-hides a kernel that relies on it.
+The last four settings make QEMU as strict as a processor may be. It fills the
+lanes that an instruction leaves out with ones. It hands out half the lanes
+asked for where the standard allows that, between one and two vectors' worth.
+It refuses a change of the element size that keeps the count but not the
+number of lanes that fit. Without them it is lenient, and hides a kernel that
+relies on more than the standard promises.
 
 What a board with vectors of version 1.0 has to answer first:
 
