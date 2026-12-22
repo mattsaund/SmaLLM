@@ -15,6 +15,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   OpenBSD and NetBSD, for x86-64 and for ARM64 boards, and for DragonFly BSD
   and illumos on x86-64. `install.sh` takes them, where it built from source
   before. Each runs on its system before it is released.
+- **A program for ARMv6.** The first Raspberry Pi and the Zero get a
+  ready-made one. They have too little memory to build it.
 - **Tested in more places.** CI runs the BSDs on ARM64, FreeBSD on RISC-V,
   OpenIndiana, Solaris, Haiku and Android, and LoongArch, POWER, ARMv6, 32-bit
   x86, and x86-64 as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says

@@ -11,8 +11,8 @@ developer's machine before a release.
 | System | Processors | Tested with every change | Ready-made program |
 |---|---|---|---|
 | Linux | x86-64, ARM64 | Every test, on real machines | Yes, one with GPUs and one without |
-| Linux | ARMv7, 64-bit RISC-V | Every test, emulated | Yes |
-| Linux | ARMv6, 32-bit x86, 64-bit LoongArch, little-endian POWER | Every test, emulated but for x86 | No |
+| Linux | ARMv7, ARMv6, 64-bit RISC-V | Every test, emulated | Yes |
+| Linux | 32-bit x86, 64-bit LoongArch, little-endian POWER | Every test, emulated but for x86 | No |
 | macOS | Apple silicon | Every test, on a real machine | Yes |
 | macOS | Intel | Built, and not run | Yes |
 | Windows | x86-64, ARM64 | Every test, on real machines | Yes |

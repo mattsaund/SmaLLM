@@ -624,6 +624,7 @@ prebuilt() {
         # illumos names the kind of PC, and runs on 64-bit ones alone.
         x86_64 | amd64 | i86pc) arch=x86_64 ;;
         armv7l | armv7) arch=armv7 ;;
+        armv6l | armv6) arch=arm ;;
         riscv64) arch=riscv64gc ;;
         *) return 1 ;;
     esac
@@ -631,7 +632,7 @@ prebuilt() {
         Darwin) target="$arch-apple-darwin" ;;
         Linux)
             case "$arch" in
-                armv7) target="armv7-unknown-linux-musleabihf" ;;
+                armv7 | arm) target="$arch-unknown-linux-musleabihf" ;;
                 riscv64gc) target="$arch-unknown-linux-musl" ;;
                 *)
                     target="$arch-unknown-linux-musl"

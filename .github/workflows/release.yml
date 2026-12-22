@@ -147,6 +147,12 @@ jobs:
             target: armv7-unknown-linux-musleabihf
             env_name: ARMV7_UNKNOWN_LINUX_MUSLEABIHF
             qemu: qemu-arm
+          # The first Raspberry Pi and the Zero, whose memory is too small to
+          # build anything there.
+          - os: ubuntu-22.04
+            target: arm-unknown-linux-musleabihf
+            env_name: ARM_UNKNOWN_LINUX_MUSLEABIHF
+            qemu: qemu-arm -cpu arm1176
           - os: ubuntu-22.04
             target: riscv64gc-unknown-linux-musl
             env_name: RISCV64GC_UNKNOWN_LINUX_MUSL
@@ -199,7 +205,7 @@ jobs:
           esac
           case "${{ matrix.target }}" in
             riscv64*) flags="$flags -Ctarget-feature=+crt-static -Crelocation-model=static" ;;
-            *windows*|armv7*) flags="$flags -Ctarget-feature=+crt-static" ;;
+            *windows*|arm*) flags="$flags -Ctarget-feature=+crt-static" ;;
           esac
           echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
           link=
