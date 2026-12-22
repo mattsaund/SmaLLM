@@ -433,6 +433,7 @@ SmaLLM/
 │   ├── gen_iq_tables.py     writes the IQ grids from ggml's source
 │   ├── check_kernels.py     checks that a build's kernels call no other functions
 │   ├── cross_bsd.sh         builds for FreeBSD, OpenBSD and NetBSD on Linux, against their own libraries
+│   ├── test_system.sh       what CI runs in a virtual machine: the installer, the program, every test
 │   ├── man.py               writes the manual page from the program's help
 │   ├── shaders.py           compiles the Vulkan shaders
 │   └── reference/           makes the golden files from llama.cpp
