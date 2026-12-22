@@ -5,14 +5,21 @@
 //! model (see `encoders.rs`). The encoder makes rows of
 //! embeddings of a sound, and the prompt holds them where a marker of the
 //! sound is, after the chat template has written the conversation.
+//!
+//! A model that learned to write while it listens needs no prompt. It prints
+//! what it hears as it comes, from a file or from a recorder:
+//! `arecord -f S16_LE -r 16000 | smallm run MODEL --audio -`.
 
-use std::time::Instant;
+use std::io::{Read, Write};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
-use smallm::audio::wav::{self, Sound};
+use smallm::audio::resample::Resampler;
+use smallm::audio::wav::{self, Incoming, Sound};
 use smallm::chat::{Format, Message, Role, Thinking};
 use smallm::generate::{self, Options, Stats};
 use smallm::gpu::DeviceChoice;
-use smallm::media::{Attachment, Kind, Piece, Projector};
+use smallm::media::{Attachment, Kind, Piece, Projector, Scribe, Until};
 use smallm::model::Prompt;
 use smallm::request::MEDIA_MARK;
 use smallm::{Model, Session, SessionConfig};
@@ -37,7 +44,8 @@ pub const SOUND_SPECS: [Spec; 2] = [
         None,
         "A sound for the model to hear: a WAV file, or samples at 24 kHz, \
          16-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the \
-         prompt says where each goes",
+         prompt says where each goes. - reads a WAV file from standard input, which \
+         Voxtral Realtime and LFM3-Audio write down while it is recorded",
     ),
 ];
 
@@ -205,7 +213,7 @@ pub fn write_down(
 /// What a model wrote down, as it comes. Qwen3-ASR says the language first,
 /// `language English<asr_text>`, which is no part of it.
 #[derive(Default)]
-struct Transcript {
+pub struct Transcript {
     /// The transcript so far.
     text: String,
     /// What was written before it was clear whether it is part of it.
@@ -246,8 +254,14 @@ impl Transcript {
         self.add(&held)
     }
 
-    /// Adds `text`, without the space that many models begin with.
-    fn add(&mut self, text: &str) -> &str {
+    /// All of it so far.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Adds `text`, without the space that many models begin with. Returns what
+    /// is new of the transcript.
+    pub fn add(&mut self, text: &str) -> &str {
         let text = match self.text.is_empty() {
             true => text.trim_start(),
             false => text,
@@ -286,9 +300,18 @@ pub fn open_projector(path: &str, threads: usize) -> Result<Projector, String> {
 }
 
 /// Reads a sound file: a WAV file of any rate and number of channels, or
-/// raw samples at 24 kHz, as [`wav::read_named`] tells them apart.
+/// raw samples at 24 kHz, as [`wav::read_named`] tells them apart. [`STDIN`] is
+/// a WAV file from standard input.
 pub fn read_sound(path: &str) -> Result<Sound, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    let bytes = match path {
+        STDIN => {
+            let mut bytes = Vec::new();
+            let read = std::io::stdin().read_to_end(&mut bytes);
+            read.map(|_| bytes)
+        }
+        path => std::fs::read(path),
+    };
+    let bytes = bytes.map_err(|error| format!("{path}: {error}"))?;
     wav::read_named(&bytes, path).map_err(|error| format!("{path}: {error}"))
 }
 
@@ -311,92 +334,188 @@ pub fn attach(projector: &Projector, sound: &Sound, model: &Model) -> Result<Att
     Ok(Attachment::new(pieces))
 }
 
-/// The sounds of `--audio`, or none, heard through the encoders of the model
-/// the user named as `name`. Sounds whose rows would not fit in a
-/// context of `n_ctx` are refused before they are encoded. `verbose` prints
-/// how long the encoder took, as it does for images.
-pub fn recordings(
-    args: &Args,
-    name: &str,
-    model: &Model,
-    n_ctx: usize,
-    verbose: bool,
-) -> Result<Vec<Recording>, String> {
-    let paths = args.all("audio");
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let path = encoders::path(args, name, model, Kind::Sound, true)?.expect("needed");
-    let projector = open_projector(&path.to_string_lossy(), encoders::threads(args)?)?;
-    let sounds = paths
-        .iter()
-        .map(|path| read_sound(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    fits(&projector, &sounds, n_ctx)?;
-    let hear = |(path, sound): (&String, &Sound)| {
-        let start = Instant::now();
-        let attachment = attach(&projector, sound, model)?;
-        if verbose {
-            let rows: usize = attachment.media().map(|media| media.len()).sum();
-            eprintln!(
-                "{path}: {:.1} s of sound, {rows} rows in {:.2} s",
-                sound.seconds(),
-                start.elapsed().as_secs_f64()
-            );
-        }
-        Ok(Recording {
-            attachment,
-            seconds: sound.seconds(),
-            language: String::new(),
-            hint: String::new(),
-        })
-    };
-    paths.iter().zip(&sounds).map(hear).collect()
+/// Whether all that `model` does is to write down what it hears while it
+/// hears it, as Voxtral Realtime does.
+pub fn only_writes_down(model: &Model) -> bool {
+    model.config().realtime_delay.is_some()
 }
 
-/// Transcribes the sounds of `--audio` as they are heard, one after another,
-/// where the model is one that transcribes so (Voxtral Realtime): the text is
-/// printed as it comes. False where the model is another, for the sounds to
-/// go in a prompt.
-pub fn realtime(
-    args: &Args,
-    name: &str,
-    model: &Model,
-    session: &mut Session,
-    verbose: bool,
-) -> Result<bool, String> {
-    let paths = args.all("audio");
-    if paths.is_empty() || model.config().realtime_delay.is_none() {
-        return Ok(false);
-    }
-    let path = encoders::path(args, name, model, Kind::Sound, true)?.expect("needed");
-    let projector = open_projector(&path.to_string_lossy(), encoders::threads(args)?)?;
-    if !projector.transcribes() {
-        return Ok(false);
-    }
-    for path in &paths {
-        let sound = read_sound(path)?;
-        session.clear();
-        let start = Instant::now();
-        let mut print = |bytes: &[u8]| {
-            use std::io::Write;
-            let mut out = std::io::stdout().lock();
-            out.write_all(bytes).and_then(|()| out.flush()).is_ok() && !crate::term::interrupted()
-        };
-        crate::term::begin_generation();
-        let result = projector.transcribe(model, session, &sound, &mut print);
-        crate::term::end_generation();
-        println!();
-        result.map_err(|error| format!("{path}: {error}"))?;
-        if verbose {
-            eprintln!(
-                "{path}: {:.1} s of sound transcribed in {:.2} s",
-                sound.seconds(),
-                start.elapsed().as_secs_f64()
-            );
+/// What `--audio` calls the sound that comes through standard input.
+const STDIN: &str = "-";
+
+/// The sounds of `--audio`, and the encoder that the model hears them through.
+pub struct Ears {
+    projector: Projector,
+    paths: Vec<String>,
+}
+
+impl Ears {
+    /// Opens the encoder of the model that the user named as `name`, if there
+    /// is anything to hear.
+    pub fn open(args: &Args, name: &str, model: &Model) -> Result<Option<Ears>, String> {
+        let paths = args.all("audio");
+        if paths.is_empty() {
+            return match only_writes_down(model) {
+                true => Err(
+                    "this model only writes down what it hears. Give it a sound with \
+                             --audio FILE, or with --audio - one that is being recorded"
+                        .to_string(),
+                ),
+                false => Ok(None),
+            };
         }
+        let path = encoders::path(args, name, model, Kind::Sound, true)?.expect("needed");
+        let projector = open_projector(&path.to_string_lossy(), encoders::threads(args)?)?;
+        Ok(Some(Ears { projector, paths }))
     }
-    Ok(true)
+
+    /// Whether one of the sounds comes through standard input.
+    pub fn read_stdin(&self) -> bool {
+        self.paths.iter().any(|path| path == STDIN)
+    }
+
+    /// Prints what is said in the sounds while the model hears them, each on a
+    /// line of its own, if that is all it does. One that can be asked about
+    /// sounds too does that if they are `alone`, without a question, and come
+    /// through standard input or are too long for its context. False if it is
+    /// to be asked.
+    pub fn write_live(
+        &self,
+        session: &mut Session,
+        alone: bool,
+        verbose: bool,
+    ) -> Result<bool, String> {
+        let model = std::sync::Arc::clone(session.model());
+        if !Scribe::knows(&model, &self.projector) {
+            return Ok(false);
+        }
+        let read = |path: &String| match &path[..] {
+            STDIN => Ok(None),
+            path => read_sound(path).map(Some),
+        };
+        let sounds: Vec<Option<Sound>> = self.paths.iter().map(read).collect::<Result<_, _>>()?;
+        if !only_writes_down(&model) {
+            let files: Vec<Sound> = sounds.iter().flatten().cloned().collect();
+            let fit = !self.read_stdin() && fits(&self.projector, &files, session.n_ctx()).is_ok();
+            if fit || !alone {
+                return Ok(false);
+            }
+        }
+        for (path, sound) in self.paths.iter().zip(&sounds) {
+            session.clear();
+            let start = Instant::now();
+            let scribe = Scribe::new(&model, &self.projector);
+            let mut scribe = scribe.map_err(|error| error.to_string())?;
+            crate::term::begin_generation();
+            let seconds = match sound {
+                Some(sound) => {
+                    let mut text = Transcript::default();
+                    let mut print =
+                        |piece: &str| print(text.add(piece)) && !crate::term::interrupted();
+                    let written = scribe.write_down(session, sound, &mut print);
+                    written
+                        .map(|()| sound.seconds())
+                        .map_err(|error| format!("{path}: {error}"))
+                }
+                None => write_recording(&mut scribe, session),
+            };
+            crate::term::end_generation();
+            let seconds = seconds?;
+            println!();
+            if verbose {
+                let took = start.elapsed().as_secs_f64();
+                eprintln!("{path}: {seconds:.1} s of sound written down in {took:.2} s");
+            }
+        }
+        Ok(true)
+    }
+
+    /// What the encoder makes of the sounds, for prompts of `model`. Sounds
+    /// whose rows would not fit in a context of `n_ctx` are refused before they
+    /// are encoded. `verbose` prints how long the encoder took, as it does for
+    /// images.
+    pub fn recordings(
+        &self,
+        model: &Model,
+        n_ctx: usize,
+        verbose: bool,
+    ) -> Result<Vec<Recording>, String> {
+        let sounds = self.paths.iter().map(|path| read_sound(path));
+        let sounds = sounds.collect::<Result<Vec<_>, _>>()?;
+        fits(&self.projector, &sounds, n_ctx)?;
+        let hear = |(path, sound): (&String, &Sound)| {
+            let start = Instant::now();
+            let attachment = attach(&self.projector, sound, model)?;
+            if verbose {
+                let rows: usize = attachment.media().map(|media| media.len()).sum();
+                eprintln!(
+                    "{path}: {:.1} s of sound, {rows} rows in {:.2} s",
+                    sound.seconds(),
+                    start.elapsed().as_secs_f64()
+                );
+            }
+            Ok(Recording {
+                attachment,
+                seconds: sound.seconds(),
+                language: String::new(),
+                hint: String::new(),
+            })
+        };
+        self.paths.iter().zip(&sounds).map(hear).collect()
+    }
+}
+
+/// Prints `text` at once. False where nobody reads it any more.
+fn print(text: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    let written = out.write_all(text.as_bytes());
+    written.and_then(|()| out.flush()).is_ok()
+}
+
+/// Has `scribe` write down the sound that comes through standard input while it
+/// is recorded, up to its end or until Ctrl+C is pressed. Returns how many
+/// seconds it had.
+///
+/// A thread of its own takes what comes, since a recorder that has to wait for
+/// the model loses sound.
+fn write_recording(scribe: &mut Scribe, session: &mut Session) -> Result<f64, String> {
+    let failed = |error: smallm::Error| format!("standard input: {error}");
+    let incoming = Incoming::new(std::io::stdin()).map_err(failed)?;
+    let mut ear = Resampler::new(incoming.rate(), Scribe::RATE);
+    let (sender, sounds) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new().name("smallm-stdin".to_string());
+    let read = move || {
+        for piece in incoming {
+            if sender.send(piece).is_err() {
+                break;
+            }
+        }
+    };
+    reader.spawn(read).map_err(|error| error.to_string())?;
+    let mut heard = 0;
+    let mut text = Transcript::default();
+    let mut print = |piece: &str| print(text.add(piece));
+    let mut hear = |samples: Vec<f32>, until: Until| {
+        heard += samples.len();
+        scribe.hear(session, &samples, until, &mut print)
+    };
+    let mut goes_on = true;
+    while goes_on && !crate::term::interrupted() {
+        let mut samples = match sounds.recv_timeout(Duration::from_millis(100)) {
+            Ok(piece) => piece.map_err(failed)?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        // What came while the model was busy is heard together.
+        for piece in sounds.try_iter() {
+            samples.extend(piece.map_err(failed)?);
+        }
+        goes_on = hear(ear.push(&samples), Until::More).map_err(failed)?;
+    }
+    if goes_on {
+        hear(ear.finish(), Until::End).map_err(failed)?;
+    }
+    Ok(heard as f64 / f64::from(Scribe::RATE))
 }
 
 /// Whether the rows of `sounds` fit in a context of `n_ctx`, which is

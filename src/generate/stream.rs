@@ -2,7 +2,7 @@
 
 /// What the text stream wants the generation loop to do next.
 #[derive(Debug, PartialEq)]
-pub(super) enum Flow {
+pub(crate) enum Flow {
     Continue,
     /// A stop string came: the one at this place in the list.
     Stop(usize),
@@ -16,7 +16,7 @@ pub(super) enum Flow {
 /// Two things are held back until more bytes arrive: the start of a UTF-8
 /// character whose other bytes are in a later token, and text that could be
 /// the beginning of a stop string.
-pub(super) struct TextStream<'a> {
+pub(crate) struct TextStream<'a> {
     stop: &'a [String],
     /// How far every line after the first has to be indented.
     indent: usize,

@@ -1109,6 +1109,16 @@ impl Session {
         Ok(())
     }
 
+    /// Like [`eval_each`](Self::eval_each), for rows that take the place of
+    /// token embeddings.
+    pub fn eval_embeddings_each(
+        &mut self,
+        rows: &[f32],
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        self.run_input(Input::Embeddings(rows), Goal::Logits(&mut each))
+    }
+
     /// Like [`eval_each`](Self::eval_each), for the logits after some of the
     /// tokens: those whose indices are in `rows`, in order.
     pub(crate) fn eval_some(

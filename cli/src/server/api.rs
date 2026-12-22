@@ -147,10 +147,8 @@ impl Server {
                 | "/api/generate"
                 | "/v1/audio/transcriptions"
                 | "/audio/transcriptions",
-            ) if self.model.is_speech() => {
-                let message = "this model speaks, and answers nothing in words: use \
-                               /v1/audio/speech";
-                send_error(out, 501, message)
+            ) if self.model.is_speech() || self.listening.is_some() => {
+                send_error(out, 501, self.other_use())
             }
             ("POST", "/v1/chat/completions" | "/chat/completions") => {
                 self.generate(request, out, Kind::Chat)
@@ -570,7 +568,8 @@ impl Server {
     /// The prompt of a request as tokens, and the contexts to read it with.
     /// The request takes the server's choices where it has none of its own.
     pub(super) fn prepare(&self, job: &mut Job) -> Result<(&Pool, Vec<u32>), String> {
-        let pool = self.pool.as_ref().ok_or_else(|| self.other_use())?;
+        let writes = self.pool.as_ref().filter(|_| !self.only_writes_down());
+        let pool = writes.ok_or_else(|| self.other_use())?;
         let format = self.template.as_ref();
         if job.is_chat() && format.is_none() {
             return Err("this model has no chat format. Use /v1/completions.".to_string());
@@ -601,8 +600,11 @@ impl Server {
     fn other_use(&self) -> &'static str {
         if self.listening.is_some() {
             "this model speaks while it listens: connect a WebSocket to /v1/realtime"
-        } else if self.speaking.is_some() {
-            "this model says a text: use /v1/audio/speech"
+        } else if self.model.is_speech() || self.speaking.is_some() {
+            "this model speaks, and answers nothing in words: use /v1/audio/speech"
+        } else if self.only_writes_down() {
+            "this model only writes down what it hears: use /v1/audio/transcriptions, or connect \
+             a WebSocket to /v1/realtime"
         } else if self.decider.is_some() {
             "this model makes decisions: use /v1/systemone"
         } else {
@@ -751,7 +753,7 @@ impl Server {
         ];
         let hears = self.reads(MediaKind::Sound) || self.listening.is_some();
         let input = vec![
-            (self.listening.is_none(), "text"),
+            (self.listening.is_none() && !self.only_writes_down(), "text"),
             (self.reads(MediaKind::Image), "image"),
             (hears, "audio"),
         ];

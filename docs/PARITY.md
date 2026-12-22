@@ -325,7 +325,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
-| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | Plus OpenAI Responses, transcripts while someone still speaks, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
+| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations and live transcripts in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | Plus OpenAI Responses, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |

@@ -264,7 +264,7 @@ Draw the answer while it is filled in
 The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
 .TP
 \fB\-\-audio\fR \fIvalue\fR
-A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes
+A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes. \- reads a WAV file from standard input, which Voxtral Realtime and LFM3\-Audio write down while it is recorded
 .TP
 \fB\-\-image\fR \fIvalue\fR
 An image for the model to see, a PNG or JPEG file. May be repeated. Each <__media__> in the prompt says where the next one goes, and the others go first
@@ -274,7 +274,7 @@ Have a model that speaks as well as it writes, such as LFM3\-Omni, say its answe
 .SS smallm serve
 .B smallm serve [model...] [options]
 .PP
-Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/completions and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats. A model whose mmproj file has a synthesizer speaks at /v1/audio/speech and /tts, as smallm speak does, and so does OuteTTS with its vocoder. Conversations in real time go over a WebSocket at /v1/realtime. The sampling options set the defaults for requests that do not give their own.
+Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/completions and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats. A model whose mmproj file has a synthesizer speaks at /v1/audio/speech and /tts, as smallm speak does, and so does OuteTTS with its vocoder. Conversations in real time go over a WebSocket at /v1/realtime, and live transcripts at /v1/realtime?intent=transcription. The sampling options set the defaults for requests that do not give their own.
 .TP
 \fB\-\-host\fR \fIvalue\fR
 Address to listen on (default: 127.0.0.1, this machine only)

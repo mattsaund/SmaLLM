@@ -33,9 +33,9 @@ use crate::tokenizer::Tokenizer;
 pub use calls::ToolUse;
 use calls::Watcher;
 use channels::{Channels, To};
-use guess::{Guesser, Source};
+pub(crate) use guess::{Guesser, Source};
 use rail::Rail;
-use stream::{Flow, TextStream};
+pub(crate) use stream::{Flow, TextStream};
 
 /// Tokens guessed ahead, unless [`Options::guess`] says otherwise.
 const DEFAULT_GUESS: usize = 6;

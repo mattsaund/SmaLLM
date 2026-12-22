@@ -358,6 +358,9 @@ pub(crate) struct TinyModel {
     pub seed: u64,
     /// Texts of some control tokens, instead of plain words.
     pub controls: Vec<(usize, &'static str)>,
+    /// More settings of the file, texts and numbers, by their whole names.
+    pub texts: Vec<(&'static str, &'static str)>,
+    pub numbers: Vec<(&'static str, u32)>,
     /// Leaves out the output matrix, so that the token embeddings serve as
     /// that (Gemma, Llama 3.2).
     pub tied: bool,
@@ -494,6 +497,8 @@ impl TinyModel {
             ssm_norms: false,
             seed: 1,
             controls: Vec::new(),
+            texts: Vec::new(),
+            numbers: Vec::new(),
             tied: false,
         };
         if matches!(
@@ -889,6 +894,12 @@ impl TinyModel {
         let n_ctx = if self.positions { 2048 } else { 512 };
         let mut builder = Builder::new();
         self.own_metadata(&mut builder);
+        for (key, text) in &self.texts {
+            builder.string(key, text);
+        }
+        for (key, number) in &self.numbers {
+            builder.u32(key, *number);
+        }
         builder
             .string("general.architecture", arch)
             .string("general.name", "tiny test model")

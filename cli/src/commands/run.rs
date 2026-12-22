@@ -173,15 +173,27 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         return Err(reason);
     }
     let voice = aloud::voice(&args, name, model)?;
-    // A model that transcribes as it hears writes its sounds down alone.
-    if sound::realtime(&args, name, model, &mut session, verbose)? {
-        return Ok(());
-    }
+    let ears = sound::Ears::open(&args, name, model)?;
     let images = image::attachments(&args, name, model, verbose)?;
-    let sounds = sound::recordings(&args, name, model, session.n_ctx(), verbose)?;
+    // What is asked about the sounds or answered aloud. Standard input may have
+    // a sound instead, and is not waited for where nothing can be asked.
+    let text = match &ears {
+        Some(ears) if ears.read_stdin() || sound::only_writes_down(model) => given_prompt(&args)?,
+        None if voice.is_none() => None,
+        _ => one_shot_prompt(&args)?,
+    };
+    let mut sounds = Vec::new();
+    if let Some(ears) = ears {
+        let silent = text.as_deref().is_none_or(|text| text.trim().is_empty());
+        let asked = !silent || voice.is_some() || talk.system.is_some() || !images.is_empty();
+        if ears.write_live(&mut session, !asked, verbose)? {
+            return Ok(());
+        }
+        sounds = ears.recordings(model, session.n_ctx(), verbose)?;
+    }
     if let Some(voice) = voice {
         // A sound without a text is the question.
-        let text = match one_shot_prompt(&args)? {
+        let text = match text {
             Some(text) => text,
             None if !sounds.is_empty() => String::new(),
             None => return Err("--speech answers a prompt, or the sound of --audio".to_string()),
@@ -201,7 +213,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if !sounds.is_empty() {
         // Sounds without a question are to be written down. A model that
         // learned to does so, one after another.
-        let text = one_shot_prompt(&args)?.filter(|text| !text.trim().is_empty());
+        let text = text.filter(|text| !text.trim().is_empty());
         let mut options = options.clone();
         if text.is_none() {
             // The most likely words, and not some of the likely ones.
@@ -447,14 +459,8 @@ impl Report {
 /// The prompt of a one-shot run: from the command line, a file, or a pipe.
 /// `None` when the user should be asked interactively.
 fn one_shot_prompt(args: &Args) -> Result<Option<String>, String> {
-    if let Some(path) = args.get("file") {
-        return std::fs::read_to_string(path)
-            .map(Some)
-            .map_err(|error| format!("{path}: {error}"));
-    }
-    let words = args.rest(1);
-    if !words.is_empty() {
-        return Ok(Some(words.join(" ")));
+    if let Some(prompt) = given_prompt(args)? {
+        return Ok(Some(prompt));
     }
     if !io::stdin().is_terminal() {
         let mut prompt = String::new();
@@ -464,6 +470,17 @@ fn one_shot_prompt(args: &Args) -> Result<Option<String>, String> {
         return Ok(Some(prompt));
     }
     Ok(None)
+}
+
+/// The prompt from the command line or from the file it names.
+fn given_prompt(args: &Args) -> Result<Option<String>, String> {
+    if let Some(path) = args.get("file") {
+        return std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|error| format!("{path}: {error}"));
+    }
+    let words = args.rest(1);
+    Ok((!words.is_empty()).then(|| words.join(" ")))
 }
 
 /// Prints a piece of the answer as it arrives. Returns false to stop the

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use super::{Codes, Options, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
-use crate::generate::Finish;
+use crate::generate::{Finish, TextStream};
 use crate::media::Projector;
 use crate::media::synth::{
     MIMI_RATE, Moshi, MoshiEar, MoshiEarState, MoshiState, Mt19937, Synth, uniform_f32,
@@ -87,9 +87,9 @@ pub struct Exchange {
     /// there were.
     token: u32,
     text: Vec<u32>,
-    /// The bytes of a character that is not whole yet, and whether there was
+    /// What makes whole characters of the tokens' bytes, and whether there was
     /// any text before.
-    bytes: Vec<u8>,
+    letters: TextStream<'static>,
     begun: bool,
     frames: usize,
     /// The sum of the rows of what was said last.
@@ -127,18 +127,18 @@ impl Exchange {
     /// The text that `token` completes. The bytes of a character may come in
     /// several tokens, and the first word comes with a space before it.
     fn text_of(&mut self, model: &Model, token: u32) -> String {
-        model
-            .tokenizer()
-            .append_piece(token, false, &mut self.bytes);
-        let whole = match std::str::from_utf8(&self.bytes) {
-            Ok(_) => self.bytes.len(),
-            Err(error) => error.valid_up_to(),
-        };
-        let bytes: Vec<u8> = self.bytes.drain(..whole).collect();
-        let text = String::from_utf8_lossy(&bytes);
-        let text = if self.begun { &text } else { text.trim_start() };
+        let mut bytes = Vec::new();
+        model.tokenizer().append_piece(token, false, &mut bytes);
+        let mut text = String::new();
+        self.letters.push(&bytes, &mut |whole| {
+            text.push_str(whole);
+            true
+        });
+        if !self.begun {
+            text = text.trim_start().to_string();
+        }
         self.begun |= !text.is_empty();
-        text.to_string()
+        text
     }
 }
 
@@ -229,7 +229,7 @@ impl Listener {
             heard: VecDeque::new(),
             token: self.start,
             text: Vec::new(),
-            bytes: Vec::new(),
+            letters: TextStream::new(&[], 0),
             begun: false,
             frames: 0,
             said: vec![0.0; self.model.config().n_embd],

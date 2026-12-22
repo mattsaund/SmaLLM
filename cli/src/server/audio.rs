@@ -9,24 +9,40 @@
 //! parts of the messages of `/v1/chat/completions`. Models that speak are in
 //! `speech.rs`.
 
+use std::time::{Duration, Instant};
+
 use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role, Thinking};
 use smallm::generate::{self, Options, Stats};
 use smallm::json::Json;
-use smallm::media::{Attachment, Kind};
+use smallm::media::{Attachment, Kind, Projector, Scribe};
 
 use super::api::{Server, send_error, send_json};
 use super::form;
 use super::http::{self, Client, Request};
 use super::pool::Pool;
 use super::response::error_json;
-use crate::commands::sound::{self, Recording};
+use crate::commands::sound::{self, Recording, Transcript};
+
+/// How a model writes a sound down.
+enum Way<'a> {
+    /// While it hears it.
+    Live(&'a Projector, Sound),
+    /// Asked for that, with the sound in the question.
+    Asked(&'a Format, Recording),
+}
 
 /// The tokens that a transcript took, as OpenAI's API counts them.
 pub(super) fn transcript_usage(stats: &Stats) -> Json {
-    let number = |number: usize| Json::Number(number as f64);
     let (read, wrote) = (stats.prompt_tokens, stats.generated_tokens);
-    let cached = [("cached_tokens", number(stats.reused_tokens))];
+    usage(read, stats.reused_tokens, wrote)
+}
+
+/// The same for a model that read `read` tokens, `cached` of which it knew
+/// before, and wrote `wrote`.
+fn usage(read: usize, cached: usize, wrote: usize) -> Json {
+    let number = |number: usize| Json::Number(number as f64);
+    let cached = [("cached_tokens", number(cached))];
     Json::object([
         ("type", Json::string("tokens")),
         ("input_tokens", number(read)),
@@ -63,7 +79,7 @@ impl Server {
         request: &Request,
         out: &mut impl Client,
     ) -> std::io::Result<()> {
-        let (Some(pool), Some(format)) = (&self.pool, &self.template) else {
+        let Some(pool) = &self.pool else {
             return send_error(out, 400, "this model does not write down sounds");
         };
         let fields = match form::read(request) {
@@ -84,14 +100,11 @@ impl Server {
             Ok(sound) => sound,
             Err(error) => return send_error(out, 400, &error.to_string()),
         };
-        let recording = Recording {
-            seconds: sound.seconds(),
-            attachment: match self.hear(&[sound], pool.n_ctx()) {
-                Ok(mut attachments) => attachments.remove(0),
-                Err(message) => return send_error(out, 400, &message),
-            },
-            language: field("language").unwrap_or_default(),
-            hint: field("prompt").unwrap_or_default(),
+        let language = field("language").unwrap_or_default();
+        let hint = field("prompt").unwrap_or_default();
+        let way = match self.way(pool, sound, language, hint) {
+            Ok(way) => way,
+            Err(message) => return send_error(out, 400, &message),
         };
         let temperature = field("temperature").and_then(|t| t.parse().ok());
         let mut options = self.dictation_options(pool, temperature);
@@ -103,7 +116,7 @@ impl Server {
         // before is answered with an error.
         let mut begun = false;
         let mut outcome = Ok(());
-        let written = self.write_down((pool, format), &recording, &options, |text| {
+        let on_text = |text: &str| {
             if streams && !text.is_empty() && outcome.is_ok() {
                 let start = match begun {
                     true => Ok(()),
@@ -115,21 +128,33 @@ impl Server {
                 outcome = start.and_then(|()| http::send_event(out, &event.to_text()));
             }
             outcome.is_ok() && !out.gone()
-        });
+        };
+        let name = format!("transcription-{}", self.unique_id());
+        let written = match &way {
+            Way::Live(projector, sound) => {
+                self.write_live(&name, (pool, projector), sound, on_text)
+            }
+            Way::Asked(format, recording) => {
+                let written = self.write_down((pool, format), recording, &options, on_text);
+                written.map(|(text, stats)| {
+                    self.log(&name, &stats);
+                    (text, transcript_usage(&stats))
+                })
+            }
+        };
         outcome?;
-        let (text, stats) = match written {
+        let (text, usage) = match written {
             Ok(written) => written,
             Err(error) if begun => {
                 return http::send_event(out, &error_json(&error.to_string()).to_text());
             }
             Err(error) => return send_error(out, 400, &error.to_string()),
         };
-        self.log(&format!("transcription-{}", self.unique_id()), &stats);
         let text = text.trim();
         if raw && !streams {
             return http::respond(out, 200, "text/plain; charset=utf-8", text.as_bytes());
         }
-        let usage = ("usage", transcript_usage(&stats));
+        let usage = ("usage", usage);
         if !streams {
             return send_json(
                 out,
@@ -144,6 +169,80 @@ impl Server {
         let event = Json::object([("type", kind), ("text", Json::string(text)), usage]);
         http::send_event(out, &event.to_text())?;
         http::send_event(out, "[DONE]")
+    }
+
+    /// The contexts and the encoder of a model that writes sounds down while it
+    /// hears them. One that can do other things with them too does so only if
+    /// it is `wanted`.
+    pub(super) fn live(&self, wanted: bool) -> Option<(&Pool, &Projector)> {
+        let (pool, projector) = (self.pool.as_ref()?, self.encoders.as_deref()?);
+        let does = Scribe::knows(&self.model, projector) && (wanted || self.only_writes_down());
+        does.then_some((pool, projector))
+    }
+
+    /// Whether that is all the model does.
+    pub(super) fn only_writes_down(&self) -> bool {
+        sound::only_writes_down(&self.model)
+    }
+
+    /// How the model writes down `sound`. One that can be asked for that, and
+    /// told the language, writes live only what is too long for its context.
+    fn way(
+        &self,
+        pool: &Pool,
+        sound: Sound,
+        language: String,
+        hint: String,
+    ) -> Result<Way<'_>, String> {
+        if let Some((_, projector)) = self.live(true) {
+            let sounds = std::slice::from_ref(&sound);
+            let fits = || sound::fits(projector, sounds, pool.n_ctx()).is_ok();
+            if self.only_writes_down() || !fits() {
+                return Ok(Way::Live(projector, sound));
+            }
+        }
+        let format = self.template.as_ref();
+        let format = format.ok_or("this model does not write down sounds")?;
+        let recording = Recording {
+            seconds: sound.seconds(),
+            attachment: self.hear(&[sound], pool.n_ctx())?.remove(0),
+            language,
+            hint,
+        };
+        Ok(Way::Asked(format, recording))
+    }
+
+    /// Has the model write down `sound` while it hears it, in a context of
+    /// `pool`. `on_text` gets the transcript as it is written, and says whether
+    /// to go on. Returns all of it and what it took. `name` is for the terminal.
+    fn write_live(
+        &self,
+        name: &str,
+        (pool, projector): (&Pool, &Projector),
+        sound: &Sound,
+        mut on_text: impl FnMut(&str) -> bool,
+    ) -> smallm::Result<(String, Json)> {
+        let mut scribe = Scribe::new(&self.model, projector)?;
+        let mut session = pool.take(&[]);
+        session.clear();
+        let begun = Instant::now();
+        let mut transcript = Transcript::default();
+        let mut reader = |text: &str| on_text(transcript.add(text));
+        let written = scribe.write_down(&mut session, sound, &mut reader);
+        // Nobody goes on from what it heard.
+        session.clear();
+        self.log_scribe(name, sound.seconds(), &scribe, begun.elapsed());
+        written?;
+        let usage = usage(scribe.rows(), 0, scribe.tokens());
+        Ok((transcript.as_str().to_string(), usage))
+    }
+
+    /// Notes that `scribe` took `time` to write down `seconds` of sound, on the
+    /// terminal and for `/metrics`. It reads and writes at once.
+    pub(super) fn log_scribe(&self, name: &str, seconds: f64, scribe: &Scribe, time: Duration) {
+        let took = time.as_secs_f64();
+        eprintln!("{name}: {seconds:.2} s of sound written down in {took:.2} s");
+        self.count(scribe.rows(), Duration::ZERO, scribe.tokens(), time);
     }
 
     /// How the words of a transcript are chosen: the most likely ones, unless

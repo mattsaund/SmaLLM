@@ -1132,6 +1132,38 @@ The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
 llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media
 in the prompt, and the answer step by step.
 
+### Writing down live
+
+Voxtral Realtime and LFM3-Audio learned to write while they listen. A
+`media::Scribe` takes their sound in pieces of any size and gives the text as
+it comes (`media/scribe.rs`). The text is the same whatever the pieces are.
+Neither the memory nor the work for a second of sound grows with its length.
+
+**The encoders go on from where they were.** No row of theirs sees what comes
+after it, so a sound may come in stretches. Each block keeps what the next
+rows still see of the last ones: the ends of its convolutions, and the keys and
+values of its attention. Voxtral's blocks look back 750 rows, which is 200 MB
+for its 32 blocks. Moving that along for each stretch took longer than the
+rest of the encoder. So they lie in a ring, packed as the matrix multiply reads
+them, and a new row takes the place of the oldest (`media/window.rs`).
+
+**Voxtral Realtime** has a row for every 80 ms and chooses a token for each. Its
+next row is the sum of the next 80 ms and that token. Most tokens only say that
+there is nothing to write yet. While rows wait, that is the guess for them, and
+up to four are read together, as in [Guessing ahead](#guessing-ahead). When the
+context is full, the first rows stay and half of the others go.
+
+**LFM3-Audio** hears twelve rows, 0.96 seconds, writes what was said in them,
+and hears the next twelve (`media/lfm3a.rs`). It learned that on sounds of up to
+30 seconds, so the oldest chunks leave the context when it holds more. In a long
+silence a chunk without text takes the place of the one before it. Silence
+would pile up otherwise, and the model would write nothing when someone speaks
+again. Before the sound come 640 ms of silence. Without them the model has to
+begin at once, and it often began French and German in English.
+
+The token is always the likeliest one. The golden tests hold both models to
+llama.cpp's streams, with `tools/reference/live.c`.
+
 ## Conversations in real time
 
 `/v1/realtime` is a WebSocket on which both sides send events
@@ -1153,6 +1185,9 @@ that never asks for an answer fills no memory.
 
 Hibiki and Moshi run in a loop of their own (`duplex.rs`). What they heard is in
 the context and nowhere else, so a response of theirs keeps it until it ends.
+Transcripts of Voxtral Realtime and LFM3-Audio do the same from the first sound
+to the end of the session (`live.rs`). Sound that waits is read in one piece, so
+a machine that falls behind catches up when it can.
 
 Browsers let any page connect to this machine, and say in the `Origin` header
 which site the page is from. A server without an API key refuses those of other

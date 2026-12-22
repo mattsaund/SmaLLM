@@ -11,7 +11,7 @@
 //! had anyway: batches this small are computed exactly as single tokens are.
 //! So a guess changes when a token is ready, and never which one it is.
 //!
-//! Guesses come from three places:
+//! Guesses come from four places:
 //!
 //! - **The grammar.** Where it leaves one way to go on, such as the name of
 //!   a JSON member, that is the guess.
@@ -20,6 +20,9 @@
 //!   prompt, as in summaries, edits of code and lists of like things.
 //! - **A draft model**, small and of the same vocabulary, that writes the
 //!   next tokens first.
+//! - **A rest.** A model that writes while it listens chooses a token for each
+//!   row of sound, and most say that there is nothing to write yet. That is
+//!   the guess for the rows that wait (`media/voxtralrt.rs`).
 //!
 //! A guess that is wrong costs the arithmetic of its tokens. What that is
 //! depends on the machine and the model, and how often guesses are right on
@@ -44,7 +47,7 @@ const MIN_DRAFT_PROBABILITY: f32 = 0.6;
 /// Where a guess comes from. Each kind is right about as often as it was
 /// before, and the surer ones are worth guessing further with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Source {
+pub(crate) enum Source {
     /// What followed the last tokens earlier: matches of three tokens, of
     /// four or five, up to nine, and longer ones.
     Match3,
@@ -55,6 +58,8 @@ pub(super) enum Source {
     Forced,
     /// A draft model.
     Draft,
+    /// Nothing to write yet.
+    Rest,
 }
 
 impl Source {
@@ -77,6 +82,7 @@ impl Source {
             Source::Match10 => 0.85,
             Source::Forced => 0.8,
             Source::Draft => 0.8,
+            Source::Rest => 0.6,
         }
     }
 }
@@ -97,7 +103,7 @@ const RECORD_KEPT: f64 = 0.92;
 const RECORD_KEPT_UNUSED: f64 = 0.985;
 
 /// Decides how far to guess.
-pub(super) struct Guesser {
+pub(crate) struct Guesser {
     /// The most tokens to guess at a time. Zero makes no guesses.
     limit: usize,
     /// Seconds that one token takes to evaluate, as a running average.
@@ -105,7 +111,7 @@ pub(super) struct Guesser {
     /// What each guessed token adds to that, as a share of it. The second is
     /// for a draft model, whose own time counts too.
     cost: [f64; 2],
-    records: [Record; 6],
+    records: [Record; 7],
 }
 
 impl Guesser {
@@ -114,7 +120,7 @@ impl Guesser {
             limit,
             single: None,
             cost: [0.15, 0.4],
-            records: [Record::default(); 6],
+            records: [Record::default(); 7],
         }
     }
 

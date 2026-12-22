@@ -650,6 +650,16 @@ impl Kernels {
         unsafe { (self.to_half)(x.as_ptr(), out.as_mut_ptr(), n) }
     }
 
+    /// Turns 16-bit floats, as [`to_half`](Self::to_half) makes them, back into
+    /// 32-bit ones.
+    #[inline]
+    pub fn widen_half(&self, x: &[u16], out: &mut [f32]) {
+        let n = x.len().min(out.len());
+        // SAFETY: `x` holds the two bytes of each of `n` floats, and `out` has
+        // room for as many.
+        unsafe { (self.widen_f16)(x.as_ptr().cast(), out.as_mut_ptr(), n) }
+    }
+
     /// `gate[i] = silu(gate[i]) * up[i]`, the SwiGLU gate.
     #[inline]
     pub fn silu_mul(&self, gate: &mut [f32], up: &[f32]) {

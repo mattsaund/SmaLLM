@@ -61,6 +61,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and answers aloud, with the first sound after 0.3 seconds on 8 cores of an
   i7-14700K. Other models talk in text. Hibiki interprets while someone still
   speaks. With `?intent=transcription` every sound is written down.
+- **What someone says is written down while they say it**, by Voxtral Realtime and
+  LFM3-Audio, for as long as they speak. `smallm run --audio -` hears a WAV that
+  is still being recorded, from `arecord` for one, and
+  `/v1/realtime?intent=transcription` sends the text as it comes, as llama.cpp's
+  server does. LFM3-Audio needs a quarter of the time that the sound lasts, on 8
+  cores of an i7-14700K. It keeps its context where llama.cpp starts anew every
+  30 seconds, and it keeps the language of French and German speakers more often.
+- Both models write down recordings longer than their context, on the command line
+  and at `/v1/audio/transcriptions`, which knows Voxtral Realtime now.
 - **Models that learned to transcribe do it better**, since they are asked in the
   words they learned. LFM2.5-Audio used to chat about a recording and writes it
   down now. Qwen3-ASR's transcripts have no `language English<asr_text>` before

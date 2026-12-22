@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 use smallm::Session;
 use smallm::decide::Decider;
 use smallm::gguf::Part;
-use smallm::media::{Kind, Projector};
+use smallm::media::{Kind, Projector, Scribe};
 use smallm::model::{Embedder, Pooling};
 use smallm::speech::{Options, Speech, Voice};
 
 use super::embed::{POOLING, pooling};
 use super::encoders;
-use super::sound::{MMPROJ, hearing_config};
+use super::sound::{MMPROJ, hearing_config, only_writes_down};
 use super::speak::{
     LANG, SPEAKER, VOCODER, VOICE, VOICE_TEXT, choose_voice, open_listener, open_vocoder,
     open_voice, speaker,
@@ -100,7 +100,8 @@ pub fn help() -> String {
          and hears sounds at /v1/audio/transcriptions and in chats. A model\n\
          whose mmproj file has a synthesizer speaks at /v1/audio/speech and\n\
          /tts, as smallm speak does, and so does OuteTTS with its vocoder.\n\
-         Conversations in real time go over a WebSocket at /v1/realtime.\n\
+         Conversations in real time go over a WebSocket at /v1/realtime, and live\n\
+         transcripts at /v1/realtime?intent=transcription.\n\
          The sampling options set the defaults for requests that do not give\n\
          their own.\n\n\
          Options:\n{}",
@@ -343,7 +344,18 @@ fn open_encoders(
         eprintln!("sees the images of chats, through {}", path.display());
     }
     if projector.reads(Kind::Sound) {
-        eprintln!("hears sounds at /v1/audio/transcriptions and in chats");
+        let live = Scribe::knows(model, &projector);
+        if !only_writes_down(model) {
+            eprintln!("hears sounds at /v1/audio/transcriptions and in chats");
+        } else if live {
+            eprintln!("writes down sounds at /v1/audio/transcriptions");
+        }
+        if live {
+            eprintln!(
+                "writes down live what it hears over a WebSocket at \
+                 /v1/realtime?intent=transcription"
+            );
+        }
     }
     Ok(Some(projector))
 }

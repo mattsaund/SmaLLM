@@ -18,9 +18,10 @@
 //!
 //! The golden files are written by `tools/reference/golden.sh`. Speech is
 //! checked the same way, with the files in `golden/speech`, sounds that
-//! models hear with those in `golden/hear`, and the prompts that speech
-//! models' "tts" templates write with those in `golden/tts`. The odds after
-//! the sampling steps are in `golden/sampling.json`.
+//! models hear with those in `golden/hear`, what models write while they
+//! listen with those in `golden/live`, and the prompts that speech models'
+//! "tts" templates write with those in `golden/tts`. The odds after the
+//! sampling steps are in `golden/sampling.json`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -997,6 +998,54 @@ fn gemma_4_e2b_hears() {
     check_hearing("gemma-4-E2B-it");
 }
 
+/// What models write while they listen, always with the likeliest token. The
+/// files in `golden/live` come from `tools/reference/live.c`, and the sound is
+/// the one of `golden/hear`.
+#[test]
+fn voxtral_mini_4b_realtime_writes_as_it_listens() {
+    check_live("Voxtral-Mini-4B-Realtime-2602");
+}
+
+#[test]
+fn lfm3_audio_2b_writes_as_it_listens() {
+    check_live("LFM3-Audio-2B");
+}
+
+/// Speech is heard after a long silence, and a silence has no words. llama.cpp
+/// starts its context anew there, so its text is no measure.
+#[test]
+fn lfm3_audio_2b_waits_through_a_silence() {
+    use smallm::media::{Projector, Scribe, Until};
+    let name = "LFM3-Audio-2B";
+    let (Some(model), Some(projector)) = (
+        find_model(name, "speech/LFM3-Audio-2B-Q4_K_M.gguf"),
+        find_model(name, "speech/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let projector = Projector::open(&projector).unwrap();
+    let speech = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
+    let speech = wav::read(&speech).unwrap().samples;
+    let mut session = live_session(&model);
+    let mut scribe = Scribe::new(&model, &projector).unwrap();
+    let mut text = String::new();
+    let mut each = |piece: &str| {
+        text.push_str(piece);
+        true
+    };
+    // Longer than all that the context holds.
+    for part in [&speech[..], &vec![0.0; 40 * 16_000], &speech[..]] {
+        let more = scribe.hear(&mut session, part, Until::More, &mut each);
+        assert!(more.unwrap());
+    }
+    scribe
+        .hear(&mut session, &[], Until::End, &mut each)
+        .unwrap();
+    let times = text.matches("fellow American").count();
+    assert!(times == 2 && text.len() < 100, "{text}");
+}
+
 /// What a model answers about an image, as [`check_hearing`] replays a
 /// sound: the files in `golden/see` come from `tools/reference/media.c
 /// greedy`. They share two images: a photo from llama.cpp's tests of mtmd,
@@ -1141,6 +1190,63 @@ fn youtu_vl_reads() {
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);
+}
+
+/// A session for a transcript, with room for a minute of it.
+fn live_session(model: &Arc<Model>) -> Session {
+    let config = SessionConfig {
+        n_ctx: 1024,
+        threads: 4,
+        ..SessionConfig::default()
+    };
+    Session::new(Arc::clone(model), config).unwrap()
+}
+
+/// Replays a golden file of `golden/live` against the engine: the text and the
+/// tokens of a sound that comes at once, and of one that comes in pieces.
+fn check_live(name: &str) {
+    use smallm::media::{Projector, Scribe, Until};
+    let path = golden_dir().join("live").join(format!("{name}.live"));
+    let golden = std::fs::read_to_string(&path).unwrap();
+    let field = |prefix: &str| {
+        let line = golden.lines().find_map(|line| line.strip_prefix(prefix));
+        line.unwrap_or_else(|| panic!("{} has no '{prefix}' line", path.display()))
+    };
+    let (Some(model), Some(projector)) = (
+        find_model(name, field("model ")),
+        find_model(name, field("mmproj ")),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let projector = Projector::open(&projector).unwrap();
+    assert!(Scribe::knows(&model, &projector));
+    let sound = std::fs::read(golden_dir().join("hear").join(field("sound "))).unwrap();
+    let sound = wav::read(&sound).unwrap();
+    assert_eq!(sound.rate, Scribe::RATE);
+    let mut session = live_session(&model);
+    for piece in [sound.samples.len(), 1600, 1111] {
+        session.clear();
+        let mut scribe = Scribe::new(&model, &projector).unwrap();
+        let mut text = String::new();
+        let mut each = |piece: &str| {
+            text.push_str(piece);
+            true
+        };
+        for samples in sound.samples.chunks(piece) {
+            let more = scribe.hear(&mut session, samples, Until::More, &mut each);
+            assert!(more.unwrap());
+        }
+        scribe
+            .hear(&mut session, &[], Until::End, &mut each)
+            .unwrap();
+        let tokens = scribe.tokens();
+        assert_eq!(text, field("text "), "in pieces of {piece} samples");
+        assert_eq!(tokens.to_string(), field("tokens "), "tokens");
+        // There is nothing after the end.
+        let late = scribe.hear(&mut session, &[0.0], Until::More, &mut |_| true);
+        assert!(late.is_err());
+    }
 }
 
 /// Replays a golden file of seeing against the engine.

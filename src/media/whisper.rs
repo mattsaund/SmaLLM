@@ -140,7 +140,7 @@ impl Projector {
         if samples.is_empty() {
             return Err(Error::invalid("the sound has no samples"));
         }
-        if self.transcribes() {
+        if self.sound_projector() == Some("voxtral_rt") {
             return Err(Error::unsupported(
                 "sounds in a prompt for a model that transcribes as it hears",
             ));

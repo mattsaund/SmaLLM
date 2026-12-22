@@ -219,6 +219,24 @@ impl Mail {
         }
     }
 
+    /// Adds to `samples` the sound that waits already, up to the next event of
+    /// another kind.
+    pub fn add_sound(&self, samples: &mut Vec<f32>) {
+        let mut waiting = self.lock();
+        let is_sound = |(letter, _): &mut (Letter, usize)| matches!(letter.event, Event::Sound(_));
+        while waiting.letters.front_mut().is_some_and(is_sound) {
+            let Some((letter, size)) = waiting.letters.pop_front() else {
+                break;
+            };
+            waiting.held -= size;
+            if let Event::Sound(more) = letter.event {
+                samples.extend(more);
+            }
+        }
+        drop(waiting);
+        self.changed.notify_all();
+    }
+
     /// Ends the session: no event is answered any more. Waits a moment for the
     /// client to leave, since a connection that is closed on one who still
     /// sends can lose what is on its way to them.
@@ -230,7 +248,8 @@ impl Mail {
         let _ = self.changed.wait_timeout_while(waiting, moment, stays);
     }
 
-    fn is_over(&self) -> bool {
+    /// Whether nothing is answered any more, since the client is gone.
+    pub fn is_over(&self) -> bool {
         self.over.load(Ordering::Acquire)
     }
 

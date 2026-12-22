@@ -1285,10 +1285,10 @@ pub(crate) fn attend_biased(
 }
 
 /// [`attend_biased`] for the queries of each window after its first `skip`
-/// rows alone, whose keys and values are there to be read. Voxtral
-/// Realtime's encoder reads the rows of a stretch of sound so, after those
-/// of the stretch before. The outputs of the rows skipped are left as they
-/// are, and their queries are not read.
+/// rows alone, whose keys and values are there to be read. ZONOS3's codec
+/// makes the next stretch of a sound so, after what it keeps of the one before.
+/// The outputs of the rows skipped are left as they are, and their queries are
+/// not read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attend_after(
     projector: &Projector,
@@ -1571,6 +1571,26 @@ pub(crate) fn attend_band(
     near: Option<Near<'_>>,
     out: &mut [f32],
 ) {
+    attend_band_after(projector, q, k, v, (heads, n), 0, reach, scale, near, out);
+}
+
+/// [`attend_band`] for the rows after the first `skip` alone, of which the
+/// keys and values are there to be read. The encoders that go on where a
+/// stretch of sound ended read the next one so. The outputs of the rows
+/// skipped are left as they are, and their queries are not read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_band_after(
+    projector: &Projector,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    (heads, n): (usize, usize),
+    skip: usize,
+    reach: (usize, usize),
+    scale: f32,
+    near: Option<Near<'_>>,
+    out: &mut [f32],
+) {
     let rows = n.max(1);
     let heads = Heads::of(q.len() / rows, k.len() / rows, heads);
     let seen = |query: usize| {
@@ -1582,7 +1602,7 @@ pub(crate) fn attend_band(
         true => rows,
         false => BAND_ROWS,
     };
-    let sights: Vec<Sight> = (0..n)
+    let sights: Vec<Sight> = (skip.min(n)..n)
         .step_by(stretch)
         .map(|start| {
             let end = (start + stretch).min(n);

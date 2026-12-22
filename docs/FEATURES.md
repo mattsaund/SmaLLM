@@ -302,6 +302,20 @@ LFM2.5-Audio, LFM3-Omni, Qwen3-ASR and VibeVoice-ASR. A request may name the
 `language` and give a `prompt` with names that come up, and with `stream` the
 text comes as it is written.
 
+**Writing down live.** Voxtral Realtime and LFM3-Audio write while someone
+speaks, about a second behind the voice and for as long as it goes on. With
+`--audio -` the sound is a WAV file that is still being recorded:
+
+```sh
+arecord -q -f S16_LE -r 16000 | smallm run LFM3-Audio-2B --audio -
+```
+
+Ctrl+C ends the sound, and the rest of its text is still written. Both models
+write down recordings longer than their context in the same way. LFM3-Audio also
+answers questions about a sound that fits. Voxtral Realtime only writes down.
+On 8 cores of an i7-14700K, LFM3-Audio needs a quarter of the time that the
+sound lasts ([the numbers](BENCHMARKS.md#speed)).
+
 **Conversations in real time.** `smallm serve` holds them over a WebSocket at
 `/v1/realtime`, with the events of OpenAI's Realtime API. The client sends its
 sound as it is recorded, as 16-bit samples, says that a turn is over with
@@ -322,9 +336,15 @@ Tools, limits and instructions work as in chats, `response.cancel` stops an
 answer at once, and a client that says nothing takes no context from others. A
 conversation may go on for days: the oldest messages are forgotten once the
 context is full.
-With `?intent=transcription` every sound is written down instead. Hibiki and
-Moshi speak while they listen: the first sound opens a response, and every 80
-ms heard brings 80 ms of speech until `response.cancel`.
+Hibiki and Moshi speak while they listen: the first sound opens a response, and
+every 80 ms heard brings 80 ms of speech until `response.cancel`.
+
+With `?intent=transcription` every sound is written down instead. Voxtral
+Realtime and LFM3-Audio do that while it comes in, with
+`conversation.item.input_audio_transcription.delta` events. A commit completes a
+part of the transcript, and one with `"final": true` ends the session. Other
+models write a sound down after its commit. A session with Voxtral Realtime is
+of this kind without being asked.
 
 Sound comes in at 16 kHz unless the client says otherwise. The server does not
 find out by itself when someone stops speaking (`turn_detection`), so the client

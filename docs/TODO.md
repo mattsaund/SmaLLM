@@ -140,6 +140,11 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] A command that runs Hibiki on a recording: `smallm speak hibiki-1b --audio talk.wav`.
 - [x] The realtime API over a WebSocket (`/v1/realtime`), as llama.cpp's server has it: conversations in text and
       speech, tools, transcription, and Hibiki and Moshi, which speak while they listen.
+- [x] Transcripts while someone still speaks, with Voxtral Realtime and LFM3-Audio: `smallm run --audio -` and
+      `/v1/realtime?intent=transcription`. Recordings longer than the context are written down the same way.
+- [ ] The sound of a conversation read while it still comes in, as llama.cpp's server reads it. The encoder and the
+      model start after the commit here, so the first word of an answer to a long question comes later. That counts
+      most on boards.
 - [ ] Turn detection in realtime sessions (`server_vad`): the server notices that someone stopped speaking, and answers.
       llama.cpp's server does not, but many clients of OpenAI's count on it.
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
@@ -215,6 +220,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
 - [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
+- [ ] Guessing ahead that pays on GPUs. A batch of guesses takes about as long there as its tokens one by one: Llama 3.2
+      1B copies a list at 358 tokens a second on an RTX 5060 Ti with 376 of 420 guesses right, and at 365 without.
+      The logits of every guessed row are read back whole, where a single row gives its best 128.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
 - [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
       two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates about

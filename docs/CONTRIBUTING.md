@@ -266,13 +266,16 @@ SmaLLM/
 │   │   ├── gemma4a.rs       Gemma 4's and Gemma 3n's encoders of sounds, Conformers
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
-│   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers
+│   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers, and
+│   │   │                    LFM3-Audio's writing in turns with the sound
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform
 │   │   ├── transcribe.rs    Nemotron Transcribe's encoders of speech and of speakers, with a cache
 │   │   ├── mimoaudio.rs     MiMo-V2.5's audio tokenizer, its codes and the small Qwen2 that reads them
 │   │   ├── voxtralrt.rs     Voxtral Realtime's encoder, and the loop that transcribes with it
+│   │   ├── window.rs        attention over a window that moves along with a sound
+│   │   ├── scribe.rs        writes down what someone says while they say it
 │   │   └── synth/           synthesizers: the sound that text-to-speech models make
 │   │       ├── mod.rs       the kinds llama.cpp has, and which this engine binds
 │   │       ├── random.rs    llama.cpp's noise: std::mt19937 and libstdc++'s distributions
@@ -404,6 +407,7 @@ SmaLLM/
 │       │   │   ├── settings.rs  what session.update changes
 │       │   │   ├── talk.rs      the conversation, or the writing down of sounds
 │       │   │   ├── answer.rs    the events of a response
+│       │   │   ├── live.rs      transcripts while someone still speaks
 │       │   │   └── duplex.rs    models that speak while they listen
 │       │   ├── form.rs      reads forms, which files come in
 │       │   ├── pool.rs      the contexts, and which request gets which
@@ -458,6 +462,7 @@ SmaLLM/
 │   │   ├── images/          small PNG and JPEG files, and stb_image's hashes of them
 │   │   ├── speech/          prompts, codes and a wave from llama.cpp's former tts tool
 │   │   ├── hear/            a sound, prompts, and what llama.cpp's encoders make of them
+│   │   ├── live/            what llama.cpp writes down while it hears that sound
 │   │   ├── tts/             texts, and the prompts that speech models' templates make of them
 │   │   └── quant/           blocks and the floats ggml expands them to
 │   ├── compare.rs           logits and embeddings against llama.cpp's, by hand
@@ -487,6 +492,7 @@ SmaLLM/
 │       ├── tts.cpp          the OuteTTS side of llama.cpp's former tts tool
 │       ├── media.c          images and sounds through llama.cpp's encoders, for
 │       │                    tests/golden/hear and tests/compare.rs
+│       ├── live.c           llama.cpp's transcripts of a stream, for tests/golden/live
 │       ├── gen.c            the sound of llama.cpp's synthesizers, for tests/compare.rs
 │       ├── prompt.cpp       the prompts of speech models' templates, for tests/golden/tts
 │       ├── standard.patch   llama.cpp's encoders as the models were trained

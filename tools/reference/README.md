@@ -15,6 +15,7 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `live.c` | What Voxtral Realtime and LFM3-Audio write while they listen (libmtmd's streams of audio), for `tests/golden/live`. |
 | `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
 | `prompt.cpp` | The prompts that speech models' "tts" templates write, rendered by llama.cpp's own Jinja engine, for `tests/golden/tts`. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
@@ -355,6 +356,14 @@ processor's separators between them. llama.cpp cuts them as LLaVA 1.6's and
 writes none. An image of 336 by 336 pixels is one tile for both, so its rows
 can be compared.
 
+LFM3-Audio's live transcripts depart on purpose. llama.cpp clears the
+context every 30 seconds, or at a pause after 15. Words are lost there, and
+the text goes on in another language at times. SmaLLM lets the oldest chunks
+go and keeps the rest. llama.cpp puts nothing before a sound, and of ten
+recordings in French and German the model wrote eight in English. SmaLLM
+puts 640 milliseconds of silence before it, with which eight kept their
+language. The next section says how the two are compared all the same.
+
 ## Compare images and sounds
 
 `media.c` gives an image or a sound to a model through the encoders of its
@@ -380,6 +389,20 @@ is from itself there. Each file in
 the sound, followed by what `greedy` printed. Give llama.cpp the sound at
 16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of
 its own, which makes rows that differ a little.
+
+`live.c` is built like `media.c` and gives a sound to a model that writes
+while it listens. It prints how many tokens were chosen and the text, which
+are the last two lines of the files in `tests/golden/live`:
+
+```sh
+./live Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf mmproj-Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf jfk.wav
+LIVE_SILENCE=640 ./live LFM3-Audio-2B-Q4_K_M.gguf mmproj-LFM3-Audio-2B-Q8_0.gguf jfk.wav \
+    tests/golden/live/LFM3-Audio-2B.prompt
+```
+
+`LIVE_SILENCE` puts the silence before the sound that SmaLLM puts there for
+LFM3-Audio. The recording is shorter than 15 seconds, so llama.cpp does not
+clear its context, and the two can be compared.
 
 SmaLLM's encoders keep their rows as floats against quantized weights.
 llama.cpp rounds them to 8 bits for a quantized `mmproj` file, which leaves

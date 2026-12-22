@@ -306,6 +306,71 @@ impl Subsampling {
         }
         (x, sides)
     }
+
+    /// The columns of zeros that a sound begins after, for
+    /// [`apply_after`](Self::apply_after): one for each convolution, of a
+    /// picture of `bands` lines.
+    pub fn silence(&self, bands: usize) -> [Vec<f32>; 3] {
+        let half = bands.div_ceil(2);
+        let sizes = [
+            bands,
+            half * self.channels(),
+            half.div_ceil(2) * self.channels(),
+        ];
+        sizes.map(|size| vec![0.0; size])
+    }
+
+    /// [`apply`](Self::apply) for a stretch of a picture whose columns go on:
+    /// `before` has the column just before it that each convolution reads, and
+    /// gets the ones for the next stretch. Every stretch but the last has a
+    /// whole number of eight columns.
+    pub fn apply_after(
+        &self,
+        projector: &Projector,
+        before: &mut [Vec<f32>; 3],
+        x: &[f32],
+        sides: (usize, usize),
+        activation: Activation,
+    ) -> (Vec<f32>, (usize, usize)) {
+        let [first, pairs @ ..] = before;
+        // One column more to the left, and none past the picture there.
+        let wider = |(width, height): (usize, usize)| (width + 1, height);
+        let walk = |sides: (usize, usize)| Walk {
+            before: (0, 1),
+            ..Walk::padded(sides, 3, 2, 1)
+        };
+        let x = with_column(first, x, sides.0, 1);
+        let mut y = self
+            .first
+            .apply(projector, &x, 1, wider(sides), walk(sides));
+        let mut sides = walk(sides).out;
+        vit::activate(projector, activation, &mut y);
+        for ((depthwise, map), before) in self.pairs.iter().zip(pairs) {
+            let x = with_column(before, &y, sides.0, self.channels());
+            let mixed = depthwise.apply(projector, &x, wider(sides), walk(sides));
+            sides = walk(sides).out;
+            y = vec![0.0f32; mixed.len()];
+            vit::multiply(projector, &mixed, self.channels(), &mut [(map, &mut y)]);
+            vit::activate(projector, activation, &mut y);
+        }
+        (y, sides)
+    }
+}
+
+/// The lines of `x`, `width` places of `channels` floats each, with the place
+/// that `before` has for each in front, which becomes the line's last.
+fn with_column(before: &mut [f32], x: &[f32], width: usize, channels: usize) -> Vec<f32> {
+    let line = width * channels;
+    let mut out = Vec::with_capacity(x.len() + before.len());
+    for (before, x) in before
+        .chunks_exact_mut(channels)
+        .zip(x.chunks_exact(line.max(1)))
+    {
+        out.extend_from_slice(before);
+        out.extend_from_slice(x);
+        before.copy_from_slice(&x[line - channels..]);
+    }
+    out
 }
 
 /// A row for each step of time of the places of `x`, `channels` floats

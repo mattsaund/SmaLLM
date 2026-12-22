@@ -6,7 +6,8 @@
 //! over (`input_audio_buffer.commit`) and asks for an answer
 //! (`response.create`), which comes back as it is made: text, or speech and its
 //! text from a model that answers aloud. With `?intent=transcription` each
-//! sound is written down instead.
+//! sound is written down instead, and by a model that learned it while the
+//! sound still comes.
 //!
 //! | File          | What is in it                                        |
 //! |---------------|------------------------------------------------------|
@@ -15,6 +16,7 @@
 //! | `talk.rs`     | The conversation, or the writing down of sounds.     |
 //! | `answer.rs`   | The events of a response.                            |
 //! | `duplex.rs`   | A model that speaks while it listens.                |
+//! | `live.rs`     | A model that writes down what it hears meanwhile.    |
 //!
 //! Two threads serve a connection. One reads the client's events, so that a
 //! `response.cancel` counts at once, and the other answers them in order.
@@ -25,6 +27,7 @@
 mod answer;
 mod duplex;
 mod events;
+mod live;
 mod settings;
 mod talk;
 
@@ -38,6 +41,7 @@ use super::websocket::{Receiver, Sender};
 use duplex::Duplex;
 pub use duplex::Listening;
 use events::{Mail, Outbox};
+use live::Live;
 use settings::Purpose;
 use talk::Talk;
 
@@ -65,6 +69,8 @@ pub fn serve(server: &Server, request: &Request, reader: BufReader<TcpStream>, s
         }
         if let Some(listening) = &server.listening {
             Duplex::new(server, listening, &mail, &out).run();
+        } else if let Some(ears) = server.live(purpose == Purpose::Dictation) {
+            Live::new(server, ears, &mail, &out).run();
         } else {
             match Talk::new(server, purpose, &mail, &out) {
                 Ok(mut talk) => talk.run(),
@@ -100,7 +106,7 @@ mod tests {
     use super::Listening;
 
     /// The text at `path` in an event.
-    fn text(event: &Json, path: &str) -> String {
+    pub fn text(event: &Json, path: &str) -> String {
         let found = path
             .split('.')
             .try_fold(event, |json, name| match name.parse() {
@@ -115,19 +121,19 @@ mod tests {
     }
 
     /// The types of `events`, each once where several follow each other.
-    fn kinds(events: &[Json]) -> Vec<String> {
+    pub fn kinds(events: &[Json]) -> Vec<String> {
         let mut kinds: Vec<String> = events.iter().map(|event| text(event, "type")).collect();
         kinds.dedup();
         kinds
     }
 
     /// The deltas of the type `kind`, put together.
-    fn deltas(events: &[Json], kind: &str) -> String {
+    pub fn deltas(events: &[Json], kind: &str) -> String {
         let of_kind = events.iter().filter(|event| text(event, "type") == kind);
         of_kind.map(|event| text(event, "delta")).collect()
     }
 
-    fn append(line: &mut Line, samples: &[f32]) {
+    pub fn append(line: &mut Line, samples: &[f32]) {
         for piece in samples.chunks(4_800) {
             let sound = to_base64(&wav::pcm16(piece));
             line.send(

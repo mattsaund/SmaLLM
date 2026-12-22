@@ -57,7 +57,9 @@
 //! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
 //! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
 //! | `vibevoice.rs` | VibeVoice-ASR's two causal ConvNeXt towers.          |
-//! | `voxtralrt.rs` | Voxtral Realtime's encoder, and its transcription.   |
+//! | `voxtralrt.rs` | Voxtral Realtime's encoder, and how it transcribes.  |
+//! | `scribe.rs`    | Writes down a sound while it is heard.               |
+//! | `window.rs`    | Attention to a window that moves with a live sound.  |
 //! | `transcribe.rs` | Nemotron Transcribe's encoders of speech and speakers. |
 //! | `mimoaudio.rs` | MiMo-V2.5's audio tokenizer and its codes' Qwen2.    |
 //! | `synth/`       | Synthesizers: the sound that text-to-speech models make. |
@@ -98,6 +100,7 @@ mod projector;
 mod qwen;
 mod qwen3a;
 mod resize;
+mod scribe;
 mod sensenova;
 mod spark;
 mod step3;
@@ -108,6 +111,7 @@ mod vision;
 mod vit;
 mod voxtralrt;
 mod whisper;
+mod window;
 mod yasa;
 
 use std::sync::Arc;
@@ -117,6 +121,7 @@ use crate::model::{Media, Prompt};
 use crate::tokenizer::Tokenizer;
 
 pub use projector::{Kind, Projector, Settings};
+pub use scribe::{Scribe, Until};
 
 /// A part of what a model reads in the place of an attachment.
 #[derive(Clone, Debug)]
