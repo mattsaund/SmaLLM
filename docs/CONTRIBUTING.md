@@ -298,6 +298,10 @@ SmaLLM/
 │   │       │                to latents
 │   │       ├── kokoro.rs    Kokoro's StyleTTS 2: durations, pitch and energy, and its iSTFTNet
 │   │       ├── chatterbox.rs  Chatterbox's S3Gen: speech tokens to mel frames, and a wave
+│   │       ├── chattervoice.rs  the voice of a recording, for Chatterbox
+│   │       ├── voiceencoder.rs  its LSTM that tells the talker who is speaking
+│   │       ├── s3tokenizer.rs  its tokenizer of speech
+│   │       ├── campplus.rs  its encoder of speakers for the flow, CAM++
 │   │       ├── cfm.rs       its flow: noise to mel frames, by flow matching
 │   │       └── hift.rs      its vocoder, HiFT: mel frames to a wave with a source of sines
 │   ├── gpu/                 GPUs, whatever a model asks of them

@@ -192,6 +192,7 @@ impl Voice {
             Family::Zonos3(zonos3) => zonos3.clone_voice(&self.projector, sound),
             Family::Qwen3Tts(qwen) => qwen.clone_voice(&self.projector, sound),
             Family::VoxCpm2(voxcpm2) => voxcpm2.clone_voice(&self.projector, sound),
+            Family::Chatterbox(chatterbox) => chatterbox.clone_voice(&self.projector, sound),
             _ => Err(self.refuse("the voice of a recording")),
         }
     }

@@ -41,10 +41,16 @@
 //! | `chatterbox.rs` | Chatterbox's S3Gen: speech tokens to mel frames, and a wave.  |
 //! | `cfm.rs`        | Its flow: noise to mel frames, by flow matching.              |
 //! | `hift.rs`       | Its vocoder, HiFT: mel frames to a wave.                      |
+//! | `chattervoice.rs` | The voice of a recording, for Chatterbox.                   |
+//! | `voiceencoder.rs` | Its LSTM that tells the talker who is speaking.             |
+//! | `s3tokenizer.rs` | Its tokenizer of speech: 25 tokens a second.                 |
+//! | `campplus.rs`   | Its encoder of speakers for the flow, CAM++.                  |
 
 mod audiovae;
+mod campplus;
 mod cfm;
 mod chatterbox;
+mod chattervoice;
 mod conv;
 mod dac;
 mod ecapa;
@@ -60,8 +66,10 @@ mod pocket;
 mod predictor;
 mod qwen3tts;
 mod random;
+mod s3tokenizer;
 mod soprano;
 mod stack;
+mod voiceencoder;
 pub mod voxcpm2;
 mod waveconv;
 mod zac;
@@ -69,6 +77,7 @@ mod zacwave;
 pub mod zonos3;
 
 pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
+pub use chattervoice::ChatterVoice;
 pub use dac::{Dac, DacFamily, DacState};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;

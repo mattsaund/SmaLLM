@@ -121,7 +121,7 @@ pub fn help() -> String {
            VoxCPM2           many languages, in a cloned voice or one described in\n\
                              parentheses first: (A calm male narrator) Hello.\n\
            ZONOS3            43 languages, in the voices of its file or a cloned one\n\
-           Chatterbox Turbo  English, in the voice of its file\n\
+           Chatterbox Turbo  English, in the voice of its file or a cloned one\n\
            Fish S2 Pro       many languages, in a voice of its own\n\
            LFM3-Omni         English, in a voice of its own\n\
            Soprano           English, in a voice of its own\n\n\

@@ -7,6 +7,9 @@
 //! the filter at a few offsets only, which are computed once. Other ratios
 //! take the nearest of 4,096 offsets, a 4,096th of a sample from the exact
 //! one at most, so that no rate makes the work grow.
+//!
+//! [`torchaudio`] is the shorter filter that PyTorch's own library uses, for
+//! the encoders whose own code hears sound through it.
 
 use std::f64::consts::PI;
 
@@ -81,6 +84,54 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
+/// `samples` at `from` samples a second, as `to`, as torchaudio's `Resample`
+/// makes them by default: a sinc of six zero crossings a side under a Hann
+/// window, cut at 0.99 of what both rates can hold. It falls slowly there:
+/// more of the highest frequencies goes than with [`resample`], and a little
+/// of what is too high comes back. An encoder whose top bands lie there
+/// tells the two apart.
+pub fn torchaudio(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    const CROSSINGS: f64 = 6.0;
+    const ROLLOFF: f64 = 0.99;
+    if from == to || from == 0 || to == 0 || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let common = gcd(from, to);
+    let (up, down) = ((to / common) as usize, (from / common) as usize);
+    let cutoff = up.min(down) as f64 * ROLLOFF;
+    let width = (CROSSINGS * down as f64 / cutoff).ceil() as usize;
+    let taps = 2 * width + down;
+    // The weights of the old samples around each of the `up` new ones that
+    // `down` old ones make, the first `width` before them.
+    let mut table = vec![0.0f32; up * taps];
+    for (phase, row) in table.chunks_exact_mut(taps).enumerate() {
+        for (tap, weight) in row.iter_mut().enumerate() {
+            let old = (tap as f64 - width as f64) / down as f64;
+            let t = (old - phase as f64 / up as f64) * cutoff;
+            let t = t.clamp(-CROSSINGS, CROSSINGS);
+            let window = (t * PI / CROSSINGS / 2.0).cos().powi(2);
+            let sinc = if t == 0.0 {
+                1.0
+            } else {
+                (t * PI).sin() / (t * PI)
+            };
+            *weight = (sinc * window * cutoff / down as f64) as f32;
+        }
+    }
+    let count = (samples.len() * up).div_ceil(down);
+    (0..count)
+        .map(|index| {
+            let first = index / up * down;
+            let row = &table[index % up * taps..][..taps];
+            // The old samples from `first - width` on, as far as there are.
+            let skip = width.saturating_sub(first);
+            let start = first + skip - width;
+            let near = samples.get(start..).unwrap_or_default();
+            near.iter().zip(&row[skip..]).map(|(s, w)| s * w).sum()
+        })
+        .collect()
+}
+
 /// The greatest common divisor.
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
@@ -145,6 +196,47 @@ mod tests {
             .iter()
             .fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(loudest > 0.45, "{loudest}");
+    }
+
+    #[test]
+    fn torchaudios_filter_keeps_tones_and_lengths() {
+        for (from, to) in [(24_000, 16_000), (16_000, 24_000), (44_100, 16_000)] {
+            let got = torchaudio(&tone(from, 440.0, 0.5), from, to);
+            assert_eq!(
+                got.len(),
+                (from as usize / 2 * to as usize).div_ceil(from as usize)
+            );
+            let e = error(&got, &tone(to, 440.0, 0.5));
+            assert!(e < 2e-3, "{from} to {to}: {e}");
+        }
+        // Every new sample by the definition, from all the old ones.
+        let old: Vec<f32> = (0..50).map(|i| ((i * i) as f32 * 0.7).sin()).collect();
+        for (from, to, down, up) in [(24_000, 16_000, 3.0, 2.0), (16_000, 24_000, 2.0, 3.0)] {
+            let cutoff = f64::min(up, down) * 0.99;
+            for (i, got) in torchaudio(&old, from, to).into_iter().enumerate() {
+                let weigh = |(k, &value): (usize, &f32)| {
+                    let t = (k as f64 / down - i as f64 / up) * cutoff;
+                    let sinc = if t == 0.0 {
+                        1.0
+                    } else {
+                        (PI * t).sin() / (PI * t)
+                    };
+                    let window = if t.abs() < 6.0 {
+                        (PI * t / 12.0).cos().powi(2)
+                    } else {
+                        0.0
+                    };
+                    f64::from(value) * sinc * window * cutoff / down
+                };
+                let want: f64 = old.iter().enumerate().map(weigh).sum();
+                assert!(
+                    (f64::from(got) - want).abs() < 1e-5,
+                    "{i}: {got}, not {want}"
+                );
+            }
+        }
+        assert_eq!(torchaudio(&[0.5], 16_000, 16_000), [0.5]);
+        assert!(torchaudio(&[], 24_000, 16_000).is_empty());
     }
 
     #[test]

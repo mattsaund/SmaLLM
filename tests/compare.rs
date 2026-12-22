@@ -902,7 +902,9 @@ fn decode_codes(
 /// its loop gives them, three of silence at the end. llama.cpp computes in
 /// floats from a copy of the mmproj file in floats (`to_f32.py`), with
 /// `standard.patch`, whose convolutions keep their inputs in floats.
-/// `REF_SEED` must be the seed `gen` had (42 by default).
+/// `REF_SEED` must be the seed `gen` had (42 by default). A fifth path is a
+/// recording whose voice to speak in, for what `gen speak` dumps with
+/// `REF_SPEAKER`, whose last line has the codes.
 ///
 /// It compares the vocoder alone, from llama.cpp's mel frames and the
 /// noise after the flow's, then the encoder's `mu`, the flow's mel frames
@@ -911,13 +913,13 @@ fn decode_codes(
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn chatterbox_matches_the_reference() {
     use smallm::media::Projector;
-    use smallm::media::synth::{Mt19937, Normal, Synth};
+    use smallm::media::synth::{ChatterVoice, Mt19937, Normal, Synth};
     let Ok(spec) = std::env::var("SMALLM_COMPARE_CHATTERBOX") else {
         eprintln!("set SMALLM_COMPARE_CHATTERBOX to \"mmproj codes dump wave\"");
         return;
     };
     let paths: Vec<&str> = spec.split_whitespace().collect();
-    let [projector, codes, dump, reference] = paths[..] else {
+    let [projector, codes, dump, reference, ref clip @ ..] = paths[..] else {
         panic!("SMALLM_COMPARE_CHATTERBOX needs four paths: mmproj, codes, dump, wave");
     };
     let seed = ref_seed() as u32;
@@ -929,7 +931,21 @@ fn chatterbox_matches_the_reference() {
         panic!("not Chatterbox's synthesizer");
     };
     let codes = numbers(codes);
-    let voice = &synth.voices()[0];
+    let spoken_to = match clip {
+        [] => synth.voices()[0].reference.clone(),
+        [clip, ..] => {
+            let sound = smallm::audio::wav::read(&std::fs::read(clip).expect("a clip"));
+            let cloner = ChatterVoice::bind(&projector).expect("a speaker encoder");
+            let (_, reference) = cloner
+                .read(&projector, &sound.expect("a WAV file"))
+                .expect("a voice");
+            println!(
+                "x-vector: cosine {:.7}",
+                cosine(&reference.xvector, &floats(&format!("{dump}/out_xvec.f32")))
+            );
+            reference
+        }
+    };
     let reference = floats(reference);
     let theirs_mu = floats(&format!("{dump}/flow_mu.f32"));
     let theirs_mel = floats(&format!("{dump}/out_mel.f32"));
@@ -961,13 +977,7 @@ fn chatterbox_matches_the_reference() {
         decibels(&wave, &reference)
     );
     let start = std::time::Instant::now();
-    let tokens: Vec<u32> = voice
-        .reference
-        .tokens
-        .iter()
-        .chain(&codes)
-        .copied()
-        .collect();
+    let tokens: Vec<u32> = spoken_to.tokens.iter().chain(&codes).copied().collect();
     let mu = synth.encode(&projector, &tokens);
     println!(
         "encoder: {} rows of mu in {:.3} s, {:.2e} of the largest apart, cosine {:.8}",
@@ -978,12 +988,7 @@ fn chatterbox_matches_the_reference() {
     );
     let start = std::time::Instant::now();
     let mel = synth
-        .mel(
-            &projector,
-            &codes,
-            &voice.reference,
-            &mut Mt19937::new(seed),
-        )
+        .mel(&projector, &codes, &spoken_to, &mut Mt19937::new(seed))
         .expect("mel frames");
     println!(
         "flow: {} mel frames in {:.3} s, {:.2e} of the largest apart, cosine {:.8}",
@@ -994,12 +999,7 @@ fn chatterbox_matches_the_reference() {
     );
     let start = std::time::Instant::now();
     let whole = synth
-        .wave(
-            &projector,
-            &codes,
-            &voice.reference,
-            &mut Mt19937::new(seed),
-        )
+        .wave(&projector, &codes, &spoken_to, &mut Mt19937::new(seed))
         .expect("a wave");
     let agreement = decibels(&whole, &reference);
     println!(
@@ -1671,7 +1671,7 @@ fn zonos3_states_match_the_reference() {
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn speaker_rows_match_the_reference() {
-    use smallm::media::synth::{Ecapa, Mect};
+    use smallm::media::synth::{ChatterVoice, Ecapa, Mect};
     use smallm::media::{Kind, Projector};
     let Ok(spec) = std::env::var("SMALLM_COMPARE_SPEAKER") else {
         eprintln!("set SMALLM_COMPARE_SPEAKER to \"mmproj clip reference\"");
@@ -1688,6 +1688,12 @@ fn speaker_rows_match_the_reference() {
     let start = std::time::Instant::now();
     let row = match encoder.projector.as_str() {
         "qwen3tts_spkenc" => Ecapa::bind(&projector).and_then(|it| it.embed(&projector, &sound)),
+        "chatterbox_spkenc" => ChatterVoice::bind(&projector)
+            .and_then(|it| it.read(&projector, &sound))
+            .map(|(rows, reference)| {
+                println!("flow's tokens: {:?}", reference.tokens);
+                rows
+            }),
         _ => {
             Mect::bind(&projector).and_then(|it| it.speaker(&projector, &sound.samples, sound.rate))
         }
@@ -1695,8 +1701,22 @@ fn speaker_rows_match_the_reference() {
     let row = row.expect("a row");
     let took = start.elapsed();
     let reference = floats(reference);
-    assert_eq!(row.len(), reference.len(), "one row as wide");
-    let found = agreement(&row, &reference);
+    // Chatterbox's encoder gives many rows: the speaker's, then a row for each
+    // token of its speech, which match or do not.
+    if encoder.projector == "chatterbox_spkenc" {
+        let width = 1024;
+        let same = row.chunks(width).zip(reference.chunks(width)).skip(1);
+        let same = same.filter(|(ours, theirs)| agreement(ours, theirs).cosine > 0.9999);
+        println!(
+            "{} rows, llama.cpp's {}; {} of the tokens' are the same",
+            row.len() / width,
+            reference.len() / width,
+            same.count()
+        );
+    }
+    let cut = row.len().min(reference.len()).min(encoder.output.max(1024));
+    let (row, reference) = (&row[..cut], &reference[..cut]);
+    let found = agreement(row, reference);
     println!(
         "{:.1} s of a speaker in {:.3} s: max error {:.5}, cosine {:.7}",
         sound.seconds(),

@@ -30,10 +30,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{Codes, Options, Spoken};
+use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
-use crate::media::synth::{Chatterbox as S3Gen, Mt19937, Reference, SILENCE};
+use crate::media::synth::{ChatterVoice, Chatterbox as S3Gen, Mt19937, Reference, SILENCE};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
 
@@ -116,6 +117,19 @@ impl Chatterbox {
             )));
         };
         (self.rows, self.reference) = (voice.rows.clone(), voice.reference.clone());
+        Ok(())
+    }
+
+    /// Speaks from now on in the voice of `sound`, more than five seconds of
+    /// someone speaking.
+    pub(super) fn clone_voice(&mut self, projector: &Projector, sound: &Sound) -> Result<()> {
+        let (rows, reference) = ChatterVoice::bind(projector)?.read(projector, sound)?;
+        if rows.len() % self.synth.talker_width() != 0 {
+            return Err(Error::format(
+                "the speaker encoder's rows are not as wide as the talker's",
+            ));
+        }
+        (self.rows, self.reference) = (rows, reference);
         Ok(())
     }
 
