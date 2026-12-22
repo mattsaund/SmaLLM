@@ -5,6 +5,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## 0.9.0 - unreleased
 
+- **Prompts of models in 16-bit and 32-bit floats are read twice as fast.**
+  Blocks of their rows stay in the cache while four tokens at once meet them.
+  Qwen2.5 0.5B reads 1,100 to 1,200 tokens per second on 8 cores of the
+  i7-14700K, from about 530, and llama.cpp reads 660 to 730. On one thread it
+  writes 16 to 18 percent faster.
 - **RISC-V vectors.** CPUs with version 1.0 of the vector extension get
   kernels of their own: rows of 25 of the 28 weight formats, attention, the
   gates, softmax, and tiles of all formats for prompts, which meet four tokens

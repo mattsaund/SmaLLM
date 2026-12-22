@@ -42,6 +42,11 @@ board:
   its memory speed.
 - `--cache-type q8` at contexts of several thousand tokens. At 1,500 it costs
   nothing on the A733.
+- Models in 16-bit and 32-bit floats, whose kernels were rewritten for 0.8.3.
+  Prompts read twice as fast on the desktop. For a generated token the NEON
+  kernels take two rows at a time (`lone_rows` in `src/kernels/arm.rs`), a
+  guess between one, whose stream memory serves best, and four, which keep a
+  core busier. `smallm bench` on a file in F16 with 1, 2 and 4 there tells.
 
 ## Measure first
 

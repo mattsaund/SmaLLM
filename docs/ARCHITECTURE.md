@@ -421,6 +421,26 @@ at once, and the format's zero point taken off through the activations'
 sums. Reading four rows at once shares more work, but four streams 1 KB
 apart came from memory 20 to 50 percent slower on a Cortex-A76.
 
+### Rows of floats
+
+Weights that are floats, in 32 bits or 16, are multiplied as they are
+(`mul_f32` and its kin in each backend). Every output is one running sum with
+as many lanes as a register has. It is the same sum whatever else is computed
+beside it, so a token's results do not depend on its batch here either.
+
+A sum alone leaves a core waiting: a multiply-add takes four cycles, and two
+can start in each. So a batch's outputs are made in blocks whose sums fill the
+registers, three rows with four vectors on AVX2 and four with four on NEON.
+Rows of 16-bit floats are widened once for the whole batch. The inputs are
+taken 1,024 at a time, which keeps the vectors in the first cache and a set of
+24 rows in the second. A lone vector meets four rows at a time, or two on ARM,
+and each row is read from its start to its end, since few long streams come
+from memory faster than many short ones.
+
+Qwen2.5 0.5B in 16-bit floats reads its prompt at 1,104 tokens per second this
+way on eight cores of an i7-14700K. One row and one vector at a time gave 532,
+and llama.cpp's 712.
+
 ## Attention and the key/value cache
 
 Each layer stores one key and one value vector for every position it has

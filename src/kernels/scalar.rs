@@ -9,7 +9,7 @@
 
 use std::slice;
 
-use super::{ActRef, DotQuant, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows};
+use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Group, Tile};
@@ -34,12 +34,14 @@ pub static KERNELS: Kernels = Kernels {
     softmax,
     gemm,
     quantize,
-    row_f32,
-    row_f16,
-    row_bf16,
+    mul_f32,
+    mul_f16,
+    mul_bf16,
+    lone_rows: 1,
+    widen_f16,
+    widen_bf16,
     row_quant,
     row_quant4: |_| None,
-    row_float4: |_| None,
     // The portable tile kernel is the definition, not a fast path.
     tile_rows: 0,
     signed_tiles: false,
@@ -74,12 +76,14 @@ pub static EXACT: Kernels = Kernels {
     softmax,
     gemm,
     quantize,
-    row_f32,
-    row_f16,
-    row_bf16,
+    mul_f32,
+    mul_f16,
+    mul_bf16,
+    lone_rows: 1,
+    widen_f16,
+    widen_bf16,
     row_quant: exact::row_quant,
     row_quant4: |_| None,
-    row_float4: |_| None,
     tile_rows: 0,
     signed_tiles: false,
     tile_run: 4,
@@ -1013,6 +1017,9 @@ unsafe fn row_float<const WIDTH: usize>(
     sum
 }
 
+/// The dot product of a row of floats, as it is stored, with a vector.
+pub(super) type DotFloat = unsafe fn(row: *const u8, x: *const f32, n: usize) -> f32;
+
 /// Row of little-endian f32 values.
 pub(super) unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
     // SAFETY: forwarded contract.
@@ -1024,7 +1031,7 @@ pub(super) unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
 }
 
 /// Row of little-endian half floats.
-pub(super) unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
+unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
     // SAFETY: forwarded contract.
     unsafe {
         row_float::<2>(row, x, n, |raw| {
@@ -1034,13 +1041,82 @@ pub(super) unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
 }
 
 /// Row of little-endian brain floats.
-pub(super) unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
+unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     // SAFETY: forwarded contract.
     unsafe {
         row_float::<2>(row, x, n, |raw| {
             bf16_to_f32(u16::from_le_bytes([raw[0], raw[1]]))
         })
     }
+}
+
+/// See [`MulFloats`](super::MulFloats): each output alone, with `dot`.
+#[inline(always)]
+pub(super) unsafe fn mul_each(
+    dot: DotFloat,
+    rows: FloatRows,
+    vectors: Vectors,
+    n: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    for v in 0..vectors.count {
+        for r in 0..rows.count {
+            // SAFETY: the caller guarantees every row and every vector `n`
+            // elements, and an output for each pair.
+            unsafe {
+                let row = rows.data.add(r * rows.stride);
+                *out.add(v * out_stride + r) += dot(row, vectors.data.add(v * vectors.stride), n);
+            }
+        }
+    }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f32(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { mul_each(row_f32, a, x, n, out, out_stride) }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { mul_each(row_f16, a, x, n, out, out_stride) }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_bf16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { mul_each(row_bf16, a, x, n, out, out_stride) }
+}
+
+/// Calls `convert` with the bytes of each of the `n` 16-bit floats of a row,
+/// and writes what it makes of them to `out`.
+#[inline(always)]
+unsafe fn widen(row: *const u8, out: *mut f32, n: usize, convert: impl Fn(u16) -> f32) {
+    // SAFETY: the caller guarantees `n` 16-bit floats behind `row` and room
+    // for `n` floats at `out`.
+    let (row, out) = unsafe {
+        (
+            slice::from_raw_parts(row, n * 2),
+            slice::from_raw_parts_mut(out, n),
+        )
+    };
+    for (value, raw) in out.iter_mut().zip(row.chunks_exact(2)) {
+        *value = convert(u16::from_le_bytes([raw[0], raw[1]]));
+    }
+}
+
+/// See [`Widen`](super::Widen).
+pub(super) unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { widen(row, out, n, f16_to_f32) }
+}
+
+/// See [`Widen`](super::Widen).
+pub(super) unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { widen(row, out, n, bf16_to_f32) }
 }
 
 /// Dot product of a quantized row and quantized activations, for any format.

@@ -18,6 +18,10 @@
 //!   vector of the batch is reduced against the whole tile. With a batch of
 //!   vectors, which is how a prompt is read, unpacking is paid once per row
 //!   instead of once per vector, and several rows cost one multiply.
+//!
+//! Rows of floats are summed a block of [`FLOAT_COLS`] inputs at a time, a
+//! few rows together. A batch meets rows that were widened to 32 bits once
+//! for all of its vectors.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -25,7 +29,7 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use crate::gguf::Mapping;
-use crate::kernels::{self, ActRef, DotFloat4, DotQuant4, Kernels, RowDot};
+use crate::kernels::{self, ActRef, DotQuant4, FloatRows, Kernels, MulFloats, RowDot, Vectors};
 use crate::tensor::quant::{self, Tile};
 use crate::tensor::{Family, TensorType};
 use crate::threads::ThreadPool;
@@ -51,6 +55,33 @@ const INLINE_QUANTIZE: usize = 16 * 1024;
 /// unpacking a row inside each dot product costs less than decoding it up
 /// front.
 pub const TILE_BATCH: usize = 8;
+
+/// The same for rows of 16-bit floats, which a batch meets widened.
+const FLOAT_BATCH: usize = 4;
+
+/// The inputs that rows of floats are summed over at a time. Four vectors of
+/// them and three rows take 28 KB, which the smallest first-level caches
+/// hold.
+const FLOAT_COLS: usize = 1024;
+
+/// The rows of floats that a batch meets before the next ones are read. A
+/// block of each takes 96 KB of the second-level cache. The kernels take 3
+/// or 4 rows at a time, which divide it.
+const FLOAT_ROWS: usize = 24;
+
+/// The same for two or three vectors: as many rows as the kernels take. Rows
+/// that are met so few times come from memory, and this way each is read from
+/// its start to its end.
+const FEW_FLOAT_ROWS: usize = 4;
+
+/// The rows of floats that a call with `vectors` vectors takes at a time.
+fn float_rows(kernels: &Kernels, vectors: usize) -> usize {
+    match vectors {
+        FLOAT_BATCH.. => FLOAT_ROWS,
+        2.. => FEW_FLOAT_ROWS,
+        _ => kernels.lone_rows(),
+    }
+}
 
 /// The most rows any backend puts in a tile. RISC-V's have a row for each byte
 /// of a vector.
@@ -78,6 +109,10 @@ thread_local! {
     /// The weight rows this thread is working on, decoded, a few tiles of
     /// them at a time.
     static TILES: RefCell<[Tile; MAX_TILES]> = RefCell::new(Default::default());
+
+    /// A block of each of the rows of 16-bit floats it is working on, as
+    /// 32-bit ones.
+    static FLOATS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What a multiplication needs besides its operands.
@@ -298,8 +333,6 @@ struct Plan {
     dot: RowDot,
     /// The kernel for four vectors at once, if there is one.
     dot4: Option<DotQuant4>,
-    /// The same for a row of floats.
-    float4: Option<DotFloat4>,
     ty: TensorType,
     family: Family,
     /// True when the rows take the tile route.
@@ -445,6 +478,69 @@ impl Job<'_> {
         });
     }
 
+    /// Multiplies rows `rows` of a plan of floats by every vector it reads:
+    /// a set of rows at a time, and of those a block of inputs at a time.
+    fn run_floats(&self, plan: &Plan, multiply: MulFloats, rows: Range<usize>) {
+        let kernels = self.kernels;
+        let batch = plan.vectors >= FLOAT_BATCH;
+        let set = float_rows(kernels, plan.vectors);
+        let size = plan.row_bytes / self.cols;
+        // The kernels add to what is there.
+        for v in 0..plan.vectors {
+            // SAFETY: the outputs of these rows belong to this thread.
+            let out = unsafe {
+                slice::from_raw_parts_mut(plan.out.add(v * plan.rows + rows.start), rows.len())
+            };
+            out.fill(0.0);
+        }
+        FLOATS.with(|floats| {
+            let floats = &mut *floats.borrow_mut();
+            for first in rows.clone().step_by(set) {
+                let count = set.min(rows.end - first);
+                for from in (0..self.cols).step_by(FLOAT_COLS) {
+                    let n = FLOAT_COLS.min(self.cols - from);
+                    // SAFETY: the rows below `rows.end` lie in the tensor,
+                    // and each has `n` inputs from `from` on.
+                    let data = unsafe { plan.data.add(first * plan.row_bytes + from * size) };
+                    let stored = FloatRows {
+                        data,
+                        stride: plan.row_bytes,
+                        count,
+                    };
+                    let (multiply, a) = match kernels.row_dot(TensorType::F32) {
+                        RowDot::Float(multiply) if batch && plan.ty != TensorType::F32 => {
+                            floats.resize(FLOAT_ROWS * FLOAT_COLS, 0.0);
+                            for (r, out) in floats.chunks_exact_mut(n).take(count).enumerate() {
+                                // SAFETY: as above.
+                                let bytes = unsafe {
+                                    slice::from_raw_parts(data.add(r * plan.row_bytes), n * size)
+                                };
+                                kernels.widen(plan.ty, bytes, out);
+                            }
+                            let widened = FloatRows {
+                                data: floats.as_ptr().cast(),
+                                stride: n * size_of::<f32>(),
+                                count,
+                            };
+                            (multiply, widened)
+                        }
+                        _ => (multiply, stored),
+                    };
+                    // SAFETY: the input holds the plan's vectors, and the
+                    // output has a place for each of them and of the rows.
+                    unsafe {
+                        let vectors = Vectors {
+                            data: self.x.add(plan.first_vector * self.cols + from),
+                            stride: self.cols,
+                            count: plan.vectors,
+                        };
+                        multiply(a, vectors, n, plan.out.add(first), plan.rows);
+                    }
+                }
+            }
+        });
+    }
+
     /// Computes the outputs of rows `range` in the combined numbering.
     fn run(&self, range: Range<usize>) {
         for plan in self.plans.iter().flatten() {
@@ -457,6 +553,13 @@ impl Job<'_> {
                 self.run_tiled(plan, start - plan.first..end - plan.first);
                 continue;
             }
+            let dot = match plan.dot {
+                RowDot::Quant(dot) => dot,
+                RowDot::Float(multiply) => {
+                    self.run_floats(plan, multiply, start - plan.first..end - plan.first);
+                    continue;
+                }
+            };
             for global in start..end {
                 let row = global - plan.first;
                 // SAFETY: `row < plan.rows`, so the row pointer stays inside
@@ -481,43 +584,23 @@ impl Job<'_> {
                             first += 4;
                         }
                     }
-                    // Rows of floats need no quantized vectors.
-                    if let Some(dot4) = plan.float4 {
-                        while first + 4 <= plan.vectors {
-                            let index = plan.first_vector + first;
-                            let x = |k: usize| self.x.add((index + k) * self.cols);
-                            let values = dot4(weights, &[x(0), x(1), x(2), x(3)], self.cols);
-                            for (k, value) in values.into_iter().enumerate() {
-                                *plan.out.add((first + k) * plan.rows + row) = value;
-                            }
-                            first += 4;
-                        }
-                    }
                     let inputs = plan.first_vector + first..plan.first_vector + plan.vectors;
                     for (slot, index) in (first..).zip(inputs) {
-                        let value = match plan.dot {
-                            RowDot::Float(dot) => {
-                                dot(weights, self.x.add(index * self.cols), self.cols)
+                        let act = if self.exact {
+                            // The exact kernels read the float input through
+                            // the one pointer they use.
+                            let input = self.x.add(index * self.cols);
+                            ActRef {
+                                q: [].as_ptr(),
+                                scale: input,
+                                sums: [].as_ptr(),
+                                wsum: input,
                             }
-                            RowDot::Quant(dot) => {
-                                let act = if self.exact {
-                                    // The exact kernels read the float input
-                                    // through the one pointer they use.
-                                    let input = self.x.add(index * self.cols);
-                                    ActRef {
-                                        q: [].as_ptr(),
-                                        scale: input,
-                                        sums: [].as_ptr(),
-                                        wsum: input,
-                                    }
-                                } else {
-                                    let group = plan.family.group();
-                                    self.acts(plan.family).act(index, self.cols, group)
-                                };
-                                dot(weights, self.cols, act)
-                            }
+                        } else {
+                            let group = plan.family.group();
+                            self.acts(plan.family).act(index, self.cols, group)
                         };
-                        *plan.out.add(slot * plan.rows + row) = value;
+                        *plan.out.add(slot * plan.rows + row) = dot(weights, self.cols, act);
                     }
                 }
             }
@@ -603,7 +686,6 @@ impl Engine<'_> {
             *plan = Some(Plan {
                 dot: self.kernels.row_dot(matrix.ty),
                 dot4: self.kernels.row_dot4(matrix.ty).filter(|_| !exact),
-                float4: self.kernels.row_float4(matrix.ty).filter(|_| !exact),
                 ty: matrix.ty,
                 family: matrix.ty.family(),
                 tiled: tiles(target),
@@ -628,9 +710,13 @@ impl Engine<'_> {
         };
         let work_per_row = total_work / total_rows.max(1);
         let mut grain = rows_per_chunk(total_rows, work_per_row, self.pool.threads());
+        let floats = |target: &Target<'_>| target.linear.matrix.ty.family() == Family::Float;
         if tiled {
             // Whole tiles per chunk, so no thread pads a tile with empty rows.
             grain = grain.next_multiple_of(height);
+        } else if targets.iter().any(floats) {
+            // Whole sets of rows, for the same reason.
+            grain = grain.next_multiple_of(float_rows(self.kernels, count));
         }
         self.pool.ranges(total_rows, grain, &|range| job.run(range));
 
@@ -688,6 +774,75 @@ fn rows_per_chunk(rows: usize, work_per_row: usize, threads: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Matrix;
+    use crate::tensor::f16::f32_to_f16;
+    use crate::testing::Rng;
+
+    /// A matrix of floats gives each vector of a batch the bits it gives
+    /// the vector alone, and those are the products, whatever the backend.
+    #[test]
+    fn floats_give_a_vector_in_a_batch_what_they_give_it_alone() {
+        let mut rng = Rng(83);
+        let pool = ThreadPool::new(3);
+        let adapters = Adapters::default();
+        // More rows than a set, and more inputs than a block.
+        for (rows, cols) in [(5, 24), (70, 1024), (37, 2500)] {
+            let weights = rng.floats(rows * cols, -1.0, 1.0);
+            let x = rng.floats(11 * cols, -1.0, 1.0);
+            for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+                let bytes: Vec<u8> = match ty {
+                    TensorType::F32 => weights.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    TensorType::F16 => weights
+                        .iter()
+                        .flat_map(|&w| f32_to_f16(w).to_le_bytes())
+                        .collect(),
+                    _ => weights
+                        .iter()
+                        .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
+                        .collect(),
+                };
+                let mut stored = vec![0.0; rows * cols];
+                quant::dequantize_row(ty, &bytes, &mut stored);
+                let linear = Linear {
+                    matrix: Matrix {
+                        ty,
+                        rows,
+                        cols,
+                        offset: 0,
+                        row_bytes: ty.row_bytes(cols).unwrap(),
+                    },
+                    first_row: 0,
+                    rows,
+                    bias: None,
+                };
+                let map = Mapping::from_vec(bytes);
+                for kernels in kernels::available() {
+                    let engine = Engine {
+                        kernels,
+                        pool: &pool,
+                        map: &map,
+                        adapters: &adapters,
+                    };
+                    let mut acts = ActScratch::default();
+                    let mut together = vec![0.0; 11 * rows];
+                    let targets = &mut [Target::new(&linear, &mut together)];
+                    engine.multiply(&mut acts, &x, cols, targets);
+                    for (x, together) in x.chunks(cols).zip(together.chunks(rows)) {
+                        let mut alone = vec![0.0; rows];
+                        let targets = &mut [Target::new(&linear, &mut alone)];
+                        engine.multiply(&mut acts, x, cols, targets);
+                        let what = format!("{} {ty:?} {rows} x {cols}", kernels.name);
+                        assert_eq!(alone, together, "{what}");
+                        for (&got, row) in alone.iter().zip(stored.chunks(cols)) {
+                            let products = row.iter().zip(x);
+                            let sum: f64 = products.map(|(&w, &x)| w as f64 * x as f64).sum();
+                            assert!((got as f64 - sum).abs() < 1e-3, "{what}: {got} for {sum}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn small_jobs_stay_on_one_thread() {

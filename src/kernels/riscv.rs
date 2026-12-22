@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::scalar;
-use super::{ActRef, DotQuant, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows};
+use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors, Widen};
 use crate::tensor::TensorType;
 use crate::tensor::quant::{self, Group, Tile};
 
@@ -321,12 +321,14 @@ fn table(unit: Unit) -> Kernels {
         softmax,
         gemm,
         quantize,
-        row_f32,
-        row_f16,
-        row_bf16,
+        mul_f32,
+        mul_f16,
+        mul_bf16,
+        lone_rows: 1,
+        widen_f16,
+        widen_bf16,
         row_quant,
         row_quant4: |_| None,
-        row_float4: |_| None,
         // A row for each byte of a register, 64 at the most.
         tile_rows: (unit.bits / 8).min(64),
         signed_tiles: true,
@@ -1078,14 +1080,111 @@ unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
     }
 }
 
-/// Row of little-endian half floats.
+/// The most elements of a row of 16-bit floats that are widened at once,
+/// where the row cannot be read as it is.
+const WIDE: usize = 1024;
+
+/// The dot product of a row of 16-bit floats with a vector, by way of 32-bit
+/// ones: [`WIDE`] of them at a time.
+unsafe fn dot_widened(widen: Widen, row: *const u8, x: *const f32, n: usize) -> f32 {
+    let mut wide = [0.0f32; WIDE];
+    let mut sum = 0.0;
+    for from in (0..n).step_by(WIDE) {
+        let count = WIDE.min(n - from);
+        // SAFETY: the caller guarantees `n` elements behind both pointers,
+        // and `wide` has room for `count`.
+        unsafe {
+            widen(row.add(from * 2), wide.as_mut_ptr(), count);
+            sum += dot(wide.as_ptr(), x.add(from), count);
+        }
+    }
+    sum
+}
+
+/// Row of little-endian half floats. A CPU without them in its vectors turns
+/// them into 32-bit ones first.
 unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
     // SAFETY: forwarded contract.
     unsafe {
         match has_half() && row as usize % 2 == 0 {
             true => dot_half(x, row.cast(), n),
-            false => scalar::row_f16(row, x, n),
+            false => dot_widened(scalar::widen_f16, row, x, n),
         }
+    }
+}
+
+/// See [`MulFloats`](super::MulFloats). Each output is made alone.
+unsafe fn mul_f32(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::mul_each(row_f32, a, x, n, out, out_stride) }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::mul_each(row_f16, a, x, n, out, out_stride) }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_bf16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::mul_each(row_bf16, a, x, n, out, out_stride) }
+}
+
+/// See [`Widen`](super::Widen): half floats.
+unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
+    if !has_half() || row as usize % 2 != 0 || n == 0 {
+        // SAFETY: forwarded contract.
+        return unsafe { scalar::widen_f16(row, out, n) };
+    }
+    // SAFETY: the caller guarantees `n` halves behind `row` and room for `n`
+    // floats at `out`.
+    unsafe {
+        rvv!([
+            "2:",
+            "vsetvli {t}, {n}, e16, m4, ta, ma",
+            "vle16.v v4, ({row})",
+            "vfwcvt.f.f.v v8, v4",
+            "vsetvli zero, zero, e32, m8, ta, ma",
+            "vse32.v v8, ({out})",
+            "slli {s}, {t}, 1",
+            "add {row}, {row}, {s}",
+            "add {out}, {out}, {s}",
+            "add {out}, {out}, {s}",
+            "sub {n}, {n}, {t}",
+            "bnez {n}, 2b",
+        ],
+            row = inout(reg) row => _, out = inout(reg) out => _, n = inout(reg) n => _,
+            t = out(reg) _, s = out(reg) _,
+        );
+    }
+}
+
+/// See [`Widen`](super::Widen): brain floats.
+unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
+    if row as usize % 2 != 0 || n == 0 {
+        // SAFETY: forwarded contract.
+        return unsafe { scalar::widen_bf16(row, out, n) };
+    }
+    // SAFETY: as in `widen_f16`.
+    unsafe {
+        rvv!([
+            "2:",
+            "vsetvli {t}, {n}, e32, m8, ta, ma",
+            "vle16.v v4, ({row})",
+            "vzext.vf2 v8, v4",
+            "vsll.vi v8, v8, 16",
+            "vse32.v v8, ({out})",
+            "slli {s}, {t}, 1",
+            "add {row}, {row}, {s}",
+            "add {out}, {out}, {s}",
+            "add {out}, {out}, {s}",
+            "sub {n}, {n}, {t}",
+            "bnez {n}, 2b",
+        ],
+            row = inout(reg) row => _, out = inout(reg) out => _, n = inout(reg) n => _,
+            t = out(reg) _, s = out(reg) _,
+        );
     }
 }
 
@@ -1093,7 +1192,7 @@ unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
 unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     if row as usize % 2 != 0 {
         // SAFETY: forwarded contract.
-        return unsafe { scalar::row_bf16(row, x, n) };
+        return unsafe { dot_widened(scalar::widen_bf16, row, x, n) };
     }
     let out: f32;
     // SAFETY: the caller guarantees `n` elements behind both pointers.
