@@ -38,11 +38,11 @@ compiler to link with, and nothing else.
 | Processor | Kernels |
 |---|---|
 | x86-64 with AVX2 (Intel since 2013, AMD since 2015) | AVX2, with VNNI where there is some |
-| x86-64 before that | Portable. The program runs on a Core 2 of 2006. |
+| x86-64 before that | Portable. Tested emulated, as a Core 2 of 2006. |
 | ARM64 | NEON, with the dot product where there is one |
 | 64-bit RISC-V with vectors of version 1.0 | RISC-V vectors, in registers of any size. Tested emulated, at 128, 256, 512 and 1024 bits. No board has run them yet. |
 | 64-bit RISC-V without them, or with an older version | Portable |
-| 32-bit ARM, 32-bit x86, LoongArch, POWER | Portable |
+| 32-bit ARM, 32-bit x86, LoongArch, POWER | Portable. Tested emulated, but for x86. |
 
 `smallm bench` names the kernels it runs with.
 
