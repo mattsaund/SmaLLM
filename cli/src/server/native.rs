@@ -25,7 +25,7 @@ use smallm::request::{Job, Kind, inputs};
 use super::api::{Asked, Server, parse_body, run, send_error, send_json, together};
 use super::http::{self, Client, Request};
 use super::pool::{Pool, Taken};
-use super::response::{Scored, error_json, probabilities, timings};
+use super::response::{Scored, error_json, object, probabilities, timings};
 use super::speech::Speaking;
 
 /// A number that counts something.
@@ -321,16 +321,6 @@ impl Server {
         }
         object(props)
     }
-}
-
-/// An object whose members are only known as it is made.
-fn object(members: Vec<(&str, Json)>) -> Json {
-    let members = members.into_iter();
-    Json::Object(
-        members
-            .map(|(name, value)| (name.to_string(), value))
-            .collect(),
-    )
 }
 
 /// The settings of the choice of tokens, by llama.cpp's names.

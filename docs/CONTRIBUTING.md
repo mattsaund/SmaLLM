@@ -389,6 +389,7 @@ SmaLLM/
 │       │                    file for both
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
+│       │   ├── websocket.rs WebSockets, for the realtime API
 │       │   ├── hub.rs       the models, loaded when a request wants them
 │       │   ├── api.rs       the endpoints of a model
 │       │   ├── response.rs  the responses in OpenAI's form
@@ -397,6 +398,13 @@ SmaLLM/
 │       │   ├── ollama.rs    Ollama's API
 │       │   ├── speech.rs    says texts: /v1/audio/speech and /tts
 │       │   ├── audio.rs     writes down sounds, and hears those of chats
+│       │   ├── realtime/    conversations over a WebSocket, /v1/realtime
+│       │   │   ├── mod.rs       a connection and its two threads
+│       │   │   ├── events.rs    the events both ways, and those that wait
+│       │   │   ├── settings.rs  what session.update changes
+│       │   │   ├── talk.rs      the conversation, or the writing down of sounds
+│       │   │   ├── answer.rs    the events of a response
+│       │   │   └── duplex.rs    models that speak while they listen
 │       │   ├── form.rs      reads forms, which files come in
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   ├── slots.rs     shows, saves and loads the contexts

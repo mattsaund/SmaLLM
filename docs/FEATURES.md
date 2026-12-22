@@ -296,7 +296,40 @@ mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf --audio talk.wav` writes down what
 the sound says, and with a prompt answers about it. WAV files of any rate
 are read, and raw samples at 24 kHz: 16-bit ones from a `.pcm` file and
 floats from a `.f32` one. `smallm serve` with `--mmproj` hears at
-`/v1/audio/transcriptions` and in the `input_audio` parts of chats.
+`/v1/audio/transcriptions` and in the `input_audio` parts of chats. A model
+that learned to write sounds down is asked for it in the words it learned:
+LFM2.5-Audio, LFM3-Omni, Qwen3-ASR and VibeVoice-ASR. A request may name the
+`language` and give a `prompt` with names that come up, and with `stream` the
+text comes as it is written.
+
+**Conversations in real time.** `smallm serve` holds them over a WebSocket at
+`/v1/realtime`, with the events of OpenAI's Realtime API. The client sends its
+sound as it is recorded, as 16-bit samples, says that a turn is over with
+`input_audio_buffer.commit`, and asks for an answer with `response.create`:
+
+```json
+{"type": "session.update", "session": {"output_modalities": ["audio"],
+  "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}}}
+{"type": "input_audio_buffer.append", "audio": "...base64..."}
+{"type": "input_audio_buffer.commit"}
+{"type": "response.create"}
+```
+
+LFM3-Omni answers aloud, with the text of what it says. On 8 cores of an
+i7-14700K the first sound comes 0.3 seconds after a question of 3 seconds. Any
+other chat model holds a conversation in text, about sounds too if it hears.
+Tools, limits and instructions work as in chats, `response.cancel` stops an
+answer at once, and a client that says nothing takes no context from others. A
+conversation may go on for days: the oldest messages are forgotten once the
+context is full.
+With `?intent=transcription` every sound is written down instead. Hibiki and
+Moshi speak while they listen: the first sound opens a response, and every 80
+ms heard brings 80 ms of speech until `response.cancel`.
+
+Sound comes in at 16 kHz unless the client says otherwise. The server does not
+find out by itself when someone stops speaking (`turn_detection`), so the client
+has to. A page of another site may only connect to a server with an API key,
+which a browser sends as the protocol `openai-insecure-api-key.` and the key.
 
 **Seeing.** A model that sees does it through its encoder of images, an
 `mmproj` file too, which `smallm pull` fetches with the model and which is

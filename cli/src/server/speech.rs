@@ -100,6 +100,15 @@ impl Speaking {
         }
     }
 
+    /// The voice of a model that takes part in a conversation in speech, if it
+    /// does.
+    pub fn partner(&self) -> Option<&Voice> {
+        match &self.talker {
+            Talker::Voice(voice) if voice.replies() => Some(voice),
+            _ => None,
+        }
+    }
+
     /// The samples a second of what it says, and the channels.
     fn sound(&self) -> (u32, u16) {
         match &self.talker {

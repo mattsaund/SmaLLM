@@ -1,19 +1,20 @@
 //! The models of a server, which are loaded when a request wants them.
 //!
-//! | Method | Path          | Purpose                            |
-//! |--------|---------------|------------------------------------|
-//! | GET    | `/health`     | Liveness check.                    |
-//! | GET    | `/v1/models`  | Names the models.                  |
-//! | GET    | `/metrics`    | What the loaded ones did.          |
-//! | GET    | `/api/tags`   | Names them for Ollama's clients, as do `/api/ps`, `/api/version` and `/`. |
-//! | any    | anything else | For a model, see `api.rs`.         |
+//! | Method | Path           | Purpose                            |
+//! |--------|----------------|------------------------------------|
+//! | GET    | `/health`      | Liveness check.                    |
+//! | GET    | `/v1/models`   | Names the models.                  |
+//! | GET    | `/metrics`     | What the loaded ones did.          |
+//! | GET    | `/v1/realtime` | A conversation over a WebSocket, see `realtime/`. |
+//! | GET    | `/api/tags`    | Names them for Ollama's clients, as do `/api/ps`, `/api/version` and `/`. |
+//! | any    | anything else  | For a model, see `api.rs`.         |
 //!
 //! With one model, every request is for it, whatever name it gives. With
 //! several, a request's `model` says which. Weights are read in place, so
 //! loading takes milliseconds, and a loaded model costs what its contexts
 //! hold. The one that rested longest makes room for another.
 
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,8 @@ use super::api::{Server, send_error, send_json};
 use super::form;
 use super::http::{self, Client, Request};
 use super::ollama;
+use super::realtime;
+use super::websocket;
 use crate::models;
 
 /// Connections served at once. More than this are turned away, which keeps
@@ -34,6 +37,15 @@ const MAX_CONNECTIONS: usize = 32;
 
 /// How long a client may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a client of a WebSocket may take to read what it is sent.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The protocol of the realtime API, and what an API key follows in the name of
+/// another. OpenAI's client for browsers names them, since a page cannot send
+/// headers with a WebSocket.
+const REALTIME: &str = "realtime";
+const KEY_PROTOCOL: &str = "openai-insecure-api-key.";
 
 /// Loads the model with a name.
 type Open = Box<dyn Fn(&str) -> Result<Server, String> + Send + Sync>;
@@ -161,6 +173,9 @@ impl Hub {
         };
         let mut reader = BufReader::new(stream);
         let outcome = match Request::read(&mut reader) {
+            Ok(Some(request)) if websocket::is_wanted(&request) => {
+                self.upgrade(&request, reader, writer)
+            }
             Ok(Some(request)) => self.route(&request, &mut writer),
             Ok(None) => Ok(()),
             Err(rejection) => send_error(&mut writer, rejection.status, rejection.message),
@@ -169,16 +184,54 @@ impl Hub {
         let _ = outcome;
     }
 
+    /// Makes a WebSocket of a connection whose `request` asks for it, and
+    /// serves that. The realtime API is the only one with a use for them.
+    fn upgrade(
+        &self,
+        request: &Request,
+        reader: BufReader<TcpStream>,
+        mut stream: TcpStream,
+    ) -> std::io::Result<()> {
+        let out = &mut stream;
+        let mut protocols = request.list("sec-websocket-protocol");
+        let key = protocols.find_map(|name| name.strip_prefix(KEY_PROTOCOL));
+        if !self.admits(key.or_else(|| sent_key(request))) {
+            return send_error(out, 401, "missing or wrong API key");
+        }
+        // Browsers let any page connect. One that has the key may.
+        let local = out
+            .local_addr()
+            .is_ok_and(|address| address.ip().is_loopback());
+        if self.api_key.is_none() && websocket::is_from_elsewhere(request, local) {
+            let message = "pages of other sites may not connect to a server without an API key";
+            return send_error(out, 403, message);
+        }
+        if !matches!(&request.path[..], "/v1/realtime" | "/realtime") {
+            return send_error(out, 404, "WebSockets are for /v1/realtime");
+        }
+        let server = match self.model(request.query_value("model")) {
+            Ok(server) => server,
+            Err(message) => return send_error(out, 404, &message),
+        };
+        let head = match websocket::accept(request, REALTIME) {
+            Ok(head) => head,
+            Err(rejection) => return send_error(out, rejection.status, rejection.message),
+        };
+        out.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        out.write_all(head.as_bytes())?;
+        realtime::serve(&server, request, reader, stream);
+        Ok(())
+    }
+
+    /// Whether a client with `key` may use the server.
+    fn admits(&self, key: Option<&str>) -> bool {
+        self.api_key.is_none() || key == self.api_key.as_deref()
+    }
+
     /// Answers a request, or hands it to the model it is for.
     fn route(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
-        if let Some(key) = &self.api_key {
-            let sent = request
-                .header("authorization")
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .or_else(|| request.header("x-api-key"));
-            if sent != Some(key.as_str()) {
-                return send_error(out, 401, "missing or wrong API key");
-            }
+        if !self.admits(sent_key(request)) {
+            return send_error(out, 401, "missing or wrong API key");
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health" | "/v1/health") => {
@@ -199,6 +252,9 @@ impl Hub {
             }
             ("GET", "/api/tags") => send_json(out, 200, &self.tags(false)),
             ("GET", "/api/ps") => send_json(out, 200, &self.tags(true)),
+            ("GET", "/v1/realtime" | "/realtime") => {
+                send_error(out, 426, "this path is for WebSockets")
+            }
             (
                 _,
                 "/health" | "/v1/health" | "/v1/models" | "/models" | "/metrics" | "/"
@@ -291,6 +347,13 @@ impl Hub {
     }
 }
 
+/// The API key that came with a request.
+fn sent_key(request: &Request) -> Option<&str> {
+    let bearer = request.header("authorization");
+    let bearer = bearer.and_then(|value| value.strip_prefix("Bearer "));
+    bearer.or_else(|| request.header("x-api-key"))
+}
+
 /// Which of the models named `ids` a request wants.
 fn choose(ids: &[&str], wanted: Option<&str>) -> Option<usize> {
     if ids.len() == 1 {
@@ -310,6 +373,7 @@ fn choose(ids: &[&str], wanted: Option<&str>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::Line;
     use super::*;
 
     #[test]
@@ -349,6 +413,63 @@ mod tests {
     }
 
     #[test]
+    fn a_websocket_is_for_those_who_may_and_for_the_realtime_api() {
+        let hub = |key: Option<&str>| {
+            let open = Box::new(|_: &str| Err("no model is here".to_string()));
+            let models = vec![("a".to_string(), "a".to_string())];
+            let hub = Arc::new(Hub::new(models, open, 1, key.map(str::to_string)));
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || hub.run(listener));
+            port
+        };
+        let (free, kept) = (hub(None), hub(Some("secret")));
+        let own = format!("Origin: http://localhost:{free}");
+        // The last step that a connection comes to is the model.
+        for (port, path, headers, status) in [
+            (free, "/v1/realtime", vec![], 404),
+            (free, "/v1/chat/completions", vec![], 404),
+            (free, "/v1/realtime", vec![&own[..]], 404),
+            (
+                free,
+                "/v1/realtime",
+                vec!["Origin: https://example.com"],
+                403,
+            ),
+            (kept, "/v1/realtime", vec![], 401),
+            (
+                kept,
+                "/v1/realtime",
+                vec!["Authorization: Bearer wrong"],
+                401,
+            ),
+            (
+                kept,
+                "/v1/realtime",
+                vec!["Authorization: Bearer secret"],
+                404,
+            ),
+            (
+                kept,
+                "/v1/realtime",
+                vec![
+                    "Origin: https://example.com",
+                    "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.secret",
+                ],
+                404,
+            ),
+        ] {
+            let line = Line::open(port, path, &headers);
+            let expected = format!("HTTP/1.1 {status} ");
+            assert!(
+                line.status.starts_with(&expected),
+                "{path} {headers:?} {}",
+                line.status
+            );
+        }
+    }
+
+    #[test]
     fn a_model_that_cannot_be_loaded_says_why() {
         let names = ["a", "b"].map(|name| (format!("/models/{name}.gguf"), name.to_string()));
         let open = Box::new(|name: &str| Err(format!("{name} is broken")));
@@ -369,5 +490,6 @@ mod tests {
         let (_, body) = chat("c");
         assert!(body.contains("It has: a, b"), "{body}");
         assert_eq!(ask(&hub, "POST", "/health", "").0, 405);
+        assert_eq!(ask(&hub, "GET", "/v1/realtime", "").0, 426);
     }
 }

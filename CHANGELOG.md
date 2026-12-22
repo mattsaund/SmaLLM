@@ -56,6 +56,18 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   has it write an answer and say it, by turns of about a second. The question may
   be a recording (`--audio`), and `--session` keeps the conversation going. On 8
   cores of an i7-14700K a second of the answer takes about 0.55 seconds.
+- **Conversations in real time**, at `/v1/realtime` of `smallm serve`, with the
+  events of OpenAI's Realtime API over a WebSocket. LFM3-Omni hears a question
+  and answers aloud, with the first sound after 0.3 seconds on 8 cores of an
+  i7-14700K. Other models talk in text. Hibiki interprets while someone still
+  speaks. With `?intent=transcription` every sound is written down.
+- **Models that learned to transcribe do it better**, since they are asked in the
+  words they learned. LFM2.5-Audio used to chat about a recording and writes it
+  down now. Qwen3-ASR's transcripts have no `language English<asr_text>` before
+  them, and it takes the `language` of a request. The most likely words are
+  written, unless a request or `--temp` sets a temperature.
+- `/v1/audio/transcriptions` streams the text as it is written, with `stream`,
+  and says how many tokens it took.
 - **LFM3-Omni speaks 18 languages**, in a female or a male voice, with
   `--lang` and `--voice`.
 - **Qwen3-TTS clones a voice better when it knows the words** of the recording:

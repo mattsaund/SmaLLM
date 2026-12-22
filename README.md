@@ -85,7 +85,7 @@ name is enough when it singles one out.
 | Command | Does |
 |---|---|
 | `run <model> [prompt]` | Answers a prompt, or opens a chat when none is given |
-| `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), llama.cpp's own (`/completion`, `/infill` for code, `/tts`, `/props` and others), and `/v1/rerank`. Several models, or all that are downloaded, load when a request wants them |
+| `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/realtime`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), llama.cpp's own (`/completion`, `/infill` for code, `/tts`, `/props` and others), and `/v1/rerank`. Several models, or all that are downloaded, load when a request wants them |
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
 | `speak <model> [text]` | Says a text with a speech model, such as Kokoro or Qwen3-TTS, into a WAV file. `--voice` picks a voice, or clones one from a recording |

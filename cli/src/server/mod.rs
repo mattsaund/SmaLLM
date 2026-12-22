@@ -14,6 +14,8 @@
 //! | `response.rs` | Builds the responses to one.                      |
 //! | `pool.rs`     | The contexts, and which request gets which.       |
 //! | `slots.rs`    | Shows, saves and loads the contexts.              |
+//! | `realtime/`   | Conversations over a WebSocket: `/v1/realtime`.   |
+//! | `websocket.rs` | WebSockets, which those come over.               |
 
 mod anthropic;
 pub mod api;
@@ -24,8 +26,10 @@ pub mod hub;
 mod native;
 mod ollama;
 pub mod pool;
+pub mod realtime;
 mod response;
 mod slots;
 pub mod speech;
 #[cfg(test)]
 mod testing;
+mod websocket;

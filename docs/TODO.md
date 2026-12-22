@@ -138,7 +138,10 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] The last six kinds of speech files (0.8.3): the encoders of speakers of Fish S2 Pro and Chatterbox, Drama 3,
       tiny-voca, YuE2 and MiniMax Music 3.
 - [x] A command that runs Hibiki on a recording: `smallm speak hibiki-1b --audio talk.wav`.
-- [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out.
+- [x] The realtime API over a WebSocket (`/v1/realtime`), as llama.cpp's server has it: conversations in text and
+      speech, tools, transcription, and Hibiki and Moshi, which speak while they listen.
+- [ ] Turn detection in realtime sessions (`server_vad`): the server notices that someone stopped speaking, and answers.
+      llama.cpp's server does not, but many clients of OpenAI's count on it.
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
       `--voice-text`.
 - [x] The same for Qwen3-TTS, with the `mmproj` files that have the encoder of its codes.
@@ -539,7 +542,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
 - [ ] The OpenAI Responses API.
 - [x] Text to speech (`/v1/audio/speech`), as WAV or 16-bit samples.
-- [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, with the models above.
+- [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, whole or as it is written, with the models above.
+      Those that learned to transcribe are asked in the words they learned.
+- [x] The Realtime API, over a WebSocket. Its other way to connect, WebRTC, needs encryption and Opus.
 - [x] Several models, loaded and unloaded on demand: `smallm serve a.gguf b.gguf`, or `smallm serve` for every one that
       is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for

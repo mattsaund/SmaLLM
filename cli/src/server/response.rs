@@ -341,6 +341,16 @@ pub fn finish_reason(finish: Finish) -> &'static str {
     }
 }
 
+/// An object whose members are only known as it is made.
+pub fn object<'n>(members: impl IntoIterator<Item = (&'n str, Json)>) -> Json {
+    let members = members.into_iter();
+    Json::Object(
+        members
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+    )
+}
+
 pub fn error_json(message: &str) -> Json {
     let kind = Json::string("invalid_request_error");
     Json::object([(

@@ -87,6 +87,10 @@ pub struct Exchange {
     /// there were.
     token: u32,
     text: Vec<u32>,
+    /// The bytes of a character that is not whole yet, and whether there was
+    /// any text before.
+    bytes: Vec<u8>,
+    begun: bool,
     frames: usize,
     /// The sum of the rows of what was said last.
     said: Vec<f32>,
@@ -104,6 +108,9 @@ pub struct Said<'a> {
     pub frames: usize,
     /// The text token the model wrote, most often padding.
     pub token: u32,
+    /// The text that it brings, in whole characters. A frame has none most
+    /// often.
+    pub text: &'a str,
     /// What it says, at [`Listener::RATE`]. It comes two frames after its
     /// text, so the first two have none.
     pub samples: &'a [f32],
@@ -114,6 +121,25 @@ pub struct Said<'a> {
 pub struct Answer {
     pub spoken: Spoken,
     pub text: Vec<u32>,
+}
+
+impl Exchange {
+    /// The text that `token` completes. The bytes of a character may come in
+    /// several tokens, and the first word comes with a space before it.
+    fn text_of(&mut self, model: &Model, token: u32) -> String {
+        model
+            .tokenizer()
+            .append_piece(token, false, &mut self.bytes);
+        let whole = match std::str::from_utf8(&self.bytes) {
+            Ok(_) => self.bytes.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        let bytes: Vec<u8> = self.bytes.drain(..whole).collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let text = if self.begun { &text } else { text.trim_start() };
+        self.begun |= !text.is_empty();
+        text.to_string()
+    }
 }
 
 impl Listener {
@@ -203,6 +229,8 @@ impl Listener {
             heard: VecDeque::new(),
             token: self.start,
             text: Vec::new(),
+            bytes: Vec::new(),
+            begun: false,
             frames: 0,
             said: vec![0.0; self.model.config().n_embd],
             waiting: VecDeque::new(),
@@ -366,9 +394,11 @@ impl Listener {
             exchange.wave_time += begun.elapsed();
         }
         exchange.frames += 1;
+        let text = exchange.text_of(&self.model, token);
         Ok(each(Said {
             frames: exchange.frames,
             token,
+            text: &text,
             samples: &samples,
         }))
     }

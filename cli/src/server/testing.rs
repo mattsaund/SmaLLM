@@ -2,13 +2,17 @@
 //! real models from the folder in `SMALLM_TEST_MODELS`. Tests of those are
 //! skipped without them, as the golden tests are.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use smallm::json::Json;
 use smallm::{Model, Session, SessionConfig};
 
 use super::api::Server;
 use super::http::Request;
+use super::hub::Hub;
 use super::pool::Pool;
 
 /// A request that sends `body` of the type `kind` to `path`.
@@ -62,4 +66,109 @@ pub fn ask(server: &Server, path: &str, kind: &str, body: &[u8]) -> (u16, String
         kind.unwrap_or_default(),
         out[split + 4..].to_vec(),
     )
+}
+
+/// Serves `server` on a port of this machine, for as long as the tests run.
+/// Returns the port.
+pub fn listen(server: Server, api_key: Option<&str>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = Mutex::new(Some(server));
+    let open = move |_: &str| {
+        let server = server.lock().unwrap().take();
+        server.ok_or("it was opened before".to_string())
+    };
+    let models = vec![("model".to_string(), "model".to_string())];
+    let hub = Hub::new(models, Box::new(open), 1, api_key.map(str::to_string));
+    std::thread::spawn(move || Arc::new(hub).run(listener));
+    port
+}
+
+/// The other end of a WebSocket.
+pub struct Line {
+    stream: BufReader<TcpStream>,
+    /// The first line of the response.
+    pub status: String,
+}
+
+impl Line {
+    /// Connects to `path` with `headers`, each a line without its end.
+    pub fn open(port: u16, path: &str, headers: &[&str]) -> Line {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut head = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        );
+        for header in headers {
+            head.push_str(header);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        (&stream).write_all(head.as_bytes()).unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            match line.trim_end() {
+                "" => break,
+                line => lines.push(line.to_string()),
+            }
+        }
+        let status = lines.swap_remove(0);
+        Line { stream, status }
+    }
+
+    /// Sends the event `kind` with `members`, which are JSON.
+    pub fn send(&mut self, kind: &str, members: &str) {
+        let comma = if members.is_empty() { "" } else { "," };
+        let event = format!("{{\"type\":\"{kind}\"{comma}{members}}}");
+        let mut frame = vec![0x81, 0x80 | 127];
+        frame.extend_from_slice(&(event.len() as u64).to_be_bytes());
+        // A mask of zeros changes nothing.
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(event.as_bytes());
+        self.stream.get_ref().write_all(&frame).unwrap();
+    }
+
+    /// Waits for the next event. `None` once the server ended the session.
+    pub fn next(&mut self) -> Option<Json> {
+        let mut head = [0; 2];
+        self.stream.read_exact(&mut head).ok()?;
+        let mut long = |bytes: usize| {
+            let mut len = [0; 8];
+            self.stream.read_exact(&mut len[8 - bytes..]).unwrap();
+            u64::from_be_bytes(len) as usize
+        };
+        let len = match head[1] {
+            126 => long(2),
+            127 => long(8),
+            len => len as usize,
+        };
+        let mut text = vec![0; len];
+        self.stream.read_exact(&mut text).unwrap();
+        // The only other frame here is the goodbye.
+        (head[0] == 0x81).then(|| Json::parse(std::str::from_utf8(&text).unwrap()).unwrap())
+    }
+
+    /// The events up to the next one of `kind`. There may be no error among
+    /// them, unless that is what is waited for.
+    pub fn until(&mut self, kind: &str) -> Vec<Json> {
+        let mut events = Vec::new();
+        loop {
+            let event = self.next();
+            let event = event.unwrap_or_else(|| panic!("no {kind} came after {events:?}"));
+            let is = event
+                .get("type")
+                .and_then(Json::as_str)
+                .unwrap()
+                .to_string();
+            assert!(is == kind || is != "error", "{}", event.to_text());
+            events.push(event);
+            if is == kind {
+                return events;
+            }
+        }
+    }
 }

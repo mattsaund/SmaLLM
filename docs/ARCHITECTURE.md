@@ -1132,6 +1132,32 @@ The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
 llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media
 in the prompt, and the answer step by step.
 
+## Conversations in real time
+
+`/v1/realtime` is a WebSocket on which both sides send events
+(`cli/src/server/realtime/`). One thread reads those of the client into a queue,
+and another answers them in order. So a `response.cancel` counts while a
+response is still written. Events are numbered, and a cancel is for the
+responses that were asked for before it.
+
+A conversation is a list of messages and the rows of its sounds. Each answer
+makes a prompt of all of it and takes a context of the pool, as a request of a
+chat does. The pool gives it the context that has read most of the prompt, and
+only the new turn is read. A client that says nothing keeps its messages, and
+no context. Once the conversation does not fit any more, half of the context is
+made free at once. What follows a gap has to be read again, and that should not
+happen at every turn. What someone says before an answer is one message for the
+model, and the older half of it goes when it alone is too long. Messages that
+could not fit beside the newer ones are forgotten as those come in, so a client
+that never asks for an answer fills no memory.
+
+Hibiki and Moshi run in a loop of their own (`duplex.rs`). What they heard is in
+the context and nowhere else, so a response of theirs keeps it until it ends.
+
+Browsers let any page connect to this machine, and say in the `Origin` header
+which site the page is from. A server without an API key refuses those of other
+sites.
+
 ## Seeing
 
 An image reaches a model the way llama.cpp's `mtmd` takes it there:

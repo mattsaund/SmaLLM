@@ -29,6 +29,15 @@ const TEXT_EXTENSIONS: [&str; 12] = [
 /// Files without an extension that are checked as well.
 const TEXT_NAMES: [&str; 2] = ["LICENSE", ".gitignore"];
 
+/// Words of other people's formats that programs compare to the letter, so
+/// they stay as their authors spell them. Each is allowed in one folder, and
+/// only as a whole string with its quotes. These are the states of a response
+/// in OpenAI's Realtime API.
+const QUOTED: [(&str, &str); 2] = [
+    ("cli/src/server/realtime/", "\"cancelled\""),
+    ("cli/src/server/realtime/", "\"client_cancelled\""),
+];
+
 /// British words, matched from their first letter, and the American
 /// spelling of each.
 const BRITISH_STARTS: [(&str, &str); 46] = [
@@ -264,7 +273,12 @@ fn spelling_is_american() {
             continue;
         }
         for (number, line) in text.lines().enumerate() {
-            let lower = line.to_lowercase();
+            let mut lower = line.to_lowercase();
+            for (folder, quoted) in QUOTED {
+                if name.starts_with(folder) {
+                    lower = lower.replace(quoted, "");
+                }
+            }
             for word in lower
                 .split(|c: char| !c.is_ascii_alphabetic())
                 .filter(|word| word.len() > 3)

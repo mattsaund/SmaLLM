@@ -15,7 +15,8 @@ use super::embed::{POOLING, pooling};
 use super::encoders;
 use super::sound::{MMPROJ, hearing_config};
 use super::speak::{
-    LANG, SPEAKER, VOCODER, VOICE, VOICE_TEXT, choose_voice, open_vocoder, open_voice, speaker,
+    LANG, SPEAKER, VOCODER, VOICE, VOICE_TEXT, choose_voice, open_listener, open_vocoder,
+    open_voice, speaker,
 };
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
@@ -26,6 +27,7 @@ use crate::models;
 use crate::server::api::Server;
 use crate::server::hub::Hub;
 use crate::server::pool::Pool;
+use crate::server::realtime::Listening;
 use crate::server::speech::{Speaking, Talker};
 
 /// Requests answered at once when the command line does not say.
@@ -98,6 +100,7 @@ pub fn help() -> String {
          and hears sounds at /v1/audio/transcriptions and in chats. A model\n\
          whose mmproj file has a synthesizer speaks at /v1/audio/speech and\n\
          /tts, as smallm speak does, and so does OuteTTS with its vocoder.\n\
+         Conversations in real time go over a WebSocket at /v1/realtime.\n\
          The sampling options set the defaults for requests that do not give\n\
          their own.\n\n\
          Options:\n{}",
@@ -174,6 +177,9 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     let loaded = load_model(name, args)?;
     let model = &loaded.model;
     let path = models::resolve(name)?;
+    if model.config().arch == "moshi" {
+        return open_listening(args, model, &path);
+    }
     let voice = voice(args, model, &path)?;
     if voice.is_none() {
         super::refuse_speech(model)?;
@@ -251,13 +257,9 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
         session.n_ctx(),
         template.as_ref().map_or("none", |format| format.name())
     );
-    let parallel: Option<usize> = args.number("parallel")?;
-    let count = parallel.unwrap_or(PARALLEL);
-    if !(1..=64).contains(&count) {
-        return Err("--parallel must be 1 to 64".into());
-    }
+    let parallel = parallel(args)?;
     let refused = encoders::refused(&session);
-    let pool = Pool::new(session, count, parallel.is_some());
+    let pool = Pool::new(session, parallel.unwrap_or(PARALLEL), parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
     let own = voice.as_ref();
     let own = own.map(|(file, voice)| (file.as_path(), voice.projector()));
@@ -276,6 +278,37 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
     server.suffix_first = args.given("spm-infill");
     Ok(server)
+}
+
+/// A server of a model that speaks while it listens, Hibiki or Moshi.
+fn open_listening(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Result<Server, String> {
+    let listener = open_listener(args, model, path)?;
+    eprintln!("{}", describe(model));
+    let mut config = session_config(args)?;
+    config.n_ctx = args.number("ctx")?.unwrap_or(listener.context());
+    let session = Session::new(model.clone(), config).map_err(|error| error.to_string())?;
+    eprintln!("{}, context {}", super::engine(&session), session.n_ctx());
+    eprintln!("listens and speaks at once over a WebSocket at /v1/realtime");
+    let options = speech_options(args, listener.options())?;
+    let parallel = parallel(args)?;
+    let pool = Pool::new(session, parallel.unwrap_or(PARALLEL), parallel.is_some());
+    let listening = Listening {
+        listener,
+        pool,
+        options,
+    };
+    let mut server = Server::for_listening(model.clone(), listening);
+    server.seed = args.number("seed")?;
+    Ok(server)
+}
+
+/// The contexts that `--parallel` asks for.
+fn parallel(args: &Args) -> Result<Option<usize>, String> {
+    let count: Option<usize> = args.number("parallel")?;
+    match count {
+        Some(count) if !(1..=64).contains(&count) => Err("--parallel must be 1 to 64".into()),
+        count => Ok(count),
+    }
 }
 
 /// The encoders at `path` that the model sees and hears through, unless

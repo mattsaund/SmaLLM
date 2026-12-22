@@ -22,7 +22,7 @@ use smallm::{Model, Session};
 use super::diffuse::{self, DIFFUSION_SPECS};
 use super::encoders;
 use super::image::{self, IMAGE_SPECS, Sight};
-use super::sound::{self, SOUND_SPECS};
+use super::sound::{self, Recording, SOUND_SPECS};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, aloud,
     chat_template, describe, load_model, sampler_config, stats_line,
@@ -178,7 +178,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         return Ok(());
     }
     let images = image::attachments(&args, name, model, verbose)?;
-    let sounds = sound::attachments(&args, name, model, session.n_ctx(), verbose)?;
+    let sounds = sound::recordings(&args, name, model, session.n_ctx(), verbose)?;
     if let Some(voice) = voice {
         // A sound without a text is the question.
         let text = match one_shot_prompt(&args)? {
@@ -187,6 +187,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             None => return Err("--speech answers a prompt, or the sound of --audio".to_string()),
         };
         let template = template.as_ref().ok_or("this model has no chat format")?;
+        let sounds = sounds.into_iter().map(|sound| sound.attachment);
         talk.ask(&text, images.into_iter().chain(sounds).collect());
         let system = voice.system_prompt(talk.system.as_deref().unwrap_or(""), Form::Speech);
         let messages = talk.messages(Some(&system));
@@ -198,10 +199,24 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         return save(&talk, &session);
     }
     if !sounds.is_empty() {
-        // Sounds without a question are to be written down. Images go
-        // before them.
-        let text = one_shot_prompt(&args)?.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
+        // Sounds without a question are to be written down. A model that
+        // learned to does so, one after another.
+        let text = one_shot_prompt(&args)?.filter(|text| !text.trim().is_empty());
+        let mut options = options.clone();
+        if text.is_none() {
+            // The most likely words, and not some of the likely ones.
+            options.sampler.temperature = args.number("temp")?.unwrap_or(0.0);
+        }
+        let alone = text.is_none() && images.is_empty() && talk.system.is_none();
+        if let Some(template) = template.as_ref().filter(|_| alone) {
+            if write_down(&mut session, template, &sounds, &options, report)? {
+                return Ok(());
+            }
+        }
+        let text = text.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
         let system = talk.system.as_deref();
+        // Images go before the sounds.
+        let sounds = sounds.into_iter().map(|sound| sound.attachment);
         let media: Vec<Attachment> = images.into_iter().chain(sounds).collect();
         let prompt = sound::prompt(model, template.as_ref(), system, &text, &media)?;
         term::begin_generation();
@@ -459,6 +474,31 @@ fn print_piece(piece: &str) -> bool {
         .and_then(|()| out.flush())
         .is_ok()
         && !term::interrupted()
+}
+
+/// Prints what is said in `sounds`, each on lines of its own. False for a model
+/// that did not learn to write sounds down in words of its own, which has to be
+/// asked about them.
+fn write_down(
+    session: &mut Session,
+    template: &Format,
+    sounds: &[Recording],
+    options: &Options,
+    report: Report,
+) -> Result<bool, String> {
+    for sound in sounds {
+        let Some(prompt) = sound::dictation_prompt(session.model(), template, sound) else {
+            return Ok(false);
+        };
+        let prompt = prompt.map_err(|error| error.to_string())?;
+        term::begin_generation();
+        let result = sound::write_down(session, &prompt, options, print_piece);
+        term::end_generation();
+        println!();
+        let (_, stats) = result.map_err(|error| error.to_string())?;
+        report.answer(&stats);
+    }
+    Ok(true)
 }
 
 /// Completes a plain text prompt, with `images` where it says or before it.

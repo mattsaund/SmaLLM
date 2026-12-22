@@ -488,6 +488,21 @@ impl<'a> Output<'a> {
     }
 }
 
+/// What `model`, the text side of Hibiki or Moshi at `path`, hears and speaks
+/// with: the mmproj file that `--mmproj` names, or the one beside it.
+pub fn open_listener(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Listener, String> {
+    let file = match args.get("mmproj") {
+        Some(name) => models::resolve(name)?,
+        None => encoders::find_synth(path).ok_or(
+            "this model hears and speaks through its mmproj file, which is not beside it: name it \
+             with --mmproj",
+        )?,
+    };
+    let projector = open_projector(&file, encoders::threads(args)?)?;
+    Listener::new(Arc::clone(model), Arc::new(projector))
+        .map_err(|error| format!("{}: {error}", file.display()))
+}
+
 /// Has `model`, which speaks as it listens, answer the recording of `--audio`.
 /// What it writes goes to standard output as it comes, or to standard error
 /// where the sound goes there, and what it says goes into the file of
@@ -508,16 +523,7 @@ fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
         return Err("this model answers the recording of --audio, and reads no text".to_string());
     }
     let sound = sound::read_sound(heard)?;
-    let file = match args.get("mmproj") {
-        Some(name) => models::resolve(name)?,
-        None => encoders::find_synth(path).ok_or(
-            "this model hears and speaks through its mmproj file, which is not beside it: name it \
-             with --mmproj",
-        )?,
-    };
-    let projector = open_projector(&file, encoders::threads(args)?)?;
-    let listener = Listener::new(Arc::clone(model), Arc::new(projector))
-        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let listener = open_listener(args, model, path)?;
     let config = SessionConfig {
         n_ctx: args.number("ctx")?.unwrap_or(listener.context()),
         ..session_config(args)?
@@ -531,18 +537,8 @@ fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
     }
     term::install_interrupt_handler();
     term::begin_generation();
-    let tokenizer = model.tokenizer();
-    // The bytes of a character may come in several tokens.
-    let (mut bytes, mut begun) = (Vec::new(), false);
-    let mut show = |token: u32| {
-        tokenizer.append_piece(token, false, &mut bytes);
-        let whole = match std::str::from_utf8(&bytes) {
-            Ok(_) => bytes.len(),
-            Err(error) => error.valid_up_to(),
-        };
-        let text = String::from_utf8_lossy(&bytes[..whole]).into_owned();
-        bytes.drain(..whole);
-        let text = if begun { &text } else { text.trim_start() };
+    let mut begun = false;
+    let mut show = |text: &str| {
         if text.is_empty() {
             return;
         }
@@ -558,7 +554,7 @@ fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
     };
     let most = options.max_tokens;
     let answer = listener.answer(&mut session, &sound, &options, |said| {
-        show(said.token);
+        show(said.text);
         let enough = most > 0 && said.frames >= most;
         output.take(said.samples) && !enough && !term::interrupted()
     });

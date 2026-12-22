@@ -45,6 +45,7 @@ use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Client, Request};
 use super::pool::{Pool, Taken};
+use super::realtime::Listening;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 use super::speech::{Format as SpeechFormat, Speaking};
 
@@ -69,6 +70,8 @@ pub struct Server {
     decider: Option<Mutex<Decider>>,
     /// What a speech model speaks with, if it does.
     pub speaking: Option<Speaking>,
+    /// A model that speaks while it listens.
+    pub listening: Option<Listening>,
     /// The encoders that a model sees images and hears sounds through, from
     /// its mmproj file.
     pub encoders: Option<Arc<Projector>>,
@@ -117,6 +120,7 @@ impl Server {
             embedder: None,
             decider: None,
             speaking: None,
+            listening: None,
             encoders: None,
             template,
             model_id: String::new(),
@@ -241,6 +245,14 @@ impl Server {
         }
     }
 
+    /// A server for a model that speaks while it listens.
+    pub fn for_listening(model: Arc<Model>, listening: Listening) -> Server {
+        Server {
+            listening: Some(listening),
+            ..Server::without_text(model)
+        }
+    }
+
     /// A server for a decision model.
     pub fn for_decider(decider: Decider) -> Server {
         let model = Arc::clone(decider.model());
@@ -258,6 +270,7 @@ impl Server {
             embedder: None,
             decider: None,
             speaking: None,
+            listening: None,
             encoders: None,
             template: None,
             model_id: String::new(),
@@ -557,10 +570,7 @@ impl Server {
     /// The prompt of a request as tokens, and the contexts to read it with.
     /// The request takes the server's choices where it has none of its own.
     pub(super) fn prepare(&self, job: &mut Job) -> Result<(&Pool, Vec<u32>), String> {
-        let pool = self
-            .pool
-            .as_ref()
-            .ok_or("this model makes embeddings or scores: use /v1/embeddings or /v1/rerank")?;
+        let pool = self.pool.as_ref().ok_or_else(|| self.other_use())?;
         let format = self.template.as_ref();
         if job.is_chat() && format.is_none() {
             return Err("this model has no chat format. Use /v1/completions.".to_string());
@@ -583,6 +593,26 @@ impl Server {
                 tokens
             }
         };
+        self.settle(job, pool, tokens.len())?;
+        Ok((pool, tokens))
+    }
+
+    /// What to do with a model that does not write text.
+    fn other_use(&self) -> &'static str {
+        if self.listening.is_some() {
+            "this model speaks while it listens: connect a WebSocket to /v1/realtime"
+        } else if self.speaking.is_some() {
+            "this model says a text: use /v1/audio/speech"
+        } else if self.decider.is_some() {
+            "this model makes decisions: use /v1/systemone"
+        } else {
+            "this model makes embeddings or scores: use /v1/embeddings or /v1/rerank"
+        }
+    }
+
+    /// Gives a request the server's choices where it has none of its own, once
+    /// its prompt is known, which has `len` tokens.
+    pub(super) fn settle(&self, job: &mut Job, pool: &Pool, len: usize) -> Result<(), String> {
         if job.ignore_end {
             let ends = self.model.tokenizer().end_tokens().iter();
             let never = ends.map(|&token| (token, f32::NEG_INFINITY));
@@ -596,13 +626,13 @@ impl Server {
         if job.options.reasoning_budget.is_none() {
             job.options.reasoning_budget = self.reasoning_budget;
         }
-        if tokens.is_empty() {
+        if len == 0 {
             return Err("the prompt is empty".to_string());
         }
-        if tokens.len() >= pool.n_ctx() && self.overflow == Overflow::Stop {
+        if len >= pool.n_ctx() && self.overflow == Overflow::Stop {
             return Err("the prompt does not fit in the context window".to_string());
         }
-        Ok((pool, tokens))
+        Ok(())
     }
 
     /// The prompt of a chat whose messages hold sounds or images, with the
@@ -613,20 +643,23 @@ impl Server {
         format: Option<&Format>,
         n_ctx: usize,
     ) -> Result<Prompt, String> {
-        let mut sounds = self.hear(&job.sounds, n_ctx)?.into_iter();
-        let mut images = self.see(&job.images)?.into_iter();
-        // In the order of their marks.
-        let attachments: Vec<Attachment> = job
-            .marks
-            .iter()
-            .filter_map(|kind| match kind {
-                MediaKind::Sound => sounds.next(),
-                MediaKind::Image => images.next(),
-            })
-            .collect();
+        let attachments = self.attachments(job, n_ctx)?;
         let (overflow, keep) = (self.overflow, self.keep);
         job.prompt_with(&self.model, format, n_ctx, overflow, keep, &attachments)
             .map_err(|error| error.to_string())
+    }
+
+    /// What the model's encoders make of the sounds and images of a request,
+    /// in the order of their marks.
+    pub(super) fn attachments(&self, job: &Job, n_ctx: usize) -> Result<Vec<Attachment>, String> {
+        let mut sounds = self.hear(&job.sounds, n_ctx)?.into_iter();
+        let mut images = self.see(&job.images)?.into_iter();
+        let marks = job.marks.iter();
+        let in_order = marks.filter_map(|kind| match kind {
+            MediaKind::Sound => sounds.next(),
+            MediaKind::Image => images.next(),
+        });
+        Ok(in_order.collect())
     }
 
     /// The attachments of the image files of a request, made by the
@@ -651,6 +684,13 @@ impl Server {
             attachments.push(attachment);
         }
         Ok(attachments)
+    }
+
+    /// The seed of an answer that asks for none: the server's, or a new one.
+    pub(super) fn any_seed(&self) -> u64 {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH);
+        let clock = clock.map_or(0, |time| time.as_nanos() as u64);
+        self.seed.unwrap_or(clock)
     }
 
     /// A name for an answer that no other has had.
@@ -690,6 +730,11 @@ impl Server {
         encoders.is_some_and(|encoders| encoders.reads(kind))
     }
 
+    /// Whether answers come in speech.
+    fn speaks(&self) -> bool {
+        self.speaking.is_some() || self.listening.is_some()
+    }
+
     /// What requests may hold and what answers do, for the list of models:
     /// llama.cpp's `architecture`.
     pub fn modalities(&self) -> Json {
@@ -701,12 +746,14 @@ impl Server {
         let output = vec![
             (self.decider.is_some(), "decisions"),
             (self.decider.is_none() && !self.model.is_speech(), "text"),
-            (self.speaking.is_some(), "audio"),
+            (self.listening.is_some(), "text"),
+            (self.speaks(), "audio"),
         ];
+        let hears = self.reads(MediaKind::Sound) || self.listening.is_some();
         let input = vec![
-            (true, "text"),
+            (self.listening.is_none(), "text"),
             (self.reads(MediaKind::Image), "image"),
-            (self.reads(MediaKind::Sound), "audio"),
+            (hears, "audio"),
         ];
         Json::object([
             ("input_modalities", names(input)),

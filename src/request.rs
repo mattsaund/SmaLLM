@@ -232,32 +232,14 @@ impl Job {
                 "images here: they need the encoders of a model that sees",
             ));
         }
-        let format = match &self.input {
+        match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
             Input::Mixed(parts) => return mixed_tokens(tokenizer, parts),
             Input::Gap(gap) => return gap.prompt(tokenizer, n_ctx),
-            Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
-        };
-        let format = self.format(format.clone());
-        let Input::Chat(messages) = &self.input else {
-            unreachable!("the others are done with above")
-        };
-        let (mut tokens, _) = generate::chat_tokens_fitting(
-            tokenizer,
-            &format,
-            messages,
-            n_ctx,
-            ANSWER_RESERVE,
-            overflow,
-        )?;
-        if keep.is_none() {
-            let opening = generate::opening_tokens(tokenizer, &format, messages, &tokens);
-            self.options.keep = Some(opening);
+            Input::Chat(_) => {}
         }
-        if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
-            tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
-        }
-        Ok(tokens)
+        let (prompt, _) = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, &[])?;
+        Ok(prompt.tokens().to_vec())
     }
 
     /// Like [`prompt`](Self::prompt), for a chat or a text that holds the
@@ -272,10 +254,20 @@ impl Job {
         keep: Option<usize>,
         attachments: &[Attachment],
     ) -> EngineResult<Prompt> {
-        let tokenizer = model.tokenizer();
         let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
+        self.place(attachments)?;
+        if let Input::Text(text) = &self.input {
+            return Ok(generate::text_prompt(model.tokenizer(), text, attachments));
+        }
+        let prompt = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, attachments);
+        prompt.map(|(prompt, _)| prompt)
+    }
+
+    /// Puts the marker of each of `attachments` where a [`MEDIA_MARK`] is, in
+    /// order.
+    pub fn place(&mut self, attachments: &[Attachment]) -> EngineResult<()> {
         let mut markers = attachments.iter().map(Attachment::marker);
         let mut place = |text: &mut String| -> EngineResult<()> {
             while let Some(at) = text.find(MEDIA_MARK) {
@@ -291,33 +283,47 @@ impl Job {
                 for message in messages.iter_mut() {
                     place(&mut message.content)?;
                 }
+                if markers.next().is_some() {
+                    return Err(Error::invalid("more media than places for it"));
+                }
             }
-            Input::Text(text) => {
-                place(text)?;
-                return Ok(generate::text_prompt(tokenizer, text, attachments));
-            }
+            // What has no mark in a text goes before it.
+            Input::Text(text) => place(text)?,
             Input::Mixed(_) | Input::Gap(_) => {
                 return Err(Error::unsupported("media among tokens or around a gap"));
             }
         }
-        if markers.next().is_some() {
-            return Err(Error::invalid("more media than places for it"));
-        }
+        Ok(())
+    }
+
+    /// The prompt of a chat whose messages hold the markers of `attachments`.
+    /// The oldest messages are left out where all would not fit in a context
+    /// of `n_ctx` with `reserve` tokens for the answer. Returns how many, too.
+    pub fn chat_prompt(
+        &mut self,
+        model: &Model,
+        format: Option<&Format>,
+        n_ctx: usize,
+        reserve: usize,
+        attachments: &[Attachment],
+    ) -> EngineResult<(Prompt, usize)> {
+        let tokenizer = model.tokenizer();
         let format = format.ok_or_else(|| Error::unsupported("chats with this model"))?;
         let format = self.format(format.clone());
         let Input::Chat(messages) = &self.input else {
-            unreachable!("the others are done with above")
+            return Err(Error::invalid("this is the prompt of a chat"));
         };
-        let (mut prompt, _) = generate::chat_prompt_fitting(
+        let overflow = self.options.overflow;
+        let (mut prompt, dropped) = generate::chat_prompt_fitting(
             tokenizer,
             &format,
             messages,
             attachments,
             n_ctx,
-            ANSWER_RESERVE,
+            reserve,
             overflow,
         )?;
-        if keep.is_none() {
+        if self.options.keep.is_none() {
             let opening = generate::opening_places(
                 tokenizer,
                 &format,
@@ -330,7 +336,7 @@ impl Job {
         if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
             prompt.push_tokens(&tokenizer.encode_parts(&[(&tools.begun, true)], false));
         }
-        Ok(prompt)
+        Ok((prompt, dropped))
     }
 
     /// The text of a chat's prompt.
