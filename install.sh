@@ -287,9 +287,14 @@ package_manager() {
 # package_name MANAGER NAME: what the manager calls `curl`, `rust` or `cc`,
 # which stands for a C compiler.
 package_name() {
-    case "$SYSTEM:$1:$2" in
+    # The systems on illumos name some packages their own way.
+    illumos=
+    if grep -q OpenIndiana /etc/release 2>/dev/null; then illumos=openindiana; fi
+    case "$SYSTEM$illumos:$1:$2" in
         *:apt-get:cc) echo build-essential ;;
         *:apk:cc) echo build-base ;;
+        SunOSopenindiana:pkg:cc) echo developer/gcc-14 ;;
+        SunOSopenindiana:pkg:rust) echo developer/lang/rustc ;;
         SunOS:pkg:cc) echo gcc14 ;;
         *:cc) echo gcc ;;
         *) echo "$2" ;;

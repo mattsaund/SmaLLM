@@ -601,8 +601,9 @@ fn core_counts() -> Option<Cores> {
     })
 }
 
-/// Elsewhere the topology is not read. Most x86 CPUs run two hardware
-/// threads per core, so half the logical count is the closer guess there.
+/// Elsewhere the system is asked where it counts cores, and the CPU how many
+/// hardware threads share one where it does not. Fast and slow cores are not
+/// told apart.
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -611,15 +612,127 @@ fn core_counts() -> Option<Cores> {
 )))]
 fn core_counts() -> Option<Cores> {
     let logical = logical_cpus();
-    let physical = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) && logical >= 4 {
-        logical / 2
-    } else {
-        logical
-    };
+    let shared = || logical.div_ceil(threads_per_core());
+    let physical = counted_by_system().unwrap_or_else(shared);
     Some(Cores {
         fast: physical,
         all: physical,
     })
+}
+
+/// FreeBSD counts the cores that are running.
+#[cfg(target_os = "freebsd")]
+fn counted_by_system() -> Option<usize> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *const c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    let (mut cores, mut len) = (0 as c_int, size_of::<c_int>());
+    // SAFETY: the name ends in a zero, and the value is an `int`, which
+    // `len` says there is room for.
+    let status = unsafe {
+        sysctlbyname(
+            c"kern.smp.cores".as_ptr(),
+            (&raw mut cores).cast(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    (status == 0 && cores > 0).then_some(cores as usize)
+}
+
+/// OpenBSD leaves the second hardware thread of a core switched off, unless
+/// `hw.smt` is set. Then what is running are cores.
+#[cfg(target_os = "openbsd")]
+fn counted_by_system() -> Option<usize> {
+    use std::ffi::{c_int, c_uint, c_void};
+    unsafe extern "C" {
+        fn sysctl(
+            name: *const c_int,
+            name_len: c_uint,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    const CTL_HW: c_int = 6;
+    const HW_SMT: c_int = 24;
+    let (mut smt, mut len) = (0 as c_int, size_of::<c_int>());
+    // SAFETY: a name of two parts, and an `int`, which `len` says there is
+    // room for.
+    let status = unsafe {
+        sysctl(
+            [CTL_HW, HW_SMT].as_ptr(),
+            2,
+            (&raw mut smt).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && smt == 0).then(logical_cpus)
+}
+
+/// The others are not asked.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    windows
+)))]
+fn counted_by_system() -> Option<usize> {
+    None
+}
+
+/// The hardware threads that share a core, as an x86 CPU describes itself.
+/// The other kinds that these systems run on have one, but for some POWER
+/// and SPARC machines, whose threads are then all used.
+#[cfg_attr(
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ),
+    allow(dead_code)
+)]
+fn threads_per_core() -> usize {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__cpuid, __cpuid_count};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+
+    // The question that lists the levels of a CPU, whose first is a core's
+    // threads (kind 1), and AMD's own from before it had that one.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[allow(unused_unsafe)] // Not unsafe any more in newer Rust.
+    // SAFETY: every x86 CPU this runs on answers `cpuid`, and the first
+    // answers say which others there are.
+    unsafe {
+        const LEVELS: u32 = 0xb;
+        const AMD_CORE: u32 = 0x8000_001e;
+        if __cpuid(0).eax >= LEVELS {
+            let level = __cpuid_count(LEVELS, 0);
+            let (kind, threads) = (level.ecx >> 8 & 0xff, level.ebx & 0xffff);
+            if kind == 1 && threads > 0 {
+                return threads as usize;
+            }
+        }
+        if __cpuid(0x8000_0000).eax >= AMD_CORE {
+            return (__cpuid(AMD_CORE).ebx >> 8 & 0xff) as usize + 1;
+        }
+    }
+    1
 }
 
 #[cfg(test)]
@@ -643,6 +756,11 @@ mod tests {
                 "{chunks} chunks"
             );
         }
+    }
+
+    #[test]
+    fn a_core_has_a_few_threads() {
+        assert!((1..=8).contains(&threads_per_core()));
     }
 
     #[test]
