@@ -1975,11 +1975,18 @@ macro_rules! block_kernels {
                 }
             }
 
-            /// Splits `runs` runs of 32 bytes into nibbles, the low ones of
-            /// a run and then its high ones, and adds `shift` to each.
-            unsafe fn split_nibbles(from: *const u8, out: *mut i8, runs: usize, shift: isize) {
+            /// Splits `runs` runs of 32 bytes into nibbles, and adds `shift`
+            /// to each. The high ones of a run go `apart` bytes after its low
+            /// ones, and those of the next run `step` bytes after them.
+            unsafe fn split_nibbles(
+                from: *const u8,
+                out: *mut i8,
+                runs: usize,
+                [apart, step]: [usize; 2],
+                shift: isize,
+            ) {
                 // SAFETY: the caller guarantees `32 * runs` bytes and room
-                // for twice as many.
+                // for the nibbles in the places it names.
                 unsafe {
                     rvv!([
                         concat!("vsetvli zero, {c32}, e8, ", $m8, ", ta, ma"),
@@ -1990,14 +1997,15 @@ macro_rules! block_kernels {
                         "vadd.vx v2, v2, {shift}",
                         "vadd.vx v0, v0, {shift}",
                         "vse8.v v2, ({out})",
-                        "addi {out}, {out}, 32",
-                        "vse8.v v0, ({out})",
-                        "addi {out}, {out}, 32",
+                        "add {out}, {out}, {step}",
+                        "vse8.v v0, ({high})",
+                        "add {high}, {high}, {step}",
                         "addi {from}, {from}, 32",
                         "addi {runs}, {runs}, -1",
                         "bnez {runs}, 2b",
                     ],
                         from = inout(reg) from => _, out = inout(reg) out => _,
+                        high = inout(reg) out.add(apart) => _, step = in(reg) step,
                         runs = inout(reg) runs => _, shift = in(reg) shift, c32 = in(reg) 32usize,
                     );
                 }
@@ -2027,9 +2035,19 @@ macro_rules! block_kernels {
             /// [`quant::decode_q8_0`], whose bytes are the weights.
             fn decode_q8_0(block: &[u8], out: &mut Group) {
                 assert!(block.len() == 34);
-                // SAFETY: the block holds 32 bytes after its scale.
+                // SAFETY: the block holds 32 bytes after its scale, and the
+                // group has room for them.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(block.as_ptr().add(2).cast(), out.q.as_mut_ptr(), 32);
+                    // Written out, since a program built for size would call
+                    // `memcpy` for every block.
+                    rvv!([
+                        concat!("vsetvli zero, {c32}, e8, ", $m8, ", ta, ma"),
+                        "vle8.v v0, ({from})",
+                        "vse8.v v0, ({out})",
+                    ],
+                        from = in(reg) block.as_ptr().add(2), out = in(reg) out.q.as_mut_ptr(),
+                        c32 = in(reg) 32usize,
+                    );
                     out.scale[..2].fill(half(block.as_ptr()));
                 }
                 out.offset[..2].fill(0.0);
@@ -2076,7 +2094,7 @@ macro_rules! block_kernels {
                 assert!(block.len() == 144);
                 k4_affine(block, out);
                 // SAFETY: 128 bytes of nibbles, and room for 256 weights.
-                unsafe { split_nibbles(block.as_ptr().add(16), out.q.as_mut_ptr(), 4, 0) };
+                unsafe { split_nibbles(block.as_ptr().add(16), out.q.as_mut_ptr(), 4, [32, 64], 0) };
             }
 
             /// [`quant::decode_q5_k`].
@@ -2087,7 +2105,7 @@ macro_rules! block_kernels {
                 // 256 weights.
                 unsafe {
                     let (high, q) = (block.as_ptr().add(16), out.q.as_mut_ptr());
-                    split_nibbles(block.as_ptr().add(48), q, 4, 0);
+                    split_nibbles(block.as_ptr().add(48), q, 4, [32, 64], 0);
                     // Bit `run` of each byte is bit 4 of a weight of the run.
                     for run in 0..8usize {
                         let shifts = [4usize.saturating_sub(run), run.saturating_sub(4)];
@@ -2110,14 +2128,11 @@ macro_rules! block_kernels {
                     // Runs of a half block: the low nibbles of its two runs
                     // of bytes, then the high ones.
                     for half_index in 0..2 {
-                        let (from, q) = (from.add(half_index * 64), q.add(half_index * 128));
-                        let mut split = [0i8; 128];
-                        split_nibbles(from, split.as_mut_ptr(), 2, -32);
-                        for (run, source) in [0usize, 2, 1, 3].into_iter().enumerate() {
-                            let run_at = q.add(run * 32);
-                            std::ptr::copy_nonoverlapping(split.as_ptr().add(source * 32), run_at, 32);
+                        let (high, q) = (from.add(128 + half_index * 32), q.add(half_index * 128));
+                        split_nibbles(from.add(half_index * 64), q, 2, [64, 32], -32);
+                        for run in 0..4usize {
                             let shifts = [4usize.saturating_sub(2 * run), (2 * run).saturating_sub(4)];
-                            add_bits(run_at, block.as_ptr().add(128 + half_index * 32), shifts, 0x30);
+                            add_bits(q.add(run * 32), high, shifts, 0x30);
                         }
                     }
                 }
