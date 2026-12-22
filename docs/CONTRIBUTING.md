@@ -358,6 +358,7 @@ SmaLLM/
 │   │   ├── prompt.rs        the prompt of a model's "tts" template, with the dictionaries
 │   │   │                    of its file
 │   │   ├── soprano.rs       Soprano's loop: speech tokens, and the states that chose them
+│   │   ├── clean.rs         its texts: numbers, abbreviations and symbols as words
 │   │   ├── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
 │   │   ├── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
 │   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames

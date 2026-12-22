@@ -20,6 +20,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::clean::clean;
 use super::{Codes, Options, Reporter, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -126,7 +127,7 @@ impl Soprano {
         options: &Options,
         report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
-        let parts = parts(text);
+        let parts = parts(&clean(text));
         if parts.is_empty() {
             return Err(Error::invalid("there is nothing to say"));
         }

@@ -128,7 +128,8 @@ The leads in speed, memory and size have to hold. These come first:
       with the voice, a recording to clone, the language, pace and loudness of each request. The sound is streamed as
       it is made, by `smallm speak -o - --stream` too.
 - [ ] Streams of YuE2's songs by the part and Chatterbox's speech by the sentence, whose sound comes at the end today.
-- [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
+- [x] Soprano's cleaning of text: numbers, abbreviations and symbols as words, by its own rules, but for those that
+      made it say something else than the text does.
 - [x] Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo and Fish S2 Pro through the synthesizers of
       their mmproj files, with `--voice`, `--lang` and `--speed`, and voices cloned from a recording with four of them.
 - [x] Moshi's ear, voice and loop, which listens and speaks at once, on a recording: `speech::Listener`.

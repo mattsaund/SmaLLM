@@ -32,6 +32,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   sound is sent as it is made when the request asks for a stream: the first of
   ZONOS3's after a quarter of a second on 8 cores of an i7-14700K, where the
   whole takes 1.1. `smallm speak -o - --stream` does the same into a pipe.
+- **Soprano reads numbers, dates, times, money, units and abbreviations.**
+  "Dr. Smith paid $2.5 million on 1/15/2026" reaches it in the words that it
+  learned from. It used to stumble over anything but plain words.
 - **ZONOS3 speaks at another pace or loudness** with `--speed` and
   `--loudness`.
 - `GET /props` says what a model can do, as llama.cpp's server does, and

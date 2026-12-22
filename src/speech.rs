@@ -31,6 +31,7 @@
 //! loop is a [`Listener`] (`moshi.rs`).
 
 mod chatterbox;
+mod clean;
 mod drama3;
 mod fish;
 mod kokoro;

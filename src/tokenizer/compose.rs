@@ -93,7 +93,7 @@ pub(super) fn compose(text: &str) -> Cow<'_, str> {
 
 /// The first code point of the full decomposition of `c`, which for an
 /// accented letter is the letter without its accent.
-pub(super) fn decompose_first(c: char) -> char {
+pub(crate) fn decompose_first(c: char) -> char {
     let mut code = c as u32;
     if let Some([lead, ..]) = syllable(code) {
         code = lead;

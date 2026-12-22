@@ -40,6 +40,8 @@ mod wordpiece;
 
 /// The letters and numbers of Unicode, for code that reads text as Python
 /// does (`str.isalnum`).
+pub(crate) use compose::decompose_first as without_accent;
+pub(crate) use regex::Regex;
 pub(crate) use unicode::{is_letter, is_number};
 
 use std::borrow::Cow;

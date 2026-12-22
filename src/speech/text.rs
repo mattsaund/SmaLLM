@@ -121,7 +121,7 @@ fn number(digits: &str) -> String {
 }
 
 /// A number below a thousand in words. Hundreds leave a space after them.
-fn below_thousand(mut n: u32) -> String {
+pub(super) fn below_thousand(mut n: u32) -> String {
     let mut out = String::new();
     if n >= 100 {
         out.push_str(ONES[(n / 100) as usize]);

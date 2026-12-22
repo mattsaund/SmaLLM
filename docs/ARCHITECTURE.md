@@ -953,6 +953,13 @@ waves of the two engines agree to 110 dB when llama.cpp computes in floats.
 The decoder turns the smallest differences of the states into differences of
 phase, so the two engines' whole waves agree less than their spectra do.
 
+The model learned from texts in lowercase whose numbers, abbreviations and
+symbols are words, so a text is rewritten that way first (`speech/clean.rs`).
+The rules are Soprano's own, regular expressions one after another. Where the
+model was heard to say something else than the text does, they differ: Soprano's
+own code makes "covid minus nineteen" of "COVID-19". llama.cpp leaves a text as
+it is.
+
 LFM3-Omni speaks in frames of 80 ms, each twelve codes of a liquid codec.
 After its "tts" prompt, every step of the language model is a frame. A depth
 decoder (`media/synth/lfm3speech.rs`) maps the hidden state to a row for each

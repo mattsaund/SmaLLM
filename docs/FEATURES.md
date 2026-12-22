@@ -205,6 +205,11 @@ a third of that and gives a rougher sound, which is enough to hear how a style
 works out. `--steps` and `--guidance`, how far the sound is steered toward the
 text, are for YuE2 and VoxCPM2 too.
 
+Soprano, which learned from words alone, gets "Dr. Smith paid $2.5 million" as
+"doctor smith paid two point five million dollars". Numbers, dates, times,
+money, units, web addresses and common abbreviations are written out for it, in
+English.
+
 `-o - --stream` writes the sound to standard output while the rest is still
 made, so that a player at the other end of a pipe starts early:
 `smallm speak ZONOS3-Mini "Hello there." -o - --stream | mpv -`. Fish S2 Pro,
