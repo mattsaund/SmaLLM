@@ -15,7 +15,7 @@ use smallm::generate::{Finish, Stats};
 use smallm::json::Json;
 use smallm::request::{Job, Kind};
 
-use super::api::{Server, parse_body, run, send_json};
+use super::api::{Server, context, parse_body, run, send_json};
 use super::http::{self, Client, Request};
 
 impl Server {
@@ -28,7 +28,7 @@ impl Server {
             Ok(prepared) => prepared,
             Err(message) => return refuse(out, &message),
         };
-        let mut session = pool.take(&tokens);
+        let mut session = context(pool, &job, &tokens);
         let id = format!("msg_{}", self.unique_id());
         let message = |content: Vec<Json>, stop: Json, usage: Json| {
             Json::object([

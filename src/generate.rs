@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::grammar::Grammar;
 use crate::media::{self, Attachment};
 use crate::model::{Prompt, Session};
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::sampler::{Sampler, SamplerConfig, Step};
 use crate::tokenizer::Tokenizer;
 pub use calls::ToolUse;
 use calls::Watcher;
@@ -82,6 +82,8 @@ pub struct Options {
     /// answer or the context is full. Reasoning counts, unless it has a
     /// limit of its own.
     pub max_tokens: usize,
+    /// Read the prompt and generate nothing, for an answer that comes later.
+    pub prompt_only: bool,
     /// End the model's reasoning after this many tokens, so that its answer
     /// begins. `None` leaves it as long as it is. Only reasoning that is told
     /// from the answer can be ended.
@@ -117,6 +119,25 @@ pub struct Options {
     /// from the answer (see [`reasoning`](Options::reasoning)). An answer
     /// that the grammar has nothing to add to ends there.
     pub grammar: Option<Arc<Grammar>>,
+    /// Read all of the prompt, also what the context holds of it. The last
+    /// tokens of a prompt that is mostly there are computed a few at a time,
+    /// with sums that end in other digits, so only this gives a prompt the
+    /// same answer every time.
+    pub fresh: bool,
+    /// End the answer where a line after its first begins with fewer blanks
+    /// than this, for filling in code that is indented.
+    pub indent: usize,
+    /// End the answer at the first line that is done after this long.
+    pub time_limit: Option<Duration>,
+    /// Report the tokens of the answer, as [`Piece::ids`].
+    pub ids: bool,
+    /// Report the tokens that have no text with the others, as llama.cpp's own
+    /// API does: control tokens, and the one that ends the answer, which is
+    /// counted then.
+    pub every: bool,
+    /// Report the probabilities as they were after the sampling steps, when
+    /// the token was drawn, and not as the model gave them.
+    pub drawn: bool,
 }
 
 /// A piece of generated text.
@@ -132,6 +153,10 @@ pub struct Piece<'a> {
     pub tokens: &'a [Choice],
     /// The tools the model calls, in the last piece of an answer that does.
     pub calls: &'a [ToolCall],
+    /// The tokens written since the piece before, when [`Options::ids`] asks
+    /// for them, reasoning and all. The last piece may have no text, and the
+    /// tokens that made none, such as those of a stop string.
+    pub ids: &'a [u32],
 }
 
 impl<'a> Piece<'a> {
@@ -142,12 +167,13 @@ impl<'a> Piece<'a> {
             reasoning,
             tokens: &[],
             calls: &[],
+            ids: &[],
         }
     }
 }
 
 /// A token, and how likely the model found it, before any sampling setting
-/// had a say.
+/// had a say, unless [`Options::drawn`] asks for the odds after them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     pub token: u32,
@@ -191,6 +217,14 @@ impl Choice {
     }
 }
 
+/// How likely `token` was that the sampler picked, as the options want it.
+fn chosen(options: &Options, sampler: &Sampler, logits: &[f32], token: u32, top: usize) -> Choice {
+    match options.drawn {
+        true => sampler.choice(token, top),
+        false => Choice::new(logits, token, top),
+    }
+}
+
 /// Why a generation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -227,6 +261,9 @@ pub struct Stats {
     pub accepted_tokens: usize,
     /// Why the generation ended.
     pub finish: Finish,
+    /// The string that ended it with [`Finish::Stop`], as its place in
+    /// [`Options::stop`].
+    pub stop: Option<usize>,
     /// Tokens in the context when the generation ended: the prompt and the
     /// answer, as far as the session holds them.
     pub context_tokens: usize,
@@ -587,7 +624,7 @@ fn run_loop(
         .tokens()
         .iter()
         .zip(prompt.tokens())
-        .take_while(|(have, want)| have == want)
+        .take_while(|(have, want)| have == want && !options.fresh)
         .count();
     session.truncate(prompt.floor(shared.min(prompt.len() - 1)));
     // Where embeddings cannot be read again, less of it is left.
@@ -600,6 +637,9 @@ fn run_loop(
 
     let start = Instant::now();
     let mut sampler = Sampler::for_tokenizer(options.sampler.clone(), tokenizer);
+    if options.sampler.order.contains(&Step::Infill) {
+        sampler = sampler.with_tokens(model.token_bytes());
+    }
     let mut channels = Channels::new(
         tokenizer,
         prompt.tokens(),
@@ -607,10 +647,15 @@ fn run_loop(
     );
     // Reasoning has no stop strings, so its stream only joins characters
     // split across tokens.
-    let mut answer = TextStream::new(&options.stop);
-    let mut thoughts = TextStream::new(&[]);
+    let mut answer = TextStream::new(&options.stop, options.indent);
+    let mut thoughts = TextStream::new(&[], 0);
     // Tokens of the answer whose text was not delivered yet.
     let mut waiting: Vec<Choice> = Vec::new();
+    // Every token since the last piece that was delivered.
+    let mut ids: Vec<u32> = Vec::new();
+    let mut stop = None;
+    // Whether a line of the answer has ended.
+    let mut lines = false;
     let mut watcher = options
         .tools
         .as_ref()
@@ -642,7 +687,8 @@ fn run_loop(
     let mut source = Source::Match3;
     let (mut guessed, mut accepted) = (0, 0);
     let finish = 'answer: loop {
-        if options.max_tokens > 0 && counted(generated, reasoned) >= options.max_tokens {
+        let full = options.max_tokens > 0 && counted(generated, reasoned) >= options.max_tokens;
+        if full || options.prompt_only {
             break Finish::Length;
         }
         guesses.clear();
@@ -735,6 +781,12 @@ fn run_loop(
                     let token = held.unwrap_or_else(|| sampler.sample(logits, history));
                     sampler.accept();
                     if tokenizer.is_end(token) {
+                        if options.every {
+                            generated += 1;
+                            ids.extend(options.ids.then_some(token));
+                            let choice = |top| chosen(options, &sampler, logits, token, top);
+                            waiting.extend(options.probabilities.map(choice));
+                        }
                         break Some(Finish::End);
                     }
                     token
@@ -743,6 +795,9 @@ fn run_loop(
             generated += 1;
             reasoned += usize::from(!channels.answering());
             pending = Some(token);
+            if options.ids {
+                ids.push(token);
+            }
 
             let mut piece = Vec::new();
             // Control tokens that calls are written with have to be seen.
@@ -779,20 +834,29 @@ fn run_loop(
                 (Some((text, To::Call)), None) => Some((text, To::Reasoning)),
                 (routed, _) => routed,
             };
+            let mut delivered = false;
+            let choice = |top| chosen(options, &sampler, logits, token, top);
             let flow = match routed {
-                None => Flow::Continue,
-                Some((text, To::Reasoning)) => {
-                    thoughts.push(text, &mut |text: &str| on_piece(Piece::text(text, true)))
+                None => {
+                    let choice = options.probabilities.filter(|_| options.every).map(choice);
+                    waiting.extend(choice);
+                    Flow::Continue
                 }
+                Some((text, To::Reasoning)) => thoughts.push(text, &mut |text: &str| {
+                    delivered = true;
+                    on_piece(Piece {
+                        ids: &ids,
+                        ..Piece::text(text, true)
+                    })
+                }),
                 Some((text, _)) => {
-                    if let Some(top) = options.probabilities {
-                        waiting.push(Choice::new(logits, token, top));
-                    }
-                    let mut delivered = false;
+                    waiting.extend(options.probabilities.map(choice));
                     let flow = answer.push(text, &mut |text: &str| {
                         delivered = true;
+                        lines |= text.contains('\n');
                         on_piece(Piece {
                             tokens: &waiting,
+                            ids: &ids,
                             ..Piece::text(text, false)
                         })
                     });
@@ -802,10 +866,24 @@ fn run_loop(
                     flow
                 }
             };
+            if delivered {
+                ids.clear();
+            }
             match flow {
                 Flow::Continue => {}
-                Flow::Stop => break Some(Finish::Stop),
+                Flow::Stop(index) => {
+                    stop = Some(index);
+                    break Some(Finish::Stop);
+                }
+                Flow::Outdented => break Some(Finish::Length),
                 Flow::Cancel => break Some(Finish::Canceled),
+            }
+            if lines
+                && options
+                    .time_limit
+                    .is_some_and(|limit| start.elapsed() > limit)
+            {
+                break Some(Finish::Length);
             }
             // An answer nothing can follow ends. The arguments of a call do
             // not end the answer.
@@ -842,20 +920,43 @@ fn run_loop(
         answer.push(&rest, &mut |text: &str| on_piece(Piece::text(text, false)));
         for (stream, reasoning) in [(&mut thoughts, true), (&mut answer, false)] {
             let tokens: &[Choice] = if reasoning { &[] } else { &waiting };
+            let mut delivered = false;
             stream.finish(&mut |text: &str| {
+                delivered = true;
                 on_piece(Piece {
                     tokens,
+                    ids: &ids,
                     ..Piece::text(text, reasoning)
                 })
             });
+            if delivered {
+                ids.clear();
+            }
+            if delivered && !reasoning {
+                waiting.clear();
+            }
         }
         if !calls.is_empty() {
             finish = Finish::Calls;
             on_piece(Piece {
                 calls: &calls,
+                ids: &ids,
                 ..Piece::text("", false)
             });
+            ids.clear();
         }
+    }
+    // Tokens at the end that have no text. How likely those were that make
+    // up a stop string is not reported, as it is not in the answer.
+    if finish == Finish::Stop {
+        waiting.clear();
+    }
+    if !(ids.is_empty() && waiting.is_empty()) && finish != Finish::Canceled {
+        on_piece(Piece {
+            tokens: &waiting,
+            ids: &ids,
+            ..Piece::text("", false)
+        });
     }
 
     Ok(Stats {
@@ -867,6 +968,7 @@ fn run_loop(
         guessed_tokens: guessed,
         accepted_tokens: accepted,
         finish,
+        stop,
         // A sampled token that was not evaluated yet still belongs to the
         // conversation, and the next turn evaluates it.
         context_tokens: session.tokens().len() + usize::from(pending.is_some()),
@@ -968,6 +1070,89 @@ mod tests {
             assert_eq!((no_thoughts, no_answer), (budget == 0, false));
             assert_eq!(generated, closed + 12, "{budget}");
         }
+    }
+
+    #[test]
+    fn prompts_are_read_alone_or_anew() {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap());
+        let config = SessionConfig {
+            n_ctx: 64,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(model, config).unwrap();
+        let prompt = [1, 5, 9, 12, 7, 30, 8, 8, 21, 3];
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let mut run = |options: Options| {
+            let options = Options {
+                sampler: greedy.clone(),
+                ids: true,
+                ..options
+            };
+            let (mut ids, mut text) = (Vec::new(), String::new());
+            let stats = run_tokens_with(&mut session, &prompt, &options, |piece| {
+                ids.extend_from_slice(piece.ids);
+                text.push_str(piece.text);
+                true
+            })
+            .unwrap();
+            assert_eq!(ids.len(), stats.generated_tokens);
+            (stats, ids, text)
+        };
+        // A prompt that is only read leaves its tokens for the next answer.
+        let (stats, ids, text) = run(Options {
+            prompt_only: true,
+            ..Default::default()
+        });
+        assert_eq!((stats.reused_tokens, stats.context_tokens), (0, 10));
+        assert_eq!((ids.len(), text.as_str()), (0, ""));
+        let short = |fresh: bool| Options {
+            max_tokens: 6,
+            fresh,
+            ..Default::default()
+        };
+        let (stats, first, _) = run(short(false));
+        assert_eq!((stats.reused_tokens, first.len()), (9, 6));
+        // An answer that starts afresh reads all of it again.
+        let (stats, again, _) = run(short(true));
+        assert_eq!((stats.reused_tokens, again), (0, first));
+    }
+
+    #[test]
+    fn a_time_limit_waits_for_the_end_of_a_line() {
+        const LINE: u32 = 20;
+        let mut spec = TinyModel::new("llama", TensorType::F32);
+        spec.controls = vec![(LINE as usize, "\n")];
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let config = SessionConfig {
+            n_ctx: 128,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(model, config).unwrap();
+        let end = session.model().tokenizer().eos().unwrap();
+        let mut run = |line: f32| {
+            let options = Options {
+                max_tokens: 40,
+                time_limit: Some(Duration::ZERO),
+                show_special: true,
+                sampler: SamplerConfig {
+                    temperature: 0.0,
+                    logit_bias: vec![(LINE, line), (end, f32::NEG_INFINITY)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let stats = run_tokens(&mut session, &[1, 5, 9], &options, |_| true).unwrap();
+            (stats.finish, stats.generated_tokens)
+        };
+        // Without a line's end the answer goes on to its limit.
+        assert_eq!(run(f32::NEG_INFINITY), (Finish::Length, 40));
+        assert_eq!(run(1e6), (Finish::Length, 1));
     }
 
     #[test]

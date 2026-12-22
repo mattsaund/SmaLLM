@@ -19,6 +19,9 @@ use smallm::model::Start;
 /// many tokens. Fewer are read as fast as they are found.
 const SHARED: usize = 64;
 
+/// The longest answer to a request that sets no limit, in contexts.
+const LONGEST: usize = 10;
+
 /// One context.
 struct Slot {
     /// Away while a request uses it.
@@ -62,6 +65,11 @@ impl Pool {
     /// The size of every context in tokens.
     pub fn n_ctx(&self) -> usize {
         self.n_ctx
+    }
+
+    /// The tokens of the longest answer to a request that sets no limit.
+    pub fn longest(&self) -> usize {
+        LONGEST * self.n_ctx
     }
 
     /// How many contexts there are.

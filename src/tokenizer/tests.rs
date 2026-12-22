@@ -571,3 +571,126 @@ fn soprano_reads_lowercase_text_with_single_spaces() {
     assert_eq!(ids, [1, 11]);
     assert_eq!(soprano.decode(&[11, 4, 11], false), "hello hello");
 }
+
+/// A BPE tokenizer whose tokens are the letters a to h, a space, a line's end
+/// and `marks`, and whose file has `keys` for some of them.
+fn infilling(marks: &[&str], keys: &[(&str, u32)]) -> Tokenizer {
+    let mut tokens = vec!["a", "b", "c", "d", "e", "f", "g", "h", "\u{120}", "\u{10a}"];
+    tokens.extend_from_slice(marks);
+    bpe(&tokens, &[], "gpt-2", |builder| {
+        for (key, id) in keys {
+            builder.u32(&format!("tokenizer.ggml.{key}"), *id);
+        }
+    })
+}
+
+#[test]
+fn tokens_of_a_gap_are_found_by_key_or_text() {
+    let marks = [
+        "<|fim_prefix|>",
+        "<fim_suffix>",
+        "<MID>",
+        "<|fim_pad|>",
+        "<|file_sep|>",
+    ];
+    let tokenizer = infilling(&marks, &[]);
+    let found = tokenizer.infill();
+    assert_eq!(
+        (found.prefix, found.suffix, found.middle),
+        (Some(10), Some(11), Some(12))
+    );
+    assert_eq!(
+        (found.pad, found.repository, found.file),
+        (Some(13), None, Some(14))
+    );
+    assert!(found.fill_gaps());
+    // They are control tokens, and what stands for other files ends an answer.
+    assert!((10..15).all(|id| tokenizer.is_control(id)));
+    assert!(tokenizer.is_end(13) && tokenizer.is_end(14));
+    assert!((10..13).all(|id| !tokenizer.is_end(id)));
+
+    // A key goes first, the newer one before the older. One that names a
+    // token that is not there does not count.
+    let keys = [
+        ("fim_pre_token_id", 0),
+        ("prefix_token_id", 1),
+        ("suffix_token_id", 2),
+        ("fim_mid_token_id", 99),
+    ];
+    let found = infilling(&marks, &keys).infill();
+    assert_eq!(
+        (found.prefix, found.suffix, found.middle),
+        (Some(0), Some(2), Some(12))
+    );
+
+    // Most models have none, or not all of them.
+    assert!(!infilling(&marks[..2], &[]).infill().fill_gaps());
+    let gap = Gap::default();
+    assert!(gap.prompt(&infilling(&marks[..2], &[]), 100).is_err());
+}
+
+#[test]
+fn a_gap_becomes_a_prompt() {
+    let marks = ["<PRE>", "<SUF>", "<MID>"];
+    let tokenizer = infilling(&marks, &[]);
+    let (pre, suf, mid) = (10, 11, 12);
+    let mut gap = Gap {
+        before: "abc".to_string(),
+        after: "de".to_string(),
+        begun: "f".to_string(),
+        ..Gap::default()
+    };
+    assert_eq!(
+        gap.prompt(&tokenizer, 100).unwrap(),
+        [pre, 0, 1, 2, 5, suf, 3, 4, mid]
+    );
+    gap.suffix_first = true;
+    assert_eq!(
+        gap.prompt(&tokenizer, 100).unwrap(),
+        [suf, 3, 4, pre, 0, 1, 2, 5, mid]
+    );
+
+    // Of a context of 32 tokens, 16 are for what is around the gap. The 12
+    // that end at it stay, and the 4 after it with two marks and what fills
+    // the gap already.
+    gap = Gap {
+        before: "h".repeat(20) + "a",
+        after: "b".repeat(20),
+        begun: "c".to_string(),
+        ..Gap::default()
+    };
+    let mut expected = vec![pre];
+    expected.extend([7; 11]);
+    expected.extend([0, 2, suf, 1, mid]);
+    assert_eq!(gap.prompt(&tokenizer, 32).unwrap(), expected);
+}
+
+#[test]
+fn other_files_come_before_a_gap() {
+    let marks = ["<PRE>", "<SUF>", "<MID>", "<REPO>", "<|file_sep|>"];
+    let tokenizer = infilling(&marks, &[]);
+    let (pre, suf, mid, repo, file) = (10, 11, 12, 13, 14);
+    let line = 9;
+    let encode = |text: &str| tokenizer.encode(text, false, false);
+    let gap = Gap {
+        before: "a".to_string(),
+        after: "b".to_string(),
+        others: vec![("ab".to_string(), "cd".to_string())],
+        ..Gap::default()
+    };
+    let mut expected = vec![repo];
+    expected.extend(encode("myproject"));
+    expected.extend([line, file, 0, 1, line, 2, 3, file]);
+    expected.extend(encode("filename"));
+    expected.extend([line, pre, 0, suf, 1, mid]);
+    assert_eq!(gap.prompt(&tokenizer, 200).unwrap(), expected);
+    // The end of them stays when they do not fit: a quarter of the context.
+    let cut = gap.prompt(&tokenizer, 32).unwrap();
+    assert_eq!(cut, expected[expected.len() - (8 + 5)..]);
+
+    // A model without a token for files reads snippets.
+    let tokenizer = infilling(&marks[..3], &[]);
+    let mut expected = tokenizer.encode("\n\n--- snippet ---\n\n", false, false);
+    expected.extend([2, 3, pre, 0, suf, 1, mid]);
+    assert_eq!(gap.prompt(&tokenizer, 200).unwrap(), expected);
+}

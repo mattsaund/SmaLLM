@@ -523,7 +523,10 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       from their templates, and the tests cover reading it.
 - [ ] Arguments of a tool call streamed as they are written. A call comes in one piece today.
 - [ ] Tools in the chat and the one-shot command, with MCP servers.
-- [ ] An endpoint for code infill.
+- [x] Filling gaps in code: `/infill`, a `suffix` in OpenAI's and Ollama's requests, and the sampling step for it. On
+      three models the prompts are llama.cpp's to the token.
+- [x] llama.cpp's own endpoints, with its fields and answers: `/completion`, `/embedding` and the rest. Several prompts
+      in one request, as texts or tokens.
 - [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
 - [ ] The OpenAI Responses API.
 - [x] Text to speech (`/v1/audio/speech`), as WAV or 16-bit samples.

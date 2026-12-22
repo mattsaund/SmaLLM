@@ -5,7 +5,7 @@
 //! settings, a grammar or a schema, tools, and whether to think.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::audio::wav::{self, Encoding, Sound};
 use crate::chat::{Format, Message, Role, Thinking, ToolCall};
@@ -16,6 +16,7 @@ use crate::json::Json;
 use crate::media::{Attachment, Kind as MediaKind};
 use crate::model::Prompt;
 use crate::sampler::Step;
+use crate::tokenizer::{Gap, Tokenizer};
 use crate::{Model, SamplerConfig};
 
 /// What stands for media in the text of a message, where an `input_audio`
@@ -69,7 +70,7 @@ fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
 const MAX_ANSWERS: usize = 64;
 
 /// The most tokens whose probabilities a request may ask for at each place.
-const MAX_PROBABILITIES: usize = 100;
+const MAX_PROBABILITIES: usize = 1000;
 
 /// What a request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,10 +82,48 @@ pub enum Kind {
 }
 
 /// What to generate from.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Chat(Vec<Message>),
     Text(String),
+    /// Texts and tokens, one after the other.
+    Mixed(Vec<Part>),
+    /// A gap in code to fill.
+    Gap(Gap),
+}
+
+/// A part of a prompt that is not one text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Token(u32),
+}
+
+/// Reads the texts that a request has under `name`, each a text or a list of
+/// tokens and texts.
+pub fn inputs(body: &Json, name: &str) -> Result<Vec<Input>, String> {
+    let read = gathered(body, name)?;
+    if read.iter().any(|(_, media)| !media.marks.is_empty()) {
+        return Err(format!("'{name}' cannot hold media here"));
+    }
+    Ok(read.into_iter().map(|(input, _)| input).collect())
+}
+
+/// The tokens of a prompt in parts. A text at its start begins as texts do,
+/// with the model's first token.
+pub fn mixed_tokens(tokenizer: &Tokenizer, parts: &[Part]) -> EngineResult<Vec<u32>> {
+    let mut tokens = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(text) => tokens.extend(tokenizer.encode(text, index == 0, true)),
+            Part::Token(token) if (*token as usize) < tokenizer.n_tokens() => tokens.push(*token),
+            Part::Token(token) => {
+                let message = format!("the prompt has token {token}, which the model does not");
+                return Err(Error::invalid(message));
+            }
+        }
+    }
+    Ok(tokens)
 }
 
 /// A parsed completion request.
@@ -96,8 +135,13 @@ pub struct Job {
     pub count: usize,
     /// Send the prompt back before the answer, as plain completions can ask.
     pub echo: bool,
-    /// Generate nothing. Scoring a text is an echo of it with no answer.
-    pub prompt_only: bool,
+    /// Go on when the model ends its answer, up to the limit.
+    pub ignore_end: bool,
+    /// The context to use, out of those that a server keeps.
+    pub slot: Option<usize>,
+    /// Tokens at the start of the prompt to keep when the context is full,
+    /// over the server's choice.
+    pub keep: Option<usize>,
     /// The request's choice about thinking, over the server's.
     pub thinking: Option<Thinking>,
     /// Variables for the model's own chat template.
@@ -175,6 +219,7 @@ impl Job {
         keep: Option<usize>,
     ) -> EngineResult<Vec<u32>> {
         let tokenizer = model.tokenizer();
+        let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
         if !self.sounds.is_empty() {
@@ -189,11 +234,13 @@ impl Job {
         }
         let format = match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
+            Input::Mixed(parts) => return mixed_tokens(tokenizer, parts),
+            Input::Gap(gap) => return gap.prompt(tokenizer, n_ctx),
             Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
         };
         let format = self.format(format.clone());
         let Input::Chat(messages) = &self.input else {
-            unreachable!("texts are done with above")
+            unreachable!("the others are done with above")
         };
         let (mut tokens, _) = generate::chat_tokens_fitting(
             tokenizer,
@@ -213,9 +260,9 @@ impl Job {
         Ok(tokens)
     }
 
-    /// Like [`prompt`](Self::prompt), for a chat whose messages hold the
+    /// Like [`prompt`](Self::prompt), for a chat or a text that holds the
     /// sounds and images of `attachments`, one for each [`MEDIA_MARK`], in
-    /// order.
+    /// order. What has no mark in a text goes before it.
     pub fn prompt_with(
         &mut self,
         model: &Model,
@@ -226,20 +273,31 @@ impl Job {
         attachments: &[Attachment],
     ) -> EngineResult<Prompt> {
         let tokenizer = model.tokenizer();
+        let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
-        let Input::Chat(messages) = &mut self.input else {
-            return Err(Error::unsupported("media in a plain completion"));
-        };
         let mut markers = attachments.iter().map(Attachment::marker);
-        for message in messages.iter_mut() {
-            while let Some(at) = message.content.find(MEDIA_MARK) {
-                let marker = markers
-                    .next()
-                    .ok_or_else(|| Error::invalid("too little media for its places"))?;
-                message
-                    .content
-                    .replace_range(at..at + MEDIA_MARK.len(), marker);
+        let mut place = |text: &mut String| -> EngineResult<()> {
+            while let Some(at) = text.find(MEDIA_MARK) {
+                let marker = markers.next();
+                let marker =
+                    marker.ok_or_else(|| Error::invalid("too little media for its places"));
+                text.replace_range(at..at + MEDIA_MARK.len(), marker?);
+            }
+            Ok(())
+        };
+        match &mut self.input {
+            Input::Chat(messages) => {
+                for message in messages.iter_mut() {
+                    place(&mut message.content)?;
+                }
+            }
+            Input::Text(text) => {
+                place(text)?;
+                return Ok(generate::text_prompt(tokenizer, text, attachments));
+            }
+            Input::Mixed(_) | Input::Gap(_) => {
+                return Err(Error::unsupported("media among tokens or around a gap"));
             }
         }
         if markers.next().is_some() {
@@ -248,7 +306,7 @@ impl Job {
         let format = format.ok_or_else(|| Error::unsupported("chats with this model"))?;
         let format = self.format(format.clone());
         let Input::Chat(messages) = &self.input else {
-            unreachable!("plain completions are refused above")
+            unreachable!("the others are done with above")
         };
         let (mut prompt, _) = generate::chat_prompt_fitting(
             tokenizer,
@@ -312,13 +370,29 @@ impl Job {
         defaults: &SamplerConfig,
         seed: Option<u64>,
     ) -> Result<Job, String> {
-        let mut media = Gathered::default();
-        let input = match kind {
+        let mut jobs = Job::each_from_json(body, kind, defaults, seed)?;
+        match jobs.pop() {
+            Some(job) if jobs.is_empty() => Ok(job),
+            _ => Err("'prompt' must be one prompt, not several".to_string()),
+        }
+    }
+
+    /// Like [`from_json`](Self::from_json), for a request that may have
+    /// several prompts, as those for plain completions may. Each is a job of
+    /// its own.
+    pub fn each_from_json(
+        body: &Json,
+        kind: Kind,
+        defaults: &SamplerConfig,
+        seed: Option<u64>,
+    ) -> Result<Vec<Job>, String> {
+        let inputs = match kind {
             Kind::Chat => {
                 let list = body
                     .get("messages")
                     .and_then(Json::as_array)
                     .ok_or("'messages' must be an array")?;
+                let mut media = Gathered::default();
                 let mut messages = Vec::with_capacity(list.len());
                 for item in list {
                     messages.push(message(item, &mut media)?);
@@ -326,22 +400,71 @@ impl Job {
                 if messages.is_empty() {
                     return Err("'messages' is empty".to_string());
                 }
-                Input::Chat(messages)
+                vec![(Input::Chat(messages), media)]
             }
-            Kind::Text => match body.get("prompt") {
-                Some(Json::String(prompt)) => Input::Text(prompt.clone()),
-                Some(Json::Array(prompts))
-                    if prompts.len() == 1 && prompts[0].as_str().is_some() =>
-                {
-                    Input::Text(prompts[0].as_str().unwrap_or_default().to_string())
-                }
-                _ => return Err("'prompt' must be a string".to_string()),
-            },
+            Kind::Text => prompts(body)?,
         };
+        let jobs = inputs.into_iter();
+        jobs.map(|(input, media)| Job::read(body, kind, input, media, defaults, seed))
+            .collect()
+    }
 
+    /// Reads a request to fill a gap in code, in the shape of llama.cpp's
+    /// `/infill`: what is before it (`input_prefix`), what is after it
+    /// (`input_suffix`), how what fills it begins (`prompt`), and other
+    /// pieces of code (`input_extra`).
+    pub fn infill(body: &Json, defaults: &SamplerConfig, seed: Option<u64>) -> Result<Job, String> {
+        let text = |name: &str| match body.get(name) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("'{name}' must be a string")),
+        };
+        let needed = |name: &str| text(name)?.ok_or_else(|| format!("'{name}' is required"));
+        let list = "'input_extra' must be a list of objects with a 'text', and a 'filename' if \
+                    there is one";
+        let others = match body.get("input_extra") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    let text = item.get("text").and_then(Json::as_str).ok_or(list)?;
+                    let name = match item.get("filename") {
+                        None => "tmp",
+                        Some(name) => name.as_str().ok_or(list)?,
+                    };
+                    Ok((name.to_string(), text.to_string()))
+                })
+                .collect::<Result<_, String>>()?,
+            Some(_) => return Err(list.to_string()),
+        };
+        let gap = Gap {
+            before: needed("input_prefix")?,
+            after: needed("input_suffix")?,
+            begun: text("prompt")?.unwrap_or_default(),
+            others,
+            suffix_first: false,
+        };
+        let media = Gathered::default();
+        Job::read(body, Kind::Text, Input::Gap(gap), media, defaults, seed)
+    }
+
+    /// Reads all of a request but what it generates from.
+    fn read(
+        body: &Json,
+        kind: Kind,
+        input: Input,
+        media: Gathered,
+        defaults: &SamplerConfig,
+        seed: Option<u64>,
+    ) -> Result<Job, String> {
         let number = |name: &str| body.get(name).and_then(Json::as_f64);
         let whole = |name: &str| body.get(name).and_then(Json::as_usize);
         let float = |name: &str, default: f32| number(name).map_or(default, |value| value as f32);
+        // Below zero stands for all there are.
+        let tokens_back = |name: &str| match number(name) {
+            Some(n) if n < 0.0 => Some(usize::MAX),
+            n => n.map(|n| n as usize),
+        };
         let clock_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_nanos() as u64);
@@ -356,11 +479,12 @@ impl Job {
         };
         let sampler = SamplerConfig {
             temperature: float("temperature", defaults.temperature),
-            top_k: whole("top_k").unwrap_or(defaults.top_k),
+            // Below zero stands for all of them, as zero does.
+            top_k: number("top_k").map_or(defaults.top_k, |n| n as usize),
             top_p: float("top_p", defaults.top_p),
             min_p: float("min_p", defaults.min_p),
             repeat_penalty: float("repeat_penalty", defaults.repeat_penalty),
-            repeat_last_n: whole("repeat_last_n").unwrap_or(defaults.repeat_last_n),
+            repeat_last_n: tokens_back("repeat_last_n").unwrap_or(defaults.repeat_last_n),
             frequency_penalty: float("frequency_penalty", defaults.frequency_penalty),
             presence_penalty: float("presence_penalty", defaults.presence_penalty),
             typical_p: float("typical_p", defaults.typical_p),
@@ -375,12 +499,8 @@ impl Job {
             dry_multiplier: float("dry_multiplier", defaults.dry_multiplier),
             dry_base: float("dry_base", defaults.dry_base),
             dry_allowed_length: whole("dry_allowed_length").unwrap_or(defaults.dry_allowed_length),
-            // Below zero stands for the whole context.
-            dry_penalty_last_n: match number("dry_penalty_last_n") {
-                None => defaults.dry_penalty_last_n,
-                Some(n) if n < 0.0 => usize::MAX,
-                Some(n) => n as usize,
-            },
+            dry_penalty_last_n: tokens_back("dry_penalty_last_n")
+                .unwrap_or(defaults.dry_penalty_last_n),
             dry_breakers: match body.get("dry_sequence_breakers").and_then(Json::as_array) {
                 None => defaults.dry_breakers.clone(),
                 Some(texts) => texts
@@ -412,10 +532,18 @@ impl Job {
                 .collect(),
             _ => Vec::new(),
         };
+        let flag = |name: &str| body.get(name).and_then(Json::as_bool).unwrap_or(false);
+        // llama.cpp's name goes before OpenAI's two. Below zero stands for no
+        // limit.
+        let limits = ["n_predict", "max_completion_tokens", "max_tokens"];
+        let limit = limits.iter().find(|name| number(name).is_some());
+        let max_tokens = limit.and_then(|name| whole(name));
+        let above_zero = |name: &str| whole(name).filter(|&number| number > 0);
         let options = Options {
-            max_tokens: whole("max_completion_tokens")
-                .or_else(|| whole("max_tokens"))
-                .unwrap_or(0),
+            max_tokens: max_tokens.unwrap_or(0),
+            // A text is scored that way, with an echo of it, and a prompt
+            // read ahead of the next request.
+            prompt_only: kind == Kind::Text && max_tokens == Some(0),
             sampler,
             stop,
             show_special: false,
@@ -424,10 +552,16 @@ impl Job {
             reasoning: kind == Kind::Chat,
             probabilities: probabilities(body, kind)?,
             grammar: grammar(body)?.map(Arc::new),
-            reasoning_budget: whole("reasoning_budget").or_else(|| whole("thinking_budget_tokens")),
+            reasoning_budget: whole("reasoning_budget")
+                .or_else(|| whole("reasoning_budget_tokens"))
+                .or_else(|| whole("thinking_budget_tokens")),
+            fresh: body.get("cache_prompt") == Some(&Json::Bool(false)),
+            indent: whole("n_indent").unwrap_or(0),
+            time_limit: above_zero("t_max_predict_ms").map(|ms| Duration::from_millis(ms as u64)),
+            ids: flag("return_tokens"),
+            drawn: flag("post_sampling_probs"),
             ..Options::default()
         };
-        let flag = |name: &str| body.get(name).and_then(Json::as_bool).unwrap_or(false);
         let include_usage = body
             .get("stream_options")
             .and_then(|o| o.get("include_usage"))
@@ -448,7 +582,7 @@ impl Job {
         if options.reasoning_budget == Some(0) {
             thinking = thinking.or(Some(Thinking::Off));
         }
-        let count = match whole("n") {
+        let count = match whole("n_cmpl").or_else(|| whole("n")) {
             Some(count) if count > MAX_ANSWERS => {
                 return Err(format!("'n' is a number up to {MAX_ANSWERS}"));
             }
@@ -459,7 +593,9 @@ impl Job {
             options,
             count,
             echo: kind == Kind::Text && flag("echo"),
-            prompt_only: kind == Kind::Text && whole("max_tokens") == Some(0),
+            ignore_end: flag("ignore_eos"),
+            slot: whole("id_slot"),
+            keep: tokens_back("n_keep"),
             thinking,
             variables: match arguments {
                 Some(Json::Object(variables)) => variables.clone(),
@@ -701,6 +837,92 @@ struct Gathered {
     marks: Vec<MediaKind>,
 }
 
+/// Reads what a request has under `name`: a text, a list of tokens, or of
+/// texts and tokens, or an object of llama.cpp's with a text and its media. A
+/// list without tokens has several of them.
+fn gathered(body: &Json, name: &str) -> Result<Vec<(Input, Gathered)>, String> {
+    let read = match body.get(name) {
+        None => return Err(format!("'{name}' is missing")),
+        Some(Json::Array(items)) if items.iter().all(|item| item.as_f64().is_none()) => {
+            let read = items.iter().map(|item| one_input(item, name));
+            read.collect::<Result<Vec<_>, _>>()?
+        }
+        Some(one) => vec![one_input(one, name)?],
+    };
+    match read.is_empty() {
+        true => Err(format!("'{name}' is empty")),
+        false => Ok(read),
+    }
+}
+
+/// Reads the `prompt` of a plain completion, which may be several. With a
+/// `suffix`, a text is what comes before a gap.
+fn prompts(body: &Json) -> Result<Vec<(Input, Gathered)>, String> {
+    let read = gathered(body, "prompt")?;
+    let after = body.get("suffix").and_then(Json::as_str);
+    let Some(after) = after.filter(|after| !after.is_empty()) else {
+        return Ok(read);
+    };
+    let read = read.into_iter().map(|(input, media)| match input {
+        Input::Text(before) if media.marks.is_empty() => {
+            let gap = Gap {
+                before,
+                after: after.to_string(),
+                ..Gap::default()
+            };
+            Ok((Input::Gap(gap), media))
+        }
+        _ => Err("'suffix' is for a prompt that is a text".to_string()),
+    });
+    read.collect()
+}
+
+/// Reads one text or list of what a request has under `name`.
+fn one_input(json: &Json, name: &str) -> Result<(Input, Gathered), String> {
+    let bad = || {
+        format!(
+            "'{name}' must be a string, a list of tokens and strings, an object with a \
+             'prompt_string', or a list of those"
+        )
+    };
+    let mut media = Gathered::default();
+    let input = match json {
+        Json::String(text) => Input::Text(text.clone()),
+        Json::Array(items) if items.is_empty() => return Err(format!("'{name}' is empty")),
+        Json::Array(items) => {
+            let part = |item: &Json| match item {
+                Json::String(text) => Ok(Part::Text(text.clone())),
+                other => {
+                    let token = other.as_usize().and_then(|token| u32::try_from(token).ok());
+                    token.map(Part::Token).ok_or_else(bad)
+                }
+            };
+            Input::Mixed(items.iter().map(part).collect::<Result<_, _>>()?)
+        }
+        other => {
+            let text = other.get("prompt_string").and_then(Json::as_str);
+            let files = other.get("multimodal_data").and_then(Json::as_array);
+            for file in files.unwrap_or(&[]) {
+                let bytes = file.as_str().and_then(from_base64);
+                let bytes = bytes.ok_or("'multimodal_data' is a list of files in base64")?;
+                match bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+                    true => {
+                        let sound = wav::read(&bytes).map_err(|error| error.to_string())?;
+                        media.sounds.push(sound);
+                        media.marks.push(MediaKind::Sound);
+                    }
+                    false => {
+                        media.images.push(bytes);
+                        media.marks.push(MediaKind::Image);
+                    }
+                }
+            }
+            Input::Text(text.ok_or_else(bad)?.to_string())
+        }
+    };
+    Ok((input, media))
+}
+
 /// Reads one chat message. Content is a string, or a list of text parts,
 /// `input_audio` parts and `image_url` parts. The sounds and the files of
 /// the images go to `media`, and a [`MEDIA_MARK`] in the text stands for
@@ -885,7 +1107,7 @@ mod tests {
             (0.5, usize::MAX)
         );
         assert_eq!(sampler.dry_breakers, ["\n"]);
-        assert_eq!(sampler.order, Step::ALL);
+        assert_eq!(sampler.order, Step::DEFAULT);
         assert_eq!(sampler.seed, 42);
         // llama.cpp's form, where false bans a token.
         let pairs = Json::parse(r#"[[3, false], [4, 1]]"#).unwrap();
@@ -904,8 +1126,8 @@ mod tests {
             let body = format!(r#"{{"messages": [{{"role": "user", "content": "x"}}], {fields}}}"#);
             job(&body, Kind::Chat).unwrap()
         };
-        let asked = chat(r#""samplers": ["top_k", "infill", "temperature"]"#);
-        let order = [Step::TopK, Step::Temperature];
+        let asked = chat(r#""samplers": ["top_k", "wishes", "infill", "temperature"]"#);
+        let order = [Step::TopK, Step::Infill, Step::Temperature];
         assert_eq!(asked.options.sampler.order, order);
         let asked = chat(r#""reasoning_budget": 100"#);
         assert_eq!(asked.options.reasoning_budget, Some(100));
@@ -1053,6 +1275,134 @@ mod tests {
         );
         assert!(job(r#"{"prompt":7}"#, Kind::Text).is_err());
         assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
+    }
+
+    /// The jobs of a plain completion.
+    fn jobs(body: &str) -> Result<Vec<Job>, String> {
+        let body = Json::parse(body).unwrap();
+        Job::each_from_json(&body, Kind::Text, &SamplerConfig::default(), None)
+    }
+
+    #[test]
+    fn prompts_are_texts_tokens_or_both() {
+        let text = |text: &str| Part::Text(text.to_string());
+        let inputs = |body: &str| -> Vec<Input> {
+            let jobs = jobs(&format!(r#"{{"prompt": {body}}}"#)).unwrap();
+            jobs.into_iter().map(|job| job.input).collect()
+        };
+        let plain = |text: &str| Input::Text(text.to_string());
+        assert_eq!(inputs(r#""a""#), [plain("a")]);
+        assert_eq!(inputs(r#"["a", "b"]"#), [plain("a"), plain("b")]);
+        // Tokens in a list make it one prompt.
+        let tokens = Input::Mixed(vec![Part::Token(5), Part::Token(6)]);
+        assert_eq!(inputs("[5, 6]"), std::slice::from_ref(&tokens));
+        let mixed = Input::Mixed(vec![text("a"), Part::Token(5), text("b")]);
+        assert_eq!(inputs(r#"["a", 5, "b"]"#), std::slice::from_ref(&mixed));
+        assert_eq!(
+            inputs(r#"[[5, 6], "a", ["a", 5, "b"], {"prompt_string": "c"}]"#),
+            [tokens, plain("a"), mixed, plain("c")]
+        );
+        for bad in [
+            r#"[]"#,
+            r#"7"#,
+            r#"[[]]"#,
+            r#"[5, -1]"#,
+            r#"[5, 1.5]"#,
+            r#"[5, null]"#,
+        ] {
+            assert!(jobs(&format!(r#"{{"prompt": {bad}}}"#)).is_err(), "{bad}");
+        }
+        assert!(jobs("{}").unwrap_err().contains("missing"));
+        // Each prompt has the request's options.
+        let both = jobs(r#"{"prompt": ["a", "b"], "n_predict": 3, "n": 2}"#).unwrap();
+        assert!(
+            both.iter()
+                .all(|job| (job.options.max_tokens, job.count) == (3, 2))
+        );
+        // OpenAI's suffix makes a gap of a text.
+        let gap = jobs(r#"{"prompt": "a", "suffix": "b"}"#).unwrap();
+        let Input::Gap(gap) = &gap[0].input else {
+            panic!("expected a gap")
+        };
+        assert_eq!((gap.before.as_str(), gap.after.as_str()), ("a", "b"));
+        assert!(jobs(r#"{"prompt": [5, 6], "suffix": "b"}"#).is_err());
+    }
+
+    #[test]
+    fn gaps_in_code_are_read() {
+        let infill =
+            |body: &str| Job::infill(&Json::parse(body).unwrap(), &SamplerConfig::default(), None);
+        let job = infill(
+            r#"{"input_prefix": "a", "input_suffix": "b", "prompt": "c", "n_predict": 9,
+                "input_extra": [{"filename": "x.py", "text": "d"}, {"text": "e"}]}"#,
+        )
+        .unwrap();
+        let other = |name: &str, text: &str| (name.to_string(), text.to_string());
+        let gap = Gap {
+            before: "a".to_string(),
+            after: "b".to_string(),
+            begun: "c".to_string(),
+            others: vec![other("x.py", "d"), other("tmp", "e")],
+            suffix_first: false,
+        };
+        assert_eq!(job.input, Input::Gap(gap));
+        assert_eq!(job.options.max_tokens, 9);
+        for bad in [
+            r#"{"input_prefix": "a"}"#,
+            r#"{"input_suffix": "b"}"#,
+            r#"{"input_prefix": "a", "input_suffix": 7}"#,
+            r#"{"input_prefix": "a", "input_suffix": "b", "input_extra": ["c"]}"#,
+            r#"{"input_prefix": "a", "input_suffix": "b", "input_extra": "c"}"#,
+        ] {
+            assert!(infill(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fields_of_llama_cpps_own_are_read() {
+        let read = |fields: &str| {
+            jobs(&format!(r#"{{"prompt": "x"{fields}}}"#))
+                .unwrap()
+                .remove(0)
+        };
+        let job = read("");
+        assert_eq!((job.slot, job.keep, job.ignore_end), (None, None, false));
+        let options = job.options;
+        assert!(!options.fresh && !options.ids && !options.prompt_only);
+        assert_eq!((options.indent, options.time_limit), (0, None));
+
+        let job = read(
+            r#", "id_slot": 2, "n_keep": 5, "ignore_eos": true, "cache_prompt": false,
+                "return_tokens": true, "n_indent": 4, "t_max_predict_ms": 250"#,
+        );
+        assert_eq!(
+            (job.slot, job.keep, job.ignore_end),
+            (Some(2), Some(5), true)
+        );
+        let options = job.options;
+        assert!(options.fresh && options.ids);
+        let limit = Some(Duration::from_millis(250));
+        assert_eq!((options.indent, options.time_limit), (4, limit));
+
+        // Below zero has a meaning of its own for each of them.
+        let job = read(
+            r#", "id_slot": -1, "n_keep": -1, "n_predict": -1, "t_max_predict_ms": -1,
+                "top_k": -1, "repeat_last_n": -1, "dry_penalty_last_n": -1, "seed": -1"#,
+        );
+        assert_eq!((job.slot, job.keep), (None, Some(usize::MAX)));
+        let options = job.options;
+        assert_eq!((options.max_tokens, options.time_limit), (0, None));
+        let sampler = options.sampler;
+        assert_eq!((sampler.top_k, sampler.repeat_last_n), (0, usize::MAX));
+        assert_eq!(sampler.dry_penalty_last_n, usize::MAX);
+
+        // Its name for the limit goes first, and none of a prompt only reads
+        // it.
+        let job = read(r#", "n_predict": 3, "max_tokens": 9"#);
+        assert_eq!(job.options.max_tokens, 3);
+        for zero in [r#", "n_predict": 0"#, r#", "max_tokens": 0"#] {
+            assert!(read(zero).options.prompt_only);
+        }
     }
 
     /// Bytes in base64, with padding.

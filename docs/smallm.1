@@ -141,7 +141,7 @@ Drop tokens below this share of the best (default: the model's, else 0.05)
 Penalty on recent tokens, 1 for none (default: the model's, else 1.0)
 .TP
 \fB\-\-repeat\-last\-n\fR \fIvalue\fR
-Tokens the penalties look back (default: the model's, else 64)
+Tokens the penalties look back, \-1 for all (default: the model's, else 64)
 .TP
 \fB\-\-typical\fR \fIvalue\fR
 Keep tokens of typical surprise up to this mass, 1 for all (default: 1)
@@ -291,6 +291,9 @@ Models that stay loaded at once, when several are served (default: 2)
 \fB\-\-slot\-save\-path\fR \fIvalue\fR
 Folder that clients may save the context to and load it from (default: none)
 .TP
+\fB\-\-spm\-infill\fR
+Have the model read what is after a gap in code before what is ahead of it, as some models prefer
+.TP
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
@@ -388,7 +391,7 @@ Drop tokens below this share of the best (default: the model's, else 0.05)
 Penalty on recent tokens, 1 for none (default: the model's, else 1.0)
 .TP
 \fB\-\-repeat\-last\-n\fR \fIvalue\fR
-Tokens the penalties look back (default: the model's, else 64)
+Tokens the penalties look back, \-1 for all (default: the model's, else 64)
 .TP
 \fB\-\-typical\fR \fIvalue\fR
 Keep tokens of typical surprise up to this mass, 1 for all (default: 1)

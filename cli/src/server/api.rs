@@ -3,7 +3,8 @@
 //! | Method | Path                   | Purpose                           |
 //! |--------|------------------------|-----------------------------------|
 //! | POST   | `/v1/chat/completions` | Answers a conversation.           |
-//! | POST   | `/v1/completions`      | Completes a plain text prompt.    |
+//! | POST   | `/v1/completions`      | Completes plain text prompts.     |
+//! | POST   | `/completion`, `/infill` ... | llama.cpp's own API, see `native.rs`. |
 //! | POST   | `/v1/messages`         | Anthropic's API, see `anthropic.rs`. |
 //! | POST   | `/api/...`             | Ollama's API, see `ollama.rs`.    |
 //! | POST   | `/tokenize`            | Text to token ids.                |
@@ -15,7 +16,6 @@
 //! | POST   | `/v1/audio/speech`     | Says a text, see `speech.rs`.     |
 //! | POST   | `/tts`                 | The same in llama.cpp's shape.    |
 //! | POST   | `/v1/audio/transcriptions` | Writes down a sound, see `audio.rs`. |
-//! | GET    | `/props`               | What the model is and can do.     |
 //! | GET    | `/slots`               | What the contexts hold.           |
 //! | POST   | `/slots/N?action=`     | Saves, restores or erases one.    |
 //!
@@ -36,20 +36,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::Format;
 use smallm::decide::Decider;
-use smallm::generate::{self, Choice, Finish, Options, Overflow, Piece, Stats};
+use smallm::generate::{self, Choice, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::media::{Attachment, Kind as MediaKind, Projector};
 use smallm::model::{Embedder, Pooling, Prompt, normalize};
-use smallm::request::{Input, Job, Kind};
+use smallm::request::{self, Input, Job, Kind};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Client, Request};
 use super::pool::{Pool, Taken};
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 use super::speech::{Format as SpeechFormat, Speaking};
-
-/// The longest answer to a request that sets no limit, in contexts.
-const LONGEST: usize = 10;
 
 /// What the answers of a model took together.
 #[derive(Default)]
@@ -95,6 +92,9 @@ pub struct Server {
     pub seed: Option<u64>,
     /// Tokens to guess ahead, from `--draft-max`.
     pub guess: Option<usize>,
+    /// Whether the model reads what is after a gap in code before what is
+    /// ahead of it, from `--spm-infill`.
+    pub suffix_first: bool,
     /// Tokens a model may reason for, unless a request says otherwise.
     pub reasoning_budget: Option<usize>,
     /// Where clients may save the context, from `--slot-save-path`.
@@ -110,6 +110,7 @@ impl Server {
             model,
             seed: None,
             guess: None,
+            suffix_first: false,
             reasoning_budget: None,
             slot_folder: None,
             pool: Some(pool),
@@ -132,7 +133,11 @@ impl Server {
             (
                 "POST",
                 "/v1/chat/completions"
+                | "/chat/completions"
                 | "/v1/completions"
+                | "/completion"
+                | "/completions"
+                | "/infill"
                 | "/v1/messages"
                 | "/api/chat"
                 | "/api/generate"
@@ -143,8 +148,15 @@ impl Server {
                                /v1/audio/speech";
                 send_error(out, 501, message)
             }
-            ("POST", "/v1/chat/completions") => self.generate(request, out, Kind::Chat),
+            ("POST", "/v1/chat/completions" | "/chat/completions") => {
+                self.generate(request, out, Kind::Chat)
+            }
             ("POST", "/v1/completions") => self.generate(request, out, Kind::Text),
+            ("POST", "/completion" | "/completions") => self.completion(request, out, false),
+            ("POST", "/infill") => self.completion(request, out, true),
+            ("POST", "/v1/chat/completions/input_tokens" | "/chat/completions/input_tokens") => {
+                self.chat_tokens(request, out)
+            }
             ("POST", "/v1/messages") => self.messages(request, out),
             ("POST", "/v1/messages/count_tokens") => self.count_tokens(request, out),
             ("POST", "/api/chat") => self.ollama_answer(request, out, Kind::Chat),
@@ -157,8 +169,11 @@ impl Server {
             ("POST", "/apply-template") => self.apply_template(request, out),
             ("GET", "/slots") => self.slots(out),
             ("POST", path) if path.starts_with("/slots/") => self.slot(request, out),
-            ("POST", "/v1/embeddings" | "/embeddings") => self.embeddings(request, out),
-            ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking") => self.rerank(request, out),
+            ("POST", "/v1/embeddings") => self.embeddings(request, out),
+            ("POST", "/embedding" | "/embeddings") => self.own_embeddings(request, out),
+            ("POST", "/v1/rerank" | "/rerank" | "/v1/reranking" | "/reranking") => {
+                self.rerank(request, out)
+            }
             ("POST", "/v1/systemone") => self.decide(request, out),
             ("POST", "/v1/audio/speech" | "/audio/speech") => {
                 self.speech(request, out, SpeechFormat::Pcm16)
@@ -171,7 +186,13 @@ impl Server {
             (
                 _,
                 "/v1/chat/completions"
+                | "/chat/completions"
+                | "/v1/chat/completions/input_tokens"
+                | "/chat/completions/input_tokens"
                 | "/v1/completions"
+                | "/completion"
+                | "/completions"
+                | "/infill"
                 | "/v1/messages"
                 | "/v1/messages/count_tokens"
                 | "/api/chat"
@@ -184,10 +205,12 @@ impl Server {
                 | "/apply-template"
                 | "/slots"
                 | "/v1/embeddings"
+                | "/embedding"
                 | "/embeddings"
                 | "/v1/rerank"
                 | "/rerank"
                 | "/v1/reranking"
+                | "/reranking"
                 | "/v1/systemone"
                 | "/v1/audio/speech"
                 | "/audio/speech"
@@ -243,6 +266,7 @@ impl Server {
             sampler: SamplerConfig::default(),
             seed: None,
             guess: None,
+            suffix_first: false,
             reasoning_budget: None,
             slot_folder: None,
             next_id: AtomicU64::new(1),
@@ -270,6 +294,20 @@ impl Server {
         }
     }
 
+    /// The tokens of a text to embed, with those that the model wants around
+    /// it. A list of tokens is read as it is.
+    pub(super) fn embedded_tokens(
+        &self,
+        embedder: &Embedder,
+        input: &Input,
+    ) -> smallm::Result<Vec<u32>> {
+        match input {
+            Input::Text(text) => Ok(embedder.tokens(text)),
+            Input::Mixed(parts) => request::mixed_tokens(self.model.tokenizer(), parts),
+            _ => Err(smallm::Error::unsupported("anything but texts here")),
+        }
+    }
+
     /// Handles `/v1/embeddings` in OpenAI's shape: `{"input": text}` or a
     /// list of texts, to one embedding of length one per text. `dimensions`
     /// keeps that many of its first floats, which models made for it allow,
@@ -279,14 +317,9 @@ impl Server {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
         };
-        let texts: Vec<String> = match body.get("input") {
-            Some(Json::String(text)) => vec![text.clone()],
-            Some(Json::Array(items)) if items.iter().all(|item| item.as_str().is_some()) => items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_string)
-                .collect(),
-            _ => return send_error(out, 400, "'input' must be a string or a list of strings"),
+        let inputs = match request::inputs(&body, "input") {
+            Ok(inputs) => inputs,
+            Err(message) => return send_error(out, 400, &message),
         };
         let Some(mut embedder) = self.embedder(out)? else {
             return Ok(());
@@ -296,12 +329,14 @@ impl Server {
         }
         let dimensions = body.get("dimensions").and_then(Json::as_usize);
         let base64 = body.get("encoding_format").and_then(Json::as_str) == Some("base64");
-        let mut data = Vec::with_capacity(texts.len());
+        let mut data = Vec::with_capacity(inputs.len());
         let mut used = 0;
-        for (index, text) in texts.iter().enumerate() {
-            let tokens = embedder.tokens(text);
-            used += tokens.len();
-            let mut vector = match embedder.embed(&tokens) {
+        for (index, input) in inputs.iter().enumerate() {
+            let vector = self.embedded_tokens(&embedder, input).and_then(|tokens| {
+                used += tokens.len();
+                embedder.embed(&tokens)
+            });
+            let mut vector = match vector {
                 Ok(vector) => vector,
                 Err(error) => return send_error(out, 400, &error.to_string()),
             };
@@ -506,6 +541,19 @@ impl Server {
         }
     }
 
+    /// Every prompt of a request as tokens, and the contexts to read them
+    /// with.
+    pub(super) fn prepare_each(&self, jobs: Vec<Job>) -> Result<(&Pool, Vec<Asked>), String> {
+        let mut asked = Vec::with_capacity(jobs.len());
+        let mut contexts = None;
+        for mut job in jobs {
+            let (pool, tokens) = self.prepare(&mut job)?;
+            contexts = Some(pool);
+            asked.push(Asked { job, tokens });
+        }
+        Ok((contexts.ok_or("there is no prompt")?, asked))
+    }
+
     /// The prompt of a request as tokens, and the contexts to read it with.
     /// The request takes the server's choices where it has none of its own.
     pub(super) fn prepare(&self, job: &mut Job) -> Result<(&Pool, Vec<u32>), String> {
@@ -516,6 +564,12 @@ impl Server {
         let format = self.template.as_ref();
         if job.is_chat() && format.is_none() {
             return Err("this model has no chat format. Use /v1/completions.".to_string());
+        }
+        if let Some(slot) = job.slot.filter(|&slot| slot >= pool.len()) {
+            return Err(format!("there is no slot {slot}"));
+        }
+        if let Input::Gap(gap) = &mut job.input {
+            gap.suffix_first = self.suffix_first;
         }
         let tokens = match job.sounds.is_empty() && job.images.is_empty() {
             true => job
@@ -529,9 +583,14 @@ impl Server {
                 tokens
             }
         };
+        if job.ignore_end {
+            let ends = self.model.tokenizer().end_tokens().iter();
+            let never = ends.map(|&token| (token, f32::NEG_INFINITY));
+            job.options.sampler.logit_bias.extend(never);
+        }
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {
-            job.options.max_tokens = LONGEST * pool.n_ctx();
+            job.options.max_tokens = pool.longest();
         }
         job.options.guess = self.guess;
         if job.options.reasoning_budget.is_none() {
@@ -624,67 +683,6 @@ impl Server {
         totals.seconds += writing.as_secs_f64();
     }
 
-    /// What `GET /props` says of this model, with the fields of llama.cpp's
-    /// server that have a meaning here.
-    fn props(&self) -> Json {
-        let tokenizer = self.model.tokenizer();
-        let text_of = |token: Option<u32>| {
-            let text = token.map(|token| tokenizer.token_text(token));
-            Json::string(String::from_utf8_lossy(text.unwrap_or_default()))
-        };
-        let count = |n: usize| Json::Number(n as f64);
-        let reads = |kind| Json::Bool(self.reads(kind));
-        let mut settings = vec![(
-            "params".to_string(),
-            Json::object([
-                (
-                    "temperature",
-                    Json::Number(f64::from(self.sampler.temperature)),
-                ),
-                ("top_k", count(self.sampler.top_k)),
-                ("top_p", Json::Number(f64::from(self.sampler.top_p))),
-                ("min_p", Json::Number(f64::from(self.sampler.min_p))),
-            ]),
-        )];
-        if let Some(pool) = &self.pool {
-            settings.push(("n_ctx".to_string(), count(pool.n_ctx())));
-        }
-        let slots = self.pool.as_ref().map_or(0, Pool::len);
-        let mut props = vec![
-            ("default_generation_settings", Json::Object(settings)),
-            ("total_slots", count(slots)),
-            ("model_alias", Json::string(&self.model_id)),
-            (
-                "modalities",
-                Json::object([
-                    ("vision", reads(MediaKind::Image)),
-                    ("audio", reads(MediaKind::Sound)),
-                ]),
-            ),
-            (
-                "chat_template",
-                Json::string(self.model.chat_template().unwrap_or_default()),
-            ),
-            ("bos_token", text_of(tokenizer.bos())),
-            ("eos_token", text_of(tokenizer.eos())),
-            (
-                "build_info",
-                Json::string(format!("smallm {}", smallm::VERSION)),
-            ),
-        ];
-        let voices = self.speaking.as_ref().map(Speaking::voices);
-        if let Some(voices) = voices.filter(|voices| !voices.is_empty()) {
-            let voices = voices.into_iter().map(Json::string).collect();
-            props.push(("voices", Json::Array(voices)));
-        }
-        let props = props.into_iter();
-        Json::Object(
-            props
-                .map(|(name, value)| (name.to_string(), value))
-                .collect(),
-        )
-    }
-
     /// Whether requests may hold images or sounds. A speech model's encoder of
     /// sounds is for the voices it clones.
     pub(super) fn reads(&self, kind: MediaKind) -> bool {
@@ -742,18 +740,19 @@ impl Server {
         out: &mut impl Client,
         kind: Kind,
     ) -> std::io::Result<()> {
-        let parsed = parse_body(request)
-            .and_then(|body| Job::from_json(&body, kind, &self.sampler, self.seed));
-        let mut job = match parsed {
-            Ok(job) => job,
+        let read = parse_body(request)
+            .and_then(|body| Job::each_from_json(&body, kind, &self.sampler, self.seed))
+            .and_then(|jobs| self.prepare_each(jobs));
+        let (pool, asked) = match read {
+            Ok(read) => read,
             Err(message) => return send_error(out, 400, &message),
         };
-
-        let (pool, tokens) = match self.prepare(&mut job) {
-            Ok(prepared) => prepared,
-            Err(message) => return send_error(out, 400, &message),
-        };
-        let mut session = pool.take(&tokens);
+        let job = &asked[0].job;
+        let encodes = self.model.decoder_start().is_some();
+        if job.echo && job.options.probabilities.is_some() && encodes {
+            let message = "the probabilities of a prompt that an encoder reads";
+            return send_error(out, 400, &smallm::Error::unsupported(message).to_string());
+        }
 
         let prefix = match kind {
             Kind::Chat => "chatcmpl",
@@ -769,76 +768,20 @@ impl Server {
             model: &self.model_id,
             kind,
             tokenizer: self.model.tokenizer(),
+            drawn: job.options.drawn,
         };
-
-        // The prompt comes back first when the request asks for it, and its
-        // tokens with how likely each one was.
-        let mut begun = Answer::default();
-        if let (true, Input::Text(prompt)) = (job.echo, &job.input) {
-            begun.text.push_str(prompt);
-        }
-        if job.options.probabilities.is_some() {
-            begun.tokens = Some(Vec::new());
-        }
-        if let (true, Some(top)) = (job.echo, job.options.probabilities) {
-            match score_prompt(&mut session, &tokens, top) {
-                Ok(scored) => begun.tokens = Some(scored),
-                Err(error) => return send_error(out, 400, &error.to_string()),
-            }
-        }
-
         if job.stream {
             http::start_events(out)?;
-            for index in 0..job.count {
-                if kind == Kind::Chat {
-                    let first = envelope.chunk(index, Some("assistant"), Some(""), None, None);
-                    http::send_event(out, &first.to_text())?;
-                }
-                if job.echo {
-                    let logprobs = begun.tokens.as_ref();
-                    let logprobs = logprobs.map(|tokens| envelope.logprobs(tokens, 0));
-                    let first = envelope.chunk(index, None, Some(&begun.text), logprobs, None);
-                    http::send_event(out, &first.to_text())?;
-                }
-            }
         }
 
-        // Answers beyond the first go on from what it has read of the
-        // prompt, in contexts that are free, and at the same time. Those
-        // to a prompt with images follow each other in one context, which
-        // reads the images once.
-        let count = if job.media.is_some() { 1 } else { job.count };
-        let others = match others(pool, &mut session, &tokens, count) {
-            Ok(others) => others,
-            Err(error) => return send_error(out, 400, &error.to_string()),
-        };
+        // The answers to all prompts, those to the first one first.
         let writer = Mutex::new(&mut *out);
-        let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
-        let answer = |session: &mut Session| loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= job.count {
-                break;
-            }
-            let result = self.answer(session, &tokens, &job, index, &begun, &envelope, &writer);
-            done.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((index, result));
-        };
-        let answer = &answer;
-        std::thread::scope(|scope| {
-            for mut other in others {
-                scope.spawn(move || answer(&mut other));
-            }
-            answer(&mut session);
+        let done = together(&asked, pool.len(), |number, asked| {
+            let first = number * asked.job.count;
+            self.answers(pool, asked, first, &envelope, &writer)
         });
-        drop(session);
-
-        let mut done = done
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        done.sort_by_key(|(index, _)| *index);
-        let mut answers = Vec::with_capacity(done.len());
-        for (_, result) in done {
+        let mut answers = Vec::new();
+        for result in done.into_iter().flatten() {
             match result {
                 Ok(answer) => answers.push(answer),
                 Err(error) if job.stream => {
@@ -848,31 +791,116 @@ impl Server {
             }
         }
         if !job.stream {
-            return send_json(out, 200, &envelope.complete(&answers));
+            return send_json(out, 200, &envelope.complete(&answers, job.count));
         }
         if job.include_usage {
             let stats: Vec<&Stats> = answers.iter().map(|(_, stats)| stats).collect();
-            http::send_event(out, &envelope.usage_chunk(&stats).to_text())?;
+            http::send_event(out, &envelope.usage_chunk(&stats, job.count).to_text())?;
         }
         http::send_event(out, "[DONE]")
     }
 
+    /// The answers to one prompt, as many as its job says. They count from
+    /// `first` in the response.
+    fn answers(
+        &self,
+        pool: &Pool,
+        asked: &Asked,
+        first: usize,
+        envelope: &Envelope<'_>,
+        out: &Mutex<&mut impl Client>,
+    ) -> Vec<smallm::Result<(Answer, Stats)>> {
+        let Asked { job, tokens } = asked;
+        let mut session = asked.context(pool);
+
+        // The prompt comes back first when the request asks for it, and its
+        // tokens with how likely each one was.
+        let mut begun = Answer::default();
+        if job.echo {
+            begun.text = match &job.input {
+                Input::Text(prompt) => prompt.clone(),
+                _ => self.model.tokenizer().decode(tokens, false),
+            };
+        }
+        if job.options.probabilities.is_some() {
+            begun.tokens = Some(Vec::new());
+        }
+        if let (true, Some(top)) = (job.echo, job.options.probabilities) {
+            match score_prompt(&mut session, tokens, top) {
+                Ok(scored) => begun.tokens = Some(scored),
+                Err(error) => return vec![Err(error)],
+            }
+        }
+        if job.stream {
+            if let Err(error) = begin(job, first, &begun, envelope, out) {
+                return vec![Err(error.into())];
+            }
+        }
+        self.answer_each(pool, session, asked, |session, index| {
+            self.answer(session, asked, first + index, &begun, envelope, out)
+        })
+    }
+
+    /// Has `answer` answer a prompt as many times as its job says, in
+    /// `session`, which a context of `pool` was chosen for, and in others that
+    /// are free. The answers come in order.
+    pub(super) fn answer_each<T: Send>(
+        &self,
+        pool: &Pool,
+        mut session: Taken<'_>,
+        asked: &Asked,
+        answer: impl Fn(&mut Taken<'_>, usize) -> smallm::Result<T> + Sync,
+    ) -> Vec<smallm::Result<T>> {
+        // Answers beyond the first go on from what it has read of the
+        // prompt, in contexts that are free, and at the same time. Those
+        // to a prompt with images follow each other in one context, which
+        // reads the images once.
+        let Asked { job, tokens } = asked;
+        let count = if job.media.is_some() { 1 } else { job.count };
+        let others = match others(pool, &mut session, tokens, count) {
+            Ok(others) => others,
+            Err(error) => return vec![Err(error)],
+        };
+        let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let work = |session: &mut Taken<'_>| loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= job.count {
+                break;
+            }
+            let result = answer(session, index);
+            done.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((index, result));
+        };
+        let work = &work;
+        std::thread::scope(|scope| {
+            for mut other in others {
+                scope.spawn(move || work(&mut other));
+            }
+            work(&mut session);
+        });
+        drop(session);
+        let mut done = done
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        done.sort_by_key(|(index, _)| *index);
+        done.into_iter().map(|(_, result)| result).collect()
+    }
+
     /// Writes answer `index` to a request, or collects it. `begun` is what
     /// each one starts with.
-    #[allow(clippy::too_many_arguments)]
     fn answer(
         &self,
         session: &mut Session,
-        tokens: &[u32],
-        job: &Job,
+        asked: &Asked,
         index: usize,
         begun: &Answer,
         envelope: &Envelope<'_>,
         out: &Mutex<&mut impl Client>,
     ) -> smallm::Result<(Answer, Stats)> {
+        let Asked { job, tokens } = asked;
         let out = || out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut options = job.options.clone();
-        options.sampler.seed = options.sampler.seed.wrapping_add(index as u64);
+        let options = asked.options(index % job.count);
         let mut answer = begun.clone();
         let mut sent = answer.text.chars().count();
         let stats = run(session, tokens, job, &options, |piece| {
@@ -914,6 +942,100 @@ impl Server {
     }
 }
 
+/// One prompt of a request, and its tokens.
+pub(super) struct Asked {
+    pub job: Job,
+    pub tokens: Vec<u32>,
+}
+
+/// Waits for a context to answer `job` in, whose prompt is `tokens`: the one
+/// that the request names, or the one that holds most of the prompt.
+pub(super) fn context<'p>(pool: &'p Pool, job: &Job, tokens: &[u32]) -> Taken<'p> {
+    let named = job.slot.and_then(|slot| pool.take_slot(slot));
+    named.unwrap_or_else(|| match job.options.fresh {
+        // What others have read may stay when all of this is read anyway.
+        true => pool.take(&[]),
+        false => pool.take(tokens),
+    })
+}
+
+impl Asked {
+    /// Waits for a context to answer in.
+    pub fn context<'p>(&self, pool: &'p Pool) -> Taken<'p> {
+        context(pool, &self.job, &self.tokens)
+    }
+
+    /// The options of answer `index` to the prompt, which has a seed of its
+    /// own.
+    pub fn options(&self, index: usize) -> Options {
+        let mut options = self.job.options.clone();
+        options.sampler.seed = options.sampler.seed.wrapping_add(index as u64);
+        options
+    }
+}
+
+/// What `work` makes of each of `items`, in their order. Up to `at_once` are
+/// worked on at the same time.
+pub(super) fn together<T: Sync, R: Send>(
+    items: &[T],
+    at_once: usize,
+    work: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let turns = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            match items.get(index) {
+                Some(item) => done.push((index, work(index, item))),
+                None => break done,
+            }
+        }
+    };
+    let turns = &turns;
+    let mut done = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..items.len().min(at_once))
+            .map(|_| scope.spawn(turns))
+            .collect();
+        let mut done = turns();
+        for other in others {
+            match other.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, made)| made).collect()
+}
+
+/// Begins the stream of the answers to a prompt, which count from `first`:
+/// with the role of who answers a chat, and with the prompt itself when the
+/// request asks for it.
+fn begin(
+    job: &Job,
+    first: usize,
+    begun: &Answer,
+    envelope: &Envelope<'_>,
+    out: &Mutex<&mut impl Client>,
+) -> std::io::Result<()> {
+    let mut out = out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for index in first..first + job.count {
+        if job.is_chat() {
+            let role = envelope.chunk(index, Some("assistant"), Some(""), None, None);
+            http::send_event(&mut **out, &role.to_text())?;
+        }
+        if job.echo {
+            let logprobs = begun.tokens.as_ref();
+            let logprobs = logprobs.map(|tokens| envelope.logprobs(tokens, 0));
+            let echo = envelope.chunk(index, None, Some(&begun.text), logprobs, None);
+            http::send_event(&mut **out, &echo.to_text())?;
+        }
+    }
+    Ok(())
+}
+
 /// Contexts for more answers to one request than one, as far as there are
 /// free ones. They go on from what `session` reads of the prompt: all but its
 /// last token, which every answer evaluates anew.
@@ -953,8 +1075,7 @@ pub(super) fn parse_body(request: &Request) -> Result<Json, String> {
         .and_then(Json::parse)
 }
 
-/// Generates for a request. One that asks for no tokens only has its prompt
-/// read.
+/// Generates for a request.
 pub(super) fn run(
     session: &mut Session,
     tokens: &[u32],
@@ -962,26 +1083,10 @@ pub(super) fn run(
     options: &Options,
     on_piece: impl FnMut(Piece<'_>) -> bool,
 ) -> smallm::Result<Stats> {
-    if !job.prompt_only {
-        return match &job.media {
-            Some(prompt) => generate::run_prompt_with(session, prompt, options, on_piece),
-            None => generate::run_tokens_with(session, tokens, options, on_piece),
-        };
+    match &job.media {
+        Some(prompt) => generate::run_prompt_with(session, prompt, options, on_piece),
+        None => generate::run_tokens_with(session, tokens, options, on_piece),
     }
-    Ok(Stats {
-        prompt_tokens: tokens.len(),
-        reused_tokens: 0,
-        prompt_time: Duration::ZERO,
-        generated_tokens: 0,
-        generate_time: Duration::ZERO,
-        guessed_tokens: 0,
-        accepted_tokens: 0,
-        finish: Finish::Length,
-        context_tokens: session.tokens().len(),
-        context_size: session.n_ctx(),
-        dropped_tokens: 0,
-        context_bytes: session.cache_bytes(),
-    })
 }
 
 /// Reads a prompt, and finds how likely each of its tokens was after the

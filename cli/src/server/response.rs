@@ -42,6 +42,8 @@ pub struct Envelope<'a> {
     pub model: &'a str,
     pub kind: Kind,
     pub tokenizer: &'a Tokenizer,
+    /// Whether the probabilities are those after the sampling steps.
+    pub drawn: bool,
 }
 
 impl Envelope<'_> {
@@ -54,8 +56,8 @@ impl Envelope<'_> {
         ]
     }
 
-    /// A whole, unstreamed response.
-    pub fn complete(&self, answers: &[(Answer, Stats)]) -> Json {
+    /// A whole, unstreamed response, with `each` answers to each prompt.
+    pub fn complete(&self, answers: &[(Answer, Stats)], each: usize) -> Json {
         let object = match self.kind {
             Kind::Chat => "chat.completion",
             Kind::Text => "text_completion",
@@ -66,7 +68,7 @@ impl Envelope<'_> {
         let mut members = self.base(object);
         members.push(("choices".to_string(), choices));
         let all: Vec<&Stats> = answers.iter().map(|(_, stats)| stats).collect();
-        members.push(("usage".to_string(), usage(&all)));
+        members.push(("usage".to_string(), usage(&all, each)));
         members.extend(all.first().map(|s| ("timings".to_string(), timings(s))));
         Json::Object(members)
     }
@@ -155,28 +157,8 @@ impl Envelope<'_> {
         let number = |value: f32| Json::Number(f64::from(value));
         match self.kind {
             Kind::Chat => {
-                // The token, as text, as a number and in bytes.
-                let spell = |token: u32, log_probability: f32| {
-                    let mut bytes = Vec::new();
-                    self.tokenizer.append_piece(token, true, &mut bytes);
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    let bytes = bytes.iter().map(|&byte| Json::Number(f64::from(byte)));
-                    vec![
-                        ("id".to_string(), Json::Number(f64::from(token))),
-                        ("token".to_string(), Json::string(text)),
-                        ("bytes".to_string(), Json::Array(bytes.collect())),
-                        ("logprob".to_string(), number(log_probability)),
-                    ]
-                };
-                let content = tokens.iter().filter_map(|scored| {
-                    let choice = scored.choice.as_ref()?;
-                    let mut members = spell(choice.token, choice.log_probability);
-                    let top = choice.top.iter();
-                    let top = top.map(|&(token, value)| Json::Object(spell(token, value)));
-                    members.push(("top_logprobs".to_string(), Json::Array(top.collect())));
-                    Some(Json::Object(members))
-                });
-                Json::object([("content", Json::Array(content.collect()))])
+                let content = probabilities(self.tokenizer, tokens, self.drawn);
+                Json::object([("content", content)])
             }
             Kind::Text => {
                 let text = |token: u32| {
@@ -240,7 +222,7 @@ impl Envelope<'_> {
     }
 
     /// The closing event that carries token counts, when a client asks.
-    pub fn usage_chunk(&self, stats: &[&Stats]) -> Json {
+    pub fn usage_chunk(&self, stats: &[&Stats], each: usize) -> Json {
         let object = if self.kind == Kind::Chat {
             "chat.completion.chunk"
         } else {
@@ -248,19 +230,63 @@ impl Envelope<'_> {
         };
         let mut members = self.base(object);
         members.push(("choices".to_string(), Json::Array(Vec::new())));
-        members.push(("usage".to_string(), usage(stats)));
+        members.push(("usage".to_string(), usage(stats, each)));
         Json::Object(members)
     }
 }
 
-fn usage(answers: &[&Stats]) -> Json {
-    // Several answers to one request share its prompt.
-    let prompt = answers.first().map_or(0, |stats| stats.prompt_tokens);
+/// How likely the model found each of `tokens`, and the most likely ones in
+/// its place, in the shape that llama.cpp's own API and OpenAI's chats share.
+/// A token is given as text, as a number and in bytes. The probabilities
+/// after the sampling steps, `drawn`, are not logarithms, and have names of
+/// their own.
+pub fn probabilities(tokenizer: &Tokenizer, tokens: &[Scored], drawn: bool) -> Json {
+    let names = match drawn {
+        true => ("prob", "top_probs"),
+        false => ("logprob", "top_logprobs"),
+    };
+    let spell = |token: u32, log_probability: f32| {
+        let value = match drawn {
+            true => log_probability.exp(),
+            false => log_probability,
+        };
+        let mut bytes = Vec::new();
+        tokenizer.append_piece(token, true, &mut bytes);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let bytes = bytes.iter().map(|&byte| Json::Number(f64::from(byte)));
+        vec![
+            ("id".to_string(), Json::Number(f64::from(token))),
+            ("token".to_string(), Json::string(text)),
+            ("bytes".to_string(), Json::Array(bytes.collect())),
+            (names.0.to_string(), Json::Number(f64::from(value))),
+        ]
+    };
+    let content = tokens.iter().filter_map(|scored| {
+        let choice = scored.choice.as_ref()?;
+        let mut members = spell(choice.token, choice.log_probability);
+        let top = choice.top.iter();
+        let top = top.map(|&(token, value)| Json::Object(spell(token, value)));
+        members.push((names.1.to_string(), Json::Array(top.collect())));
+        Some(Json::Object(members))
+    });
+    Json::Array(content.collect())
+}
+
+/// The tokens that a request read and had written. The `each` answers to one
+/// prompt share it, and the first of them is the one that read it. The cached
+/// tokens are those that were in its context before.
+fn usage(answers: &[&Stats], each: usize) -> Json {
+    let count = |tokens: usize| Json::Number(tokens as f64);
+    let firsts = || answers.iter().step_by(each);
+    let read: usize = firsts().map(|stats| stats.prompt_tokens).sum();
+    let cached = firsts().map(|stats| stats.reused_tokens).sum();
     let generated: usize = answers.iter().map(|stats| stats.generated_tokens).sum();
+    let details = Json::object([("cached_tokens", count(cached))]);
     Json::object([
-        ("prompt_tokens", Json::Number(prompt as f64)),
-        ("completion_tokens", Json::Number(generated as f64)),
-        ("total_tokens", Json::Number((prompt + generated) as f64)),
+        ("prompt_tokens", count(read)),
+        ("completion_tokens", count(generated)),
+        ("total_tokens", count(read + generated)),
+        ("prompt_tokens_details", details),
     ])
 }
 
@@ -407,6 +433,7 @@ mod tests {
             guessed_tokens: 0,
             accepted_tokens: 0,
             finish: Finish::Length,
+            stop: None,
             context_tokens: 8,
             context_size: 64,
             dropped_tokens: 0,
@@ -423,8 +450,9 @@ mod tests {
             model: "m",
             kind: Kind::Chat,
             tokenizer: &tokenizer,
+            drawn: false,
         };
-        let full = chat.complete(&[(answer("hi", ""), stats())]);
+        let full = chat.complete(&[(answer("hi", ""), stats())], 1);
         assert_eq!(
             full.get("object").unwrap().as_str(),
             Some("chat.completion")
@@ -438,7 +466,7 @@ mod tests {
                 .get("reasoning_content")
                 .is_none()
         );
-        let thought = chat.complete(&[(answer("hi", "plan"), stats())]);
+        let thought = chat.complete(&[(answer("hi", "plan"), stats())], 1);
         let message = thought.get("choices").unwrap().as_array().unwrap()[0]
             .get("message")
             .unwrap();
@@ -501,8 +529,9 @@ mod tests {
             model: "m",
             kind: Kind::Text,
             tokenizer: &tokenizer,
+            drawn: false,
         };
-        let full = text.complete(&[(answer("out", ""), stats())]);
+        let full = text.complete(&[(answer("out", ""), stats())], 1);
         assert_eq!(
             full.get("choices").unwrap().as_array().unwrap()[0]
                 .get("text")
@@ -511,7 +540,7 @@ mod tests {
             Some("out")
         );
         assert!(
-            text.usage_chunk(&[&stats()])
+            text.usage_chunk(&[&stats()], 1)
                 .get("choices")
                 .unwrap()
                 .as_array()
@@ -529,6 +558,7 @@ mod tests {
             model: "m",
             kind,
             tokenizer: &tokenizer,
+            drawn: false,
         };
         let choice = Choice {
             token: 3,
@@ -555,7 +585,7 @@ mod tests {
         // They are part of the choice, whole or streamed.
         let mut whole = answer("ab", "");
         whole.tokens = Some(vec![Scored::from(&choice)]);
-        let full = envelope(Kind::Text).complete(&[(whole.clone(), stats())]);
+        let full = envelope(Kind::Text).complete(&[(whole.clone(), stats())], 1);
         let choice = &full.get("choices").unwrap().as_array().unwrap()[0];
         assert!(choice.get("logprobs").unwrap().get("tokens").is_some());
         let chunk = envelope(Kind::Chat).chunk(0, None, Some("ab"), Some(chat), None);
@@ -572,6 +602,7 @@ mod tests {
             model: "m",
             kind: Kind::Chat,
             tokenizer: &tokenizer,
+            drawn: false,
         };
         let call = ToolCall {
             id: "a1".to_string(),
@@ -580,7 +611,7 @@ mod tests {
         };
         let mut whole = answer("", "");
         whole.calls.push(call.clone());
-        let full = envelope.complete(&[(whole.clone(), stats())]);
+        let full = envelope.complete(&[(whole.clone(), stats())], 1);
         let choice = &full.get("choices").unwrap().as_array().unwrap()[0];
         let message = choice.get("message").unwrap();
         assert_eq!(message.get("content"), Some(&Json::Null));

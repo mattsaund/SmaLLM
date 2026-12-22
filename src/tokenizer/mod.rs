@@ -24,6 +24,7 @@
 //! The vocabulary is never copied out of the model file. See `vocab.rs`.
 
 mod compose;
+mod infill;
 mod merge;
 mod plamo;
 mod pretok;
@@ -46,6 +47,7 @@ use std::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
+pub use infill::{Gap, InfillTokens};
 use pretok::PreTokenizer;
 use vocab::{HASH_SEED, Index, StringTable, hash_more};
 
@@ -147,6 +149,7 @@ pub struct Tokenizer {
     add_space_prefix: bool,
     /// Tokens that end generation.
     end_tokens: Vec<u32>,
+    infill: InfillTokens,
     /// The unknown token, and the separator that ends a WordPiece input.
     unk: Option<u32>,
     sep: Option<u32>,
@@ -214,6 +217,7 @@ impl Tokenizer {
             add_eos: false,
             add_space_prefix: false,
             end_tokens: Vec::new(),
+            infill: InfillTokens::default(),
             unk: None,
             sep: None,
             add_sep: false,
@@ -396,6 +400,7 @@ impl Tokenizer {
             add_eos,
             add_space_prefix,
             end_tokens: Vec::new(),
+            infill: InfillTokens::default(),
             unk,
             sep,
             add_sep: file
@@ -448,7 +453,10 @@ impl Tokenizer {
         // Generation stops at the model's own end tokens and at any token
         // whose text is a known end marker. Those are control tokens even
         // when the file does not say so.
+        let infill = InfillTokens::find(file, &mut tokenizer);
+        tokenizer.infill = infill;
         let mut end_tokens: Vec<u32> = [eos, eot, eom].into_iter().flatten().collect();
+        end_tokens.extend(infill.ends());
         let marked: Vec<u32> = END_TOKENS
             .iter()
             .filter_map(|text| tokenizer.find(text.as_bytes()))
@@ -557,6 +565,16 @@ impl Tokenizer {
     /// True when `token` ends generation.
     pub fn is_end(&self, token: u32) -> bool {
         self.end_tokens.contains(&token)
+    }
+
+    /// The tokens that end generation.
+    pub fn end_tokens(&self) -> &[u32] {
+        &self.end_tokens
+    }
+
+    /// The tokens that mark a gap for the model to fill.
+    pub fn infill(&self) -> InfillTokens {
+        self.infill
     }
 
     /// True when `token` is an ordinary token of text, not a control,

@@ -18,6 +18,7 @@ side of that comparison.
 | `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
 | `prompt.cpp` | The prompts that speech models' "tts" templates write, rendered by llama.cpp's own Jinja engine, for `tests/golden/tts`. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
+| `sampling.py` | Asks llama.cpp's server how likely each token is after its sampling steps, for `tests/golden/sampling.json`. |
 | `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine, and the characters of a text composed for the models that compose them. |
 
 The golden files are checked in, so running the tests needs none of this.

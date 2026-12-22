@@ -21,7 +21,7 @@ use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
     describe, load_model, overflow_options, sampler_config, session_config,
 };
-use crate::args::{self, Args, Spec, value};
+use crate::args::{self, Args, Spec, switch, value};
 use crate::models;
 use crate::server::api::Server;
 use crate::server::hub::Hub;
@@ -34,7 +34,7 @@ const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 13] = [
+const SPECS: [Spec; 14] = [
     value(
         "host",
         None,
@@ -56,6 +56,12 @@ const SPECS: [Spec; 13] = [
         "slot-save-path",
         None,
         "Folder that clients may save the context to and load it from (default: none)",
+    ),
+    switch(
+        "spm-infill",
+        None,
+        "Have the model read what is after a gap in code before what is ahead of it, \
+         as some models prefer",
     ),
     POOLING,
     MMPROJ,
@@ -268,6 +274,7 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     server.guess = super::guess_option(args)?;
     server.reasoning_budget = super::reasoning_budget(args)?;
     server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
+    server.suffix_first = args.given("spm-infill");
     Ok(server)
 }
 

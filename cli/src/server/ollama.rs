@@ -24,7 +24,7 @@ use smallm::media::Kind as MediaKind;
 use smallm::model::{Pooling, normalize};
 use smallm::request::{Job, Kind};
 
-use super::api::{Server, parse_body, run, send_json};
+use super::api::{Server, context, parse_body, run, send_json};
 use super::http::{self, Client, Request};
 
 /// A list of members under construction.
@@ -53,7 +53,7 @@ impl Server {
             Ok(read) => read,
             Err(message) => return refuse(out, &message),
         };
-        let mut session = pool.take(&tokens);
+        let mut session = context(pool, &job, &tokens);
         let line = |text: &str, reasoning: &str, calls: &[ToolCall], end: Members| {
             self.ollama_line(kind, (text, reasoning), calls, end)
         };
@@ -95,10 +95,13 @@ impl Server {
         }
     }
 
-    /// Whether a prompt is completed as it is: when the request says so, or
-    /// the model has no chat format to answer it with.
+    /// Whether a prompt is completed as it is: when the request says so, when
+    /// it has what comes after the answer, or when the model has no chat
+    /// format to answer it with.
     fn completes(&self, body: &Json) -> bool {
-        body.get("raw") == Some(&Json::Bool(true)) || self.template.is_none()
+        body.get("raw") == Some(&Json::Bool(true))
+            || suffix(body).is_some()
+            || self.template.is_none()
     }
 
     /// One line of an answer. The last one has `end`.
@@ -215,6 +218,9 @@ impl Server {
             }
             None if self.embedder.is_some() => capabilities = vec![Json::string("embedding")],
             None => {}
+        }
+        if self.pool.is_some() && model.tokenizer().infill().fill_gaps() {
+            capabilities.push(Json::string("insert"));
         }
         if self.reads(MediaKind::Image) {
             capabilities.push(Json::string("vision"));
@@ -355,7 +361,12 @@ fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
         (Kind::Text, Some(_)) if raw && !images.is_empty() => {
             return Err("images go with a question, not a raw prompt".to_string());
         }
-        (Kind::Text, Some(prompt @ Json::String(_))) if raw => set("prompt", prompt.clone()),
+        (Kind::Text, Some(prompt @ Json::String(_))) if raw => {
+            set("prompt", prompt.clone());
+            if let Some(suffix) = suffix(body) {
+                set("suffix", Json::string(suffix));
+            }
+        }
         (Kind::Text, Some(prompt @ Json::String(_))) => {
             let system = body.get("system").map(|system| message("system", system));
             let content = with_images(prompt, images)?;
@@ -397,6 +408,12 @@ fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
         }
     }
     Ok(Json::Object(members))
+}
+
+/// What comes after the answer to a prompt, which then is a gap to fill.
+fn suffix(body: &Json) -> Option<&str> {
+    let suffix = body.get("suffix").and_then(Json::as_str);
+    suffix.filter(|suffix| !suffix.is_empty())
 }
 
 /// A message of Ollama's form in OpenAI's. They differ in the calls' shape,
@@ -494,6 +511,15 @@ mod tests {
         assert_eq!(
             translated(r#"{"prompt": "Once"}"#, Kind::Text, true).unwrap(),
             r#"{"prompt":"Once"}"#
+        );
+        // An empty suffix is none.
+        assert_eq!(
+            translated(r#"{"prompt": "Once", "suffix": ""}"#, Kind::Text, true).unwrap(),
+            r#"{"prompt":"Once"}"#
+        );
+        assert_eq!(
+            translated(r#"{"prompt": "Once", "suffix": "end"}"#, Kind::Text, true).unwrap(),
+            r#"{"prompt":"Once","suffix":"end"}"#
         );
         for bad in [r#"{"prompt": "x", "images": [7]}"#, r#"{"system": "x"}"#] {
             assert!(translated(bad, Kind::Text, false).is_err(), "{bad}");

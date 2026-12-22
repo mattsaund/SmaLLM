@@ -118,6 +118,7 @@ SmaLLM/
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── compose.rs       characters composed (NFC), and which models do that
+│   │   ├── infill.rs        the tokens and prompts that have a model fill a gap in code
 │   │   ├── merge.rs         the pair merging loop both kinds share
 │   │   ├── pretok.rs        word splitting: fast scanners and the families
 │   │   ├── pretok_table.rs  each BPE family's rules, from tools/gen_pretok.py
@@ -335,6 +336,7 @@ SmaLLM/
 │   │       └── tests.rs     its tests
 │   ├── sampler.rs           picks the next token
 │   ├── sampler/dry.rs       the penalty on repeated sequences
+│   ├── sampler/infill.rs    the step that ends what fills a gap in code
 │   ├── request.rs           requests as JSON, for the server and the C API
 │   ├── decide.rs            decision models: questions answered without text
 │   ├── decide/tests.rs      its tests
@@ -386,6 +388,7 @@ SmaLLM/
 │       │   ├── hub.rs       the models, loaded when a request wants them
 │       │   ├── api.rs       the endpoints of a model
 │       │   ├── response.rs  the responses in OpenAI's form
+│       │   ├── native.rs    llama.cpp's own API: completions, infill, embeddings
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
 │       │   ├── speech.rs    says texts: /v1/audio/speech and /tts

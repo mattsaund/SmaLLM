@@ -5,6 +5,19 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Gaps in code are filled**, for editors that write at the cursor. `/infill`
+  takes the requests of llama.vim and other plugins for llama.cpp's server, and
+  OpenAI's completions and Ollama's `/api/generate` take a `suffix`. The
+  sampling step `infill`, which ends an answer in time, is there too.
+- **llama.cpp's own API**, with its fields and answers: `/completion`,
+  `/embedding` and the others, next to OpenAI's, Anthropic's and Ollama's.
+  `/embeddings` without `/v1` answers in llama.cpp's shape now.
+- A request for plain completions may have several prompts, as texts or as
+  tokens, which are answered at the same time.
+- The chances of tokens can be those after the sampling steps
+  (`post_sampling_probs`). For 55 settings, the odds are llama.cpp's within
+  0.4 percent, which a new test keeps so.
+- `usage` says how many tokens of a prompt were in the context already.
 - **The server speaks with every model that `smallm speak` has**, at
   `/v1/audio/speech` and at llama.cpp's `/tts`. A request chooses the voice,
   the language, the pace and the loudness, or sends a recording to clone. The

@@ -234,6 +234,35 @@ write it, such as phonemes for Kokoro. With `"stream_format": "audio"`, or
 after a quarter of a second on 8 cores of an i7-14700K. `--voice`,
 `--voice-text` and `--lang` of `smallm serve` are for requests that do not say.
 
+**Filling gaps in code.** Editors have a model write what is missing at the
+cursor. Models of code are trained for that, and have tokens for what is ahead
+of a gap and behind it: Qwen2.5-Coder, Granite 4.0 and StarCoder2, for example.
+`smallm serve` fills a gap at `/infill`, the endpoint of llama.cpp's server that
+llama.vim and other plugins use:
+
+```sh
+curl http://127.0.0.1:8080/infill -d '{
+  "input_prefix": "def add(a, b):\n", "input_suffix": "\nprint(add(1, 2))\n",
+  "n_predict": 32, "samplers": ["top_k", "top_p", "infill"]}'
+```
+
+`input_extra` holds other files that may help, and `prompt` how the missing part
+begins. The sampling step `infill` ends the answer where the model is no longer
+sure of it. `n_indent` ends it where the code is indented less, and
+`t_max_predict_ms` after a time. OpenAI's `/v1/completions` and Ollama's
+`/api/generate` fill a gap when the request has a `suffix`.
+
+**llama.cpp's own API.** Programs written for llama.cpp's server find its own
+endpoints here too, with the same fields and answers: `/completion`, `/infill`,
+`/embedding`, `/tokenize`, `/detokenize`, `/apply-template`, `/slots`, `/props`,
+`/health` and `/metrics`. A prompt may be a text, a list of tokens and texts, or
+several of either, which are answered at the same time. `n_predict: 0` reads a
+prompt ahead of the question. `id_slot` chooses the context, `cache_prompt:
+false` reads the prompt anew, `response_fields` picks what comes back,
+`return_tokens` adds the tokens, and `post_sampling_probs` gives the odds after
+the sampling steps. Those agree with llama.cpp's for every step, which a test
+checks.
+
 **Hearing.** A model that hears does it through encoders in a file of their
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj
 mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf --audio talk.wav` writes down what

@@ -222,7 +222,7 @@ pub const SAMPLER_SPECS: [Spec; 27] = [
     value(
         "repeat-last-n",
         None,
-        "Tokens the penalties look back (default: the model's, else 64)",
+        "Tokens the penalties look back, -1 for all (default: the model's, else 64)",
     ),
     value(
         "typical",
@@ -570,6 +570,11 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
     let clock_seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as u64);
+    // Below zero stands for all there are.
+    let tokens_back = |name: &str| {
+        let number: Option<i64> = args.number(name)?;
+        Ok::<_, String>(number.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+    };
     let mut logit_bias = Vec::new();
     for entry in args.all("logit-bias") {
         logit_bias.push(parse_logit_bias(&entry)?);
@@ -582,9 +587,7 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
         repeat_penalty: args
             .number("repeat-penalty")?
             .unwrap_or(defaults.repeat_penalty),
-        repeat_last_n: args
-            .number("repeat-last-n")?
-            .unwrap_or(defaults.repeat_last_n),
+        repeat_last_n: tokens_back("repeat-last-n")?.unwrap_or(defaults.repeat_last_n),
         frequency_penalty: args
             .number("frequency-penalty")?
             .unwrap_or(defaults.frequency_penalty),
@@ -623,10 +626,8 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
         dry_allowed_length: args
             .number("dry-allowed-length")?
             .unwrap_or(defaults.dry_allowed_length),
-        dry_penalty_last_n: match args.number::<i64>("dry-penalty-last-n")? {
-            None => defaults.dry_penalty_last_n,
-            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
-        },
+        dry_penalty_last_n: tokens_back("dry-penalty-last-n")?
+            .unwrap_or(defaults.dry_penalty_last_n),
         dry_breakers: match args.all("dry-sequence-breaker") {
             none if none.is_empty() => defaults.dry_breakers,
             texts => texts
@@ -860,6 +861,7 @@ mod tests {
             guessed_tokens: 0,
             accepted_tokens: 0,
             finish: Finish::Context,
+            stop: None,
             context_tokens: 554,
             context_size: 4096,
             dropped_tokens: 0,
@@ -873,6 +875,7 @@ mod tests {
         let slid = Stats {
             dropped_tokens: 2048,
             finish: Finish::End,
+            stop: None,
             ..stats
         };
         assert!(stats_line(&slid).ends_with("9.4 MB, 2048 oldest tokens dropped"));

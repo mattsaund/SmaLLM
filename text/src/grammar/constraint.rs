@@ -224,8 +224,13 @@ impl TokenBytes {
         None
     }
 
-    /// What a token writes.
-    fn token(&self, token: u32) -> &[u8] {
+    /// Tokens that end the output.
+    pub fn ends(&self) -> &[u32] {
+        &self.ends
+    }
+
+    /// What a token writes. The ends write nothing.
+    pub fn token(&self, token: u32) -> &[u8] {
         let (start, end) = (
             self.starts[token as usize] as usize,
             self.starts[token as usize + 1] as usize,

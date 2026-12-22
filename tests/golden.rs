@@ -19,16 +19,20 @@
 //! The golden files are written by `tools/reference/golden.sh`. Speech is
 //! checked the same way, with the files in `golden/speech`, sounds that
 //! models hear with those in `golden/hear`, and the prompts that speech
-//! models' "tts" templates write with those in `golden/tts`.
+//! models' "tts" templates write with those in `golden/tts`. The odds after
+//! the sampling steps are in `golden/sampling.json`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use smallm::audio::wav;
+use smallm::generate::{Overflow, run_tokens_with};
+use smallm::json::Json;
 use smallm::model::Vocoder;
+use smallm::request::{Job, Kind};
 use smallm::sampler::argmax;
 use smallm::speech::Speech;
-use smallm::{Model, Session, SessionConfig};
+use smallm::{Model, SamplerConfig, Session, SessionConfig};
 
 /// The reference results for one model.
 struct Golden {
@@ -186,6 +190,89 @@ fn check(name: &str) {
 #[test]
 fn stories_260k() {
     check("stories260K");
+}
+
+/// How far the odds of a token may be from the reference's. The model has
+/// 32-bit floats, so its logits differ in late digits, which a low
+/// temperature brings forward.
+const ODDS_MARGIN: f32 = 0.004;
+
+/// The odds of the first token after a few prompts are llama.cpp's, whatever
+/// the sampling settings: each step alone, and several in other orders.
+#[test]
+fn sampling_steps_leave_the_odds_of_the_reference() {
+    let Some(path) = find_model("stories260K", "stories260K.gguf") else {
+        return;
+    };
+    let model = Arc::new(Model::load(&path).unwrap());
+    let config = SessionConfig {
+        n_ctx: 512,
+        threads: 2,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    let text = std::fs::read_to_string(golden_dir().join("sampling.json")).unwrap();
+    let golden = Json::parse(&text).unwrap();
+    let list = |json: &Json, name: &str| json.get(name).and_then(Json::as_array).unwrap().to_vec();
+    let prompts = list(&golden, "prompts");
+    for case in list(&golden, "cases") {
+        let settings = case.get("settings").unwrap();
+        for (prompt, expected) in prompts.iter().zip(list(&case, "odds")) {
+            let Json::Object(mut body) = settings.clone() else {
+                panic!("the settings are an object")
+            };
+            body.push(("prompt".to_string(), prompt.clone()));
+            for (name, number) in [("n_predict", 1.0), ("n_probs", 512.0)] {
+                body.push((name.to_string(), Json::Number(number)));
+            }
+            body.push(("post_sampling_probs".to_string(), Json::Bool(true)));
+            let defaults = SamplerConfig::default();
+            let mut job =
+                Job::from_json(&Json::Object(body), Kind::Text, &defaults, Some(1)).unwrap();
+            // The token may end the text, and is wanted all the same.
+            job.options.every = true;
+            let tokens = job.prompt(&model, None, 512, Overflow::Stop, None).unwrap();
+            let mut odds = Vec::new();
+            run_tokens_with(&mut session, &tokens, &job.options, |piece| {
+                for choice in piece.tokens {
+                    odds = choice
+                        .top
+                        .iter()
+                        .map(|&(token, p)| (token, p.exp()))
+                        .collect();
+                }
+                true
+            })
+            .unwrap();
+            let odds_of = |wanted: u32| {
+                let found = odds.iter().find(|&&(token, _)| token == wanted);
+                found.map_or(0.0, |&(_, chance)| chance)
+            };
+            let what = || format!("{} after {}", settings.to_text(), prompt.to_text());
+            let mut rest = 1.0;
+            for pair in expected.as_array().unwrap() {
+                let pair = pair.as_array().unwrap();
+                let token = pair[0].as_usize().unwrap() as u32;
+                let chance = pair[1].as_f64().unwrap() as f32;
+                let ours = odds_of(token);
+                assert!(
+                    (ours - chance).abs() < ODDS_MARGIN,
+                    "{}: token {token} has {ours}, not {chance}",
+                    what()
+                );
+                rest -= ours;
+            }
+            // The file has the 12 best tokens, and what others have together
+            // fits what these leave.
+            let listed = expected.as_array().unwrap().iter();
+            let listed: f64 = listed.filter_map(|pair| pair.as_array()?[1].as_f64()).sum();
+            assert!(
+                (rest - (1.0 - listed as f32)).abs() < 3.0 * ODDS_MARGIN,
+                "{}",
+                what()
+            );
+        }
+    }
 }
 
 #[test]
