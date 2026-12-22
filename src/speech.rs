@@ -51,7 +51,7 @@ mod voxcpm2;
 mod yue2;
 mod zonos3;
 
-pub use moshi::{Answer, Listener};
+pub use moshi::{Answer, Exchange, Listener, Said};
 pub use prompt::{Sounds, TtsTemplate};
 pub use speaker::Speaker;
 pub use voice::Voice;

@@ -372,7 +372,7 @@ SmaLLM/
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
 │   │   ├── kokoro.rs        Kokoro's: phonemes from its template, spoken a piece at a time
 │   │   ├── tinyvoca.rs      tiny-voca's: the same, a sentence at a time
-│   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a recording
+│   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a stream
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
 ├── cli/                     the program around the engine, as a crate compiled for size

@@ -473,8 +473,8 @@ pub fn refuse_speech(model: &Model) -> Result<(), String> {
     match (model.is_speech(), arch) {
         (false, _) => Ok(()),
         (true, "moshi") => Err(
-            "this is the text side of Moshi, which listens as it speaks: the library runs it \
-             (speech::Listener), and no command does yet"
+            "this is the text side of Moshi, which speaks while it listens. `smallm speak --audio` \
+             has it answer a recording"
                 .to_string(),
         ),
         (true, _) => Err(format!(

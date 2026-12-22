@@ -634,7 +634,9 @@ A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, o
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input.
+smallm speak <model> \-\-audio FILE [options]
+.PP
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. With \-\-audio it answers a recording, and prints what it says.
 .PP
 Most models speak through the synthesizer in their mmproj file:
 .TP
@@ -676,10 +678,16 @@ songs in stereo, of a style and lyrics, with a score it writes first
 .TP
 \fBMiniMax Music 3\fR
 songs in stereo, of a style and lyrics, up to six minutes
+.TP
+\fBHibiki, Moshi\fR
+what they hear in \-\-audio: Hibiki says French in English, Moshi answers
 .PP
 OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro, tiny\-voca and ZONOS3 write numbers and symbols out as words. Give the others words.
 .PP
 The text of a song has a line [Tags], the style, a line [Lyrics] and the words. YuE2 also takes a score to sing, under a line [ABC].
+.TP
+\fB\-\-audio\fR \fIvalue\fR
+A recording to answer in place of a text, a WAV file, for Hibiki and Moshi, which speak while they listen
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)

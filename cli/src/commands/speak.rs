@@ -13,6 +13,9 @@
 //! and MiniMax Music 3 sing. YuE2 writes the score of a song first, which
 //! `--score` keeps.
 //!
+//! Hibiki and Moshi speak while they listen. They answer the recording of
+//! `--audio` in place of a text, and what they write goes to standard output.
+//!
 //! With `--stream` the sound goes out while the rest is still made, so that a
 //! player at the other end of a pipe starts early.
 
@@ -26,14 +29,20 @@ use smallm::generate::Finish;
 use smallm::gguf::Gguf;
 use smallm::media::Projector;
 use smallm::model::Vocoder;
-use smallm::speech::{Options, Progress, Speaker, Speech, Spoken, Voice};
+use smallm::speech::{Listener, Options, Progress, Speaker, Speech, Spoken, Voice};
 use smallm::{Model, Session, SessionConfig};
 
 use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 19] = [
+const SPECS: [Spec; 20] = [
+    value(
+        "audio",
+        None,
+        "A recording to answer in place of a text, a WAV file, for Hibiki and Moshi, which speak \
+         while they listen",
+    ),
     value(
         "output",
         Some('o'),
@@ -159,7 +168,7 @@ fn specs() -> Vec<Spec> {
 
 /// The families that speak through the synthesizer in their mmproj file, and
 /// what each speaks.
-const FAMILIES: [(&str, &str); 13] = [
+const FAMILIES: [(&str, &str); 14] = [
     (
         "Kokoro",
         "English, in the voices of its file, at any --speed",
@@ -203,14 +212,20 @@ const FAMILIES: [(&str, &str); 13] = [
         "MiniMax Music 3",
         "songs in stereo, of a style and lyrics, up to six minutes",
     ),
+    (
+        "Hibiki, Moshi",
+        "what they hear in --audio: Hibiki says French in English, Moshi answers",
+    ),
 ];
 
 pub fn help() -> String {
     let families = FAMILIES.map(|(name, what)| format!("  {name:<18}{what}\n"));
     format!(
-        "Usage: smallm speak <model> [text] [options]\n\n\
+        "Usage: smallm speak <model> [text] [options]\n       \
+         smallm speak <model> --audio FILE [options]\n\n\
          Says the text with a speech model and writes the sound to a file.\n\
-         Without a text, it reads standard input.\n\n\
+         Without a text, it reads standard input. With --audio it answers a\n\
+         recording, and prints what it says.\n\n\
          Most models speak through the synthesizer in their mmproj file:\n\n\
          {}\n\
          OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer.\n\
@@ -364,11 +379,17 @@ impl Talker {
 /// The voice of `model` through the synthesizer in `file`, an mmproj file,
 /// which computes on `threads` threads, zero for every core.
 pub fn open_voice(file: &Path, model: &Arc<Model>, threads: usize) -> Result<Voice, String> {
+    let projector = open_projector(file, threads)?;
+    Voice::new(Arc::clone(model), Arc::new(projector))
+        .map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The mmproj file `file`, which computes on `threads` threads, zero for every
+/// core.
+fn open_projector(file: &Path, threads: usize) -> Result<Projector, String> {
     let shown = file.display();
     let gguf = Gguf::open(file).map_err(|error| format!("{shown}: {error}"))?;
-    let projector =
-        Projector::from_gguf(gguf, threads).map_err(|error| format!("{shown}: {error}"))?;
-    Voice::new(Arc::clone(model), Arc::new(projector)).map_err(|error| format!("{shown}: {error}"))
+    Projector::from_gguf(gguf, threads).map_err(|error| format!("{shown}: {error}"))
 }
 
 /// Has `voice` speak as `--voice` and `--voice-text` say, in the language of
@@ -403,10 +424,179 @@ pub fn choose_voice(args: &Args, voice: &mut Voice) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the sound goes: into a file once it is whole, or to standard output,
+/// with `--stream` as it is made.
+struct Output<'a> {
+    path: &'a str,
+    streams: bool,
+    /// The bytes that wait to go out, the header of the stream first, and what
+    /// kept them from it.
+    waiting: Vec<u8>,
+    written: std::io::Result<()>,
+}
+
+impl<'a> Output<'a> {
+    /// The output that `--output` and `--stream` ask for, of sound with `rate`
+    /// samples a second in `channels` channels.
+    fn new(args: &'a Args, (rate, channels): (u32, u16)) -> Result<Output<'a>, String> {
+        let path = args.get("output").unwrap_or("speech.wav");
+        let streams = args.has("stream");
+        if streams && path != "-" {
+            return Err("--stream goes with -o -, which writes to standard output".to_string());
+        }
+        Ok(Output {
+            path,
+            streams,
+            waiting: wav::header(rate, channels, None),
+            written: Ok(()),
+        })
+    }
+
+    /// Takes `samples` more, which go out at once in a stream. False once
+    /// nobody reads them.
+    fn take(&mut self, samples: &[f32]) -> bool {
+        if self.streams && !samples.is_empty() && self.written.is_ok() {
+            self.waiting.extend(wav::pcm16(samples));
+            self.written = write_out(&self.waiting);
+            self.waiting.clear();
+        }
+        self.written.is_ok()
+    }
+
+    /// Writes all of `spoken`, unless it went out as it was made.
+    fn finish(mut self, spoken: &Spoken) -> Result<(), String> {
+        let path = self.path;
+        if !self.streams {
+            let raw = [".pcm", ".raw"].iter().any(|end| path.ends_with(end));
+            let bytes = match raw {
+                true => wav::pcm16(&spoken.samples),
+                false => wav::write_channels(&spoken.samples, spoken.rate, spoken.channels),
+            };
+            match path {
+                "-" => self.written = write_out(&bytes),
+                _ => std::fs::write(path, &bytes).map_err(|error| format!("{path}: {error}"))?,
+            }
+        }
+        self.written
+            .map_err(|error| format!("cannot write the sound: {error}"))
+    }
+}
+
+/// Has `model`, which speaks as it listens, answer the recording of `--audio`.
+/// What it writes goes to standard output as it comes, or to standard error
+/// where the sound goes there, and what it says goes into the file of
+/// `--output`.
+fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
+    for name in ["voice", "voice-text", "lang", "speed", "speaker", "vocoder"] {
+        if args.has(name) {
+            return Err(format!(
+                "--{name} is for models that say a text, and this one answers what it hears"
+            ));
+        }
+    }
+    let heard = args.get("audio").ok_or(
+        "this model speaks while it listens: give it a recording with --audio, such as someone \
+         who speaks French for Hibiki",
+    )?;
+    if args.positional(1).is_some() {
+        return Err("this model answers the recording of --audio, and reads no text".to_string());
+    }
+    let sound = sound::read_sound(heard)?;
+    let file = match args.get("mmproj") {
+        Some(name) => models::resolve(name)?,
+        None => encoders::find_synth(path).ok_or(
+            "this model hears and speaks through its mmproj file, which is not beside it: name it \
+             with --mmproj",
+        )?,
+    };
+    let projector = open_projector(&file, encoders::threads(args)?)?;
+    let listener = Listener::new(Arc::clone(model), Arc::new(projector))
+        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let config = SessionConfig {
+        n_ctx: args.number("ctx")?.unwrap_or(listener.context()),
+        ..session_config(args)?
+    };
+    let mut session = Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?;
+    let options = options(args, listener.options())?;
+    let mut output = Output::new(args, (Listener::RATE, 1))?;
+    let (path, quiet) = (output.path, args.has("quiet"));
+    if !quiet {
+        eprintln!("{}", describe(model));
+    }
+    term::install_interrupt_handler();
+    term::begin_generation();
+    let tokenizer = model.tokenizer();
+    // The bytes of a character may come in several tokens.
+    let (mut bytes, mut begun) = (Vec::new(), false);
+    let mut show = |token: u32| {
+        tokenizer.append_piece(token, false, &mut bytes);
+        let whole = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        let text = String::from_utf8_lossy(&bytes[..whole]).into_owned();
+        bytes.drain(..whole);
+        let text = if begun { &text } else { text.trim_start() };
+        if text.is_empty() {
+            return;
+        }
+        begun = true;
+        match path {
+            "-" if quiet => {}
+            "-" => eprint!("{text}"),
+            _ => {
+                print!("{text}");
+                std::io::stdout().flush().ok();
+            }
+        }
+    };
+    let most = options.max_tokens;
+    let answer = listener.answer(&mut session, &sound, &options, |said| {
+        show(said.token);
+        let enough = most > 0 && said.frames >= most;
+        output.take(said.samples) && !enough && !term::interrupted()
+    });
+    term::end_generation();
+    if begun {
+        match path {
+            "-" => eprintln!(),
+            _ => println!(),
+        }
+    }
+    let spoken = answer.map_err(|error| error.to_string())?.spoken;
+    output.finish(&spoken)?;
+    if !quiet {
+        let took = spoken.written.generate_time + spoken.wave_time;
+        let file = if path == "-" { "" } else { " | " };
+        eprintln!(
+            "{:.2} s heard and {:.2} s said in {:.2} s{file}{}",
+            sound.seconds(),
+            spoken.seconds(),
+            took.as_secs_f64(),
+            path.trim_start_matches('-'),
+        );
+    }
+    Ok(())
+}
+
 pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &specs())?;
     let usage = "Usage: smallm speak <model> [text]";
     let name = args.positional(0).ok_or(format!("which model? {usage}"))?;
+    let path = models::resolve(name)?;
+    if let Some(sound) = args.get("audio") {
+        // Before standard input is waited for.
+        std::fs::metadata(sound).map_err(|error| format!("{sound}: {error}"))?;
+        let model = load_model(name, &args)?.model;
+        if model.config().arch != "moshi" {
+            return Err(
+                "--audio is for models that speak while they listen, Hibiki and Moshi. `smallm run \
+                 --audio` asks a model about a sound, and --voice clones the voice of one"
+                    .to_string(),
+            );
+        }
+        return answer(&args, &model, &path);
+    }
     let text = match args.rest(1) {
         [] => {
             let mut text = String::new();
@@ -419,7 +609,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let loaded = load_model(name, &args)?;
     let model = &loaded.model;
-    let mut talker = Talker::new(&args, model, &models::resolve(name)?)?;
+    if model.config().arch == "moshi" {
+        return answer(&args, model, &path);
+    }
+    let mut talker = Talker::new(&args, model, &path)?;
     let config = SessionConfig {
         n_ctx: args.number("ctx")?.unwrap_or(talker.context()),
         ..session_config(&args)?
@@ -429,11 +622,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         false => None,
     };
     let options = options(&args, talker.options())?;
-    let output = args.get("output").unwrap_or("speech.wav");
-    let streams = args.has("stream");
-    if streams && output != "-" {
-        return Err("--stream goes with -o -, which writes to standard output".to_string());
-    }
+    let mut output = Output::new(&args, talker.format())?;
     let quiet = args.has("quiet");
     if !quiet {
         eprintln!("{}", describe(model));
@@ -443,23 +632,13 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     term::begin_generation();
     let shows = !quiet && term::stderr_is_terminal();
     let per_token = talker.seconds_per_token();
-    let (rate, channels) = talker.format();
     let mut shown = Instant::now();
-    // The bytes that wait to go out, the header of the stream first, and what
-    // kept them from it.
-    let mut waiting = wav::header(rate, channels, None);
-    let mut written = Ok(());
     let spoken = talker.speak(session.as_mut(), &text, &options, |heard| {
         if shows && shown.elapsed().as_millis() >= 100 {
             shown = Instant::now();
             eprint!("\rspeaking: {:.1} s", heard.tokens as f64 * per_token);
         }
-        if streams && !heard.samples.is_empty() && written.is_ok() {
-            waiting.extend(wav::pcm16(heard.samples));
-            written = write_out(&waiting);
-            waiting.clear();
-        }
-        written.is_ok() && !term::interrupted()
+        output.take(heard.samples) && !term::interrupted()
     });
     term::end_generation();
     if shows {
@@ -473,22 +652,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         std::fs::write(path, score).map_err(|error| format!("{path}: {error}"))?;
     }
 
-    let raw = [".pcm", ".raw"].iter().any(|end| output.ends_with(end));
-    if !streams {
-        let bytes = match raw {
-            true => wav::pcm16(&spoken.samples),
-            false => wav::write_channels(&spoken.samples, spoken.rate, spoken.channels),
-        };
-        match output {
-            "-" => written = write_out(&bytes),
-            _ => std::fs::write(output, &bytes).map_err(|error| format!("{output}: {error}"))?,
-        }
-    }
-    written.map_err(|error| format!("cannot write the sound: {error}"))?;
+    let path = output.path;
+    output.finish(&spoken)?;
     if !quiet {
-        eprintln!("{}", report(&spoken, output));
+        eprintln!("{}", report(&spoken, path));
     }
-    if output == "-" && std::io::stdout().is_terminal() {
+    if path == "-" && std::io::stdout().is_terminal() {
         eprintln!("smallm: that was sound, written to the terminal");
     }
     Ok(())

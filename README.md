@@ -117,7 +117,7 @@ grammars, LoRA adapters, the context window, and the full list of models.
   are read without a library.
 - **Speech:** Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3,
   Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano and OuteTTS. YuE2
-  and MiniMax Music 3 sing.
+  and MiniMax Music 3 sing, and Hibiki says in English what it hears in French.
 - **Weights:** 28 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
   read in place from the mapped file.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,

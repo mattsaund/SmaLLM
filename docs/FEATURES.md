@@ -33,8 +33,8 @@ images and sounds, and 15 of the 21 kinds that speech models need.
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS,
   VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni and Soprano
   speak through the synthesizers of their mmproj files, as `llama-tts` has them.
-  YuE2 and MiniMax Music 3 sing with theirs. Moshi's Hibiki listens and answers,
-  through the library alone.
+  YuE2 and MiniMax Music 3 sing with theirs. Hibiki, made like Moshi, says in
+  English what it hears in French.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
@@ -167,6 +167,7 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | LFM3-Omni | 18, with `--lang` | `female` or `male` |
 | Soprano | English | Its own |
 | YuE2, MiniMax Music 3 | Songs in many | What they make of the style |
+| Hibiki | French that it hears, in English | Its own |
 
 `--voice` takes the name of a voice, and a name the file does not have lists
 those it has. It also takes a WAV file of someone speaking, for the models
@@ -207,6 +208,12 @@ second of song is over a minute of work on the same 8 cores. `--steps 10` takes
 a third of that and gives a rougher sound, which is enough to hear how a style
 works out. `--steps` and `--guidance`, how far the sound is steered toward the
 text, are for YuE2 and VoxCPM2 too.
+
+Hibiki and Moshi speak while they listen. `--audio` gives them a recording in
+place of a text: `smallm speak hibiki-1b --audio talk.wav -o english.wav` prints
+the English of someone who speaks French, and says it. Hibiki 1B needs 0.8
+seconds for a second of sound on 8 cores of a desktop. A recording may be as
+long as it likes, since the model looks back two minutes.
 
 Soprano, which learned from words alone, gets "Dr. Smith paid $2.5 million" as
 "doctor smith paid two point five million dollars". Numbers, dates, times,

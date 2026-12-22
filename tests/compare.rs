@@ -1718,42 +1718,42 @@ fn listening_matches_the_reference() {
     };
     let mut session = Session::new(Arc::clone(&model), config).expect("a session");
     let start = std::time::Instant::now();
-    let answer = listener
-        .answer(&mut session, &sound, &options, |_| true)
+    // As a stream, which llama.cpp's loop takes a recording for.
+    let mut exchange = listener.listen(&mut session, &options).expect("a stream");
+    let (mut text, mut samples) = (Vec::new(), Vec::new());
+    let mut heard = sound.samples;
+    let frame = (0.08 * f64::from(Listener::RATE)) as usize;
+    heard.resize(heard.len().div_ceil(frame) * frame, 0.0);
+    listener
+        .hear(&mut session, &mut exchange, &heard, |said| {
+            text.push(said.token);
+            samples.extend_from_slice(said.samples);
+            true
+        })
         .expect("an answer");
     let took = start.elapsed();
-    let same = answer
-        .text
-        .iter()
-        .zip(&theirs)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let same = text.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
     println!(
         "{} text tokens here, {} in llama.cpp's, the same for the first {same}",
-        answer.text.len(),
+        text.len(),
         theirs.len()
     );
-    let spoken = &answer.spoken;
     if let [out] = out {
-        let bytes: Vec<u8> = spoken
-            .samples
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(out, bytes).expect("the wave is written");
     }
     let reference = floats(reference);
     println!(
         "{:.2} s of speech in {:.2} s: over {} samples the waves agree to {:.1} dB, their spectra \
          to {:.1} dB",
-        spoken.seconds(),
+        samples.len() as f64 / f64::from(Listener::RATE),
         took.as_secs_f64(),
-        spoken.samples.len().min(reference.len()),
-        decibels(&spoken.samples, &reference),
-        spectral_decibels(&spoken.samples, &reference),
+        samples.len().min(reference.len()),
+        decibels(&samples, &reference),
+        spectral_decibels(&samples, &reference),
     );
-    assert_eq!(answer.text.len(), theirs.len(), "a token a frame");
-    assert_eq!(spoken.samples.len(), reference.len(), "as many samples");
+    assert_eq!(text.len(), theirs.len(), "a token a frame");
+    assert_eq!(samples.len(), reference.len(), "as many samples");
     assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
 }
 

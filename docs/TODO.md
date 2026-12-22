@@ -137,7 +137,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Moshi's ear, voice and loop, which listens and speaks at once, on a recording: `speech::Listener`.
 - [x] The last six kinds of speech files (0.8.3): the encoders of speakers of Fish S2 Pro and Chatterbox, Drama 3,
       tiny-voca, YuE2 and MiniMax Music 3.
-- [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out, and a command that runs Hibiki.
+- [x] A command that runs Hibiki on a recording: `smallm speak hibiki-1b --audio talk.wav`.
+- [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out.
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
       `--voice-text`.
 - [x] The same for Qwen3-TTS, with the `mmproj` files that have the encoder of its codes.

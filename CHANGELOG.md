@@ -57,6 +57,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Qwen3-TTS clones a voice better when it knows the words** of the recording:
   `--voice-text`, and `speaker_ref_text` in a request. Its `mmproj` file needs
   the encoder for them, which the older ones do not have.
+- **Hibiki translates speech as it hears it**: `smallm speak hibiki-1b --audio
+  talk.wav` prints in English what someone says in French, and says it. A
+  recording may be as long as it likes. Moshi answers a recording in the same
+  way.
 - **Chatterbox Turbo says texts of any length**, a few sentences at a time. It
   used to stop after 40 seconds. A stream of it has a sentence at a time: the
   first of four after 1.5 s, where all of them take 5.1.

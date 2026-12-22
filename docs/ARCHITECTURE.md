@@ -1005,10 +1005,14 @@ wrote. A depformer, a small transformer over the codebooks with weights of
 its own for each step, draws the codes it speaks, and Mimi's decoder makes
 their sound. Both sides agree with llama.cpp's: the codes of what Hibiki
 hears are the same, and so are the most likely codes it speaks.
-`speech::Listener` runs them a frame at a time on a recording, as llama.cpp's
-realtime API does: each frame's row is the text token, the codes heard and
-the codes said last, and each frame is said two frames later, once its codes
-of sound are drawn.
+`speech::Listener` runs them a frame at a time, as llama.cpp's realtime API
+does: each frame's row is the text token, the codes heard and the codes said
+last, and each frame is said two frames later, once its codes of sound are
+drawn. A stream has no end. Once the context holds the two minutes that the
+model looks back, the first three rows stay and a sixth of the others goes. A
+recording is heard as Kyutai's own code hears one: its first frame twice, and
+after the last the codes that stand for the end, on which Hibiki says what is
+left and ends its text.
 
 Qwen3-TTS, Fish S2 Pro and ZONOS3 speak in frames of codes. Their language
 model picks the first code of a frame, or all ten for ZONOS3, whose heads

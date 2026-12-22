@@ -626,6 +626,74 @@ fn voices_stream_what_they_say_at_once() {
     }
 }
 
+/// Hibiki answers a stream of sound the same however it comes in, a few
+/// samples or seconds at a time, and goes on when its context is full.
+#[test]
+fn hibiki_hears_a_stream() {
+    use smallm::media::Projector;
+    use smallm::speech::Listener;
+    let name = "hibiki-1b-Q8_0";
+    let (Some(model), Some(synth)) = (
+        find_model(name, "speech/hibiki-1b-Q8_0.gguf"),
+        find_model(name, "speech/mmproj-hibiki-1b-BF16.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let file = smallm::gguf::Gguf::open(&synth).unwrap();
+    let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+    let listener = Listener::new(Arc::clone(&model), projector).unwrap();
+    assert_eq!(listener.context(), 1500);
+    let recording = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
+    let recording = wav::read(&recording).unwrap().at_rate(Listener::RATE);
+    // Two seconds, 25 frames, and a part of another.
+    let heard = &recording.samples[..50_000];
+    let mut options = listener.options();
+    options.sampler.seed = 3;
+    // The tokens and the sound of what it answers, in a context of `n_ctx`,
+    // where the sound comes in pieces of these lengths by turns.
+    let answer = |n_ctx: usize, lengths: &[usize]| {
+        let config = SessionConfig {
+            n_ctx,
+            ..Default::default()
+        };
+        let mut session = Session::new(Arc::clone(&model), config).unwrap();
+        let mut exchange = listener.listen(&mut session, &options).unwrap();
+        let (mut text, mut samples, mut rest) = (Vec::new(), Vec::new(), heard);
+        for length in lengths.iter().cycle() {
+            let (piece, after) = rest.split_at(rest.len().min(*length));
+            let goes_on = listener.hear(&mut session, &mut exchange, piece, |said| {
+                text.push(said.token);
+                samples.extend_from_slice(said.samples);
+                assert_eq!(said.frames, text.len());
+                true
+            });
+            assert!(goes_on.unwrap());
+            rest = after;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        assert!(session.tokens().len() <= n_ctx);
+        (text, samples)
+    };
+    let (text, whole) = answer(1500, &[usize::MAX]);
+    // A token for each whole frame, and the sound two frames late.
+    assert_eq!((text.len(), whole.len()), (26, 24 * 1920));
+    let (same, pieces) = answer(1500, &[1, 1919, 700, 5000]);
+    assert_eq!(same, text);
+    let power: f32 = whole.iter().map(|x| x * x).sum();
+    let apart: f32 = whole
+        .iter()
+        .zip(&pieces)
+        .map(|(x, y)| (x - y).powi(2))
+        .sum();
+    assert!(apart < 1e-8 * power, "{apart} of {power}");
+    let (longer, _) = answer(16, &[usize::MAX]);
+    assert_eq!(longer.len(), 26);
+    assert_eq!(longer[..16], text[..16]);
+}
+
 /// Chatterbox Turbo's sound comes a sentence at a time when it is streamed.
 /// A text of one sentence is the same sound either way, and one that is too
 /// long for its talker is said to the end.
