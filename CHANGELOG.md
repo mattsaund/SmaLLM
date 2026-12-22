@@ -70,6 +70,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 ## 0.8.3 - 2026-12-22
 
 - **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in
+- An argument that is not valid UTF-8 is refused with a message. It used to
+  crash the program.
   a style and with words that you give them. YuE2 writes the score first,
   which `--score` keeps in ABC notation, or sings one of yours. With the
   weights in 32-bit floats in both engines, every code of a song is
