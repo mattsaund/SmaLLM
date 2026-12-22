@@ -180,8 +180,8 @@ llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 2.88 to 5.28 MB depending on the
-platform. The engine as a shared library is 1.91 to 2.66 MB. llama.cpp
+The program (chat, server, downloader) is 3.13 to 6.79 MB depending on the
+platform. The engine as a shared library is 1.98 to 2.71 MB. llama.cpp
 b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -190,4 +190,4 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-6.1 MB.
+6.6 MB.

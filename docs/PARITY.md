@@ -28,7 +28,7 @@ llama.cpp with `OMP_WAIT_POLICY=active`, `OMP_PROC_BIND=true` and
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 2.88 to 5.28 MB (Linux x86-64 4.64, with GPUs 5.02, ARM64 3.51), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
+| Binary size | 3.13 to 6.79 MB (Linux x86-64 5.03, with GPUs 5.42, ARM64 3.81), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
 | A server's own memory, Llama 3.2 1B | 29 MB | 695 MB | 1,041 MB |
 | A server's own memory, gpt-oss-20b | 64 MB | 9,957 MB | 11,810 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.55 times as fast on average, 1.53 times tuned | SmaLLM is 1.60 times as fast |
@@ -340,8 +340,8 @@ seconds (llama.cpp 1.3 and 2.3).
 ## Summary
 
 **Ahead:** memory (7 to 156 times less of a process's own on CPUs, 2 to 9
-times on GPUs), size (about half of llama.cpp's CPU libraries, about a sixth
-with its server), and prompts. Those are 1.5 to 1.6 times as fast on average on
+times on GPUs), size (about 60 percent of llama.cpp's CPU libraries, less
+than a fifth with its server), and prompts. Those are 1.5 to 1.6 times as fast on average on
 x86, and 1.5 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead
 of the best llama.cpp build on 14 of 16 measurements of plain models, on 8 of
 11 mixtures of experts and hybrids on NVIDIA's cards and on all 6 on the M4,
