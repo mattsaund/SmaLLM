@@ -1,7 +1,7 @@
-//! The words of a text as OuteTTS reads them: numbers written out, and
-//! nothing but lowercase English letters.
+//! The words of a text as OuteTTS reads them, numbers written out and nothing
+//! but lowercase English letters, and the sentences of a text.
 //!
-//! This is what llama.cpp's `tts` tool did, with regular expressions, after
+//! The words are what llama.cpp's `tts` tool did, with regular expressions, after
 //! OuteTTS's own `prompt_processor.py`. Numbers become words. Then the text
 //! is lowercased, dashes, underscores, slashes, commas, dots and backslashes
 //! become spaces, and whatever is not a letter from a to z or a space goes.
@@ -49,6 +49,68 @@ pub fn words(text: &str) -> Vec<String> {
         }
     }
     clean.split_whitespace().map(str::to_string).collect()
+}
+
+/// Words that end in a dot in the middle of a sentence.
+const SHORT_WORDS: [&str; 28] = [
+    "mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "gen", "col", "maj", "capt", "lt", "sgt",
+    "rev", "hon", "gov", "sen", "rep", "mt", "ft", "vs", "no", "nos", "fig", "vol", "approx",
+    "dept",
+];
+
+/// The sentences of `text`, without the white space around them. One ends at
+/// `.`, `!`, `?` or an ellipsis and the marks right after it, where white
+/// space follows and then no small letter, and at an empty line. Chinese and
+/// Japanese marks need no space after them. The dot of a title, an initial or
+/// letters such as "e.g." ends none. Where that is wrong two sentences stay
+/// together, which a voice says as well.
+pub(super) fn sentences(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let mut end = at + c.len_utf8();
+        let over = match c {
+            '\n' => {
+                let line = text[end..].split('\n').next().unwrap_or_default();
+                line.trim().is_empty()
+            }
+            '.' | '!' | '?' | '\u{2026}' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}' => {
+                let closes = |c: char| ".!?\"')]}\u{2026}\u{201D}\u{2019}\u{BB}".contains(c);
+                while let Some((_, mark)) = chars.next_if(|&(_, next)| closes(next)) {
+                    end += mark.len_utf8();
+                }
+                let after = text[end..].chars();
+                let apart = text[end..].is_empty() || text[end..].starts_with(char::is_whitespace);
+                let next = after.clone().find(|c| !c.is_whitespace());
+                let goes_on = next.is_some_and(char::is_lowercase);
+                match c {
+                    '.' => apart && !goes_on && !is_short(&text[start..at]),
+                    '!' | '?' | '\u{2026}' => apart && !goes_on,
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        if over {
+            found.push(text[start..end].trim());
+            start = end;
+        }
+    }
+    found.push(text[start..].trim());
+    found.retain(|sentence| !sentence.is_empty());
+    found
+}
+
+/// Whether the dot after `before` belongs to its last word: a title, a
+/// single letter, or letters with dots between them.
+fn is_short(before: &str) -> bool {
+    let word = before.rsplit(|c: char| c.is_whitespace() || "([\"'\u{201C}\u{2018}".contains(c));
+    let word = word.into_iter().next().unwrap_or_default();
+    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+    let lower = word.to_lowercase();
+    let dotted = word.contains('.') && letters < 5 && !word.contains(|c: char| c.is_numeric());
+    (letters == 1 && word.chars().count() == 1) || dotted || SHORT_WORDS.contains(&lower.as_str())
 }
 
 /// `text` with each number, digits and maybe a dot and more digits, in
@@ -143,6 +205,40 @@ pub(super) fn below_thousand(mut n: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentences_end_where_they_are_read_to() {
+        assert_eq!(
+            sentences("It rained. Did it? Yes! We went home"),
+            ["It rained.", "Did it?", "Yes!", "We went home"]
+        );
+        // Titles, initials, dotted letters, numbers and names of files.
+        for whole in [
+            "On that day Dr. Smith met Mrs. Jones in St. Louis.",
+            "The book by J. R. R. Tolkien sold well.",
+            "Bring fruit, e.g. Apples or pears, at 5 p.m. Monday.",
+            "It costs 3.50 at shop.com today.",
+            "Wait... what did you say?",
+            "\"Stop!\" he said.",
+        ] {
+            assert_eq!(sentences(whole), [whole]);
+        }
+        // Quotes and brackets stay with the sentence that they close.
+        assert_eq!(
+            sentences("\"Is it?\" She left. (He stayed.) So it goes."),
+            ["\"Is it?\"", "She left.", "(He stayed.)", "So it goes."]
+        );
+        // An empty line ends a sentence, the end of a line does not.
+        assert_eq!(
+            sentences("A heading\n\nThe text goes\non here. \n \n"),
+            ["A heading", "The text goes\non here."]
+        );
+        assert_eq!(
+            sentences("\u{4ECA}\u{3002}\u{660E}\u{3002}"),
+            ["\u{4ECA}\u{3002}", "\u{660E}\u{3002}"]
+        );
+        assert!(sentences(" \n\n ").is_empty());
+    }
 
     #[test]
     fn numbers_are_written_out() {

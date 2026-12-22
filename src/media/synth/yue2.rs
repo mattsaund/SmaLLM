@@ -271,18 +271,40 @@ impl Yue2 {
         let samples = latents.len() / self.latent * self.samples_per_code();
         let mut sound = Vec::with_capacity(samples * self.decoder.channels());
         let mut state = OobleckState::default();
+        self.sound(projector, latents, &mut state, true, &mut |made| {
+            sound.extend_from_slice(made);
+            true
+        })?;
+        Ok(sound)
+    }
+
+    /// Makes the sound of `latents`, which go on from those before in `state`
+    /// (its default before the first), and hands it to `each` a piece at a
+    /// time. It comes a few latents late, but for the `last` ones, and is the
+    /// same however the latents are cut. False where `each` said to stop.
+    pub fn sound(
+        &self,
+        projector: &Projector,
+        latents: &[f32],
+        state: &mut OobleckState,
+        last: bool,
+        each: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<bool> {
         let mut rest = latents;
         while !rest.is_empty() {
             let (piece, after) = rest.split_at(rest.len().min(PIECE * self.latent));
-            let last = after.is_empty();
-            sound.extend(self.decoder.decode(projector, piece, &mut state, last)?);
+            let ends = last && after.is_empty();
+            let mut made = self.decoder.decode(projector, piece, state, ends)?;
+            // As YuE's code cuts what is louder than a file can say.
+            for sample in &mut made {
+                *sample = sample.clamp(-1.0, 1.0);
+            }
+            if !each(&made) {
+                return Ok(false);
+            }
             rest = after;
         }
-        // As YuE's code cuts what is louder than a file can say.
-        for sample in &mut sound {
-            *sample = sample.clamp(-1.0, 1.0);
-        }
-        Ok(sound)
+        Ok(true)
     }
 }
 
@@ -488,5 +510,37 @@ mod tests {
         assert_eq!(sound.len(), 2 * (50 * 6 - 2));
         assert!(sound.iter().all(|sample| sample.abs() <= 1.0));
         assert!(sound.iter().any(|sample| sample.abs() == 1.0));
+    }
+
+    /// A song that is made a part at a time sounds as it does in one go, and
+    /// is heard piece by piece.
+    #[test]
+    fn a_song_is_heard_as_it_is_made() {
+        let projector = tiny();
+        let yue2 = Yue2::bind(&projector).unwrap();
+        let latents = Rng(5).floats(70 * LATENT, -1.0, 1.0);
+        let whole = yue2.wave(&projector, &latents).unwrap();
+        let (mut heard, mut pieces) = (Vec::new(), 0);
+        let mut state = OobleckState::default();
+        let (first, second) = latents.split_at(37 * LATENT);
+        for (part, last) in [(first, false), (second, true)] {
+            let mut each = |made: &[f32]| {
+                heard.extend_from_slice(made);
+                pieces += 1;
+                true
+            };
+            let goes_on = yue2.sound(&projector, part, &mut state, last, &mut each);
+            assert!(goes_on.unwrap());
+        }
+        // 16 latents a piece: three of the first part, three of the second.
+        assert_eq!(pieces, 6);
+        assert_eq!(heard.len(), whole.len());
+        for (got, want) in heard.iter().zip(&whole) {
+            assert!((got - want).abs() < 1e-5, "{got} {want}");
+        }
+        // It stops where it is told to.
+        let mut state = OobleckState::default();
+        let goes_on = yue2.sound(&projector, &latents, &mut state, true, &mut |_| false);
+        assert!(!goes_on.unwrap());
     }
 }

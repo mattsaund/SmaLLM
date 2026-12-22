@@ -127,7 +127,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] `/v1/audio/speech` and llama.cpp's `/tts` through the synthesizers of mmproj files, as `smallm speak` speaks,
       with the voice, a recording to clone, the language, pace and loudness of each request. The sound is streamed as
       it is made, by `smallm speak -o - --stream` too.
-- [ ] Streams of YuE2's songs by the part and Chatterbox's speech by the sentence, whose sound comes at the end today.
+- [x] Streams of Chatterbox's speech by the sentence: the first of four is heard after 1.5 s in place of 5.1 on eight
+      cores of an i7-14700K. Its texts may be longer than 40 seconds now, in parts. YuE2's sound comes in pieces too,
+      but only after the flow, which reads the whole song and takes nearly all of the time.
 - [x] Soprano's cleaning of text: numbers, abbreviations and symbols as words, by its own rules, but for those that
       made it say something else than the text does.
 - [x] Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo and Fish S2 Pro through the synthesizers of

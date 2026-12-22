@@ -45,7 +45,7 @@ use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
 use crate::media::synth::yue2::STEPS;
-use crate::media::synth::{self, Mt19937, uniform_f64};
+use crate::media::synth::{self, Mt19937, OobleckState, uniform_f64};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
 
@@ -498,9 +498,9 @@ impl Yue2 {
                 steps => steps,
             };
             let song = (&prefix[..], &codes[..]);
-            let latents = self.latents(session, projector, song, seed, steps, report)?;
-            match latents {
-                Some(latents) => samples = self.synth.wave(projector, &latents)?,
+            let sung = self.sing(session, projector, song, seed, steps, report)?;
+            match sung {
+                Some(sung) => samples = sung,
                 None => finish = Finish::Canceled,
             }
         }
@@ -530,12 +530,13 @@ impl Yue2 {
         })
     }
 
-    /// The latents of `codes`, which `session` read after `prefix` and
-    /// before the end of the song, in `steps` steps from noise: from its own
-    /// cache where that is on this machine and the synthesizer's blocks have
-    /// room for the whole song, or a part at a time. `None` where `report`
-    /// said to stop.
-    fn latents(
+    /// The sound of `codes`, which `session` read after `prefix` and before
+    /// the end of the song. Their latents come first, in `steps` steps from
+    /// noise: from the session's own cache where that is on this machine and
+    /// the synthesizer's blocks have room for the whole song, or a part at a
+    /// time. `report` is told of each step and of each piece of the sound.
+    /// `None` where it said to stop.
+    fn sing(
         &self,
         session: &Session,
         projector: &Projector,
@@ -551,9 +552,10 @@ impl Yue2 {
         let most = (room.saturating_sub(prefix.len() + 3) / 2).max(1);
         let shares = codes.len() <= most && session.is_on_cpu();
         let mut rng = Mt19937::new(seed);
-        let mut latents = Vec::new();
+        let (mut samples, mut state) = (Vec::new(), OobleckState::default());
         let mut reader = None;
-        for part in codes.chunks(most) {
+        let mut parts = codes.chunks(most).peekable();
+        while let Some(part) = parts.next() {
             let mut blocks = match shares {
                 true => session.beside(&self.blocks)?,
                 false => {
@@ -575,15 +577,23 @@ impl Yue2 {
                 blocks.eval_together(rows, |index, state| each(index, state))
             };
             let mut on_step = |_| report.tell(codes.len(), &[]);
-            let made = self
+            let latents = self
                 .synth
                 .latents(projector, noise, steps, &mut pass, &mut on_step)?;
-            match made {
-                Some(made) => latents.extend(made),
-                None => return Ok(None),
+            let Some(latents) = latents else {
+                return Ok(None);
+            };
+            let mut heard = |made: &[f32]| {
+                samples.extend_from_slice(made);
+                report.tell(codes.len(), &samples)
+            };
+            let last = parts.peek().is_none();
+            let synth = &self.synth;
+            if !synth.sound(projector, &latents, &mut state, last, &mut heard)? {
+                return Ok(None);
             }
         }
-        Ok(Some(latents))
+        Ok(Some(samples))
     }
 }
 

@@ -22,13 +22,19 @@
 //!   sampler weighs the penalty in first.
 //! - It writes up to 1,001 tokens, 40 seconds, as Resemble AI's code
 //!   allows, where llama.cpp stops at 512.
+//! - A text that may take longer is said in parts, each from the voice on,
+//!   where both cut it off. They end where sentences do. Where the sound is
+//!   wanted as it is made, each sentence is a part, since S3Gen's flow works
+//!   on the whole of one.
 //!
 //! Resemble AI's code also marks its waves with an inaudible watermark
 //! (Perth), which neither llama.cpp nor this engine does.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use super::text::sentences;
+use super::turns::{PART_BYTES, cut};
 use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
@@ -41,6 +47,14 @@ use crate::sampler::SamplerConfig;
 /// The most tokens the talker writes for a text: the first, and a thousand
 /// more (`max_gen_len`).
 const MOST_TOKENS: usize = 1001;
+
+/// The longest text in bytes that is said in one part. English takes 30 to 35
+/// seconds for as much.
+const WHOLE_BYTES: usize = 500;
+
+/// How long a part is at least where each sentence is one. Shorter ones go
+/// with the next, since the talker says a word or two alone less well.
+const SHORTEST_PART: usize = 40;
 
 /// The speech tokens that S3Gen reads. The talker's two after them start
 /// and stop its speech.
@@ -157,9 +171,9 @@ impl Chatterbox {
     }
 
     /// Speaks `text` in `session`, which is cleared first: the talker's
-    /// tokens, then S3Gen's wave of them. `report` is told how many tokens
-    /// of speech there are after each, and says when to stop. The wave comes
-    /// at the end, since S3Gen's flow works on the whole speech.
+    /// tokens of each of its [`parts`], then S3Gen's wave of them. `report` is
+    /// told how many tokens of speech there are after each, and of the wave
+    /// after each part, and says when to stop.
     pub(super) fn speak(
         &self,
         session: &mut Session,
@@ -169,96 +183,163 @@ impl Chatterbox {
         report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
-        let text = clean(text);
-        let ids = model.tokenizer().encode_parts(&[(&text, false)], false);
         let width = model.config().n_embd;
-        let prompt = self.rows.len() / width + ids.len() + 1;
-        let n_ctx = session.n_ctx();
-        if prompt >= n_ctx {
-            return Err(Error::ContextFull {
-                n_ctx,
-                needed: prompt + 1,
-            });
-        }
-        let start = Instant::now();
-        // The rows of the voice are not tokens, which the session cannot
-        // match with what it holds: the whole prompt is read again.
-        session.truncate(0);
-        session.start_prompt();
-        session.eval_hidden(Input::Embeddings(&self.rows), |_, _| {})?;
-        let mut words = ids;
-        words.push(self.start);
-        let mut state = vec![0.0; width];
-        let last = words.len() - 1;
-        session.eval_hidden(Input::Tokens(&words), |index, row| {
-            if index == last {
-                state.copy_from_slice(row);
-            }
-        })?;
-        session.start_answer();
-        let prompt_time = start.elapsed();
-
-        let start = Instant::now();
-        let most = match options.max_tokens {
-            0 => MOST_TOKENS,
-            most => most.min(MOST_TOKENS),
-        };
         let mut picker = Picker::new(&options.sampler, self.start - self.speech);
-        let (mut written, mut generated) = (Vec::new(), 0);
-        let finish = loop {
-            if generated >= most {
-                break Finish::Length;
-            }
-            let logits = session.logits_of(&state)?;
-            let speech = &logits[self.speech as usize..=self.stop as usize];
-            let token = self.speech + picker.pick(speech);
-            generated += 1;
-            if token == self.stop {
-                break Finish::End;
-            }
-            written.push(token);
-            if !report.tell(written.len(), &[]) {
-                break Finish::Canceled;
-            }
-            if session.tokens().len() >= n_ctx {
-                break Finish::Context;
-            }
-            session.eval_hidden(Input::Tokens(&[token]), |_, row| state.copy_from_slice(row))?;
-        };
-        session.rest();
-        let generate_time = start.elapsed();
-        // The flow reads the codes it knows, and a little silence after.
-        let mut codes: Vec<u32> = written
-            .iter()
-            .map(|&token| token - self.speech)
-            .filter(|&code| code < SPEECH_CODES)
-            .collect();
-        if codes.is_empty() {
-            return Err(Error::invalid("the talker wrote no speech"));
-        }
-        codes.extend([SILENCE; 3]);
-        let start = Instant::now();
         let mut rng = Mt19937::new(options.sampler.seed as u32);
-        let samples = self
-            .synth
-            .wave(projector, &codes, &self.reference, &mut rng)?;
-        let wave_time = start.elapsed();
-        Ok(Spoken {
-            samples,
+        let mut spoken = Spoken {
+            samples: Vec::new(),
             rate: self.synth.rate(),
             channels: 1,
             score: None,
             written: Codes {
-                codes: written,
-                prompt_tokens: prompt,
+                codes: Vec::new(),
+                prompt_tokens: 0,
                 reused_tokens: 0,
-                generated_tokens: generated,
-                prompt_time,
-                generate_time,
-                finish,
+                generated_tokens: 0,
+                prompt_time: Duration::ZERO,
+                generate_time: Duration::ZERO,
+                finish: Finish::End,
             },
-            wave_time,
-        })
+            wave_time: Duration::ZERO,
+        };
+        let written = &mut spoken.written;
+        // The rows of the voice are not tokens, which the session cannot
+        // match with what it holds: they are read again for each text. Its
+        // parts all go on from them.
+        session.truncate(0);
+        let voice = self.rows.len() / width;
+        // The options limit the tokens of all the parts.
+        let limit = match options.max_tokens {
+            0 => usize::MAX,
+            most => most,
+        };
+        for part in parts(text, options.stream) {
+            if written.generated_tokens >= limit {
+                written.finish = Finish::Length;
+                break;
+            }
+            let start = Instant::now();
+            let part = clean(&part);
+            let mut words = model.tokenizer().encode_parts(&[(&part, false)], false);
+            words.push(self.start);
+            let n_ctx = session.n_ctx();
+            if voice + words.len() >= n_ctx {
+                return Err(Error::ContextFull {
+                    n_ctx,
+                    needed: voice + words.len() + 1,
+                });
+            }
+            session.start_prompt();
+            if session.tokens().is_empty() {
+                session.eval_hidden(Input::Embeddings(&self.rows), |_, _| {})?;
+                written.prompt_tokens += voice;
+            }
+            session.truncate(voice);
+            let mut state = vec![0.0; width];
+            let last = words.len() - 1;
+            session.eval_hidden(Input::Tokens(&words), |index, row| {
+                if index == last {
+                    state.copy_from_slice(row);
+                }
+            })?;
+            written.prompt_tokens += words.len();
+            session.start_answer();
+            written.prompt_time += start.elapsed();
+
+            let start = Instant::now();
+            let from = written.codes.len();
+            let most = limit.min(written.generated_tokens + MOST_TOKENS);
+            picker.start_over();
+            let ended = loop {
+                if written.generated_tokens >= most {
+                    break Finish::Length;
+                }
+                let logits = session.logits_of(&state)?;
+                let speech = &logits[self.speech as usize..=self.stop as usize];
+                let token = self.speech + picker.pick(speech);
+                written.generated_tokens += 1;
+                if token == self.stop {
+                    break Finish::End;
+                }
+                written.codes.push(token);
+                if !report.tell(written.codes.len(), &[]) {
+                    break Finish::Canceled;
+                }
+                if session.tokens().len() >= n_ctx {
+                    break Finish::Context;
+                }
+                session.eval_hidden(Input::Tokens(&[token]), |_, row| {
+                    state.copy_from_slice(row);
+                })?;
+            };
+            session.rest();
+            written.generate_time += start.elapsed();
+            // The flow reads the codes it knows, and a little silence after.
+            let tokens = written.codes[from..].iter();
+            let mut codes: Vec<u32> = tokens
+                .map(|&token| token - self.speech)
+                .filter(|&code| code < SPEECH_CODES)
+                .collect();
+            if !codes.is_empty() {
+                codes.extend([SILENCE; 3]);
+                let start = Instant::now();
+                let wave = self
+                    .synth
+                    .wave(projector, &codes, &self.reference, &mut rng)?;
+                spoken.samples.extend(wave);
+                spoken.wave_time += start.elapsed();
+            }
+            if ended != Finish::End {
+                written.finish = ended;
+            }
+            // A part that was cut at its own limit does not end the text.
+            let stopped = matches!(ended, Finish::Canceled | Finish::Context);
+            if stopped || !report.tell(written.codes.len(), &spoken.samples) {
+                if !stopped {
+                    written.finish = Finish::Canceled;
+                }
+                break;
+            }
+        }
+        if spoken.samples.is_empty() {
+            return Err(Error::invalid("the talker wrote no speech"));
+        }
+        Ok(spoken)
+    }
+}
+
+/// The parts that `text` is said in, one after another. All of it where that
+/// is short enough for the talker, or else as many sentences at a time as
+/// [`PART_BYTES`] hold. With `stream` each sentence is a part, so that its
+/// sound comes before the next is written.
+fn parts(text: &str, stream: bool) -> Vec<String> {
+    if !stream && text.len() <= WHOLE_BYTES {
+        return vec![text.to_string()];
+    }
+    let least = match stream {
+        true => SHORTEST_PART,
+        false => PART_BYTES,
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |piece: &str, least: usize| match parts.last_mut() {
+        Some(last) if last.len() < least && last.len() + piece.len() < PART_BYTES => {
+            last.push(' ');
+            last.push_str(piece);
+        }
+        _ => parts.push(piece.to_string()),
+    };
+    for sentence in sentences(text) {
+        for piece in cut(sentence, PART_BYTES) {
+            // A short piece is no part of its own at the end either.
+            match piece.len() < SHORTEST_PART {
+                true => add(&piece, PART_BYTES),
+                false => add(&piece, least),
+            }
+        }
+    }
+    match parts.is_empty() {
+        true => vec![text.to_string()],
+        false => parts,
     }
 }
 
@@ -289,6 +370,12 @@ impl Picker {
             first: true,
             rng: Mt19937::new(config.seed as u32),
         }
+    }
+
+    /// Forgets what was picked, for a text of its own. The draws go on.
+    fn start_over(&mut self) {
+        self.picked.clear();
+        self.first = true;
     }
 
     /// Picks one of the speech tokens whose logits are `logits`, by its
@@ -453,6 +540,31 @@ pub(super) fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_and_streamed_texts_are_said_in_parts() {
+        let text = "Yes. We left for the coast at seven in the morning. \
+                    The road was empty. It had snowed all night, and nobody else was up.";
+        assert_eq!(parts(text, false), [text]);
+        // A sentence at a time, but for the short ones.
+        assert_eq!(
+            parts(text, true),
+            [
+                "Yes. We left for the coast at seven in the morning. The road was empty.",
+                "It had snowed all night, and nobody else was up.",
+            ]
+        );
+        assert_eq!(parts("No.", true), ["No."]);
+        assert_eq!(parts("", true), [""]);
+        // As many sentences as a part holds, and none is lost.
+        let long = [text; 9].join(" ");
+        for stream in [false, true] {
+            let parts = parts(&long, stream);
+            assert!(parts.len() > 3);
+            assert!(parts.iter().all(|part| part.len() <= PART_BYTES));
+            assert_eq!(parts.join(" "), long);
+        }
+    }
 
     #[test]
     fn texts_are_cleaned_as_punc_norm_does() {

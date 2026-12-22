@@ -179,7 +179,8 @@ numbers, money, times and dates out as words. Give the others words.
 Drama 3 and Fish S2 Pro have several people speak in one text, and take
 directions in brackets: `"<|speaker:0|> Did you hear? <|speaker:1|> [laughs]
 No."` They speak a long text in parts of about 300 bytes, each with earlier
-ones in mind, so that it can be as long as it needs to be.
+ones in mind, so that it can be as long as it needs to be. Chatterbox Turbo
+says a long text in such parts too, each on its own.
 
 YuE2 and MiniMax Music 3 write songs of up to six minutes, in stereo. Their text
 has the style and the words under headings of their own:
@@ -216,9 +217,9 @@ English.
 made, so that a player at the other end of a pipe starts early:
 `smallm speak ZONOS3-Mini "Hello there." -o - --stream | mpv -`. Fish S2 Pro,
 Drama 3, Qwen3-TTS, Pocket TTS, VoxCPM2, ZONOS3 and LFM3-Omni come a third to
-half a second at a time, Kokoro and Soprano a sentence or so, and MiniMax
-Music 3 a window of the song. The others need all of the speech for its sound,
-and send it at the end.
+half a second at a time, Kokoro, Soprano and Chatterbox Turbo a sentence or so,
+and MiniMax Music 3 a window of the song. YuE2 needs all of a song for its
+sound, which comes in pieces close to the end.
 
 **A server that speaks.** `smallm serve ZONOS3-Mini` says texts at
 `/v1/audio/speech` in OpenAI's shape and at `/tts` in llama.cpp's, a WAV file

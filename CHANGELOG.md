@@ -54,6 +54,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Qwen3-TTS clones a voice better when it knows the words** of the recording:
   `--voice-text`, and `speaker_ref_text` in a request. Its `mmproj` file needs
   the encoder for them, which the older ones do not have.
+- **Chatterbox Turbo says texts of any length**, a few sentences at a time. It
+  used to stop after 40 seconds. A stream of it has a sentence at a time: the
+  first of four after 1.5 s, where all of them take 5.1.
 - RISC-V's vectors take NVFP4, Q1_0 and Q2_0 as well now, so every weight
   format has kernels for them.
 

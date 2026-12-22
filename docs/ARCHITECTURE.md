@@ -1037,7 +1037,8 @@ spectrogram, in a few steps of a small transformer. VoxCPM2 does that for
 each hidden state of its language model, 0.16 seconds at a time, and its
 AudioVAE makes 48 kHz sound of the latents. Chatterbox's GPT-2 writes all its
 speech tokens first, then `cfm.rs` makes the spectrogram of them and
-`hift.rs` the wave.
+`hift.rs` the wave. It does so for a sentence at a time where the sound is
+streamed, and for a few at a time where the text is long.
 
 Kokoro is no language model. Its template turns the text into phonemes, an
 ALBERT reads them at once, and StyleTTS 2 predicts how long each lasts, its
@@ -1051,13 +1052,13 @@ YuE2 sings. Its language model writes a score in ABC notation, which is
 ordinary text, and then the codes of the song, 25 for a second. A second
 transformer of the same shape goes on from the first one's keys and values as
 if they were its own. It makes latents out of noise in 32 steps, each of whose
-rows attends to the whole song. `Session::beside` opens such a model on the
-cache of another, so the song is neither read nor kept twice. A stack of
-upsamplers (`oobleck.rs`) turns the latents into stereo sound, a piece at a
-time, exactly as it would the whole. Without a score the song is guided: the
-same codes are read after two prompts, and what the style adds is made
-stronger. `Session::eval_hidden_pair` reads both as one batch, which is nearly
-twice as fast as one after the other.
+rows attends to the whole song, so a stream of it can only begin once they are
+done. `Session::beside` opens such a model on the cache of another, so the song
+is neither read nor kept twice. A stack of upsamplers (`oobleck.rs`) turns the
+latents into stereo sound, a piece at a time, exactly as it would the whole.
+Without a score the song is guided: the same codes are read after two prompts,
+and what the style adds is made stronger. `Session::eval_hidden_pair` reads
+both as one batch, which is nearly twice as fast as one after the other.
 
 MiniMax Music 3 sings too, a frame each 40 ms. Its language model picks the
 first of a frame's eight codes, and a small transformer the others, both guided

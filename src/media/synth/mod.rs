@@ -106,6 +106,7 @@ pub use mect::Mect;
 pub(crate) use mimi::SAMPLE_RATE as MIMI_RATE;
 pub use moshi::{Moshi, MoshiEar, MoshiEarState, MoshiFrame, MoshiState};
 pub use music3::Music3;
+pub use oobleck::OobleckState;
 pub(crate) use pocket::PocketVoice;
 pub use pocket::{PocketState, PocketStep, PocketTts};
 pub(crate) use predictor::sample;

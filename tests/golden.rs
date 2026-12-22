@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use smallm::audio::wav;
-use smallm::generate::{Overflow, run_tokens_with};
+use smallm::generate::{Finish, Overflow, run_tokens_with};
 use smallm::json::Json;
 use smallm::model::Vocoder;
 use smallm::request::{Job, Kind};
@@ -624,6 +624,65 @@ fn voices_stream_what_they_say_at_once() {
             "{name}: the stream is off, {decibels:.1} dB"
         );
     }
+}
+
+/// Chatterbox Turbo's sound comes a sentence at a time when it is streamed.
+/// A text of one sentence is the same sound either way, and one that is too
+/// long for its talker is said to the end.
+#[test]
+fn chatterbox_streams_sentences() {
+    use smallm::media::Projector;
+    use smallm::speech::{Options, Voice};
+    let name = "chatterbox-turbo-Q8_0";
+    let (Some(model), Some(synth)) = (
+        find_model(name, "speech/chatterbox-turbo-Q8_0.gguf"),
+        find_model(name, "speech/mmproj-chatterbox-turbo-F16.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let file = smallm::gguf::Gguf::open(&synth).unwrap();
+    let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+    let voice = Voice::new(Arc::clone(&model), projector).unwrap();
+    let config = SessionConfig {
+        n_ctx: 2048,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    // The sound of a text, how many pieces it came in, and why it ended.
+    let mut say = |text: &str, stream: bool, max_tokens: usize| {
+        let mut options = Options {
+            stream,
+            max_tokens,
+            ..voice.options()
+        };
+        options.sampler.seed = 7;
+        let (mut heard, mut pieces) = (Vec::new(), 0);
+        let spoken = voice.speak(&mut session, text, &options, |progress| {
+            heard.extend_from_slice(progress.samples);
+            pieces += usize::from(!progress.samples.is_empty());
+            true
+        });
+        let spoken = spoken.unwrap();
+        assert_eq!(heard, spoken.samples);
+        (heard, pieces, spoken.written.finish)
+    };
+    let first = "It was a bright cold day in April, and the wind was up.";
+    let second = "The clocks were striking thirteen in the tower.";
+    let one = say(first, false, 0);
+    assert_eq!((one.1, one.2), (1, Finish::End));
+    assert!(
+        say(first, true, 0) == one,
+        "a sentence is the same streamed"
+    );
+    let two = say(&format!("{first} {second}"), true, 0);
+    assert_eq!((two.1, two.2), (2, Finish::End));
+    // The first of two is the one alone, and the second follows it.
+    assert!(two.0.starts_with(&one.0));
+    assert!(two.0.len() > one.0.len() + 24_000);
+    // The limit is for all of the parts.
+    let cut = say(&format!("{first} {second}"), true, 20);
+    assert_eq!((cut.1, cut.2), (1, Finish::Length));
 }
 
 /// How many steps of a speech may differ within the margin. Thousands of

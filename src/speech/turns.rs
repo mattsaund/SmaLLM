@@ -124,7 +124,7 @@ impl Style {
 /// the ends of sentences, a longer sentence at its commas, then at its
 /// spaces, and then anywhere. What [`protected`] finds stays whole, however
 /// long it is.
-fn cut(text: &str, length: usize) -> Vec<String> {
+pub(super) fn cut(text: &str, length: usize) -> Vec<String> {
     if text.trim().is_empty() {
         return Vec::new();
     }
