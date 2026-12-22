@@ -565,7 +565,8 @@ prebuilt() {
     case "$machine" in evbarm | riscv) machine=$(uname -p) ;; esac
     case "$machine" in
         arm64 | aarch64) arch=aarch64 ;;
-        x86_64 | amd64) arch=x86_64 ;;
+        # illumos names the kind of PC, and runs on 64-bit ones alone.
+        x86_64 | amd64 | i86pc) arch=x86_64 ;;
         armv7l | armv7) arch=armv7 ;;
         riscv64) arch=riscv64gc ;;
         *) return 1 ;;
@@ -585,6 +586,12 @@ prebuilt() {
         FreeBSD) target="$arch-unknown-freebsd" ;;
         OpenBSD) target="$arch-unknown-openbsd" ;;
         NetBSD) target="$arch-unknown-netbsd" ;;
+        DragonFly) target="$arch-unknown-dragonfly" ;;
+        SunOS)
+            # Solaris goes by the same name, and cannot run its programs.
+            [ "$(uname -o 2>/dev/null)" = illumos ] || return 1
+            target="$arch-unknown-illumos"
+            ;;
         *) return 1 ;;
     esac
     slug=${REPO#https://github.com/}

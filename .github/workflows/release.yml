@@ -295,9 +295,148 @@ jobs:
             smallm-*.zip
             libsmallm-*
 
+  # FreeBSD, OpenBSD and NetBSD, for x86-64 and for ARM64 boards, with the same
+  # compiler and flags as above. tools/cross_bsd.sh links them here, against
+  # the systems' own libraries, and each then runs on its system before it is
+  # packaged. FreeBSD and NetBSD run what was built for an older version, so
+  # that is the one it is tried on. OpenBSD runs its own version's alone.
+  bsd:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-freebsd, os: freebsd, version: '14.5', architecture: x86-64 }
+          - { target: aarch64-unknown-freebsd, os: freebsd, version: '14.5', architecture: arm64 }
+          - { target: x86_64-unknown-openbsd, os: openbsd, version: '8.0', architecture: x86-64 }
+          - { target: aarch64-unknown-openbsd, os: openbsd, version: '8.0', architecture: arm64 }
+          - { target: x86_64-unknown-netbsd, os: netbsd, version: '10.1', architecture: x86-64 }
+          - { target: aarch64-unknown-netbsd, os: netbsd, version: '10.1', architecture: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.SMALL_TOOLCHAIN }}
+          components: rust-src
+
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      # The program alone goes into the machine, not all it was made from.
+      - name: Build the program
+        env:
+          RUSTFLAGS: ${{ env.SMALL_FLAGS }} -Cforce-unwind-tables=no
+        run: |
+          tools/cross_bsd.sh ${{ matrix.target }} rustc --release --locked -p smallm-program --bin smallm $SMALL_STD \
+            -- -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--pack-dyn-relocs=relr
+          mkdir built
+          mv "target/${{ matrix.target }}/release/smallm" built/
+          curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+          rm -rf target
+
+      - name: Boot ${{ matrix.os }} ${{ matrix.version }} on ${{ matrix.architecture }}
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          architecture: ${{ matrix.architecture }}
+          version: ${{ matrix.version }}
+          memory: 6G
+          cpu_count: 4
+          shell: sh
+
+      - name: Run it there
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          uname -a
+          ldd built/smallm
+          got=$(built/smallm version)
+          echo "$got"
+          [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
+          built/smallm run built/stories260K.gguf "Once upon a time" -n 24 --temp 0
+          built/smallm bench built/stories260K.gguf -p 64 -n 32 -r 1
+
+      - &package
+        name: Package
+        run: |
+          tar -czf "smallm-${{ matrix.target }}.tar.gz" \
+            -C built smallm \
+            -C "$GITHUB_WORKSPACE" README.md LICENSE \
+            -C "$GITHUB_WORKSPACE/docs" smallm.1
+
+      - &upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: smallm-${{ matrix.target }}
+          path: smallm-*.tar.gz
+
+  # DragonFly BSD and illumos, whose own files cannot be linked against from
+  # here as simply. They are built in the system itself, with the Rust of its
+  # packages, and are larger for it.
+  native:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-dragonfly
+            os: dragonflybsd
+            version: '6.4.2'
+            # Its packages want each other's newest versions.
+            packages: sh -c 'pkg upgrade -y && pkg install -y rust'
+          - target: x86_64-unknown-illumos
+            os: omnios
+            version: r151056
+            packages: pkg install ooce/developer/rust developer/gcc14
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download a test model
+        run: |
+          mkdir built
+          curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+
+      - name: Boot ${{ matrix.os }} ${{ matrix.version }}
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          version: ${{ matrix.version }}
+          memory: 8G
+          cpu_count: 4
+          shell: sh
+
+      - name: Build and run it
+        shell: cpa.sh {0}
+        run: |
+          uname -a
+          if [ "$(id -u)" -ne 0 ]; then sudo=sudo; else sudo=; fi
+          $sudo ${{ matrix.packages }}
+          # OmniOS keeps its packages' programs off the path.
+          export PATH="$PATH:/opt/ooce/bin"
+          ulimit -d "$(ulimit -H -d)" || true
+          cargo build --release --locked -p smallm-program
+          mv target/release/smallm built/
+          rm -rf target
+          got=$(built/smallm version)
+          echo "$got"
+          [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
+          ldd built/smallm
+          built/smallm run built/stories260K.gguf "Once upon a time" -n 24 --temp 0
+
+      - *package
+      - *upload
+
   publish:
     name: publish the release
-    needs: [version, build]
+    needs: [version, build, bsd, native]
     # A push to main or a hand-run build has no tag to hang a release on. It
     # stops here with the packages downloadable from the run page.
     if: github.ref_type == 'tag'
