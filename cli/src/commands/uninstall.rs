@@ -60,12 +60,16 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if settings.exists() {
         println!("  the settings, {}", settings.display());
     }
-    // The installer puts the manual page in share/man/man1 beside the folder
-    // the program is in.
+    // The installer puts the manual page beside the folder the program is in,
+    // where the system's `man` looks.
+    let manuals = match cfg!(target_os = "haiku") {
+        true => "documentation/man/man1/smallm.1",
+        false => "share/man/man1/smallm.1",
+    };
     let manual = program
         .parent()
         .and_then(Path::parent)
-        .map(|root| root.join("share").join("man").join("man1").join("smallm.1"))
+        .map(|root| root.join(manuals))
         .filter(|manual| !in_checkout && manual.exists());
     if let Some(manual) = &manual {
         println!("  the manual page, {}", manual.display());

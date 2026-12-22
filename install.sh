@@ -1,5 +1,6 @@
 #!/bin/sh
-# Install SmaLLM on Linux, macOS, illumos, Solaris, a BSD, or anything like them.
+# Install SmaLLM on Linux, macOS, a BSD, illumos, Solaris, Haiku, or anything
+# like them.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
 #
@@ -30,7 +31,8 @@
 #   SMALLM_REPO=...         git URL to clone
 #   SMALLM_REF=...          branch or tag (default: main). A version tag like
 #                           v0.1.0 installs that release
-#   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin)
+#   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin, and
+#                           ~/config/non-packaged/bin on Haiku)
 #   SMALLM_FROM_SOURCE=1    build even where a download is available
 #   SMALLM_GPU=1 or 0       whether the Linux program should use GPUs
 #   SMALLM_YES=1            answer yes to every question, for scripts
@@ -39,11 +41,17 @@ set -eu
 
 REPO="${SMALLM_REPO:-https://github.com/mattsaund/SmaLLM.git}"
 REF="${SMALLM_REF:-main}"
-PREFIX="${SMALLM_PREFIX:-$HOME/.local/bin}"
+SYSTEM="$(uname -s)"
+
+# Where programs go that belong to one person, and the manual's folder beside
+# that. Haiku has places of its own, which it looks in without being told.
+case "$SYSTEM" in
+    Haiku) programs=config/non-packaged/bin manuals=documentation/man/man1 ;;
+    *) programs=.local/bin manuals=share/man/man1 ;;
+esac
+PREFIX="${SMALLM_PREFIX:-$HOME/$programs}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
-
-SYSTEM="$(uname -s)"
 
 # Adds the folders that packages put their programs in, where they are not on
 # the path: OmniOS's, SmartOS's, pkgsrc's and the BSDs'. Run again after a
@@ -246,7 +254,7 @@ if [ "${1:-}" = "--uninstall" ]; then
         fi
         exit $?
     fi
-    manual="$(dirname "$PREFIX")/share/man/man1/smallm.1"
+    manual="$(dirname "$PREFIX")/$manuals/smallm.1"
     if [ -e "$manual" ]; then
         rm -f "$manual"
         log "Removed" "$manual"
@@ -273,6 +281,7 @@ package_manager() {
         OpenBSD) managers="pkg_add" ;;
         NetBSD) managers="pkgin" ;;
         SunOS) managers="pkgin pkg" ;;
+        Haiku) managers="pkgman" ;;
         *) managers="apt-get dnf yum pacman zypper apk xbps-install" ;;
     esac
     for manager in $managers; do
@@ -296,6 +305,7 @@ package_name() {
     case "$SYSTEM$family:$1:$2" in
         *:apt-get:cc) echo build-essential ;;
         *:apk:cc) echo build-base ;;
+        *:pkgman:rust) echo rust_bin ;;
         SunOS-openindiana:pkg:cc) echo developer/gcc-14 ;;
         SunOS-openindiana:pkg:rust) echo developer/lang/rustc ;;
         # Two packages, for the compiler and for cargo.
@@ -340,6 +350,7 @@ pkg_install() {
         xbps-install) as_root xbps-install -y "$package" ;;
         pkg_add) as_root pkg_add -I "$package" ;;
         pkgin) as_root pkgin -y install "$package" ;;
+        pkgman) as_root pkgman install -y "$package" ;;
         pkg)
             if [ "$SYSTEM" = SunOS ]; then
                 # As words: Solaris's Rust is two packages.
@@ -489,12 +500,11 @@ put_in_place() {
         { rm -f "$PREFIX/.smallm.new"; return 1; }
 }
 
-# Puts the manual page at $1 where `man` finds it: share/man/man1 beside the
-# folder the program is in. Releases before 0.7.1 have none, which stops
-# nothing.
+# Puts the manual page at $1 where `man` finds it, beside the folder the
+# program is in. Releases before 0.7.1 have none, which stops nothing.
 put_manual() {
     [ -f "$1" ] || return 0
-    man_dir="$(dirname "$PREFIX")/share/man/man1"
+    man_dir="$(dirname "$PREFIX")/$manuals"
     if mkdir -p "$man_dir" 2>/dev/null && cp "$1" "$man_dir/smallm.1" 2>/dev/null; then
         log "Installed" "the manual in $man_dir: 'man smallm'"
     else
