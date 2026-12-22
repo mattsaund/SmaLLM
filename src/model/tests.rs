@@ -10,6 +10,7 @@ mod streams;
 pub(in crate::model) mod unusual;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::diffuse::Diffuser;
@@ -169,6 +170,22 @@ fn logits(model: &Arc<Model>, tokens: &[u32], threads: usize, batch: usize) -> V
     let mut session = session(model, threads, batch, None);
     session.eval(tokens).unwrap();
     session.logits().to_vec()
+}
+
+/// Runs `check` on every item, on all of the machine's cores. For the tests
+/// that take seconds, which are many minutes in an emulator.
+fn on_every_core<T: Sync>(items: &[T], check: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    std::thread::scope(|scope| {
+        for _ in 0..cores.min(items.len()) {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    check(item);
+                }
+            });
+        }
+    });
 }
 
 /// Largest difference between two logit vectors, relative to their scale.
@@ -2444,7 +2461,7 @@ fn random_tokens(rng: &mut Rng, n: usize) -> Vec<u32> {
 /// its whole cache, up to the rounding of tokens that are read again.
 #[test]
 fn windowed_models_free_their_cache_without_changing_anything() {
-    for (arch, window) in [
+    let models = [
         ("gemma2", 3),
         ("gemma2", 40),
         ("gemma4", 3),
@@ -2456,7 +2473,8 @@ fn windowed_models_free_their_cache_without_changing_anything() {
         ("dots3note", 5),
         ("beam", 40),
         ("mimo2", 3),
-    ] {
+    ];
+    on_every_core(&models, |&(arch, window)| {
         let spec = TinyModel {
             window,
             ..TinyModel::new(arch, TensorType::F32)
@@ -2520,7 +2538,7 @@ fn windowed_models_free_their_cache_without_changing_anything() {
             saved > 0,
             "{arch} window {window}: nothing was freed in any step"
         );
-    }
+    });
 }
 
 /// Context shifts of models with windows. Where the window's data is still
@@ -4178,14 +4196,15 @@ fn together(model: &Arc<Model>, jobs: &[(Vec<u32>, Vec<u32>)]) -> Vec<Vec<Vec<f3
 
 #[test]
 fn sessions_that_share_compute_what_they_would_alone() {
-    let mut rng = Rng(77);
     let mut specs: Vec<TinyModel> = ARCHS
         .iter()
         .map(|arch| TinyModel::new(arch, TensorType::Q4K))
         .collect();
     specs.extend(mamba_models(TensorType::Q8_0));
-    for spec in specs {
-        let model = load(&spec);
+    let specs: Vec<(u64, TinyModel)> = (77..).zip(specs).collect();
+    on_every_core(&specs, |(seed, spec)| {
+        let mut rng = Rng(*seed);
+        let model = load(spec);
         // More of them than fit in one batch, at different positions.
         let jobs: Vec<(Vec<u32>, Vec<u32>)> = (0..9)
             .map(|index| {
@@ -4205,7 +4224,7 @@ fn sessions_that_share_compute_what_they_would_alone() {
                 assert!(seen == alone.logits(), "{what}: a token differs");
             }
         }
-    }
+    });
 }
 
 #[test]
