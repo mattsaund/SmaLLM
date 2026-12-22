@@ -549,7 +549,8 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   together.
 - **32-bit ARM**, LoongArch and POWER run portable code only.
 - **RISC-V's vectors** have no kernels for the low-bit formats' own layouts:
-  those are decoded by portable code, and multiplied with vectors.
+  those are decoded by portable code, and multiplied with vectors. Rows of
+  NVFP4, Q1_0 and Q2_0 are left to portable code.
 - **Long contexts with latent attention** (DeepSeek). A token that sees
   more than 256 rows takes them in blocks of 256, each with a softmax of its
   own, merged in order, and threads share the blocks of a generated token

@@ -6,8 +6,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 ## 0.9.0 - unreleased
 
 - **RISC-V vectors.** CPUs with version 1.0 of the vector extension get
-  kernels of their own: rows of every weight format, attention, the gates,
-  softmax, and tiles for prompts that meet four tokens at once. One program
+  kernels of their own: rows of 25 of the 28 weight formats, attention, the
+  gates, softmax, and tiles of all formats for prompts, which meet four tokens
+  at once. One program
   serves registers of any size and finds them when it starts. QEMU holds every
   kernel to the portable one at 128, 256, 512 and 1024 bits. How fast they
   are waits for a board.
