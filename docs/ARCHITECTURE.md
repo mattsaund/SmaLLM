@@ -337,6 +337,7 @@ once made prompts 2.3 times slower without changing a result.
 | `avx2+avx512vnni` | x86-64 with AVX-512's form of it: AMD's Zen 4, Intel's 10th and 11th generation Core | `vpdpbusd` for tiles, in registers of 256 bits |
 | `neon` | Every ARM64 CPU | `smull` and pairwise adds |
 | `neon+dotprod` | ARM64 with the dot product extension, such as the Raspberry Pi 5 and the RK3588 | `sdot` |
+| `rvv128`, `rvv256`, `rvv512`, `rvv1024` | 64-bit RISC-V with vectors of version 1.0, in registers of that many bits | `vwmacc.vx` for tiles, `vwmul.vv` for rows |
 | `exact` | Everything. For measuring accuracy. | None: weights are expanded to floats. |
 
 The backend is chosen once, when the process starts, from what the CPU
@@ -374,6 +375,15 @@ shifted to be zero or more when a tile is filled, and the shift moves into
 the tile's offsets. NEON's `sdot` multiplies signed bytes, so NEON tiles go
 the other way: a format's zero point (8 for Q4_0, 32 for Q6_K) comes off the
 weights at fill time, and the tiles of most formats need no offset term.
+
+RISC-V's vectors have no multiply that adds four bytes in a lane, so their
+tiles take one column at a time instead of four. A register holds a weight
+of each row, as many rows as it has bytes (32 on a CPU with registers of 256
+bits), and one multiply takes a whole column times one activation. The
+products are added in 16 bits for as long as the format's weights let them
+fit: 32 columns of Q4_0, 2 of Q8_0. Rust has no intrinsics for these
+instructions, so the kernels are inline assembly, built for three sizes of
+registers and chosen when the process starts.
 
 A tile meets four vectors at once, with AVX2 and with NEON's dot product
 extension, so each weight register loaded serves four. On NEON `sdot` by

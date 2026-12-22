@@ -60,9 +60,10 @@ Installs one binary to `~/.local/bin`. Linux binaries are static and run on
 any distribution. A static program cannot open a GPU driver, so a machine with
 a graphics card, Vulkan and glibc 2.35 gets a Linux binary that can.
 `SMALLM_GPU=0` or `1` in front of `sh` decides it by hand. Where there is no
-release for the machine, as on the BSDs and illumos for now, it builds SmaLLM
-from source. What is missing is installed after a prompt: curl for model
-downloads, and Rust and a C compiler for a build.
+release for the machine, it builds SmaLLM from source. What is missing is
+installed after a prompt: curl for model downloads, and Rust and a C compiler
+for a build. [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the systems and
+processors, and how each is tested.
 
 `smallm uninstall` removes the binary, downloaded models and settings.
 What changed: [CHANGELOG](CHANGELOG.md).
@@ -121,8 +122,8 @@ grammars, LoRA adapters, the context window, and the full list of models.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
 - **Platforms:** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD
-  and illumos. AVX2 and NEON kernels, portable code elsewhere (32-bit ARM,
-  RISC-V), GPUs through Vulkan and Metal.
+  and illumos ([docs/PLATFORMS.md](docs/PLATFORMS.md)). AVX2, NEON and RISC-V
+  vector kernels, portable code elsewhere, GPUs through Vulkan and Metal.
 - **APIs:** OpenAI's, Anthropic's and Ollama's, with tool calls and JSON
   schemas.
 

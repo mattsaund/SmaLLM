@@ -135,12 +135,14 @@ The leads in speed, memory and size have to hold. These come first:
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
 - [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
-- [ ] Ready-made programs for FreeBSD, OpenBSD and NetBSD in the releases. `install.sh` asks for them already, and
-      builds from source until they are there.
-- [ ] More systems and processors, tested and not only compiled: Haiku, Solaris, OpenIndiana, the BSDs on ARM64 and
-      RISC-V, LoongArch, POWER, older x86 and ARM chips, and Android. Physical cores counted on the BSDs and
-      illumos, where half of the hardware threads is the guess today. A page that says what is tested and what only
-      builds.
+- [x] Ready-made programs for FreeBSD, OpenBSD and NetBSD on x86-64 and ARM64, and for DragonFly BSD and illumos on
+      x86-64, each run on its system before it is released.
+- [x] More systems and processors, tested and not only compiled ([PLATFORMS.md](PLATFORMS.md)): the BSDs on ARM64,
+      FreeBSD on RISC-V, OpenIndiana, Android, LoongArch, POWER, ARMv6, 32-bit x86, and x86-64 without AVX2. Physical
+      cores counted on the BSDs and illumos, where half of the hardware threads was the guess.
+- [ ] RISC-V's vector kernels timed on a board, against the portable ones and llama.cpp, and with every release from
+      then on. The first is to be an Orange Pi with SpacemiT's K1.
+- [ ] SpacemiT's matrix instructions, which four of the K1's eight cores have. They need the board.
 
 ### Every model on GPUs
 
@@ -295,7 +297,8 @@ What is left for GPUs and NPUs is at the top of this page.
       and keeps about 8 MB of weights. Support waits for hardware that can.
 - [ ] AVX-512 kernels 512 bits wide (VNNI runs at 256 bits today), and AMX on Intel Xeon.
 - [ ] ARM i8mm (8-bit matrix multiply) and SVE kernels, which llama.cpp uses on newer ARM cores.
-- [ ] NEON kernels for 32-bit ARM, and vector kernels for RISC-V.
+- [x] Vector kernels for RISC-V, for version 1.0 of the extension and registers of any size.
+- [ ] NEON kernels for 32-bit ARM.
 - [x] NEON kernels for IQ1, IQ2, IQ3, Q1_0, Q2_K and Q3_K, and AVX2 kernels for Q1_0.
 - [ ] NEON kernels for the ternary formats, TQ1_0 and TQ2_0.
 - [x] `--cpus`, to run on a chosen set of CPUs (one cluster) without `taskset`, as llama.cpp's `--cpu-range` does.

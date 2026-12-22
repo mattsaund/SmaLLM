@@ -137,6 +137,9 @@ export "$variable=$root/cc"
 # is built too, in the way the caller names or as cargo sees fit.
 command=$1
 shift
+# Tests catch panics, so Rust's library has to be built for that, whatever the
+# program does with them.
+[ "$command" != test ] || export CARGO_PROFILE_RELEASE_PANIC=unwind
 case " $* " in
     *" build-std"* | *"-Zbuild-std"*) exec cargo "$command" --target "$target" "$@" ;;
     *) exec cargo "$command" --target "$target" -Z build-std "$@" ;;

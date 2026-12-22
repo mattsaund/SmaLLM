@@ -547,7 +547,9 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). The
   other formats unpack a row once per vector when several requests run
   together.
-- **32-bit ARM and RISC-V** run portable code only.
+- **32-bit ARM**, LoongArch and POWER run portable code only.
+- **RISC-V's vectors** have no kernels for the low-bit formats' own layouts:
+  those are decoded by portable code, and multiplied with vectors.
 - **Long contexts with latent attention** (DeepSeek). A token that sees
   more than 256 rows takes them in blocks of 256, each with a softmax of its
   own, merged in order, and threads share the blocks of a generated token
@@ -600,6 +602,51 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   from exact math, where a GPU's single rows give 1e-7). LFM2.5 350M's
   perplexity on a text of the docs is 433 with them, 369 with
   `SMALLM_KERNELS=exact`.
+
+## RISC-V
+
+The kernels for RISC-V's vectors (`src/kernels/riscv.rs`) were written
+without a board. QEMU runs every kernel against the portable one with
+registers of 128, 256, 512 and 1024 bits, and three models give llama.cpp's
+results. That shows they are right, and nothing about their speed, since an
+emulator takes longer for a vector than for the loop it replaces.
+
+LLVM has a model of the cores in SpacemiT's K1, whose registers hold 256
+bits, and it chose between ways to write the tile kernel. These are its
+estimates for the inner loop, in products of a weight and an activation for
+each cycle of a core:
+
+| Inner loop | Products a cycle |
+|---|---|
+| One vector, two columns at a time (`tile_dot`) | 4.9 |
+| Four vectors, each column before the next | 7.1 |
+| Four vectors, the next column loading meanwhile (`tile_dot4`) | 10.7 |
+
+By that model a load of 32 bytes takes three cycles and a multiply of as
+many two, so sharing each load between four vectors is most of the gain.
+
+To run the tests with vectors, with QEMU's `qemu-riscv64`:
+
+```sh
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER="qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true"
+cargo test --release --target riscv64gc-unknown-linux-musl -p smallm --lib kernels::
+```
+
+What a board with vectors of version 1.0 has to answer first:
+
+- What `smallm bench` reports for its kernels (`rvv256` on a K1), and its
+  speed beside `SMALLM_KERNELS=scalar` and llama.cpp.
+- Whether tiles of 32 rows are right. One of 2,048 columns takes 64 KB, twice
+  the first cache of a K1's core. Half the rows would fit, with half the
+  products from each instruction.
+- What packing a tile costs next to 64 vectors meeting it.
+- How many of the K1's eight cores help a generated token, which waits for
+  memory.
+- SpacemiT's own matrix instructions, which four of those cores have. One of
+  them multiplies 4 by 8 bytes with 8 by 4. No emulator has them, so they
+  wait for the board as well.
 
 ## Working on GPUs
 

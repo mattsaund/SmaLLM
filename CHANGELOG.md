@@ -3,6 +3,27 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.9.0 - unreleased
+
+- **RISC-V vectors.** CPUs with version 1.0 of the vector extension get
+  kernels of their own: rows of every weight format, attention, the gates,
+  softmax, and tiles for prompts that meet four tokens at once. One program
+  serves registers of any size and finds them when it starts. QEMU holds every
+  kernel to the portable one at 128, 256, 512 and 1024 bits. How fast they
+  are waits for a board.
+- **Programs for the BSDs and illumos.** Releases have one for FreeBSD,
+  OpenBSD and NetBSD, for x86-64 and for ARM64 boards, and for DragonFly BSD
+  and illumos on x86-64. `install.sh` takes them, where it built from source
+  before. Each runs on its system before it is released.
+- **Tested in more places.** CI runs the BSDs on ARM64, FreeBSD on RISC-V,
+  OpenIndiana and Android, and LoongArch, POWER, ARMv6, 32-bit x86, and x86-64
+  as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says what is tested
+  where. A big-endian machine is refused when SmaLLM is built, since it would
+  read every weight wrong.
+- **Cores are counted on the BSDs and illumos.** Half of the hardware threads
+  was the guess there, which left half of the cores idle on CPUs that run one
+  thread each, and always on OpenBSD.
+
 ## 0.8.2 - 2026-12-20
 
 - **Eight more speech models.** Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2,

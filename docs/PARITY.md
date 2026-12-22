@@ -276,7 +276,8 @@ seconds (llama.cpp 1.3 and 2.3).
 |---|---|---|---|
 | x86 CPU | AVX2, AVX-VNNI, AVX-512 VNNI at 256 bits | AVX2, AVX-512, AMX and more | Yes (llama.cpp) |
 | ARM64 CPU | NEON, dot product | NEON, dot product, i8mm, SVE, KleidiAI | Yes (llama.cpp) |
-| ARMv7, RISC-V | Portable code | Vector kernels for RISC-V | No builds |
+| RISC-V | Vectors of version 1.0, for registers of any size, not timed on a board yet | Vectors, and SpacemiT's matrix instructions | No builds |
+| ARMv7, LoongArch, POWER | Portable code | Kernels for each | No builds |
 | Low-bit formats (Q2_K, Q3_K, IQ1 to IQ3) | SIMD on x86 and ARM64 | SIMD on x86 and ARM64 | llama.cpp's |
 | GPU | Vulkan (tried on NVIDIA's cards, and on the Raspberry Pi 5's, where it is far slower than the CPU): plain models, mixtures of experts and hybrids. Metal: the same. The rest on the CPU | CUDA, HIP, Metal, Vulkan, SYCL, OpenCL, MUSA, WebGPU | CUDA, ROCm, Metal, Vulkan |
 | NPU | None | Hexagon, OpenVINO, CANN | None |
