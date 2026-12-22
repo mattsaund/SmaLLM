@@ -760,6 +760,36 @@ fn four_vector_rows_match_one_vector_rows_exactly() {
     }
 }
 
+/// Where every 32 weights have one scale, a row and a tile add the same
+/// integers in the same float steps on RISC-V, so that a prompt gives the
+/// same to the bit whatever its batch.
+#[cfg(target_arch = "riscv64")]
+#[test]
+fn rows_and_tiles_agree_to_the_bit() {
+    let mut rng = Rng(37);
+    for kernels in available()
+        .into_iter()
+        .filter(|kernels| kernels.tile_run() == 1)
+    {
+        for ty in [
+            TensorType::Q8_0,
+            TensorType::Q4_0,
+            TensorType::Iq4Nl,
+            TensorType::Mxfp4,
+        ] {
+            let (n, height) = (256, kernels.tile_rows());
+            let matrix = random_weights(&mut rng, ty, height * n, 3.2);
+            let acts = Acts::new(kernels, &rng.floats(n, -2.0, 2.0), group_of(ty));
+            let tiled = tile_dots(kernels, height, ty, &matrix, n, &acts);
+            let rows = matrix.chunks_exact(ty.row_bytes(n).unwrap());
+            let single: Vec<f32> = rows
+                .map(|row| row_dot(kernels, ty, row, n, &acts))
+                .collect();
+            assert_eq!(tiled, single, "{} {}", kernels.name, ty.name());
+        }
+    }
+}
+
 #[test]
 fn every_backend_fills_tiles_like_the_portable_fill() {
     let mut rng = Rng(23);

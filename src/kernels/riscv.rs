@@ -1114,6 +1114,15 @@ unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     out
 }
 
+/// Adds a block of 32 weights with a scale of their own to a row's total, in
+/// the steps of [`tile_dot`]. So a prompt that is read a token at a time
+/// gives what one read in batches gives, to the bit. A difference in the last
+/// place is enough to round an activation of the next layer the other way.
+#[inline(always)]
+fn add_block(total: f32, scale: f32, act_scale: f32, sum: i32) -> f32 {
+    act_scale.mul_add(scale * sum as f32, total)
+}
+
 /// Reads a half float.
 #[inline(always)]
 unsafe fn half(at: *const u8) -> f32 {
@@ -1597,7 +1606,7 @@ macro_rules! block_kernels {
                             w = in(reg) block.add(2), a = in(reg) act.q.add(b * 32),
                             c32 = in(reg) 32usize, sum = out(reg) sum,
                         );
-                        total += half(block) * *act.scale.add(b) * sum as f32;
+                        total = add_block(total, half(block), *act.scale.add(b), sum as i32);
                     }
                 }
                 total
@@ -1633,7 +1642,7 @@ macro_rules! block_kernels {
                             w = in(reg) block.add(2), a = in(reg) act.q.add(b * 32),
                             more = in(reg) act.q.add(b * 32 + 16), sum = out(reg) sum,
                         );
-                        total += half(block) * *act.scale.add(b) * sum as f32;
+                        total = add_block(total, half(block), *act.scale.add(b), sum as i32);
                     }
                 }
                 total
@@ -1680,7 +1689,7 @@ macro_rules! block_kernels {
                     unsafe {
                         let block = row.add(b * 18);
                         let sum = sum_levels(block.add(2), act.q.add(b * 32), &quant::IQ4_NL_LEVELS);
-                        total += half(block) * *act.scale.add(b) * sum as f32;
+                        total = add_block(total, half(block), *act.scale.add(b), sum);
                     }
                 }
                 total
@@ -1694,7 +1703,8 @@ macro_rules! block_kernels {
                     unsafe {
                         let block = row.add(b * 17);
                         let sum = sum_levels(block.add(1), act.q.add(b * 32), &quant::MXFP4_LEVELS);
-                        total += quant::e8m0_half(*block) * *act.scale.add(b) * sum as f32;
+                        let scale = quant::e8m0_half(*block);
+                        total = add_block(total, scale, *act.scale.add(b), sum);
                     }
                 }
                 total

@@ -189,11 +189,11 @@ jobs:
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --target aarch64-unknown-linux-gnu
 
-  # Processors nobody has a runner for. All but the vectors of RISC-V, which
-  # have a job of their own below, use the portable kernels here. 32-bit ARM
-  # and x86 are the places where a pointer is not 64 bits wide. The tests run
-  # under QEMU's user-mode emulation, but for 32-bit x86, which the machine
-  # runs itself. x86-64 is there as it was in 2006, without AVX2.
+  # Processors nobody has a runner for. All but RISC-V with vectors use the
+  # portable kernels. 32-bit ARM and x86 are the places where a pointer is not
+  # 64 bits wide. The tests run under QEMU's user-mode emulation, but for
+  # 32-bit x86, which the machine runs itself. x86-64 is there as it was in
+  # 2006, without AVX2, and RISC-V's vectors as SpacemiT's K1 has them.
   emulated:
     name: test ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -204,7 +204,8 @@ jobs:
         include:
           - { name: 32-bit ARM (ARMv7), target: armv7-unknown-linux-musleabihf, qemu: qemu-arm }
           - { name: 32-bit ARM (ARMv6), target: arm-unknown-linux-musleabihf, qemu: qemu-arm -cpu arm1176 }
-          - { name: RISC-V without vectors, target: riscv64gc-unknown-linux-musl, qemu: qemu-riscv64 }
+          - { name: RISC-V, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true' }
+          - { name: RISC-V without vectors, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=false' }
           - { name: LoongArch, target: loongarch64-unknown-linux-musl, qemu: qemu-loongarch64 }
           - { name: POWER, target: powerpc64le-unknown-linux-musl, qemu: qemu-ppc64le }
           - { name: x86-64 without AVX2, target: x86_64-unknown-linux-musl, qemu: qemu-x86_64 -cpu core2duo }
