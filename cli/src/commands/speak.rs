@@ -53,8 +53,8 @@ const SPECS: [Spec; 14] = [
     value(
         "voice-text",
         None,
-        "The words that the recording of --voice says, for Fish S2 Pro, which clones a voice \
-         better when it knows them",
+        "The words that the recording of --voice says, for Drama 3 and Fish S2 Pro, which clone \
+         a voice better when they know them",
     ),
     value(
         "lang",
@@ -117,7 +117,7 @@ fn specs() -> Vec<Spec> {
 
 /// The families that speak through the synthesizer in their mmproj file, and
 /// what each speaks.
-const FAMILIES: [(&str, &str); 10] = [
+const FAMILIES: [(&str, &str); 11] = [
     (
         "Kokoro",
         "English, in the voices of its file, at any --speed",
@@ -146,6 +146,10 @@ const FAMILIES: [(&str, &str); 10] = [
     (
         "Fish S2 Pro",
         "many languages, in a voice of its own or a cloned one",
+    ),
+    (
+        "Drama 3",
+        "many languages, up to 16 speakers in a text, or a cloned voice",
     ),
     ("LFM3-Omni", "English, in a voice of its own"),
     ("Soprano", "English, in a voice of its own"),

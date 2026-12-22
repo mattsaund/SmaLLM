@@ -287,12 +287,13 @@ SmaLLM/
 │   │       │                and its encoder of voices
 │   │       ├── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
 │   │       │                depformer that speaks
-│   │       ├── dac.rs       codes to a wave: Qwen3-TTS's and Fish S2's decoder
+│   │       ├── dac.rs       codes to a wave: Qwen3-TTS's decoder, and Fish S2's and Drama 3's
 │   │       ├── windowed.rs  the transformer inside it, whose rows look back over a window
-│   │       ├── dacencoder.rs  Fish S2's encoder of sound to codes, to clone a voice with
+│   │       ├── dacencoder.rs  its encoder of sound to codes, to clone a voice with
 │   │       ├── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
 │   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
 │   │       ├── fish.rs      Fish Audio S2 Pro: its fast AR and the Fish DAC
+│   │       ├── drama3.rs    Fish Audio Drama 3: its codebook tower, which runs on every row
 │   │       ├── zonos3.rs    ZONOS3's heads of codes, its voices, and its codec
 │   │       ├── zac.rs       ZONOS3's codec decoder: codes to spectra, a piece at a time
 │   │       ├── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
@@ -354,6 +355,7 @@ SmaLLM/
 │   │   ├── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
 │   │   ├── zonos3.rs        ZONOS3's loop: a voice, the text, and frames of ten codes
 │   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
+│   │   ├── drama3.rs        Drama 3's: long texts in parts, speakers, main codes, frames
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
 │   │   ├── kokoro.rs        Kokoro's: phonemes from its template, spoken a piece at a time
 │   │   ├── tinyvoca.rs      tiny-voca's: the same, a sentence at a time

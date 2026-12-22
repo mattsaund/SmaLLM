@@ -788,6 +788,7 @@ fn synth_waves_match_the_reference() {
         Synth::Soprano(vocos) => vocos.wave(&projector, &floats(rows)).expect("a wave"),
         Synth::Qwen3Tts(synth) => decode_codes(&projector, synth.codec(), rows),
         Synth::FishS2(synth) => decode_codes(&projector, synth.codec(), rows),
+        Synth::Drama3(synth) => decode_codes(&projector, synth.codec(), rows),
         Synth::Lfm3 { depth, codec } if rows.ends_with(".f32") => {
             use smallm::media::synth::{Frame, Mt19937, Sampling, shuffle, uniform_f64};
             let sampling = Sampling {
@@ -1100,6 +1101,108 @@ fn synth_steps_match_the_reference() {
         books.len()
     );
     assert!(worst < 1e-3, "the logits differ");
+}
+
+/// Compares the codes that Drama 3's codebook tower picks with those of
+/// llama.cpp's, from `tools/reference/gen.c`, each the most likely one:
+///
+/// ```sh
+/// REF_TOP_K=1 gen speak model.gguf mmproj.gguf text.txt wave.f32 steps.f32 > printed.txt
+/// SMALLM_COMPARE_TOWER="mmproj.gguf printed.txt steps.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// The tower runs here on the steps that llama.cpp's ran on, from the same
+/// hidden states, those of the prompt's rows too, so the towers alone are
+/// compared. A frame whose codes differ is read again with llama.cpp's codes
+/// before the next one, which hears of them.
+#[test]
+#[ignore = "needs an mmproj file and reference files, see above"]
+fn tower_codes_match_the_reference() {
+    use smallm::media::Projector;
+    use smallm::media::synth::{CodeSampling, Synth};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_TOWER") else {
+        eprintln!("set SMALLM_COMPARE_TOWER to \"mmproj printed steps\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [projector, printed, steps] = paths[..] else {
+        panic!("SMALLM_COMPARE_TOWER needs three paths: mmproj, printed lines, steps");
+    };
+    let projector = Projector::open(projector).expect("the mmproj file loads");
+    let Synth::Drama3(tower) = Synth::bind(&projector).expect("the synthesizer binds") else {
+        panic!("this file has no tower that runs on every row");
+    };
+    let (width, groups) = (tower.width(), tower.codec().groups());
+    let floats = floats(steps);
+    let mut rows = floats.chunks_exact(width);
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let mut state = tower.state();
+    let (mut frames, mut codes_of_all, mut same) = (0, 0, 0);
+    let (mut least, mut prompt, mut took) = (1.0f64, 0, 0.0);
+    for line in printed.lines().filter_map(|l| l.strip_prefix("tower ")) {
+        let numbers: Vec<i64> = line
+            .split(' ')
+            .map(|word| word.parse().expect("a number"))
+            .collect();
+        // A frame, unless it starts with -1, which stands for a text row.
+        let frame = |codes: &[i64]| -> Option<Vec<u32>> {
+            let codes = codes.iter().map(|&code| u32::try_from(code).ok());
+            codes.collect()
+        };
+        let read = &numbers[2..2 + numbers[1] as usize];
+        let hidden = rows.next().expect("a state for every step");
+        let current = read.get(..groups).and_then(frame);
+        if numbers[0] < 0 || read.len() > groups {
+            let next = read.get(groups..2 * groups).and_then(frame);
+            let around = [current.as_deref(), next.as_deref()];
+            tower
+                .read(&projector, &mut state, hidden, &around)
+                .expect("a row of the prompt");
+            prompt += 1;
+            if numbers[0] >= 0 {
+                // What a known frame's row is, which nothing reads here.
+                rows.next().expect("a row after a frame");
+            }
+            continue;
+        }
+        let before = state.clone();
+        let start = std::time::Instant::now();
+        let ours = tower
+            .frame(
+                &projector,
+                &mut state,
+                hidden,
+                current.as_deref(),
+                numbers[0] as u32,
+                &CodeSampling::GREEDY,
+                &mut || 0.0,
+            )
+            .expect("a frame");
+        took += start.elapsed().as_secs_f64();
+        let theirs = frame(&numbers[3 + read.len()..]).expect("the codes it picked");
+        let matching = ours.codes.iter().zip(&theirs).filter(|(a, b)| a == b);
+        same += matching.count();
+        codes_of_all += groups;
+        frames += 1;
+        let row = rows.next().expect("a row after a frame");
+        if ours.codes == theirs {
+            least = least.min(cosine(&ours.row, row));
+        } else {
+            println!("frame {frames}: {:?}, the reference {theirs:?}", ours.codes);
+            state = before;
+            let around = [current.as_deref(), Some(&theirs[..])];
+            tower
+                .read(&projector, &mut state, hidden, &around)
+                .expect("a row that is known now");
+        }
+    }
+    println!(
+        "{same} of {codes_of_all} codes of {frames} frames after {prompt} rows are the same, the \
+         rows of the same frames agree to a cosine of {least:.7}, {:.2} ms a frame",
+        1e3 * took / f64::from(frames.max(1))
+    );
+    assert!(same * 100 >= codes_of_all * 97, "the codes differ");
 }
 
 /// Compares what a model and the synthesizer of its mmproj file say with

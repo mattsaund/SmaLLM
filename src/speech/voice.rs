@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use super::chatterbox::Chatterbox;
+use super::drama3::Drama3;
 use super::fish::Fish;
 use super::kokoro::Kokoro;
 use super::lfm3::Lfm3;
@@ -41,6 +42,7 @@ enum Family {
     Zonos3(Box<Zonos3>),
     Qwen3Tts(Box<Qwen3Tts>),
     Fish(Box<Fish>),
+    Drama3(Box<Drama3>),
     VoxCpm2(Box<VoxCpm2>),
     Kokoro(Box<Kokoro>),
     TinyVoca(Box<TinyVoca>),
@@ -77,6 +79,7 @@ impl Voice {
             Synth::Zonos3(synth) => Family::Zonos3(Box::new(Zonos3::new(&model, *synth)?)),
             Synth::Qwen3Tts(synth) => Family::Qwen3Tts(Box::new(Qwen3Tts::new(&model, synth)?)),
             Synth::FishS2(synth) => Family::Fish(Box::new(Fish::new(&model, synth)?)),
+            Synth::Drama3(synth) => Family::Drama3(Box::new(Drama3::new(&model, synth)?)),
             Synth::VoxCpm2(synth) => Family::VoxCpm2(Box::new(VoxCpm2::new(&model, synth)?)),
             Synth::Kokoro(synth) => Family::Kokoro(Box::new(Kokoro::new(&model, *synth)?)),
             Synth::TinyVoca(synth) => Family::TinyVoca(Box::new(TinyVoca::new(&model, *synth)?)),
@@ -125,6 +128,7 @@ impl Voice {
             Family::Zonos3(_) => Zonos3::options(),
             Family::Qwen3Tts(_) => Qwen3Tts::options(),
             Family::Fish(_) => Fish::options(),
+            Family::Drama3(_) => Drama3::options(),
             Family::VoxCpm2(_) => VoxCpm2::options(),
             Family::Kokoro(_) | Family::TinyVoca(_) => Options::default(),
             Family::Chatterbox(_) => Chatterbox::options(),
@@ -150,6 +154,7 @@ impl Voice {
             Family::Zonos3(zonos3) => zonos3.samples_per_token(),
             Family::Qwen3Tts(qwen) => qwen.samples_per_token(),
             Family::Fish(fish) => fish.samples_per_token(),
+            Family::Drama3(drama3) => drama3.samples_per_token(),
             Family::VoxCpm2(voxcpm2) => voxcpm2.samples_per_token(),
             Family::Kokoro(kokoro) => kokoro.samples_per_token(),
             Family::TinyVoca(voca) => voca.samples_per_token(),
@@ -194,14 +199,15 @@ impl Voice {
     }
 
     /// [`clone_voice`](Self::clone_voice) of someone who says the words
-    /// `said`, which Fish S2 Pro reads beside the sound. It speaks closer to
-    /// the voice when it knows them. The others are for the sound alone, and
-    /// refuse words.
+    /// `said`, which Fish S2 Pro and Drama 3 read beside the sound. They speak
+    /// closer to the voice when they know them. The others are for the sound
+    /// alone, and refuse words.
     pub fn clone_voice_saying(&mut self, sound: &Sound, said: &str) -> Result<()> {
         if sound.samples.is_empty() {
             return Err(Error::invalid("the recording of the voice has no sound"));
         }
-        if !said.trim().is_empty() && !matches!(self.family, Family::Fish(_)) {
+        let reads_words = matches!(self.family, Family::Fish(_) | Family::Drama3(_));
+        if !said.trim().is_empty() && !reads_words {
             return Err(self.refuse("the words of a recording"));
         }
         match &mut self.family {
@@ -211,6 +217,7 @@ impl Voice {
             Family::VoxCpm2(voxcpm2) => voxcpm2.clone_voice(&self.projector, sound),
             Family::Chatterbox(chatterbox) => chatterbox.clone_voice(&self.projector, sound),
             Family::Fish(fish) => fish.clone_voice(&self.model, &self.projector, sound, said),
+            Family::Drama3(drama3) => drama3.clone_voice(&self.projector, sound, said),
             _ => Err(self.refuse("the voice of a recording")),
         }
     }
@@ -275,6 +282,7 @@ impl Voice {
             Family::Zonos3(it) => it.speak(session, file, text, options, on_token),
             Family::Qwen3Tts(it) => it.speak(session, file, text, options, on_token),
             Family::Fish(it) => it.speak(session, file, text, options, on_token),
+            Family::Drama3(it) => it.speak(session, file, text, options, on_token),
             Family::VoxCpm2(it) => it.speak(session, file, text, options, on_token),
             Family::Chatterbox(it) => it.speak(session, file, text, options, on_token),
             Family::Kokoro(_) | Family::TinyVoca(_) => self.say(text, options, on_token),

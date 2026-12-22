@@ -59,17 +59,21 @@ is heard):
 
 | Model | SmaLLM | llama.cpp |
 |---|---|---|
+| tiny-voca | **0.006** | 0.007 |
 | Pocket TTS, a cloned voice | **0.04** | 0.08 |
 | Kokoro 82M | **0.14** | 0.20 |
 | ZONOS3-Mini (Q8_0) | 0.24 | **0.22** |
 | Chatterbox Turbo (Q8_0) | **0.43** | 0.76 |
 | Qwen3-TTS 1.7B (Q4_K_M) | **0.88** | 1.12 |
+| Drama 3 35B (Q3_K_M, Q4_K tower) | **1.60** | 2.01 |
 | VoxCPM2 (Q8_0) | 2.12 | **1.91** |
 | Fish S2 Pro (Q3_K_M) | **4.77** | 5.79 |
 
 SmaLLM 0.8.2 and llama.cpp b12870, on the 8 performance cores of the
-i7-14700K, a sentence of four to five seconds, without the time to load, the
-best of three runs (two for the last three), the engines taking turns.
+i7-14700K, a sentence of four to six seconds, without the time to load, the
+best of three runs (two for the last four), the engines taking turns. tiny-voca
+and Drama 3 are of SmaLLM 0.8.3, and tiny-voca said 76 seconds, since a sentence
+takes it 0.04.
 
 ## Memory
 

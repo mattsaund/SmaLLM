@@ -57,13 +57,20 @@
 // GEN_WAV step decodes. For ZONOS3, STATES.f32 then holds the state that
 // each frame's codes were read off, the last one too.
 //
+// Drama 3's codebook tower runs on every row, and a `tower` line shows each
+// step of it: the main code it was given (-1 for a row of the prompt), how
+// many codes it read and those codes, and how many it picked and those.
+// STATES.f32 then holds the hidden state of each step, and after that of a
+// step that picked codes the row that the language model reads next.
+//
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
 // random numbers (42 by default). REF_TEMP sets the temperature of what the
 // helper draws itself (0, the most likely, by default). Some helpers draw
 // at a temperature of their own whatever it says: REF_TOP_K=1 has
-// Qwen3-TTS's pick the most likely codes, and Fish S2's draws its main codes
-// in any case.
+// Qwen3-TTS's pick the most likely codes, and Fish S2's and Drama 3's all
+// but their main codes, which they draw in any case. Drama 3's helper has
+// no such setting, so its steps are given it here.
 //
 // Who speaks: REF_VOICE names a voice of the file, and REF_SPEAKER a
 // recording whose voice to clone instead, a sound file, or raw 32-bit
@@ -315,8 +322,11 @@ static const char * kind_name(enum mtmd_gen_audio_type type) {
 }
 
 // Whether `speak` traces the steps of the helper, where the states of
-// ZONOS3's GEN_CODE steps go, and how wide they are: the language model's.
+// ZONOS3's and Drama 3's GEN_CODE steps go, and how wide they are: the
+// language model's. Drama 3's steps are those of a tower.
 static bool trace = false;
+static bool trace_tower = false;
+static int tower_top_k = 0;
 static FILE * head_states = NULL;
 static int traced_width = 0;
 
@@ -340,6 +350,23 @@ int32_t mtmd_gen_audio_process(mtmd_context * ctx, mtmd_gen_state * state,
     if (!process) {
         process = (process_fn) dlsym(RTLD_NEXT, "mtmd_gen_audio_process");
         if (!process) { fprintf(stderr, "cannot find libmtmd's mtmd_gen_audio_process\n"); exit(1); }
+    }
+    if (trace && trace_tower && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
+        struct mtmd_gen_inp step = *inp;
+        if (tower_top_k > 0) step.top_k = tower_top_k;
+        const int32_t failed = process(ctx, state, &step, out);
+        if (failed) return failed;
+        const size_t n_out = inp->code0 >= 0 ? out->n_codes : 0;
+        printf("tower %d %zu", inp->code0, inp->n_codes);
+        for (size_t i = 0; i < inp->n_codes; i++) printf(" %d", inp->codes[i]);
+        printf(" %zu", n_out);
+        for (size_t i = 0; i < n_out; i++) printf(" %d", out->codes[i]);
+        printf("\n");
+        if (head_states) {
+            fwrite(inp->embd, sizeof(float), (size_t) traced_width, head_states);
+            if (n_out > 0) fwrite(out->embd, sizeof(float), (size_t) traced_width, head_states);
+        }
+        return failed;
     }
     if (trace && inp->codes && inp->n_codes > 0) {
         print_codes(inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV ? "wav" : "row", inp->codes, inp->n_codes);
@@ -660,15 +687,17 @@ int main(int argc, char ** argv) {
     const char * temp_text = getenv("REF_TEMP");
     inp.temp = temp_text ? (float) atof(temp_text) : 0.0f;
     const char * top_k_text = getenv("REF_TOP_K");
-    if (top_k_text) inp.top_k = atoi(top_k_text);
+    if (top_k_text) inp.top_k = tower_top_k = atoi(top_k_text);
     inp.seed = seed;
     inp.speaker_ref = speaker;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
     FILE * states = argc > 6 ? fopen(argv[6], "wb") : NULL;
-    // ZONOS3's helper reads each frame's codes off the state itself.
+    // ZONOS3's helper reads each frame's codes off the state itself, and
+    // Drama 3's runs its tower on the rows of the prompt too.
     trace = true;
     traced_width = n_embd;
-    if (about.type == MTMD_GEN_AUDIO_TYPE_ZONOS3) {
+    trace_tower = about.type == MTMD_GEN_AUDIO_TYPE_DRAMA3;
+    if (about.type == MTMD_GEN_AUDIO_TYPE_ZONOS3 || trace_tower) {
         head_states = states;
         states = NULL;
     }

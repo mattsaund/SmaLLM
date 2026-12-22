@@ -3033,6 +3033,29 @@ fn logits_of_every_token_are_those_of_every_prefix() {
 }
 
 #[test]
+fn some_of_the_logits_are_those_among_all_of_them() {
+    for spec in ARCHS.map(|arch| TinyModel::new(arch, TensorType::Q8_0)) {
+        let model = load(&spec);
+        let mut session = session(&model, 2, 8, None);
+        let mut state = Vec::new();
+        session
+            .eval_hidden(Input::Tokens(&PROMPT), |_, row| state = row.to_vec())
+            .unwrap();
+        let all = session.logits_of(&state).unwrap();
+        let n = all.len() as u32;
+        let some = session
+            .logits_among(&state, &[n - 1..n, 2..7, 3..3, 0..1])
+            .unwrap();
+        let mut expected = vec![all[n as usize - 1]];
+        expected.extend_from_slice(&all[2..7]);
+        expected.push(all[0]);
+        assert_eq!(some, expected, "{}", spec.arch);
+        assert!(session.logits_among(&state, &[0..1, 0..n + 1]).is_err());
+        assert!(session.logits_among(&state[1..], &[0..1, 1..2]).is_err());
+    }
+}
+
+#[test]
 fn mamba_models_batch_and_thread_exactly() {
     // The scan runs every token in order whatever the batch, and threads
     // split it by heads, so neither changes a bit of the result below the

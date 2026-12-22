@@ -33,6 +33,7 @@
 //! | `qwen3tts.rs`   | Qwen3-TTS: its code predictor and decoder.                    |
 //! | `ecapa.rs`      | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.               |
 //! | `fish.rs`       | Fish Audio S2 Pro: its fast AR and the Fish DAC.              |
+//! | `drama3.rs`     | Fish Audio Drama 3: its codebook tower, and the Fish DAC.     |
 //! | `zonos3.rs`     | ZONOS3's heads of codes, its voices, and its codec.           |
 //! | `zac.rs`        | ZONOS3's codec decoder: codes to spectra.                     |
 //! | `zacwave.rs`    | ZONOS3's two spectra to one wave at 44.1 kHz.                 |
@@ -58,6 +59,7 @@ mod chattervoice;
 mod conv;
 mod dac;
 mod dacencoder;
+mod drama3;
 mod ecapa;
 mod fish;
 mod hift;
@@ -88,6 +90,7 @@ pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
 pub use chattervoice::ChatterVoice;
 pub use dac::{Dac, DacFamily, DacState};
 pub use dacencoder::{DAC_RATE, DacEncoder};
+pub use drama3::{Drama3, Drama3State};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;
 pub use kokoro::Kokoro;
@@ -168,6 +171,9 @@ pub enum Synth {
     /// Fish S2 Pro's fast AR, which makes the rest of a frame of codes, and
     /// the Fish DAC.
     FishS2(Box<FishS2>),
+    /// Drama 3's codebook tower, which makes the rest of a frame of codes
+    /// from every row so far, and the Fish DAC.
+    Drama3(Box<Drama3>),
     /// VoxCPM2's, which makes latents of hidden states by flow matching,
     /// and a wave of the latents.
     VoxCpm2(Box<VoxCpm2>),
@@ -211,6 +217,7 @@ impl Synth {
             "zonos3_gen" => Ok(Synth::Zonos3(Box::new(Zonos3::bind(projector)?))),
             "qwen3tts_gen" => Ok(Synth::Qwen3Tts(Box::new(Qwen3Tts::bind(projector)?))),
             "fish_s2_gen" => Ok(Synth::FishS2(Box::new(FishS2::bind(projector)?))),
+            "drama3_gen" => Ok(Synth::Drama3(Box::new(Drama3::bind(projector)?))),
             "voxcpm2_gen" => Ok(Synth::VoxCpm2(Box::new(VoxCpm2::bind(projector)?))),
             "kokoro" => Ok(Synth::Kokoro(Box::new(Kokoro::bind(projector)?))),
             "tiny_voca" => Ok(Synth::TinyVoca(Box::new(TinyVoca::bind(projector)?))),
@@ -234,6 +241,7 @@ impl Synth {
             Synth::Zonos3(_) => "zonos3_gen",
             Synth::Qwen3Tts(_) => "qwen3tts_gen",
             Synth::FishS2(_) => "fish_s2_gen",
+            Synth::Drama3(_) => "drama3_gen",
             Synth::VoxCpm2(_) => "voxcpm2_gen",
             Synth::Kokoro(_) => "kokoro",
             Synth::TinyVoca(_) => "tiny_voca",
@@ -269,7 +277,7 @@ mod tests {
 
     #[test]
     fn kinds_this_engine_does_not_run_are_unsupported() {
-        for (kind, known) in [("drama3_gen", true), ("made_up_gen", false)] {
+        for (kind, known) in [("yue2_gen", true), ("made_up_gen", false)] {
             let error = Synth::bind(&synth_of(kind)).err().expect("not bound");
             assert!(matches!(error, Error::Unsupported(_)), "{kind}: {error}");
             let message = error.to_string();

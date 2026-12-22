@@ -972,6 +972,13 @@ makes the sound: a transformer over a window of frames and a DAC of
 SnakeBeta activations for the first two (`dac.rs`), and one that ends in two
 spectra for ZONOS3 (`zac.rs`, `zacwave.rs`).
 
+Drama 3 speaks in frames too, but its small transformer, the codebook tower,
+looks back over every row the language model read, the prompt's as well
+(`drama3.rs`). It runs once a row, and each of its layers picks one more code
+of the frame. The language model writes 4,096 codes and the end of its turn,
+out of a vocabulary of 252,288 tokens, so `Session::logits_among` scores
+those alone.
+
 VoxCPM2 and Chatterbox Turbo match flows: noise becomes latents, or a mel
 spectrogram, in a few steps of a small transformer. VoxCPM2 does that for
 each hidden state of its language model, 0.16 seconds at a time, and its
@@ -989,9 +996,9 @@ a filter that changes with the sound (`tinyvoca.rs`).
 
 A voice to clone is read by an encoder of speakers beside the synthesizer:
 Mimi's for Pocket TTS, an ECAPA-TDNN for Qwen3-TTS, MECT-B2 for ZONOS3 and
-the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro reads
-the recording as codes of its own codec (`dacencoder.rs`), as if it had said it
-itself. Chatterbox Turbo needs three encoders: one tells the talker who speaks
+the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and Drama
+3 read the recording as codes of their own codec (`dacencoder.rs`), as if they
+had said it themselves. Chatterbox Turbo needs three encoders: one tells the talker who speaks
 (`voiceencoder.rs`), one writes the recording as speech tokens
 (`s3tokenizer.rs`), and one tells the flow whose voice to make
 (`campplus.rs`).

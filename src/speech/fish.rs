@@ -74,6 +74,24 @@ struct Recording {
     after: Vec<u32>,
 }
 
+/// The codes of the frames of `sound`, a recording whose voice to clone, by
+/// the encoder of `codec`, the decoder in the same file.
+pub(super) fn codes_of(
+    projector: &Projector,
+    codec: &synth::Dac,
+    sound: &Sound,
+) -> Result<Vec<u32>> {
+    let encoder = DacEncoder::bind(projector)?;
+    if encoder.groups() != codec.groups()
+        || encoder.samples_per_frame() != codec.samples_per_frame()
+    {
+        return Err(Error::format("the codec's encoder is not the decoder's"));
+    }
+    // Fish Audio's code brings it to the codec's rate with torchaudio.
+    let samples = torchaudio(&sound.samples, sound.rate, synth::DAC_RATE);
+    Ok(encoder.encode(projector, &samples))
+}
+
 impl Fish {
     /// Fish S2 Pro's loop for `model`, which must be its backbone: its
     /// vocabulary has the semantic tokens, and its rows are as wide as the
@@ -118,17 +136,9 @@ impl Fish {
         sound: &Sound,
         said: &str,
     ) -> Result<()> {
-        let encoder = DacEncoder::bind(projector)?;
         let codec = self.synth.codec();
-        if encoder.groups() != codec.groups()
-            || encoder.samples_per_frame() != codec.samples_per_frame()
-        {
-            return Err(Error::format("the codec's encoder is not the decoder's"));
-        }
-        // Fish Audio's code brings it to the codec's rate with torchaudio.
-        let samples = torchaudio(&sound.samples, sound.rate, synth::DAC_RATE);
-        let codes = encoder.encode(projector, &samples);
-        let frames = codes.chunks_exact(encoder.groups());
+        let codes = codes_of(projector, codec, sound)?;
+        let frames = codes.chunks_exact(codec.groups());
         let rows = frames.flat_map(|codes| self.synth.row(projector, codes));
         let tokenizer = model.tokenizer();
         let said = said.trim();
@@ -280,12 +290,9 @@ impl Fish {
             if written.len() >= most {
                 break Finish::Length;
             }
-            let logits = session.logits_of(&state)?;
             // The end, then the semantic codes: all the backbone may write.
-            let mut scores = Vec::with_capacity(SEMANTIC as usize + 1);
-            scores.push(logits[self.end as usize]);
-            let first = self.semantic as usize;
-            scores.extend_from_slice(&logits[first..first + SEMANTIC as usize]);
+            let semantic = self.semantic..self.semantic + SEMANTIC;
+            let scores = session.logits_among(&state, &[self.end..self.end + 1, semantic])?;
             let picked = synth::sample(&scores, &sampling, draw());
             let fallback = synth::sample(&scores, &again, draw());
             let recent = &written[written.len().saturating_sub(RECENT)..];

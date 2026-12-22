@@ -482,14 +482,14 @@ pub(crate) fn sample(scores: &[f32], sampling: &CodeSampling, draw: f32) -> u32 
 }
 
 /// RMS norm of `x`, times `gain`.
-fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
+pub(super) fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
     let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
     let scale = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
     x.iter_mut().zip(gain).for_each(|(v, g)| *v *= scale * g);
 }
 
 /// `x += y`.
-fn add(x: &mut [f32], y: &[f32]) {
+pub(super) fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(a, b)| *a += b);
 }
 

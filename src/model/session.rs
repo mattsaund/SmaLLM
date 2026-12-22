@@ -920,6 +920,29 @@ impl Session {
         Ok(logits)
     }
 
+    /// The logits of the tokens of `ranges` alone, one range after another,
+    /// of one final hidden state. For a model that may only write some of
+    /// its tokens next, as those of speech write codes: a vocabulary of
+    /// 250,000 tokens is up to half of what such a step reads from memory.
+    pub fn logits_among(&self, hidden: &[f32], ranges: &[Range<u32>]) -> Result<Vec<f32>> {
+        let config = self.model.config();
+        if Input::Embeddings(hidden).positions(config.n_embd)? != 1 {
+            return Err(Error::invalid("the logits are of one hidden state"));
+        }
+        let ranges: Vec<Range<usize>> = ranges
+            .iter()
+            .map(|range| range.start as usize..range.end as usize)
+            .collect();
+        let fits = |range: &Range<usize>| range.start <= range.end && range.end <= config.n_vocab;
+        if !ranges.iter().all(fits) {
+            return Err(Error::invalid("those tokens are not in the vocabulary"));
+        }
+        let mut logits = vec![0.0; ranges.iter().map(Range::len).sum()];
+        let mut worker = self.shared.worker();
+        worker.logits_among(hidden, &ranges, &mut logits);
+        Ok(logits)
+    }
+
     /// Multiplies the rows of `x` by `linear`, on this session's threads.
     pub(super) fn apply(&self, linear: &Linear, x: &[f32]) -> Vec<f32> {
         self.apply_of(&self.model, linear, x)
