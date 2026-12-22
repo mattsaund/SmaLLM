@@ -287,15 +287,21 @@ package_manager() {
 # package_name MANAGER NAME: what the manager calls `curl`, `rust` or `cc`,
 # which stands for a C compiler.
 package_name() {
-    # The systems on illumos name some packages their own way.
-    illumos=
-    if grep -q OpenIndiana /etc/release 2>/dev/null; then illumos=openindiana; fi
-    case "$SYSTEM$illumos:$1:$2" in
+    # Solaris and the systems on illumos name some packages their own way.
+    family=
+    case "$SYSTEM:$(cat /etc/release 2>/dev/null)" in
+        SunOS:*OpenIndiana*) family=-openindiana ;;
+        SunOS:*Solaris*) family=-solaris ;;
+    esac
+    case "$SYSTEM$family:$1:$2" in
         *:apt-get:cc) echo build-essential ;;
         *:apk:cc) echo build-base ;;
-        SunOSopenindiana:pkg:cc) echo developer/gcc-14 ;;
-        SunOSopenindiana:pkg:rust) echo developer/lang/rustc ;;
+        SunOS-openindiana:pkg:cc) echo developer/gcc-14 ;;
+        SunOS-openindiana:pkg:rust) echo developer/lang/rustc ;;
+        # Two packages, for the compiler and for cargo.
+        SunOS-solaris:pkg:rust) echo rustc cargo ;;
         SunOS:pkg:cc) echo gcc14 ;;
+        SunOS-solaris:pkg:cc) echo gcc ;;
         *:cc) echo gcc ;;
         *) echo "$2" ;;
     esac
@@ -334,7 +340,15 @@ pkg_install() {
         xbps-install) as_root xbps-install -y "$package" ;;
         pkg_add) as_root pkg_add -I "$package" ;;
         pkgin) as_root pkgin -y install "$package" ;;
-        pkg) if [ "$SYSTEM" = SunOS ]; then as_root pkg install "$package"; else as_root pkg install -y "$package"; fi ;;
+        pkg)
+            if [ "$SYSTEM" = SunOS ]; then
+                # As words: Solaris's Rust is two packages.
+                # shellcheck disable=SC2086
+                as_root pkg install $package
+            else
+                as_root pkg install -y "$package"
+            fi
+            ;;
         *) return 1 ;;
     esac || return 1
     find_packages
