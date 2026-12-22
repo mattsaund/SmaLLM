@@ -46,6 +46,11 @@
 //! # Ok::<(), smallm::Error>(())
 //! ```
 
+// Weights are read in place from files whose numbers have their low byte
+// first. A machine of the other kind would compute nonsense.
+#[cfg(target_endian = "big")]
+compile_error!("SmaLLM runs on little-endian machines only, like the GGUF files it reads");
+
 pub mod audio;
 pub mod decide;
 pub mod diffuse;

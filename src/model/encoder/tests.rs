@@ -519,6 +519,34 @@ fn an_embedder_pools_as_it_is_told() {
 }
 
 #[test]
+fn a_stack_of_tiny_vocas_blocks_reads_as_its_text_model() {
+    use super::{Stack, StackShape};
+    let spec = Spec::new("tiny-voca");
+    let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+    let rows = Rng(6).floats(9 * spec.d, -1.0, 1.0);
+    let mut embedder = Embedder::with_pooling(Arc::clone(&model), 2, Pooling::Each).unwrap();
+    let whole = embedder.embed_input(Input::Embeddings(&rows)).unwrap();
+    let shape = StackShape {
+        layers: spec.layers,
+        width: spec.d,
+        n_ff: spec.ff,
+        heads: spec.heads,
+        eps: EPS as f32,
+        rope_base: 1000.0,
+    };
+    let file = model.gguf();
+    let stack = Stack::tiny_voca(file, "", shape).unwrap();
+    let pool = crate::threads::ThreadPool::new(2);
+    let read = stack.read(crate::kernels::best(), &pool, file.mapping(), &rows);
+    assert_eq!(read, whole);
+    // A block that the file does not have, and heads that do not divide it.
+    let more = StackShape { layers: 4, ..shape };
+    assert!(Stack::tiny_voca(file, "", more).is_err());
+    let odd = StackShape { heads: 5, ..shape };
+    assert!(Stack::tiny_voca(file, "", odd).is_err());
+}
+
+#[test]
 fn encoders_read_rows_in_the_place_of_embeddings() {
     for spec in specs() {
         let model = Arc::new(Model::from_bytes(spec.build()).unwrap());

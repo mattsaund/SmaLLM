@@ -184,6 +184,45 @@ impl crate::chat::Vocabulary for Tokenizer {
 }
 
 impl Tokenizer {
+    /// The tokenizer of a model without a vocabulary, whose blocks read and
+    /// write rows alone. It has no tokens.
+    pub(crate) fn none() -> Result<Tokenizer> {
+        let tokens = StringTable::empty();
+        let token_index = Index::build(&tokens, false);
+        Ok(Tokenizer {
+            kind: Kind::Rwkv,
+            tokens,
+            token_index,
+            attrs: Vec::new(),
+            scores: Vec::new(),
+            merges: None,
+            pre: PreTokenizer::for_name("default")?,
+            pre_name: String::new(),
+            special: Vec::new(),
+            byte_tokens: Vec::new(),
+            bos: None,
+            eos: None,
+            eot: None,
+            add_bos: false,
+            add_eos: false,
+            add_space_prefix: false,
+            end_tokens: Vec::new(),
+            unk: None,
+            sep: None,
+            add_sep: false,
+            max_token_len: 0,
+            normalizer: wordpiece::Normalizer {
+                lowercase: false,
+                strip_accents: false,
+            },
+            drops_whitespace: false,
+            soprano: false,
+            unigram: None,
+            rwkv: None,
+            plamo: None,
+        })
+    }
+
     /// Builds the tokenizer described by a model file's metadata.
     pub fn from_gguf(file: &Gguf) -> Result<Tokenizer> {
         let model = file.get_str("tokenizer.ggml.model").unwrap_or("llama");

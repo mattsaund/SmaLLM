@@ -5,13 +5,14 @@
 //! multiply, the activation vector is quantized to 8-bit integers once, and
 //! each weight row is then reduced with integer dot products.
 //!
-//! Three implementations exist, with identical results up to float rounding:
+//! Four implementations exist, with identical results up to float rounding:
 //!
 //! | Backend  | Used on                                   |
 //! |----------|-------------------------------------------|
 //! | `scalar` | Every target. The reference for the tests. |
 //! | `x86`    | x86-64 with AVX2, FMA and F16C.           |
 //! | `arm`    | AArch64 with NEON, and SDOT when present. |
+//! | `riscv`  | 64-bit RISC-V with vectors of version 1.0. |
 //!
 //! [`best`] picks one when the process starts.
 
@@ -19,6 +20,8 @@ mod scalar;
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
+#[cfg(target_arch = "riscv64")]
+mod riscv;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -58,14 +61,43 @@ pub type DotQuant = unsafe fn(row: *const u8, n: usize, act: ActRef) -> f32;
 /// backend has one where unpacking a row once for several tokens pays.
 pub type DotQuant4 = unsafe fn(row: *const u8, n: usize, acts: &[ActRef; 4]) -> [f32; 4];
 
-/// Dot product of a float weight row, stored as bytes, and float activations.
-pub type DotFloat = unsafe fn(row: *const u8, x: *const f32, n: usize) -> f32;
+/// Rows of floats of a weight matrix, as they are stored.
+#[derive(Clone, Copy)]
+pub struct FloatRows {
+    /// Where the first one starts.
+    pub data: *const u8,
+    /// The bytes from one to the next.
+    pub stride: usize,
+    pub count: usize,
+}
 
-/// [`DotFloat`] for four activation vectors, whose results it returns. As
-/// with [`DotQuant4`], it gives exactly what four calls of the backend's
-/// [`DotFloat`] give: the row is read and widened once, and each vector's
-/// sums are made in the same order as alone.
-pub type DotFloat4 = unsafe fn(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4];
+/// Activation vectors.
+#[derive(Clone, Copy)]
+pub struct Vectors {
+    /// Where the first one starts.
+    pub data: *const f32,
+    /// The floats from one to the next.
+    pub stride: usize,
+    pub count: usize,
+}
+
+/// Adds the products of rows of floats with activation vectors, over `n`
+/// elements of each, to what is at `out`:
+///
+/// ```text
+/// out[v * out_stride + r] += sum over i < n of rows[r][i] * vectors[v][i]
+/// ```
+///
+/// An output is what its row and its vector make, to the bit, whatever other
+/// rows and vectors the call has. So a token's results never depend on what
+/// it is computed with. For the same reason a row of 16-bit floats gives
+/// exactly what the row of [`Widen`]'s floats gives: a batch meets the
+/// widened row, and a vector alone the row as it is stored.
+pub type MulFloats =
+    unsafe fn(rows: FloatRows, vectors: Vectors, n: usize, out: *mut f32, out_stride: usize);
+
+/// Turns a row of 16-bit floats, stored as bytes, into 32-bit ones.
+pub type Widen = unsafe fn(row: *const u8, out: *mut f32, n: usize);
 
 /// Reduces every row of a [`Tile`] against one quantized activation vector:
 ///
@@ -101,8 +133,9 @@ pub type TileFill =
 /// How to reduce one row of a weight matrix.
 #[derive(Clone, Copy)]
 pub enum RowDot {
-    /// The row holds floats. Activations are used as they are.
-    Float(DotFloat),
+    /// The rows hold floats. Activations are used as they are, and a call
+    /// takes several rows.
+    Float(MulFloats),
     /// The row holds quantized blocks. Activations are quantized first.
     Quant(DotQuant),
 }
@@ -129,18 +162,25 @@ pub struct Kernels {
     softmax: unsafe fn(x: *mut f32, n: usize),
     gemm: GemmFn,
     quantize: QuantizeFn,
-    row_f32: DotFloat,
-    row_f16: DotFloat,
-    row_bf16: DotFloat,
+    mul_f32: MulFloats,
+    mul_f16: MulFloats,
+    mul_bf16: MulFloats,
+    /// The rows of floats that those three read side by side for a lone
+    /// vector. Such rows come from memory, which is fastest when they are
+    /// few, but each has one sum, and a sum alone leaves a core waiting.
+    lone_rows: usize,
+    widen_f16: Widen,
+    widen_bf16: Widen,
     row_quant: fn(TensorType) -> DotQuant,
     row_quant4: fn(TensorType) -> Option<DotQuant4>,
-    row_float4: fn(TensorType) -> Option<DotFloat4>,
     /// Rows this backend multiplies at once in the batched route. Zero when
     /// it has no kernel worth using for that.
     tile_rows: usize,
     /// True when the tile kernels want signed tiles, from
     /// [`Tile::fill_signed`].
     signed_tiles: bool,
+    /// The columns its tiles take at a time ([`Tile::run`]).
+    tile_run: usize,
     tile_dot: TileDot,
     /// The kernel for four vectors at once, when the backend has one.
     tile_dot4: Option<TileDot4>,
@@ -663,6 +703,12 @@ impl Kernels {
         self.signed_tiles
     }
 
+    /// The columns this backend's tiles take at a time, 4 or 1. Those of 1
+    /// are filled as [`Tile::fill_columns`] fills them.
+    pub fn tile_run(&self) -> usize {
+        self.tile_run
+    }
+
     /// The kernel for tiles of decoded rows.
     pub fn tile_dot(&self) -> TileDot {
         self.tile_dot
@@ -689,11 +735,17 @@ impl Kernels {
     /// The row kernel for a tensor type.
     pub fn row_dot(&self, ty: TensorType) -> RowDot {
         match ty {
-            TensorType::F32 => RowDot::Float(self.row_f32),
-            TensorType::F16 => RowDot::Float(self.row_f16),
-            TensorType::BF16 => RowDot::Float(self.row_bf16),
+            TensorType::F32 => RowDot::Float(self.mul_f32),
+            TensorType::F16 => RowDot::Float(self.mul_f16),
+            TensorType::BF16 => RowDot::Float(self.mul_bf16),
             _ => RowDot::Quant((self.row_quant)(ty)),
         }
+    }
+
+    /// The rows of floats to give the kernel of [`row_dot`](Self::row_dot)
+    /// at a time for a lone vector: as many as it reads side by side.
+    pub fn lone_rows(&self) -> usize {
+        self.lone_rows
     }
 
     /// How to reduce one row of type `ty` against four vectors at once, if
@@ -702,9 +754,46 @@ impl Kernels {
         (self.row_quant4)(ty)
     }
 
-    /// The same for a row of floats, `F32`, `F16` or `BF16`.
-    pub fn row_float4(&self, ty: TensorType) -> Option<DotFloat4> {
-        (self.row_float4)(ty)
+    /// Turns `bytes`, a row of `F32`, `F16` or `BF16`, into 32-bit floats.
+    pub fn widen(&self, ty: TensorType, bytes: &[u8], out: &mut [f32]) {
+        let widen = match ty {
+            TensorType::F16 => self.widen_f16,
+            TensorType::BF16 => self.widen_bf16,
+            _ => {
+                assert_eq!(ty, TensorType::F32, "only floats can be widened");
+                assert_eq!(bytes.len(), out.len() * 4);
+                for (value, raw) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                    *value = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                }
+                return;
+            }
+        };
+        assert_eq!(bytes.len(), out.len() * 2);
+        // SAFETY: `bytes` holds two bytes for each float of `out`.
+        unsafe { widen(bytes.as_ptr(), out.as_mut_ptr(), out.len()) }
+    }
+
+    /// Adds the products of `x` with rows of floats of type `ty` to `out`.
+    /// `bytes` starts at the first row, and holds one for every output.
+    pub fn mul_floats(&self, ty: TensorType, bytes: &[u8], x: &[f32], out: &mut [f32]) {
+        let RowDot::Float(multiply) = self.row_dot(ty) else {
+            panic!("{} is not a type of floats", ty.name());
+        };
+        let stride = ty.row_bytes(x.len()).expect("floats of any width");
+        assert!(bytes.len() >= out.len() * stride);
+        let rows = FloatRows {
+            data: bytes.as_ptr(),
+            stride,
+            count: out.len(),
+        };
+        let vector = Vectors {
+            data: x.as_ptr(),
+            stride: x.len(),
+            count: 1,
+        };
+        // SAFETY: the rows lie in `bytes`, and each has as many elements as
+        // `x`.
+        unsafe { multiply(rows, vector, x.len(), out.as_mut_ptr(), out.len()) }
     }
 }
 
@@ -735,7 +824,23 @@ pub fn prefetch(bytes: &[u8]) {
             use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
             _mm_prefetch::<_MM_HINT_T1>(address as *const i8);
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        // An instruction that does nothing on a CPU that does not know it.
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            std::arch::asm!(
+                ".option push",
+                ".option arch, +zicbop",
+                "prefetch.r 0({address})",
+                ".option pop",
+                address = in(reg) address,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )))]
         let _ = address;
     }
 }
@@ -771,7 +876,11 @@ pub fn best() -> &'static Kernels {
 pub fn available() -> Vec<&'static Kernels> {
     // Targets without a SIMD backend add nothing to the list.
     #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )),
         allow(unused_mut)
     )]
     let mut list = vec![scalar()];
@@ -782,6 +891,8 @@ pub fn available() -> Vec<&'static Kernels> {
             list.push(&arm::KERNELS_DOTPROD);
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    list.extend(riscv::kernels());
     #[cfg(target_arch = "x86_64")]
     {
         if x86::supported() {

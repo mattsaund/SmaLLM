@@ -8,8 +8,8 @@
 # Every push to main runs all of it except the publishing, so by the time a
 # version is tagged its exact build has already passed here. To release:
 #
-#   1. Set `version` in Cargo.toml and in those of capi, cli, program and text, and give the version
-#      a section in CHANGELOG.md.
+#   1. Set `version` in Cargo.toml and in those of capi, cli, program and
+#      text, and give the version a section in CHANGELOG.md.
 #   2. Push to main, and wait for this and `ci` to pass.
 #   3. git tag v0.1.0 && git push origin v0.1.0
 #
@@ -93,6 +93,30 @@ jobs:
             exit 1
           fi
 
+      # For the jobs that try a program on its own system. It is fetched once,
+      # and kept from one run to the next, since Hugging Face turns away many
+      # who ask at the same time.
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: stories260K.gguf
+          key: test-model-1
+
+      - name: Fetch a test model
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 8 --retry-delay 15 -o stories260K.gguf \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+
+      - name: Check it
+        run: |
+          echo "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf" | sha256sum -c
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-model
+          path: stories260K.gguf
+
   build:
     name: build ${{ matrix.target }}
     needs: version
@@ -123,6 +147,12 @@ jobs:
             target: armv7-unknown-linux-musleabihf
             env_name: ARMV7_UNKNOWN_LINUX_MUSLEABIHF
             qemu: qemu-arm
+          # The first Raspberry Pi and the Zero, whose memory is too small to
+          # build anything there.
+          - os: ubuntu-22.04
+            target: arm-unknown-linux-musleabihf
+            env_name: ARM_UNKNOWN_LINUX_MUSLEABIHF
+            qemu: qemu-arm -cpu arm1176
           - os: ubuntu-22.04
             target: riscv64gc-unknown-linux-musl
             env_name: RISCV64GC_UNKNOWN_LINUX_MUSL
@@ -175,7 +205,7 @@ jobs:
           esac
           case "${{ matrix.target }}" in
             riscv64*) flags="$flags -Ctarget-feature=+crt-static -Crelocation-model=static" ;;
-            *windows*|armv7*) flags="$flags -Ctarget-feature=+crt-static" ;;
+            *windows*|arm*) flags="$flags -Ctarget-feature=+crt-static" ;;
           esac
           echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
           link=
@@ -295,9 +325,174 @@ jobs:
             smallm-*.zip
             libsmallm-*
 
+  # FreeBSD, OpenBSD and NetBSD, for x86-64 and for ARM64 boards, with the same
+  # compiler and flags as above. tools/cross_bsd.sh links them here, against
+  # the systems' own libraries, and each then runs on its system before it is
+  # packaged. FreeBSD and NetBSD run what was built for an older version, so
+  # that is the one it is tried on. OpenBSD runs its own version's alone.
+  bsd:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-freebsd, os: freebsd, version: '14.5', architecture: x86-64 }
+          - { target: aarch64-unknown-freebsd, os: freebsd, version: '14.5', architecture: arm64 }
+          - { target: x86_64-unknown-openbsd, os: openbsd, version: '8.0', architecture: x86-64 }
+          - { target: aarch64-unknown-openbsd, os: openbsd, version: '8.0', architecture: arm64 }
+          - { target: x86_64-unknown-netbsd, os: netbsd, version: '10.1', architecture: x86-64 }
+          - { target: aarch64-unknown-netbsd, os: netbsd, version: '10.1', architecture: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.SMALL_TOOLCHAIN }}
+          components: rust-src
+
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - &model
+        uses: actions/download-artifact@v8
+        with:
+          name: test-model
+          path: built
+
+      # The program alone goes into the machine, not all it was made from.
+      - name: Build the program
+        env:
+          RUSTFLAGS: ${{ env.SMALL_FLAGS }} -Cforce-unwind-tables=no
+        run: |
+          # The list of addresses to adjust is packed, as on Linux, but not
+          # for NetBSD 10, whose programs crash with it.
+          packed=-Clink-arg=-Wl,--pack-dyn-relocs=relr
+          if [ "${{ matrix.os }}" = netbsd ]; then packed=; fi
+          tools/cross_bsd.sh ${{ matrix.target }} rustc --release --locked -p smallm-program --bin smallm $SMALL_STD \
+            -- -Clink-arg=-Wl,--icf=all $packed
+          mv "target/${{ matrix.target }}/release/smallm" built/
+          rm -rf target
+
+      - name: Boot ${{ matrix.os }} ${{ matrix.version }} on ${{ matrix.architecture }}
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          architecture: ${{ matrix.architecture }}
+          version: ${{ matrix.version }}
+          memory: 6G
+          cpu_count: 4
+          shell: sh
+
+      - name: Run it there
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          uname -a
+          # NetBSD's cannot read a program that lld laid out. It runs all the
+          # same.
+          ldd built/smallm || true
+          got=$(built/smallm version)
+          echo "$got"
+          [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
+          built/smallm run built/stories260K.gguf "Once upon a time" -n 24 --temp 0
+          built/smallm bench built/stories260K.gguf -p 64 -n 32 -r 1
+
+      - &package
+        name: Package
+        run: |
+          tar -czf "smallm-${{ matrix.target }}.tar.gz" \
+            -C built smallm \
+            -C "$GITHUB_WORKSPACE" README.md LICENSE \
+            -C "$GITHUB_WORKSPACE/docs" smallm.1
+          # As a release holds it, for the installer.
+          mkdir release
+          cp smallm-*.tar.gz release/
+          (cd release && sha256sum smallm-*.tar.gz > SHA256SUMS)
+
+      # The installer has to find the package by the names this system gives
+      # its machine, and unpack it with the system's own programs. Where it
+      # does not, it builds from source without a word of complaint, so this
+      # looks for the line that only a package brings.
+      - &install
+        name: Install the package
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          here=$PWD
+          cd "$HOME"
+          SMALLM_YES=1 SMALLM_RELEASES="file://$here/release" sh "$here/install.sh" < /dev/null > install.txt 2>&1 || true
+          cat install.txt
+          grep -q 'matches the release' install.txt
+          "$HOME/.local/bin/smallm" version
+          "$HOME/.local/bin/smallm" uninstall --yes
+
+      - &upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: smallm-${{ matrix.target }}
+          path: smallm-*.tar.gz
+
+  # DragonFly BSD and illumos, whose own files cannot be linked against from
+  # here as simply. They are built in the system itself, with the Rust of its
+  # packages, and are larger for it.
+  native:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-dragonfly
+            os: dragonflybsd
+            version: '6.4.2'
+            # Its packages want each other's newest versions.
+            packages: sh -c 'pkg upgrade -y && pkg install -y rust'
+          - target: x86_64-unknown-illumos
+            os: omnios
+            version: r151056
+            packages: pkg install ooce/developer/rust developer/gcc14
+    steps:
+      - uses: actions/checkout@v7
+
+      - *model
+
+      - name: Boot ${{ matrix.os }} ${{ matrix.version }}
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          version: ${{ matrix.version }}
+          memory: 8G
+          cpu_count: 4
+          shell: sh
+
+      - name: Build and run it
+        shell: cpa.sh {0}
+        run: |
+          uname -a
+          if [ "$(id -u)" -ne 0 ]; then sudo=sudo; else sudo=; fi
+          $sudo ${{ matrix.packages }}
+          # OmniOS keeps its packages' programs off the path.
+          export PATH="$PATH:/opt/ooce/bin"
+          ulimit -d "$(ulimit -H -d)" || true
+          cargo build --release --locked -p smallm-program
+          mv target/release/smallm built/
+          rm -rf target
+          got=$(built/smallm version)
+          echo "$got"
+          [ "$got" = "smallm ${{ needs.version.outputs.version }}" ]
+          ldd built/smallm
+          built/smallm run built/stories260K.gguf "Once upon a time" -n 24 --temp 0
+
+      - *package
+      - *install
+      - *upload
+
   publish:
     name: publish the release
-    needs: [version, build]
+    needs: [version, build, bsd, native]
     # A push to main or a hand-run build has no tag to hang a release on. It
     # stops here with the packages downloadable from the run page.
     if: github.ref_type == 'tag'
@@ -309,6 +504,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
+          pattern: smallm-*
           path: dist
           merge-multiple: true
 

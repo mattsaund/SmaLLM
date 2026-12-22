@@ -319,6 +319,19 @@ pub fn mel_filters(
     scale: Scale,
     equal_area: bool,
 ) -> Vec<(usize, Vec<f32>)> {
+    mel_filters_to(bands, fft, rate, f64::from(rate) / 2.0, scale, equal_area)
+}
+
+/// [`mel_filters`] from nothing to `high` Hz, as librosa's `fmax` sets the
+/// top of the highest band.
+pub fn mel_filters_to(
+    bands: usize,
+    fft: usize,
+    rate: u32,
+    high: f64,
+    scale: Scale,
+    equal_area: bool,
+) -> Vec<(usize, Vec<f32>)> {
     const MIN_LOG_HZ: f64 = 1000.0;
     const LINEAR: f64 = 3.0 / 200.0;
     let min_log_mel = MIN_LOG_HZ * LINEAR;
@@ -333,7 +346,7 @@ pub fn mel_filters(
         (Scale::Slaney, true) => mel / LINEAR,
         (Scale::Slaney, false) => MIN_LOG_HZ * ((mel - min_log_mel) * log_step).exp(),
     };
-    let top = to_mel(rate as f64 / 2.0);
+    let top = to_mel(high);
     let edges: Vec<f64> = (0..bands + 2)
         .map(|i| to_hz(top * i as f64 / (bands + 1) as f64))
         .collect();
@@ -492,6 +505,77 @@ impl MagnitudeMel {
     }
 }
 
+/// The energies of a sound in mel bands, its ends mirrored, in double
+/// precision and without a log: what PyTorch's `stft` with
+/// `pad_mode="reflect"` and a mel basis give, and librosa's. The encoders
+/// that read them take logs of their own.
+pub struct MirroredMel {
+    fft: RealFft,
+    window: Vec<f32>,
+    hop: usize,
+    /// The samples before the first that the first frame starts at.
+    lead: usize,
+    filters: Vec<(usize, Vec<f32>)>,
+}
+
+impl MirroredMel {
+    /// Frames of `fft` samples under a periodic Hann window, `hop` apart, the
+    /// first `lead` samples before the sound starts.
+    pub fn new(
+        fft: usize,
+        hop: usize,
+        lead: usize,
+        filters: Vec<(usize, Vec<f32>)>,
+    ) -> MirroredMel {
+        MirroredMel {
+            fft: RealFft::new(fft),
+            window: hann(fft, true),
+            hop,
+            lead,
+            filters,
+        }
+    }
+
+    /// The energies of the first `frames` frames of `samples`, a row of bands
+    /// for each. `of` makes of the power of a bin what the bands add up: the
+    /// power itself, or its root.
+    pub fn frames(&self, samples: &[f32], frames: usize, of: impl Fn(f32) -> f32) -> Vec<f64> {
+        let size = self.fft.size();
+        let bands = self.filters.len();
+        let mut out = vec![0.0f64; frames * bands];
+        if samples.is_empty() {
+            return out;
+        }
+        let mut frame = vec![0.0f32; size];
+        let mut spectrum = vec![Complex::default(); size / 2 + 1];
+        for (index, row) in out.chunks_exact_mut(bands).enumerate() {
+            let start = (index * self.hop) as isize - self.lead as isize;
+            for (i, value) in frame.iter_mut().enumerate() {
+                *value = samples[mirrored(start + i as isize, samples.len())] * self.window[i];
+            }
+            self.fft.forward(&frame, &mut spectrum);
+            for (value, (first, weights)) in row.iter_mut().zip(&self.filters) {
+                let bins = weights.iter().zip(&spectrum[*first..]);
+                *value = bins
+                    .map(|(&weight, bin)| f64::from(weight * of(bin.norm())))
+                    .sum();
+            }
+        }
+        out
+    }
+}
+
+/// The place of sample `at` in `n` samples that are mirrored at both ends,
+/// as PyTorch's reflection padding has it: the last sample is not repeated.
+fn mirrored(at: isize, n: usize) -> usize {
+    let last = n as isize - 1;
+    let mut at = at.abs();
+    if at > last {
+        at = 2 * last - at;
+    }
+    at.clamp(0, last.max(0)) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +680,45 @@ mod tests {
             assert_eq!(LogMel::chunk_count(samples), chunks, "{samples}");
             assert!(made.iter().all(|chunk| chunk.len() == 80 * CHUNK_FRAMES));
             assert!(made.iter().flatten().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn ends_are_mirrored_as_pytorch_does() {
+        assert_eq!(mirrored(-3, 10), 3);
+        assert_eq!(mirrored(0, 10), 0);
+        assert_eq!(mirrored(9, 10), 9);
+        assert_eq!(mirrored(10, 10), 8);
+        assert_eq!(mirrored(12, 10), 6);
+        assert_eq!(mirrored(-5, 1), 0);
+    }
+
+    #[test]
+    fn bands_end_where_they_are_told_to() {
+        let last = |filters: &[(usize, Vec<f32>)]| {
+            let (first, weights) = filters.last().unwrap();
+            (first + weights.len() - 1) as f64 * 24_000.0 / 1920.0
+        };
+        let low = mel_filters_to(80, 1920, 24_000, 8_000.0, Scale::Slaney, true);
+        assert!(last(&low) <= 8_000.0 && last(&low) > 7_900.0);
+        let whole = mel_filters(80, 1920, 24_000, Scale::Slaney, true);
+        assert!(last(&whole) > 11_900.0);
+    }
+
+    #[test]
+    fn a_tone_is_in_the_band_it_belongs_to() {
+        // 1 kHz is mel 15 of Slaney's scale. Every frame has it, those at
+        // the ends as well, where a sound that is mirrored goes on.
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * PI * 1000.0 * i as f64 / 16_000.0).cos() as f32)
+            .collect();
+        let filters = mel_filters(40, 400, 16_000, Scale::Slaney, true);
+        let mel = MirroredMel::new(400, 160, 200, filters);
+        let rows = mel.frames(&tone, 101, |power| power);
+        let loudest = |row: &[f64]| (0..40).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap();
+        let band = loudest(&rows[50 * 40..51 * 40]);
+        for row in rows.chunks_exact(40) {
+            assert_eq!(loudest(row), band);
         }
     }
 }

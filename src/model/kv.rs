@@ -262,7 +262,7 @@ struct HeadCache {
 }
 
 /// Where one layer's heads are in the cache.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct LayerShape {
     /// Index of the layer's first head in `heads`.
     first: usize,
@@ -492,6 +492,20 @@ impl KvCache {
         let mut start = self.some(&(0..self.layers.len()).collect::<Vec<_>>());
         start.truncate(len);
         Some(start)
+    }
+
+    /// Whether all of it is in this machine's own memory, none on a GPU.
+    pub fn is_here(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    /// Whether it could take the place of `other`: the layers of both keep
+    /// rows of the same shape, in the same type.
+    pub fn fits(&self, other: &KvCache) -> bool {
+        self.ty == other.ty
+            && self.layers.len() == other.layers.len()
+            && self.layers.iter().zip(&other.layers).all(|(a, b)| a == b)
+            && self.windows == other.windows
     }
 
     /// Some of the layers as a cache of their own, whose memory the two share

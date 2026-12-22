@@ -140,10 +140,18 @@ impl FishS2 {
             let scores = self.predictor.multiply(projector, &out, &self.head);
             codes.push(predictor::sample(&scores, sampling, draw()));
         }
-        // The backbone's row of the semantic code, and of each code in its
-        // codebook's table, over the root of their count.
-        let mut sum = vec![0.0f32; width];
-        read_row(map, &self.first.matrix, code0 as usize, &mut sum);
+        let row = self.row(projector, &codes);
+        Ok(CodeFrame { codes, row })
+    }
+
+    /// The row the backbone reads for a frame of `codes`: its row of the
+    /// semantic code, and of each code in its codebook's table, over the root
+    /// of their count. The codes must be in their tables.
+    pub fn row(&self, projector: &Projector, codes: &[u32]) -> Vec<f32> {
+        let map = projector.gguf().mapping();
+        let mut row = vec![0.0f32; self.width()];
+        let mut sum = vec![0.0f32; self.width()];
+        read_row(map, &self.first.matrix, codes[0] as usize, &mut sum);
         for (group, &code) in codes.iter().enumerate() {
             read_row(
                 map,
@@ -155,7 +163,7 @@ impl FishS2 {
         }
         let scale = 1.0 / ((codes.len() + 1) as f32).sqrt();
         sum.iter_mut().for_each(|s| *s *= scale);
-        Ok(CodeFrame { codes, row: sum })
+        sum
     }
 }
 

@@ -89,7 +89,7 @@ impl Soprano {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -179,6 +179,7 @@ impl Soprano {
             samples,
             rate: self.vocos.rate(),
             channels: 1,
+            score: None,
             written,
             wave_time,
         })

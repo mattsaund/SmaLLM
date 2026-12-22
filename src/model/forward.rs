@@ -897,6 +897,53 @@ impl Worker {
         score(&engine, acts, model.config(), model.weights(), hidden, out);
     }
 
+    /// Writes the logits of the tokens of `ranges` alone to `out`: for each
+    /// row of the final hidden state, one range after another. Only their
+    /// rows of the output matrix are read, where that has a row for each
+    /// token.
+    pub fn logits_among(&mut self, hidden: &[f32], ranges: &[Range<usize>], out: &mut [f32]) {
+        let (model, acts) = (&self.model, &mut self.scratch.acts);
+        let engine = Engine {
+            kernels: self.kernels,
+            pool: &self.pool,
+            map: model.gguf().mapping(),
+            adapters: model.adapters(),
+        };
+        let (config, weights) = (model.config(), model.weights());
+        let rows = hidden.len() / config.n_embd;
+        if weights.output.rows < config.n_vocab || !config.masked_tokens.is_empty() {
+            let mut all = vec![0.0; rows * config.n_vocab];
+            score(&engine, acts, config, weights, hidden, &mut all);
+            let picked = all
+                .chunks_exact(config.n_vocab)
+                .flat_map(|all| ranges.iter().flat_map(|range| &all[range.clone()]));
+            out.iter_mut().zip(picked).for_each(|(o, p)| *o = *p);
+            return;
+        }
+        // An empty range has no rows to multiply by.
+        let parts = ranges.iter().filter(|range| !range.is_empty());
+        let mut parts: Vec<(Linear, Vec<f32>)> = parts
+            .map(|range| {
+                let part = weights.output.part(range.start, range.len());
+                (part, vec![0.0; rows * range.len()])
+            })
+            .collect();
+        let mut targets: Vec<Target<'_>> = parts
+            .iter_mut()
+            .map(|(part, scores)| Target::new(part, scores))
+            .collect();
+        engine.multiply(acts, hidden, config.n_embd, &mut targets);
+        let mut rest = &mut *out;
+        for row in 0..rows {
+            for (part, scores) in &parts {
+                let (here, after) = rest.split_at_mut(part.rows);
+                here.copy_from_slice(&scores[row * part.rows..(row + 1) * part.rows]);
+                rest = after;
+            }
+        }
+        soften(&engine, config, out);
+    }
+
     /// Runs one batch through the model, the next tokens of one conversation
     /// or of several, and adds them to their contexts. Only a batch of one
     /// part may want the output of fewer than all of its rows.
@@ -1466,6 +1513,17 @@ fn score(
             out.copy_within(row * scored..(row + 1) * scored, row * n_vocab + first);
         }
     }
+    soften(engine, config, out);
+    if !config.masked_tokens.is_empty() {
+        for row in out.chunks_exact_mut(n_vocab) {
+            row[config.masked_tokens.clone()].fill(f32::NEG_INFINITY);
+        }
+    }
+}
+
+/// What some models do to their logits after the output matrix: scale them,
+/// or press them into a range.
+fn soften(engine: &Engine<'_>, config: &Config, out: &mut [f32]) {
     let (scale, cap) = (1.0 / config.logit_scale, config.logit_softcap);
     if scale != 1.0 || cap > 0.0 || config.logit_sigmoid.is_some() {
         // A vocabulary of 262,144 is worth the threads' while.
@@ -1486,11 +1544,6 @@ fn score(
                 logits.iter_mut().for_each(|logit| *logit = soft(*logit));
             }
         });
-    }
-    if !config.masked_tokens.is_empty() {
-        for row in out.chunks_exact_mut(n_vocab) {
-            row[config.masked_tokens.clone()].fill(f32::NEG_INFINITY);
-        }
     }
 }
 

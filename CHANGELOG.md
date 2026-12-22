@@ -3,6 +3,63 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.3 - 2026-12-22
+
+- **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in
+  a style and with words that you give them. YuE2 writes the score first,
+  which `--score` keeps in ABC notation, or sings one of yours. With the
+  weights in 32-bit floats in both engines, every code of a song is
+  llama.cpp's, and the waves agree to 74 dB for YuE2 and 97 dB for MiniMax
+  Music 3. A second of song is about 7 seconds of work for YuE2 on 8 cores of
+  an i7-14700K, and over a minute for MiniMax Music 3.
+- **Drama 3 and tiny-voca speak.** Drama 3 says texts of any length, with up
+  to 16 speakers in them. tiny-voca makes speech over a hundred times as fast
+  as it is heard. With them SmaLLM runs all 14 of llama.cpp's synthesizers,
+  and all 99 kinds of its encoder files.
+- **More voices to clone.** `--voice` takes a recording for Fish S2 Pro,
+  Drama 3 and Chatterbox Turbo too. `--voice-text` gives the first two the
+  words of the recording, which brings them closer to the voice.
+- **`--steps` and `--guidance`** set how YuE2, MiniMax Music 3 and VoxCPM2 turn
+  noise into sound: how many steps they take, and how far they are steered
+  toward the text.
+- **Prompts of models in 16-bit and 32-bit floats are read twice as fast.**
+  Blocks of their rows stay in the cache while four tokens at once meet them.
+  Qwen2.5 0.5B reads 1,100 to 1,200 tokens per second on 8 cores of the
+  i7-14700K, from about 530, and llama.cpp reads 660 to 730. On one thread it
+  writes 16 to 18 percent faster.
+- **RISC-V vectors.** CPUs with version 1.0 of the vector extension get
+  kernels of their own: rows of 25 of the 28 weight formats, attention, the
+  gates, softmax, and tiles of all formats for prompts, which meet four tokens
+  at once. One program serves registers of any size and finds them when it
+  starts. QEMU holds every kernel to the portable one at 128, 256, 512 and
+  1024 bits. How fast they are waits for a board.
+- **Programs for the BSDs and illumos.** Releases have one for FreeBSD,
+  OpenBSD and NetBSD, for x86-64 and for ARM64 boards, and for DragonFly BSD
+  and illumos on x86-64. `install.sh` takes them, where it built from source
+  before. Each runs on its system before it is released.
+- **A program for ARMv6.** The first Raspberry Pi and the Zero get a
+  ready-made one. They have too little memory to build it.
+- **Tested in more places.** CI runs the BSDs on ARM64, FreeBSD on RISC-V,
+  OpenIndiana, Solaris, Haiku and Android, and LoongArch, POWER, ARMv6, 32-bit
+  x86, and x86-64 as it was in 2006. [PLATFORMS.md](docs/PLATFORMS.md) says
+  what is tested where. A big-endian machine is refused when SmaLLM is built,
+  since it would read every weight wrong.
+- **An installer for more systems.** CI runs `install.sh` on nine Linux
+  distributions, which found three faults: it ended in an error where `SHELL`
+  is not set, as in a container, and it could not install on an image without
+  `tar` and `gzip`, or on Arch Linux before its first `pacman -Sy`. It knows the
+  packages of OpenIndiana, Solaris and Haiku, and names the right file for the
+  path in the shells of the BSDs. `SMALLM_RELEASES` takes a release from a
+  folder or a mirror, for a machine without internet.
+- **Cores are counted on the BSDs and illumos.** Half of the hardware threads
+  was the guess there, which left half of the cores idle on CPUs that run one
+  thread each, and always on OpenBSD.
+- **For the library.** `speech::Voice::clone_voice_saying` takes the words of a
+  recording, `Spoken::score` has a song's score, and `Voice::context` the
+  context that a session needs for a song. `Session::logits_among` scores a
+  few ranges of tokens alone, and `Session::eval_hidden_pair` reads the same
+  rows in two sessions as one batch.
+
 ## 0.8.2 - 2026-12-20
 
 - **Eight more speech models.** Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2,

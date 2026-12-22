@@ -1056,8 +1056,8 @@ fn kernel_shape(projector: &Projector, name: &str) -> Result<(usize, usize, usiz
         .gguf()
         .tensor(name)
         .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-    match tensor.dims[..] {
-        [kernel, inputs, outputs] if kernel > 0 && inputs > 0 && outputs > 0 => {
+    match tensor.shape() {
+        Some([kernel, inputs, outputs]) if kernel > 0 && inputs > 0 && outputs > 0 => {
             Ok((kernel, inputs, outputs))
         }
         _ => Err(Error::format(format!("{name} is not a convolution"))),

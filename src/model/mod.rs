@@ -92,6 +92,7 @@ pub use decide::{Asked, DecisionHead, QuestionKind};
 pub use draft::{DraftWeights, Pick};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
+pub(crate) use encoder::{Stack, StackShape};
 pub use head_norm::HeadNorm;
 pub use kv::CacheType;
 pub(crate) use matmul::{ActScratch, Engine, Target};
@@ -191,6 +192,25 @@ impl Model {
             weights,
             encoder: None,
             tokenizer,
+            token_bytes: OnceLock::new(),
+            adapters: Adapters::default(),
+        })
+    }
+
+    /// The blocks of `file` alone, shaped as `config` says: a model that
+    /// reads rows and writes rows, without a vocabulary. A synthesizer may
+    /// keep such blocks beside its language model, whose cache they read (see
+    /// [`Session::beside`]). `file` has them under the names of a language
+    /// model.
+    pub(crate) fn of_blocks(file: Gguf, mut config: Config) -> Result<Model> {
+        config.n_vocab = 0;
+        let weights = Weights::bind(&file, &mut config)?;
+        Ok(Model {
+            file,
+            config,
+            weights,
+            encoder: None,
+            tokenizer: Tokenizer::none()?,
             token_bytes: OnceLock::new(),
             adapters: Adapters::default(),
         })

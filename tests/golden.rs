@@ -821,10 +821,11 @@ fn check_media(kind: &str, name: &str) {
 /// against llama.cpp's. The files in `golden/tts` come from
 /// `tools/reference/prompt.cpp`, built with the engine of a llama.cpp that
 /// has `standard.patch`. A file names the model whose template and
-/// dictionaries it is, or a template of its own beside it, then a line for
-/// each case (`case`, the language, the voice and the text, with tabs
-/// between) and one for what llama.cpp made of it: `=` and the prompt, or
-/// `!` and an error, which is to be an error here too.
+/// dictionaries it is, and the mmproj file whose letter-to-sound network
+/// says the other words where it was used, or a template of its own beside
+/// it. Then come a line for each case (`case`, the language, the voice and
+/// the text, with tabs between) and one for what llama.cpp made of it: `=`
+/// and the prompt, or `!` and an error, which is to be an error here too.
 fn check_tts(name: &str) {
     use smallm::speech::TtsTemplate;
     let folder = golden_dir().join("tts");
@@ -833,6 +834,23 @@ fn check_tts(name: &str) {
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let mut lines = text.lines();
     let head = lines.next().unwrap_or_default();
+    let (head, mmproj) = match head.split(' ').collect::<Vec<_>>()[..] {
+        [kind, file, mmproj] => (format!("{kind} {file}"), Some(mmproj)),
+        _ => (head.to_string(), None),
+    };
+    let synth = match mmproj.map(|file| find_model(name, file)) {
+        None => None,
+        Some(None) => return,
+        Some(Some(file)) => {
+            use smallm::media::synth::Synth;
+            let projector = smallm::media::Projector::open(&file).unwrap();
+            let Synth::TinyVoca(synth) = Synth::bind(&projector).unwrap() else {
+                panic!("only tiny-voca has a letter-to-sound network");
+            };
+            Some(synth)
+        }
+    };
+    let sounds = |word: &str| synth.as_ref()?.sounds(word);
     let template = match head.split_once(' ') {
         Some(("template", file)) => {
             let source = std::fs::read_to_string(folder.join(file)).unwrap();
@@ -877,7 +895,7 @@ fn check_tts(name: &str) {
         let mut fields = case.splitn(3, '\t');
         let (language, voice) = (fields.next().unwrap(), fields.next().unwrap());
         let text = unescape(fields.next().unwrap());
-        let ours = template.render(&text, language, voice, None);
+        let ours = template.render(&text, language, voice, Some(&sounds));
         let same = match (expected.split_at(2), &ours) {
             (("= ", prompt), Ok(ours)) => unescape(prompt) == ours.as_str(),
             (("! ", _), Err(_)) => true,
@@ -915,6 +933,13 @@ fn tiny_voca_tts_template() {
     check_tts("tiny-voca");
 }
 
+/// The same for words that no dictionary has, which the letter-to-sound
+/// network of its mmproj file says.
+#[test]
+fn tiny_voca_letter_sounds() {
+    check_tts("tiny-voca-sounds");
+}
+
 /// ZONOS3's template, which spells out numbers in eight languages.
 #[test]
 fn zonos3_tts_template() {
@@ -926,4 +951,11 @@ fn zonos3_tts_template() {
 #[test]
 fn music3_tts_template() {
     check_tts("MiniMax-Music3");
+}
+
+/// YuE2's template, which tells the model whether to write a score before a
+/// song, or gives it one.
+#[test]
+fn yue2_tts_template() {
+    check_tts("YuE2-3B");
 }

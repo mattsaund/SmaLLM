@@ -9,7 +9,9 @@
 //! llama.cpp's `llama-tts` has them: the one `--mmproj` names, or one beside
 //! the model that makes sound. Each takes the settings of its own code for
 //! choosing tokens, which the options here change. `--voice` says who
-//! speaks: a voice of the file by its name, or a recording to clone.
+//! speaks: a voice of the file by its name, or a recording to clone. YuE2
+//! and MiniMax Music 3 sing. YuE2 writes the score of a song first, which
+//! `--score` keeps.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,7 +30,7 @@ use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 13] = [
+const SPECS: [Spec; 17] = [
     value(
         "output",
         Some('o'),
@@ -48,7 +50,20 @@ const SPECS: [Spec; 13] = [
         None,
         "Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, \
          or a WAV file of someone speaking, whose voice to clone (default: the first voice of \
-         the file). A name it does not have lists those it has",
+         the file). A name it does not have lists those it has. For YuE2, what it writes before \
+         it sings: a score with chords (full, the default), the melody alone (melody), or \
+         nothing (off)",
+    ),
+    value(
+        "voice-text",
+        None,
+        "The words that the recording of --voice says, for Drama 3 and Fish S2 Pro, which clone \
+         a voice better when they know them",
+    ),
+    value(
+        "score",
+        None,
+        "Write the score of YuE2's song to this file, in ABC notation",
     ),
     value(
         "lang",
@@ -59,7 +74,19 @@ const SPECS: [Spec; 13] = [
     value(
         "speed",
         None,
-        "How fast to speak, 1 for the voice's own pace, for Kokoro (default: 1)",
+        "How fast to speak, 1 for the voice's own pace, for Kokoro and tiny-voca (default: 1)",
+    ),
+    value(
+        "steps",
+        None,
+        "The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2. Fewer are \
+         faster and less accurate (default: the model's own: 32, 30 and 10)",
+    ),
+    value(
+        "guidance",
+        None,
+        "How far to steer those three toward the text, 1 for not at all (default: the model's \
+         own)",
     ),
     value(
         "max-tokens",
@@ -109,26 +136,69 @@ fn specs() -> Vec<Spec> {
     SPECS.into_iter().chain(SESSION_SPECS).collect()
 }
 
+/// The families that speak through the synthesizer in their mmproj file, and
+/// what each speaks.
+const FAMILIES: [(&str, &str); 13] = [
+    (
+        "Kokoro",
+        "English, in the voices of its file, at any --speed",
+    ),
+    (
+        "tiny-voca",
+        "English, in the two voices of its file, at any --speed",
+    ),
+    ("Pocket TTS", "in the voices of its file, or a cloned one"),
+    (
+        "Qwen3-TTS",
+        "ten languages, in a voice of its own or a cloned one",
+    ),
+    (
+        "VoxCPM2",
+        "many languages, in a cloned voice or one described in parentheses",
+    ),
+    (
+        "ZONOS3",
+        "43 languages, in the voices of its file or a cloned one",
+    ),
+    (
+        "Chatterbox Turbo",
+        "English, in the voice of its file or a cloned one",
+    ),
+    (
+        "Fish S2 Pro",
+        "many languages, in a voice of its own or a cloned one",
+    ),
+    (
+        "Drama 3",
+        "many languages, up to 16 speakers in a text, or a cloned voice",
+    ),
+    ("LFM3-Omni", "English, in a voice of its own"),
+    ("Soprano", "English, in a voice of its own"),
+    (
+        "YuE2",
+        "songs in stereo, of a style and lyrics, with a score it writes first",
+    ),
+    (
+        "MiniMax Music 3",
+        "songs in stereo, of a style and lyrics, up to six minutes",
+    ),
+];
+
 pub fn help() -> String {
+    let families = FAMILIES.map(|(name, what)| format!("  {name:<18}{what}\n"));
     format!(
         "Usage: smallm speak <model> [text] [options]\n\n\
          Says the text with a speech model and writes the sound to a file.\n\
          Without a text, it reads standard input.\n\n\
          Most models speak through the synthesizer in their mmproj file:\n\n\
-           Kokoro            English, in the voices of its file, at any --speed\n\
-           Pocket TTS        in the voices of its file, or a cloned one\n\
-           Qwen3-TTS         ten languages, in a voice of its own or a cloned one\n\
-           VoxCPM2           many languages, in a cloned voice or one described in\n\
-                             parentheses first: (A calm male narrator) Hello.\n\
-           ZONOS3            43 languages, in the voices of its file or a cloned one\n\
-           Chatterbox Turbo  English, in the voice of its file\n\
-           Fish S2 Pro       many languages, in a voice of its own\n\
-           LFM3-Omni         English, in a voice of its own\n\
-           Soprano           English, in a voice of its own\n\n\
+         {}\n\
          OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer.\n\
-         Kokoro and ZONOS3 write numbers and symbols out as words. Give the\n\
-         others words.\n\n\
+         Kokoro, tiny-voca and ZONOS3 write numbers and symbols out as words.\n\
+         Give the others words.\n\n\
+         The text of a song has a line [Tags], the style, a line [Lyrics] and the\n\
+         words. YuE2 also takes a score to sing, under a line [ABC].\n\n\
          Options:\n{}",
+        families.concat(),
         args::describe(&specs())
     )
 }
@@ -151,12 +221,12 @@ impl Talker {
     fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
         let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
         if args.get("vocoder").is_some() || !wants_voice {
-            if ["voice", "lang", "speed"].iter().any(|name| args.has(name)) {
-                return Err(
-                    "--voice, --lang and --speed are for models that speak through their mmproj \
-                     file: OuteTTS speaks English as its --speaker"
-                        .to_string(),
-                );
+            let options = ["voice", "voice-text", "lang", "speed", "steps", "guidance"];
+            if let Some(name) = options.iter().find(|name| args.has(name)) {
+                return Err(format!(
+                    "--{name} is for models that speak through their mmproj file: OuteTTS speaks \
+                     English as its --speaker"
+                ));
             }
             let vocoder = open_vocoder(args, path)?;
             let speech = Speech::new(Arc::clone(model), &vocoder, speaker(args)?)
@@ -182,11 +252,18 @@ impl Talker {
             .map_err(|error| format!("{shown}: {error}"))?;
         // A file that exists is a recording, anything else the name of one
         // of the model's voices.
+        let said = args.get("voice-text");
+        let recorded = args
+            .get("voice")
+            .is_some_and(|name| Path::new(name).is_file());
+        if said.is_some() && !recorded {
+            return Err("--voice-text goes with a recording, given to --voice".into());
+        }
         if let Some(name) = args.get("voice") {
-            match Path::new(name).is_file() {
+            match recorded {
                 true => {
                     let sound = sound::read_sound(name)?;
-                    voice.clone_voice(&sound)
+                    voice.clone_voice_saying(&sound, said.unwrap_or_default())
                 }
                 false => voice.set_voice(name),
             }
@@ -222,17 +299,16 @@ impl Talker {
     }
 
     /// The context it takes when the options do not say. OuteTTS's prompt is
-    /// about 900 tokens, and a second of speech some 80 more. The others
-    /// take their model's.
+    /// about 900 tokens, and a second of speech some 80 more.
     fn context(&self) -> usize {
         match self {
             Talker::OuteTts { .. } => CONTEXT,
-            Talker::Voice(_) => 0,
+            Talker::Voice(voice) => voice.context(),
         }
     }
 
-    /// Whether it speaks in a session of its model. Kokoro's model is an
-    /// encoder, which reads the text at once.
+    /// Whether it speaks in a session of its model. The models of Kokoro and
+    /// tiny-voca are encoders, which read the text at once.
     fn needs_session(&self) -> bool {
         match self {
             Talker::OuteTts { .. } => true,
@@ -310,6 +386,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         eprint!("\r\x1b[K");
     }
     let spoken = spoken.map_err(|error| error.to_string())?;
+    if let Some(path) = args.get("score") {
+        let score = spoken.score.as_deref().ok_or(
+            "there is no score to write: YuE2 writes one, unless the text has it or --voice is off",
+        )?;
+        std::fs::write(path, score).map_err(|error| format!("{path}: {error}"))?;
+    }
 
     let output = args.get("output").unwrap_or("speech.wav");
     let raw = [".pcm", ".raw"].iter().any(|end| output.ends_with(end));
@@ -398,6 +480,8 @@ fn options(args: &Args, defaults: Options) -> Result<Options, String> {
     sampler.seed = args.number("seed")?.unwrap_or(clock);
     options.max_tokens = args.number("max-tokens")?.unwrap_or(options.max_tokens);
     options.guide = args.has("guide");
+    options.steps = args.number("steps")?.unwrap_or(options.steps);
+    options.guidance = args.number("guidance")?.unwrap_or(options.guidance);
     Ok(options)
 }
 
@@ -407,8 +491,13 @@ fn report(spoken: &Spoken, output: &str) -> String {
     let speed = |tokens: usize, seconds: f64| tokens as f64 / seconds.max(1e-9);
     let read = written.prompt_tokens - written.reused_tokens;
     let total = written.prompt_time + written.generate_time + spoken.wave_time;
+    let what = if spoken.channels == 2 {
+        "song"
+    } else {
+        "speech"
+    };
     let mut line = format!(
-        "{:.2} s of speech in {:.2} s | prompt {read} tokens at {:.0} tok/s | {} tokens at {:.1} \
+        "{:.2} s of {what} in {:.2} s | prompt {read} tokens at {:.0} tok/s | {} tokens at {:.1} \
          tok/s | wave {:.0} ms",
         spoken.seconds(),
         total.as_secs_f64(),

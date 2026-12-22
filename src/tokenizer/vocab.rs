@@ -49,6 +49,15 @@ impl StringTable {
         })
     }
 
+    /// A table of no strings.
+    pub fn empty() -> StringTable {
+        StringTable {
+            map: Arc::new(Mapping::from_vec(Vec::new())),
+            offsets: Vec::new(),
+            base: 0,
+        }
+    }
+
     /// Number of strings.
     pub fn len(&self) -> usize {
         self.offsets.len()

@@ -14,6 +14,16 @@
 //! After that the backbone reads, for each frame, the row the fast AR made
 //! of it, and stops at `<|im_end|>`.
 //!
+//! To speak in the voice of a recording, a system message goes first, as
+//! Fish Audio's code writes it (`generate_long`): what the recording says,
+//! where that is known, and a row for each of its frames, made of the codes
+//! that the codec's encoder gives (`media/synth/dacencoder.rs`):
+//!
+//! ```text
+//! <|im_start|>system\nconvert the provided text to speech reference to the
+//! following:\n\nText:\n<|speaker:0|>its words\n\nSpeech:\nits rows<|im_end|>\n
+//! ```
+//!
 //! The backbone draws as Fish Audio's code does (`decode_one_token_ar`):
 //! among the semantic codes and the end alone, at its SDK's temperature,
 //! top-p and top-k, its top-p before the temperature, and drawn again at a
@@ -24,10 +34,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{Codes, Options, Spoken};
+use crate::audio::resample::torchaudio;
+use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
-use crate::media::synth::{self, CodeSampling, Mt19937, Nucleus, uniform_f32};
+use crate::media::synth::{self, CodeSampling, DacEncoder, Mt19937, Nucleus, uniform_f32};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
 
@@ -50,6 +62,34 @@ pub(super) struct Fish {
     /// The backbone's token of semantic code 0, and the end of its turn.
     semantic: u32,
     end: u32,
+    /// The voice of a recording to speak in, where one was given.
+    voice: Option<Recording>,
+}
+
+/// The system message with a recording: the tokens before its rows, the
+/// rows, and the tokens that close the message.
+struct Recording {
+    before: Vec<u32>,
+    rows: Vec<f32>,
+    after: Vec<u32>,
+}
+
+/// The codes of the frames of `sound`, a recording whose voice to clone, by
+/// the encoder of `codec`, the decoder in the same file.
+pub(super) fn codes_of(
+    projector: &Projector,
+    codec: &synth::Dac,
+    sound: &Sound,
+) -> Result<Vec<u32>> {
+    let encoder = DacEncoder::bind(projector)?;
+    if encoder.groups() != codec.groups()
+        || encoder.samples_per_frame() != codec.samples_per_frame()
+    {
+        return Err(Error::format("the codec's encoder is not the decoder's"));
+    }
+    // Fish Audio's code brings it to the codec's rate with torchaudio.
+    let samples = torchaudio(&sound.samples, sound.rate, synth::DAC_RATE);
+    Ok(encoder.encode(projector, &samples))
 }
 
 impl Fish {
@@ -83,7 +123,48 @@ impl Fish {
             semantic,
             end: find("<|im_end|>")?,
             synth,
+            voice: None,
         })
+    }
+
+    /// Speaks from now on in the voice of `sound`, someone speaking the words
+    /// `said`, which may be empty where they are not known.
+    pub(super) fn clone_voice(
+        &mut self,
+        model: &Model,
+        projector: &Projector,
+        sound: &Sound,
+        said: &str,
+    ) -> Result<()> {
+        let codec = self.synth.codec();
+        let codes = codes_of(projector, codec, sound)?;
+        let frames = codes.chunks_exact(codec.groups());
+        let rows = frames.flat_map(|codes| self.synth.row(projector, codes));
+        let tokenizer = model.tokenizer();
+        let said = said.trim();
+        let speaker = if said.is_empty() { "" } else { "<|speaker:0|>" };
+        // Each part of the message is cut into tokens by itself, as Fish
+        // Audio's code does.
+        let parts = [
+            ("<|im_start|>system\n", true),
+            (
+                "convert the provided text to speech reference to the following:\n\nText:\n",
+                false,
+            ),
+            (speaker, true),
+            (said, false),
+            ("\n\nSpeech:\n", false),
+        ];
+        let mut before = Vec::new();
+        for (text, special) in parts {
+            before.extend(tokenizer.encode_parts(&[(text, special)], false));
+        }
+        self.voice = Some(Recording {
+            before,
+            rows: rows.collect(),
+            after: tokenizer.encode_parts(&[("<|im_end|>\n", true)], false),
+        });
+        Ok(())
     }
 
     /// How Fish Audio's code draws: its SDK's temperature, top-p and top-k.
@@ -97,7 +178,7 @@ impl Fish {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -135,25 +216,45 @@ impl Fish {
         mut on_token: impl FnMut(usize) -> bool,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
-        let prompt = self.prompt(&model, text)?;
+        let width = model.config().n_embd;
+        let mut prompt = self.prompt(&model, text)?;
+        // The positions before the tokens of the prompt: a recording's.
+        let mut before = 0;
+        if let Some(voice) = &self.voice {
+            before = voice.before.len() + voice.rows.len() / width;
+            prompt.splice(0..0, voice.after.iter().copied());
+        }
         let n_ctx = session.n_ctx();
-        if prompt.len() >= n_ctx {
+        let prompt_tokens = before + prompt.len();
+        if prompt_tokens >= n_ctx {
             return Err(Error::ContextFull {
                 n_ctx,
-                needed: prompt.len() + 1,
+                needed: prompt_tokens + 1,
             });
         }
-        let width = model.config().n_embd;
         let start = Instant::now();
-        // The state after the prompt is needed, so its last token is read
-        // again even when the session holds it.
-        let shared = session.tokens().iter().zip(&prompt);
-        let shared = shared.take_while(|(have, want)| have == want).count();
-        session.truncate(shared.min(prompt.len() - 1));
-        let reused = session.tokens().len();
+        let mut reused = 0;
+        match &self.voice {
+            Some(voice) => {
+                // A recording's rows are not tokens, which the session cannot
+                // match with what it holds: the whole prompt is read again.
+                session.truncate(0);
+                session.start_prompt();
+                session.eval_hidden(Input::Tokens(&voice.before), |_, _| {})?;
+                session.eval_hidden(Input::Embeddings(&voice.rows), |_, _| {})?;
+            }
+            None => {
+                // The state after the prompt is needed, so its last token is
+                // read again even when the session holds it.
+                let shared = session.tokens().iter().zip(&prompt);
+                let shared = shared.take_while(|(have, want)| have == want).count();
+                session.truncate(shared.min(prompt.len() - 1));
+                reused = session.tokens().len();
+                session.start_prompt();
+            }
+        }
         let mut state = vec![0.0f32; width];
         let last = prompt.len() - reused - 1;
-        session.start_prompt();
         session.eval_hidden(Input::Tokens(&prompt[reused..]), |index, row| {
             if index == last {
                 state.copy_from_slice(row);
@@ -189,12 +290,9 @@ impl Fish {
             if written.len() >= most {
                 break Finish::Length;
             }
-            let logits = session.logits_of(&state)?;
             // The end, then the semantic codes: all the backbone may write.
-            let mut scores = Vec::with_capacity(SEMANTIC as usize + 1);
-            scores.push(logits[self.end as usize]);
-            let first = self.semantic as usize;
-            scores.extend_from_slice(&logits[first..first + SEMANTIC as usize]);
+            let semantic = self.semantic..self.semantic + SEMANTIC;
+            let scores = session.logits_among(&state, &[self.end..self.end + 1, semantic])?;
             let picked = synth::sample(&scores, &sampling, draw());
             let fallback = synth::sample(&scores, &again, draw());
             let recent = &written[written.len().saturating_sub(RECENT)..];
@@ -235,9 +333,10 @@ impl Fish {
             samples,
             rate: synth::format_of("fish_s2_gen").map_or(44_100, |(rate, _)| rate),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: written,
-                prompt_tokens: prompt.len(),
+                prompt_tokens,
                 reused_tokens: reused,
                 generated_tokens: generated,
                 prompt_time,

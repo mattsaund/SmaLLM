@@ -33,6 +33,7 @@ use super::super::vision::read_row;
 use super::super::vit;
 use super::super::whisper::gelu_exact;
 use super::super::{Projector, SharedOut};
+use super::windowed::{Shape, Transformer, WindowState};
 use crate::error::{Error, Result};
 use crate::kernels::{GEMM_COLS, GEMM_ROWS};
 use crate::model::{Linear, Matrix, Norm};
@@ -49,19 +50,6 @@ pub enum DacFamily {
     /// codebooks' maps are folded into their tables, and its wave ends in a
     /// tanh.
     Fish,
-}
-
-/// What a file does not say about its decoder: llama.cpp's constants for
-/// the family, from `mtmd-model.cpp`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Shape {
-    /// Heads of attention, for queries and for keys.
-    pub heads: usize,
-    /// Frames a frame attends to, its own among them (`sliding_window`).
-    pub window: usize,
-    /// The base of the rotary positions, and the epsilon of the RMS norms.
-    pub rope_base: f64,
-    pub eps: f32,
 }
 
 impl DacFamily {
@@ -108,22 +96,6 @@ struct Tables {
     maps: Option<(Linear, Linear)>,
 }
 
-/// A block of the transformer: attention and a SwiGLU network, each behind
-/// an RMS norm and scaled before it is added.
-struct Block {
-    norm1: Vec<f32>,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    out: Linear,
-    scale1: Vec<f32>,
-    norm2: Vec<f32>,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-    scale2: Vec<f32>,
-}
-
 /// A causal convolution: each output row reads `taps` rows of every input
 /// channel, `dilation` apart, the last of them its own. The kernel is a
 /// matrix of an output channel's row for each input channel's taps.
@@ -147,7 +119,7 @@ struct Transposed {
 }
 
 /// A causal depthwise convolution: each channel's own `taps` rows.
-struct Depthwise {
+pub(crate) struct Depthwise {
     /// A channel's taps after another's.
     weights: Vec<f32>,
     bias: Vec<f32>,
@@ -155,20 +127,28 @@ struct Depthwise {
 }
 
 /// SnakeBeta's two numbers for each channel.
-struct Snake {
+pub(crate) struct Snake {
     alpha: Vec<f32>,
     beta: Vec<f32>,
+}
+
+/// A ConvNeXt block: a depthwise convolution, a layer norm and an exact GELU
+/// network, scaled and added. The model's block is `nn.GELU()`, the exact
+/// one; llama.cpp takes the tanh approximation for Qwen3-TTS, and this
+/// follows the model.
+pub(crate) struct ConvNext {
+    depthwise: Depthwise,
+    norm: Norm,
+    pw1: Linear,
+    pw2: Linear,
+    gamma: Vec<f32>,
 }
 
 /// An upsampling block: a transposed convolution of stride two, then a
 /// ConvNeXt block.
 struct Upsample {
     up: Transposed,
-    depthwise: Depthwise,
-    norm: Norm,
-    pw1: Linear,
-    pw2: Linear,
-    gamma: Vec<f32>,
+    next: ConvNext,
 }
 
 /// A residual unit of a DAC block.
@@ -189,15 +169,12 @@ struct DacBlock {
 /// A decoder of codes, bound to the tensors of a file.
 pub struct Dac {
     family: DacFamily,
-    shape: Shape,
     tables: Tables,
     pre_conv: Option<Conv>,
     /// Qwen3-TTS's maps into the transformer's width and back out.
     in_map: Option<Linear>,
     out_map: Option<Linear>,
-    blocks: Vec<Block>,
-    output_norm: Vec<f32>,
-    head_dim: usize,
+    transformer: Transformer,
     upsample: Vec<Upsample>,
     entry: Conv,
     dac: Vec<DacBlock>,
@@ -205,14 +182,12 @@ pub struct Dac {
     post_conv: Conv,
 }
 
-/// What a decoder keeps between chunks of frames: the place of the next
-/// frame, the keys and values of the last frames of each block, and what
-/// each convolution keeps of the rows before: its input's last rows, or for
-/// a transposed one, what its last rows put past them.
+/// What a decoder keeps between chunks of frames: what its transformer has
+/// seen of them, and what each convolution keeps of the rows before: its
+/// input's last rows, or for a transposed one, what its last rows put past
+/// them.
 pub struct DacState {
-    position: usize,
-    keys: Vec<Vec<f32>>,
-    values: Vec<Vec<f32>>,
+    window: WindowState,
     contexts: Vec<Vec<f32>>,
 }
 
@@ -249,29 +224,14 @@ impl Dac {
                 .count()
         };
         let layers = count(&|i| format!("a.gen.wav.tfm.blk.{i}.ln1.weight"));
-        let mut blocks = Vec::with_capacity(layers);
-        for i in 0..layers {
-            blocks.push(Block::bind(projector, &format!("a.gen.wav.tfm.blk.{i}"))?);
-        }
-        let Some(first) = blocks.first() else {
-            return Err(Error::format("the decoder has no transformer blocks"));
-        };
-        let width = first.norm1.len();
-        let head_dim = first.q.rows / shape.heads.max(1);
-        let consistent = blocks.iter().all(|block| {
-            block.q.rows == head_dim * shape.heads
-                && block.k.rows == block.q.rows
-                && block.v.rows == block.q.rows
-                && block.q.matrix.cols == width
-                && block.out.matrix.cols == block.q.rows
-                && block.out.rows == width
-        });
-        if head_dim == 0 || head_dim % 2 != 0 || !consistent {
-            return Err(Error::format(
-                "the decoder's blocks do not have the shape of their heads",
-            ));
-        }
-        let output_norm = projector.vector("a.gen.wav.tfm.output_norm.weight", width)?;
+        let transformer = Transformer::bind(
+            projector,
+            "a.gen.wav.tfm.blk",
+            0..layers,
+            "a.gen.wav.tfm.output_norm.weight",
+            shape,
+        )?;
+        let width = transformer.width();
         let ups = count(&|i| format!("a.gen.wav.up.blk.{i}.conv.weight"));
         let upsample = (0..ups)
             .map(|i| Upsample::bind(projector, &format!("a.gen.wav.up.blk.{i}")))
@@ -282,14 +242,11 @@ impl Dac {
             .collect::<Result<Vec<_>>>()?;
         let codec = Dac {
             family,
-            shape,
             tables,
             pre_conv,
             in_map,
             out_map,
-            blocks,
-            output_norm,
-            head_dim,
+            transformer,
             upsample,
             entry: Conv::bind(projector, "a.gen.wav.dac.entry", 1)?,
             dac,
@@ -332,16 +289,7 @@ impl Dac {
                 up.up.outputs,
                 "upsampling",
             )?;
-            let n = up.up.outputs;
-            let next = up.depthwise.bias.len() == n
-                && up.norm.gain.len() == n
-                && up.pw1.matrix.cols == n
-                && up.pw2.rows == n
-                && up.pw2.matrix.cols == up.pw1.rows
-                && up.gamma.len() == n;
-            if !next {
-                return Err(Error::format("a ConvNeXt block of the decoder is broken"));
-            }
+            up.next.check(up.up.outputs)?;
         }
         let entry = &self.entry;
         expect(&mut channels, entry.inputs, entry.map.rows, "entry")?;
@@ -410,7 +358,7 @@ impl Dac {
         }
         for up in &self.upsample {
             contexts.push(up.up.context());
-            contexts.push(up.depthwise.context());
+            contexts.push(up.next.context());
         }
         contexts.push(self.entry.context());
         for block in &self.dac {
@@ -422,9 +370,7 @@ impl Dac {
         }
         contexts.push(self.post_conv.context());
         DacState {
-            position: 0,
-            keys: vec![Vec::new(); self.blocks.len()],
-            values: vec![Vec::new(); self.blocks.len()],
+            window: self.transformer.state(),
             contexts,
         }
     }
@@ -462,22 +408,23 @@ impl Dac {
 
     /// The wave of a chunk of frames.
     fn chunk(&self, projector: &Projector, state: &mut DacState, codes: &[u32]) -> Vec<f32> {
-        let DacState {
-            position,
-            keys,
-            values,
-            contexts,
-        } = state;
+        let DacState { window, contexts } = state;
         let mut contexts = contexts.iter_mut();
         let mut next = || contexts.next().expect("a context for each convolution");
         let mut x = self.tables.rows(projector, codes);
         if let Some(conv) = &self.pre_conv {
             x = conv.run(projector, next(), &x);
         }
-        x = self.transformer(projector, position, keys, values, x);
+        if let Some(map) = &self.in_map {
+            x = multiply(projector, &x, map);
+        }
+        x = self.transformer.run(projector, window, x);
+        if let Some(map) = &self.out_map {
+            x = multiply(projector, &x, map);
+        }
         for up in &self.upsample {
             x = up.up.run(projector, next(), &x);
-            x = up.convnext(projector, next(), x);
+            x = up.next.run(projector, next(), x);
         }
         x = self.entry.run(projector, next(), &x);
         for block in &self.dac {
@@ -499,133 +446,6 @@ impl Dac {
             DacFamily::Fish => wave.iter_mut().for_each(|v| *v = v.tanh()),
         }
         wave
-    }
-
-    /// The transformer over the rows of a chunk, with the keys and values
-    /// of the frames before. Each frame attends to the last frames of the
-    /// window, its own among them, by places that count every frame since
-    /// the first.
-    fn transformer(
-        &self,
-        projector: &Projector,
-        position: &mut usize,
-        keys: &mut [Vec<f32>],
-        values: &mut [Vec<f32>],
-        x: Vec<f32>,
-    ) -> Vec<f32> {
-        let mut x = match &self.in_map {
-            Some(map) => multiply(projector, &x, map),
-            None => x,
-        };
-        let width = self.output_norm.len();
-        let n = x.len() / width;
-        let (heads, head_dim, eps) = (self.shape.heads, self.head_dim, self.shape.eps);
-        let qkv = heads * head_dim;
-        let angles = rope_angles(*position, n, head_dim, self.shape.rope_base);
-        let keep = self.shape.window.saturating_sub(1);
-        for ((block, past_keys), past_values) in self.blocks.iter().zip(keys).zip(values) {
-            let mut h = x.clone();
-            h.chunks_mut(width)
-                .for_each(|row| vit::rms_norm(row, &block.norm1, eps));
-            let (mut q, mut k, mut v) =
-                (vec![0.0; n * qkv], vec![0.0; n * qkv], vec![0.0; n * qkv]);
-            vit::multiply(
-                projector,
-                &h,
-                width,
-                &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
-            );
-            rotate_halves(&mut q, &angles, head_dim);
-            rotate_halves(&mut k, &angles, head_dim);
-            // The keys and values of the frames before, then these.
-            let past = past_keys.len() / qkv;
-            past_keys.extend_from_slice(&k);
-            past_values.extend_from_slice(&v);
-            let mixed = self.attend(projector, &q, past_keys, past_values, past);
-            let mut o = multiply(projector, &mixed, &block.out);
-            scale_rows(&mut o, &block.scale1);
-            vit::add(&mut x, &o);
-            // Only the last frames of a window are attended to again.
-            let total = past + n;
-            if total > keep {
-                past_keys.drain(..(total - keep) * qkv);
-                past_values.drain(..(total - keep) * qkv);
-            }
-            h.copy_from_slice(&x);
-            h.chunks_mut(width)
-                .for_each(|row| vit::rms_norm(row, &block.norm2, eps));
-            let n_ff = block.gate.rows;
-            let (mut gate, mut up) = (vec![0.0; n * n_ff], vec![0.0; n * n_ff]);
-            vit::multiply(
-                projector,
-                &h,
-                width,
-                &mut [(&block.gate, &mut gate), (&block.up, &mut up)],
-            );
-            for (gate, &up) in gate.iter_mut().zip(&up) {
-                *gate = *gate / (1.0 + (-*gate).exp()) * up;
-            }
-            let mut down = multiply(projector, &gate, &block.down);
-            scale_rows(&mut down, &block.scale2);
-            vit::add(&mut x, &down);
-        }
-        *position += n;
-        x.chunks_mut(width)
-            .for_each(|row| vit::rms_norm(row, &self.output_norm, eps));
-        match &self.out_map {
-            Some(map) => multiply(projector, &x, map),
-            None => x,
-        }
-    }
-
-    /// Attention of each new frame's queries to the keys of the window that
-    /// ends at it: the frames before, of which there are `past`, and then
-    /// the new ones, every head apart.
-    fn attend<'a>(
-        &self,
-        projector: &Projector,
-        q: &'a [f32],
-        keys: &'a [f32],
-        values: &'a [f32],
-        past: usize,
-    ) -> Vec<f32> {
-        let (heads, head_dim, window) = (self.shape.heads, self.head_dim, self.shape.window);
-        let width = heads * head_dim;
-        let n = q.len() / width;
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let mut out = vec![0.0f32; q.len()];
-        let out_at = SharedOut(out.as_mut_ptr());
-        projector.pool().run(n * heads, &|unit| {
-            let (row, head) = (unit / heads, unit % heads);
-            let at = past + row;
-            let first = (at + 1).saturating_sub(window);
-            // The head's floats in row `at` of `data`.
-            let part =
-                |data: &'a [f32], at: usize| &data[at * width + head * head_dim..][..head_dim];
-            let query = part(q, row);
-            let mut scores: Vec<f32> = (first..=at)
-                .map(|key| {
-                    let key = part(keys, key);
-                    query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale
-                })
-                .collect();
-            let top = scores.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-            let mut sum = 0.0f32;
-            for score in scores.iter_mut() {
-                *score = (*score - top).exp();
-                sum += *score;
-            }
-            let mut mixed = vec![0.0f32; head_dim];
-            for (key, weight) in (first..=at).zip(&scores) {
-                for (m, v) in mixed.iter_mut().zip(part(values, key)) {
-                    *m += weight / sum * v;
-                }
-            }
-            // SAFETY: each unit writes its own head of its own row.
-            let target = unsafe { out_at.slice(row * width + head * head_dim, head_dim) };
-            target.copy_from_slice(&mixed);
-        });
-        out
     }
 }
 
@@ -738,39 +558,6 @@ impl Tables {
                 first
             }
         }
-    }
-}
-
-impl Block {
-    /// Binds the block whose tensors are under `name`.
-    fn bind(projector: &Projector, name: &str) -> Result<Block> {
-        let part = |what: &str| format!("{name}.{what}");
-        let norm1 = vector_of(projector, &part("ln1.weight"))?;
-        let width = norm1.len();
-        Ok(Block {
-            q: map(projector, &part("attn_q"))?,
-            k: map(projector, &part("attn_k"))?,
-            v: map(projector, &part("attn_v"))?,
-            out: map(projector, &part("attn_out"))?,
-            scale1: projector.vector(&part("ls1.weight"), width)?,
-            norm2: projector.vector(&part("ln2.weight"), width)?,
-            gate: map(projector, &part("ffn_gate"))?,
-            up: map(projector, &part("ffn_up"))?,
-            down: map(projector, &part("ffn_down"))?,
-            scale2: projector.vector(&part("ls2.weight"), width)?,
-            norm1,
-        })
-        .and_then(|block| {
-            let fits = block.gate.matrix.cols == width
-                && block.up.rows == block.gate.rows
-                && block.up.matrix.cols == width
-                && block.down.matrix.cols == block.gate.rows
-                && block.down.rows == width;
-            match fits {
-                true => Ok(block),
-                false => Err(Error::format(format!("{name}'s network does not fit it"))),
-            }
-        })
     }
 }
 
@@ -929,6 +716,16 @@ impl Transposed {
 }
 
 impl Depthwise {
+    /// The convolution of `weights`, a channel's taps after another's.
+    pub(crate) fn new(weights: Vec<f32>, bias: Vec<f32>, taps: usize) -> Depthwise {
+        debug_assert_eq!(weights.len(), bias.len() * taps);
+        Depthwise {
+            weights,
+            bias,
+            taps,
+        }
+    }
+
     /// Binds the depthwise convolution `{name}.weight`, of `[taps, 1,
     /// channels]`, and its bias.
     fn bind(projector: &Projector, name: &str) -> Result<Depthwise> {
@@ -984,8 +781,13 @@ impl Depthwise {
 }
 
 impl Snake {
+    /// The channels it is for.
+    pub(crate) fn channels(&self) -> usize {
+        self.alpha.len()
+    }
+
     /// Binds the SnakeBeta `{name}.alpha` and `{name}.beta`.
-    fn bind(projector: &Projector, name: &str) -> Result<Snake> {
+    pub(crate) fn bind(projector: &Projector, name: &str) -> Result<Snake> {
         let alpha = vector_of(projector, &format!("{name}.alpha"))?;
         let beta = projector.vector(&format!("{name}.beta"), alpha.len())?;
         Ok(Snake { alpha, beta })
@@ -995,7 +797,7 @@ impl Snake {
     /// The converter stores `a` as the model uses it, the exponential of
     /// what it learned, and `b` as one over the exponential of its own, as
     /// llama.cpp's graph reads them.
-    fn apply(&self, projector: &Projector, x: &mut [f32]) {
+    pub(crate) fn apply(&self, projector: &Projector, x: &mut [f32]) {
         let c = self.alpha.len();
         let n = x.len() / c;
         let at = SharedOut(x.as_mut_ptr());
@@ -1015,26 +817,61 @@ impl Snake {
 impl Upsample {
     /// Binds the upsampling block whose tensors are under `name`.
     fn bind(projector: &Projector, name: &str) -> Result<Upsample> {
-        let part = |what: &str| format!("{name}.{what}");
-        let up = Transposed::bind(projector, &part("conv"), true)?;
-        let channels = up.outputs;
+        let up = Transposed::bind(projector, &format!("{name}.conv"), true)?;
+        let depthwise = Depthwise::bind(projector, &format!("{name}.dwconv"))?;
         Ok(Upsample {
-            depthwise: Depthwise::bind(projector, &part("dwconv"))?,
+            next: ConvNext::bind(projector, name, up.outputs, depthwise)?,
+            up,
+        })
+    }
+}
+
+impl ConvNext {
+    /// Binds the block of `channels` whose tensors are under `name`, with
+    /// its depthwise convolution bound already, since files keep that in two
+    /// layouts.
+    pub(crate) fn bind(
+        projector: &Projector,
+        name: &str,
+        channels: usize,
+        depthwise: Depthwise,
+    ) -> Result<ConvNext> {
+        let part = |what: &str| format!("{name}.{what}");
+        Ok(ConvNext {
+            depthwise,
             norm: projector.norm(&part("norm"), channels)?,
             pw1: map(projector, &part("pw1"))?,
             pw2: map(projector, &part("pw2"))?,
             gamma: projector.vector(&part("gamma"), channels)?,
-            up,
         })
     }
 
-    /// The ConvNeXt block over the upsampled rows `x`: a depthwise
-    /// convolution, a layer norm and an exact GELU network, scaled and
-    /// added. The model's block is `nn.GELU()`, the exact one; llama.cpp
-    /// takes the tanh approximation for Qwen3-TTS, and this follows the
-    /// model.
-    fn convnext(&self, projector: &Projector, context: &mut Vec<f32>, mut x: Vec<f32>) -> Vec<f32> {
-        let c = self.up.outputs;
+    /// Checks that every part of it is `channels` wide.
+    pub(crate) fn check(&self, channels: usize) -> Result<()> {
+        let fits = self.depthwise.bias.len() == channels
+            && self.norm.gain.len() == channels
+            && self.pw1.matrix.cols == channels
+            && self.pw2.rows == channels
+            && self.pw2.matrix.cols == self.pw1.rows
+            && self.gamma.len() == channels;
+        match fits {
+            true => Ok(()),
+            false => Err(Error::format("a ConvNeXt block of the codec is broken")),
+        }
+    }
+
+    /// Its state before any rows.
+    pub(crate) fn context(&self) -> Vec<f32> {
+        self.depthwise.context()
+    }
+
+    /// The block over the rows `x`, after those of `context`.
+    pub(crate) fn run(
+        &self,
+        projector: &Projector,
+        context: &mut Vec<f32>,
+        mut x: Vec<f32>,
+    ) -> Vec<f32> {
         let h = self.depthwise.run(projector, context, &x);
         let mut normed = vec![0.0f32; h.len()];
         vit::layer_norm_rows(projector, &h, &self.norm, NEXT_EPS, &mut normed);
@@ -1051,7 +888,6 @@ impl Upsample {
         let mut narrow = multiply(projector, &wide, &self.pw2);
         drop(wide);
         scale_rows(&mut narrow, &self.gamma);
-        debug_assert_eq!(narrow.len() % c, 0);
         vit::add(&mut x, &narrow);
         x
     }
@@ -1091,7 +927,7 @@ impl DacBlock {
 
 /// The map `{name}.weight`, of the shape the file gives it, with its bias
 /// where it has one.
-fn map(projector: &Projector, name: &str) -> Result<Linear> {
+pub(crate) fn map(projector: &Projector, name: &str) -> Result<Linear> {
     let weight = format!("{name}.weight");
     let tensor = projector
         .gguf()
@@ -1104,7 +940,7 @@ fn map(projector: &Projector, name: &str) -> Result<Linear> {
 }
 
 /// The vector `name`, as long as the file has it.
-fn vector_of(projector: &Projector, name: &str) -> Result<Vec<f32>> {
+pub(crate) fn vector_of(projector: &Projector, name: &str) -> Result<Vec<f32>> {
     let tensor = projector
         .gguf()
         .tensor(name)
@@ -1115,7 +951,7 @@ fn vector_of(projector: &Projector, name: &str) -> Result<Vec<f32>> {
 /// The three dimensions of the kernel `name`, none of them zero. A file
 /// may leave out the last ones where they are one, as a kernel with one
 /// output channel has.
-fn dims3(projector: &Projector, name: &str) -> Result<[usize; 3]> {
+pub(crate) fn dims3(projector: &Projector, name: &str) -> Result<[usize; 3]> {
     let tensor = projector
         .gguf()
         .tensor(name)
@@ -1131,7 +967,7 @@ fn dims3(projector: &Projector, name: &str) -> Result<[usize; 3]> {
 }
 
 /// The rows of `x` times `linear`, a row of its outputs for each.
-fn multiply(projector: &Projector, x: &[f32], linear: &Linear) -> Vec<f32> {
+pub(crate) fn multiply(projector: &Projector, x: &[f32], linear: &Linear) -> Vec<f32> {
     let cols = linear.matrix.cols;
     let mut out = vec![0.0f32; x.len() / cols * linear.rows];
     vit::multiply(projector, x, cols, &mut [(linear, &mut out)]);
@@ -1139,47 +975,9 @@ fn multiply(projector: &Projector, x: &[f32], linear: &Linear) -> Vec<f32> {
 }
 
 /// Each row of `x` times `scales`, value by value.
-fn scale_rows(x: &mut [f32], scales: &[f32]) {
+pub(crate) fn scale_rows(x: &mut [f32], scales: &[f32]) {
     for row in x.chunks_mut(scales.len()) {
         row.iter_mut().zip(scales).for_each(|(v, s)| *v *= s);
-    }
-}
-
-/// The `(cos, sin)` of each pair of a head of `head_dim` for the places
-/// `first..first + n`: pair `i` turns by the place times
-/// `base^(-2i / head_dim)`.
-fn rope_angles(first: usize, n: usize, head_dim: usize, base: f64) -> Vec<f32> {
-    let pairs = head_dim / 2;
-    let mut out = Vec::with_capacity(n * head_dim);
-    for place in first..first + n {
-        for pair in 0..pairs {
-            let angle = place as f64 * base.powf(-2.0 * pair as f64 / head_dim as f64);
-            let (sin, cos) = angle.sin_cos();
-            out.push(cos as f32);
-            out.push(sin as f32);
-        }
-    }
-    out
-}
-
-/// Turns every head of every row by its row's angles, the first half of a
-/// head paired with its second, as `rotate_half` does.
-fn rotate_halves(rows: &mut [f32], angles: &[f32], head_dim: usize) {
-    let n = angles.len() / head_dim;
-    if n == 0 {
-        return;
-    }
-    let width = rows.len() / n;
-    let half = head_dim / 2;
-    for (row, angles) in rows.chunks_mut(width).zip(angles.chunks(head_dim)) {
-        for head in row.chunks_mut(head_dim) {
-            let (low, high) = head.split_at_mut(half);
-            for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks(2)) {
-                let (x0, x1) = (*a, *b);
-                *a = x0 * angle[0] - x1 * angle[1];
-                *b = x0 * angle[1] + x1 * angle[0];
-            }
-        }
     }
 }
 

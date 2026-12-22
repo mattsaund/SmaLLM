@@ -126,21 +126,27 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo and Fish S2 Pro through the synthesizers of
       their mmproj files, with `--voice`, `--lang` and `--speed`, and voices cloned from a recording with four of them.
 - [x] Moshi's ear, voice and loop, which listens and speaks at once, on a recording: `speech::Listener`.
-- [ ] The last six kinds of speech files: the encoders of speakers of Fish S2 Pro and Chatterbox, Drama 3, tiny-voca,
-      YuE 2 and MiniMax Music 3.
+- [x] The last six kinds of speech files (0.8.3): the encoders of speakers of Fish S2 Pro and Chatterbox, Drama 3,
+      tiny-voca, YuE2 and MiniMax Music 3.
 - [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out, and a command that runs Hibiki.
-- [ ] Qwen3-TTS's and Fish S2 Pro's other way to clone a voice, which also reads what is said in the recording.
+- [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
+      `--voice-text`.
+- [ ] The same for Qwen3-TTS.
 - [ ] ZONOS3 and VoxCPM2 as fast as llama.cpp, which takes 10 percent less time on eight cores of an i7-14700K.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
 - [ ] A model split across machines over the network, as llama.cpp's RPC backend does.
-- [ ] Ready-made programs for FreeBSD, OpenBSD and NetBSD in the releases. `install.sh` asks for them already, and
-      builds from source until they are there.
-- [ ] More systems and processors, tested and not only compiled: Haiku, Solaris, OpenIndiana, the BSDs on ARM64 and
-      RISC-V, LoongArch, POWER, older x86 and ARM chips, and Android. Physical cores counted on the BSDs and
-      illumos, where half of the hardware threads is the guess today. A page that says what is tested and what only
-      builds.
+- [x] Ready-made programs for FreeBSD, OpenBSD and NetBSD on x86-64 and ARM64, and for DragonFly BSD and illumos on
+      x86-64, each run on its system before it is released.
+- [x] More systems and processors, tested and not only compiled ([PLATFORMS.md](PLATFORMS.md)): the BSDs on ARM64,
+      FreeBSD on RISC-V, OpenIndiana, Solaris, Haiku, Android, LoongArch, POWER, ARMv6, 32-bit x86, and x86-64 without
+      AVX2. Physical cores counted on the BSDs and illumos, where half of the hardware threads was the guess.
+      `install.sh` tried on nine Linux distributions with every change.
+- [ ] RISC-V's vector kernels timed on a board, against the portable ones and llama.cpp, and with every release from
+      then on. The first is to be an Orange Pi with SpacemiT's K1.
+- [ ] SpacemiT's matrix instructions, which four of the K1's eight cores have. They need the board.
+- [ ] RISC-V vectors for rows of NVFP4, Q1_0 and Q2_0, and for the low-bit formats without decoding them first.
 
 ### Every model on GPUs
 
@@ -215,8 +221,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
-- [ ] `clip`: llama.cpp's encoder files, 99 kinds. Every encoder of images and sounds is in, 78 kinds, and 15 of the
-      21 that speech models need. The last six are above.
+- [x] `clip`: llama.cpp's encoder files, 99 kinds: 78 encoders of images and sounds, and the 21 that speech models
+      need.
 
 ## Done
 
@@ -244,11 +250,11 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] An OpenAI-compatible server with streaming
 - [x] A C API as a shared and a static library, and a Python binding
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
-      ARM64, ARMv7 and RISC-V
+      ARM64, ARMv7, ARMv6 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
-- [x] FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos: `install.sh` builds it there, and CI runs the tests in virtual
-      machines (x86-64)
-- [x] Tagged releases, the latest 0.8.2
+- [x] FreeBSD, OpenBSD, NetBSD, DragonFly BSD, illumos, Solaris and Haiku: `install.sh` installs it there, and CI runs
+      the tests in virtual machines
+- [x] Tagged releases, the latest 0.8.3
 
 ## Fixes from board testing
 
@@ -295,7 +301,8 @@ What is left for GPUs and NPUs is at the top of this page.
       and keeps about 8 MB of weights. Support waits for hardware that can.
 - [ ] AVX-512 kernels 512 bits wide (VNNI runs at 256 bits today), and AMX on Intel Xeon.
 - [ ] ARM i8mm (8-bit matrix multiply) and SVE kernels, which llama.cpp uses on newer ARM cores.
-- [ ] NEON kernels for 32-bit ARM, and vector kernels for RISC-V.
+- [x] Vector kernels for RISC-V, for version 1.0 of the extension and registers of any size.
+- [ ] NEON kernels for 32-bit ARM.
 - [x] NEON kernels for IQ1, IQ2, IQ3, Q1_0, Q2_K and Q3_K, and AVX2 kernels for Q1_0.
 - [ ] NEON kernels for the ternary formats, TQ1_0 and TQ2_0.
 - [x] `--cpus`, to run on a chosen set of CPUs (one cluster) without `taskset`, as llama.cpp's `--cpu-range` does.

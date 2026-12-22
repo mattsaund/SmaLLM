@@ -4,17 +4,19 @@ SmaLLM is an inference engine for language models in GGUF format. Much of
 its design is for low-power hardware (single-board computers, mini PCs, old
 laptops), and it runs just as well on desktops and GPUs. It reads the same
 model files and serves the same APIs as llama.cpp's server and Ollama, so it
-works as a drop-in replacement for either. One binary of 2.88 to 5.28 MB, no
+works as a drop-in replacement for either. One binary of 3.13 to 6.79 MB, no
 dependencies, no required configuration.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-4.64 MB Linux (x86_64), 3.51 MB Linux (arm64)\
-5.02 MB and 3.88 MB for the same with GPUs\
-3.53 MB Linux (armv7), 2.88 MB Linux (riscv64)\
-4.77 MB macOS (Intel), 3.83 MB macOS (Apple silicon)\
-5.28 MB Windows (x86_64), 4.10 MB Windows (arm64)
+5.03 MB Linux (x86_64), 3.81 MB Linux (arm64)\
+5.42 MB and 4.18 MB for the same with GPUs\
+3.81 MB Linux (armv7), 3.89 MB Linux (armv6), 3.13 MB Linux (riscv64)\
+5.16 MB macOS (Intel), 4.16 MB macOS (Apple silicon)\
+5.69 MB Windows (x86_64), 4.41 MB Windows (arm64)\
+5.18 to 5.35 MB FreeBSD, OpenBSD and NetBSD (x86_64), 4.04 to 4.09 MB (arm64)\
+6.47 MB DragonFly BSD, 6.79 MB illumos
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB beyond the mapped model file
@@ -30,7 +32,7 @@ each test and how the memory stays small are in
 
 ## Install
 
-**Linux, macOS, illumos**
+**Linux, macOS, illumos, Solaris, Haiku**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
@@ -60,9 +62,10 @@ Installs one binary to `~/.local/bin`. Linux binaries are static and run on
 any distribution. A static program cannot open a GPU driver, so a machine with
 a graphics card, Vulkan and glibc 2.35 gets a Linux binary that can.
 `SMALLM_GPU=0` or `1` in front of `sh` decides it by hand. Where there is no
-release for the machine, as on the BSDs and illumos for now, it builds SmaLLM
-from source. What is missing is installed after a prompt: curl for model
-downloads, and Rust and a C compiler for a build.
+release for the machine, it builds SmaLLM from source. What is missing is
+installed after a prompt: curl for model downloads, and Rust and a C compiler
+for a build. [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the systems and
+processors, and how each is tested.
 
 `smallm uninstall` removes the binary, downloaded models and settings.
 What changed: [CHANGELOG](CHANGELOG.md).
@@ -114,15 +117,17 @@ grammars, LoRA adapters, the context window, and the full list of models.
 - **Images and sounds:** 78 kinds of encoders, all that llama.cpp's `mmproj`
   files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
   are read without a library.
-- **Speech:** Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox
-  Turbo, Fish S2 Pro, LFM3-Omni, Soprano and OuteTTS.
+- **Speech:** Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3,
+  Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano and OuteTTS. YuE2
+  and MiniMax Music 3 sing.
 - **Weights:** 28 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
   read in place from the mapped file.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
-- **Platforms:** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD
-  and illumos. AVX2 and NEON kernels, portable code elsewhere (32-bit ARM,
-  RISC-V), GPUs through Vulkan and Metal.
+- **Platforms:** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly
+  BSD, illumos, Solaris and Haiku ([docs/PLATFORMS.md](docs/PLATFORMS.md)).
+  AVX2, NEON and RISC-V vector kernels, portable code elsewhere, GPUs through
+  Vulkan and Metal.
 - **APIs:** OpenAI's, Anthropic's and Ollama's, with tool calls and JSON
   schemas.
 
@@ -186,7 +191,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.8.2. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.3. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

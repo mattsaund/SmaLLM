@@ -1753,9 +1753,26 @@ impl Weights {
     }
 }
 
-/// The token embeddings and the output matrix.
+/// The token embeddings and the output matrix. Both are empty in blocks
+/// without a vocabulary, which read and write rows alone.
 fn ends(file: &Gguf, config: &mut Config, vocab_rows: usize) -> Result<(Matrix, Linear)> {
     let d = config.n_embd;
+    if config.n_vocab == 0 {
+        let none = Matrix {
+            ty: TensorType::F32,
+            rows: 0,
+            cols: d,
+            offset: 0,
+            row_bytes: 0,
+        };
+        let output = Linear {
+            matrix: none,
+            first_row: 0,
+            rows: 0,
+            bias: None,
+        };
+        return Ok((none, output));
+    }
     let token_embd = matrix(file, "token_embd.weight", vocab_rows, d)?;
     let mut scored = config.n_vocab;
     let output = match file.tensor("output.weight") {

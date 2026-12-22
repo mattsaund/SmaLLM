@@ -195,7 +195,7 @@ impl Qwen3Tts {
                 ..SamplerConfig::default()
             },
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -356,6 +356,7 @@ impl Qwen3Tts {
             samples,
             rate: synth::format_of("qwen3tts_gen").map_or(24_000, |(rate, _)| rate),
             channels: 1,
+            score: None,
             written: Codes {
                 codes: written,
                 prompt_tokens: n_prompt,

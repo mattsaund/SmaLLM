@@ -1,0 +1,81 @@
+model speech/tiny-voca-F32.gguf speech/mmproj-tiny-voca-F32.gguf
+case 		Blorptang ate a frindle.
+= b l ˈɔːɹ ɾ æ ŋ <sp> ˈeɪ t <sp> ɐ <sp> f ɹ ˈɪ n d əl . <eos>
+case 		The zorgified quibbleton snarfed gently.
+= ð ə <sp> z ˈɔːɹ dʒ ᵻ f ˌaɪ d <sp> k w ˈɪ b əl t ə n <sp> s n ˈɑːɹ f t <sp> dʒ ˈɛ n t l i . <eos>
+case 		Xylophragma, glimtrop and vexelnaut are not words.
+= z ˌaɪ l ə f ɹ ˈæ ɡ m ə , ɡ l ˈɪ m t ɹ ɑː p <sp> æ n d <sp> v ˈɛ k s əl n ˌɔː t <sp> ɑːɹ <sp> n ˌɑː t <sp> w ˈɜː d z . <eos>
+case 		My cat is called Mrrowlington.
+= m aɪ <sp> k ˈæ t <sp> ɪ z <sp> k ˈɔː l d <sp> m ɹ ˈaʊ l ɪ ŋ t ə n . <eos>
+case 		SmaLLM runs on an Orangepi.
+= s m ˈɑː ˌɛ l ˌɛ l ˈɛ m <sp> ɹ ˈʌ n z <sp> ˌɔ n <sp> ɐ n <sp> ɔː ɹ ɑː ŋ ɡ ˈɛ p i . <eos>
+case 		Kubernetification of the microfrontendlet
+= k ˌuː b ɚ n ˌɛ ɾ ɪ f ɪ k ˈeɪ ʃ ə n <sp> ʌ v ð ə <sp> m ˌaɪ k ɹ ə f ɹ ɑː n t ˈɛ n d l ə t . <eos>
+case 		Skrzypczakowa met Nguyendorf in Llanfairpwll.
+= s k ɚ z ˌɪ p tʃ ə k ˈaʊ ə <sp> m ˈɛ t <sp> ɛ ŋ ɡ aɪ ˈɛ n d ɔːɹ f <sp> ɪ n <sp> l æ n f ˈɛɹ p f l . <eos>
+case 		We drove from Oconomowocville to Schaghticokeburg.
+= w iː <sp> d ɹ ˈoʊ v <sp> f ɹ ʌ m <sp> ˌoʊ k ˌɑː n ə m ˈaʊ ə k v ˌɪ l <sp> t ə <sp> ʃ ˈæ ɾ ɪ k ˌoʊ k b ɚ ɡ . <eos>
+case 		Thibodeauxish and Boudreauxian cooking
+= θ ˈɪ b ə d oʊ ɪ ʃ <sp> æ n d <sp> b uː d ɹ ˈɔː ʃ iə n <sp> k ˈʊ k ɪ ŋ . <eos>
+case 		The flurbs' wuzzle isn't a wuzzle's flurb.
+= ð ə <sp> f l ˈɜː b z ' w ˈʌ z əl <sp> ˌɪ z ə n t <sp> ɐ <sp> w ˈʌ z əl z <sp> f l ˈɜː b . <eos>
+case 		O'Blivionaire's daughter
+= ˈoʊ b l ˌaɪ v iə n ˈɛɹ z <sp> d ˈɔː ɾ ɚ . <eos>
+case 		qwrtp zxcvb fghjk
+= k w ˈɜː t p <sp> z ˌiː ˌɛ k s s ˌiː v ˌiː b ˈiː <sp> f ˈæ k . <eos>
+case 		aaaaaa eeee ooooooo
+= ɐ <sp> ˈiː <sp> ˈoʊ . <eos>
+case 		Ptolemaicistical psychognosticator
+= t ˌoʊ l ˌiː m eɪ s ˈɪ s t ɪ k əl <sp> s ˌaɪ k oʊ ɡ n ˈɑː s t ɪ k ˌeɪ ɾ ɚ . <eos>
+case 		Un-frobnicated re-glorping
+= ˈʌ n f ɹ ˈɑː b n ɪ k ˌeɪ ɾ ᵻ d <sp> ɹ ˈeɪ ɡ l ˈɔːɹ p ɪ ŋ . <eos>
+case 		Glorpington-Smythewaite III
+= ɡ l ˈɔːɹ p ɪ ŋ t ə n s m ˈaɪ ð w eɪ t <sp> ð ə <sp> θ ˈɜː d . <eos>
+case 		Can you floomph the grundlewock?
+= k æ n <sp> j uː <sp> f l ˈuː m f <sp> ð ə <sp> ɡ ɹ ˈʌ n d l w ɑː k ? <eos>
+case 		He said "blimfark", then left!
+= h iː <sp> s ˈɛ d " b l ˈɪ m f ɑːɹ k " , ð ˈɛ n <sp> l ˈɛ f t ! <eos>
+case 		Tsktsking rhythmlessness
+= t s k t s k ˈɪ ŋ <sp> ɹ ˈɪ ð ə m l ə s n ə s . <eos>
+case 		Yttrbium phosphoglyceratemutase
+= ˈɪ ɾ ɚ b iə m <sp> f ˌɑː s f oʊ ɡ l ˌɪ s ɚ ɹ ə ɾ ə m j ʊ t ˈeɪ z . <eos>
+case 		It costs 5 zorkmids and 3 quatloos.
+= ɪ t <sp> k ˈɔ s t s <sp> f ˈaɪ v <sp> z ˈɔːɹ k m ɪ d z <sp> æ n d <sp> θ ɹ ˈiː <sp> k w æ t l ˈuː z . <eos>
+case 		NVMEoF and RISCVboard
+= ˌɛ n v ˌiː ˈɛ m ˈiː oʊ ˈɛ f <sp> æ n d <sp> ɹ ˈɪ s k v b ˈoːɹ d . <eos>
+case 		Hexadecimalish 0xdeadbeef
+= h ˌɛ k s ə d ˌɛ s ɪ m ˈæ l ɪ ʃ <sp> z ˈiə ɹ oʊ <sp> z d ˈɛ d b iː f . <eos>
+case 		Gwynethania, Siobhanella, Niamhette and Aoifelina
+= ɡ w ˌaɪ n ə θ ˈeɪ n iə , s oʊ b ə n ˈɛ l ə , n iə m h ˈɛ t <sp> æ n d <sp> ˌaɪ i f ə l ˈiː n ə . <eos>
+case 		Worcestershirelike sauces from Leicestershireton
+= w ˈʊ s t ɚ ʃ ɚ l ˌaɪ k <sp> s ˈɔː s ᵻ z <sp> f ɹ ʌ m <sp> l ˈɛ s s t ɚ ʃ ˌɪɹ ʔ n̩ . <eos>
+case 		Chthonicesque
+= k θ ˈɑː n ɪ s ə s k . <eos>
+case 		Zzyzx
+= z ˈɪ z s . <eos>
+case 		Bouillabaissery and hors d'oeuvrerie
+= b ˈuː l ə b eɪ s ɚ ɹ i <sp> æ n d <sp> h ˈɔːɹ z <sp> d ˈə v ɹ ɚ ɹ i . <eos>
+case 		Jalapenoed quesadillaing
+= h ˌæ l ə p ˈiː n j oʊ d <sp> k w ˌɛ s ə d ˈɪ l ɪ ŋ . <eos>
+case 		The Xhosaland's clicketyclackers
+= ð ə <sp> z ˈɑː s əl ə n d z <sp> k l ˈɪ k ə ɾ ɪ k l ˌæ k ɚ z . <eos>
+case 		Aeroponicist, hydroponicker, geoponicon.
+= ˌɛ ɹ oʊ p ˈɑː n ɪ s ɪ s t , h ˌaɪ d ɹ ə p ˈɑː n ɪ k ɚ , dʒ iə p ˈɑː n ɪ k ˌɑː n . <eos>
+case 		Mxyzptlk versus Kwyjibo
+= m z ˈɪ z p t l k <sp> v ˈɜː s ə s <sp> k w aɪ dʒ ˈiː b oʊ . <eos>
+case 		Tchotchkelike schmaltziness
+= tʃ ˈɑː tʃ k l aɪ k <sp> ʃ m ˈɑː l t s ɪ n ə s . <eos>
+case 		Phthisicky knightlinesses
+= f θ ɪ s ˈɪ k i <sp> n ˈaɪ t l ɪ n ə s ᵻ z . <eos>
+case 		Ubuntufied Debianesque Archlinuxers
+= ˌuː b ə n t ə f ˈaɪ d <sp> d ˌɛ b ə n ˈɛ s k <sp> ˈɑːɹ tʃ l ɪ n ˌʌ k s ɚ z . <eos>
+case 		antidisestablishmentarianistically
+= ˌæ n t aɪ d ˌɪ s ə s t ˌæ b l ɪ ʃ m ə n t ˌɛ ɹ iə n ˈɪ s t ɪ k l i . <eos>
+case 		Wugs and wugses
+= w ˈʌ ɡ z <sp> æ n d <sp> w ˈʌ z ᵻ z . <eos>
+case 		Quokkaesque
+= k w ˈoʊ k ə s k . <eos>
+case 		Vroomtastic Sproingo
+= v ɹ uː m t ˈæ s t ɪ k <sp> s p ɹ ˈɔɪ ŋ ɡ oʊ . <eos>
+case 		Dr. Fleezlebub Ph.D.
+= d ˈɑː k t ɚ <sp> f l ˈiː z əl b ə b <sp> p iː ˈeɪ tʃ . d ˈiː . <eos>

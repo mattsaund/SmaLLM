@@ -17,7 +17,7 @@
 //! The conformer blocks are ESPnet's, without convolutions: attention with
 //! positions relative to each other (Transformer-XL's), then a network of
 //! SiLU, each after a layer norm. The reference is what a speaker clip
-//! gives (`voice.rs`), or a voice the file keeps, such as the `default` of
+//! gives (`chattervoice.rs`), or a voice the file keeps, such as the `default` of
 //! Resemble AI's `conds.pt`: tokens of what the speaker said, their mel
 //! frames, and an x-vector of the speaker's voice.
 //!
@@ -67,10 +67,20 @@ pub const SILENCE: u32 = 4299;
 pub struct Reference {
     /// The speech tokens of what the speaker said, 25 a second.
     pub tokens: Vec<u32>,
-    /// Its mel frames, two for each token, 80 bands each.
+    /// Its mel frames, two for each token, 80 bands each. A recording that
+    /// ends inside of a token may have one more, as in Resemble AI's code.
     pub mels: Vec<f32>,
     /// The speaker's x-vector, from CAM++.
     pub xvector: Vec<f32>,
+}
+
+impl Reference {
+    /// Whether it has the frames its tokens need, and an x-vector.
+    fn is_whole(&self) -> bool {
+        self.mels.len() % MELS == 0
+            && self.mels.len() / MELS / FRAMES_PER_TOKEN == self.tokens.len()
+            && self.xvector.len() == XVECTOR
+    }
 }
 
 /// A voice that the file keeps: the rows of the talker's conditioning, and
@@ -275,10 +285,7 @@ impl Chatterbox {
                 "there are no speech tokens to make a wave of",
             ));
         }
-        let prompt = reference.tokens.len();
-        if reference.mels.len() != prompt * FRAMES_PER_TOKEN * MELS
-            || reference.xvector.len() != XVECTOR
-        {
+        if !reference.is_whole() {
             return Err(Error::invalid(
                 "the reference has no mel frames for each of its tokens, or no x-vector",
             ));
@@ -558,9 +565,7 @@ fn voices(projector: &Projector, talker_width: usize) -> Result<Vec<StoredVoice>
             xvector: part("ref_spk")?,
             tokens,
         };
-        if reference.mels.len() != reference.tokens.len() * FRAMES_PER_TOKEN * MELS
-            || reference.xvector.len() != XVECTOR
-        {
+        if !reference.is_whole() {
             return Err(Error::format(format!("voice {name} is incomplete")));
         }
         voices.push(StoredVoice {

@@ -2,7 +2,8 @@
 //! attention with grouped keys and values, an RMS norm and a gated SiLU
 //! network, as MiniCPM has them. VoxCPM2's local encoder and local DiT
 //! attend both ways within short runs of rows, and its residual LM attends
-//! to the rows before, whose keys and values it keeps.
+//! to the rows before, whose keys and values it keeps. So does the decoder of
+//! codes of MiniMax Music 3, which runs two sequences side by side.
 //!
 //! The rows are multiplied by the maps as floats, whatever the weights are
 //! stored as ([`vit::multiply`]). Attention is computed in floats too, where
@@ -70,15 +71,16 @@ pub(super) struct Stack {
 
 /// The keys and values of the rows that a stack read with
 /// [`Stack::causal`], for each block, a row after another.
-#[derive(Default)]
 pub(super) struct Cache {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
     rows: usize,
+    /// The sequences whose rows take turns in it.
+    lanes: usize,
 }
 
 impl Cache {
-    /// The rows it holds.
+    /// The rows it holds, those of all its sequences.
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -154,12 +156,21 @@ impl Stack {
         &self.shape
     }
 
-    /// A cache of no rows for [`causal`](Self::causal).
+    /// A cache of no rows for [`causal`](Self::causal), of one sequence.
     pub fn cache(&self) -> Cache {
+        self.cache_of(1)
+    }
+
+    /// A cache of no rows for `lanes` sequences of the same length, which are
+    /// read side by side: a row of each, then the next row of each. A row
+    /// attends to those of its own sequence. Together they take little longer
+    /// than one, since the weights are read from memory once.
+    pub fn cache_of(&self, lanes: usize) -> Cache {
         Cache {
             keys: vec![Vec::new(); self.blocks.len()],
             values: vec![Vec::new(); self.blocks.len()],
             rows: 0,
+            lanes: lanes.max(1),
         }
     }
 
@@ -178,12 +189,10 @@ impl Stack {
     }
 
     /// Runs the blocks over the rows of `x` in place, each row attending to
-    /// those of `cache` and to the rows of `x` up to itself, and the norm
-    /// after them. The rows' keys and values join the cache.
+    /// those of its sequence in `cache` and in `x` up to itself, and the norm
+    /// after them. The rows' keys and values join the cache, which must be
+    /// one of this stack's.
     pub fn causal(&self, projector: &Projector, x: &mut [f32], cache: &mut Cache) {
-        if cache.keys.len() != self.blocks.len() {
-            *cache = self.cache();
-        }
         self.run(projector, x, Attention::Causal(cache), None);
     }
 
@@ -230,10 +239,10 @@ impl Stack {
                     &mut attended,
                 ),
                 Attention::Causal(cache) => {
-                    let first = cache.rows;
+                    let (first, lanes) = (cache.rows, cache.lanes);
                     cache.keys[index].extend_from_slice(&k);
                     cache.values[index].extend_from_slice(&v);
-                    let span = Span::Causal { first };
+                    let span = Span::Causal { first, lanes };
                     attend(
                         projector,
                         &shape,
@@ -283,8 +292,8 @@ enum Span<'a> {
     /// Those of its window.
     Windows(&'a [Range<usize>]),
     /// Those of the cache before the rows, `first` of them, and those of
-    /// the rows up to its own.
-    Causal { first: usize },
+    /// the rows up to its own, every `lanes`th of them back from it.
+    Causal { first: usize, lanes: usize },
 }
 
 /// Attention of the queries `q` to `keys` and `values`, one head at a time:
@@ -306,11 +315,16 @@ fn attend(
     let group = heads / shape.kv_heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
     let n = q.len() / inner;
-    // The queries of a unit, and the keys they meet.
+    // The queries of a unit, and the keys they meet: every `lanes`th of a
+    // range.
+    let lanes = match span {
+        Span::Windows(_) => 1,
+        Span::Causal { lanes, .. } => *lanes,
+    };
     let units: Vec<(Range<usize>, Range<usize>)> = match span {
         Span::Windows(windows) => windows.iter().map(|w| (w.clone(), w.clone())).collect(),
-        Span::Causal { first } => (0..n)
-            .map(|row| (row..row + 1, 0..first + row + 1))
+        Span::Causal { first, .. } => (0..n)
+            .map(|row| (row..row + 1, (first + row) % lanes..first + row + 1))
             .collect(),
     };
     let shared = SharedOut(out.as_mut_ptr());
@@ -322,7 +336,7 @@ fn attend(
             for query in queries.clone() {
                 let q = &q[query * inner + head * head_dim..][..head_dim];
                 scores.clear();
-                scores.extend(seen.clone().map(|key| {
+                scores.extend(seen.clone().step_by(lanes).map(|key| {
                     let k = &keys[key * kv_inner + kv_head * head_dim..][..head_dim];
                     q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale
                 }));
@@ -336,7 +350,7 @@ fn attend(
                 // SAFETY: each unit writes its own head of its own rows.
                 let out = unsafe { shared.slice(query * inner + head * head_dim, head_dim) };
                 out.fill(0.0);
-                for (key, weight) in seen.clone().zip(&scores) {
+                for (key, weight) in seen.clone().step_by(lanes).zip(&scores) {
                     let v = &values[key * kv_inner + kv_head * head_dim..][..head_dim];
                     let weight = weight * inverse;
                     out.iter_mut()
@@ -401,5 +415,104 @@ fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Line
     match x.len() / cols <= FEW_ROWS {
         true => projector.multiply(x, cols, targets),
         false => vit::multiply(projector, x, cols, targets),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Gguf;
+    use crate::gguf::testing::Builder;
+    use crate::testing::Rng;
+
+    /// The widths of a small stack: two heads of queries for one of keys.
+    const SHAPE: Shape = Shape {
+        width: 12,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 3,
+        eps: 1e-6,
+    };
+
+    /// Two blocks of random weights.
+    fn tiny() -> (Projector, Stack) {
+        let mut rng = Rng(31);
+        let mut file = Builder::new();
+        file.string("general.architecture", "clip");
+        file.bool("clip.has_gen_audio_encoder", true);
+        file.string("clip.gen.audio.projector_type", "voxcpm2_gen");
+        let mut floats = |name: &str, dims: &[usize]| {
+            let values = rng.floats(dims.iter().product(), -0.6, 0.6);
+            let dims: Vec<u64> = dims.iter().map(|&dim| dim as u64).collect();
+            file.tensor_f32(&format!("s.{name}.weight"), &dims, &values);
+        };
+        let (width, (inner, kv_inner)) = (SHAPE.width, SHAPE.inner());
+        for block in 0..2 {
+            let part = |part: &str| format!("blk.{block}.{part}");
+            floats(&part("ln1"), &[width]);
+            floats(&part("attn_q"), &[width, inner]);
+            floats(&part("attn_k"), &[width, kv_inner]);
+            floats(&part("attn_v"), &[width, kv_inner]);
+            floats(&part("attn_out"), &[inner, width]);
+            floats(&part("ln2"), &[width]);
+            floats(&part("ffn_gate"), &[width, 20]);
+            floats(&part("ffn_up"), &[width, 20]);
+            floats(&part("ffn_down"), &[20, width]);
+        }
+        floats("norm", &[width]);
+        let file = Gguf::from_bytes(file.build()).unwrap();
+        let projector = Projector::from_gguf(file, 3).unwrap();
+        let stack = Stack::bind(&projector, "s", Naming::Mtmd, "s.norm", SHAPE).unwrap();
+        (projector, stack)
+    }
+
+    #[test]
+    fn sequences_side_by_side_are_each_as_if_alone() {
+        let (projector, stack) = tiny();
+        let width = SHAPE.width;
+        for lanes in [1, 2, 3] {
+            // Five rows of each, in calls of two, one and two.
+            let rows = Rng(5).floats(5 * lanes * width, -1.0, 1.0);
+            let mut together = rows.clone();
+            let mut cache = stack.cache_of(lanes);
+            let (first, rest) = together.split_at_mut(2 * lanes * width);
+            let (second, third) = rest.split_at_mut(lanes * width);
+            for part in [first, second, third] {
+                stack.causal(&projector, part, &mut cache);
+            }
+            assert_eq!(cache.rows(), 5 * lanes);
+            for lane in 0..lanes {
+                let own = |rows: &[f32]| -> Vec<f32> {
+                    let rows = rows.chunks(width).skip(lane).step_by(lanes);
+                    rows.flatten().copied().collect()
+                };
+                let mut alone = own(&rows);
+                let mut cache = stack.cache();
+                for row in alone.chunks_mut(width) {
+                    stack.causal(&projector, row, &mut cache);
+                }
+                assert_eq!(own(&together), alone, "sequence {lane} of {lanes}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_row_of_a_sequence_sees_what_a_window_shows_it() {
+        // A window attends both ways, so its last row alone meets the same
+        // keys as it does in a sequence.
+        let (projector, stack) = tiny();
+        let width = SHAPE.width;
+        let rows = Rng(6).floats(4 * width, -1.0, 1.0);
+        // With one block the keys do not depend on what the others saw.
+        let stack = Stack {
+            blocks: stack.blocks.into_iter().take(1).collect(),
+            ..stack
+        };
+        let (mut window, mut sequence) = (rows.clone(), rows);
+        let whole = 0..4;
+        stack.windows(&projector, &mut window, std::slice::from_ref(&whole), None);
+        stack.causal(&projector, &mut sequence, &mut stack.cache());
+        assert_eq!(window[3 * width..], sequence[3 * width..]);
+        assert_ne!(window[..width], sequence[..width]);
     }
 }

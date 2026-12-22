@@ -22,9 +22,11 @@ use std::arch::asm;
 
 use super::scalar;
 use super::{
-    ActRef, DotFloat4, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4,
+    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4,
+    Vectors,
 };
 use crate::tensor::TensorType;
+use crate::tensor::f16::bf16_to_f32;
 use crate::tensor::low;
 use crate::tensor::quant::{self, Tile};
 
@@ -80,16 +82,19 @@ const fn kernels(
         softmax,
         gemm,
         quantize,
-        row_f32,
-        row_f16,
-        row_bf16,
+        mul_f32: mul_floats::<F32>,
+        mul_f16: mul_floats::<F16>,
+        mul_bf16: mul_floats::<BF16>,
+        lone_rows: 2,
+        widen_f16: widen::<F16>,
+        widen_bf16: widen::<BF16>,
         row_quant,
         row_quant4,
-        row_float4,
         tile_rows: 4,
         // `sdot` multiplies signed bytes, so zero points come off the
         // weights at fill time instead of costing an offset pass.
         signed_tiles: true,
+        tile_run: 4,
         tile_dot,
         tile_dot4,
         tile_fill,
@@ -995,159 +1000,153 @@ unsafe fn quantize(
 // Float weight rows
 // ---------------------------------------------------------------------------
 
-/// Row of f32 bytes times float activations.
-unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
-    // SAFETY: `dot` reads both sides unaligned.
-    unsafe { dot(row as *const f32, x, n) }
-}
+/// How the floats of a row are stored, for the kernels below.
+const F32: u8 = 0;
+const F16: u8 = 1;
+const BF16: u8 = 2;
 
-/// Row of half floats times float activations.
-unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
-    // SAFETY: the caller guarantees `row` holds `n` halves and `x` is valid
-    // for `n` reads.
+/// Elements `i..i + 4` of a row of floats, as 32-bit ones.
+#[inline(always)]
+unsafe fn four<const KIND: u8>(row: *const u8, i: usize) -> float32x4_t {
+    // SAFETY: the caller guarantees that the row holds the four.
     unsafe {
-        let mut acc0 = vdupq_n_f32(0.0);
-        let mut acc1 = vdupq_n_f32(0.0);
-        let mut i = 0;
-        while i + 8 <= n {
-            acc0 = vfmaq_f32(acc0, halves(row.add(i * 2)), vld1q_f32(x.add(i)));
-            acc1 = vfmaq_f32(acc1, halves(row.add(i * 2 + 8)), vld1q_f32(x.add(i + 4)));
-            i += 8;
+        match KIND {
+            F32 => vld1q_f32(row.add(i * 4) as *const f32),
+            F16 => halves(row.add(i * 2)),
+            // A brain float is the top 16 bits of an f32.
+            _ => {
+                let shorts = vld1_u16(row.add(i * 2) as *const u16);
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(shorts)))
+            }
         }
-        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
-        while i < n {
-            sum += half(row.add(i * 2)) * *x.add(i);
-            i += 1;
-        }
-        sum
     }
 }
 
-/// Row of brain floats times float activations.
-unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
-    // SAFETY: as in `row_f16`.
+/// Element `i` of a row of floats.
+#[inline(always)]
+unsafe fn one<const KIND: u8>(row: *const u8, i: usize) -> f32 {
+    // SAFETY: the caller guarantees that the row holds it.
     unsafe {
-        let mut acc = vdupq_n_f32(0.0);
+        match KIND {
+            F32 => (row.add(i * 4) as *const f32).read_unaligned(),
+            F16 => half(row.add(i * 2)),
+            _ => {
+                let short = (row.add(i * 2) as *const u16).read_unaligned();
+                bf16_to_f32(u16::from_le(short))
+            }
+        }
+    }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+///
+/// Each output has one sum of four lanes, so what it is does not depend on
+/// the others. A sum alone would wait for the one before it: a multiply-add
+/// takes four cycles on a Cortex-A76, and two can start in each. So several
+/// outputs are made side by side, the vectors in groups of up to four. The
+/// group stays in the nearest cache while every row meets it.
+unsafe fn mul_floats<const KIND: u8>(
+    a: FloatRows,
+    x: Vectors,
+    n: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    let mut v = 0;
+    while v < x.count {
+        let group = (x.count - v).min(4);
+        // SAFETY: the vectors and the outputs from `v` on are the caller's.
+        unsafe {
+            let x = (x.data.add(v * x.stride), x.stride);
+            let out = (out.add(v * out_stride), out_stride);
+            match group {
+                4 => mul_group::<KIND, 4, 4>(a, x, n, out),
+                3 => mul_group::<KIND, 4, 3>(a, x, n, out),
+                2 => mul_group::<KIND, 4, 2>(a, x, n, out),
+                _ => mul_group::<KIND, 2, 1>(a, x, n, out),
+            }
+        }
+        v += group;
+    }
+}
+
+/// Every row with a group of `V` vectors, `R` rows at a time. `x` and `out`
+/// come with their strides.
+#[inline(always)]
+unsafe fn mul_group<const KIND: u8, const R: usize, const V: usize>(
+    a: FloatRows,
+    x: (*const f32, usize),
+    n: usize,
+    (out, out_stride): (*mut f32, usize),
+) {
+    let mut r = 0;
+    // SAFETY: rows below `a.count` and their outputs are the caller's.
+    unsafe {
+        while r + R <= a.count {
+            let rows = (a.data.add(r * a.stride), a.stride);
+            mul_block::<KIND, R, V>(rows, x, n, (out.add(r), out_stride));
+            r += R;
+        }
+        while r < a.count {
+            let rows = (a.data.add(r * a.stride), a.stride);
+            mul_block::<KIND, 1, V>(rows, x, n, (out.add(r), out_stride));
+            r += 1;
+        }
+    }
+}
+
+/// `R` rows with `V` vectors: a sum of four lanes for each pair.
+#[inline(always)]
+unsafe fn mul_block<const KIND: u8, const R: usize, const V: usize>(
+    (a, a_stride): (*const u8, usize),
+    (x, x_stride): (*const f32, usize),
+    n: usize,
+    (out, out_stride): (*mut f32, usize),
+) {
+    // SAFETY: the caller guarantees `R` rows and `V` vectors of `n` elements
+    // and an output for each pair.
+    unsafe {
+        let mut sums = [[vdupq_n_f32(0.0); R]; V];
         let mut i = 0;
         while i + 4 <= n {
-            // A brain float is the top 16 bits of an f32.
-            let halves = vld1_u16(row.add(i * 2) as *const u16);
-            let w = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(halves)));
-            acc = vfmaq_f32(acc, w, vld1q_f32(x.add(i)));
-            i += 4;
-        }
-        let mut sum = vaddvq_f32(acc);
-        while i < n {
-            let half = u16::from_le((row.add(i * 2) as *const u16).read_unaligned());
-            sum += f32::from_bits((half as u32) << 16) * *x.add(i);
-            i += 1;
-        }
-        sum
-    }
-}
-
-/// The four-vector kernels of the float rows. See [`DotFloat4`].
-fn row_float4(ty: TensorType) -> Option<DotFloat4> {
-    match ty {
-        TensorType::F32 => Some(row_f32_4),
-        TensorType::F16 => Some(row_f16_4),
-        TensorType::BF16 => Some(row_bf16_4),
-        _ => None,
-    }
-}
-
-/// Four vectors against a row of f32 bytes: the four sums of [`dot`] for
-/// each, in its order. Thirty-two registers hold all sixteen.
-unsafe fn row_f32_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
-    let a = row as *const f32;
-    // SAFETY: the caller guarantees `row` holds `n` floats and every vector
-    // is valid for `n` reads.
-    unsafe {
-        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
-        let mut i = 0;
-        while i + 16 <= n {
-            let w = [
-                vld1q_f32(a.add(i)),
-                vld1q_f32(a.add(i + 4)),
-                vld1q_f32(a.add(i + 8)),
-                vld1q_f32(a.add(i + 12)),
-            ];
-            for (acc, &x) in acc.iter_mut().zip(x) {
-                for (k, (acc, w)) in acc.iter_mut().zip(w).enumerate() {
-                    *acc = vfmaq_f32(*acc, w, vld1q_f32(x.add(i + 4 * k)));
+            let mut rows = [vdupq_n_f32(0.0); R];
+            for (r, row) in rows.iter_mut().enumerate() {
+                *row = four::<KIND>(a.add(r * a_stride), i);
+            }
+            for (v, sums) in sums.iter_mut().enumerate() {
+                let value = vld1q_f32(x.add(v * x_stride + i));
+                for (sum, row) in sums.iter_mut().zip(rows) {
+                    *sum = vfmaq_f32(*sum, row, value);
                 }
             }
-            i += 16;
-        }
-        while i + 4 <= n {
-            let w = vld1q_f32(a.add(i));
-            for (acc, &x) in acc.iter_mut().zip(x) {
-                acc[0] = vfmaq_f32(acc[0], w, vld1q_f32(x.add(i)));
-            }
             i += 4;
         }
-        let mut sums = [0.0; 4];
-        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
-            let [a0, a1, a2, a3] = acc;
-            *sum = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
-            for t in i..n {
-                *sum += a.add(t).read_unaligned() * x.add(t).read_unaligned();
+        for (v, sums) in sums.iter().enumerate() {
+            for (r, &sum) in sums.iter().enumerate() {
+                let mut sum = vaddvq_f32(sum);
+                for t in i..n {
+                    sum += one::<KIND>(a.add(r * a_stride), t) * *x.add(v * x_stride + t);
+                }
+                *out.add(v * out_stride + r) += sum;
             }
         }
-        sums
     }
 }
 
-/// Four vectors against a row of half floats, each widened once: the two
-/// sums of [`row_f16`] for each vector, in its order.
-unsafe fn row_f16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
-    // SAFETY: as in `row_f32_4`, for a row of `n` halves.
+/// See [`Widen`](super::Widen).
+unsafe fn widen<const KIND: u8>(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees `n` elements in the row and room for as
+    // many at `out`.
     unsafe {
-        let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
-        let mut i = 0;
-        while i + 8 <= n {
-            let (w0, w1) = (halves(row.add(i * 2)), halves(row.add(i * 2 + 8)));
-            for (acc, &x) in acc.iter_mut().zip(x) {
-                acc[0] = vfmaq_f32(acc[0], w0, vld1q_f32(x.add(i)));
-                acc[1] = vfmaq_f32(acc[1], w1, vld1q_f32(x.add(i + 4)));
-            }
-            i += 8;
-        }
-        let mut sums = [0.0; 4];
-        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
-            *sum = vaddvq_f32(vaddq_f32(acc[0], acc[1]));
-            for t in i..n {
-                *sum += half(row.add(t * 2)) * *x.add(t);
-            }
-        }
-        sums
-    }
-}
-
-/// Four vectors against a row of brain floats, each widened once, in the
-/// order of [`row_bf16`].
-unsafe fn row_bf16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
-    // SAFETY: as in `row_f16_4`.
-    unsafe {
-        let mut acc = [vdupq_n_f32(0.0); 4];
         let mut i = 0;
         while i + 4 <= n {
-            let halves = vld1_u16(row.add(i * 2) as *const u16);
-            let w = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(halves)));
-            for (acc, &x) in acc.iter_mut().zip(x) {
-                *acc = vfmaq_f32(*acc, w, vld1q_f32(x.add(i)));
-            }
+            vst1q_f32(out.add(i), four::<KIND>(row, i));
             i += 4;
         }
-        let mut sums = [0.0; 4];
-        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
-            *sum = vaddvq_f32(acc);
-            for t in i..n {
-                let half = u16::from_le((row.add(t * 2) as *const u16).read_unaligned());
-                *sum += f32::from_bits((half as u32) << 16) * *x.add(t);
-            }
+        while i < n {
+            *out.add(i) = one::<KIND>(row, i);
+            i += 1;
         }
-        sums
     }
 }
 

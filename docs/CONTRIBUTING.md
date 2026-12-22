@@ -29,10 +29,11 @@ cargo fmt --all -- --check
 ```
 
 CI runs all of these on Linux, macOS and Windows, on x86-64 and ARM. It also
-runs the tests and `install.sh` on FreeBSD, OpenBSD, NetBSD, DragonFly BSD and
-illumos, each in a virtual machine, runs the tests for 32-bit ARM and RISC-V
-under emulation, and checks that the oldest supported Rust still builds
-everything without warnings.
+runs the tests and `install.sh` on the BSDs, illumos, Solaris and Haiku, each
+in a virtual machine, and `install.sh` on nine Linux distributions. The processors
+that GitHub has no machine for are emulated, RISC-V's vectors at four sizes.
+The oldest supported Rust has to build everything without warnings.
+[PLATFORMS.md](PLATFORMS.md) lists all of it.
 
 ### Tests that need model files
 
@@ -97,6 +98,7 @@ SmaLLM/
 │   │   ├── scalar.rs        portable kernels, the reference for the rest
 │   │   ├── x86.rs           AVX2 kernels
 │   │   ├── arm.rs           NEON kernels
+│   │   ├── riscv.rs         vectors of version 1.0, in inline assembly, for any size of register
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
 │   ├── image/               PNG and JPEG files to pixels, as stb_image makes them
@@ -110,6 +112,7 @@ SmaLLM/
 │   │   ├── istft.rs         frames of a spectrum back into a wave, as vocoders end
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
+│   │   ├── loudness.rs      how loud speech is (BS.1770), and where it starts and ends
 │   │   ├── mel.rs           the log-mel spectrograms of Whisper's encoders
 │   │   └── fbank.rs         Kaldi's filter banks, which speaker encoders read
 │   ├── tokenizer/           text to tokens and back
@@ -164,6 +167,7 @@ SmaLLM/
 │   │   ├── decide/tests.rs  its tests
 │   │   ├── encoder.rs       encoder models (BERT), and T5's encoder
 │   │   ├── encoder/pass.rs  the pass through an encoder's blocks
+│   │   ├── encoder/stack.rs blocks of one that another file keeps, for tiny-voca
 │   │   ├── encoder/tests.rs its tests
 │   │   ├── distance.rs      attention scores that change with the distance
 │   │   ├── t5.rs            T5: its encoder, and what the decoder attends to it with
@@ -283,10 +287,17 @@ SmaLLM/
 │   │       │                and its encoder of voices
 │   │       ├── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
 │   │       │                depformer that speaks
-│   │       ├── dac.rs       codes to a wave: Qwen3-TTS's and Fish S2's decoder
+│   │       ├── oobleck.rs   latents to a wave in pieces: the decoder of YuE2 and MiniMax Music 3
+│   │       ├── yue2.rs      YuE2: from noise to latents, with a transformer that reads the
+│   │       │                language model's cache
+│   │       ├── music3.rs    MiniMax Music 3: the codes of a frame, and its flow of windows
+│   │       ├── dac.rs       codes to a wave: Qwen3-TTS's decoder, and Fish S2's and Drama 3's
+│   │       ├── windowed.rs  the transformer inside it, whose rows look back over a window
+│   │       ├── dacencoder.rs  its encoder of sound to codes, to clone a voice with
 │   │       ├── qwen3tts.rs  Qwen3-TTS: its code predictor and decoder
 │   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
 │   │       ├── fish.rs      Fish Audio S2 Pro: its fast AR and the Fish DAC
+│   │       ├── drama3.rs    Fish Audio Drama 3: its codebook tower, which runs on every row
 │   │       ├── zonos3.rs    ZONOS3's heads of codes, its voices, and its codec
 │   │       ├── zac.rs       ZONOS3's codec decoder: codes to spectra, a piece at a time
 │   │       ├── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
@@ -295,7 +306,13 @@ SmaLLM/
 │   │       ├── audiovae.rs  VoxCPM2's AudioVAE: latents to 48 kHz sound, and 16 kHz sound
 │   │       │                to latents
 │   │       ├── kokoro.rs    Kokoro's StyleTTS 2: durations, pitch and energy, and its iSTFTNet
+│   │       ├── tinyvoca.rs  tiny-voca: durations and pitch, and pulses and noise in filters
+│   │       ├── lettersound.rs  its network that says words no dictionary has
 │   │       ├── chatterbox.rs  Chatterbox's S3Gen: speech tokens to mel frames, and a wave
+│   │       ├── chattervoice.rs  the voice of a recording, for Chatterbox
+│   │       ├── voiceencoder.rs  its LSTM that tells the talker who is speaking
+│   │       ├── s3tokenizer.rs  its tokenizer of speech
+│   │       ├── campplus.rs  its encoder of speakers for the flow, CAM++
 │   │       ├── cfm.rs       its flow: noise to mel frames, by flow matching
 │   │       └── hift.rs      its vocoder, HiFT: mel frames to a wave with a source of sines
 │   ├── gpu/                 GPUs, whatever a model asks of them
@@ -342,8 +359,12 @@ SmaLLM/
 │   │   ├── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
 │   │   ├── zonos3.rs        ZONOS3's loop: a voice, the text, and frames of ten codes
 │   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
+│   │   ├── drama3.rs        Drama 3's: long texts in parts, speakers, main codes, frames
+│   │   ├── yue2.rs          YuE2's: a score, the codes of a song, and its sound in one go
+│   │   ├── music3.rs        MiniMax Music 3's: a song's frames, and its sound window by window
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens
 │   │   ├── kokoro.rs        Kokoro's: phonemes from its template, spoken a piece at a time
+│   │   ├── tinyvoca.rs      tiny-voca's: the same, a sentence at a time
 │   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a recording
 │   ├── testing.rs           synthetic models for unit tests
 │   └── testing/mixture.rs   those with experts that other models do not have
@@ -430,6 +451,8 @@ SmaLLM/
 │   ├── gen_unicode_maps.py  writes the WordPiece lowercase and accent tables
 │   ├── gen_iq_tables.py     writes the IQ grids from ggml's source
 │   ├── check_kernels.py     checks that a build's kernels call no other functions
+│   ├── cross_bsd.sh         builds for FreeBSD, OpenBSD and NetBSD on Linux, against their own libraries
+│   ├── test_system.sh       what CI runs in a virtual machine: the installer, the program, every test
 │   ├── man.py               writes the manual page from the program's help
 │   ├── shaders.py           compiles the Vulkan shaders
 │   └── reference/           makes the golden files from llama.cpp
@@ -455,6 +478,7 @@ SmaLLM/
 │   ├── DEVELOPMENT.md       running and measuring on single-board computers
 │   ├── FEATURES.md          every model SmaLLM runs, and how each feature is used
 │   ├── PARITY.md            where SmaLLM stands against llama.cpp and Ollama
+│   ├── PLATFORMS.md         the systems and processors it runs on, and how each is tested
 │   ├── TODO.md              what is done and what is left
 │   └── smallm.1             the manual page, from tools/man.py
 ├── install.sh, install.ps1  the one-line installers
@@ -524,13 +548,15 @@ engine and explains the design choices.
 
 ## Releases
 
-1. Set `version` in `Cargo.toml` (and its `smallm-text` line),
-   `capi/Cargo.toml` and `text/Cargo.toml`, and give the version
-   a section in `CHANGELOG.md`.
+1. Set `version` in the five `Cargo.toml` files (and in the `smallm-text` line
+   of the first), run `cargo build` for `Cargo.lock` and `python3 tools/man.py`
+   for the manual page, and give the version a section in `CHANGELOG.md`.
 2. Push to `main`, and wait for `ci` and `release` to pass. Every push runs
    the release build without publishing it.
 3. Tag it: `git tag v0.1.0 && git push origin v0.1.0`.
 
 The release workflow builds the program and the C library for every
 platform, writes `SHA256SUMS`, and publishes them with the changelog section
-as the notes. The installers download from the newest release.
+as the notes. The packages for the BSDs and illumos are first installed with
+`install.sh`, each on its own system. The installers download from the newest
+release.

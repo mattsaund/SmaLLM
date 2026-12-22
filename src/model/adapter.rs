@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
-use crate::kernels::{Kernels, RowDot};
+use crate::kernels::Kernels;
 use crate::tensor::quant::dequantize_row;
 use crate::tensor::{Family, TensorType};
 
@@ -102,20 +102,30 @@ impl Narrow {
         Ok(narrow)
     }
 
-    /// The product of row `row` with `x`, which has `cols` elements.
-    fn dot(&self, file: &Gguf, kernels: &Kernels, row: usize, x: &[f32]) -> f32 {
-        assert!(row < self.rows && x.len() == self.cols);
-        let data = match self.floats.is_empty() {
-            true => file.mapping().as_slice()[self.offset..].as_ptr(),
-            false => self.floats.as_ptr().cast(),
+    /// Adds the products of `x`, which has `cols` elements, with the rows
+    /// from `first_row` on to `out`, one for each.
+    fn multiply(
+        &self,
+        file: &Gguf,
+        kernels: &Kernels,
+        first_row: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) {
+        assert!(first_row + out.len() <= self.rows && x.len() == self.cols);
+        let start = first_row * self.row_bytes;
+        let bytes = match self.floats.is_empty() {
+            true => &file.mapping().as_slice()[self.offset + start..],
+            false => floats_as_bytes(&self.floats[first_row * self.cols..]),
         };
-        let RowDot::Float(dot) = kernels.row_dot(self.ty) else {
-            unreachable!("quantized adapters are expanded");
-        };
-        // SAFETY: the row is below `rows`, which the tensor holds, and `x`
-        // is as long as a row.
-        unsafe { dot(data.add(row * self.row_bytes), x.as_ptr(), self.cols) }
+        kernels.mul_floats(self.ty, bytes, x, out);
     }
+}
+
+/// The bytes of `values`, as a row of floats is stored.
+fn floats_as_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: every byte of a float is a byte, and the length is theirs.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
 impl Narrow {
@@ -142,12 +152,10 @@ impl Delta {
     pub fn add(&self, kernels: &Kernels, x: &[f32], first_row: usize, out: &mut [f32]) {
         let mut between = [0.0f32; MAX_RANK];
         let between = &mut between[..self.rank()];
-        for (row, value) in between.iter_mut().enumerate() {
-            *value = self.a.dot(&self.file, kernels, row, x);
-        }
-        for (row, value) in (first_row..).zip(out) {
-            *value += self.scale * self.b.dot(&self.file, kernels, row, between);
-        }
+        self.a.multiply(&self.file, kernels, 0, x, between);
+        between.iter_mut().for_each(|value| *value *= self.scale);
+        let (file, b) = (&self.file, &self.b);
+        b.multiply(file, kernels, first_row, between, out);
     }
 }
 
@@ -168,9 +176,8 @@ impl Adapters {
             let mut between = [0.0f32; MAX_RANK];
             let between = &mut between[..delta.a.cols];
             delta.a.row(&delta.file, token, between);
-            for (row, value) in out.iter_mut().enumerate() {
-                *value += delta.scale * delta.b.dot(&delta.file, kernels, row, between);
-            }
+            between.iter_mut().for_each(|value| *value *= delta.scale);
+            delta.b.multiply(&delta.file, kernels, 0, between, out);
         }
     }
 

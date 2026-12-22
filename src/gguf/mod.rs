@@ -355,6 +355,22 @@ impl TensorInfo {
         self.dims.iter().skip(1).product()
     }
 
+    /// The dimensions as `N` of them, innermost first, with a 1 for each that
+    /// is missing: llama.cpp's writer, and so its `llama-quantize`, leaves
+    /// out the last ones of a tensor where they are 1. `None` for a tensor of
+    /// more dimensions.
+    pub fn shape<const N: usize>(&self) -> Option<[usize; N]> {
+        let mut shape = [1; N];
+        for (index, &dim) in self.dims.iter().enumerate() {
+            match shape.get_mut(index) {
+                Some(place) => *place = dim,
+                None if dim == 1 => {}
+                None => return None,
+            }
+        }
+        Some(shape)
+    }
+
     /// The name of the element type, known or not.
     pub fn type_name(&self) -> &'static str {
         type_name(self.type_id)

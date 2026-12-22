@@ -3,6 +3,7 @@
 //! A session has its own context. What runs the model, the threads and the
 //! buffers, can be shared: see [`Session::sibling`] and `shared.rs`.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -315,6 +316,86 @@ impl Session {
     /// do not wait for its next token. They would notice by themselves.
     pub fn rest(&self) {
         self.shared.rest(self.number);
+    }
+
+    /// A session of `blocks`, a model without a vocabulary
+    /// ([`Model::of_blocks`]), that goes on from all that this one holds: its
+    /// rows attend to the keys and values of this session's tokens as if the
+    /// two models were one. The cache is shared until one of them writes to
+    /// it, so that this takes no memory of its own. It computes on the CPU,
+    /// with this session's settings, and has room for as many places as the
+    /// blocks were trained with.
+    ///
+    /// An error where the blocks of the two models do not keep the same, or
+    /// where this one's cache is on a GPU.
+    pub(crate) fn beside(&self, blocks: &Arc<Model>) -> Result<Session> {
+        let config = SessionConfig {
+            n_ctx: self.n_ctx.max(blocks.config().n_ctx_train),
+            device: DeviceChoice::Cpu,
+            gpu_layers: None,
+            ..self.config.clone()
+        };
+        let len = self.tokens().len();
+        let mut session = Session::unchecked(Arc::clone(blocks), config)?;
+        let kv = self.context().start(self.model.config(), len);
+        let kv = kv
+            .filter(|kv| kv.is_here() && kv.fits(&session.context().kv))
+            .ok_or_else(|| {
+                Error::invalid("those blocks cannot read what this session's model keeps")
+            })?;
+        let tokens = self.tokens().to_vec();
+        let media = self.context().media.clone();
+        session.context_mut().go_on(&tokens, kv, &media);
+        Ok(session)
+    }
+
+    /// Whether all of its context is in this machine's own memory.
+    pub(crate) fn is_on_cpu(&self) -> bool {
+        self.context().kv.is_here()
+    }
+
+    /// An empty session of this one's model that computes on the CPU, which
+    /// is a sibling where this one does.
+    pub(crate) fn on_cpu(&self) -> Result<Session> {
+        if self.is_on_cpu() {
+            return Ok(self.sibling());
+        }
+        let config = SessionConfig {
+            n_ctx: self.n_ctx,
+            device: DeviceChoice::Cpu,
+            gpu_layers: None,
+            ..self.config.clone()
+        };
+        Session::new(Arc::clone(&self.model), config)
+    }
+
+    /// Evaluates `rows` after what the session holds, each of which attends
+    /// to all of them and to all before them, and calls `each` with the final
+    /// hidden state of every one. The session then holds what it held before,
+    /// as a flow that evaluates its rows again and again has it.
+    pub(crate) fn eval_together(
+        &mut self,
+        rows: &[f32],
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        let count = Input::Embeddings(rows).positions(self.model.config().n_embd)?;
+        self.check_room(count)?;
+        let held = self.tokens().len();
+        let fits = self.shared.alone(self.number, |worker| worker.fit(count));
+        if !fits {
+            return Err(Error::unsupported(
+                "more rows than a batch that attend both ways, on a GPU",
+            ));
+        }
+        let place = Place {
+            axes: &[],
+            together: true,
+            experts: false,
+        };
+        let tokens = vec![NO_TOKEN; count];
+        self.run_placed(&tokens, rows, Goal::Hidden(&mut each), false, place);
+        self.truncate(held);
+        Ok(())
     }
 
     fn context(&self) -> &Context {
@@ -911,12 +992,82 @@ impl Session {
         self.run_input(input, Goal::Hidden(&mut each))
     }
 
+    /// Evaluates the same `input` in this session and in `other`, and calls
+    /// `each` with the session, 0 or 1, the index of the position and its
+    /// final hidden state, as [`eval_hidden`](Self::eval_hidden) does.
+    ///
+    /// This is for guidance, which follows the same tokens after two prompts.
+    /// Two [`sibling`](Self::sibling)s run as one batch. That takes hardly
+    /// longer than one of them, since the weights are read from memory once.
+    pub fn eval_hidden_pair(
+        &mut self,
+        other: &mut Session,
+        input: Input<'_>,
+        mut each: impl FnMut(usize, usize, &[f32]),
+    ) -> Result<()> {
+        let siblings = Arc::ptr_eq(&self.shared, &other.shared)
+            && self.shared.worker().batches_parts()
+            && self.drafter.is_none()
+            && other.drafter.is_none();
+        if !siblings || self.batch < 2 {
+            self.eval_hidden(input, |index, state| each(0, index, state))?;
+            return other.eval_hidden(input, |index, state| each(1, index, state));
+        }
+        let (tokens, rows) = self.admit(input)?;
+        other.admit(input)?;
+        // Each session's rows are half of a batch.
+        let size = self.batch / 2;
+        let width = rows.len() / tokens.len().max(1);
+        for (at, batch) in tokens.chunks(size).enumerate() {
+            let (first, count) = (at * size, batch.len());
+            let rows = &rows[first * width..(first + count) * width];
+            let contexts = (
+                self.context.as_mut().expect(HERE),
+                other.context.as_mut().expect(HERE),
+            );
+            self.shared.alone(self.number, |worker| {
+                let part = |context| placed(context, batch, rows, None, (false, false));
+                let mut parts = [part(contexts.0), part(contexts.1)];
+                let mut each = |row: usize, state: &[f32]| {
+                    each(row / count, first + row % count, state);
+                };
+                worker.forward(&mut parts, Want::Hidden(&mut each));
+            });
+            self.context_mut().release();
+            other.context_mut().release();
+        }
+        Ok(())
+    }
+
     /// The logits of a final hidden state, or of several, row after row.
     pub fn logits_of(&self, hidden: &[f32]) -> Result<Vec<f32>> {
         let config = self.model.config();
         let rows = Input::Embeddings(hidden).positions(config.n_embd)?;
         let mut logits = vec![0.0; rows * config.n_vocab];
         self.shared.worker().logits(hidden, &mut logits);
+        Ok(logits)
+    }
+
+    /// The logits of the tokens of `ranges` alone, one range after another,
+    /// of a final hidden state, or of several, row after row. For a model
+    /// that may only write some of its tokens next, as those of speech write
+    /// codes: a vocabulary of 250,000 tokens is up to half of what such a
+    /// step reads from memory.
+    pub fn logits_among(&self, hidden: &[f32], ranges: &[Range<u32>]) -> Result<Vec<f32>> {
+        let config = self.model.config();
+        let rows = Input::Embeddings(hidden).positions(config.n_embd)?;
+        let ranges: Vec<Range<usize>> = ranges
+            .iter()
+            .map(|range| range.start as usize..range.end as usize)
+            .collect();
+        let fits = |range: &Range<usize>| range.start <= range.end && range.end <= config.n_vocab;
+        if !ranges.iter().all(fits) {
+            return Err(Error::invalid("those tokens are not in the vocabulary"));
+        }
+        let each: usize = ranges.iter().map(Range::len).sum();
+        let mut logits = vec![0.0; rows * each];
+        let mut worker = self.shared.worker();
+        worker.logits_among(hidden, &ranges, &mut logits);
         Ok(logits)
     }
 
@@ -1028,10 +1179,20 @@ impl Session {
 
     /// Checks `input` and evaluates it.
     fn run_input(&mut self, input: Input<'_>, goal: Goal<'_>) -> Result<()> {
+        match self.admit(input)? {
+            (tokens, []) => self.run(&tokens, goal),
+            (tokens, rows) => self.run_batches(&tokens, rows, goal, true),
+        }
+        Ok(())
+    }
+
+    /// Checks `input` and makes room for it: its tokens, or the rows that
+    /// take the place of their embeddings with a [`NO_TOKEN`] for each.
+    fn admit<'i>(&mut self, input: Input<'i>) -> Result<(Cow<'i, [u32]>, &'i [f32])> {
         match input {
             Input::Tokens(tokens) => {
                 self.check(tokens)?;
-                self.run(tokens, goal);
+                Ok((Cow::Borrowed(tokens), &[]))
             }
             Input::Embeddings(rows) => {
                 if !self.model.takes_embeddings() {
@@ -1044,10 +1205,9 @@ impl Session {
                 self.check_room(count)?;
                 let needed = self.tokens().len() + count;
                 self.context_mut().kv.reserve_devices(needed)?;
-                self.run_batches(&vec![NO_TOKEN; count], rows, goal, true);
+                Ok((Cow::Owned(vec![NO_TOKEN; count]), rows))
             }
         }
-        Ok(())
     }
 
     /// Evaluates `tokens`.

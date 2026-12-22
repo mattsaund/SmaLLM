@@ -2,7 +2,7 @@
 //! and every other backend against the scalar kernels.
 
 use super::*;
-use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{Tile, dequantize_row};
 use crate::testing::{Rng, random_weights, set_scales};
 
@@ -281,47 +281,81 @@ fn float_kernels_match_the_definition() {
     }
 }
 
-/// The four-vector kernels of float rows give the bits of four single
-/// calls, so that a token's results never depend on its batch.
+/// `values` as rows of floats of type `ty`.
+fn stored(ty: TensorType, values: &[f32]) -> Vec<u8> {
+    match ty {
+        TensorType::F32 => values.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        TensorType::F16 => {
+            let halves = values.iter().map(|&w| f32_to_f16(w));
+            halves.flat_map(|half| half.to_le_bytes()).collect()
+        }
+        TensorType::BF16 => {
+            let brains = values.iter().map(|w| (w.to_bits() >> 16) as u16);
+            brains.flat_map(|brain| brain.to_le_bytes()).collect()
+        }
+        _ => panic!("{} is not a type of floats", ty.name()),
+    }
+}
+
+/// An output of rows of floats has the same bits whatever else is computed
+/// with it, and whether its row is widened first, so that a token's results
+/// never depend on its batch.
 #[test]
-fn float_rows_of_four_vectors_are_four_single_ones() {
+fn float_rows_give_the_same_in_any_company() {
     let mut rng = Rng(29);
+    let (most_rows, most_vectors) = (14, 9);
     for kernels in available() {
         for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
-            let Some(dot4) = kernels.row_float4(ty) else {
-                continue;
-            };
-            let RowDot::Float(dot) = kernels.row_dot(ty) else {
+            let RowDot::Float(multiply) = kernels.row_dot(ty) else {
                 panic!("{ty:?} is a float type");
             };
-            for n in [
-                1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 64, 100, 128, 300,
-            ] {
-                let weights = rng.floats(n, -2.0, 2.0);
-                let row: Vec<u8> = match ty {
-                    TensorType::F32 => weights.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                    TensorType::F16 => weights
-                        .iter()
-                        .flat_map(|&w| f32_to_f16(w).to_le_bytes())
-                        .collect(),
-                    _ => weights
-                        .iter()
-                        .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
-                        .collect(),
-                };
-                let x: Vec<Vec<f32>> = (0..4).map(|_| rng.floats(n, -2.0, 2.0)).collect();
-                let pointers = [x[0].as_ptr(), x[1].as_ptr(), x[2].as_ptr(), x[3].as_ptr()];
-                // SAFETY: the row holds `n` values and each vector `n` floats.
-                let four = unsafe { dot4(row.as_ptr(), &pointers, n) };
-                for (got, x) in four.iter().zip(&x) {
-                    // SAFETY: as above.
-                    let one = unsafe { dot(row.as_ptr(), x.as_ptr(), n) };
-                    assert_eq!(
-                        got.to_bits(),
-                        one.to_bits(),
-                        "{} {ty:?} n={n}",
-                        kernels.name
-                    );
+            for n in [1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33, 40, 100, 300] {
+                let what = format!("{} {ty:?} n={n}", kernels.name);
+                let bytes = stored(ty, &rng.floats(most_rows * n, -2.0, 2.0));
+                let mut wide = vec![0.0; most_rows * n];
+                kernels.widen(ty, &bytes, &mut wide);
+                let mut plain = vec![0.0; most_rows * n];
+                dequantize_row(ty, &bytes, &mut plain);
+                assert_eq!(wide, plain, "{what}");
+                let x = rng.floats(most_vectors * n, -2.0, 2.0);
+                let row_bytes = bytes.len() / most_rows;
+                // Each output alone.
+                let mut alone = Vec::new();
+                for x in x.chunks(n) {
+                    for (row, wide) in bytes.chunks(row_bytes).zip(wide.chunks(n)) {
+                        let (mut one, mut widened) = ([0.0], [0.0]);
+                        kernels.mul_floats(ty, row, x, &mut one);
+                        let wide = stored(TensorType::F32, wide);
+                        kernels.mul_floats(TensorType::F32, &wide, x, &mut widened);
+                        assert_eq!(one[0].to_bits(), widened[0].to_bits(), "{what}");
+                        alone.push(one[0]);
+                    }
+                }
+                for rows in [1, 2, 3, 5, 8, most_rows] {
+                    for vectors in 1..=most_vectors {
+                        let mut out = vec![0.0f32; vectors * most_rows];
+                        let a = FloatRows {
+                            data: bytes.as_ptr(),
+                            stride: row_bytes,
+                            count: rows,
+                        };
+                        let b = Vectors {
+                            data: x.as_ptr(),
+                            stride: n,
+                            count: vectors,
+                        };
+                        // SAFETY: the buffers hold that many rows, vectors
+                        // and outputs.
+                        unsafe { multiply(a, b, n, out.as_mut_ptr(), most_rows) };
+                        for (at, got) in out.iter().enumerate() {
+                            let expected = if at % most_rows < rows {
+                                alone[at]
+                            } else {
+                                0.0
+                            };
+                            assert_eq!(*got, expected, "{what} {rows} x {vectors}");
+                        }
+                    }
                 }
             }
         }
@@ -760,6 +794,36 @@ fn four_vector_rows_match_one_vector_rows_exactly() {
     }
 }
 
+/// Where every 32 weights have one scale, a row and a tile add the same
+/// integers in the same float steps on RISC-V, so that a prompt gives the
+/// same to the bit whatever its batch.
+#[cfg(target_arch = "riscv64")]
+#[test]
+fn rows_and_tiles_agree_to_the_bit() {
+    let mut rng = Rng(37);
+    for kernels in available()
+        .into_iter()
+        .filter(|kernels| kernels.tile_run() == 1)
+    {
+        for ty in [
+            TensorType::Q8_0,
+            TensorType::Q4_0,
+            TensorType::Iq4Nl,
+            TensorType::Mxfp4,
+        ] {
+            let (n, height) = (256, kernels.tile_rows());
+            let matrix = random_weights(&mut rng, ty, height * n, 3.2);
+            let acts = Acts::new(kernels, &rng.floats(n, -2.0, 2.0), group_of(ty));
+            let tiled = tile_dots(kernels, height, ty, &matrix, n, &acts);
+            let rows = matrix.chunks_exact(ty.row_bytes(n).unwrap());
+            let single: Vec<f32> = rows
+                .map(|row| row_dot(kernels, ty, row, n, &acts))
+                .collect();
+            assert_eq!(tiled, single, "{} {}", kernels.name, ty.name());
+        }
+    }
+}
+
 #[test]
 fn every_backend_fills_tiles_like_the_portable_fill() {
     let mut rng = Rng(23);
@@ -781,21 +845,21 @@ fn every_backend_fills_tiles_like_the_portable_fill() {
                         matrices.push(vec![fill; rows * row_bytes]);
                     }
                     for matrix in matrices {
-                        match kernels.signed_tiles() {
-                            true => expected.fill_signed(ty, height, &matrix, row_bytes),
-                            false => expected.fill(ty, height, &matrix, row_bytes),
+                        match (kernels.signed_tiles(), kernels.tile_run()) {
+                            (true, 1) => expected.fill_columns(ty, height, &matrix, row_bytes),
+                            (true, _) => expected.fill_signed(ty, height, &matrix, row_bytes),
+                            (false, _) => expected.fill(ty, height, &matrix, row_bytes),
                         }
                         kernels.fill_tile(&mut got, ty, &matrix, row_bytes);
                         let what = format!("{} {} {rows} rows of {n}", kernels.name, ty.name());
                         assert_eq!(
-                            (got.height, got.cols, got.signed, got.max, got.has_offset),
-                            (
-                                expected.height,
-                                expected.cols,
-                                expected.signed,
-                                expected.max,
-                                expected.has_offset
-                            ),
+                            (got.height, got.cols, got.run, got.reach),
+                            (expected.height, expected.cols, expected.run, expected.reach),
+                            "{what}"
+                        );
+                        assert_eq!(
+                            (got.signed, got.max, got.has_offset),
+                            (expected.signed, expected.max, expected.has_offset),
                             "{what}"
                         );
                         assert_eq!(&got.q[..], &expected.q[..], "{what}: weights");
@@ -848,6 +912,7 @@ fn tile_kernels_handle_the_whole_byte_range() {
                     let tile = Tile {
                         height,
                         cols: n,
+                        run: kernels.tile_run(),
                         q: q.as_slice().into(),
                         scale: values().as_slice().into(),
                         offset: values().as_slice().into(),
@@ -879,7 +944,7 @@ fn tile_kernels_handle_the_whole_byte_range() {
                         let mut magnitude = 0.0f64;
                         for col in 0..n {
                             let at = col / 16 * height + r;
-                            let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4] as f64;
+                            let weight = tile.q[tile.at(col, r)] as f64;
                             let act = acts.q[col] as f64 * acts.scale[col / group] as f64;
                             for term in [
                                 tile.scale[at] as f64 * weight * act,
@@ -920,40 +985,18 @@ fn float_rows_match_the_definition() {
             let weights = rng.floats(n, -2.0, 2.0);
             let x = rng.floats(n, -2.0, 2.0);
 
-            let f32_row: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let halves: Vec<u16> = weights.iter().map(|w| f32_to_f16(*w)).collect();
-            let f16_row: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
-            let brains: Vec<u16> = weights.iter().map(|w| (w.to_bits() >> 16) as u16).collect();
-            let bf16_row: Vec<u8> = brains.iter().flat_map(|h| h.to_le_bytes()).collect();
-
-            let cases: [(TensorType, &[u8], Vec<f32>); 3] = [
-                (TensorType::F32, &f32_row, weights.clone()),
-                (
-                    TensorType::F16,
-                    &f16_row,
-                    halves.iter().map(|h| f16_to_f32(*h)).collect(),
-                ),
-                (
-                    TensorType::BF16,
-                    &bf16_row,
-                    brains.iter().map(|h| bf16_to_f32(*h)).collect(),
-                ),
-            ];
-            for (ty, row, stored) in cases {
-                let expected: f64 = stored
-                    .iter()
-                    .zip(&x)
-                    .map(|(w, v)| *w as f64 * *v as f64)
-                    .sum();
-                let got = match kernels.row_dot(ty) {
-                    // SAFETY: `row` holds `n` weights and `x` holds `n` floats.
-                    RowDot::Float(dot) => unsafe { dot(row.as_ptr(), x.as_ptr(), n) },
-                    RowDot::Quant(_) => panic!("{} is a float type", ty.name()),
-                };
+            for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+                let row = stored(ty, &weights);
+                let mut values = vec![0.0; n];
+                dequantize_row(ty, &row, &mut values);
+                let products = values.iter().zip(&x).map(|(w, v)| *w as f64 * *v as f64);
+                // It adds to what is there.
+                let mut got = [0.5];
+                kernels.mul_floats(ty, &row, &x, &mut got);
                 assert_close(
-                    got,
-                    expected,
-                    n as f64,
+                    got[0],
+                    0.5 + products.sum::<f64>(),
+                    n as f64 + 1.0,
                     &format!("{} {} n={n}", kernels.name, ty.name()),
                 );
             }

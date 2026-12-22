@@ -3,8 +3,9 @@
 # The engine is developed on one x86-64 Linux machine. The NEON kernels, the
 # Windows file mapping and the macOS core count are code that machine never
 # runs, so this is where they are run: natively on ARM, on macOS and on
-# Windows, under emulation for 32-bit ARM and RISC-V, and in virtual machines
-# for the BSDs and illumos.
+# Windows, under emulation for the processors GitHub has none of, and in
+# virtual machines for the BSDs, illumos, Solaris, Haiku and Android.
+# docs/PLATFORMS.md is the list that comes of it.
 name: ci
 
 on:
@@ -32,8 +33,52 @@ env:
   CHAT_MODEL_URL: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
 
 jobs:
+  # The models the tests run, fetched once for all jobs. Forty of them asking
+  # Hugging Face in the same minute are turned away. The cache keeps the files
+  # from one run to the next.
+  models:
+    name: fetch the test models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: models
+          # Raise the number when a model changes.
+          key: test-models-1
+
+      - name: Download
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models && cd models
+          curl -fL --retry 8 --retry-delay 15 -o stories260K.gguf "$MODELS_URL/stories260K.gguf"
+          curl -fL --retry 8 --retry-delay 15 -o stories15M-q4_0.gguf "$MODELS_URL/stories15M-q4_0.gguf"
+          curl -fL --retry 8 --retry-delay 15 -o SmolLM2-135M-Instruct-Q4_K_M.gguf "$CHAT_MODEL_URL"
+
+      # The checksums pin the files the golden results were made from.
+      - name: Check them
+        working-directory: models
+        run: |
+          sha256sum -c <<'EOF'
+          270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf
+          66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  stories15M-q4_0.gguf
+          2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d  SmolLM2-135M-Instruct-Q4_K_M.gguf
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: models
+          path: models
+
+      # Most jobs need no more than the smallest one, of a megabyte.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smallest-model
+          path: models/stories260K.gguf
+
   test:
     name: test on ${{ matrix.os }}
+    needs: models
     runs-on: ${{ matrix.os }}
     strategy:
       # Every platform runs even when one fails. Which ones broke is the
@@ -50,22 +95,14 @@ jobs:
           components: rustfmt, clippy
 
       # The golden tests compare the engine with llama.cpp on real models.
-      # The checksums pin the files the golden results were made from.
-      - name: Download the test models
+      - uses: actions/download-artifact@v8
+        with:
+          name: models
+          path: ${{ runner.temp }}/models
+
+      - name: Say where the models are
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/models"
-          cd "$RUNNER_TEMP/models"
-          curl -fL --retry 5 --retry-delay 5 -o stories260K.gguf "$MODELS_URL/stories260K.gguf"
-          curl -fL --retry 5 --retry-delay 5 -o stories15M-q4_0.gguf "$MODELS_URL/stories15M-q4_0.gguf"
-          curl -fL --retry 5 --retry-delay 5 -o SmolLM2-135M-Instruct-Q4_K_M.gguf "$CHAT_MODEL_URL"
-          cat > SHA256SUMS <<'EOF'
-          270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf
-          66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  stories15M-q4_0.gguf
-          2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d  SmolLM2-135M-Instruct-Q4_K_M.gguf
-          EOF
-          if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
-          echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+        run: echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
 
       # llama.cpp keeps tokenizer test files: vocabularies, tricky texts, and
       # the tokens each text becomes with the original tokenizer. They are
@@ -188,22 +225,28 @@ jobs:
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --target aarch64-unknown-linux-gnu
 
-  # Processors nobody has a runner for. The portable kernels are the only
-  # ones these use, and 32-bit ARM is the one place where a pointer is not
-  # 64 bits wide. The tests run under QEMU's user-mode emulation.
+  # Processors nobody has a runner for. All but RISC-V with vectors use the
+  # portable kernels. 32-bit ARM and x86 are the places where a pointer is not
+  # 64 bits wide. The tests run under QEMU's user-mode emulation, but for
+  # 32-bit x86, which the machine runs itself. x86-64 is there as it was in
+  # 2006, without AVX2, and RISC-V's vectors as SpacemiT's K1 has them.
   emulated:
-    name: test ${{ matrix.target }} under emulation
+    name: test ${{ matrix.name }}
+    needs: models
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: armv7-unknown-linux-musleabihf
-            env_name: ARMV7_UNKNOWN_LINUX_MUSLEABIHF
-            qemu: qemu-arm
-          - target: riscv64gc-unknown-linux-musl
-            env_name: RISCV64GC_UNKNOWN_LINUX_MUSL
-            qemu: qemu-riscv64
+          - { name: 32-bit ARM (ARMv7), target: armv7-unknown-linux-musleabihf, qemu: qemu-arm }
+          - { name: 32-bit ARM (ARMv6), target: arm-unknown-linux-musleabihf, qemu: qemu-arm -cpu arm1176 }
+          - { name: RISC-V, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=true,vlen=256,zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true,rvv_vl_half_avl=true,rvv_vsetvl_x0_vill=true' }
+          - { name: RISC-V without vectors, target: riscv64gc-unknown-linux-musl, qemu: 'qemu-riscv64 -cpu rv64,v=false' }
+          - { name: LoongArch, target: loongarch64-unknown-linux-musl, qemu: qemu-loongarch64 }
+          - { name: POWER, target: powerpc64le-unknown-linux-musl, qemu: qemu-ppc64le }
+          - { name: x86-64 without AVX2, target: x86_64-unknown-linux-musl, qemu: qemu-x86_64 -cpu core2duo }
+          - { name: 32-bit x86, target: i686-unknown-linux-musl, qemu: '' }
     steps:
       - uses: actions/checkout@v7
 
@@ -212,33 +255,81 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install QEMU
+        if: matrix.qemu
         run: sudo apt-get update && sudo apt-get install -y qemu-user
 
-      - name: Download a test model
-        run: |
-          mkdir -p "$RUNNER_TEMP/models"
-          curl -fL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/models/stories260K.gguf" "$MODELS_URL/stories260K.gguf"
-          echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
 
       # Rust ships a linker and the C library for these targets, so no cross
       # compiler has to be installed. Cargo runs each test program through
       # the emulator.
       - name: Run the tests
         env:
+          SMALLM_TEST_MODELS: ${{ github.workspace }}/models
           SMALLM_TEST_REQUIRE: stories260K
         run: |
-          export CARGO_TARGET_${{ matrix.env_name }}_LINKER=rust-lld
-          export CARGO_TARGET_${{ matrix.env_name }}_RUNNER=${{ matrix.qemu }}
+          name=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+          export "CARGO_TARGET_${name}_LINKER=rust-lld"
+          if [ -n "${{ matrix.qemu }}" ]; then export "CARGO_TARGET_${name}_RUNNER=${{ matrix.qemu }}"; fi
           # Static, so the test programs need no C library inside the emulator.
-          export CARGO_TARGET_${{ matrix.env_name }}_RUSTFLAGS="-C target-feature=+crt-static"
-          cargo test --locked --target ${{ matrix.target }} -p smallm -p smallm-cli
+          export "CARGO_TARGET_${name}_RUSTFLAGS=-C target-feature=+crt-static"
+          cargo test --locked --target ${{ matrix.target }} --workspace
 
-  # The systems GitHub has no machine for, each booted whole in a virtual one:
-  # the BSDs, and illumos. The installer goes first, on a system as it comes:
-  # it has to find Rust, and whatever else is missing, in the system's own
-  # packages. Then the same tests as everywhere, built by that Rust.
+  # RISC-V's vectors have no fixed size, and the kernels differ with it. Each
+  # size runs every kernel against the portable one and two models against
+  # llama.cpp's results. The size is in the name of the kernels that a
+  # benchmark reports, which shows that they were the ones that ran.
+  #
+  # QEMU is told to be as strict as a processor may be. It fills the lanes
+  # that an instruction leaves out with ones, hands out fewer lanes where the
+  # standard allows that, and refuses settings that are reserved.
+  vectors:
+    name: test RISC-V vectors of ${{ matrix.bits }} bits
+    needs: models
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [128, 256, 512, 1024]
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: qemu-riscv64 -cpu rv64,v=true,vlen=${{ matrix.bits }},zvfhmin=true,rvv_ta_all_1s=true,rvv_ma_all_1s=true,rvv_vl_half_avl=true,rvv_vsetvl_x0_vill=true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64gc-unknown-linux-musl
+
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-user && qemu-riscv64 --version
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: models
+          path: models
+
+      - name: Run the kernels' tests and two models
+        env:
+          SMALLM_TEST_MODELS: ${{ github.workspace }}/models
+          SMALLM_TEST_REQUIRE: stories260K,SmolLM2-135M-Instruct-Q4_K_M
+        run: |
+          target=riscv64gc-unknown-linux-musl
+          cargo test --locked --release --target $target -p smallm --lib kernels::
+          cargo test --locked --release --target $target -p smallm --test golden -- stories smollm2_135m
+          cargo run --locked --release --target $target -p smallm-program -- \
+            bench "$SMALLM_TEST_MODELS/stories260K.gguf" -p 32 -n 8 -r 1 | tee bench.txt
+          grep -q "rvv${{ matrix.bits }} kernels" bench.txt
+
+  # The systems GitHub has no machine for, each booted whole in a virtual one.
+  # tools/test_system.sh says what runs there.
   elsewhere:
     name: test on ${{ matrix.name }}
+    needs: models
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -260,18 +351,14 @@ jobs:
             # Its packages want each other's newest versions.
             prepare: pkg upgrade -y
           - { name: illumos (OmniOS), os: omnios, version: r151056 }
-    defaults:
-      run:
-        # In the machine, where everything stays between steps.
-        shell: cpa.sh {0} --sync-files none
+          - { name: Haiku, os: haiku, version: r1beta6 }
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download a test model
-        shell: bash
-        run: |
-          mkdir -p models
-          curl -fL --retry 5 --retry-delay 5 -o models/stories260K.gguf "$MODELS_URL/stories260K.gguf"
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
 
       - name: Boot ${{ matrix.name }}
         uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
@@ -282,36 +369,166 @@ jobs:
           cpu_count: 4
           shell: sh
 
-      # From outside the checkout, so that it goes the way it does for
-      # everyone: it looks for a release, and builds from source without one.
       # The first step in the machine takes the checkout in with it.
-      - name: Run install.sh, the program, and take it away again
+      - name: Test
         shell: cpa.sh {0} --sync-files runner-to-vm
         run: |
-          uname -a
           if [ "$(id -u)" -ne 0 ]; then sudo=sudo; else sudo=; fi
           prepare="${{ matrix.prepare }}"
           [ -z "$prepare" ] || $sudo $prepare || true
-          here=$PWD
-          export SMALLM_PREFIX="$HOME/smallm-test/bin"
-          sh -n install.sh
-          (cd "$HOME" && SMALLM_YES=1 sh "$here/install.sh" < /dev/null)
-          "$SMALLM_PREFIX/smallm" version
-          "$SMALLM_PREFIX/smallm" run models/stories260K.gguf "Once upon a time" -n 24 --temp 0
-          "$SMALLM_PREFIX/smallm" bench models/stories260K.gguf -p 64 -n 32 -r 1
-          "$SMALLM_PREFIX/smallm" uninstall --yes
-          test ! -e "$SMALLM_PREFIX/smallm"
+          sh tools/test_system.sh
 
-      # A BSD gives a program less memory than it may ask for, and NetBSD's
-      # quarter of a gigabyte is not enough to compile in.
+  # Solaris, and a second illumos, from another project's machines.
+  solaris:
+    name: test on ${{ matrix.name }}
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [Solaris, illumos (OpenIndiana)]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
+
       - name: Test
+        if: matrix.name == 'Solaris'
+        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1.4.2
+        with:
+          release: '11.4-gcc'
+          mem: 8192
+          run: sh tools/test_system.sh
+
+      - name: Test
+        if: matrix.name != 'Solaris'
+        uses: vmactions/openindiana-vm@b0669479e0325a25198dc7ed2a4b6089e98f91b3 # v1.2.0
+        with:
+          mem: 8192
+          run: sh tools/test_system.sh
+
+  # Boards run the BSDs too. These machines are emulated whole, which is slow,
+  # so what runs in them is what differs there: the kernels, the threads, the
+  # mapping of files, and the program on a model. It is built here, against
+  # the systems' own libraries.
+  boards:
+    name: test on ${{ matrix.name }}
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: FreeBSD on ARM64, target: aarch64-unknown-freebsd, os: freebsd, version: '15.1', architecture: arm64 }
+          - { name: OpenBSD on ARM64, target: aarch64-unknown-openbsd, os: openbsd, version: '8.0', architecture: arm64 }
+          - { name: NetBSD on ARM64, target: aarch64-unknown-netbsd, os: netbsd, version: '11.1', architecture: arm64 }
+          - { name: FreeBSD on RISC-V, target: riscv64gc-unknown-freebsd, os: freebsd, version: '15.1', architecture: riscv64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      # The compiler the releases are built with. Rust's own library has to
+      # be built for these, which the stable one does not do.
+      - name: Read which compiler releases use
+        id: compiler
         run: |
-          # OmniOS keeps its packages' programs off the path.
-          export PATH="$PATH:/opt/ooce/bin"
-          cargo --version
-          ulimit -d "$(ulimit -H -d)" || true
-          SMALLM_TEST_MODELS="$PWD/models" SMALLM_TEST_REQUIRE=stories260K \
-            cargo test --locked --workspace
+          version=$(sed -n 's/^  SMALL_TOOLCHAIN: //p' .github/workflows/release.yml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.compiler.outputs.version }}
+          components: rust-src
+
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: built
+
+      - name: Build the tests and the program
+        run: |
+          tools/cross_bsd.sh ${{ matrix.target }} test --release --locked --no-run -p smallm --lib 2>&1 | tee build.txt
+          cp "$(sed -n 's/.*(\(target[^)]*\)).*/\1/p' build.txt | tail -1)" built/tests
+          tools/cross_bsd.sh ${{ matrix.target }} build --release --locked -p smallm-program
+          cp "target/${{ matrix.target }}/release/smallm" built/
+          rm -rf target
+
+      - name: Boot ${{ matrix.name }}
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          architecture: ${{ matrix.architecture }}
+          version: ${{ matrix.version }}
+          memory: 6G
+          cpu_count: 4
+          shell: sh
+
+      - name: Test
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          uname -a
+          built/tests kernels:: threads:: mmap::
+          built/smallm run built/stories260K.gguf "Once upon a time" -n 24 --temp 0
+          built/smallm bench built/stories260K.gguf -p 64 -n 32 -r 1
+
+  # Android, in its emulator on the machine's own processor. The program is
+  # one for a terminal there, as in Termux.
+  android:
+    name: test on Android
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TARGET: x86_64-linux-android
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android,aarch64-linux-android
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: built
+
+      - name: Build the tests and the program
+        run: |
+          tools=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$tools/x86_64-linux-android28-clang
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$tools/aarch64-linux-android28-clang
+          cargo test --release --locked --no-run --target $TARGET -p smallm --lib 2>&1 | tee build.txt
+          cp "$(sed -n 's/.*(\(target[^)]*\)).*/\1/p' build.txt | tail -1)" built/tests
+          cargo build --release --locked --target $TARGET -p smallm-program
+          cp target/$TARGET/release/smallm built/
+          # For phones and tablets. The emulator here cannot run it.
+          cargo build --release --locked --target aarch64-linux-android -p smallm-program
+
+      - name: Let the emulator use the processor
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Test
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          # Without the one test that reads the shaders' sources, which stay
+          # behind in the checkout.
+          script: |
+            adb push built /data/local/tmp/
+            adb shell "cd /data/local/tmp/built && chmod 755 tests smallm && ./tests --test-threads 4 --skip shaders_are_those_of_the_sources"
+            adb shell "cd /data/local/tmp/built && ./smallm run stories260K.gguf 'Once upon a time' -n 24 --temp 0"
+            adb shell "cd /data/local/tmp/built && ./smallm bench stories260K.gguf -p 64 -n 32 -r 1"
 
   installers:
     name: parse the installers on ${{ matrix.os }}
@@ -359,6 +576,58 @@ jobs:
           if LC_ALL=C grep -n '[^ -~]' install.ps1; then
             echo "install.ps1 must be plain ASCII (lines above)"; exit 1
           fi
+
+  # install.sh on Linux as people have it: every package manager it knows, a
+  # C library that is not glibc, and old releases. Each distribution starts
+  # with curl and no more, takes the newest release's program, and then
+  # builds this commit with what the installer finds in its packages.
+  distributions:
+    name: install on ${{ matrix.name }}
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Debian 13, image: 'debian:13', prepare: apt-get update -qq && apt-get install -y -qq curl ca-certificates }
+          - { name: Ubuntu 22.04, image: 'ubuntu:22.04', prepare: apt-get update -qq && apt-get install -y -qq curl ca-certificates }
+          # One of its mirrors can be slow enough to use up the job's time.
+          - { name: Fedora, image: 'fedora:latest', prepare: '(echo minrate=100k; echo timeout=15) >> /etc/dnf/dnf.conf' }
+          - { name: AlmaLinux 9, image: 'almalinux:9', prepare: 'true' }
+          - { name: Amazon Linux 2023, image: 'amazonlinux:2023', prepare: 'true' }
+          - { name: Arch Linux, image: 'archlinux:latest', prepare: 'true' }
+          - { name: openSUSE Tumbleweed, image: 'opensuse/tumbleweed:latest', prepare: 'true' }
+          - { name: Alpine Linux, image: 'alpine:latest', prepare: apk add --quiet curl }
+          - { name: Void Linux, image: 'ghcr.io/void-linux/void-glibc:latest', prepare: xbps-install -Suy xbps && xbps-install -Sy curl }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
+
+      - name: Install
+        run: |
+          docker run --rm -v "$PWD:/checkout:ro" "${{ matrix.image }}" sh -euc '
+            ${{ matrix.prepare }}
+            export SMALLM_YES=1 SMALLM_GPU=0
+            program=$HOME/.local/bin/smallm
+            try() {
+              "$program" version
+              "$program" run /checkout/models/stories260K.gguf "Once upon a time" -n 24 --temp 0
+              "$program" uninstall --yes
+              test ! -e "$program"
+            }
+            echo "== the release"
+            cd "$HOME" && sh /checkout/install.sh < /dev/null
+            try
+            echo "== from source"
+            cp -r /checkout "$HOME/smallm" && cd "$HOME/smallm"
+            SMALLM_FROM_SOURCE=1 sh install.sh < /dev/null
+            try
+          '
 
   # The installers end to end, the way someone would run them: from a
   # folder that is not the checkout. Pushes only, because a pull request's

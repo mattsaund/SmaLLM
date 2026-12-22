@@ -229,11 +229,16 @@ impl<T: Copy + Default> From<&[T]> for Aligned<T> {
 
 /// Several weight rows, decoded and interleaved for the batched multiply.
 ///
-/// Columns are taken four at a time. For each run of four columns the tile
-/// holds those four weights of its first row, then of its second, and so
-/// on. A SIMD register loaded from that spot has one 32-bit lane per row,
+/// Columns are taken a few at a time, [`run`](Self::run) of them. For each
+/// run the tile holds those weights of its first row, then of its second,
+/// and so on. A SIMD register loaded from that spot has one lane per row,
 /// so a single multiply serves every row of the tile, and each lane's sum
 /// is one row's result. Nothing has to be added across lanes at the end.
+///
+/// x86 and ARM multiply four bytes and add them in one 32-bit lane, so their
+/// tiles take four columns at a time. RISC-V's vectors have no such step.
+/// They multiply one activation by the weights of a whole column, so its
+/// tiles take one column at a time.
 ///
 /// Scales and offsets are laid out the same way: for each sub-block of 16
 /// columns, one value per row.
@@ -243,6 +248,8 @@ pub struct Tile {
     pub height: usize,
     /// Columns in every row.
     pub cols: usize,
+    /// Columns taken at a time, 4 or 1.
+    pub run: usize,
     /// `cols * height` integer weights.
     pub q: Aligned<i8>,
     /// `cols / 16 * height` scales.
@@ -256,6 +263,9 @@ pub struct Tile {
     pub signed: bool,
     /// The largest weight an unsigned tile can hold.
     pub max: u8,
+    /// The largest magnitude a signed tile can hold, which says how many
+    /// products fit in 16 bits. Zero where nothing is known: then it is 128.
+    pub reach: u8,
     /// True when the scales come in equal pairs: the format scales at least
     /// 32 weights at a time, so a kernel may scale 32 columns at once.
     pub pairs: bool,
@@ -276,8 +286,11 @@ impl Tile {
         let range = if signed { None } else { unsigned_range(ty) };
         self.height = height;
         self.cols = cols;
+        self.run = 4;
         self.signed = range.is_none();
         self.max = range.map_or(0, |(_, max)| max);
+        let spread = unsigned_range(ty);
+        self.reach = spread.map_or(128, |(bias, max)| (bias as u8).max(max - bias as u8));
         self.has_offset = false;
         self.pairs = scales_pair_up(ty);
         self.q.resize(cols * height);
@@ -304,8 +317,8 @@ impl Tile {
         if first >= height {
             return;
         }
-        for run in self.q.chunks_exact_mut(4 * height) {
-            run[4 * first..].fill(0);
+        for run in self.q.chunks_exact_mut(self.run * height) {
+            run[self.run * first..].fill(0);
         }
         for scales in self.scale.chunks_exact_mut(height) {
             scales[first..].fill(0.0);
@@ -313,6 +326,11 @@ impl Tile {
         for offsets in self.offset.chunks_exact_mut(height) {
             offsets[first..].fill(0.0);
         }
+    }
+
+    /// Where the weight of column `col` in row `row` is in `q`.
+    pub fn at(&self, col: usize, row: usize) -> usize {
+        (col / self.run) * self.run * self.height + row * self.run + col % self.run
     }
 
     /// Fills the tile with the rows stored in `data`, `row_bytes` apart.
@@ -323,7 +341,7 @@ impl Tile {
     /// an offset that takes the zero point off, for x86's byte multiply,
     /// which wants unsigned weights.
     pub fn fill(&mut self, ty: TensorType, height: usize, data: &[u8], row_bytes: usize) {
-        self.fill_as(ty, height, data, row_bytes, false);
+        self.fill_as(ty, height, data, row_bytes, 4, false);
     }
 
     /// [`fill`](Self::fill) with every weight kept as it decodes, signed.
@@ -331,7 +349,13 @@ impl Tile {
     /// offset. For backends whose byte multiply is signed, as NEON's `sdot`
     /// is: an offset costs them a pass over the scales for every vector.
     pub fn fill_signed(&mut self, ty: TensorType, height: usize, data: &[u8], row_bytes: usize) {
-        self.fill_as(ty, height, data, row_bytes, true);
+        self.fill_as(ty, height, data, row_bytes, 4, true);
+    }
+
+    /// [`fill_signed`](Self::fill_signed) with one column at a time, for
+    /// vectors that multiply a whole column by one activation.
+    pub fn fill_columns(&mut self, ty: TensorType, height: usize, data: &[u8], row_bytes: usize) {
+        self.fill_as(ty, height, data, row_bytes, 1, true);
     }
 
     fn fill_as(
@@ -340,11 +364,13 @@ impl Tile {
         height: usize,
         data: &[u8],
         row_bytes: usize,
+        run: usize,
         signed: bool,
     ) {
         let count = data.len() / row_bytes;
         assert!(count <= height, "a tile holds at most {height} rows");
         self.prepare(ty, height, row_bytes, signed);
+        self.run = run;
         let bias = match signed {
             true => 0,
             false => unsigned_range(ty).map_or(0, |(bias, _)| bias),
@@ -361,10 +387,10 @@ impl Tile {
                     *q += bias;
                 }
             }
-            // Four weights at a time move to this row's place in each run.
-            let runs = self.q.chunks_exact_mut(4 * height);
-            for (run, four) in runs.zip(self.row.q.chunks_exact(4)) {
-                run[r * 4..r * 4 + 4].copy_from_slice(four);
+            // A run's weights at a time move to this row's place there.
+            let runs = self.q.chunks_exact_mut(run * height);
+            for (to, weights) in runs.zip(self.row.q.chunks_exact(run)) {
+                to[r * run..(r + 1) * run].copy_from_slice(weights);
             }
             let scales = self.scale.chunks_exact_mut(height);
             let offsets = self.offset.chunks_exact_mut(height);
@@ -604,7 +630,7 @@ pub(crate) fn decode_q3_k(block: &[u8], out: &mut Group) {
 /// Unpacks the eight 6-bit scales and eight 6-bit minimums that Q4_K and
 /// Q5_K store in 12 bytes. Returns `(scale, minimum)` for sub-block `j`.
 #[inline]
-fn k4_scale_min(packed: &[u8], j: usize) -> (u8, u8) {
+pub(crate) fn k4_scale_min(packed: &[u8], j: usize) -> (u8, u8) {
     if j < 4 {
         (packed[j] & 63, packed[j + 4] & 63)
     } else {

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Install SmaLLM on Linux, macOS, illumos, a BSD, or anything like them.
+# Install SmaLLM on Linux, macOS, a BSD, illumos, Solaris, Haiku, or anything
+# like them.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mattsaund/SmaLLM/main/install.sh | sh
 #
@@ -30,8 +31,12 @@
 #   SMALLM_REPO=...         git URL to clone
 #   SMALLM_REF=...          branch or tag (default: main). A version tag like
 #                           v0.1.0 installs that release
-#   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin)
+#   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin, and
+#                           ~/config/non-packaged/bin on Haiku)
 #   SMALLM_FROM_SOURCE=1    build even where a download is available
+#   SMALLM_RELEASES=...     where the files of the release are, SHA256SUMS among
+#                           them. For a machine without internet, a folder:
+#                           file:///media/usb/smallm
 #   SMALLM_GPU=1 or 0       whether the Linux program should use GPUs
 #   SMALLM_YES=1            answer yes to every question, for scripts
 
@@ -39,11 +44,17 @@ set -eu
 
 REPO="${SMALLM_REPO:-https://github.com/mattsaund/SmaLLM.git}"
 REF="${SMALLM_REF:-main}"
-PREFIX="${SMALLM_PREFIX:-$HOME/.local/bin}"
+SYSTEM="$(uname -s)"
+
+# Where programs go that belong to one person, and the manual's folder beside
+# that. Haiku has places of its own, which it looks in without being told.
+case "$SYSTEM" in
+    Haiku) programs=config/non-packaged/bin manuals=documentation/man/man1 ;;
+    *) programs=.local/bin manuals=share/man/man1 ;;
+esac
+PREFIX="${SMALLM_PREFIX:-$HOME/$programs}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
-
-SYSTEM="$(uname -s)"
 
 # Adds the folders that packages put their programs in, where they are not on
 # the path: OmniOS's, SmartOS's, pkgsrc's and the BSDs'. Run again after a
@@ -246,7 +257,7 @@ if [ "${1:-}" = "--uninstall" ]; then
         fi
         exit $?
     fi
-    manual="$(dirname "$PREFIX")/share/man/man1/smallm.1"
+    manual="$(dirname "$PREFIX")/$manuals/smallm.1"
     if [ -e "$manual" ]; then
         rm -f "$manual"
         log "Removed" "$manual"
@@ -273,6 +284,7 @@ package_manager() {
         OpenBSD) managers="pkg_add" ;;
         NetBSD) managers="pkgin" ;;
         SunOS) managers="pkgin pkg" ;;
+        Haiku) managers="pkgman" ;;
         *) managers="apt-get dnf yum pacman zypper apk xbps-install" ;;
     esac
     for manager in $managers; do
@@ -287,10 +299,22 @@ package_manager() {
 # package_name MANAGER NAME: what the manager calls `curl`, `rust` or `cc`,
 # which stands for a C compiler.
 package_name() {
-    case "$SYSTEM:$1:$2" in
+    # Solaris and the systems on illumos name some packages their own way.
+    family=
+    case "$SYSTEM:$(cat /etc/release 2>/dev/null)" in
+        SunOS:*OpenIndiana*) family=-openindiana ;;
+        SunOS:*Solaris*) family=-solaris ;;
+    esac
+    case "$SYSTEM$family:$1:$2" in
         *:apt-get:cc) echo build-essential ;;
         *:apk:cc) echo build-base ;;
+        *:pkgman:rust) echo rust_bin ;;
+        SunOS-openindiana:pkg:cc) echo developer/gcc-14 ;;
+        SunOS-openindiana:pkg:rust) echo developer/lang/rustc ;;
+        # Two packages, for the compiler and for cargo.
+        SunOS-solaris:pkg:rust) echo rustc cargo ;;
         SunOS:pkg:cc) echo gcc14 ;;
+        SunOS-solaris:pkg:cc) echo gcc ;;
         *:cc) echo gcc ;;
         *) echo "$2" ;;
     esac
@@ -323,13 +347,28 @@ pkg_install() {
     case "$manager" in
         apt-get) as_root apt-get update -qq && as_root apt-get install -y -qq "$package" ;;
         dnf | yum) as_root "$manager" install -y -q "$package" ;;
-        pacman) as_root pacman -S --noconfirm --needed "$package" ;;
+        pacman)
+            # A new system has no list of the packages there are.
+            if [ -z "$(ls /var/lib/pacman/sync 2>/dev/null)" ]; then
+                as_root pacman -Sy || return 1
+            fi
+            as_root pacman -S --noconfirm --needed "$package"
+            ;;
         zypper) as_root zypper --non-interactive install "$package" ;;
         apk) as_root apk add --quiet "$package" ;;
         xbps-install) as_root xbps-install -y "$package" ;;
         pkg_add) as_root pkg_add -I "$package" ;;
         pkgin) as_root pkgin -y install "$package" ;;
-        pkg) if [ "$SYSTEM" = SunOS ]; then as_root pkg install "$package"; else as_root pkg install -y "$package"; fi ;;
+        pkgman) as_root pkgman install -y "$package" ;;
+        pkg)
+            if [ "$SYSTEM" = SunOS ]; then
+                # As words: Solaris's Rust is two packages.
+                # shellcheck disable=SC2086
+                as_root pkg install $package
+            else
+                as_root pkg install -y "$package"
+            fi
+            ;;
         *) return 1 ;;
     esac || return 1
     find_packages
@@ -344,6 +383,18 @@ need_curl() {
     else
         warn "Without" "curl, 'smallm pull' cannot download. Install curl to use it."
     fi
+}
+
+# need_unpacker: programs and sources come as .tar.gz files. The smallest
+# images of some Linux distributions have nothing to unpack one with.
+need_unpacker() {
+    for tool in tar gzip; do
+        have "$tool" && continue
+        warn "Missing" "$tool, which unpacks what is downloaded."
+        ask "Install it with the system's package manager?" || return 1
+        pkg_install "$tool" || return 1
+        log "Installed" "$tool"
+    done
 }
 
 # need_compiler: Rust links programs with the linker of a C compiler.
@@ -470,12 +521,11 @@ put_in_place() {
         { rm -f "$PREFIX/.smallm.new"; return 1; }
 }
 
-# Puts the manual page at $1 where `man` finds it: share/man/man1 beside the
-# folder the program is in. Releases before 0.7.1 have none, which stops
-# nothing.
+# Puts the manual page at $1 where `man` finds it, beside the folder the
+# program is in. Releases before 0.7.1 have none, which stops nothing.
 put_manual() {
     [ -f "$1" ] || return 0
-    man_dir="$(dirname "$PREFIX")/share/man/man1"
+    man_dir="$(dirname "$PREFIX")/$manuals"
     if mkdir -p "$man_dir" 2>/dev/null && cp "$1" "$man_dir/smallm.1" 2>/dev/null; then
         log "Installed" "the manual in $man_dir: 'man smallm'"
     else
@@ -495,10 +545,16 @@ finish() {
         *":$PREFIX:"*) ;;
         *)
             warn "Path" "$PREFIX is not on your PATH. Add it with:"
-            case "${SHELL##*/}" in
+            # Nothing says which shell it is in a container.
+            shell=${SHELL:-sh}
+            case "${shell##*/}" in
                 fish) log "" "fish_add_path $PREFIX" ;;
                 zsh) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.zshrc" ;;
-                *) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.bashrc" ;;
+                bash) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.bashrc" ;;
+                csh | tcsh) log "" "echo 'set path = ($PREFIX \$path)' >> ~/.cshrc" ;;
+                # What the BSDs and the smallest systems have reads this one,
+                # when someone logs in.
+                *) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.profile" ;;
             esac
             ;;
     esac
@@ -565,8 +621,10 @@ prebuilt() {
     case "$machine" in evbarm | riscv) machine=$(uname -p) ;; esac
     case "$machine" in
         arm64 | aarch64) arch=aarch64 ;;
-        x86_64 | amd64) arch=x86_64 ;;
+        # illumos names the kind of PC, and runs on 64-bit ones alone.
+        x86_64 | amd64 | i86pc) arch=x86_64 ;;
         armv7l | armv7) arch=armv7 ;;
+        armv6l | armv6) arch=arm ;;
         riscv64) arch=riscv64gc ;;
         *) return 1 ;;
     esac
@@ -574,7 +632,7 @@ prebuilt() {
         Darwin) target="$arch-apple-darwin" ;;
         Linux)
             case "$arch" in
-                armv7) target="armv7-unknown-linux-musleabihf" ;;
+                armv7 | arm) target="$arch-unknown-linux-musleabihf" ;;
                 riscv64gc) target="$arch-unknown-linux-musl" ;;
                 *)
                     target="$arch-unknown-linux-musl"
@@ -585,12 +643,18 @@ prebuilt() {
         FreeBSD) target="$arch-unknown-freebsd" ;;
         OpenBSD) target="$arch-unknown-openbsd" ;;
         NetBSD) target="$arch-unknown-netbsd" ;;
+        DragonFly) target="$arch-unknown-dragonfly" ;;
+        SunOS)
+            # Solaris goes by the same name, and cannot run its programs.
+            [ "$(uname -o 2>/dev/null)" = illumos ] || return 1
+            target="$arch-unknown-illumos"
+            ;;
         *) return 1 ;;
     esac
     slug=${REPO#https://github.com/}
     slug=${slug%.git}
     case "$slug" in *://* | */*/*) return 1 ;; */*) ;; *) return 1 ;; esac
-    base="https://github.com/$slug/releases/$release"
+    base="${SMALLM_RELEASES:-https://github.com/$slug/releases/$release}"
 
     log "Looking" "for a ready-made smallm for $target"
     progress 3 "looking for a release"
@@ -609,6 +673,10 @@ prebuilt() {
         warn "Missing" "no release has one for this machine, so it will be built from source"
         return 1
     fi
+    need_unpacker || {
+        warn "Failed" "nothing here can unpack it, so it will be built from source"
+        return 1
+    }
     fetch_to "$base/$archive" "$WORK/$archive" 5 90 || {
         warn "Failed" "the download broke off, so it will be built from source"
         return 1
@@ -656,6 +724,8 @@ fi
 
 [ -n "$WORK" ] || WORK="$(temp_dir)" || die "could not make a temporary directory"
 
+# The compiler comes first, since Rust's installer has a lot to say without one.
+need_compiler
 if ! have cargo; then
     if [ -x "$HOME/.cargo/bin/cargo" ]; then
         PATH="$HOME/.cargo/bin:$PATH"
@@ -682,7 +752,6 @@ if ! have cargo; then
     fi
 fi
 have cargo || die "cargo still not on PATH"
-need_compiler
 log "Found" "$(cargo --version 2>/dev/null || echo cargo)"
 
 if in_checkout; then
@@ -700,6 +769,7 @@ else
             https://github.com/*) ;;
             *) die "git is needed to fetch $REPO" ;;
         esac
+        need_unpacker || die "tar and gzip are needed: install them, then run this again"
         slug=${REPO#https://github.com/}
         slug=${slug%.git}
         fetch_to "https://github.com/$slug/archive/$REF.tar.gz" "$WORK/source.tar.gz" 42 47 ||

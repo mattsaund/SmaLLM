@@ -98,7 +98,7 @@ impl Listener {
         Options {
             sampler: SamplerConfig::from_model_file(self.model.gguf()),
             max_tokens: 0,
-            guide: false,
+            ..Options::default()
         }
     }
 
@@ -224,6 +224,7 @@ impl Listener {
                 samples: wave,
                 rate: MIMI_RATE,
                 channels: 1,
+                score: None,
                 written: Codes {
                     codes: Vec::new(),
                     prompt_tokens: 0,

@@ -20,9 +20,11 @@ use std::arch::x86_64::*;
 use std::slice;
 
 use super::scalar;
-use super::{ActRef, DotFloat4, DotQuant, DotQuant4, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4};
+use super::{
+    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4, Vectors,
+};
 use crate::tensor::TensorType;
-use crate::tensor::f16::{f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::low;
 use crate::tensor::quant::{self, Decoder, Group, Tile};
 
@@ -57,14 +59,17 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         softmax,
         gemm,
         quantize,
-        row_f32,
-        row_f16,
-        row_bf16,
+        mul_f32: mul_floats::<F32>,
+        mul_f16: mul_floats::<F16>,
+        mul_bf16: mul_floats::<BF16>,
+        lone_rows: 4,
+        widen_f16: widen::<F16>,
+        widen_bf16: widen::<BF16>,
         row_quant,
         row_quant4,
-        row_float4,
         tile_rows: 8,
         signed_tiles: false,
+        tile_run: 4,
         tile_dot,
         tile_dot4: Some(tile_dot4),
         tile_fill,
@@ -1751,184 +1756,156 @@ unsafe fn quantize(
 // Float weight rows
 // ---------------------------------------------------------------------------
 
-/// Row of f32 bytes times float activations.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
-    // SAFETY: `dot` reads both sides unaligned.
-    unsafe { dot(row as *const f32, x, n) }
-}
+/// How the floats of a row are stored, for the kernels below.
+const F32: u8 = 0;
+const F16: u8 = 1;
+const BF16: u8 = 2;
 
-/// Row of half floats times float activations, widened with F16C.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut i = 0;
-    // SAFETY: the caller guarantees `row` holds `n` halves and `x` is valid
-    // for `n` reads.
-    unsafe {
-        while i + 16 <= n {
-            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2) as *const __m128i));
-            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2 + 16) as *const __m128i));
-            acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x.add(i)), acc0);
-            acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x.add(i + 8)), acc1);
-            i += 16;
-        }
-        let mut sum = hsum(_mm256_add_ps(acc0, acc1));
-        while i < n {
-            let half = (row.add(i * 2) as *const u16).read_unaligned();
-            sum += f16_to_f32(half) * *x.add(i);
-            i += 1;
-        }
-        sum
-    }
-}
-
-/// Row of brain floats times float activations.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
-    let mut acc = _mm256_setzero_ps();
-    let mut i = 0;
-    // SAFETY: as in `row_f16`.
-    unsafe {
-        while i + 8 <= n {
-            let halves = _mm_loadu_si128(row.add(i * 2) as *const __m128i);
-            // A brain float is the top 16 bits of an f32.
-            let w = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(halves)));
-            acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x.add(i)), acc);
-            i += 8;
-        }
-        let mut sum = hsum(acc);
-        while i < n {
-            let half = (row.add(i * 2) as *const u16).read_unaligned();
-            sum += f32::from_bits((half as u32) << 16) * *x.add(i);
-            i += 1;
-        }
-        sum
-    }
-}
-
-/// The four-vector kernels of the float rows. See [`DotFloat4`].
-fn row_float4(ty: TensorType) -> Option<DotFloat4> {
-    match ty {
-        TensorType::F32 => Some(row_f32_4),
-        TensorType::F16 => Some(row_f16_4),
-        TensorType::BF16 => Some(row_bf16_4),
-        _ => None,
-    }
-}
-
-/// [`dot`] of two vectors with one row: its four sums of each, in its
-/// order, so each result is the bits of a call of [`dot`]. Inlined into
-/// [`row_f32_4`], which release builds' small threshold would not do for
-/// two calls without the hint.
+/// Elements `i..i + 8` of a row of floats, as 32-bit ones.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn dot2(a: *const f32, b: [*const f32; 2], n: usize) -> [f32; 2] {
-    let mut acc = [[_mm256_setzero_ps(); 4]; 2];
-    let mut i = 0;
-    // SAFETY: the caller guarantees every pointer is valid for `n` reads,
-    // and every access below stays under `n`.
+unsafe fn eight<const KIND: u8>(row: *const u8, i: usize) -> __m256 {
+    // SAFETY: the caller guarantees that the row holds the eight.
     unsafe {
-        while i + 32 <= n {
-            // Not an array's `map`: its closure would not have AVX2.
-            let w = [
-                _mm256_loadu_ps(a.add(i)),
-                _mm256_loadu_ps(a.add(i + 8)),
-                _mm256_loadu_ps(a.add(i + 16)),
-                _mm256_loadu_ps(a.add(i + 24)),
-            ];
-            for (acc, b) in acc.iter_mut().zip(b) {
-                for (k, (acc, w)) in acc.iter_mut().zip(w).enumerate() {
-                    *acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(b.add(i + 8 * k)), *acc);
+        match KIND {
+            F32 => _mm256_loadu_ps(row.add(i * 4) as *const f32),
+            F16 => _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2) as *const __m128i)),
+            // A brain float is the top 16 bits of an f32.
+            _ => {
+                let shorts = _mm_loadu_si128(row.add(i * 2) as *const __m128i);
+                _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(shorts)))
+            }
+        }
+    }
+}
+
+/// Element `i` of a row of floats.
+#[inline]
+unsafe fn one<const KIND: u8>(row: *const u8, i: usize) -> f32 {
+    // SAFETY: the caller guarantees that the row holds it.
+    unsafe {
+        match KIND {
+            F32 => (row.add(i * 4) as *const f32).read_unaligned(),
+            F16 => f16_to_f32((row.add(i * 2) as *const u16).read_unaligned()),
+            _ => bf16_to_f32((row.add(i * 2) as *const u16).read_unaligned()),
+        }
+    }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+///
+/// Each output has one sum of eight lanes, so what it is does not depend on
+/// the others. A sum alone would wait for the one before it: a multiply-add
+/// takes four cycles, and two can start in each. So several outputs are made
+/// side by side, twelve where the registers hold their sums, the vectors in
+/// groups of up to four. The group stays in the nearest cache while every
+/// row meets it.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn mul_floats<const KIND: u8>(
+    a: FloatRows,
+    x: Vectors,
+    n: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    let mut v = 0;
+    while v < x.count {
+        let group = (x.count - v).min(4);
+        // SAFETY: the vectors and the outputs from `v` on are the caller's.
+        unsafe {
+            let x = (x.data.add(v * x.stride), x.stride);
+            let out = (out.add(v * out_stride), out_stride);
+            match group {
+                4 => mul_group::<KIND, 3, 4>(a, x, n, out),
+                3 => mul_group::<KIND, 4, 3>(a, x, n, out),
+                2 => mul_group::<KIND, 4, 2>(a, x, n, out),
+                _ => mul_group::<KIND, 4, 1>(a, x, n, out),
+            }
+        }
+        v += group;
+    }
+}
+
+/// Every row with a group of `V` vectors, `R` rows at a time. `x` and `out`
+/// come with their strides.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn mul_group<const KIND: u8, const R: usize, const V: usize>(
+    a: FloatRows,
+    x: (*const f32, usize),
+    n: usize,
+    (out, out_stride): (*mut f32, usize),
+) {
+    let mut r = 0;
+    // SAFETY: rows below `a.count` and their outputs are the caller's.
+    unsafe {
+        while r + R <= a.count {
+            let rows = (a.data.add(r * a.stride), a.stride);
+            mul_block::<KIND, R, V>(rows, x, n, (out.add(r), out_stride));
+            r += R;
+        }
+        while r < a.count {
+            let rows = (a.data.add(r * a.stride), a.stride);
+            mul_block::<KIND, 1, V>(rows, x, n, (out.add(r), out_stride));
+            r += 1;
+        }
+    }
+}
+
+/// `R` rows with `V` vectors: a sum of eight lanes for each pair.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn mul_block<const KIND: u8, const R: usize, const V: usize>(
+    (a, a_stride): (*const u8, usize),
+    (x, x_stride): (*const f32, usize),
+    n: usize,
+    (out, out_stride): (*mut f32, usize),
+) {
+    let mut sums = [[_mm256_setzero_ps(); R]; V];
+    let mut i = 0;
+    // SAFETY: the caller guarantees `R` rows and `V` vectors of `n` elements
+    // and an output for each pair.
+    unsafe {
+        while i + 8 <= n {
+            let mut rows = [_mm256_setzero_ps(); R];
+            for (r, row) in rows.iter_mut().enumerate() {
+                *row = eight::<KIND>(a.add(r * a_stride), i);
+            }
+            for (v, sums) in sums.iter_mut().enumerate() {
+                let value = _mm256_loadu_ps(x.add(v * x_stride + i));
+                for (sum, row) in sums.iter_mut().zip(rows) {
+                    *sum = _mm256_fmadd_ps(row, value, *sum);
                 }
             }
-            i += 32;
-        }
-        while i + 8 <= n {
-            let w = _mm256_loadu_ps(a.add(i));
-            for (acc, b) in acc.iter_mut().zip(b) {
-                acc[0] = _mm256_fmadd_ps(w, _mm256_loadu_ps(b.add(i)), acc[0]);
-            }
             i += 8;
         }
-        let mut sums = [0.0; 2];
-        for ((sum, acc), b) in sums.iter_mut().zip(acc).zip(b) {
-            let [a0, a1, a2, a3] = acc;
-            *sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
-            for t in i..n {
-                *sum += a.add(t).read_unaligned() * b.add(t).read_unaligned();
+        for (v, sums) in sums.iter().enumerate() {
+            for (r, &sum) in sums.iter().enumerate() {
+                let mut sum = hsum(sum);
+                for t in i..n {
+                    sum += one::<KIND>(a.add(r * a_stride), t) * *x.add(v * x_stride + t);
+                }
+                *out.add(v * out_stride + r) += sum;
             }
         }
-        sums
     }
 }
 
-/// Four vectors against a row of f32 bytes, two at a time: [`dot`] keeps
-/// four sums of each, and sixteen would not leave registers for the row.
+/// See [`Widen`](super::Widen).
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_f32_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
-    let row = row as *const f32;
-    // SAFETY: forwarded contract.
-    let ([s0, s1], [s2, s3]) = unsafe { (dot2(row, [x[0], x[1]], n), dot2(row, [x[2], x[3]], n)) };
-    [s0, s1, s2, s3]
-}
-
-/// Four vectors against a row of half floats, each widened once: the two
-/// sums of [`row_f16`] for each vector, in its order.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_f16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
-    let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+unsafe fn widen<const KIND: u8>(row: *const u8, out: *mut f32, n: usize) {
     let mut i = 0;
-    // SAFETY: the caller guarantees `row` holds `n` halves and every vector
-    // is valid for `n` reads.
-    unsafe {
-        while i + 16 <= n {
-            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2) as *const __m128i));
-            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2 + 16) as *const __m128i));
-            for (acc, &x) in acc.iter_mut().zip(x) {
-                acc[0] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x.add(i)), acc[0]);
-                acc[1] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x.add(i + 8)), acc[1]);
-            }
-            i += 16;
-        }
-        let mut sums = [0.0; 4];
-        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
-            *sum = hsum(_mm256_add_ps(acc[0], acc[1]));
-            for t in i..n {
-                let half = (row.add(t * 2) as *const u16).read_unaligned();
-                *sum += f16_to_f32(half) * *x.add(t);
-            }
-        }
-        sums
-    }
-}
-
-/// Four vectors against a row of brain floats, each widened once, in the
-/// order of [`row_bf16`].
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_bf16_4(row: *const u8, x: &[*const f32; 4], n: usize) -> [f32; 4] {
-    let mut acc = [_mm256_setzero_ps(); 4];
-    let mut i = 0;
-    // SAFETY: as in `row_f16_4`.
+    // SAFETY: the caller guarantees `n` elements in the row and room for as
+    // many at `out`.
     unsafe {
         while i + 8 <= n {
-            let halves = _mm_loadu_si128(row.add(i * 2) as *const __m128i);
-            let w = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(halves)));
-            for (acc, &x) in acc.iter_mut().zip(x) {
-                *acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x.add(i)), *acc);
-            }
+            _mm256_storeu_ps(out.add(i), eight::<KIND>(row, i));
             i += 8;
         }
-        let mut sums = [0.0; 4];
-        for ((sum, acc), &x) in sums.iter_mut().zip(acc).zip(x) {
-            *sum = hsum(acc);
-            for t in i..n {
-                let half = (row.add(t * 2) as *const u16).read_unaligned();
-                *sum += f32::from_bits((half as u32) << 16) * *x.add(t);
-            }
+        while i < n {
+            *out.add(i) = one::<KIND>(row, i);
+            i += 1;
         }
-        sums
     }
 }
 

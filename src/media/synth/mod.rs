@@ -28,9 +28,12 @@
 //! | `pocket.rs`     | Pocket TTS's flow and Mimi, and its encoder of voices.        |
 //! | `moshi.rs`      | Moshi's ear and voice: Mimi's codes, the depformer.           |
 //! | `dac.rs`        | The decoder of codes that Qwen3-TTS and Fish S2 share.        |
+//! | `windowed.rs`   | The transformer inside it, whose rows look back over a window. |
+//! | `dacencoder.rs` | Fish S2's encoder of sound to codes, to clone a voice with.   |
 //! | `qwen3tts.rs`   | Qwen3-TTS: its code predictor and decoder.                    |
 //! | `ecapa.rs`      | Qwen3-TTS's encoder of speakers, an ECAPA-TDNN.               |
 //! | `fish.rs`       | Fish Audio S2 Pro: its fast AR and the Fish DAC.              |
+//! | `drama3.rs`     | Fish Audio Drama 3: its codebook tower, and the Fish DAC.     |
 //! | `zonos3.rs`     | ZONOS3's heads of codes, its voices, and its codec.           |
 //! | `zac.rs`        | ZONOS3's codec decoder: codes to spectra.                     |
 //! | `zacwave.rs`    | ZONOS3's two spectra to one wave at 44.1 kHz.                 |
@@ -38,38 +41,62 @@
 //! | `voxcpm2.rs`    | VoxCPM2's latents of a hidden state, and their sound.         |
 //! | `audiovae.rs`   | VoxCPM2's AudioVAE: latents to sound, and sound to latents.   |
 //! | `kokoro.rs`     | Kokoro's StyleTTS 2: durations, pitch, iSTFTNet.              |
+//! | `tinyvoca.rs`   | tiny-voca: durations, pitch, and pulses and noise in filters. |
+//! | `lettersound.rs` | Its network that says words no dictionary has.               |
 //! | `chatterbox.rs` | Chatterbox's S3Gen: speech tokens to mel frames, and a wave.  |
 //! | `cfm.rs`        | Its flow: noise to mel frames, by flow matching.              |
 //! | `hift.rs`       | Its vocoder, HiFT: mel frames to a wave.                      |
+//! | `chattervoice.rs` | The voice of a recording, for Chatterbox.                   |
+//! | `voiceencoder.rs` | Its LSTM that tells the talker who is speaking.             |
+//! | `s3tokenizer.rs` | Its tokenizer of speech: 25 tokens a second.                 |
+//! | `campplus.rs`   | Its encoder of speakers for the flow, CAM++.                  |
+//! | `yue2.rs`       | YuE2: the codes of a song to latents, by flow matching.       |
+//! | `music3.rs`     | MiniMax Music 3: codes, a flow over windows, and stereo sound. |
+//! | `oobleck.rs`    | Oobleck, which makes sound of latents, in pieces.             |
 
 mod audiovae;
+mod campplus;
 mod cfm;
 mod chatterbox;
+mod chattervoice;
 mod conv;
 mod dac;
+mod dacencoder;
+mod drama3;
 mod ecapa;
 mod fish;
 mod hift;
 pub mod kokoro;
+mod lettersound;
 mod lfm3codec;
 mod lfm3speech;
 mod mect;
 mod mimi;
 mod moshi;
+pub mod music3;
+mod oobleck;
 mod pocket;
 mod predictor;
 mod qwen3tts;
 mod random;
+mod s3tokenizer;
 mod soprano;
 mod stack;
+pub mod tinyvoca;
+mod voiceencoder;
 pub mod voxcpm2;
 mod waveconv;
+mod windowed;
+pub mod yue2;
 mod zac;
 mod zacwave;
 pub mod zonos3;
 
 pub use chatterbox::{Chatterbox, Reference, SILENCE, StoredVoice, XVECTOR};
+pub use chattervoice::ChatterVoice;
 pub use dac::{Dac, DacFamily, DacState};
+pub use dacencoder::{DAC_RATE, DacEncoder};
+pub use drama3::{Drama3, Drama3State};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;
 pub use kokoro::Kokoro;
@@ -78,6 +105,7 @@ pub use lfm3speech::{DepthDecoder, Frame, Sampling};
 pub use mect::Mect;
 pub(crate) use mimi::SAMPLE_RATE as MIMI_RATE;
 pub use moshi::{Moshi, MoshiEar, MoshiEarState, MoshiFrame, MoshiState};
+pub use music3::Music3;
 pub(crate) use pocket::PocketVoice;
 pub use pocket::{PocketState, PocketStep, PocketTts};
 pub(crate) use predictor::sample;
@@ -85,7 +113,9 @@ pub use predictor::{CodeFrame, CodeSampling, Nucleus};
 pub use qwen3tts::Qwen3Tts;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
+pub use tinyvoca::TinyVoca;
 pub use voxcpm2::VoxCpm2;
+pub use yue2::Yue2;
 pub use zonos3::Zonos3;
 
 use super::Projector;
@@ -149,20 +179,30 @@ pub enum Synth {
     /// Fish S2 Pro's fast AR, which makes the rest of a frame of codes, and
     /// the Fish DAC.
     FishS2(Box<FishS2>),
+    /// Drama 3's codebook tower, which makes the rest of a frame of codes
+    /// from every row so far, and the Fish DAC.
+    Drama3(Box<Drama3>),
     /// VoxCPM2's, which makes latents of hidden states by flow matching,
     /// and a wave of the latents.
     VoxCpm2(Box<VoxCpm2>),
     /// Kokoro's StyleTTS 2, which makes a wave of an ALBERT's states.
     Kokoro(Box<Kokoro>),
+    /// tiny-voca's, which makes a wave of its encoder's states.
+    TinyVoca(Box<TinyVoca>),
     /// Chatterbox's S3Gen, which makes a wave of speech tokens in the voice
     /// of a reference.
     Chatterbox(Box<Chatterbox>),
+    /// YuE2's second transformer, which makes latents of a song's codes by
+    /// flow matching, and their decoder.
+    Yue2(Box<Yue2>),
+    /// MiniMax Music 3's decoder of codes, its flow, which makes latents of
+    /// the hidden states behind them, and their decoder.
+    Music3(Box<Music3>),
 }
 
 impl Synth {
-    /// Binds the synthesizer of `projector`, by its kind. A kind that this
-    /// engine does not run is unsupported, and says whether llama.cpp
-    /// knows it.
+    /// Binds the synthesizer of `projector`, by its kind. This engine runs
+    /// all that llama.cpp does, and another is unsupported.
     pub fn bind(projector: &Projector) -> Result<Synth> {
         let Some(settings) = projector.synth() else {
             return Err(Error::invalid(
@@ -190,12 +230,13 @@ impl Synth {
             "zonos3_gen" => Ok(Synth::Zonos3(Box::new(Zonos3::bind(projector)?))),
             "qwen3tts_gen" => Ok(Synth::Qwen3Tts(Box::new(Qwen3Tts::bind(projector)?))),
             "fish_s2_gen" => Ok(Synth::FishS2(Box::new(FishS2::bind(projector)?))),
+            "drama3_gen" => Ok(Synth::Drama3(Box::new(Drama3::bind(projector)?))),
             "voxcpm2_gen" => Ok(Synth::VoxCpm2(Box::new(VoxCpm2::bind(projector)?))),
             "kokoro" => Ok(Synth::Kokoro(Box::new(Kokoro::bind(projector)?))),
+            "tiny_voca" => Ok(Synth::TinyVoca(Box::new(TinyVoca::bind(projector)?))),
             "chatterbox" => Ok(Synth::Chatterbox(Box::new(Chatterbox::bind(projector)?))),
-            _ if format_of(kind).is_some() => Err(Error::unsupported(format!(
-                "the synthesizer '{kind}', which llama.cpp runs and SmaLLM does not yet"
-            ))),
+            "yue2_gen" => Ok(Synth::Yue2(Box::new(Yue2::bind(projector)?))),
+            "minimax_music3_gen" => Ok(Synth::Music3(Box::new(Music3::bind(projector)?))),
             _ => Err(Error::unsupported(format!(
                 "a synthesizer of the kind '{kind}', which llama.cpp does not know either"
             ))),
@@ -212,9 +253,13 @@ impl Synth {
             Synth::Zonos3(_) => "zonos3_gen",
             Synth::Qwen3Tts(_) => "qwen3tts_gen",
             Synth::FishS2(_) => "fish_s2_gen",
+            Synth::Drama3(_) => "drama3_gen",
             Synth::VoxCpm2(_) => "voxcpm2_gen",
             Synth::Kokoro(_) => "kokoro",
+            Synth::TinyVoca(_) => "tiny_voca",
             Synth::Chatterbox(_) => "chatterbox",
+            Synth::Yue2(_) => "yue2_gen",
+            Synth::Music3(_) => "minimax_music3_gen",
         }
     }
 
@@ -245,14 +290,16 @@ mod tests {
     }
 
     #[test]
-    fn kinds_this_engine_does_not_run_are_unsupported() {
-        for (kind, known) in [("tiny_voca", true), ("made_up_gen", false)] {
-            let error = Synth::bind(&synth_of(kind)).err().expect("not bound");
-            assert!(matches!(error, Error::Unsupported(_)), "{kind}: {error}");
-            let message = error.to_string();
-            assert!(message.contains(kind), "{message}");
-            assert_eq!(message.contains("llama.cpp runs"), known, "{message}");
+    fn kinds_are_those_of_llama_cpp() {
+        let error = |kind: &str| Synth::bind(&synth_of(kind)).err().expect("not bound");
+        // Each known kind gets as far as its weights, which are missing.
+        for (kind, ..) in KINDS {
+            let error = error(kind);
+            assert!(!matches!(error, Error::Unsupported(_)), "{kind}: {error}");
         }
+        let error = error("made_up_gen");
+        assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("made_up_gen"), "{error}");
         assert_eq!(format_of("yue2_gen"), Some((48_000, 2)));
         assert_eq!(format_of("soprano"), Some((32_000, 1)));
         assert_eq!(format_of("ultravox"), None);

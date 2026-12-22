@@ -399,6 +399,12 @@ pub(crate) fn stacked(projector: &Projector, name: &str) -> Result<(Linear, usiz
 /// they tie, cut by `top_k` and `top_p` as `sampling.nucleus` says, and the
 /// first code at which the probabilities so far pass `draw`, as llama.cpp
 /// draws in its graph.
+///
+/// The order the codes are passed in says which of them a number draws, and
+/// not how likely each is. Without a cut by `top_p`, it is that of llama.cpp's
+/// graph on a CPU, so that the same numbers draw the same codes: ggml gives
+/// the best of a top-k with the first two changed over, and without a top-k
+/// the codes are in the order they have.
 pub(crate) fn sample(scores: &[f32], sampling: &CodeSampling, draw: f32) -> u32 {
     if scores.is_empty() {
         return 0;
@@ -417,10 +423,11 @@ pub(crate) fn sample(scores: &[f32], sampling: &CodeSampling, draw: f32) -> u32 
         let (a_score, b_score) = (scores[a as usize], scores[b as usize]);
         b_score.total_cmp(&a_score).then(a.cmp(&b))
     });
+    let best = scores[order[0] as usize];
     // The probabilities of `order`'s codes among themselves, at `temperature`.
     let probabilities = |order: &[u32], temperature: f32| -> Vec<f64> {
         let scaled = |code: u32| f64::from(scores[code as usize]) / f64::from(temperature);
-        let top = scaled(order[0]);
+        let top = f64::from(best) / f64::from(temperature);
         let powers: Vec<f64> = order
             .iter()
             .map(|&code| (scaled(code) - top).exp())
@@ -448,6 +455,10 @@ pub(crate) fn sample(scores: &[f32], sampling: &CodeSampling, draw: f32) -> u32 
                     })
                     .count();
                 order.truncate(kept.max(1));
+            } else if order.len() < scores.len() {
+                order.swap(0, 1);
+            } else {
+                order.sort_unstable();
             }
         }
         Nucleus::Untempered | Nucleus::Within => {
@@ -482,14 +493,14 @@ pub(crate) fn sample(scores: &[f32], sampling: &CodeSampling, draw: f32) -> u32 
 }
 
 /// RMS norm of `x`, times `gain`.
-fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
+pub(super) fn rms_norm(x: &mut [f32], gain: &[f32], eps: f32) {
     let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
     let scale = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
     x.iter_mut().zip(gain).for_each(|(v, g)| *v *= scale * g);
 }
 
 /// `x += y`.
-fn add(x: &mut [f32], y: &[f32]) {
+pub(super) fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(a, b)| *a += b);
 }
 
@@ -685,18 +696,22 @@ pub(crate) mod tests {
             top_p: 1.0,
             nucleus: Nucleus::Tempered,
         };
-        // Best first: 1, 3, 2, 0, 4. A small draw is the first of them, a
-        // large one the last.
-        assert_eq!(sample(&scores, &warm, 0.0), 1);
+        // All of them, in their own order. A small draw is the first of
+        // them, a large one the last.
+        assert_eq!(sample(&scores, &warm, 0.0), 0);
         assert_eq!(sample(&scores, &warm, 0.999_999), 4);
-        // Codes 1 and 3 hold e^3 / (2 e^3 + e^2 + e + e^-1) each.
+        // Code 0 holds e / (2 e^3 + e^2 + e + e^-1), and code 1 comes next.
         let total = 2.0 * 3f64.exp() + 2f64.exp() + 1f64.exp() + (-1f64).exp();
-        let first = 3f64.exp() / total;
-        assert_eq!(sample(&scores, &warm, (first - 0.01) as f32), 1);
-        assert_eq!(sample(&scores, &warm, (first + 0.01) as f32), 3);
-        // The best two alone.
+        let first = 1f64.exp() / total;
+        assert_eq!(sample(&scores, &warm, (first - 0.01) as f32), 0);
+        assert_eq!(sample(&scores, &warm, (first + 0.01) as f32), 1);
+        // The best two alone, and the best three, the second one first.
         let two = CodeSampling { top_k: 2, ..warm };
-        assert_eq!(sample(&scores, &two, 0.999), 3);
+        assert_eq!(sample(&scores, &two, 0.49), 3);
+        assert_eq!(sample(&scores, &two, 0.51), 1);
+        let three = CodeSampling { top_k: 3, ..warm };
+        assert_eq!(sample(&scores, &three, 0.0), 3);
+        assert_eq!(sample(&scores, &three, 0.999), 2);
         // A low temperature makes the best one all but certain.
         let cold = CodeSampling {
             temperature: 0.01,

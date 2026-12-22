@@ -337,6 +337,7 @@ once made prompts 2.3 times slower without changing a result.
 | `avx2+avx512vnni` | x86-64 with AVX-512's form of it: AMD's Zen 4, Intel's 10th and 11th generation Core | `vpdpbusd` for tiles, in registers of 256 bits |
 | `neon` | Every ARM64 CPU | `smull` and pairwise adds |
 | `neon+dotprod` | ARM64 with the dot product extension, such as the Raspberry Pi 5 and the RK3588 | `sdot` |
+| `rvv128`, `rvv256`, `rvv512`, `rvv1024` | 64-bit RISC-V with vectors of version 1.0, in registers of that many bits | `vwmacc.vx` for tiles, `vwmul.vv` for rows |
 | `exact` | Everything. For measuring accuracy. | None: weights are expanded to floats. |
 
 The backend is chosen once, when the process starts, from what the CPU
@@ -375,6 +376,15 @@ the tile's offsets. NEON's `sdot` multiplies signed bytes, so NEON tiles go
 the other way: a format's zero point (8 for Q4_0, 32 for Q6_K) comes off the
 weights at fill time, and the tiles of most formats need no offset term.
 
+RISC-V's vectors have no multiply that adds four bytes in a lane, so their
+tiles take one column at a time instead of four. A register holds a weight
+of each row, as many rows as it has bytes (32 on a CPU with registers of 256
+bits), and one multiply takes a whole column times one activation. The
+products are added in 16 bits for as long as the format's weights let them
+fit: 32 columns of Q4_0, 2 of Q8_0. Rust has no intrinsics for these
+instructions, so the kernels are inline assembly, built for three sizes of
+registers and chosen when the process starts.
+
 A tile meets four vectors at once, with AVX2 and with NEON's dot product
 extension, so each weight register loaded serves four. On NEON `sdot` by
 lane repeats four bytes of one vector across the register. On x86 they are
@@ -410,6 +420,26 @@ four sums in the lanes of one register, four scales gathered and converted
 at once, and the format's zero point taken off through the activations'
 sums. Reading four rows at once shares more work, but four streams 1 KB
 apart came from memory 20 to 50 percent slower on a Cortex-A76.
+
+### Rows of floats
+
+Weights that are floats, in 32 bits or 16, are multiplied as they are
+(`mul_f32` and its kin in each backend). Every output is one running sum with
+as many lanes as a register has. It is the same sum whatever else is computed
+beside it, so a token's results do not depend on its batch here either.
+
+A sum alone leaves a core waiting: a multiply-add takes four cycles, and two
+can start in each. So a batch's outputs are made in blocks whose sums fill the
+registers, three rows with four vectors on AVX2 and four with four on NEON.
+Rows of 16-bit floats are widened once for the whole batch. The inputs are
+taken 1,024 at a time, which keeps the vectors in the first cache and a set of
+24 rows in the second. A lone vector meets four rows at a time, or two on ARM,
+and each row is read from its start to its end, since few long streams come
+from memory faster than many short ones.
+
+Qwen2.5 0.5B in 16-bit floats reads its prompt at 1,104 tokens per second this
+way on eight cores of an i7-14700K. One row and one vector at a time gave 532,
+and llama.cpp's 712.
 
 ## Attention and the key/value cache
 
@@ -962,6 +992,13 @@ makes the sound: a transformer over a window of frames and a DAC of
 SnakeBeta activations for the first two (`dac.rs`), and one that ends in two
 spectra for ZONOS3 (`zac.rs`, `zacwave.rs`).
 
+Drama 3 speaks in frames too, but its small transformer, the codebook tower,
+looks back over every row the language model read, the prompt's as well
+(`drama3.rs`). It runs once a row, and each of its layers picks one more code
+of the frame. The language model writes 4,096 codes and the end of its turn,
+out of a vocabulary of 252,288 tokens, so `Session::logits_among` scores
+those alone.
+
 VoxCPM2 and Chatterbox Turbo match flows: noise becomes latents, or a mel
 spectrogram, in a few steps of a small transformer. VoxCPM2 does that for
 each hidden state of its language model, 0.16 seconds at a time, and its
@@ -972,11 +1009,41 @@ speech tokens first, then `cfm.rs` makes the spectrogram of them and
 Kokoro is no language model. Its template turns the text into phonemes, an
 ALBERT reads them at once, and StyleTTS 2 predicts how long each lasts, its
 pitch and its energy, and makes the wave (`kokoro.rs`). It needs no session,
-so `Voice::say` speaks without one.
+so `Voice::say` speaks without one. tiny-voca works the same way at a tenth of
+the size. A small network says the words its dictionary does not have
+(`lettersound.rs`), and the wave is pulses at the pitch and noise, each through
+a filter that changes with the sound (`tinyvoca.rs`).
+
+YuE2 sings. Its language model writes a score in ABC notation, which is
+ordinary text, and then the codes of the song, 25 for a second. A second
+transformer of the same shape goes on from the first one's keys and values as
+if they were its own. It makes latents out of noise in 32 steps, each of whose
+rows attends to the whole song. `Session::beside` opens such a model on the
+cache of another, so the song is neither read nor kept twice. A stack of
+upsamplers (`oobleck.rs`) turns the latents into stereo sound, a piece at a
+time, exactly as it would the whole. Without a score the song is guided: the
+same codes are read after two prompts, and what the style adds is made
+stronger. `Session::eval_hidden_pair` reads both as one batch, which is nearly
+twice as fast as one after the other.
+
+MiniMax Music 3 sings too, a frame each 40 ms. Its language model picks the
+first of a frame's eight codes, and a small transformer the others, both guided
+as YuE2 is (`Stack::cache_of` runs the pair side by side). The sound is not
+made of the codes but of the eight hidden states behind them. A flow turns
+noise into latents beside those, in 30 steps of a transformer of 36 blocks,
+over windows of eight seconds. Each window starts from the latents that the
+one before has there, and only the middle of its sound is kept. The windows
+are made while the song is written, so a long song needs no more memory than a
+short one.
 
 A voice to clone is read by an encoder of speakers beside the synthesizer:
 Mimi's for Pocket TTS, an ECAPA-TDNN for Qwen3-TTS, MECT-B2 for ZONOS3 and
-the AudioVAE's own for VoxCPM2. Its rows go into the prompt.
+the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and Drama
+3 read the recording as codes of their own codec (`dacencoder.rs`), as if they
+had said it themselves. Chatterbox Turbo needs three encoders: one tells the talker who speaks
+(`voiceencoder.rs`), one writes the recording as speech tokens
+(`s3tokenizer.rs`), and one tells the flow whose voice to make
+(`campplus.rs`).
 
 ## Hearing
 
@@ -1091,8 +1158,6 @@ prompt with one.
 
 - NPUs, and some kinds of models on GPUs.
 - Images and sounds are read on the CPU alone.
-- Four of llama.cpp's 14 synthesizers are not in yet: Drama 3's, tiny-voca's,
-  YuE 2's and MiniMax Music 3's.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

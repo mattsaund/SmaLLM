@@ -31,8 +31,9 @@ impl Complex {
         Complex::new(angle.cos() as f32, angle.sin() as f32)
     }
 
+    /// The product of the two.
     #[inline(always)]
-    fn mul(self, other: Complex) -> Complex {
+    pub fn times(self, other: Complex) -> Complex {
         Complex::new(
             self.re * other.re - self.im * other.im,
             self.re * other.im + self.im * other.re,
@@ -156,7 +157,7 @@ impl Fft {
     fn butterfly2(&self, out: &mut [Complex], stride: usize, m: usize) {
         let (low, high) = out.split_at_mut(m);
         for (index, (a, b)) in low.iter_mut().zip(high).enumerate() {
-            let t = b.mul(self.twiddles[index * stride]);
+            let t = b.times(self.twiddles[index * stride]);
             *b = a.sub(t);
             *a = a.add(t);
         }
@@ -165,9 +166,9 @@ impl Fft {
     fn butterfly4(&self, out: &mut [Complex], stride: usize, m: usize) {
         for index in 0..m {
             let twiddle = |times: usize| self.twiddles[times * index * stride];
-            let s0 = out[index + m].mul(twiddle(1));
-            let s1 = out[index + 2 * m].mul(twiddle(2));
-            let s2 = out[index + 3 * m].mul(twiddle(3));
+            let s0 = out[index + m].times(twiddle(1));
+            let s1 = out[index + 2 * m].times(twiddle(2));
+            let s2 = out[index + 3 * m].times(twiddle(3));
             let s5 = out[index].sub(s1);
             let first = out[index].add(s1);
             let s3 = s0.add(s2);
@@ -192,7 +193,7 @@ impl Fft {
                 let mut turn = 0;
                 for value in &scratch[1..] {
                     turn = (turn + stride * k) % self.n;
-                    sum = sum.add(value.mul(self.twiddles[turn]));
+                    sum = sum.add(value.times(self.twiddles[turn]));
                 }
                 out[k] = sum;
             }
@@ -245,7 +246,7 @@ impl RealFft {
             let even = a.add(b).scale(0.5);
             let odd = a.sub(b).scale(0.5);
             let odd = Complex::new(odd.im, -odd.re);
-            *bin = even.add(self.twiddles[k].mul(odd));
+            *bin = even.add(self.twiddles[k].times(odd));
         }
     }
 
@@ -263,7 +264,7 @@ impl RealFft {
                 let (a, b) = (bins[k], bins[half - k].conj());
                 let even = a.add(b);
                 // The odd samples' spectrum, turned back by the twiddle.
-                let odd = a.sub(b).mul(self.twiddles[k].conj());
+                let odd = a.sub(b).times(self.twiddles[k].conj());
                 Complex::new(even.re - odd.im, even.im + odd.re)
             })
             .collect();
