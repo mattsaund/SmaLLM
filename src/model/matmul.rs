@@ -52,8 +52,9 @@ const INLINE_QUANTIZE: usize = 16 * 1024;
 /// front.
 pub const TILE_BATCH: usize = 8;
 
-/// The most rows any backend puts in a tile.
-const MAX_TILE_ROWS: usize = 8;
+/// The most rows any backend puts in a tile. RISC-V's have a row for each byte
+/// of a vector.
+const MAX_TILE_ROWS: usize = if cfg!(target_arch = "riscv64") { 64 } else { 8 };
 
 /// The most tiles a thread fills before it passes the vectors over them.
 const MAX_TILES: usize = 3;

@@ -781,21 +781,21 @@ fn every_backend_fills_tiles_like_the_portable_fill() {
                         matrices.push(vec![fill; rows * row_bytes]);
                     }
                     for matrix in matrices {
-                        match kernels.signed_tiles() {
-                            true => expected.fill_signed(ty, height, &matrix, row_bytes),
-                            false => expected.fill(ty, height, &matrix, row_bytes),
+                        match (kernels.signed_tiles(), kernels.tile_run()) {
+                            (true, 1) => expected.fill_columns(ty, height, &matrix, row_bytes),
+                            (true, _) => expected.fill_signed(ty, height, &matrix, row_bytes),
+                            (false, _) => expected.fill(ty, height, &matrix, row_bytes),
                         }
                         kernels.fill_tile(&mut got, ty, &matrix, row_bytes);
                         let what = format!("{} {} {rows} rows of {n}", kernels.name, ty.name());
                         assert_eq!(
-                            (got.height, got.cols, got.signed, got.max, got.has_offset),
-                            (
-                                expected.height,
-                                expected.cols,
-                                expected.signed,
-                                expected.max,
-                                expected.has_offset
-                            ),
+                            (got.height, got.cols, got.run, got.reach),
+                            (expected.height, expected.cols, expected.run, expected.reach),
+                            "{what}"
+                        );
+                        assert_eq!(
+                            (got.signed, got.max, got.has_offset),
+                            (expected.signed, expected.max, expected.has_offset),
                             "{what}"
                         );
                         assert_eq!(&got.q[..], &expected.q[..], "{what}: weights");
@@ -848,6 +848,7 @@ fn tile_kernels_handle_the_whole_byte_range() {
                     let tile = Tile {
                         height,
                         cols: n,
+                        run: kernels.tile_run(),
                         q: q.as_slice().into(),
                         scale: values().as_slice().into(),
                         offset: values().as_slice().into(),
@@ -879,7 +880,7 @@ fn tile_kernels_handle_the_whole_byte_range() {
                         let mut magnitude = 0.0f64;
                         for col in 0..n {
                             let at = col / 16 * height + r;
-                            let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4] as f64;
+                            let weight = tile.q[tile.at(col, r)] as f64;
                             let act = acts.q[col] as f64 * acts.scale[col / group] as f64;
                             for term in [
                                 tile.scale[at] as f64 * weight * act,

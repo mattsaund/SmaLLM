@@ -5,13 +5,14 @@
 //! multiply, the activation vector is quantized to 8-bit integers once, and
 //! each weight row is then reduced with integer dot products.
 //!
-//! Three implementations exist, with identical results up to float rounding:
+//! Four implementations exist, with identical results up to float rounding:
 //!
 //! | Backend  | Used on                                   |
 //! |----------|-------------------------------------------|
 //! | `scalar` | Every target. The reference for the tests. |
 //! | `x86`    | x86-64 with AVX2, FMA and F16C.           |
 //! | `arm`    | AArch64 with NEON, and SDOT when present. |
+//! | `riscv`  | 64-bit RISC-V with vectors of version 1.0. |
 //!
 //! [`best`] picks one when the process starts.
 
@@ -19,6 +20,8 @@ mod scalar;
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
+#[cfg(target_arch = "riscv64")]
+mod riscv;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -141,6 +144,8 @@ pub struct Kernels {
     /// True when the tile kernels want signed tiles, from
     /// [`Tile::fill_signed`].
     signed_tiles: bool,
+    /// The columns its tiles take at a time ([`Tile::run`]).
+    tile_run: usize,
     tile_dot: TileDot,
     /// The kernel for four vectors at once, when the backend has one.
     tile_dot4: Option<TileDot4>,
@@ -663,6 +668,12 @@ impl Kernels {
         self.signed_tiles
     }
 
+    /// The columns this backend's tiles take at a time, 4 or 1. Those of 1
+    /// are filled as [`Tile::fill_columns`] fills them.
+    pub fn tile_run(&self) -> usize {
+        self.tile_run
+    }
+
     /// The kernel for tiles of decoded rows.
     pub fn tile_dot(&self) -> TileDot {
         self.tile_dot
@@ -735,7 +746,23 @@ pub fn prefetch(bytes: &[u8]) {
             use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
             _mm_prefetch::<_MM_HINT_T1>(address as *const i8);
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        // An instruction that does nothing on a CPU that does not know it.
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            std::arch::asm!(
+                ".option push",
+                ".option arch, +zicbop",
+                "prefetch.r 0({address})",
+                ".option pop",
+                address = in(reg) address,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )))]
         let _ = address;
     }
 }
@@ -771,7 +798,11 @@ pub fn best() -> &'static Kernels {
 pub fn available() -> Vec<&'static Kernels> {
     // Targets without a SIMD backend add nothing to the list.
     #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )),
         allow(unused_mut)
     )]
     let mut list = vec![scalar()];
@@ -782,6 +813,8 @@ pub fn available() -> Vec<&'static Kernels> {
             list.push(&arm::KERNELS_DOTPROD);
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    list.extend(riscv::kernels());
     #[cfg(target_arch = "x86_64")]
     {
         if x86::supported() {

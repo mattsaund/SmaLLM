@@ -65,6 +65,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         row_float4,
         tile_rows: 8,
         signed_tiles: false,
+        tile_run: 4,
         tile_dot,
         tile_dot4: Some(tile_dot4),
         tile_fill,

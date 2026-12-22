@@ -97,6 +97,7 @@ SmaLLM/
 │   │   ├── scalar.rs        portable kernels, the reference for the rest
 │   │   ├── x86.rs           AVX2 kernels
 │   │   ├── arm.rs           NEON kernels
+│   │   ├── riscv.rs         vectors of version 1.0, in inline assembly, for any size of register
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
 │   ├── image/               PNG and JPEG files to pixels, as stb_image makes them

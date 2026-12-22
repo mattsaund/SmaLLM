@@ -43,6 +43,7 @@ pub static KERNELS: Kernels = Kernels {
     // The portable tile kernel is the definition, not a fast path.
     tile_rows: 0,
     signed_tiles: false,
+    tile_run: 4,
     tile_dot,
     tile_dot4: None,
     tile_fill,
@@ -81,6 +82,7 @@ pub static EXACT: Kernels = Kernels {
     row_float4: |_| None,
     tile_rows: 0,
     signed_tiles: false,
+    tile_run: 4,
     tile_dot,
     tile_dot4: None,
     tile_fill,
@@ -1192,7 +1194,7 @@ pub(super) unsafe fn tile_dot(
                 let first = index * run;
                 for (offset, &value) in a[first..first + run].iter().enumerate() {
                     let col = first + offset;
-                    let weight = tile.q[(col / 4) * 4 * height + r * 4 + col % 4];
+                    let weight = tile.q[tile.at(col, r)];
                     integer += weight as i32 * value as i32;
                 }
                 let at = index * run / 16 * height + r;

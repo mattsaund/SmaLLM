@@ -331,8 +331,12 @@ jobs:
         env:
           RUSTFLAGS: ${{ env.SMALL_FLAGS }} -Cforce-unwind-tables=no
         run: |
+          # The list of addresses to adjust is packed, as on Linux, but not
+          # for NetBSD 10, whose programs crash with it.
+          packed=-Clink-arg=-Wl,--pack-dyn-relocs=relr
+          if [ "${{ matrix.os }}" = netbsd ]; then packed=; fi
           tools/cross_bsd.sh ${{ matrix.target }} rustc --release --locked -p smallm-program --bin smallm $SMALL_STD \
-            -- -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--pack-dyn-relocs=relr
+            -- -Clink-arg=-Wl,--icf=all $packed
           mkdir built
           mv "target/${{ matrix.target }}/release/smallm" built/
           curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf \

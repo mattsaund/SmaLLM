@@ -90,6 +90,7 @@ const fn kernels(
         // `sdot` multiplies signed bytes, so zero points come off the
         // weights at fill time instead of costing an offset pass.
         signed_tiles: true,
+        tile_run: 4,
         tile_dot,
         tile_dot4,
         tile_fill,
