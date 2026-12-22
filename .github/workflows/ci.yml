@@ -33,8 +33,52 @@ env:
   CHAT_MODEL_URL: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
 
 jobs:
+  # The models the tests run, fetched once for all jobs. Forty of them asking
+  # Hugging Face in the same minute are turned away. The cache keeps the files
+  # from one run to the next.
+  models:
+    name: fetch the test models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: models
+          # Raise the number when a model changes.
+          key: test-models-1
+
+      - name: Download
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models && cd models
+          curl -fL --retry 8 --retry-delay 15 -o stories260K.gguf "$MODELS_URL/stories260K.gguf"
+          curl -fL --retry 8 --retry-delay 15 -o stories15M-q4_0.gguf "$MODELS_URL/stories15M-q4_0.gguf"
+          curl -fL --retry 8 --retry-delay 15 -o SmolLM2-135M-Instruct-Q4_K_M.gguf "$CHAT_MODEL_URL"
+
+      # The checksums pin the files the golden results were made from.
+      - name: Check them
+        working-directory: models
+        run: |
+          sha256sum -c <<'EOF'
+          270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf
+          66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  stories15M-q4_0.gguf
+          2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d  SmolLM2-135M-Instruct-Q4_K_M.gguf
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: models
+          path: models
+
+      # Most jobs need no more than the smallest one, of a megabyte.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smallest-model
+          path: models/stories260K.gguf
+
   test:
     name: test on ${{ matrix.os }}
+    needs: models
     runs-on: ${{ matrix.os }}
     strategy:
       # Every platform runs even when one fails. Which ones broke is the
@@ -51,22 +95,14 @@ jobs:
           components: rustfmt, clippy
 
       # The golden tests compare the engine with llama.cpp on real models.
-      # The checksums pin the files the golden results were made from.
-      - name: Download the test models
+      - uses: actions/download-artifact@v8
+        with:
+          name: models
+          path: ${{ runner.temp }}/models
+
+      - name: Say where the models are
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/models"
-          cd "$RUNNER_TEMP/models"
-          curl -fL --retry 5 --retry-delay 5 -o stories260K.gguf "$MODELS_URL/stories260K.gguf"
-          curl -fL --retry 5 --retry-delay 5 -o stories15M-q4_0.gguf "$MODELS_URL/stories15M-q4_0.gguf"
-          curl -fL --retry 5 --retry-delay 5 -o SmolLM2-135M-Instruct-Q4_K_M.gguf "$CHAT_MODEL_URL"
-          cat > SHA256SUMS <<'EOF'
-          270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf
-          66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  stories15M-q4_0.gguf
-          2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d  SmolLM2-135M-Instruct-Q4_K_M.gguf
-          EOF
-          if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
-          echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+        run: echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
 
       # llama.cpp keeps tokenizer test files: vocabularies, tricky texts, and
       # the tokens each text becomes with the original tokenizer. They are
@@ -196,6 +232,7 @@ jobs:
   # 2006, without AVX2, and RISC-V's vectors as SpacemiT's K1 has them.
   emulated:
     name: test ${{ matrix.name }}
+    needs: models
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -221,17 +258,17 @@ jobs:
         if: matrix.qemu
         run: sudo apt-get update && sudo apt-get install -y qemu-user
 
-      - name: Download a test model
-        run: |
-          mkdir -p "$RUNNER_TEMP/models"
-          curl -fL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/models/stories260K.gguf" "$MODELS_URL/stories260K.gguf"
-          echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
 
       # Rust ships a linker and the C library for these targets, so no cross
       # compiler has to be installed. Cargo runs each test program through
       # the emulator.
       - name: Run the tests
         env:
+          SMALLM_TEST_MODELS: ${{ github.workspace }}/models
           SMALLM_TEST_REQUIRE: stories260K
         run: |
           name=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
@@ -247,6 +284,7 @@ jobs:
   # benchmark reports, which shows that they were the ones that ran.
   vectors:
     name: test RISC-V vectors of ${{ matrix.bits }} bits
+    needs: models
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -266,15 +304,14 @@ jobs:
       - name: Install QEMU
         run: sudo apt-get update && sudo apt-get install -y qemu-user && qemu-riscv64 --version
 
-      - name: Download the test models
-        run: |
-          mkdir -p "$RUNNER_TEMP/models"
-          curl -fL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/models/stories260K.gguf" "$MODELS_URL/stories260K.gguf"
-          curl -fL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" "$CHAT_MODEL_URL"
-          echo "SMALLM_TEST_MODELS=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: models
+          path: models
 
       - name: Run the kernels' tests and two models
         env:
+          SMALLM_TEST_MODELS: ${{ github.workspace }}/models
           SMALLM_TEST_REQUIRE: stories260K,SmolLM2-135M-Instruct-Q4_K_M
         run: |
           target=riscv64gc-unknown-linux-musl
@@ -288,6 +325,7 @@ jobs:
   # tools/test_system.sh says what runs there.
   elsewhere:
     name: test on ${{ matrix.name }}
+    needs: models
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -312,10 +350,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download a test model
-        run: |
-          mkdir -p models
-          curl -fL --retry 5 --retry-delay 5 -o models/stories260K.gguf "$MODELS_URL/stories260K.gguf"
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
 
       - name: Boot ${{ matrix.name }}
         uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
@@ -338,6 +376,7 @@ jobs:
   # Solaris, and a second illumos, from another project's machines.
   solaris:
     name: test on ${{ matrix.name }}
+    needs: models
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -347,10 +386,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download a test model
-        run: |
-          mkdir -p models
-          curl -fL --retry 5 --retry-delay 5 -o models/stories260K.gguf "$MODELS_URL/stories260K.gguf"
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
 
       - name: Test
         if: matrix.name == 'Solaris'
@@ -373,6 +412,7 @@ jobs:
   # the systems' own libraries.
   boards:
     name: test on ${{ matrix.name }}
+    needs: models
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -402,14 +442,17 @@ jobs:
       - name: Install clang and lld
         run: sudo apt-get update && sudo apt-get install -y clang lld
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: built
+
       - name: Build the tests and the program
         run: |
-          mkdir built
           tools/cross_bsd.sh ${{ matrix.target }} test --release --locked --no-run -p smallm --lib 2>&1 | tee build.txt
           cp "$(sed -n 's/.*(\(target[^)]*\)).*/\1/p' build.txt | tail -1)" built/tests
           tools/cross_bsd.sh ${{ matrix.target }} build --release --locked -p smallm-program
           cp "target/${{ matrix.target }}/release/smallm" built/
-          curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf "$MODELS_URL/stories260K.gguf"
           rm -rf target
 
       - name: Boot ${{ matrix.name }}
@@ -434,6 +477,7 @@ jobs:
   # one for a terminal there, as in Termux.
   android:
     name: test on Android
+    needs: models
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -445,19 +489,22 @@ jobs:
         with:
           targets: x86_64-linux-android,aarch64-linux-android
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: built
+
       - name: Build the tests and the program
         run: |
           tools=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$tools/x86_64-linux-android28-clang
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$tools/aarch64-linux-android28-clang
-          mkdir built
           cargo test --release --locked --no-run --target $TARGET -p smallm --lib 2>&1 | tee build.txt
           cp "$(sed -n 's/.*(\(target[^)]*\)).*/\1/p' build.txt | tail -1)" built/tests
           cargo build --release --locked --target $TARGET -p smallm-program
           cp target/$TARGET/release/smallm built/
           # For phones and tablets. The emulator here cannot run it.
           cargo build --release --locked --target aarch64-linux-android -p smallm-program
-          curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf "$MODELS_URL/stories260K.gguf"
 
       - name: Let the emulator use the processor
         run: |
@@ -524,6 +571,57 @@ jobs:
           if LC_ALL=C grep -n '[^ -~]' install.ps1; then
             echo "install.ps1 must be plain ASCII (lines above)"; exit 1
           fi
+
+  # install.sh on Linux as people have it: every package manager it knows, a
+  # C library that is not glibc, and old releases. Each distribution starts
+  # with curl and no more, takes the newest release's program, and then
+  # builds this commit with what the installer finds in its packages.
+  distributions:
+    name: install on ${{ matrix.name }}
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Debian 13, image: 'debian:13', prepare: apt-get update -qq && apt-get install -y -qq curl ca-certificates }
+          - { name: Ubuntu 22.04, image: 'ubuntu:22.04', prepare: apt-get update -qq && apt-get install -y -qq curl ca-certificates }
+          - { name: Fedora, image: 'fedora:latest', prepare: 'true' }
+          - { name: AlmaLinux 9, image: 'almalinux:9', prepare: 'true' }
+          - { name: Amazon Linux 2023, image: 'amazonlinux:2023', prepare: 'true' }
+          - { name: Arch Linux, image: 'archlinux:latest', prepare: 'true' }
+          - { name: openSUSE Tumbleweed, image: 'opensuse/tumbleweed:latest', prepare: 'true' }
+          - { name: Alpine Linux, image: 'alpine:latest', prepare: apk add --quiet curl }
+          - { name: Void Linux, image: 'ghcr.io/void-linux/void-glibc:latest', prepare: xbps-install -Suy xbps && xbps-install -Sy curl }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: smallest-model
+          path: models
+
+      - name: Install
+        run: |
+          docker run --rm -v "$PWD:/checkout:ro" "${{ matrix.image }}" sh -euc '
+            ${{ matrix.prepare }}
+            export SMALLM_YES=1 SMALLM_GPU=0
+            program=$HOME/.local/bin/smallm
+            try() {
+              "$program" version
+              "$program" run /checkout/models/stories260K.gguf "Once upon a time" -n 24 --temp 0
+              "$program" uninstall --yes
+              test ! -e "$program"
+            }
+            echo "== the release"
+            cd "$HOME" && sh /checkout/install.sh < /dev/null
+            try
+            echo "== from source"
+            cp -r /checkout "$HOME/smallm" && cd "$HOME/smallm"
+            SMALLM_FROM_SOURCE=1 sh install.sh < /dev/null
+            try
+          '
 
   # The installers end to end, the way someone would run them: from a
   # folder that is not the checkout. Pushes only, because a pull request's

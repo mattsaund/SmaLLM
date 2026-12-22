@@ -8,8 +8,8 @@
 # Every push to main runs all of it except the publishing, so by the time a
 # version is tagged its exact build has already passed here. To release:
 #
-#   1. Set `version` in Cargo.toml and in those of capi, cli, program and text, and give the version
-#      a section in CHANGELOG.md.
+#   1. Set `version` in Cargo.toml and in those of capi, cli, program and
+#      text, and give the version a section in CHANGELOG.md.
 #   2. Push to main, and wait for this and `ci` to pass.
 #   3. git tag v0.1.0 && git push origin v0.1.0
 #
@@ -92,6 +92,30 @@ jobs:
             echo "::error::CHANGELOG.md has no section for $version"
             exit 1
           fi
+
+      # For the jobs that try a program on its own system. It is fetched once,
+      # and kept from one run to the next, since Hugging Face turns away many
+      # who ask at the same time.
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: stories260K.gguf
+          key: test-model-1
+
+      - name: Fetch a test model
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 8 --retry-delay 15 -o stories260K.gguf \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+
+      - name: Check it
+        run: |
+          echo "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf" | sha256sum -c
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-model
+          path: stories260K.gguf
 
   build:
     name: build ${{ matrix.target }}
@@ -326,6 +350,12 @@ jobs:
       - name: Install clang and lld
         run: sudo apt-get update && sudo apt-get install -y clang lld
 
+      - &model
+        uses: actions/download-artifact@v8
+        with:
+          name: test-model
+          path: built
+
       # The program alone goes into the machine, not all it was made from.
       - name: Build the program
         env:
@@ -337,10 +367,7 @@ jobs:
           if [ "${{ matrix.os }}" = netbsd ]; then packed=; fi
           tools/cross_bsd.sh ${{ matrix.target }} rustc --release --locked -p smallm-program --bin smallm $SMALL_STD \
             -- -Clink-arg=-Wl,--icf=all $packed
-          mkdir built
           mv "target/${{ matrix.target }}/release/smallm" built/
-          curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf \
-            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
           rm -rf target
 
       - name: Boot ${{ matrix.os }} ${{ matrix.version }} on ${{ matrix.architecture }}
@@ -424,11 +451,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download a test model
-        run: |
-          mkdir built
-          curl -fL --retry 5 --retry-delay 5 -o built/stories260K.gguf \
-            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+      - *model
 
       - name: Boot ${{ matrix.os }} ${{ matrix.version }}
         uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
@@ -475,6 +498,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
+          pattern: smallm-*
           path: dist
           merge-multiple: true
 
