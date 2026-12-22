@@ -373,6 +373,26 @@ jobs:
             -C built smallm \
             -C "$GITHUB_WORKSPACE" README.md LICENSE \
             -C "$GITHUB_WORKSPACE/docs" smallm.1
+          # As a release holds it, for the installer.
+          mkdir release
+          cp smallm-*.tar.gz release/
+          (cd release && sha256sum smallm-*.tar.gz > SHA256SUMS)
+
+      # The installer has to find the package by the names this system gives
+      # its machine, and unpack it with the system's own programs. Where it
+      # does not, it builds from source without a word of complaint, so this
+      # looks for the line that only a package brings.
+      - &install
+        name: Install the package
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          here=$PWD
+          cd "$HOME"
+          SMALLM_YES=1 SMALLM_RELEASES="file://$here/release" sh "$here/install.sh" < /dev/null > install.txt 2>&1 || true
+          cat install.txt
+          grep -q 'matches the release' install.txt
+          "$HOME/.local/bin/smallm" version
+          "$HOME/.local/bin/smallm" uninstall --yes
 
       - &upload
         uses: actions/upload-artifact@v7
@@ -438,6 +458,7 @@ jobs:
           built/smallm run built/stories260K.gguf "Once upon a time" -n 24 --temp 0
 
       - *package
+      - *install
       - *upload
 
   publish:

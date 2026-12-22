@@ -34,6 +34,9 @@
 #   SMALLM_PREFIX=...       where the binary lands (default: ~/.local/bin, and
 #                           ~/config/non-packaged/bin on Haiku)
 #   SMALLM_FROM_SOURCE=1    build even where a download is available
+#   SMALLM_RELEASES=...     where the files of the release are, SHA256SUMS among
+#                           them. For a machine without internet, a folder:
+#                           file:///media/usb/smallm
 #   SMALLM_GPU=1 or 0       whether the Linux program should use GPUs
 #   SMALLM_YES=1            answer yes to every question, for scripts
 
@@ -344,7 +347,13 @@ pkg_install() {
     case "$manager" in
         apt-get) as_root apt-get update -qq && as_root apt-get install -y -qq "$package" ;;
         dnf | yum) as_root "$manager" install -y -q "$package" ;;
-        pacman) as_root pacman -S --noconfirm --needed "$package" ;;
+        pacman)
+            # A new system has no list of the packages there are.
+            if [ -z "$(ls /var/lib/pacman/sync 2>/dev/null)" ]; then
+                as_root pacman -Sy || return 1
+            fi
+            as_root pacman -S --noconfirm --needed "$package"
+            ;;
         zypper) as_root zypper --non-interactive install "$package" ;;
         apk) as_root apk add --quiet "$package" ;;
         xbps-install) as_root xbps-install -y "$package" ;;
@@ -374,6 +383,18 @@ need_curl() {
     else
         warn "Without" "curl, 'smallm pull' cannot download. Install curl to use it."
     fi
+}
+
+# need_unpacker: programs and sources come as .tar.gz files. The smallest
+# images of some Linux distributions have nothing to unpack one with.
+need_unpacker() {
+    for tool in tar gzip; do
+        have "$tool" && continue
+        warn "Missing" "$tool, which unpacks what is downloaded."
+        ask "Install it with the system's package manager?" || return 1
+        pkg_install "$tool" || return 1
+        log "Installed" "$tool"
+    done
 }
 
 # need_compiler: Rust links programs with the linker of a C compiler.
@@ -524,10 +545,16 @@ finish() {
         *":$PREFIX:"*) ;;
         *)
             warn "Path" "$PREFIX is not on your PATH. Add it with:"
-            case "${SHELL##*/}" in
+            # Nothing says which shell it is in a container.
+            shell=${SHELL:-sh}
+            case "${shell##*/}" in
                 fish) log "" "fish_add_path $PREFIX" ;;
                 zsh) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.zshrc" ;;
-                *) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.bashrc" ;;
+                bash) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.bashrc" ;;
+                csh | tcsh) log "" "echo 'set path = ($PREFIX \$path)' >> ~/.cshrc" ;;
+                # What the BSDs and the smallest systems have reads this one,
+                # when someone logs in.
+                *) log "" "echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.profile" ;;
             esac
             ;;
     esac
@@ -626,7 +653,7 @@ prebuilt() {
     slug=${REPO#https://github.com/}
     slug=${slug%.git}
     case "$slug" in *://* | */*/*) return 1 ;; */*) ;; *) return 1 ;; esac
-    base="https://github.com/$slug/releases/$release"
+    base="${SMALLM_RELEASES:-https://github.com/$slug/releases/$release}"
 
     log "Looking" "for a ready-made smallm for $target"
     progress 3 "looking for a release"
@@ -645,6 +672,10 @@ prebuilt() {
         warn "Missing" "no release has one for this machine, so it will be built from source"
         return 1
     fi
+    need_unpacker || {
+        warn "Failed" "nothing here can unpack it, so it will be built from source"
+        return 1
+    }
     fetch_to "$base/$archive" "$WORK/$archive" 5 90 || {
         warn "Failed" "the download broke off, so it will be built from source"
         return 1
@@ -692,6 +723,8 @@ fi
 
 [ -n "$WORK" ] || WORK="$(temp_dir)" || die "could not make a temporary directory"
 
+# The compiler comes first, since Rust's installer has a lot to say without one.
+need_compiler
 if ! have cargo; then
     if [ -x "$HOME/.cargo/bin/cargo" ]; then
         PATH="$HOME/.cargo/bin:$PATH"
@@ -718,7 +751,6 @@ if ! have cargo; then
     fi
 fi
 have cargo || die "cargo still not on PATH"
-need_compiler
 log "Found" "$(cargo --version 2>/dev/null || echo cargo)"
 
 if in_checkout; then
@@ -736,6 +768,7 @@ else
             https://github.com/*) ;;
             *) die "git is needed to fetch $REPO" ;;
         esac
+        need_unpacker || die "tar and gzip are needed: install them, then run this again"
         slug=${REPO#https://github.com/}
         slug=${slug%.git}
         fetch_to "https://github.com/$slug/archive/$REF.tar.gz" "$WORK/source.tar.gz" 42 47 ||
