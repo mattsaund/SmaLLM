@@ -81,6 +81,7 @@ use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Rope, Routing,
 use super::context::Context;
 use super::device::Devices;
 use super::distance::{Distances, slopes, take_slope};
+use super::draft::Smear;
 use super::head_norm::HeadNorm;
 use super::matmul::{ActScratch, Engine, SharedOutput, Target};
 use super::media::is_media;
@@ -1189,6 +1190,9 @@ impl Worker {
         if hyper.is_some() {
             pass.hyper_start(x, hyper_scratch);
         }
+        // DFlash 2 has convolutions over the batch around what blocks do.
+        let smears = weights.extras.draft.as_deref();
+        let smears = smears.map_or(&[][..], |draft| &draft.smears);
         // An image of CogVLM's goes through the blocks' visual experts. It is
         // evaluated alone.
         let visual = pass.parts.iter().any(|part| part.experts);
@@ -1293,6 +1297,8 @@ impl Worker {
                         *x = h * scale;
                     }
                 }
+                let around = smears.get(index).map(|[around, _]| around);
+                let added = around.map(|smear| pass.smear(smear, &mut h[..count * d]));
                 pass.lap(Phase::Norm);
                 match &layer.mixer {
                     MixerWeights::Attention(weights) => {
@@ -1315,6 +1321,9 @@ impl Worker {
                         pass.compressed_attention(&run, weights, h, attention, compress_scratch)
                     }
                     MixerWeights::Cca(weights) => pass.cca(&run, weights, h, attention, cca),
+                }
+                if let Some((smear, added)) = around.zip(added) {
+                    smear.apply(&added, true, &mut h[..n_active * d]);
                 }
                 if let Some(weights) = &layer.beside {
                     pass.mamba(&run, weights, parallel, mamba);
@@ -1378,6 +1387,8 @@ impl Worker {
                     *x = h * scale;
                 }
             }
+            let around = smears.get(index).map(|[_, around]| around);
+            let added = around.map(|smear| pass.smear(smear, h_active));
             pass.lap(Phase::Norm);
             pass.first = run.active.start;
             match &layer.ffn {
@@ -1391,6 +1402,9 @@ impl Worker {
                 }
                 FeedForward::None => unreachable!("Mamba blocks skip the feed-forward network"),
                 FeedForward::ChannelMix(_) => unreachable!("RWKV blocks took their own path"),
+            }
+            if let Some((smear, added)) = around.zip(added) {
+                smear.apply(&added, true, h_active);
             }
             let post_norm = layer.ffn_post_norm.as_deref();
             if let Some(hyper) = hyper {
@@ -1654,6 +1668,17 @@ impl Pass<'_, '_> {
 
     pub(super) fn multiply(&mut self, x: &[f32], cols: usize, targets: &mut [Target<'_>]) {
         self.engine.multiply(self.acts, x, cols, targets);
+    }
+
+    /// DFlash 2: sums up each of `rows`, which half of a layer is about to
+    /// read, with those before it. Returns the weights that this made from
+    /// them, for what the half puts out.
+    fn smear(&mut self, smear: &Smear, rows: &mut [f32]) -> Vec<f32> {
+        let d = self.config.n_embd;
+        let mut added = vec![0.0; rows.len() / d * smear.added.rows];
+        self.multiply(rows, d, &mut [Target::new(&smear.added, &mut added)]);
+        smear.apply(&added, false, rows);
+        added
     }
 
     /// Normalizes a row of the hidden state for the output, unless what made

@@ -627,6 +627,72 @@ fn voices_stream_what_they_say_at_once() {
     }
 }
 
+/// Draft models that were made for a model guess most of what it writes, and
+/// know how often they are right.
+#[test]
+fn draft_models_guess_what_their_targets_write() {
+    use smallm::model::Next;
+    let prompt = "Here is a Python function that says whether a number is prime:\n\n```python\n";
+    for (name, draft, least) in [
+        (
+            "LFM2.5-1.2B-Instruct-Q4_K_M",
+            "LFM2.5-1.2B-Instruct-DSpark-Q8_0",
+            0.85,
+        ),
+        ("LFM3-1.7B-Q4_K_M", "LFM3-1.7B-DSpark-Q8_0", 0.75),
+    ] {
+        let (Some(model), Some(draft)) = (
+            find_model(name, &format!("{name}.gguf")),
+            find_model(name, &format!("dspark/{draft}.gguf")),
+        ) else {
+            continue;
+        };
+        let load = |path: &Path| Arc::new(Model::load(path).unwrap());
+        let config = SessionConfig {
+            n_ctx: 1024,
+            ..Default::default()
+        };
+        let drafter = Session::for_drafting(load(&draft), config.clone()).unwrap();
+        let mut session = Session::new(load(&model), config).unwrap();
+        session.set_drafter(drafter).unwrap();
+        let context = session.model().tokenizer().encode(prompt, true, false);
+        session.eval(&context).unwrap();
+        let answer: Vec<u32> = (0..80)
+            .map(|_| {
+                let token = argmax(session.logits());
+                session.eval(&[token]).unwrap();
+                token
+            })
+            .collect();
+        session.truncate(context.len());
+        // Guesses three tokens after each one of the answer.
+        let (mut right, mut tried, mut sure) = (0, 0, 0.0);
+        for (at, &token) in answer.iter().enumerate() {
+            let mut guess = Vec::new();
+            let mut chances = Vec::new();
+            session.draft(token, 3, &mut guess, &mut |place| {
+                chances.push(place.sure.expect("DSpark says how sure it is"));
+                Next::Token(argmax(place.scores) as usize)
+            });
+            // What comes after a wrong one says nothing.
+            let pairs = guess.iter().zip(&answer[at + 1..]);
+            for ((guess, token), chance) in pairs.zip(chances) {
+                tried += 1;
+                sure += chance;
+                if guess != token {
+                    break;
+                }
+                right += 1;
+            }
+            session.eval(&[token]).unwrap();
+        }
+        let (share, sure) = (right as f32 / tried as f32, sure / tried as f32);
+        println!("{name}: {right} of {tried} guesses are right, and it said {sure:.2}");
+        assert!(share > least, "{name}: {share}");
+        assert!((share - sure).abs() < 0.12, "{name}: {share} and {sure}");
+    }
+}
+
 /// Hibiki answers a stream of sound the same however it comes in, a few
 /// samples or seconds at a time, and goes on when its context is full.
 #[test]

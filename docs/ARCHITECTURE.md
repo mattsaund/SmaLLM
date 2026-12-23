@@ -692,8 +692,30 @@ what followed the longest earlier match of the end of the context, at least
 three tokens long. How far it goes depends on what it is worth. The loop
 measures what a guessed token adds to the time of a batch, and how often
 each kind of guess was right of late. A token is guessed while the chance
-that it is reached and right is above its cost. Models with a recurrent
-state cannot take tokens back for free, and do not guess.
+that it is reached and right is worth more than what it adds. A draft model
+says how likely each of its tokens is, and is believed as far as it was right
+before. It is asked where it wins more than a look at the context would. When
+it has cost more time than it won, it rests for a few tokens. Models with a
+recurrent state cannot take tokens back for free, and do not guess.
+
+A draft model can be any small one with the same vocabulary. Others are
+trained for one big model, and read what its layers make of each token, which
+the session keeps for them (`model/given.rs`). EAGLE-3 goes on from there token
+by token. DFlash guesses a block at once: the last token and a row of masks
+attend to the text and to each other, and each mask scores the token in its
+place. In DFlash 2 the tokens of a block also look at the one before them. What
+attention and the network of each layer read and put out of a token takes in a
+share of its neighbor's, with weights that the token makes itself
+(`model/draft.rs`).
+
+The masks of a block know nothing of what the others settle on, and a word that
+fits in its place may not fit after the one chosen before it. So the later
+kinds go through the places in turn (`model/draft/heads.rs`). DFlash 2 weighs
+the best tokens of each place by the last one, and DSpark all of them. DSpark
+also says how likely its guess is right, which held to within a tenth on the
+three models tried. In LiLiCorr a small transformer reads the best tokens
+of all places at once, and makes two rows of each: what should stand before it
+and what after.
 
 ### Several conversations at once
 

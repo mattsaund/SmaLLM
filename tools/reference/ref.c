@@ -44,7 +44,9 @@
 //                                              reading tokens (Linux only)
 #include "llama.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,6 +107,15 @@ static int argmax(const float * v, int n) {
     return best;
 }
 
+// Whether a file has a tensor of this name.
+static bool gguf_has(const char * path, const char * name) {
+    struct gguf_init_params params = { true, NULL };
+    struct gguf_context * file = gguf_init_from_file(path, params);
+    const bool has = file && gguf_find_tensor(file, name) >= 0;
+    if (file) gguf_free(file);
+    return has;
+}
+
 // Adds a token, a row in its place, or both to a batch. The state is what goes with it.
 static void add(struct llama_batch_ext * batch, llama_token token, llama_pos pos, bool output,
                 const float * row, int width, const float * state, int state_width) {
@@ -127,8 +138,8 @@ static void run(struct llama_context * ctx, enum llama_process_type type, struct
 
 // Writes the scores that the draft model gives `count` tokens that follow `n` tokens and `next`, as
 // common/speculative.cpp drafts them.
-static void draft(struct llama_model * model, struct llama_model * draft_model, const llama_token * toks, int n,
-                  llama_token next, int count, FILE * out) {
+static void draft(struct llama_model * model, struct llama_model * draft_model, const char * draft_path,
+                  const llama_token * toks, int n, llama_token next, int count, FILE * out) {
     char arch[64] = "", text[64];
     llama_model_meta_val_str(draft_model, "general.architecture", arch, sizeof arch);
     const int eagle = strcmp(arch, "eagle3") == 0, assists = strcmp(arch, "gemma4-assistant") == 0;
@@ -199,11 +210,47 @@ static void draft(struct llama_model * model, struct llama_model * draft_model, 
     const bool causal = llama_model_meta_val_str(draft_model, "dflash.attention.causal", text, sizeof text) >= 0 &&
         strcmp(text, "true") == 0;
     llama_set_causal_attn(dft, causal);
+    // LiLiCorr reads what was made of the last token before the block, and whole blocks only.
+    const bool lattice = llama_model_meta_val_str(draft_model, "lilicorr.candidate_topk", text, sizeof text) >= 0;
+    const int top_k = lattice ? atoi(text) : llama_model_dflash_selector_top_k(draft_model);
+    const int size = llama_model_meta_val_str(draft_model, "dflash.block_size", text, sizeof text) >= 0 ? atoi(text) : 0;
+    // DSpark may guess in the place of the last token.
+    const bool chain = gguf_has(draft_path, "markov_w1.weight");
+    const bool at_last = chain && (llama_model_meta_val_str(draft_model, "dflash.sample_from_anchor", text, sizeof text) < 0 ||
+        strcmp(text, "true") == 0);
+    if (top_k > 0 || chain) llama_set_embeddings_nextn(dft, true, false);
     for (int i = 0; i < n; i++) add(batch, -1, i, false, read + i * width, width, NULL, 0);
     run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
-    for (int i = 0; i <= count; i++) add(batch, i == 0 ? next : mask, n + i, true, NULL, 0, NULL, 0);
+    float * state = NULL;
+    if (lattice) {
+        state = malloc(sizeof(float) * own);
+        memcpy(state, llama_get_embeddings_nextn(dft) + (size_t) (n - 1) * own, sizeof(float) * own);
+    }
+    const int block = lattice ? size : count + !at_last;
+    for (int i = 0; i < block; i++) add(batch, i == 0 ? next : mask, n + i, !lattice, NULL, 0, state, own);
     run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
-    for (int i = 1; i <= count; i++) fwrite(llama_get_logits_ith(dft, i), sizeof(float), n_vocab, out);
+    if (chain && gguf_has(draft_path, "conf_proj.weight")) {
+        // How likely it finds each guess right.
+        const float * sure = llama_get_embeddings_nextn(dft);
+        printf("sure");
+        for (int i = !at_last; i < block; i++) printf(" %.5f", sure[(size_t) i * own]);
+        printf("\n");
+    }
+    if (top_k > 0) {
+        // DFlash 2 and LiLiCorr have a row for each place: the best tokens, and what they are worth
+        // after each of the best of the place before.
+        const float * rows = llama_get_embeddings_nextn(dft);
+        float * scores = malloc(sizeof(float) * n_vocab);
+        for (int i = 1, before = 0; i <= count; i++) {
+            const float * best = rows + (size_t) i * own, * worth = best + top_k + before * top_k;
+            for (int token = 0; token < n_vocab; token++) scores[token] = -INFINITY;
+            for (int k = 0; k < top_k; k++) scores[(int) best[k]] = worth[k];
+            fwrite(scores, sizeof(float), n_vocab, out);
+            before = argmax(worth, top_k);
+        }
+        return;
+    }
+    for (int i = !at_last; i < block; i++) fwrite(llama_get_logits_ith(dft, i), sizeof(float), n_vocab, out);
 }
 
 int main(int argc, char ** argv) {
@@ -392,7 +439,7 @@ int main(int argc, char ** argv) {
         int n = 0;
         for (char * word = strtok(list, " \n"); word; word = strtok(NULL, " \n")) toks[n++] = atoi(word);
         FILE * out = fopen(argv[5], "wb");
-        draft(model, draft_model, toks, n - 1, toks[n - 1], atoi(argv[6]), out);
+        draft(model, draft_model, argv[3], toks, n - 1, toks[n - 1], atoi(argv[6]), out);
         fclose(out);
         printf("%d tokens read, %s drafted\n", n - 1, argv[6]);
         return 0;

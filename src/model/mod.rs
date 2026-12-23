@@ -89,7 +89,7 @@ pub use config::{
     Routing, RowSlot, Rwkv, Scored, Ssm, Switch, T5, Temperature, Yarn,
 };
 pub use decide::{Asked, DecisionHead, QuestionKind};
-pub use draft::{DraftWeights, Pick};
+pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
 pub(crate) use encoder::{Stack, StackShape};

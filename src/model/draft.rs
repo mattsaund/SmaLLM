@@ -20,6 +20,11 @@
 //!            a block of the last token and masks attends to them, and to
 //!            itself, both ways. Each mask scores the token in its place
 //!
+//!            The kinds made from it weigh the tokens of a place by the one
+//!            chosen before (`draft/heads.rs`). In DFlash 2 and LiLiCorr what
+//!            attention and the network read and put out of a token also gets
+//!            a share of the token before it
+//!
 //! Gemma 4    x    = fuse(embedding of the last token, h)
 //!            layers attend to the keys and values of the target's last ones
 //!            h    = back(norm(x))             goes with the next token. The
@@ -29,12 +34,15 @@
 //! What is kept of a text and how guesses are made of it is as in llama.cpp
 //! (`common/speculative.cpp`).
 
+mod heads;
 #[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
 
-use super::config::{Config, Draft, DraftKind, LayerSpec};
+use heads::HeadWeights;
+
+use super::config::{Config, Draft, DraftKind, Head, LayerSpec, Reach};
 use super::context::Context;
 use super::forward::{Start, Want, normalize, read_row, rms_norm_in_place};
 use super::given::Given;
@@ -53,12 +61,18 @@ pub struct DraftWeights {
     /// Empty for none.
     norm_first: Vec<f32>,
     norm_after: Vec<f32>,
+    /// The same for what each layer of the target gave, one after the other.
+    norm_each: Vec<f32>,
     /// The norm of the second part of a pair (EAGLE-3).
     pair_norm: Norm,
     /// The gains of an RMS norm of embeddings. Empty for none.
     embd_norm: Vec<f32>,
     /// Back to the target's width (Gemma 4's assistant).
     back: Option<Linear>,
+    /// The convolutions around attention and around the network of each
+    /// layer (DFlash 2 and LiLiCorr). Empty for none.
+    pub(super) smears: Vec<[Smear; 2]>,
+    head: HeadWeights,
     /// The tokens that the rows of the output matrix score. Empty when they
     /// are those of the vocabulary in order.
     tokens: Vec<u32>,
@@ -74,9 +88,12 @@ impl DraftWeights {
             },
             norm_first: Vec::new(),
             norm_after: Vec::new(),
+            norm_each: Vec::new(),
             pair_norm: Norm::default(),
             embd_norm: Vec::new(),
             back: None,
+            smears: Vec::new(),
+            head: HeadWeights::Alone,
             tokens: draft_tokens(file, config.n_vocab)?,
         };
         match draft.kind {
@@ -92,16 +109,91 @@ impl DraftWeights {
                     }
                 }
             }
-            DraftKind::Block { .. } => {
+            DraftKind::Block { size, head, .. } => {
                 weights.norm_after = vector(file, "enc.output_norm.weight", d)?;
-                let norm = optional_vector(file, "token_embd_norm.weight", d)?;
-                weights.embd_norm = norm.unwrap_or_default();
+                let gains = |name: &str, len: usize| optional_vector(file, name, len);
+                weights.norm_each = gains("fc_norm.weight", read)?.unwrap_or_default();
+                weights.embd_norm = gains("token_embd_norm.weight", d)?.unwrap_or_default();
+                for index in (0..config.n_layer).take_while(|_| draft.smear.is_some()) {
+                    let reach = draft.smear.expect("just checked");
+                    let around = |half: &str| Smear::bind(file, index, half, d, reach);
+                    weights.smears.push([around("attn")?, around("ffn")?]);
+                }
+                let scored = match weights.tokens.len() {
+                    0 => config.n_vocab,
+                    listed => listed,
+                };
+                weights.head = HeadWeights::bind(file, config, head, size, scored)?;
             }
             DraftKind::Assistant => {
                 weights.back = Some(whole(file, "nextn.post_projection", draft.width, d)?);
             }
         }
         Ok(weights)
+    }
+}
+
+/// A small convolution over the tokens of a block, around one half of a layer
+/// (DFlash 2). What that half reads of a token becomes a sum of the token and
+/// those before it, and so does what it puts out. Every number of a row has
+/// weights that were learned, and what the half reads adds to them for a group
+/// of numbers at a time.
+pub(super) struct Smear {
+    /// The learned weights: those of what goes in and then of what comes out,
+    /// for each a row for the token itself, and for each one before it.
+    learned: Vec<f32>,
+    /// Makes the others, in the same order, one for each group.
+    pub(super) added: Linear,
+    reach: Reach,
+}
+
+impl Smear {
+    fn bind(file: &Gguf, layer: usize, half: &str, d: usize, reach: Reach) -> Result<Smear> {
+        let name = format!("blk.{layer}.{half}_conv");
+        let weights = 2 * reach.tokens * (d / reach.group);
+        Ok(Smear {
+            learned: vector(file, &format!("{name}_base"), 2 * reach.tokens * d)?,
+            added: whole(file, &format!("{name}_proj"), weights, d)?,
+            reach,
+        })
+    }
+
+    /// Sums up `rows`, those of a block, with the weights that were `added`
+    /// for them. `out` says whether they are what the half puts out.
+    pub(super) fn apply(&self, added: &[f32], out: bool, rows: &mut [f32]) {
+        let Reach { tokens, group } = self.reach;
+        let d = self.learned.len() / (2 * tokens);
+        let groups = d / group;
+        let side = usize::from(out) * tokens;
+        // From the last token on, since each reads the others as they were.
+        for at in (0..rows.len() / d).rev() {
+            let (others, own) = rows.split_at_mut(at * d);
+            let own = &mut own[..d];
+            let added = &added[at * self.added.rows..][..self.added.rows];
+            for back in 0..tokens.min(at + 1) {
+                let learned = self.learned[(side + back) * d..][..d].chunks_exact(group);
+                let added = &added[(side + back) * groups..][..groups];
+                let parts = learned.zip(added).zip(own.chunks_exact_mut(group));
+                match back {
+                    0 => {
+                        for ((learned, added), own) in parts {
+                            for (own, learned) in own.iter_mut().zip(learned) {
+                                *own *= learned + added;
+                            }
+                        }
+                    }
+                    _ => {
+                        let other = others[(at - back) * d..][..d].chunks_exact(group);
+                        for (((learned, added), own), other) in parts.zip(other) {
+                            let numbers = own.iter_mut().zip(learned).zip(other);
+                            for ((own, learned), other) in numbers {
+                                *own += (learned + added) * other;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -172,10 +264,31 @@ pub(super) fn ends(file: &Gguf, config: &Config, draft: &Draft) -> Result<(Matri
     Ok((token_embd, output))
 }
 
-/// Chooses one of the tokens that are scored, as its place among the scores.
-/// They are those of the vocabulary in order, unless there is a list of them.
-/// `None` ends the guess.
-pub type Pick<'p> = &'p mut dyn FnMut(&[f32], &[u32]) -> Option<usize>;
+/// What a draft model makes of the next place in a text.
+#[derive(Clone, Copy, Debug)]
+pub struct Place<'s> {
+    /// A score for each token that it knows.
+    pub scores: &'s [f32],
+    /// Those tokens. Empty when they are the vocabulary in order.
+    pub tokens: &'s [u32],
+    /// How likely the best of them is right, where the model learned to tell
+    /// (DSpark).
+    pub sure: Option<f32>,
+}
+
+/// What to guess for a place. A token is named by its index among the scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Nothing, and the guess ends.
+    Nothing,
+    /// A token that ends the guess.
+    Last(usize),
+    /// A token after which it goes on.
+    Token(usize),
+}
+
+/// Chooses what to guess for each place, one after another.
+pub type Pick<'p> = &'p mut dyn FnMut(Place<'_>) -> Next;
 
 /// What guesses the next tokens of a session.
 pub(super) struct Drafter {
@@ -225,6 +338,12 @@ impl Drafter {
         weights.as_deref().expect("a model with a draft's settings")
     }
 
+    /// Whether it makes all guesses in one run.
+    pub fn at_once(&self) -> bool {
+        let kind = self.draft().map(|draft| draft.kind);
+        matches!(kind, Some(DraftKind::Block { .. }))
+    }
+
     /// Whether it must have read the text from its start.
     pub fn reads_all(&self) -> bool {
         self.draft()
@@ -260,6 +379,8 @@ impl Drafter {
         if !self.reads_all() {
             return given.forget(given.end().saturating_sub(1));
         }
+        // LiLiCorr looks at the last one again with each guess.
+        let again = usize::from(self.reads_text());
         // What of the context is of this text. EAGLE-3 pairs a token with the
         // one after it, and its context holds that one.
         let after = self.after();
@@ -275,7 +396,7 @@ impl Drafter {
         same = same.min(held.len());
         if given.first() > same {
             // Something was not read, so there are no guesses from here on.
-            return given.forget(given.end());
+            return given.forget(given.end().saturating_sub(again));
         }
         let context = self.session.context_mut();
         context.truncate(same);
@@ -299,7 +420,17 @@ impl Drafter {
             }
             same += count;
         }
-        given.forget(end);
+        given.forget(end.saturating_sub(again));
+    }
+
+    /// Whether a guess starts from what was made of the last token, beside the
+    /// cache.
+    fn reads_text(&self) -> bool {
+        let kind = self.draft().map(|draft| draft.kind);
+        let Some(DraftKind::Block { head, .. }) = kind else {
+            return false;
+        };
+        matches!(head, Head::Lattice(_))
     }
 
     /// How far behind its position the token is that a row of the context
@@ -360,11 +491,21 @@ impl Drafter {
                 };
                 self.guess_by_pairs(last, n, next, limit, out, pick);
             }
-            DraftKind::Block { size, mask } => {
-                if n > 0 && self.session.tokens().len() == n {
-                    let count = limit.min(size - 1);
-                    self.guess_block(next, mask, count, out, pick);
+            DraftKind::Block { size, mask, head } => {
+                if n == 0 || self.session.tokens().len() != n {
+                    return;
                 }
+                let skipped = head.before_first();
+                let mut count = limit.min(size - skipped);
+                let mut text = Vec::new();
+                if self.reads_text() {
+                    let Some(last) = given.last_of(n) else { return };
+                    text = self.fuse(last);
+                    // It knows whole blocks only.
+                    count = size - skipped;
+                }
+                let hidden = self.run_block(next, mask, skipped, count);
+                self.choose_all(next, &hidden, &text, limit, out, pick);
             }
             DraftKind::Assistant => {
                 if given.last_of(n).is_some() {
@@ -398,7 +539,12 @@ impl Drafter {
             if drafter.eval(&missing).is_err() {
                 return;
             }
-            let Some(token) = choose(&self.target, drafter.logits(), &[], out, pick) else {
+            let place = Place {
+                scores: drafter.logits(),
+                tokens: &[],
+                sure: None,
+            };
+            let Some((_, token)) = choose(&self.target, place, out, pick) else {
                 return;
             };
             missing.clear();
@@ -427,8 +573,7 @@ impl Drafter {
             let len = context.tokens.len();
             let own = context.given.as_ref().and_then(|given| given.last_of(len));
             fused = own.expect("it was just computed").to_vec();
-            let scores = self.scores(&hidden);
-            match choose(&self.target, &scores, &self.weights().tokens, out, pick) {
+            match self.choose_one(&hidden, out, pick) {
                 Some(chosen) => token = chosen,
                 None => break,
             }
@@ -436,17 +581,11 @@ impl Drafter {
         self.session.context_mut().truncate(n);
     }
 
-    /// DFlash: guesses `count` tokens at once.
-    fn guess_block(
-        &mut self,
-        next: u32,
-        mask: u32,
-        count: usize,
-        out: &mut Vec<u32>,
-        pick: Pick<'_>,
-    ) {
+    /// DFlash: evaluates `next` and masks after it. Returns the last,
+    /// normalized hidden states of `count` places, after the first `skipped`.
+    fn run_block(&mut self, next: u32, mask: u32, skipped: usize, count: usize) -> Vec<f32> {
         let d = self.session.model().config().n_embd;
-        let mut tokens = vec![mask; count + 1];
+        let mut tokens = vec![mask; skipped + count];
         tokens[0] = next;
         let mut rows = vec![0.0; tokens.len() * d];
         for (row, &token) in rows.chunks_exact_mut(d).zip(&tokens) {
@@ -455,7 +594,7 @@ impl Drafter {
         let n = self.session.tokens().len();
         let mut hidden = Vec::with_capacity(count * d);
         let mut each = |index: usize, row: &[f32]| {
-            if index > 0 {
+            if index >= skipped {
                 hidden.extend_from_slice(row);
             }
         };
@@ -463,12 +602,18 @@ impl Drafter {
         self.session
             .run_from(&tokens, start, None, Want::Hidden(&mut each));
         self.session.context_mut().truncate(n);
-        let scores = self.scores(&hidden);
-        for row in scores.chunks_exact(scores.len() / count) {
-            if choose(&self.target, row, &self.weights().tokens, out, pick).is_none() {
-                return;
-            }
-        }
+        hidden
+    }
+
+    /// Has `pick` choose a token by one row of the last, normalized hidden
+    /// state.
+    fn choose_one(&self, hidden: &[f32], out: &mut Vec<u32>, pick: Pick<'_>) -> Option<u32> {
+        let place = Place {
+            scores: &self.scores(hidden),
+            tokens: &self.weights().tokens,
+            sure: None,
+        };
+        choose(&self.target, place, out, pick).map(|(_, token)| token)
     }
 
     /// Gemma 4's assistant: guesses one token after another, all of them from
@@ -504,8 +649,7 @@ impl Drafter {
             let (start, want) = (Start::Rows(&x), Want::Hidden(&mut each));
             self.session.run_from(&[token], start, Some(n), want);
             self.session.context_mut().truncate(0);
-            let scores = self.scores(&hidden);
-            match choose(&self.target, &scores, &self.weights().tokens, out, pick) {
+            match self.choose_one(&hidden, out, pick) {
                 Some(chosen) => token = chosen,
                 None => break,
             }
@@ -531,6 +675,20 @@ impl Drafter {
                 &normalized
             }
         };
+        let each;
+        let given = match w.norm_each.len() {
+            0 => given,
+            width => {
+                let (mut rows, d) = (given.to_vec(), self.target.config().n_embd);
+                for row in rows.chunks_exact_mut(width) {
+                    for (part, gains) in row.chunks_exact_mut(d).zip(w.norm_each.chunks_exact(d)) {
+                        rms_norm_in_place(kernels, part, gains, eps);
+                    }
+                }
+                each = rows;
+                &each
+            }
+        };
         let mut fused = self.session.apply(&w.fuse, given);
         if !w.norm_after.is_empty() {
             for row in fused.chunks_exact_mut(w.norm_after.len()) {
@@ -540,9 +698,21 @@ impl Drafter {
         fused
     }
 
+    /// The embedding of a token as the blocks read it.
+    fn embed(&self, token: u32, out: &mut [f32]) {
+        self.embedding(token, out);
+        let config = self.session.model().config();
+        let gains = &self.weights().embd_norm;
+        if !gains.is_empty() {
+            rms_norm_in_place(self.session.table(), out, gains, config.norm_eps);
+        }
+        let scale = config.embedding_scale;
+        out.iter_mut().for_each(|value| *value *= scale);
+    }
+
     /// The embedding of a token, the model's own or the target's. Their
     /// vocabularies may end with other tokens, which have none.
-    fn embed(&self, token: u32, out: &mut [f32]) {
+    fn embedding(&self, token: u32, out: &mut [f32]) {
         let own = self.session.model();
         let model = match own.weights().token_embd.rows {
             0 => &self.target,
@@ -552,14 +722,8 @@ impl Drafter {
         let matrix = &model.weights().token_embd;
         match (token as usize) < matrix.rows {
             true => read_row(model.gguf().mapping(), matrix, token as usize, out),
-            false => return out.fill(0.0),
+            false => out.fill(0.0),
         }
-        let (gains, eps) = (&self.weights().embd_norm, own.config().norm_eps);
-        if !gains.is_empty() {
-            rms_norm_in_place(self.session.table(), out, gains, eps);
-        }
-        let scale = own.config().embedding_scale;
-        out.iter_mut().for_each(|value| *value *= scale);
     }
 
     /// Scores tokens by rows of the last, normalized hidden state, with the
@@ -617,20 +781,50 @@ impl Drafter {
     }
 }
 
-/// Has `pick` choose one of the tokens that `scores` are for, and adds it to
-/// the guess when the target knows it.
+/// Has `pick` choose one of the tokens of `place`, and adds it to the guess
+/// when the target knows it. Returns its index among the scores and the token,
+/// unless the guess ends here.
 fn choose(
     target: &Model,
-    scores: &[f32],
-    tokens: &[u32],
+    place: Place<'_>,
     out: &mut Vec<u32>,
     pick: Pick<'_>,
-) -> Option<u32> {
-    let index = pick(scores, tokens).filter(|&index| index < scores.len())?;
-    let token = tokens.get(index).copied().unwrap_or(index as u32);
+) -> Option<(usize, u32)> {
+    let (index, more) = match pick(place) {
+        Next::Nothing => return None,
+        Next::Last(index) => (index, false),
+        Next::Token(index) => (index, true),
+    };
+    if index >= place.scores.len() {
+        return None;
+    }
+    let token = place.tokens.get(index).copied().unwrap_or(index as u32);
     let known = (token as usize) < target.config().n_vocab;
     out.extend(known.then_some(token));
-    known.then_some(token)
+    (known && more).then_some((index, token))
+}
+
+/// The places of the `count` highest scores, the highest first.
+fn highest(scores: &[f32], count: usize) -> Vec<usize> {
+    /// Scores that are passed over together when none of them is high enough.
+    const TOGETHER: usize = 64;
+    let mut best: Vec<(f32, usize)> = Vec::with_capacity(count + 1);
+    let mut least = f32::NEG_INFINITY;
+    for (index, scores) in scores.chunks(TOGETHER).enumerate() {
+        let top = (scores.iter()).fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+        if top <= least && best.len() == count {
+            continue;
+        }
+        for (at, &score) in scores.iter().enumerate() {
+            if score > least || best.len() < count {
+                let place = best.partition_point(|&(other, _)| other >= score);
+                best.insert(place, (score, index * TOGETHER + at));
+                best.truncate(count);
+                least = best[best.len() - 1].0;
+            }
+        }
+    }
+    best.into_iter().map(|(_, index)| index).collect()
 }
 
 /// The layers of a Gemma 4 whose caches its assistant reads: those that the

@@ -26,7 +26,7 @@ use arch::Settings;
 pub(crate) use arch::own_names;
 pub use arch::{ARCHITECTURES, MAX_RUNS};
 pub use blocks::{BlockRows, Candidates, Compress, POOL_FLOATS, RowSlot};
-pub use draft::{Draft, DraftKind};
+pub use draft::{Chain, Draft, DraftKind, Head, Lattice, Reach, Selector};
 pub use engram::{Engram, EngramLayer};
 pub use hyper::{Hyper, MAX_STREAMS, Merge, Mixing};
 pub use indexer::{Index, Indexer};

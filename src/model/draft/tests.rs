@@ -5,10 +5,11 @@ use super::*;
 use crate::generate::{Options, Overflow, Stats, run_tokens_with};
 use crate::kernels::{self, Rows};
 use crate::model::plain::{
-    Plain, Small, VOCAB, add, attend, damaged_for, gelu, product, relative_error,
+    Plain, Small, VOCAB, add, attend, damaged_for, dot, gelu, product, relative_error, softmax,
 };
 use crate::model::{CacheType, SessionConfig};
 use crate::sampler::{SamplerConfig, argmax};
+use crate::testing::gelu_exact;
 
 /// Widths of the small models. Their query heads have key heads of their own.
 const D: usize = 32;
@@ -19,9 +20,31 @@ const FF: usize = 40;
 const LAYERS: usize = 4;
 const EPS: f64 = 1e-5;
 const MASK: u32 = 4;
+/// What DFlash 2's convolutions reach over, how many numbers share a weight,
+/// and the tokens that it weighs.
+const REACH: usize = 2;
+const GROUP: usize = 4;
+const CHOICES: usize = 5;
+/// The numbers that DFlash 2 and DSpark know of each token.
+const RANK: usize = 6;
+/// The tokens of a place that LiLiCorr reads, the width of its rows, that of
+/// each of its two heads, and the numbers that it compares tokens by.
+const READ: usize = 3;
+const WIDTH: usize = 12;
+const PART: usize = 6;
+const FACTORS: usize = 7;
 
 /// The kinds of draft models.
-const KINDS: [&str; 5] = ["eagle", "eagle-shared", "dflash", "dflash-own", "assistant"];
+const KINDS: [&str; 8] = [
+    "eagle",
+    "eagle-shared",
+    "dflash",
+    "dflash-own",
+    "dflash2",
+    "dspark",
+    "lilicorr",
+    "assistant",
+];
 
 fn start(arch: &'static str, d: usize, layers: usize, seed: u64) -> Small {
     start_of(arch, d, layers, seed, TensorType::F32)
@@ -118,8 +141,8 @@ fn target_of(kind: &str, sure: Option<usize>, ty: TensorType) -> Arc<Model> {
 fn draft_file(kind: &str) -> Vec<u8> {
     match kind {
         "eagle" | "eagle-shared" => eagle(kind == "eagle"),
-        "dflash" | "dflash-own" => dflash(kind == "dflash-own"),
-        _ => assistant(),
+        "assistant" => assistant(),
+        _ => dflash(kind),
     }
 }
 
@@ -151,9 +174,9 @@ fn eagle(own: bool) -> Vec<u8> {
     file.build()
 }
 
-/// DFlash, with a window, and embeddings and scores of its own or the
-/// target's.
-fn dflash(own: bool) -> Vec<u8> {
+/// DFlash, with a window, or embeddings and scores of its own, or as one of
+/// the kinds made from it.
+fn dflash(kind: &str) -> Vec<u8> {
     let mut file = start("dflash", D, 2, 6);
     file.set("block_size", 5);
     file.builder.i32s("dflash.target_layers", &[1, 3]);
@@ -161,19 +184,106 @@ fn dflash(own: bool) -> Vec<u8> {
     file.linear("fc", D, 2 * D, false);
     file.norm("enc.output_norm", D, false);
     file.norm("output_norm", D, false);
-    if own {
+    if kind == "dflash-own" {
         file.scaled("token_embd.weight", VOCAB, D, 1.0);
         file.scaled("output.weight", VOCAB, D, 6.0);
         file.norm("token_embd_norm", D, false);
+        file.builder.string("dflash.hidden_activation", "gelu");
     } else {
         file.set("attention.sliding_window", 5);
         let pattern = "dflash.attention.sliding_window_pattern";
         file.builder.bools(pattern, &[true, false]);
     }
     for index in 0..2 {
-        block(&mut file, index, D, D, &NORMED);
+        // Queries and keys may go without norms.
+        let parts = if kind == "dflash-own" {
+            &QKV[..]
+        } else {
+            &NORMED[..]
+        };
+        block(&mut file, index, D, D, parts);
+    }
+    if kind == "dspark" {
+        file.scaled("markov_w1.weight", VOCAB, RANK, 1.0);
+        file.linear("markov_w2", VOCAB, RANK, true);
+        file.linear("conf_proj", 1, D + RANK, false);
+        // It is sure of what it says.
+        file.vector("conf_proj.bias", 1, 3.0);
+    }
+    if kind == "dflash2" || kind == "lilicorr" {
+        file.set("conv_kernel_size", REACH);
+        file.set("conv_group_size", GROUP);
+        for index in 0..2 {
+            for half in ["attn_conv", "ffn_conv"] {
+                let name = format!("blk.{index}.{half}");
+                file.vector(&format!("{name}_base"), 2 * REACH * D, 0.4);
+                file.linear(&format!("{name}_proj"), 2 * REACH * D / GROUP, D, false);
+            }
+        }
+    }
+    if kind == "dflash2" {
+        file.set("selector_rank", RANK);
+        file.set("selector_top_k", CHOICES);
+        file.set_f32("logit_scale", 0.5);
+        file.set_f32("final_logit_softcapping", 30.0);
+        file.norm("fc_norm", 2 * D, false);
+        file.linear("selector_hidden", RANK, D, false);
+        file.scaled("selector_predecessor.weight", VOCAB, RANK, 1.0);
+        file.scaled("selector_successor.weight", VOCAB, RANK, 1.0);
+    }
+    if kind == "lilicorr" {
+        lattice(&mut file, 4);
     }
     file.build()
+}
+
+/// LiLiCorr's transformer over the best tokens of `places` places, whose two
+/// layers follow the two blocks of the model.
+fn lattice(file: &mut Small, places: usize) {
+    let (layers, network, nodes) = (2, 20, places * READ);
+    for (key, value) in [
+        ("hidden_size", WIDTH),
+        ("candidate_topk", READ),
+        ("num_heads", WIDTH / PART),
+        ("num_layers", layers),
+        ("factor_dim", FACTORS),
+        ("mlp_hidden_size", network),
+    ] {
+        file.builder.u32(&format!("lilicorr.{key}"), value as u32);
+    }
+    file.builder.f32("lilicorr.vector_eps", 1e-6);
+    file.builder.f32("lilicorr.logit_scale", 5.0);
+    for (name, rows, cols) in [
+        ("token_proj", WIDTH, D),
+        ("pass_hidden_proj", WIDTH, D),
+        ("context_proj", WIDTH, D),
+        ("layers.0.attn.in_proj", 3 * WIDTH, WIDTH),
+        ("layers.1.attn.in_proj", 3 * WIDTH, WIDTH),
+        ("factor_input_proj", WIDTH, 3 * WIDTH),
+        ("in_head", FACTORS, WIDTH),
+        ("out_head", FACTORS, WIDTH),
+        ("anchor_out_head", FACTORS, WIDTH),
+    ] {
+        file.linear(&format!("lilicorr.{name}"), rows, cols, true);
+    }
+    file.scaled("lilicorr.slot_embedding.weight", places, WIDTH, 0.5);
+    file.scaled("lilicorr.rank_embedding.weight", READ, WIDTH, 0.5);
+    let pairs = WIDTH / PART * nodes * nodes;
+    file.vector("lilicorr.attention_bias.bias", pairs, 0.0);
+    file.norm("lilicorr.output_norm", WIDTH, false);
+    file.norm("lilicorr.anchor_norm", WIDTH, false);
+    for index in 0..layers {
+        let name = |part: &str| format!("blk.{}.{part}", 2 + index);
+        file.norm(&name("attn_norm"), WIDTH, false);
+        file.linear(&name("attn_output"), WIDTH, WIDTH, true);
+        file.norm(&name("ffn_norm"), WIDTH, false);
+        file.linear(&name("ffn_up"), network, WIDTH, true);
+        file.linear(&name("ffn_down"), WIDTH, network, true);
+    }
+    let name = |part: &str| format!("blk.{}.{part}", 2 + layers);
+    file.norm(&name("ffn_norm"), 5, true);
+    file.linear(&name("ffn_up"), WIDTH, 5, true);
+    file.linear(&name("ffn_down"), WIDTH, WIDTH, true);
 }
 
 /// Gemma 4's assistant.
@@ -224,9 +334,9 @@ fn drafted(target: &Arc<Model>, draft: Vec<u8>, config: &SessionConfig) -> Sessi
 /// The scores of up to `limit` guesses, each the best by the scores before.
 fn scores(session: &mut Session, next: u32, limit: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
     let (mut guess, mut all) = (Vec::new(), Vec::new());
-    session.draft(next, limit, &mut guess, &mut |scores, _| {
-        all.push(scores.to_vec());
-        Some(argmax(scores) as usize)
+    session.draft(next, limit, &mut guess, &mut |place| {
+        all.push(place.scores.to_vec());
+        Next::Token(argmax(place.scores) as usize)
     });
     (guess, all)
 }
@@ -274,8 +384,13 @@ fn project(file: &Plain<'_>, name: &str, x: &[f64], place: Option<(usize, bool)>
 /// What a block adds behind its attention.
 fn network(file: &Plain<'_>, prefix: &str, x: &[f64], act: fn(f64) -> f64) -> Vec<f64> {
     let h = file.rms_norm(&format!("{prefix}.ffn_norm"), x, EPS);
-    let gate = file.apply(&format!("{prefix}.ffn_gate"), &h);
-    let up = file.apply(&format!("{prefix}.ffn_up"), &h);
+    feed(file, prefix, &h, act)
+}
+
+/// The network of a block, of a normalized row.
+fn feed(file: &Plain<'_>, prefix: &str, h: &[f64], act: fn(f64) -> f64) -> Vec<f64> {
+    let gate = file.apply(&format!("{prefix}.ffn_gate"), h);
+    let up = file.apply(&format!("{prefix}.ffn_up"), h);
     let h: Vec<f64> = gate.iter().zip(&up).map(|(g, u)| act(*g) * u).collect();
     file.apply(&format!("{prefix}.ffn_down"), &h)
 }
@@ -403,69 +518,299 @@ fn eagle_matches_plain_math() {
     }
 }
 
-#[test]
-fn dflash_matches_plain_math() {
-    for own in [true, false] {
-        let target = target("dflash", None);
-        let bytes = dflash(own);
-        let draft = Model::from_bytes(bytes.clone()).unwrap();
-        let (file, ends) = (Plain(draft.gguf()), Plain(target.gguf()));
-        let mine = if own { &file } else { &ends };
-        let (text, next) = (text(19), 9);
-        let rows: Vec<Vec<f64>> = given(&target, &[1, 3], &text)
-            .iter()
-            .map(|row| file.rms_norm("enc.output_norm", &file.apply("fc", row), EPS))
-            .collect();
-        let mut session = drafted(&target, bytes, &exact());
-        session.eval(&text).unwrap();
-        let (guess, got) = scores(&mut session, next, 6);
-        // There are four masks behind the token.
-        assert_eq!((guess.len(), got.len()), (4, 4));
-        let (n, count) = (text.len(), 5);
-        let tokens = [next, MASK, MASK, MASK, MASK];
-        let embedded = |&token: &u32| {
-            let row = mine.row("token_embd.weight", token as usize);
-            match own {
-                true => file.rms_norm("token_embd_norm", &row, EPS),
-                false => row,
-            }
+/// DFlash 2's convolution around one half of a layer: sums over each of `rows`
+/// and the one before it. `read` is what the half was given at first, which
+/// makes some of the weights. They are for what goes in (`side` is 0) or for
+/// what comes out (1).
+fn smeared(
+    file: &Plain<'_>,
+    name: &str,
+    read: &[Vec<f64>],
+    side: usize,
+    rows: &[Vec<f64>],
+) -> Vec<Vec<f64>> {
+    if !file.has(&format!("{name}_base")) {
+        return rows.to_vec();
+    }
+    let (learned, groups) = (file.tensor(&format!("{name}_base")), D / GROUP);
+    let row = |t: usize| {
+        let added = file.apply(&format!("{name}_proj"), &read[t]);
+        let sum = |i: usize| {
+            let share = |back: usize| {
+                let part = back + REACH * side;
+                (learned[i + D * part] + added[i / GROUP + groups * part]) * rows[t - back][i]
+            };
+            (0..REACH.min(t + 1)).map(share).sum()
         };
-        let mut x: Vec<Vec<f64>> = tokens.iter().map(embedded).collect();
-        for layer in 0..2 {
-            let name = |part: &str| format!("blk.{layer}.{part}");
-            let h: Vec<Vec<f64>> = (x.iter())
-                .map(|row| file.rms_norm(&name("attn_norm"), row, EPS))
-                .collect();
-            let all = |part: &str, rows: &[Vec<f64>], first: Option<usize>| -> Vec<Vec<f64>> {
-                let places = rows.iter().enumerate();
-                let place = |at: usize| first.map(|first| (first + at, false));
-                places
-                    .map(|(at, row)| project(&file, &name(part), row, place(at)))
-                    .collect()
-            };
-            let q = all("attn_q", &h, Some(n));
-            let (mut k, mut v) = (all("attn_k", &rows, Some(0)), all("attn_v", &rows, None));
-            k.extend(all("attn_k", &h, Some(n)));
-            v.extend(all("attn_v", &h, None));
-            // The first layer looks back over a window.
-            let window = if !own && layer == 0 { 5 } else { 1000 };
-            let hidden = |_: usize, query: usize, key: usize| match n + query >= key + window {
-                true => f64::NEG_INFINITY,
-                false => 0.0,
-            };
-            let scale = 1.0 / (HEAD as f64).sqrt();
-            let attended = attend(&q, &k, &v, HEAD, scale, hidden);
-            for (x, attended) in x.iter_mut().zip(&attended) {
-                add(x, &file.apply(&name("attn_output"), attended));
-                let more = network(&file, &format!("blk.{layer}"), x, silu);
-                add(x, &more);
+        (0..D).map(sum).collect()
+    };
+    (0..rows.len()).map(row).collect()
+}
+
+/// What DFlash makes of `next` and the masks behind it, in plain math: their
+/// last hidden states, normalized. `ends` has the embeddings that it reads,
+/// and `rows` is what it made of the text before.
+fn block_by_hand(
+    kind: &str,
+    file: &Plain<'_>,
+    ends: &Plain<'_>,
+    rows: &[Vec<f64>],
+    next: u32,
+) -> Vec<Vec<f64>> {
+    let n = rows.len();
+    let embedded = |&token: &u32| {
+        let row = ends.row("token_embd.weight", token as usize);
+        match file.has("token_embd_norm.weight") {
+            true => file.rms_norm("token_embd_norm", &row, EPS),
+            false => row,
+        }
+    };
+    let act = match kind {
+        "dflash-own" => gelu_exact,
+        _ => silu,
+    };
+    let tokens = [next, MASK, MASK, MASK, MASK];
+    let mut x: Vec<Vec<f64>> = tokens.iter().map(embedded).collect();
+    for layer in 0..2 {
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        let normed = |norm: &str, x: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            let rows = x.iter();
+            rows.map(|row| file.rms_norm(&name(norm), row, EPS))
+                .collect()
+        };
+        let read = normed("attn_norm", &x);
+        let h = smeared(file, &name("attn_conv"), &read, 0, &read);
+        let all = |part: &str, rows: &[Vec<f64>], first: Option<usize>| -> Vec<Vec<f64>> {
+            let places = rows.iter().enumerate();
+            let place = |at: usize| first.map(|first| (first + at, false));
+            places
+                .map(|(at, row)| project(file, &name(part), row, place(at)))
+                .collect()
+        };
+        let q = all("attn_q", &h, Some(n));
+        let (mut k, mut v) = (all("attn_k", rows, Some(0)), all("attn_v", rows, None));
+        k.extend(all("attn_k", &h, Some(n)));
+        v.extend(all("attn_v", &h, None));
+        // The first layer looks back over a window.
+        let window = if kind != "dflash-own" && layer == 0 {
+            5
+        } else {
+            1000
+        };
+        let hidden = |_: usize, query: usize, key: usize| match n + query >= key + window {
+            true => f64::NEG_INFINITY,
+            false => 0.0,
+        };
+        let scale = 1.0 / (HEAD as f64).sqrt();
+        let attended = attend(&q, &k, &v, HEAD, scale, hidden);
+        let out: Vec<Vec<f64>> = (attended.iter())
+            .map(|row| file.apply(&name("attn_output"), row))
+            .collect();
+        for (x, out) in (x.iter_mut()).zip(smeared(file, &name("attn_conv"), &read, 1, &out)) {
+            add(x, &out);
+        }
+        let read = normed("ffn_norm", &x);
+        let out: Vec<Vec<f64>> = (smeared(file, &name("ffn_conv"), &read, 0, &read).iter())
+            .map(|row| feed(file, &format!("blk.{layer}"), row, act))
+            .collect();
+        for (x, out) in (x.iter_mut()).zip(smeared(file, &name("ffn_conv"), &read, 1, &out)) {
+            add(x, &out);
+        }
+    }
+    x.iter()
+        .map(|row| file.rms_norm("output_norm", row, EPS))
+        .collect()
+}
+
+/// The best `count` tokens by their scores.
+fn best(scores: &[f64], count: usize) -> Vec<usize> {
+    let mut best: Vec<usize> = (0..scores.len()).collect();
+    best.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    best.truncate(count);
+    best
+}
+
+/// What LiLiCorr makes of a block, in plain math.
+struct Crossed {
+    /// What it expects before each of the best tokens of all places, and
+    /// after it.
+    before: Vec<Vec<f64>>,
+    after: Vec<Vec<f64>>,
+    /// What it expects after the text.
+    text: Vec<f64>,
+}
+
+impl Crossed {
+    /// Of the last hidden states of a block, the scores that they give, and
+    /// what the block read of the last token of the text.
+    fn of(
+        file: &Plain<'_>,
+        ends: &Plain<'_>,
+        hidden: &[Vec<f64>],
+        scores: &[Vec<f64>],
+        text: &[f64],
+    ) -> Crossed {
+        let own = |name: &str| format!("lilicorr.{name}");
+        let smooth = |row: Vec<f64>| -> Vec<f64> { row.into_iter().map(silu).collect() };
+        let feed = |name: &str, h: &[f64]| {
+            let up = smooth(file.apply(&format!("{name}.ffn_up"), h));
+            file.apply(&format!("{name}.ffn_down"), &up)
+        };
+        let mut x: Vec<Vec<f64>> = Vec::new();
+        for (place, (hidden, scores)) in hidden.iter().zip(scores).enumerate() {
+            let likely = softmax(scores);
+            let best = best(scores, READ);
+            for (rank, &token) in best.iter().enumerate() {
+                let below = (likely[token] / likely[best[0]]).ln();
+                let facts = [
+                    likely[token].ln(),
+                    likely[token],
+                    below,
+                    rank as f64 / (READ - 1) as f64,
+                    if rank == 0 { 1.0 } else { 0.0 },
+                ];
+                let mut row = feed("blk.4", &file.layer_norm("blk.4.ffn_norm", &facts, 1e-5));
+                let embedded = ends.row("token_embd.weight", token);
+                add(&mut row, &file.apply(&own("token_proj"), &embedded));
+                add(&mut row, &file.apply(&own("pass_hidden_proj"), hidden));
+                add(&mut row, &file.row(&own("slot_embedding.weight"), place));
+                add(&mut row, &file.row(&own("rank_embedding.weight"), rank));
+                x.push(row);
             }
         }
-        for index in 1..count {
-            let last = file.rms_norm("output_norm", &x[index], EPS);
-            let expected = mine.apply("output", &last);
-            let error = relative_error(&got[index - 1], &expected);
-            assert!(error < 1e-4, "{own} {index}: {error}");
+        let (bias, nodes) = (file.tensor(&own("attention_bias.bias")), x.len());
+        for layer in 0..2 {
+            let name = |part: &str| format!("blk.{}.{part}", 2 + layer);
+            let project = |row: &Vec<f64>| {
+                let h = file.rms_norm(&name("attn_norm"), row, EPS);
+                file.apply(&own(&format!("layers.{layer}.attn.in_proj")), &h)
+            };
+            let qkv: Vec<Vec<f64>> = x.iter().map(project).collect();
+            let part = |part: usize| -> Vec<Vec<f64>> {
+                let part = part * WIDTH..(part + 1) * WIDTH;
+                qkv.iter().map(|row| row[part.clone()].to_vec()).collect()
+            };
+            let scale = 1.0 / (PART as f64).sqrt();
+            let bias =
+                |head: usize, row: usize, other: usize| bias[(head * nodes + row) * nodes + other];
+            let attended = attend(&part(0), &part(1), &part(2), PART, scale, bias);
+            for (x, attended) in x.iter_mut().zip(&attended) {
+                add(x, &file.apply(&name("attn_output"), attended));
+                let h = file.rms_norm(&name("ffn_norm"), x, EPS);
+                add(x, &feed(&format!("blk.{}", 2 + layer), &h));
+            }
+        }
+        let text = file.apply(&own("context_proj"), text);
+        let text = file.rms_norm(&own("anchor_norm"), &text, EPS);
+        let unit = |name: &str, row: &[f64]| -> Vec<f64> {
+            let row = file.apply(&own(name), row);
+            let length = dot(&row, &row).sqrt();
+            row.iter().map(|value| value / length).collect()
+        };
+        let joined = |row: &Vec<f64>| {
+            let row = file.rms_norm(&own("output_norm"), row, EPS);
+            let products = row.iter().zip(&text).map(|(a, b)| a * b);
+            let all: Vec<f64> = (row.iter().chain(&text).copied()).chain(products).collect();
+            smooth(file.apply(&own("factor_input_proj"), &all))
+        };
+        let joined: Vec<Vec<f64>> = x.iter().map(joined).collect();
+        Crossed {
+            before: joined.iter().map(|row| unit("in_head", row)).collect(),
+            after: joined.iter().map(|row| unit("out_head", row)).collect(),
+            text: unit("anchor_out_head", &text),
+        }
+    }
+}
+
+#[test]
+fn dflash_matches_plain_math() {
+    for kind in ["dflash", "dflash-own", "dflash2", "dspark", "lilicorr"] {
+        let target = target(kind, None);
+        let bytes = dflash(kind);
+        let draft = Model::from_bytes(bytes.clone()).unwrap();
+        let (file, theirs) = (Plain(draft.gguf()), Plain(target.gguf()));
+        let ends = match kind {
+            "dflash-own" => &file,
+            _ => &theirs,
+        };
+        let (text, next) = (text(19), 9);
+        let fused = |row: &Vec<f64>| {
+            let mut row = row.clone();
+            if file.has("fc_norm.weight") {
+                // Each layer's part has a norm of its own.
+                let gains = file.tensor("fc_norm.weight");
+                for (part, gains) in row.chunks_mut(D).zip(gains.chunks(D)) {
+                    let mean = part.iter().map(|v| v * v).sum::<f64>() / D as f64;
+                    let parts = part.iter_mut().zip(gains);
+                    parts.for_each(|(v, gain)| *v *= gain / (mean + EPS).sqrt());
+                }
+            }
+            file.rms_norm("enc.output_norm", &file.apply("fc", &row), EPS)
+        };
+        let rows: Vec<Vec<f64>> = given(&target, &[1, 3], &text).iter().map(fused).collect();
+        let last = block_by_hand(kind, &file, ends, &rows, next);
+        let mut session = drafted(&target, bytes, &exact());
+        session.eval(&text).unwrap();
+        // The best token is not always taken, so that DFlash 2 has to look at
+        // which one was.
+        let (mut guess, mut got, mut sure) = (Vec::new(), Vec::new(), Vec::new());
+        session.draft(next, 6, &mut guess, &mut |place| {
+            got.push((place.scores.to_vec(), place.tokens.to_vec()));
+            sure.extend(place.sure);
+            Next::Token(got.len() % 3)
+        });
+        // There are four masks behind the token, in whose place DSpark guesses
+        // as well.
+        let last = match kind {
+            "dspark" => &last[..],
+            _ => &last[1..],
+        };
+        assert_eq!((guess.len(), got.len()), (last.len(), last.len()));
+        let scored: Vec<Vec<f64>> = last.iter().map(|row| ends.apply("output", row)).collect();
+        let text_row = rows.last().unwrap();
+        let crossed =
+            (kind == "lilicorr").then(|| Crossed::of(&file, ends, last, &scored, text_row));
+        let mut before = next;
+        let places = last.iter().zip(got.iter().zip(&guess)).enumerate();
+        for (at, (last, ((got, tokens), &chosen))) in places {
+            let mut expected = scored[at].clone();
+            let known: Vec<usize> = tokens.iter().map(|&token| token as usize).collect();
+            if kind == "dspark" {
+                let row = file.row("markov_w1.weight", before as usize);
+                add(&mut expected, &file.apply("markov_w2", &row));
+                let read = [&last[..], &row].concat();
+                let likely = 1.0 / (1.0 + (-file.apply("conf_proj", &read)[0]).exp());
+                assert!((f64::from(sure[at]) - likely).abs() < 1e-5);
+            }
+            if let Some(crossed) = &crossed {
+                assert_eq!(known, best(&expected, READ));
+                let after = match at {
+                    0 => &crossed.text,
+                    // The one that was chosen in the place before.
+                    _ => &crossed.after[(at - 1) * READ + at % 3],
+                };
+                let own = crossed.before[at * READ..].iter().take(READ);
+                expected = own.map(|own| 5.0 * dot(own, after)).collect();
+            }
+            if kind == "dflash2" {
+                let press = |score: f64| 30.0 * (0.5 * score / 30.0).tanh();
+                let best = best(&expected, CHOICES);
+                assert_eq!(known, best);
+                let gate = file.apply("selector_hidden", last);
+                let first = file.row("selector_predecessor.weight", before as usize);
+                let fits = |token: usize| -> f64 {
+                    let after = file.row("selector_successor.weight", token);
+                    let parts = first.iter().zip(&gate).zip(&after);
+                    parts
+                        .map(|((first, gate), after)| first * gate * after)
+                        .sum()
+                };
+                let worth = |&token: &usize| press(expected[token]) + fits(token);
+                expected = best.iter().map(worth).collect();
+            }
+            let error = relative_error(got, &expected);
+            assert!(error < 1e-4, "{kind}: {error}");
+            before = chosen;
         }
     }
 }
@@ -610,8 +955,9 @@ fn answers_are_the_same_with_a_draft_model() {
                     guessed += stats.guessed_tokens;
                     if sure.is_some() && turn == 0 && kind != "eagle" && kind != "assistant" {
                         // Those that score with the target's matrix say the
-                        // same as it does.
-                        let own = kind == "dflash-own";
+                        // same as it does. LiLiCorr has the last word on the
+                        // best of them.
+                        let own = kind == "dflash-own" || kind == "lilicorr";
                         assert!(
                             own || stats.accepted_tokens == stats.guessed_tokens,
                             "{told}"
@@ -807,8 +1153,9 @@ fn damaged_draft_models_do_no_harm() {
     }
     // Kinds of DFlash that are not run.
     for (name, dims) in [
-        ("markov_w1.weight", [8, VOCAB as u64]),
-        ("selector_hidden.weight", [D as u64, 8]),
+        ("joint_proj.weight", [D as u64, 8]),
+        ("mask_embd.weight", [D as u64, 8]),
+        ("blk.0.ctx_mix.weight", [D as u64, 8]),
     ] {
         let mut file = start("dflash", D, 2, 6);
         let zeros = vec![0.0; (dims[0] * dims[1]) as usize];
@@ -816,6 +1163,15 @@ fn damaged_draft_models_do_no_harm() {
         let error = Model::from_bytes(file.build()).err().unwrap().to_string();
         assert!(error.contains("DFlash with"), "{error}");
     }
+    // DFlash 2 and LiLiCorr without the sizes of their parts.
+    let mut file = start("dflash", D, 2, 6);
+    file.linear("selector_hidden", 6, D, false);
+    let error = Model::from_bytes(file.build()).err().unwrap().to_string();
+    assert!(error.contains("DFlash 2"), "{error}");
+    let mut file = start("dflash", D, 2, 6);
+    file.builder.u32("lilicorr.hidden_size", 1 << 30);
+    let error = Model::from_bytes(file.build()).err().unwrap().to_string();
+    assert!(error.contains("LiLiCorr"), "{error}");
     // Tokens that are not there.
     let mut file = start("eagle3", D, 1, 5);
     file.set("target_hidden_size", D);
@@ -829,4 +1185,21 @@ fn damaged_draft_models_do_no_harm() {
     let file = Gguf::from_bytes(file.build()).unwrap();
     assert!(draft_tokens(&file, VOCAB).is_err());
     assert_eq!(draft_tokens(&file, VOCAB + 1).unwrap(), [3, VOCAB as u32]);
+}
+
+#[test]
+fn the_highest_scores_are_found() {
+    let mut rng = crate::testing::Rng(3);
+    for (len, count) in [(1, 1), (5, 16), (64, 3), (65, 16), (1000, 16), (1000, 1)] {
+        // Many are the same, and then the first of them count.
+        let scores: Vec<f32> = (rng.floats(len, 0.0, 40.0).iter())
+            .map(|score| score.round())
+            .collect();
+        let mut places: Vec<usize> = (0..len).collect();
+        places.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        places.truncate(count);
+        assert_eq!(highest(&scores, count), places, "{len} {count}");
+    }
+    // Numbers that are none do no harm.
+    assert_eq!(highest(&[f32::NAN; 70], 2).len(), 2);
 }

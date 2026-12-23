@@ -471,6 +471,13 @@ impl Session {
         self.drafter.is_some()
     }
 
+    /// Whether it makes all of its guesses in one run, however many they are.
+    pub(crate) fn drafts_at_once(&self) -> bool {
+        self.drafter
+            .as_ref()
+            .is_some_and(|drafter| drafter.at_once())
+    }
+
     /// Adds up to `limit` tokens to `out` that the draft model, if there is
     /// one, takes to follow the context and `next`. `pick` chooses each of
     /// them by the scores of all.

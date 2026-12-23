@@ -847,7 +847,6 @@ fn run_loop(
             break Finish::Length;
         }
         guesses.clear();
-        let begun = Instant::now();
         if let Some(token) = pending.take() {
             if session.tokens().len() >= session.n_ctx() {
                 // Make room by dropping the older half of what may go.
@@ -900,19 +899,13 @@ fn run_loop(
                     guesses.extend(closing.iter().take(room));
                     source = Source::Forced;
                 }
-                if guesses.is_empty() && room > 0 {
-                    if session.has_drafter() {
-                        let limit = guesser.worth(Source::Draft, room);
-                        guess::draft(session, token, limit, &mut guesses);
-                        source = Source::Draft;
-                    } else {
-                        let found = guess::look_up(session.tokens(), token, room, &mut guesses);
-                        source = found.unwrap_or(source);
-                    }
-                }
-                if source != Source::Draft {
+                if source == Source::Forced {
                     guesses.truncate(guesser.worth(source, guesses.len()));
                 }
+                if guesses.is_empty() && room > 0 {
+                    source = guess::find(session, token, room, &mut guesser, &mut guesses);
+                }
+                let begun = Instant::now();
                 if guesses.is_empty() {
                     // Where the pick depends only on the most likely tokens, a
                     // GPU behind a slow bus sends no more. Grammars, calls of
@@ -922,12 +915,12 @@ fn run_loop(
                         _ => None,
                     };
                     session.eval_top(&[token], top)?;
-                    guesser.evaluated_one(begun.elapsed());
                 } else {
                     guesses.insert(0, token);
                     session.eval_rows(&guesses)?;
                     guesses.remove(0);
                 }
+                guesser.evaluated(guesses.len(), begun.elapsed());
             }
         }
 
@@ -1119,8 +1112,8 @@ fn run_loop(
             session.truncate(base + right);
             guessed += guesses.len();
             accepted += right;
-            guesser.evaluated_guess(source, guesses.len(), right, begun.elapsed());
         }
+        guesser.turned_out(source, guesses.len(), right);
         if let Some(finish) = ended {
             break 'answer finish;
         }
@@ -1189,7 +1182,7 @@ fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Model, SessionConfig};
+    use crate::model::{Model, Next, SessionConfig};
     use crate::tensor::TensorType;
     use crate::testing::TinyModel;
     use std::sync::Arc;
@@ -1490,6 +1483,9 @@ mod tests {
         }
     }
 
+    /// The prompt that [`guessing`] goes on from.
+    const GUESSED: [u32; 8] = [1, 5, 9, 12, 5, 9, 12, 5];
+
     /// Generates with the given number of guesses. Returns the tokens of the
     /// answer, the context it leaves and the stats.
     fn guessing(
@@ -1503,7 +1499,7 @@ mod tests {
             ..options.clone()
         };
         let mut answer = Vec::new();
-        let stats = run_tokens_with(session, &[1, 5, 9, 12, 5, 9, 12, 5], &options, |piece| {
+        let stats = run_tokens_with(session, &GUESSED, &options, |piece| {
             answer.extend(piece.tokens.iter().map(|choice| choice.token));
             true
         })
@@ -1612,17 +1608,33 @@ mod tests {
         };
         let mut plain = session("llama");
         let (answer, context, _) = guessing(&mut plain, 0, &options);
-        // The same model is the best drafter there is, and another one no
-        // reason for a different answer.
-        for (arch, right) in [("llama", true), ("qwen3", false), ("lfm2", false)] {
+        // Another model is no reason for a different answer.
+        let mut guessed = 0;
+        for arch in ["llama", "qwen3", "lfm2"] {
             let mut drafted = session("llama");
             drafted.set_drafter(session(arch)).unwrap();
             for limit in [1, 4, 6] {
                 let (again, left, stats) = guessing(&mut drafted, limit, &options);
                 assert_eq!((again, left), (answer.clone(), context.clone()), "{arch}");
-                assert!(!right || stats.accepted_tokens == stats.guessed_tokens);
+                guessed += stats.guessed_tokens;
             }
         }
+        assert!(guessed > 0);
+        // The same model is the best drafter there is.
+        let mut drafted = session("llama");
+        drafted.set_drafter(session("llama")).unwrap();
+        drafted.eval(&GUESSED).unwrap();
+        let mut right = 0;
+        for at in 0..answer.len() - 6 {
+            let mut guess = Vec::new();
+            drafted.draft(answer[at], 6, &mut guess, &mut |place| {
+                Next::Token(crate::sampler::argmax(place.scores) as usize)
+            });
+            assert_eq!(guess, answer[at + 1..][..guess.len()]);
+            right += guess.len();
+            drafted.eval(&[answer[at]]).unwrap();
+        }
+        assert!(right > answer.len(), "{right}");
         // It has to be one that can take its guesses back.
         assert!(plain.set_drafter(session("rwkv7")).is_err());
         let mut other = TinyModel::new("llama", TensorType::F32);

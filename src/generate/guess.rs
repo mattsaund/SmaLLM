@@ -24,14 +24,20 @@
 //!   row of sound, and most say that there is nothing to write yet. That is
 //!   the guess for the rows that wait (`media/voxtralrt.rs`).
 //!
-//! A guess that is wrong costs the arithmetic of its tokens. What that is
-//! depends on the machine and the model, and how often guesses are right on
-//! the text. Both are measured along the way, and a token is guessed when it
-//! is likely enough to be right for what it costs.
+//! A guess that is wrong costs the arithmetic of its tokens, and those of a
+//! draft model cost its own work as well. What that is depends on the machine
+//! and the models, and how often guesses are right on the text. All of it is
+//! measured along the way, in the time that a single token takes:
+//!
+//! - A token is guessed when the chance that it is reached and right is worth
+//!   more than what it adds to the batch.
+//! - A draft model is asked when it wins more than the context would. When it
+//!   has cost more than it won, it rests for a few tokens.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::model::{Session, is_media};
+use crate::model::{Next, Session, is_media};
 use crate::sampler::argmax;
 
 /// Tokens at the end of the context that must have occurred before, in the
@@ -40,9 +46,6 @@ const MIN_MATCH: usize = 3;
 
 /// Longer matches than this are not told apart.
 const MAX_MATCH: usize = 16;
-
-/// A draft model's token is guessed when it is at least this likely.
-const MIN_DRAFT_PROBABILITY: f32 = 0.6;
 
 /// Where a guess comes from. Each kind is right about as often as it was
 /// before, and the surer ones are worth guessing further with.
@@ -102,16 +105,103 @@ const EXPECTATION_WEIGHT: f64 = 4.0;
 const RECORD_KEPT: f64 = 0.92;
 const RECORD_KEPT_UNUSED: f64 = 0.985;
 
+/// What a draft model costs and wins, in the time of single tokens.
+struct Drafts {
+    /// What a run of it takes, as a running average. That is one guess, or a
+    /// whole block of them.
+    run: f64,
+    /// What a try wins, as a running average.
+    gain: f64,
+    /// What the last tries won together. It counts up to a limit, so that what
+    /// was won long ago does not make up for losses now ([`PATIENCE`]).
+    balance: f64,
+    /// Tokens to go on without it, and how many those are the next time.
+    rest: usize,
+    next_rest: usize,
+    /// How sure it was of the guesses of this step, one after another.
+    sure: Vec<f64>,
+    /// How many of its guesses it took to be right of late, and how many
+    /// were.
+    said: f64,
+    right: f64,
+    /// It was asked in this step.
+    asked: bool,
+}
+
+/// What a draft model may lose before it rests, in the time of single tokens,
+/// and what it may after a rest. Good tries and bad ones come by turns, so one
+/// alone says little.
+const PATIENCE: [f64; 2] = [3.0, 1.0];
+
+/// Tokens of its first rest. Each one without a gain in between is twice as
+/// long as the one before, up to the second number.
+const RESTS: [usize; 2] = [4, 64];
+
+/// How likely a token is right after one that is, about. Whether a draft model
+/// is run again must be known before the next guess is.
+const NEXT_CHANCE: f64 = 0.8;
+
+impl Drafts {
+    fn new() -> Drafts {
+        Drafts {
+            run: 0.3,
+            gain: 1.5,
+            balance: PATIENCE[0],
+            rest: 0,
+            next_rest: RESTS[0],
+            sure: Vec::new(),
+            said: 0.0,
+            right: 0.0,
+            asked: false,
+        }
+    }
+
+    /// What is left of a chance that it tells. Some models are surer of
+    /// themselves than they should be.
+    fn trust(&self) -> f64 {
+        let trust = (self.right + EXPECTATION_WEIGHT) / (self.said + EXPECTATION_WEIGHT);
+        trust.clamp(0.25, 1.25)
+    }
+
+    /// Takes note that the first `right` of its guesses were, and that they
+    /// won `gain`.
+    fn settle(&mut self, right: usize, gain: f64) {
+        // What comes after a wrong token says nothing.
+        let tried = &self.sure[..self.sure.len().min(right + 1)];
+        self.said = self.said * RECORD_KEPT + tried.iter().sum::<f64>();
+        self.right = self.right * RECORD_KEPT + right as f64;
+        self.gain += 0.2 * (gain - self.gain);
+        self.balance = (self.balance + gain).min(PATIENCE[0]);
+        if gain > 0.0 {
+            self.next_rest = RESTS[0];
+        }
+        if self.balance < 0.0 {
+            self.balance = PATIENCE[1];
+            self.rest = self.next_rest;
+            self.next_rest = (2 * self.next_rest).min(RESTS[1]);
+        }
+    }
+}
+
 /// Decides how far to guess.
+///
+/// Each step evaluates a token and the guesses after it. It is told what the
+/// step took ([`drafted`](Self::drafted), [`evaluated`](Self::evaluated)) and
+/// what became of the guesses ([`turned_out`](Self::turned_out)).
 pub(crate) struct Guesser {
     /// The most tokens to guess at a time. Zero makes no guesses.
     limit: usize,
     /// Seconds that one token takes to evaluate, as a running average.
     single: Option<f64>,
-    /// What each guessed token adds to that, as a share of it. The second is
-    /// for a draft model, whose own time counts too.
-    cost: [f64; 2],
+    /// What each guessed token adds to that, as a share of it.
+    cost: f64,
     records: [Record; 7],
+    drafts: Drafts,
+    /// Tokens of the last steps, and what they took in single ones.
+    won: f64,
+    took: f64,
+    /// Seconds that this step has taken so far.
+    step: f64,
 }
 
 impl Guesser {
@@ -119,8 +209,12 @@ impl Guesser {
         Guesser {
             limit,
             single: None,
-            cost: [0.15, 0.4],
+            cost: 0.15,
             records: [Record::default(); 7],
+            drafts: Drafts::new(),
+            won: EXPECTATION_WEIGHT,
+            took: EXPECTATION_WEIGHT,
+            step: 0.0,
         }
     }
 
@@ -133,18 +227,36 @@ impl Guesser {
         }
     }
 
+    /// How many tokens come in the time of a single one. Never less than one,
+    /// since tokens can always be evaluated one by one.
+    fn pace(&self) -> f64 {
+        (self.won / self.took).max(1.0)
+    }
+
+    /// How likely a guess must be reached and right to be worth its cost. The
+    /// time that it adds could be spent on other tokens, at the pace that they
+    /// come at, so guesses must be surer where many are right.
+    fn least(&self) -> f64 {
+        self.cost * self.pace()
+    }
+
+    /// How often guesses from `source` are right.
+    fn chance(&self, source: Source) -> f64 {
+        let record = &self.records[source as usize];
+        (record.right + EXPECTATION_WEIGHT * source.expected())
+            / (record.tried + EXPECTATION_WEIGHT)
+    }
+
     /// How many of `count` guesses from `source` to evaluate. The chance
     /// that a token is reached and right must be worth its cost.
     pub fn worth(&mut self, source: Source, count: usize) -> usize {
-        let record = &mut self.records[source as usize];
-        let chance = (record.right + EXPECTATION_WEIGHT * source.expected())
-            / (record.tried + EXPECTATION_WEIGHT);
-        let cost = self.cost[usize::from(source == Source::Draft)];
+        let (chance, least) = (self.chance(source), self.least());
         let mut reached = 1.0;
         for index in 0..count {
             reached *= chance;
-            if reached <= cost {
+            if reached <= least {
                 if index == 0 {
+                    let record = &mut self.records[source as usize];
                     record.right *= RECORD_KEPT_UNUSED;
                     record.tried *= RECORD_KEPT_UNUSED;
                 }
@@ -154,40 +266,144 @@ impl Guesser {
         count
     }
 
-    /// Takes note that one token without a guess took `time`.
-    pub fn evaluated_one(&mut self, time: Duration) {
-        let time = time.as_secs_f64();
-        self.single = Some(match self.single {
-            // A slow token among fast ones is most likely the system's doing.
-            Some(average) => average + 0.2 * (time.min(2.0 * average) - average),
-            None => time,
-        });
+    /// Whether to ask the draft model, where `count` guesses from `source`
+    /// are the other way.
+    fn asks(&mut self, source: Source, count: usize) -> bool {
+        if self.drafts.rest > 0 {
+            self.drafts.rest -= 1;
+            return false;
+        }
+        let chance = self.chance(source);
+        let right: f64 = (1..=count as i32).map(|place| chance.powi(place)).sum();
+        count == 0 || self.drafts.gain > right - self.cost * count as f64
     }
 
-    /// Takes note that of `count` guesses from `source`, the first `right`
-    /// were, and that making and evaluating them took `time`.
-    pub fn evaluated_guess(&mut self, source: Source, count: usize, right: usize, time: Duration) {
-        // What comes after a wrong token says nothing.
-        let tried = right + usize::from(right < count);
-        let record = &mut self.records[source as usize];
-        record.right = record.right * RECORD_KEPT + right as f64;
-        record.tried = record.tried * RECORD_KEPT + tried as f64;
+    /// Takes note that the draft model ran `runs` times in this step, which
+    /// took `time`.
+    fn drafted(&mut self, runs: usize, time: Duration) {
+        let time = time.as_secs_f64();
+        self.step += time;
+        self.drafts.asked = true;
         if let Some(single) = self.single.filter(|&single| single > 0.0) {
-            let added = (time.as_secs_f64() / single - 1.0) / count.max(1) as f64;
-            let cost = &mut self.cost[usize::from(source == Source::Draft)];
-            *cost += 0.1 * (added.clamp(0.0, 2.0) - *cost);
+            // It may have read a part of the prompt first.
+            let run = time / single / runs.max(1) as f64;
+            let run = run.min(4.0 * self.drafts.run);
+            self.drafts.run += 0.2 * (run - self.drafts.run);
+        }
+    }
+
+    /// Takes note that a token and `count` guesses after it took `time` to
+    /// evaluate.
+    pub fn evaluated(&mut self, count: usize, time: Duration) {
+        let time = time.as_secs_f64();
+        self.step += time;
+        let single = match (self.single, count) {
+            (None, _) => time,
+            // A slow token among fast ones is most likely the system's doing.
+            (Some(average), 0) => average + 0.2 * (time.min(2.0 * average) - average),
+            // One token takes no longer than several do.
+            (Some(average), _) => average.min(time),
+        };
+        self.single = Some(single);
+        if count > 0 && single > 0.0 {
+            let added = (time / single - 1.0) / count as f64;
+            self.cost += 0.1 * (added.clamp(0.0, 2.0) - self.cost);
+        }
+    }
+
+    /// Takes note that of this step's `count` guesses from `source`, the first
+    /// `right` were. That ends the step.
+    pub fn turned_out(&mut self, source: Source, count: usize, right: usize) {
+        if self.step == 0.0 {
+            // Nothing was evaluated, as for the first token after a prompt.
+            return;
+        }
+        if count > 0 {
+            // What comes after a wrong token says nothing.
+            let tried = right + usize::from(right < count);
+            let record = &mut self.records[source as usize];
+            record.right = record.right * RECORD_KEPT + right as f64;
+            record.tried = record.tried * RECORD_KEPT + tried as f64;
+        }
+        let single = self.single.filter(|&single| single > 0.0);
+        let took = single.map_or(1.0, |single| self.step / single);
+        self.step = 0.0;
+        self.won = self.won * RECORD_KEPT + 1.0 + right as f64;
+        self.took = self.took * RECORD_KEPT + took;
+        if std::mem::take(&mut self.drafts.asked) {
+            // One token would have taken the time of one.
+            self.drafts.settle(right, 1.0 + right as f64 - took);
         }
     }
 }
 
-/// Guesses up to `limit` tokens after `context` and `next`, from what
-/// followed the same tokens before. Returns what kind of match it was.
-pub(super) fn look_up(
-    context: &[u32],
+/// Guesses up to `limit` tokens after the context of `session` and `next`,
+/// from what followed them before or with its draft model.
+pub(super) fn find(
+    session: &mut Session,
     next: u32,
     limit: usize,
+    guesser: &mut Guesser,
     out: &mut Vec<u32>,
-) -> Option<Source> {
+) -> Source {
+    let found = look_up(session.tokens(), next, limit, out).unwrap_or(Source::Match3);
+    // An answer ends before its end token is evaluated.
+    let tokenizer = session.model().tokenizer();
+    let end = out.iter().position(|&token| tokenizer.is_end(token));
+    out.truncate(guesser.worth(found, end.unwrap_or(out.len())));
+    if session.has_drafter() && guesser.asks(found, out.len()) {
+        out.clear();
+        draft(session, next, limit, guesser, out);
+        return Source::Draft;
+    }
+    found
+}
+
+/// Guesses up to `limit` tokens after the context of `session` and `next`
+/// with its draft model, as long as they are worth it.
+fn draft(
+    session: &mut Session,
+    next: u32,
+    limit: usize,
+    guesser: &mut Guesser,
+    out: &mut Vec<u32>,
+) {
+    let begun = Instant::now();
+    let model = Arc::clone(session.model());
+    let (at_once, trust) = (session.drafts_at_once(), guesser.drafts.trust());
+    let least = guesser.least();
+    // One more guess takes another run of most draft models.
+    let further = match at_once {
+        true => 0.0,
+        false => least + guesser.drafts.run * guesser.pace(),
+    };
+    let sure = &mut guesser.drafts.sure;
+    sure.clear();
+    let mut reached = 1.0;
+    let mut runs = 0;
+    session.draft(next, limit, out, &mut |place| {
+        runs += 1;
+        let best = argmax(place.scores);
+        let chance = place.sure.unwrap_or_else(|| {
+            let likely = crate::generate::Choice::new(place.scores, best, 0);
+            likely.log_probability.exp()
+        });
+        reached *= (f64::from(chance) * trust).min(1.0);
+        if reached <= least || model.tokenizer().is_end(best) {
+            return Next::Nothing;
+        }
+        sure.push(f64::from(chance));
+        match reached * NEXT_CHANCE <= further {
+            true => Next::Last(best as usize),
+            false => Next::Token(best as usize),
+        }
+    });
+    guesser.drafted(if at_once { 1 } else { runs }, begun.elapsed());
+}
+
+/// Guesses up to `limit` tokens after `context` and `next`, from what
+/// followed the same tokens before. Returns what kind of match it was.
+fn look_up(context: &[u32], next: u32, limit: usize, out: &mut Vec<u32>) -> Option<Source> {
     let n = context.len();
     let at = |i: usize| if i < n { context[i] } else { next };
     // The longest match, and of equally long ones the latest. A match ends
@@ -228,22 +444,12 @@ pub(super) fn look_up(
     Some(Source::of_match(best.0))
 }
 
-/// Guesses up to `limit` tokens after the context of `session` and `next`
-/// with its draft model, as long as that finds them likely.
-pub(super) fn draft(session: &mut Session, next: u32, limit: usize, out: &mut Vec<u32>) {
-    if limit == 0 {
-        return;
-    }
-    session.draft(next, limit, out, &mut |scores, _| {
-        let best = argmax(scores);
-        let likely = crate::generate::Choice::new(scores, best, 0);
-        (likely.log_probability >= MIN_DRAFT_PROBABILITY.ln()).then_some(best as usize)
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Model, SessionConfig};
+    use crate::tensor::TensorType;
+    use crate::testing::TinyModel;
 
     fn guess(context: &[u32], next: u32, limit: usize) -> Vec<u32> {
         let mut out = Vec::new();
@@ -316,13 +522,21 @@ mod tests {
         }
     }
 
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A step of a token and `count` guesses, of which `right` are. Each token
+    /// takes 20 ms alone, and each guess adds `added`.
+    fn step(guesser: &mut Guesser, source: Source, (count, right): (usize, usize), added: u32) {
+        guesser.evaluated(count, MS * (20 + count as u32 * added));
+        guesser.turned_out(source, count, right);
+    }
+
     #[test]
     fn guesses_are_made_when_they_pay() {
-        let ms = Duration::from_millis;
         let mut guesser = Guesser::new(6);
         // Nothing is guessed before a single token's time is known.
         assert_eq!(guesser.room(100), 0);
-        guesser.evaluated_one(ms(20));
+        step(&mut guesser, Source::Match3, (0, 0), 0);
         assert_eq!((guesser.room(100), guesser.room(2)), (6, 2));
         // Long matches are guessed further from than short ones.
         let short = guesser.worth(Source::Match3, 6);
@@ -330,11 +544,11 @@ mod tests {
         assert!(short < long, "{short} {long}");
         // Right guesses make more of them, and wrong ones none, for a while.
         for _ in 0..20 {
-            guesser.evaluated_guess(Source::Match3, 6, 6, ms(20 + 6 * 4));
+            step(&mut guesser, Source::Match3, (6, 6), 4);
         }
         assert_eq!(guesser.worth(Source::Match3, 6), 6);
         for _ in 0..60 {
-            guesser.evaluated_guess(Source::Match3, 6, 0, ms(20 + 6 * 4));
+            step(&mut guesser, Source::Match3, (6, 0), 4);
         }
         assert_eq!(guesser.worth(Source::Match3, 6), 0);
         let unused = (1..)
@@ -345,15 +559,120 @@ mod tests {
         assert!(guesser.worth(Source::Forced, 6) > 2);
         // Where a guess costs as much as a token, only sure ones are made.
         for _ in 0..50 {
-            guesser.evaluated_guess(Source::Match10, 6, 6, ms(20 + 6 * 18));
+            step(&mut guesser, Source::Match10, (6, 6), 16);
         }
         assert_eq!(guesser.worth(Source::Match4, 6), 0);
         assert!(guesser.worth(Source::Match10, 6) > 0);
-        // A draft model's own cost is another one.
-        assert!(guesser.worth(Source::Draft, 6) > 0);
         // A limit of zero never guesses.
         let mut off = Guesser::new(0);
-        off.evaluated_one(ms(20));
+        step(&mut off, Source::Match3, (0, 0), 0);
         assert_eq!(off.room(100), 0);
+    }
+
+    /// A step with a draft model that takes 10 ms and is `sure` of each of six
+    /// guesses. Returns whether it was asked.
+    fn drafted(guesser: &mut Guesser, sure: f64, right: usize) -> bool {
+        let asked = guesser.asks(Source::Match3, 0);
+        let count = if asked { 6 } else { 0 };
+        if asked {
+            guesser.drafts.sure = vec![sure; count];
+            guesser.drafted(1, 10 * MS);
+        }
+        step(guesser, Source::Draft, (count, right.min(count)), 1);
+        asked
+    }
+
+    /// Nothing is read after an end token, so nothing is guessed from one on.
+    #[test]
+    fn guesses_end_where_the_answer_does() {
+        let session = || {
+            let model = TinyModel::new("llama", TensorType::F32).build();
+            let config = SessionConfig {
+                threads: 1,
+                ..Default::default()
+            };
+            Session::new(Arc::new(Model::from_bytes(model).unwrap()), config).unwrap()
+        };
+        let mut target = session();
+        let end = target.model().tokenizer().end_tokens()[0];
+        // Every guess is worth its cost here.
+        let mut guesser = Guesser::new(6);
+        guesser.cost = 1e-9;
+        guesser.drafts.run = 0.0;
+        // What stood before goes on past the end of an answer.
+        let mut out = Vec::new();
+        target.eval(&[1, 5, 9, 12, 8, end, 7, 1, 5, 9]).unwrap();
+        find(&mut target, 12, 6, &mut guesser, &mut out);
+        assert_eq!(out, [8]);
+        // So would a draft model, here the same model as its target.
+        let prompt = [1, 5, 9, 12, 5, 9, 12, 5];
+        target.clear();
+        target.eval(&prompt).unwrap();
+        let mut answer = vec![argmax(target.logits())];
+        while !target.model().tokenizer().is_end(answer[answer.len() - 1]) {
+            target.eval(&answer[answer.len() - 1..]).unwrap();
+            answer.push(argmax(target.logits()));
+        }
+        let from = answer.len() - 4;
+        target.truncate(prompt.len() + from);
+        target.set_drafter(session()).unwrap();
+        out.clear();
+        draft(&mut target, answer[from], 6, &mut guesser, &mut out);
+        assert_eq!(out, answer[from + 1..from + 3]);
+    }
+
+    #[test]
+    fn a_draft_model_rests_when_it_does_not_pay() {
+        let mut guesser = Guesser::new(6);
+        step(&mut guesser, Source::Draft, (0, 0), 0);
+        // It costs 0.8 of a token, so one that is right is a gain.
+        assert!((0..200).all(|_| drafted(&mut guesser, 0.8, 1)));
+        // None are right. After a few tries it is asked less and less.
+        let asked: Vec<usize> = (0..400).filter(|_| drafted(&mut guesser, 0.8, 0)).collect();
+        let rests = asked.windows(2).map(|pair| pair[1] - pair[0] - 1);
+        let rests: Vec<usize> = rests.filter(|&rest| rest > 0).collect();
+        assert!((5..30).contains(&asked.len()), "{asked:?}");
+        assert_eq!(rests.last(), Some(&RESTS[1]), "{rests:?}");
+        assert!(rests.is_sorted(), "{rests:?}");
+        // One good try after a rest, and it is asked again.
+        while !drafted(&mut guesser, 0.8, 6) {}
+        assert!((0..20).all(|_| drafted(&mut guesser, 0.8, 1)));
+    }
+
+    #[test]
+    fn a_draft_model_is_believed_as_far_as_it_is_right() {
+        let mut guesser = Guesser::new(6);
+        step(&mut guesser, Source::Draft, (0, 0), 0);
+        assert_eq!(guesser.drafts.trust(), 1.0);
+        // It says 0.9 and is right on 1 of 2.
+        for _ in 0..60 {
+            drafted(&mut guesser, 0.9, 1);
+        }
+        let trust = guesser.drafts.trust();
+        assert!((0.5..0.65).contains(&trust), "{trust}");
+        // What was tried before the first wrong one is all right.
+        for _ in 0..60 {
+            drafted(&mut guesser, 0.9, 6);
+        }
+        let trust = guesser.drafts.trust();
+        assert!((1.05..1.12).contains(&trust), "{trust}");
+    }
+
+    #[test]
+    fn the_context_is_asked_first_where_it_wins_more() {
+        let mut guesser = Guesser::new(6);
+        step(&mut guesser, Source::Draft, (0, 0), 0);
+        // Tries of the draft model win about two tokens.
+        for _ in 0..60 {
+            drafted(&mut guesser, 0.8, 3);
+        }
+        assert!(guesser.asks(Source::Match3, 1));
+        assert!(guesser.asks(Source::Match10, 1));
+        assert!(!guesser.asks(Source::Match10, 6));
+        // Guesses from there turn out wrong.
+        for _ in 0..30 {
+            step(&mut guesser, Source::Match10, (6, 0), 1);
+        }
+        assert!(guesser.asks(Source::Match10, 6));
     }
 }

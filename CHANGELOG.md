@@ -162,6 +162,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - Prompts for Muse Glimmer begin with its beginning token. Its files name one,
   and SmaLLM left it out, as Inkling 2, whose text splits the same way, has none.
 - Tokenizers of the `qwen4` and `bilge` families.
+- **Three more kinds of draft models**, which are made for one big model and guess
+  its next tokens: DFlash 2, DSpark and LiLiCorr. `--model-draft` takes them. On 8
+  cores of an i7-14700K, Muse Glimmer 1.5 writes code at 4.5 tokens a second with
+  its own draft model and at 2.5 alone. Reckoned from the times of single steps,
+  six answers of LFM2.5 1.2B come twice as fast, and those of LFM3 1.7B and
+  MiniCPM5 2B 1.6 times. The answers are the same byte for byte.
+- **A draft model guesses as far as it pays.** What its work and its guesses take
+  is measured while it runs, and how sure it may be of itself. It rests where it
+  costs more than it wins, and what stood in the context before is guessed where
+  that wins more. By the same reckoning, those answers take 12 to 17 percent less
+  time than with the fixed threshold of before.
 - **`--think max`** asks for the most effort that a model's template knows, as
   `reasoning_effort` with `xhigh` or `max` does in a request. Muse and Inkling 2
   have levels above high. `--think off` is the least for Muse Glimmer, which

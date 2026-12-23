@@ -246,7 +246,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
       them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
       Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
-- [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
+- [ ] The DSpark head of Inkling 2, which carries a state from place to place, and draft models for targets with several
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
@@ -416,8 +416,11 @@ What is left for GPUs and NPUs is at the top of this page.
       times, and prose no slower (i7-14700K, 8 threads).
 - [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
       measured while generating, so it should stop where it does not pay.
-- [x] EAGLE-3, DFlash and Gemma 4's assistant as draft models (`--model-draft`). Checked on small random models, no real
-      file was tried.
+- [x] EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr and Gemma 4's assistant as draft models (`--model-draft`). All are
+      checked against llama.cpp on small random models. Real files were tried of DFlash 2 (Muse Glimmer 1.5) and DSpark
+      (LFM2.5 1.2B, LFM3 1.7B, MiniCPM5 2B). No small one of LiLiCorr was found.
+- [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take
+      12 to 17 percent less time than with a fixed threshold, reckoned from the times of single steps.
 - [ ] Multi-token prediction heads as drafters.
 - [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds

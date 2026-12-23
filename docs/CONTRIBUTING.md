@@ -164,6 +164,7 @@ SmaLLM/
 │   │   ├── embed.rs         embedding and reranking, with either kind of model
 │   │   ├── vocoder.rs       spectrogram frames from codes of sound (WavTokenizer)
 │   │   ├── draft.rs         draft models, which guess for another model
+│   │   ├── draft/heads.rs   how a block of guesses becomes tokens
 │   │   ├── draft/tests.rs   its tests
 │   │   ├── given.rs         the hidden states that one gives to its draft model
 │   │   ├── decide.rs        the heads of decision models

@@ -473,14 +473,8 @@ impl Hand {
             })?;
             let rests = chosen[..guesses].iter();
             let right = rests.take_while(|&&token| token == self.pad).count();
-            let time = begun.elapsed();
-            match guesses {
-                0 => self.guesser.evaluated_one(time),
-                _ => {
-                    let source = Source::Rest;
-                    self.guesser.evaluated_guess(source, guesses, right, time);
-                }
-            }
+            self.guesser.evaluated(guesses, begun.elapsed());
+            self.guesser.turned_out(Source::Rest, guesses, right);
             desk.session.truncate(place + 1 + right);
             desk.count(1 + right);
             done += 1 + right;

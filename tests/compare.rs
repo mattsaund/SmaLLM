@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use smallm::decide::Decider;
 use smallm::diffuse::Diffuser;
-use smallm::model::{Asked, CacheType, Embedder, Input, Pooling, QuestionKind, Vocoder};
+use smallm::model::{Asked, CacheType, Embedder, Input, Next, Pooling, QuestionKind, Vocoder};
 use smallm::{Model, Session, SessionConfig};
 
 /// How the logits compare.
@@ -586,7 +586,8 @@ fn drafts_match_the_reference() {
     let model = Arc::new(Model::load(model_path).expect("the model loads"));
     let draft = Arc::new(Model::load(draft_path).expect("the draft model loads"));
     let (n_vocab, (&next, text)) = (model.config().n_vocab, ids.split_last().expect("ids"));
-    let scores = |batch: usize, exact: bool| -> Vec<f32> {
+    let mut sure = Vec::new();
+    let mut scores = |batch: usize, exact: bool| -> Vec<f32> {
         let config = SessionConfig {
             n_ctx: ids.len() + 64,
             batch,
@@ -604,13 +605,17 @@ fn drafts_match_the_reference() {
         session.eval(text).expect("evaluation");
         let mut all = Vec::new();
         let count = reference.len() / n_vocab;
-        session.draft(next, count, &mut Vec::new(), &mut |scores, tokens| {
+        sure.clear();
+        session.draft(next, count, &mut Vec::new(), &mut |place| {
+            let (scores, tokens) = (place.scores, place.tokens);
+            sure.extend(place.sure.map(|sure| format!(" {sure:.5}")));
             let mut row = vec![f32::MIN; n_vocab];
             for (index, &score) in scores.iter().enumerate() {
                 row[tokens.get(index).map_or(index, |&token| token as usize)] = score;
             }
             all.extend(row);
-            (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            let best = (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]));
+            best.map_or(Next::Nothing, Next::Token)
         });
         all
     };
@@ -628,6 +633,10 @@ fn drafts_match_the_reference() {
         "reference against float math: max error {:.4}",
         found.max_error
     );
+    // How likely the draft model finds its guesses right, if it tells.
+    if !sure.is_empty() {
+        println!("sure{}", sure.concat());
+    }
 }
 
 /// Compares an encoder's pooled output with a reference file from

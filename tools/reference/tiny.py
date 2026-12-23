@@ -2863,6 +2863,70 @@ def dflash(layers=3, read=(1, 3), values=True, own=False, listed=0, post=(), nor
     return model
 
 
+def smeared(model, i):
+    """DFlash 2's convolutions around attention and around the network: over two tokens, with a
+    weight for every eight numbers that depends on the token."""
+    model.set(conv_kernel_size=2, conv_group_size=8)
+    for half in ("attn", "ffn"):
+        model.add("blk.%d.%s_conv_base" % (i, half), 2, 2, D, scale=0.3, around=0.5)
+        model.linear("blk.%d.%s_conv_proj" % (i, half), 2 * 2 * D // 8, D)
+
+
+def dflash2(top_k=4, rank=6, meta=None, **more):
+    """DFlash whose best tokens are weighed by the token before."""
+    settings = {"selector_top_k": top_k, "selector_rank": rank, "logit_scale": 0.4,
+                "final_logit_softcapping": 9.0, **(meta or {})}
+    model = dflash(extra=smeared, meta=settings, **more)
+    model.linear("selector_hidden", rank, D)
+    for name in ("predecessor", "successor"):
+        model.add("selector_%s.weight" % name, VOCAB, rank, scale=1.0)
+    return model
+
+
+def dspark(rank=6, sure=True, meta=None, **more):
+    """DFlash whose tokens are weighed by the token before, and which tells how sure it is."""
+    model = dflash(meta=meta, **more)
+    model.add("markov_w1.weight", VOCAB, rank, scale=1.0)
+    model.linear("markov_w2", more.get("listed") or VOCAB, rank, bias=not sure)
+    if sure:
+        model.linear("conf_proj", 1, D + rank, bias=True)
+    return model
+
+
+def lilicorr(top_k=4, d=48, heads=3, layers=2, size=8, **more):
+    """DFlash 2's blocks, whose best tokens a small transformer reads together."""
+    model = dflash(extra=smeared, **more)
+    network, factors, slots = 72, 24, size - 1
+    for key, value in (("hidden_size", d), ("candidate_topk", top_k), ("num_heads", heads),
+                       ("num_layers", layers), ("vector_eps", 1e-6), ("logit_scale", 7.5),
+                       ("factor_dim", factors), ("mlp_hidden_size", network)):
+        model.meta["lilicorr." + key] = value
+    if d != D:
+        model.linear("lilicorr.token_proj", d, D, bias=True)
+    for name, rows, cols in (("pass_hidden_proj", d, D), ("context_proj", d, D),
+                             ("factor_input_proj", d, 3 * d), ("out_head", factors, d),
+                             ("in_head", factors, d), ("anchor_out_head", factors, d)):
+        model.linear("lilicorr." + name, rows, cols, bias=True)
+    model.add("lilicorr.slot_embedding.weight", slots, d, scale=0.5)
+    model.add("lilicorr.rank_embedding.weight", top_k, d, scale=0.5)
+    model.add("lilicorr.attention_bias.bias", heads, slots * top_k, slots * top_k, scale=0.5)
+    for i in range(layers):
+        name = "blk.%d." % (3 + i)
+        model.norm(name + "attn_norm", d)
+        model.norm(name + "ffn_norm", d)
+        model.linear("lilicorr.layers.%d.attn.in_proj" % i, 3 * d, d, bias=True)
+        model.linear(name + "attn_output", d, d, bias=True)
+        model.linear(name + "ffn_up", network, d, bias=True)
+        model.linear(name + "ffn_down", d, network, bias=True)
+    name = "blk.%d." % (3 + layers)
+    model.norm(name + "ffn_norm", 5, bias=True)
+    model.linear(name + "ffn_up", d, 5, bias=True)
+    model.linear(name + "ffn_down", d, d, bias=True)
+    model.norm("lilicorr.output_norm", d)
+    model.norm("lilicorr.anchor_norm", d)
+    return model
+
+
 def scaled_layers(model, i):
     """A scale of what a block puts out, and scores for attending to nothing."""
     model.add("blk.%d.layer_output_scale.weight" % i, 1, scale=0.1, around=0.9)
@@ -2892,6 +2956,18 @@ DRAFTS = {
             "attention__causal": True, "attention__value_scale": 0.8, "attention__scale": 0.3,
             "attention__rope_pattern": [True, False, True],
             "rope__dimension_sections": [HEAD // 2, 0, 0, 0]})),
+    "dflash2": (lambda: decoder("llama"), lambda: dflash2()),
+    "dflash2-capped-last": (lambda: decoder("llama", tied=True), lambda: dflash2(
+        meta={"selector_softcap_after_correction": True})),
+    "dspark": (lambda: decoder("llama"), lambda: dspark()),
+    "dspark-masks": (lambda: decoder("llama", tied=True), lambda: dspark(
+        sure=False, own=True, listed=150, extra=scaled_layers, meta={
+            "sample_from_anchor": False, "has_confidence_head": False,
+            "attention__sliding_window": 12, "attention__sliding_window_pattern":
+            [True, False, True]})),
+    "lilicorr": (lambda: decoder("llama"), lambda: lilicorr()),
+    "lilicorr-own": (lambda: decoder("llama", tied=True), lambda: lilicorr(
+        d=D, heads=4, layers=1, own=True, listed=150, norm=True, meta={"embedding_scale": 0.6})),
     "gemma4-assistant": (lambda: gemma4(), lambda: assistant()),
     "gemma4-assistant-own": (lambda: gemma4(shared=0, layers=4, window=64),
                              lambda: assistant(window=64, layers=4)),
@@ -3064,8 +3140,13 @@ def drafts(ref, root, name, out, ids):
         print("%-16s SmaLLM refuses it: %s" % (name, " | ".join(lines[:3])))
         return False
     good = all(float(error) < 0.01 for error in found)
-    print("%-16s max error %s, against float math %s%s" % (
-        name, max(found[:-1], key=float), found[-1], "" if good else "   <-- DIFFERENT"))
+    # DSpark also tells how sure it is of each guess.
+    sure = [re.findall(r"^sure (.*)", text, re.M) for text in (theirs.stdout, ours.stdout)]
+    apart = [abs(float(a) - float(b)) for lines in zip(*sure) for a, b in zip(*map(str.split, lines))]
+    good = good and len(sure[0]) == len(sure[1]) and all(value < 0.001 for value in apart)
+    print("%-16s max error %s, against float math %s%s%s" % (
+        name, max(found[:-1], key=float), found[-1],
+        ", sure within %.5f" % max(apart) if apart else "", "" if good else "   <-- DIFFERENT"))
     return good
 
 

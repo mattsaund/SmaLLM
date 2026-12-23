@@ -27,8 +27,8 @@ images and sounds, and 15 of the 21 kinds that speech models need.
   attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
   RWKV-7.
 - Diffusion models (Dream, LLaDA), decision models (Clef), draft models
-  (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
-  speech models.
+  (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's assistant), and the
+  text sides of image and speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS,
   VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni and Soprano
