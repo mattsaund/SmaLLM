@@ -306,6 +306,9 @@ class Model:
 class Session:
     """One conversation with a model."""
 
+    # What there is to release when the arguments are refused.
+    _handle = None
+
     def __init__(self, model, n_ctx=0, threads=0, batch=0, cache_type="f16"):
         if cache_type not in _CACHE_TYPES:
             raise SmallmError(f"cache_type is one of {', '.join(_CACHE_TYPES)}")
