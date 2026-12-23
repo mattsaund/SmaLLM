@@ -34,6 +34,8 @@ pub static KERNELS: Kernels = Kernels {
     gelu_exact,
     softmax,
     softmax_part,
+    to_q8,
+    rotate,
     widen_rows_q8,
     gemm,
     to_panel,
@@ -83,6 +85,8 @@ pub static EXACT: Kernels = Kernels {
     gelu_exact,
     softmax,
     softmax_part,
+    to_q8,
+    rotate,
     widen_rows_q8,
     gemm,
     to_panel,
@@ -354,6 +358,7 @@ pub(super) const Q8_PIECE: usize = 8 * Q8_GROUP;
 /// sum of the whole block, with a pattern of signs of its own. A second time
 /// it gives the values back, times the length of a block. Blocks are a power
 /// of two long, and no longer than [`Q8_PIECE`].
+#[inline(always)]
 fn hadamard(values: &mut [f32], block: usize) {
     let mut other = [0.0f32; Q8_PIECE];
     for values in values.chunks_exact_mut(block) {
@@ -376,6 +381,7 @@ fn hadamard(values: &mut [f32], block: usize) {
 
 /// Rounds `values` to 8-bit integers, and returns the scale that makes them
 /// `values` again, near enough.
+#[inline(always)]
 fn round_group(values: &[f32], out: &mut [i8]) -> f32 {
     // Kept apart per lane, so that the loop vectorizes.
     let mut largest = [0.0f32; LANES];
@@ -399,11 +405,10 @@ fn round_group(values: &[f32], out: &mut [i8]) -> f32 {
     scale
 }
 
-/// Rounds `values` in groups, see [`Kernels`](super::to_q8), rotated in blocks
-/// of `rotation` first when that is more than one. The same code for every
-/// backend: it runs once per query, next to products with all the keys.
-#[inline(never)]
-pub(super) fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
+/// See [`Kernels::to_q8`]. The row is rotated in blocks of `rotation` when
+/// that is more than one.
+#[inline(always)]
+pub(super) fn to_q8_impl(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
     let mut own = [0.0f32; Q8_PIECE];
     let pieces = values
         .chunks(Q8_PIECE)
@@ -420,6 +425,10 @@ pub(super) fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation
             *scale = round_group(values, out);
         }
     }
+}
+
+pub(super) unsafe fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
+    to_q8_impl(values, scales, out, rotation);
 }
 
 /// The row that [`to_q8`] rounded.
@@ -474,7 +483,7 @@ pub(super) unsafe fn dot_rows_q8_with(
         };
         scores.fill(0.0);
         for (piece, query) in query.chunks(Q8_PIECE).enumerate() {
-            to_q8(query, &mut factors, &mut rounded, rotation);
+            to_q8_impl(query, &mut factors, &mut rounded, rotation);
             factors.iter_mut().for_each(|factor| *factor *= spread);
             let query = &rounded[..query.len()];
             let at = piece * Q8_PIECE;
@@ -1049,9 +1058,10 @@ pub(super) unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
     unsafe { widen_rows_q8_impl(rows, len, out) }
 }
 
-/// See [`rotate`](super::rotate). The rotated products are too large by the
-/// length of a block, which the queries take off.
-pub(super) fn rotate(queries: &mut [f32], len: usize, rotation: usize) {
+/// See [`Kernels::rotate`]. The rotated products are too large by the length
+/// of a block, which the queries take off.
+#[inline(always)]
+pub(super) fn rotate_impl(queries: &mut [f32], len: usize, rotation: usize) {
     if rotation <= 1 {
         return;
     }
@@ -1060,6 +1070,10 @@ pub(super) fn rotate(queries: &mut [f32], len: usize, rotation: usize) {
         hadamard(query, rotation);
         query.iter_mut().for_each(|value| *value *= spread);
     }
+}
+
+pub(super) unsafe fn rotate(queries: &mut [f32], len: usize, rotation: usize) {
+    rotate_impl(queries, len, rotation);
 }
 
 /// See [`Kernels::gemm`]. Each output is a sum over the depth in order,

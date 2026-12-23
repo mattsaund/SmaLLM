@@ -491,7 +491,8 @@ matrix multiply of the image encoders then computes sixteen scores of six
 queries at a time, and sixteen elements of six sums. The softmax is taken
 block by block. A query keeps its highest score so far and the sums under
 weights relative to it, which shrink when a higher score comes. So a thread
-needs room for one block, however long the context is.
+needs room for one block, however long the context is. Writing the keys and
+values is shared out as well, a head of the cache to each thread.
 
 The cache is allocated in chunks of 256 positions, as positions are filled:
 
@@ -527,8 +528,8 @@ no difference there.
 | Perplexity (17,340 tokens) | 32.56 | 32.55 | 32.91 |
 | Mean KL divergence from f32 | 0.0143 | 0.0186 | 0.0563 |
 | Cache for 2,048 tokens | 235 MB | 132 MB | 132 MB |
-| Prompt of 2,000 tokens, tokens/s | 752 | 687 | |
-| Generation after it, tokens/s | 56.4 | 63.0 | |
+| Prompt of 2,000 tokens, tokens/s | 1,117 | 1,095 | |
+| Generation after it, tokens/s | 62.0 | 75.0 | |
 
 The 0.0143 is what any change in rounding does to this model. llama.cpp's
 8-bit cache measures 0.0178 against its own (i7-14700K, 6 threads, while the

@@ -29,8 +29,9 @@ use std::sync::Arc;
 use super::device::DeviceCache;
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
-use crate::kernels::{Kernels, Q8_GROUP, Rows, from_q8, to_q8};
+use crate::kernels::{Kernels, Q8_GROUP, Rows, from_q8};
 use crate::tensor::f16::f16_to_f32;
+use crate::threads::ThreadPool;
 
 /// Positions held by one chunk.
 pub const CHUNK_POSITIONS: usize = 256;
@@ -81,7 +82,7 @@ enum Chunk {
     F32(Box<[f32]>),
     F16(Box<[u16]>),
     /// Rows of `dim` elements, and the scales of each row's groups. Keys are
-    /// rotated before they are rounded, see [`to_q8`].
+    /// rotated before they are rounded, see [`Kernels::to_q8`].
     Q8 {
         values: Box<[i8]>,
         scales: Box<[f32]>,
@@ -180,7 +181,7 @@ impl Chunk {
                 rotated,
             } => {
                 let scales = &mut scales[groups(&range, *dim)];
-                to_q8(values, scales, &mut stored[range], *rotated);
+                kernels.to_q8(values, scales, &mut stored[range], *rotated);
             }
         }
     }
@@ -259,6 +260,44 @@ fn groups(range: &Range<usize>, dim: usize) -> Range<usize> {
 struct HeadCache {
     keys: Vec<Arc<Chunk>>,
     values: Vec<Arc<Chunk>>,
+}
+
+impl HeadCache {
+    /// Stores the key and value of `position`. This is head `index` of a
+    /// layer of the given shape, and `key` and `value` hold those of all of
+    /// the layer's heads side by side.
+    fn write(
+        &mut self,
+        shape: LayerShape,
+        index: usize,
+        position: usize,
+        key: &[f32],
+        value: &[f32],
+        kernels: &Kernels,
+    ) {
+        let (dim, value_dim) = (shape.head_dim, shape.value_dim);
+        let (chunk, row) = (position / CHUNK_POSITIONS, position % CHUNK_POSITIONS);
+        let keys = Arc::make_mut(&mut self.keys[chunk]);
+        keys.put(row * dim, &key[index * dim..][..dim], kernels);
+        let values = Arc::make_mut(&mut self.values[chunk]);
+        let value = &value[index * value_dim..][..value_dim];
+        values.put(row * value_dim, value, kernels);
+    }
+}
+
+/// Where the heads of a layer start, for threads that each write to some.
+struct HeadsAt(*mut HeadCache);
+
+// SAFETY: `KvCache::write_rows` gives each head to one thread.
+unsafe impl Sync for HeadsAt {}
+
+impl HeadsAt {
+    /// Where head `index` is.
+    fn at(&self, index: usize) -> *mut HeadCache {
+        // A method, so that closures borrow the whole and not the pointer,
+        // which cannot be shared.
+        self.0.wrapping_add(index)
+    }
 }
 
 /// Where one layer's heads are in the cache.
@@ -793,23 +832,46 @@ impl KvCache {
     /// several positions, `position` is the number of the row.
     pub fn write(&mut self, layer: usize, position: usize, key: &[f32], value: &[f32]) {
         let shape = self.layers[layer];
-        let (dim, value_dim) = (shape.head_dim, shape.value_dim);
-        let chunk = position / CHUNK_POSITIONS;
-        let (start, value_start) = (
-            (position % CHUNK_POSITIONS) * dim,
-            (position % CHUNK_POSITIONS) * value_dim,
-        );
         let kernels = self.kernels;
         let heads = &mut self.heads[shape.heads()];
         for (index, head) in heads.iter_mut().enumerate() {
-            let keys = Arc::make_mut(&mut head.keys[chunk]);
-            keys.put(start, &key[index * dim..][..dim], kernels);
-            let values = Arc::make_mut(&mut head.values[chunk]);
-            values.put(
-                value_start,
-                &value[index * value_dim..][..value_dim],
-                kernels,
-            );
+            head.write(shape, index, position, key, value, kernels);
+        }
+    }
+
+    /// [`write`](Self::write) for the positions from `first` on, with a row
+    /// of `keys` and one of `values` for each. The threads of `pool` share out
+    /// the heads where there is enough to write.
+    pub fn write_rows(
+        &mut self,
+        pool: &ThreadPool,
+        layer: usize,
+        first: usize,
+        keys: &[f32],
+        values: &[f32],
+    ) {
+        /// Elements that one thread writes alone.
+        const ALONE: usize = 16 * 1024;
+        let shape = self.layers[layer];
+        let (width, value_width) = (
+            shape.n_heads * shape.head_dim,
+            shape.n_heads * shape.value_dim,
+        );
+        let kernels = self.kernels;
+        let heads = HeadsAt(self.heads[shape.heads()].as_mut_ptr());
+        let write = |index: usize| {
+            // SAFETY: the layer has `n_heads` heads, borrowed for the whole
+            // call, and each index goes to one thread.
+            let head = unsafe { &mut *heads.at(index) };
+            for (row, key) in keys.chunks_exact(width).enumerate() {
+                let value = &values[row * value_width..][..value_width];
+                head.write(shape, index, first + row, key, value, kernels);
+            }
+        };
+        if keys.len() + values.len() <= ALONE {
+            (0..shape.n_heads).for_each(write);
+        } else {
+            pool.run(shape.n_heads, &write);
         }
     }
 
@@ -1003,14 +1065,61 @@ mod tests {
     }
 
     #[test]
+    fn threads_write_what_one_writes() {
+        let kernels = crate::kernels::best();
+        let pool = ThreadPool::new(4);
+        let mut rng = crate::testing::Rng(4);
+        // The second layer keeps keys only. The rows cross into another
+        // chunk, and there are enough of them for more than one thread.
+        let shapes = [(5, 40, 24), (3, 128, 0)];
+        let (first, rows) = (CHUNK_POSITIONS - 30, 70);
+        for ty in [CacheType::F32, CacheType::F16, CacheType::Q8] {
+            let [mut one, mut many] = [0, 1].map(|_| {
+                let mut kv = KvCache::new(&shapes, ty, kernels);
+                kv.reserve(first + rows);
+                kv
+            });
+            for (layer, &(heads, dim, value_dim)) in shapes.iter().enumerate() {
+                let keys = rng.floats(rows * heads * dim, -1.0, 1.0);
+                let values = rng.floats(rows * heads * value_dim, -1.0, 1.0);
+                for row in 0..rows {
+                    let key = &keys[row * heads * dim..][..heads * dim];
+                    let value = &values[row * heads * value_dim..][..heads * value_dim];
+                    one.write(layer, first + row, key, value);
+                }
+                many.write_rows(&pool, layer, first, &keys, &values);
+            }
+            let floats = |kv: &KvCache| {
+                let mut out = Vec::new();
+                for (layer, &(heads, dim, value_dim)) in shapes.iter().enumerate() {
+                    for head in 0..heads {
+                        kv.for_each_run(layer, head, first, first + rows, |_, keys, values| {
+                            for (rows, len) in [(keys, dim), (values, value_dim.max(1))] {
+                                let from = out.len();
+                                out.resize(from + rows.len(), 0.0);
+                                kernels.widen_rows(rows, len, &mut out[from..]);
+                            }
+                        });
+                    }
+                }
+                out
+            };
+            let (one, many) = (floats(&one), floats(&many));
+            assert!(one.iter().any(|&value| value != 0.0));
+            assert!(one == many, "{ty:?}");
+        }
+    }
+
+    #[test]
     fn values_round_to_the_nearest_of_their_group() {
+        let kernels = crate::kernels::best();
         let mut rng = crate::testing::Rng(3);
         for len in [1, 5, 32, 64, 80, 96, 300, 512] {
             let values = rng.floats(len, -3.0, 3.0);
             let mut bytes = vec![0i8; len];
             let mut scales = vec![0.0f32; len.div_ceil(Q8_GROUP)];
             let mut back = vec![0.0f32; len];
-            to_q8(&values, &mut scales, &mut bytes, false);
+            kernels.to_q8(&values, &mut scales, &mut bytes, false);
             for (group, values) in values.chunks(Q8_GROUP).enumerate() {
                 let largest = values.iter().fold(0.0f32, |max, v| max.max(v.abs()));
                 assert!((scales[group] * 127.0 - largest).abs() < 1e-5);
@@ -1024,7 +1133,7 @@ mod tests {
                 );
             }
             // Rotated they come back as near, over all.
-            to_q8(&values, &mut scales, &mut bytes, true);
+            kernels.to_q8(&values, &mut scales, &mut bytes, true);
             from_q8(&bytes, &scales, &mut back, true);
             let error: f32 = values.iter().zip(&back).map(|(a, b)| (a - b).powi(2)).sum();
             let size: f32 = values.iter().map(|value| value * value).sum();
@@ -1037,14 +1146,14 @@ mod tests {
         for rotated in [false, true] {
             let (mut bytes, mut scales) = (vec![0i8; 64], vec![0.0f32; 2]);
             let mut back = vec![0.0f32; 64];
-            to_q8(&values, &mut scales, &mut bytes, rotated);
+            kernels.to_q8(&values, &mut scales, &mut bytes, rotated);
             from_q8(&bytes, &scales, &mut back, rotated);
             let error: f32 = values.iter().zip(&back).map(|(a, b)| (a - b).powi(2)).sum();
             assert_eq!(error.sqrt() < 0.005, rotated, "{error}");
         }
         // Zeros have no scale to divide by.
         let (mut bytes, mut scales) = ([9i8; 4], [7.0f32]);
-        to_q8(&[0.0; 4], &mut scales, &mut bytes, true);
+        kernels.to_q8(&[0.0; 4], &mut scales, &mut bytes, true);
         assert_eq!((bytes, scales), ([0; 4], [0.0]));
     }
 

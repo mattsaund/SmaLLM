@@ -164,6 +164,8 @@ pub struct Kernels {
     gelu_exact: unsafe fn(x: *mut f32, n: usize),
     softmax: unsafe fn(x: *mut f32, n: usize),
     softmax_part: unsafe fn(x: *mut f32, n: usize, top: f32) -> (f32, f32),
+    to_q8: ToQ8Fn,
+    rotate: RotateFn,
     widen_rows_q8: unsafe fn(rows: &Q8Rows, len: usize, out: *mut f32),
     gemm: GemmFn,
     to_panel: ToPanelFn,
@@ -285,27 +287,16 @@ struct Q8Rows {
 /// Elements of a row of 8-bit integers that share a scale.
 pub const Q8_GROUP: usize = 32;
 
-/// Rounds a row to 8-bit integers, with a scale for every [`Q8_GROUP`] of
-/// them.
-///
-/// With `rotate` the row is rotated first: the Hadamard transform spreads
-/// what one element holds over many. A product of two vectors stays the same
-/// when both are rotated, and one that stands out no longer takes the bits
-/// of the others. That matters for keys: rounded as they are, those of
-/// Qwen3 0.6B changed its answers three times as much.
-pub fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotate: bool) {
-    scalar::to_q8(values, scales, out, rotation(values.len(), rotate));
-}
+/// See [`Kernels::to_q8`]. The number is the length of the blocks that are
+/// rotated.
+type ToQ8Fn = unsafe fn(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize);
 
-/// The row that [`to_q8`] rounded, near enough.
+/// See [`Kernels::rotate`].
+type RotateFn = unsafe fn(queries: &mut [f32], len: usize, rotation: usize);
+
+/// The row that [`Kernels::to_q8`] rounded, near enough.
 pub fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotated: bool) {
     scalar::from_q8(values, scales, out, rotation(out.len(), rotated));
-}
-
-/// Turns queries of `len` floats as [`to_q8`] rotates rows, so that their
-/// products with such rows are those with the rows before.
-pub fn rotate(queries: &mut [f32], len: usize) {
-    scalar::rotate(queries, len, rotation(len, true));
 }
 
 /// Length of the blocks a row of `len` elements is rotated in: the largest
@@ -763,8 +754,30 @@ impl Kernels {
         unsafe { (self.softmax_part)(x.as_mut_ptr(), x.len(), top) }
     }
 
+    /// Rounds a row to 8-bit integers, with a scale for every [`Q8_GROUP`]
+    /// of them.
+    ///
+    /// With `rotate` the row is rotated first: the Hadamard transform spreads
+    /// what one element holds over many. A product of two vectors stays the
+    /// same when both are rotated, and one that stands out no longer takes the
+    /// bits of the others. That matters for keys: rounded as they are, those
+    /// of Qwen3 0.6B changed its answers three times as much.
+    pub fn to_q8(&self, values: &[f32], scales: &mut [f32], out: &mut [i8], rotate: bool) {
+        // SAFETY: the function takes slices, and the backend was chosen for
+        // this CPU.
+        unsafe { (self.to_q8)(values, scales, out, rotation(values.len(), rotate)) }
+    }
+
+    /// Turns queries of `len` floats as [`to_q8`](Self::to_q8) rotates rows,
+    /// so that their products with such rows are those with the rows before.
+    pub fn rotate(&self, queries: &mut [f32], len: usize) {
+        // SAFETY: as in `to_q8`.
+        unsafe { (self.rotate)(queries, len, rotation(len, true)) }
+    }
+
     /// Writes rows of `len` elements as 32-bit floats. Those that were
-    /// rotated stay so, and meet queries that [`rotate`] turned.
+    /// rotated stay so, and meet queries that [`rotate`](Self::rotate)
+    /// turned.
     pub fn widen_rows(&self, rows: Rows<'_>, len: usize, out: &mut [f32]) {
         let n = rows.len();
         assert!(len > 0 && n % len == 0 && out.len() >= n);

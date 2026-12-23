@@ -12,8 +12,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Long prompts are read faster.** The tokens of a prompt go through the context
   together, a block of positions at a time, where each read all of it again. On
   an i7-14700K Qwen3 0.6B reads 2,000 tokens 1.2 times as fast and 8,000 twice
-  as fast, and Llama 3.2 1B 8,000 tokens 1.3 times. The 8-bit cache gains as
-  much.
+  as fast, and Llama 3.2 1B 8,000 tokens 1.3 times. With the 8-bit cache
+  prompts are read as fast as with 16-bit floats, where they took 9 percent
+  longer.
 - **Photos and sounds are read 1.1 to 3.3 times as fast** on the CPU, and faster
   than llama.cpp reads them on all 16 encoders measured, 1.46 times on average.
   Qwen3-ASR takes 138 ms for 11 seconds of speech on 8 cores of an i7-14700K,

@@ -82,7 +82,9 @@ const fn kernels(
         gelu_exact,
         softmax,
         softmax_part,
-        // NEON is always on, so this vectorizes.
+        // NEON is always on, so these vectorize.
+        to_q8: scalar::to_q8,
+        rotate: scalar::rotate,
         widen_rows_q8: scalar::widen_rows_q8,
         gemm,
         to_panel,

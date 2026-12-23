@@ -58,6 +58,8 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         gelu_exact,
         softmax,
         softmax_part,
+        to_q8,
+        rotate,
         widen_rows_q8,
         gemm,
         to_panel,
@@ -1729,6 +1731,16 @@ unsafe fn softmax_power8(x: __m256) -> __m256 {
     let power = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), k));
     let far = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(scalar::SOFTMAX_END));
     _mm256_andnot_ps(far, power)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
+    scalar::to_q8_impl(values, scales, out, rotation);
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn rotate(queries: &mut [f32], len: usize, rotation: usize) {
+    scalar::rotate_impl(queries, len, rotation);
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]

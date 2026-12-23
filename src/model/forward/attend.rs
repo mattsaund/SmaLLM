@@ -13,7 +13,7 @@ use std::ops::Range;
 use super::indexer::{Selection, held};
 use super::rows::finish;
 use super::{INLINE_ATTENTION_WORK, Part, Slots, part_of};
-use crate::kernels::{GEMM_COLS, GEMM_ROWS, Kernels, rotate, softmax_power, tanh_approx};
+use crate::kernels::{GEMM_COLS, GEMM_ROWS, Kernels, softmax_power, tanh_approx};
 use crate::model::config::LayerSpec;
 use crate::model::distance::{Distances, take_slope};
 use crate::model::kv::KvCache;
@@ -428,7 +428,7 @@ fn through_blocks(
         let n = end - first;
         kv.for_each_run(layer, kv_head, first, end, |_, keys, values| {
             if keys.rotated() && !turned {
-                rotate(queries, head_dim);
+                kernels.rotate(queries, head_dim);
                 turned = true;
             }
             scores.fill(0.0);

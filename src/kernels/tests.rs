@@ -1522,7 +1522,7 @@ fn attention_kernels_on_8_bit_rows_match_the_definition() {
                     let round = |query: &[f32]| {
                         let mut bytes = vec![0i8; len];
                         let (mut scales, mut out) = (vec![0.0; groups], vec![0.0; len]);
-                        to_q8(query, &mut scales, &mut bytes, false);
+                        kernels.to_q8(query, &mut scales, &mut bytes, false);
                         from_q8(&bytes, &scales, &mut out, false);
                         out
                     };
@@ -1586,7 +1586,7 @@ fn rotated_rows_keep_their_products() {
         let (mut values, mut scales) = (vec![0i8; n * len], vec![0.0; n * groups]);
         for (j, row) in rows.chunks(len).enumerate() {
             let values = &mut values[j * len..][..len];
-            to_q8(row, &mut scales[j * groups..][..groups], values, true);
+            scalar().to_q8(row, &mut scales[j * groups..][..groups], values, true);
         }
         let stored = Rows::Q8 {
             values: &values,
@@ -1608,10 +1608,17 @@ fn rotated_rows_keep_their_products() {
                     kernels.name
                 );
             }
+            // Every backend rounds to the same.
+            let (mut own, mut own_scales) = (vec![0i8; len], vec![0.0; groups]);
+            kernels.to_q8(&rows[..len], &mut own_scales, &mut own, true);
+            assert_eq!(
+                (&own[..], &own_scales[..]),
+                (&values[..len], &scales[..groups])
+            );
             // As floats, with the queries turned as the rows are.
             let (mut wide, mut turned) = (vec![0.0f32; n * len], queries.clone());
             kernels.widen_rows(stored, len, &mut wide);
-            rotate(&mut turned, len);
+            kernels.rotate(&mut turned, len);
             let mut floats = vec![0.0f32; n_queries * n];
             kernels.dot_rows(&turned, &wide, len, &mut floats, n);
             assert!(stored.rotated());

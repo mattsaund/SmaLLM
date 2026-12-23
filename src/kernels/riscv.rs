@@ -322,6 +322,8 @@ fn table(unit: Unit) -> Kernels {
         gelu_exact,
         softmax,
         softmax_part,
+        to_q8: scalar::to_q8,
+        rotate: scalar::rotate,
         widen_rows_q8,
         gemm,
         to_panel: scalar::to_panel,

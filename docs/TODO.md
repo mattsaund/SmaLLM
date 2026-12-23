@@ -448,7 +448,9 @@ What is left for GPUs and NPUs is at the top of this page.
       44.1 and generates 13.0 tokens per second, and 43.4 and 12.9 with 16-bit floats, in 116 MB instead of 206 MB.
 - [x] Faster attention for prompts, with every type of cache: some tokens go through the context together, 64
       positions at a time, with the matrix multiply of the image encoders. On one core of an i7-14700K attention takes
-      1.5 to 2.5 times less time.
+      1.5 to 2.5 times less time. The threads also share out the writing of keys and values, which makes the 8-bit cache
+      as fast as the 16-bit one: 1,095 and 1,117 tokens per second for 2,000 tokens of Qwen3 0.6B on 6 threads, 820 and
+      890 before.
 - [ ] A 4-bit key/value cache.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the

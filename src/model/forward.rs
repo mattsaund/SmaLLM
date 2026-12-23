@@ -1953,38 +1953,50 @@ impl Pass<'_, '_> {
             if wv.is_none() && values.is_none() {
                 v.copy_from_slice(k);
             }
-            for part in self.parts.iter_mut() {
-                for token in part.rows.clone() {
-                    let key = &mut k[token * kv_dim..(token + 1) * kv_dim];
-                    let value = &mut v[token * v_dim..(token + 1) * v_dim];
-                    prepare(
-                        key,
-                        &w.k_norm,
-                        rope.row(run.index, token),
-                        rope.spatial(token),
-                    );
-                    clamp(value);
-                    if config.value_norm {
-                        for head in value.chunks_exact_mut(value_dim) {
-                            rms_norm_unit(kernels, head, eps);
-                        }
+        }
+        let parts = &*self.parts;
+        let pool = self.engine.pool;
+        let (keys, vals, queries) = (
+            SharedOutput(k.as_mut_ptr()),
+            SharedOutput(v.as_mut_ptr()),
+            SharedOutput(q.as_mut_ptr()),
+        );
+        each_row(pool, count, q_dim + kv_dim + v_dim, &|token| {
+            let (angles, spatial) = (rope.row(run.index, token), rope.spatial(token));
+            if w.kv.is_some() {
+                // SAFETY: both have a row for each token of the batch, and
+                // each token goes to one thread.
+                let (key, value) = unsafe {
+                    let key = keys.slice(token * kv_dim, kv_dim);
+                    (key, vals.slice(token * v_dim, v_dim))
+                };
+                prepare(key, &w.k_norm, angles, spatial);
+                clamp(value);
+                if config.value_norm {
+                    for head in value.chunks_exact_mut(value_dim) {
+                        rms_norm_unit(kernels, head, eps);
                     }
-                    let position = part.position(token);
-                    part.context.kv.write(run.index, position, key, value);
                 }
             }
-        }
-        for (row, token) in q.chunks_exact_mut(q_dim).zip(run.active.clone()) {
-            prepare(
-                row,
-                &w.q_norm,
-                rope.row(run.index, token),
-                rope.spatial(token),
-            );
+            if !run.active.contains(&token) {
+                return;
+            }
+            // SAFETY: the same, for the tokens that have a query.
+            let row = unsafe { queries.slice((token - run.active.start) * q_dim, q_dim) };
+            prepare(row, &w.q_norm, angles, spatial);
             let grows = |temperature: &Temperature| !temperature.unrotated || spec.rope_dims == 0;
             if let Some(temperature) = config.temperature.filter(grows) {
-                let scale = temperature.at(part_of(self.parts, token).position(token));
+                let scale = temperature.at(part_of(parts, token).position(token));
                 row.iter_mut().for_each(|value| *value *= scale);
+            }
+        });
+        if w.kv.is_some() {
+            for part in self.parts.iter_mut() {
+                let (rows, first) = (part.rows.clone(), part.first_position);
+                let keys = &k[rows.start * kv_dim..rows.end * kv_dim];
+                let values = &v[rows.start * v_dim..rows.end * v_dim];
+                let cache = &mut part.context.kv;
+                cache.write_rows(pool, run.index, first, keys, values);
             }
         }
         if let Some(indexer) = indexer {

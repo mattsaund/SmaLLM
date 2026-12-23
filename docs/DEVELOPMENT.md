@@ -42,6 +42,11 @@ board:
   its memory speed.
 - `--cache-type q8` at contexts of several thousand tokens. At 1,500 it costs
   nothing on the A733.
+- Long prompts, whose tokens go through the cache together since 0.8.3
+  (`src/model/forward/attend.rs`). `cargo test --release --lib attention_speed --
+  --ignored --nocapture` times that against one token at a time. The desktop
+  gains 1.5 to 2.5 times. 8 or more tokens take the new way on every processor,
+  so a core where it loses would need a limit of its own.
 - Models in 16-bit and 32-bit floats, whose kernels were rewritten for 0.8.3.
   Prompts read twice as fast on the desktop. For a generated token the NEON
   kernels take two rows at a time (`lone_rows` in `src/kernels/arm.rs`), a
@@ -529,7 +534,9 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
    the NEON work"). `sum_squares` and `to_half` are still portable.
 5. **Are the prompt batch sizes right here?** The defaults are 64 tokens,
    and 128 for models with experts, whose batch is split among the experts
-   its tokens are routed to. The dense default was measured on the A733,
+   its tokens are routed to. Where prompts have more than 8 threads both are
+   twice as large, which was measured on x86, where 20 threads found too
+   little to share out. The dense default was measured on the A733,
    the expert one only on x86. Time `-b 32`, `64`,
    `128` and `256` on an expert model on a board, alternating and starting
    each run at the same temperature, and watch the memory `bench` reports.
