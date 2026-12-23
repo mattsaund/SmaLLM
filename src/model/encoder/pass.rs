@@ -175,7 +175,8 @@ impl Pass<'_> {
                     let token = tokens[position] as usize;
                     let whole = if width == d { &mut *out } else { &mut row };
                     read_row(map, &encoder.token_embd, token, whole);
-                    engine.adapters.embed(engine.kernels, token, whole);
+                    let (kernels, scales) = (engine.kernels, engine.scales);
+                    engine.adapters.embed(kernels, scales, token, whole);
                     if width < d {
                         out.copy_from_slice(&row[..width]);
                     }

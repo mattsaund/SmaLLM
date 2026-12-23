@@ -539,7 +539,7 @@ impl<'a, W: Write> Talk<'a, W> {
         let (job, prompt) = self.prompt(&settings, voice.as_ref())?;
 
         let mut answer = Answer::begin(self.out, settings.output, own.get("metadata"));
-        let mut session = self.pool.take(prompt.tokens());
+        let mut session = self.pool.take(prompt.tokens(), None);
         let form = settings.output.form();
         let on_piece = |piece: generate::Piece<'_>| {
             let text = if piece.reasoning { "" } else { piece.text };

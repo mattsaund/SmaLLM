@@ -147,7 +147,13 @@ smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
 
 **Adapters.** `--lora adapter.gguf` adds a LoRA adapter to a model, and
 `--lora adapter.gguf:0.5` half of it. `--control-vector` adds a control
-vector. Both are read in place.
+vector. Both are read in place. A server may have several adapters, and a
+request says how much of which it wants: `"lora": [{"id": 0, "scale": 0.5}]`.
+Those that it does not name are left out. `GET /lora-adapters` lists them, and
+`POST /lora-adapters` takes such a list for all requests that have none. One
+loaded with `:0` waits for a request that names it. An adapter that a sequence
+of tokens turns on (aLoRA) starts where the prompt has them last, and what the
+model read before that is used again.
 
 **Speech.** `smallm speak OuteTTS-0.2-500M "Hello there."` writes
 `speech.wav`. The model writes codes of sound, and a vocoder makes the wave:
@@ -285,7 +291,7 @@ sure of it. `n_indent` ends it where the code is indented less, and
 **llama.cpp's own API.** Programs written for llama.cpp's server find its own
 endpoints here too, with the same fields and answers: `/completion`, `/infill`,
 `/embedding`, `/tokenize`, `/detokenize`, `/apply-template`, `/slots`, `/props`,
-`/health` and `/metrics`. A prompt may be a text, a list of tokens and texts, or
+`/lora-adapters`, `/health` and `/metrics`. A prompt may be a text, a list of tokens and texts, or
 several of either, which are answered at the same time. `n_predict: 0` reads a
 prompt ahead of the question. `id_slot` chooses the context, `cache_prompt:
 false` reads the prompt anew, `response_fields` picks what comes back,

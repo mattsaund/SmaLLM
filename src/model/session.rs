@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::Model;
+use super::adapter::{Applied, Scales};
 use super::config::{LayerSpec, Mixer};
 use super::context::Context;
 use super::device::Devices;
@@ -119,6 +120,8 @@ pub struct Session {
     /// Whether the evaluation that runs needs only the logits of the most
     /// likely tokens ([`eval_top`](Self::eval_top)).
     top: bool,
+    /// How much of each of the model's LoRA adapters is added.
+    scales: Scales,
     /// A small model that guesses this one's next tokens.
     drafter: Option<Box<Drafter>>,
 }
@@ -130,6 +133,8 @@ pub struct Start {
     kv: KvCache,
     /// The media among the tokens.
     media: Vec<Span>,
+    /// The scales that adapters had when it was read.
+    applied: Applied,
     /// What runs the sessions it is good for.
     shared: Arc<Shared>,
 }
@@ -138,6 +143,12 @@ impl Start {
     /// The tokens it holds, with the numbers of media rows in their places.
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    /// How many tokens `prompt` begins with as well, of those that were read
+    /// with the adapters as `applied` has them.
+    pub fn held(&self, prompt: &[u32], applied: &Applied) -> usize {
+        common(&self.tokens, prompt).min(self.applied.same(applied))
     }
 
     /// Lets go of every token from position `len` on, or from the start of
@@ -176,6 +187,7 @@ impl Session {
             tokens: self.tokens()[..len].to_vec(),
             kv: self.context().start(self.model.config(), len)?,
             media: media.cloned().collect(),
+            applied: self.context().applied.clone(),
             shared: Arc::clone(&self.shared),
         })
     }
@@ -194,8 +206,11 @@ impl Session {
         let Some(kv) = start.kv.start(len) else {
             return false;
         };
-        self.context_mut()
-            .go_on(&start.tokens[..len], kv, &start.media);
+        let own = self.model.adapters().over(&[], &self.scales);
+        let context = self.context_mut();
+        context.go_on(&start.tokens[..len], kv, &start.media);
+        context.applied = start.applied.clone();
+        context.applied.change(len, Arc::clone(own.at(0)));
         true
     }
 
@@ -266,7 +281,7 @@ impl Session {
         let number = shared.enter();
         let worker = shared.worker();
         let context = Context::new(
-            model.config(),
+            &model,
             config.cache,
             n_ctx,
             worker.kernels(),
@@ -281,6 +296,7 @@ impl Session {
             kernels: worker.kernels(),
             shared: Arc::clone(shared),
             number,
+            scales: Arc::clone(model.adapters().scales()),
             model,
             config,
             n_ctx,
@@ -299,7 +315,8 @@ impl Session {
     /// hardly longer than one of them, and an answer does not depend on what
     /// else runs. They take turns reading prompts, a batch at a time.
     ///
-    /// A draft model comes along, as a sibling of this one's.
+    /// A draft model comes along, as a sibling of this one's. The adapters
+    /// have the model's own scales.
     pub fn sibling(&self) -> Session {
         let mut sibling = Session::with(
             Arc::clone(&self.model),
@@ -641,7 +658,10 @@ impl Session {
         }
         let before = self.tokens().len();
         if let Some(rest) = self.shift_context(keep, discard) {
+            // What is read again has the adapters it had.
+            let applied = self.context().applied.clone();
             self.clear();
+            self.context_mut().applied = applied;
             self.read_again(rest);
         } else if let Some(drafter) = &mut self.drafter {
             let len = self.context.as_ref().expect(HERE).tokens.len();
@@ -655,6 +675,57 @@ impl Session {
         let worker = self.shared.worker();
         let context = self.context.as_mut().expect(HERE);
         context.shift(&self.model, worker.rope(), keep, discard)
+    }
+
+    /// How much of each of the model's LoRA adapters is added.
+    pub fn adapters(&self) -> &Scales {
+        &self.scales
+    }
+
+    /// Sets how much of each of the model's LoRA adapters is added to what
+    /// is read from here on, in the order they were loaded. The model's own
+    /// scales hold otherwise. What the context holds stays as it was read.
+    ///
+    /// An adapter that a sequence of tokens turns on (aLoRA) is added where
+    /// the prompt of an answer has them ([`generate`](crate::generate)), and
+    /// to nothing before. To evaluate tokens with one, see
+    /// [`adapt`](Self::adapt).
+    pub fn set_adapters(&mut self, scales: &[f32]) -> Result<()> {
+        let adapters = self.model.adapters();
+        adapters.check(scales)?;
+        self.scales = scales.into();
+        let applied = adapters.over(&[], &self.scales);
+        let len = self.tokens().len();
+        let now = Arc::clone(applied.at(0));
+        self.context_mut().applied.change(len, now);
+        Ok(())
+    }
+
+    /// The scales that adapters had at each place of the context, and have for
+    /// what is read next.
+    pub fn applied(&self) -> &Applied {
+        &self.context().applied
+    }
+
+    /// Gives the model's LoRA adapters the scales that `applied` has for each
+    /// place of the context. From the first place on that was read with
+    /// others, the context is cut off.
+    pub fn adapt(&mut self, applied: Applied) {
+        self.truncate(applied.same(&self.context().applied));
+        self.context_mut().applied = applied;
+    }
+
+    /// How many tokens of `prompt` need not be read again: those that the
+    /// context begins with as well, up to where it was read with adapters of
+    /// other scales than `applied` has. In a model whose encoder reads
+    /// prompts, those that this read.
+    pub fn held(&self, prompt: &[u32], applied: &Applied) -> usize {
+        let context = self.context();
+        match &context.encoded {
+            Some(encoded) if encoded.scales != *applied.at(0) => 0,
+            Some(encoded) => common(&encoded.tokens, prompt),
+            None => common(&context.tokens, prompt).min(context.applied.same(applied)),
+        }
     }
 
     /// Empties the context without reading anything again, whatever state it
@@ -677,9 +748,7 @@ impl Session {
                 hash.add(&frequency.to_le_bytes());
             }
         }
-        for scale in model.adapters().scales() {
-            hash.add(&scale.to_le_bytes());
-        }
+        model.adapters().mark(&mut hash);
         // Whether the indexer's keys are kept depends on the context's size.
         if model.config().indexer_for(self.n_ctx).is_some() {
             hash.add(b"indexer");
@@ -713,6 +782,27 @@ impl Session {
     /// Puts back the media of a context that was restored.
     pub(super) fn set_media(&mut self, media: Vec<Span>) {
         self.context_mut().media = media;
+    }
+
+    /// Puts back what a restored context was read with: the scales of the
+    /// adapters at each place, and what they were for the encoder. What is
+    /// read next has those of this session.
+    pub(super) fn set_applied(&mut self, applied: Applied, encoded: Option<Scales>) {
+        let own = self.model.adapters().over(&[], &self.scales);
+        let context = self.context_mut();
+        context.applied = applied;
+        let len = context.tokens.len();
+        context.applied.change(len, Arc::clone(own.at(0)));
+        if let (Some(encoder), Some(scales)) = (&mut context.encoded, encoded) {
+            encoder.scales = scales;
+        }
+    }
+
+    /// The scales that adapters had when the encoder read its tokens, in a
+    /// model that has one.
+    pub(super) fn encoded_with(&self) -> Option<&Scales> {
+        let encoded = self.context().encoded.as_ref();
+        encoded.map(|encoded| &encoded.scales)
     }
 
     /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into
@@ -1064,7 +1154,8 @@ impl Session {
         let config = self.model.config();
         let rows = Input::Embeddings(hidden).positions(config.n_embd)?;
         let mut logits = vec![0.0; rows * config.n_vocab];
-        self.shared.worker().logits(hidden, &mut logits);
+        let scales = self.context().applied.at(self.tokens().len());
+        self.shared.worker().logits(scales, hidden, &mut logits);
         Ok(logits)
     }
 
@@ -1086,19 +1177,26 @@ impl Session {
         }
         let each: usize = ranges.iter().map(Range::len).sum();
         let mut logits = vec![0.0; rows * each];
+        let scales = self.context().applied.at(self.tokens().len());
         let mut worker = self.shared.worker();
-        worker.logits_among(hidden, &ranges, &mut logits);
+        worker.logits_among(scales, hidden, &ranges, &mut logits);
         Ok(logits)
     }
 
     /// Multiplies the rows of `x` by `linear`, on this session's threads.
     pub(super) fn apply(&self, linear: &Linear, x: &[f32]) -> Vec<f32> {
-        self.apply_of(&self.model, linear, x)
+        let scales = self.context().applied.at(self.tokens().len());
+        let mut worker = self.shared.worker();
+        worker.apply(&self.model, scales, linear, x)
     }
 
-    /// The same with a map of another model.
+    /// The same with a map of another model, whose adapters have the scales
+    /// they were loaded with.
     pub(super) fn apply_of(&self, model: &Model, linear: &Linear, x: &[f32]) -> Vec<f32> {
-        self.shared.worker().apply(model, linear, x)
+        let adapters = model.adapters();
+        let applied = adapters.over(&[], adapters.scales());
+        let mut worker = self.shared.worker();
+        worker.apply(model, applied.at(0), linear, x)
     }
 
     /// Like [`eval`](Self::eval), and calls `each` with the logits after
@@ -1287,9 +1385,12 @@ impl Session {
             if done == head.len() {
                 self.context_mut().save_recurrent();
             }
+            // The adapters have one set of scales in a batch.
+            let from = self.tokens().len();
+            let alike = self.context().applied.next_change(from) - from;
             let batch = match head.len() - done.min(head.len()) {
                 0 => last,
-                left => &head[done..done + left.min(size)],
+                left => &head[done..done + left.min(size).min(alike)],
             };
             let final_batch = done + batch.len() == tokens.len();
             // Rows of media may be wider than the model (Qwen3-VL's
@@ -1404,6 +1505,11 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.shared.leave(self.number);
     }
+}
+
+/// How many tokens two lists begin with that are the same.
+fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
 /// Why a session's context must be there.

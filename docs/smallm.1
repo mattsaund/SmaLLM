@@ -114,7 +114,7 @@ Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Lin
 Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -346,7 +346,7 @@ Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Lin
 Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -538,7 +538,7 @@ Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Lin
 Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -588,7 +588,7 @@ Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Lin
 Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -617,7 +617,7 @@ Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with
 The texts are ids of tokens, with spaces in between
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .SS smallm rerank
 .B smallm rerank <model> <query> <document>...
 .PP
@@ -633,7 +633,7 @@ Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with
 The texts are ids of tokens, with spaces in between
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
@@ -777,7 +777,7 @@ Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Lin
 Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale

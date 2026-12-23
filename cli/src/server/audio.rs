@@ -223,7 +223,7 @@ impl Server {
         mut on_text: impl FnMut(&str) -> bool,
     ) -> smallm::Result<(String, Json)> {
         let mut scribe = Scribe::new(&self.model, projector)?;
-        let mut session = pool.take(&[]);
+        let mut session = pool.take(&[], None);
         session.clear();
         let begun = Instant::now();
         let mut transcript = Transcript::default();
@@ -289,7 +289,7 @@ impl Server {
             let message = "the prompt does not fit in the context window";
             return Err(smallm::Error::invalid(message));
         }
-        let mut session = pool.take(prompt.tokens());
+        let mut session = pool.take(prompt.tokens(), None);
         sound::write_down(&mut session, &prompt, options, on_text)
     }
 }

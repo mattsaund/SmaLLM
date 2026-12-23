@@ -155,7 +155,7 @@ impl<'a, W: Write> Duplex<'a, W> {
         let open = match &mut self.open {
             Some(open) => open,
             none => {
-                let mut session = pool.take(&[]);
+                let mut session = pool.take(&[], None);
                 let mut options = options.clone();
                 options.sampler.seed = self.server.any_seed();
                 let exchange = listener.listen(&mut session, &options)?;

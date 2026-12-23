@@ -186,7 +186,7 @@ impl<'a, W: Write> Live<'a, W> {
         let desk = match &mut self.desk {
             Some(desk) => desk,
             none => {
-                let mut session = self.pool.take(&[]);
+                let mut session = self.pool.take(&[], None);
                 session.clear();
                 none.insert(Desk {
                     scribe: Scribe::new(&self.server.model, self.projector)?,

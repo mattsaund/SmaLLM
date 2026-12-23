@@ -38,7 +38,17 @@ pub fn test_model(file: &str) -> Option<PathBuf> {
 
 /// A server of `model` with one context of `n_ctx` tokens.
 pub fn server(model: &Path, n_ctx: usize) -> Server {
-    let model = Arc::new(Model::load(model).unwrap());
+    adapted_server(model, &[], 1, n_ctx)
+}
+
+/// A server of `model` with LoRA adapters and `parallel` contexts, each
+/// conversation in one of its own.
+pub fn adapted_server(model: &Path, lora: &[PathBuf], parallel: usize, n_ctx: usize) -> Server {
+    let mut model = Model::load(model).unwrap();
+    for adapter in lora {
+        model.load_adapter(adapter, 1.0).unwrap();
+    }
+    let model = Arc::new(model);
     let config = SessionConfig {
         n_ctx,
         threads: 4,
@@ -46,7 +56,7 @@ pub fn server(model: &Path, n_ctx: usize) -> Server {
     };
     let session = Session::new(model.clone(), config).unwrap();
     let template = model.chat_format();
-    Server::new(model, Pool::new(session, 1, false), template)
+    Server::new(model, Pool::new(session, parallel, parallel > 1), template)
 }
 
 /// Sends `body` of the type `kind` to `path`: the status, the type and the

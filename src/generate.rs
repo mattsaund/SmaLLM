@@ -709,9 +709,12 @@ fn run_loop(
         prompt
     };
 
+    // An adapter that tokens turn on is added from those of the prompt on.
+    let start = Instant::now();
+    let applied = model.adapters().over(prompt.tokens(), session.adapters());
+
     // An encoder reads the prompt, unless it was the last one it read. The
     // answer starts from a token that stands for none of it.
-    let start = Instant::now();
     let prompt_tokens = prompt.len();
     let mut encoded = None;
     let first;
@@ -723,8 +726,11 @@ fn run_loop(
                     "media in the prompt of a model whose encoder reads it",
                 ));
             }
-            let same = session.encoded() == prompt.tokens();
+            let same = session.encoded() == prompt.tokens()
+                && session.held(prompt.tokens(), &applied) == prompt.len();
             if !same {
+                session.clear();
+                session.adapt(applied.clone());
                 session.encode(prompt.tokens())?;
             }
             encoded = Some(if same { prompt.len() } else { 0 });
@@ -734,19 +740,21 @@ fn run_loop(
         }
     };
 
-    // Keep the part of the context the prompt shares with it. The last
-    // prompt token is always evaluated, to get fresh logits. Media is kept
-    // whole or not at all.
+    // Keep the part of the context the prompt shares with it, as far as it
+    // was read with the same adapters. The last prompt token is always
+    // evaluated, to get fresh logits. Media is kept whole or not at all.
     let shared = session
         .tokens()
         .iter()
         .zip(prompt.tokens())
         .take_while(|(have, want)| have == want && !options.fresh)
-        .count();
+        .count()
+        .min(applied.same(session.applied()));
     session.truncate(prompt.floor(shared.min(prompt.len() - 1)));
     // Where embeddings cannot be read again, less of it is left.
     let reused = prompt.floor(session.tokens().len());
     session.truncate(reused);
+    session.adapt(applied);
     session.start_prompt();
     session.eval_prompt(prompt, reused)?;
     session.start_answer();

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::encoder::Runner;
 use super::rwkv::layer_norm;
-use super::{CacheType, Input, Model, Session, SessionConfig};
+use super::{CacheType, Input, Model, Scales, Session, SessionConfig};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use crate::kernels;
@@ -67,6 +67,8 @@ impl Pooling {
 pub struct Embedder {
     model: Arc<Model>,
     pooling: Pooling,
+    /// How much of each of the model's LoRA adapters is added.
+    scales: Scales,
     runs: Runs,
 }
 
@@ -114,6 +116,7 @@ impl Embedder {
             false => Runs::Decoder(Box::new(session(&model, threads, 1)?)),
         };
         Ok(Embedder {
+            scales: Arc::clone(model.adapters().scales()),
             model,
             pooling,
             runs,
@@ -128,6 +131,20 @@ impl Embedder {
     /// How the output is pooled.
     pub fn pooling(&self) -> Pooling {
         self.pooling
+    }
+
+    /// How much of each of the model's LoRA adapters is added.
+    pub fn adapters(&self) -> &Scales {
+        &self.scales
+    }
+
+    /// Sets how much of each of the model's LoRA adapters is added from now
+    /// on, in the order they were loaded. The model's own scales hold
+    /// otherwise.
+    pub fn set_adapters(&mut self, scales: &[f32]) -> Result<()> {
+        self.model.adapters().check(scales)?;
+        self.scales = scales.into();
+        Ok(())
     }
 
     /// The tokens of a text to embed.
@@ -162,7 +179,9 @@ impl Embedder {
             return Err(Error::invalid("the input is empty"));
         }
         let session = match &mut self.runs {
-            Runs::Encoder(runner) => return runner.embed(&self.model, input, self.pooling),
+            Runs::Encoder(runner) => {
+                return runner.embed(&self.model, &self.scales, input, self.pooling);
+            }
             Runs::Decoder(session) => session,
         };
         if !config.causal && count > session.batch() {
@@ -172,6 +191,11 @@ impl Embedder {
             **session = session_for_batch(&self.model, threads, batch)?;
         }
         session.clear();
+        let tokens = match input {
+            Input::Tokens(tokens) => tokens,
+            Input::Embeddings(_) => &[],
+        };
+        session.adapt(self.model.adapters().over(tokens, &self.scales));
         let (pooling, last) = (self.pooling, count - 1);
         let averaged = self.model.weights().head.prediction.is_some();
         let mut pooled = vec![0.0f32; config.n_embd];

@@ -96,6 +96,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   1B comes after 0.22 seconds in place of 0.28, and ERNIE 4.5 0.3B's after 0.08
   in place of 0.16.
 - **`--mlock` works on Windows.**
+- **A request chooses its LoRA adapters.** `lora` in a request says how much of
+  each it wants, and `/lora-adapters` shows and sets what holds for the others,
+  as in llama.cpp's server. Conversations keep their contexts apart by it. The
+  library has `Session::set_adapters`, and the C API
+  `smallm_session_set_adapters`.
+- **Adapters that tokens turn on** (aLoRA) start where the prompt has their
+  tokens last, and the text before stays in the context. Adapters may change the
+  embeddings of tokens and the matrices of experts too.
 - **Calls of tools are streamed while the model writes them**, in OpenAI's and
   Anthropic's APIs and in realtime sessions: the name at once, and then the
   arguments piece by piece, whatever notation the model has. They came in one

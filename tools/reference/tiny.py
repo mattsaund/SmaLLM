@@ -2933,34 +2933,40 @@ ELSEWHERE = {
 
 # Models that also run with an adapter, and the matrices it changes.
 LORA = {
-    "llama": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down. output.",
+    "llama": "token_embd. attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down. output.",
+    "minicpm": "token_embd. attn_q. ffn_down.",
+    "mistral3-moe": "attn_q. ffn_gate_inp. ffn_gate_exps. ffn_up_exps. ffn_down_exps.",
+    "bailingmoe": "attn_v. ffn_up_exps. ffn_down_exps. ffn_gate_shexp. ffn_down_shexp.",
+    "maion-coder": "attn_v. ffn_gate_inp. ffn_latent_down. ffn_latent_up. ffn_up. ffn_gate_exps. "
+                   "ffn_down_exps.",
     "olmo2": "attn_q. attn_v. ffn_down.",
     "gptneox": "attn_qkv. attn_output. ffn_up. ffn_down.",
     "gemma": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down.",
     "falcon-h1": "attn_q. attn_v. ffn_up. ssm_in. ssm_out.",
     "deci": "attn_q. attn_output. ffn_down.",
     "beam": "attn_q. attn_gate. attn_output.",
-    "maion-coder": "attn_v. ffn_gate_inp. ffn_latent_down. ffn_latent_up. ffn_up.",
     "jina-bert-v3": "token_embd. token_types. attn_qkv. attn_output. ffn_up. ffn_down.",
     "t5": "attn_q. attn_v. attn_o. ffn_up. output.weight",
 }
 
 
 def adapter(model, parts, rank=4):
-    """A random LoRA adapter for the matrices whose names have one of `parts`."""
+    """A random LoRA adapter for the matrices whose names have one of `parts`. Experts have one of
+    their own each, stacked as their weights are."""
     lora = Model(model.arch, 99)
     lora.meta.update({"general.type": "adapter", "adapter.type": "lora",
                       "adapter.lora.alpha": 6.0})
-    for name, (cols, *rows), _ in [tensor for tensor in model.tensors if len(tensor[1]) == 2]:
+    for name, (cols, *rows), _ in [tensor for tensor in model.tensors if len(tensor[1]) >= 2]:
         if not any(part in name for part in parts.split()):
             continue
+        rows, *experts = rows
         if name.startswith("token_embd."):
             # A row for each token, and the other way around.
-            lora.add(name + ".lora_a", rows[0], rank, scale=0.2)
+            lora.add(name + ".lora_a", rows, rank, scale=0.2)
             lora.add(name + ".lora_b", cols, rank, scale=0.2)
         else:
-            lora.add(name + ".lora_a", rank, cols, scale=0.2)
-            lora.add(name + ".lora_b", rows[0], rank, scale=0.2)
+            lora.add(name + ".lora_a", *experts, rank, cols, scale=0.2)
+            lora.add(name + ".lora_b", *experts, rows, rank, scale=0.2)
     return lora
 
 

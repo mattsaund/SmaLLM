@@ -457,14 +457,14 @@ impl Server {
             Talker::Voice(own) => {
                 let voice = wanted.voice.as_ref().unwrap_or(own);
                 match voice.needs_session() {
-                    true => voice.speak(&mut pool()?.take(&[]), text, options, listen),
+                    true => voice.speak(&mut pool()?.take(&[], None), text, options, listen),
                     false => voice.say(text, options, listen),
                 }
             }
             // The codes first, which many can write at once, and then the
             // wave from the one vocoder.
             Talker::OuteTts { speech, vocoder } => {
-                let mut session = pool()?.take(&speech.prompt(text)?);
+                let mut session = pool()?.take(&speech.prompt(text)?, None);
                 let samples = &[];
                 let written = speech.codes(&mut session, text, options, |tokens| {
                     listen(Progress { tokens, samples })

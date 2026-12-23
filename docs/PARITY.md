@@ -312,7 +312,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
 | Speculative decoding | Lookup (on by default), grammar, draft model, EAGLE-3, DFlash, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction, five kinds of lookup | Draft models |
-| LoRA, control vectors | Yes | Yes | LoRA |
+| LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | LoRA |
 | Key/value cache | 32- or 16-bit floats or 8-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
@@ -326,7 +326,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
-| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations and live transcripts in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | Plus OpenAI Responses, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
+| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations and live transcripts in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | Plus OpenAI Responses, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |

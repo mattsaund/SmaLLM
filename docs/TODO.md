@@ -370,8 +370,9 @@ What is left for GPUs and NPUs is at the top of this page.
       llama.cpp b12711's on modernbert-embed-base and gte-reranker-modernbert-base.
 - [x] LoRA adapters (`--lora file.gguf:scale`), read in place. The logits of five architectures with a random adapter
       match llama.cpp b12711's (`tools/reference/tiny.py`).
-- [ ] Adapters of embeddings and of stacked experts, adapters that a sequence of tokens turns on (aLoRA), and scales
-      per request (llama-server's `/lora-adapters`).
+- [x] Adapters of embeddings and of stacked experts, whose logits match llama.cpp's (c2d2fc6) in floats, adapters that
+      a sequence of tokens turns on (aLoRA), and scales per request and for the server (`lora`, `/lora-adapters`).
+- [ ] Conversations with adapters of different scales in one batch. They take turns today, as in llama-server.
 - [x] Control vectors (`--control-vector file.gguf:scale`), checked against llama.cpp b12711 on four architectures.
 - [x] The weight formats NVFP4, Q1_0 and Q2_0, with AVX2 and NEON kernels for NVFP4 and Q2_0.
 - [x] The weight format F8_E4M3, with the factors of its rows. The logits of a dense model and of one with experts

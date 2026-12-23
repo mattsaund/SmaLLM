@@ -364,6 +364,13 @@ recordings in French and German the model wrote eight in English. SmaLLM
 puts 640 milliseconds of silence before it, with which eight kept their
 language. The next section says how the two are compared all the same.
 
+An adapter that tokens turn on (aLoRA) begins at the first of them, as in
+PEFT, which such adapters are trained with. llama.cpp begins one token
+before. To compare the two, give llama.cpp a copy of the adapter whose
+`adapter.alora.invocation_tokens` lack the first token. With Granite 4.0
+350M in 32-bit floats and an adapter made for it, the odds agree as well as
+without the adapter.
+
 ## Compare images and sounds
 
 `media.c` gives an image or a sound to a model through the encoders of its

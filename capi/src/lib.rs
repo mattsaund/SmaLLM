@@ -643,6 +643,39 @@ pub unsafe extern "C" fn smallm_session_sibling(
     }
 }
 
+/// Sets how much of each LoRA adapter of the model is added to what the
+/// session reads from here on. `scales` has `count` numbers, one for each
+/// adapter in the order they were loaded, and 0 leaves one out. A
+/// conversation that goes on is read again with them. Without this call
+/// adapters have the scales they were loaded with. Returns zero or a
+/// negative status.
+///
+/// # Safety
+///
+/// `session` must be null or a live session that no other thread is using,
+/// and `scales` null or `count` readable numbers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_session_set_adapters(
+    session: *mut SmallmSession,
+    scales: *const f32,
+    count: usize,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return fail(Status::Invalid, "the session is null") as i32;
+    };
+    let scales = match (scales.is_null(), count) {
+        (_, 0) => &[][..],
+        (true, _) => return fail(Status::Invalid, "the scales are null") as i32,
+        // SAFETY: guaranteed by the caller.
+        (false, count) => unsafe { std::slice::from_raw_parts(scales, count) },
+    };
+    match session.0.set_adapters(scales) {
+        Ok(()) => Status::Ok as i32,
+        Err(error) => fail_with(&error) as i32,
+    }
+}
+
 /// Writes the context of a session to a file, to be read back by
 /// [`smallm_session_load`]. Returns zero or a negative status.
 ///
@@ -1079,7 +1112,7 @@ pub unsafe extern "C" fn smallm_chat(
 /// Answers a request in the form of OpenAI's API, as JSON text. One with
 /// `messages` is a chat, and one with `prompt` a text to complete. It takes
 /// what the server takes: sampling settings, `response_format`, `grammar`,
-/// `tools`, `reasoning_effort`, `chat_template_kwargs` and the rest.
+/// `tools`, `reasoning_effort`, `chat_template_kwargs`, `lora` and the rest.
 ///
 /// `callback` receives each piece of the answer as it is produced. Reasoning
 /// comes apart from it, and tool calls at its end. It may be null, and so
@@ -1128,6 +1161,17 @@ pub unsafe extern "C" fn smallm_request(
         Some(callback) => unsafe { callback(kind, text.as_ptr().cast(), text.len(), user) },
         None => true,
     };
+    // Scales in the request are for this answer, and the session's own for
+    // the next.
+    let own = Arc::clone(session.0.adapters());
+    let set = match job.scales(&model) {
+        Ok(Some(scales)) => session.0.set_adapters(&scales),
+        Ok(None) => Ok(()),
+        Err(message) => return fail(Status::Invalid, message) as i32,
+    };
+    if let Err(error) = set {
+        return fail_with(&error) as i32;
+    }
     let result =
         generate::run_tokens_with(&mut session.0, &tokens, &job.options, |piece: Piece| {
             if !piece.calls.is_empty() {
@@ -1136,6 +1180,8 @@ pub unsafe extern "C" fn smallm_request(
             }
             send(i32::from(piece.reasoning), piece.text)
         });
+    // They fitted before.
+    let _ = session.0.set_adapters(&own);
     // SAFETY: guaranteed by the caller.
     unsafe { report(result, stats) }
 }
@@ -1364,6 +1410,10 @@ mod tests {
             assert_eq!(smallm_model_n_params(null()), 0);
             assert_eq!(smallm_model_meta(null(), null(), null_mut(), 0), 0);
             assert!(smallm_session_sibling(null()).is_null());
+            assert_eq!(
+                smallm_session_set_adapters(null_mut(), null(), 0),
+                Status::Invalid as i32
+            );
             assert_eq!(smallm_session_save(null(), null()), Status::Invalid as i32);
             assert_eq!(
                 smallm_session_load(null_mut(), null()),
@@ -1417,6 +1467,64 @@ mod tests {
                 null_mut(),
             );
             assert_eq!(status, Status::Invalid as i32);
+        }
+    }
+
+    #[test]
+    fn sessions_and_requests_scale_adapters() {
+        let (Some(model), Some(adapter)) = (
+            test_model("Llama-3.2-1B-Instruct-Q4_K_M"),
+            test_model("lora/Llama-3.2-1B-Creative-Lora-f16"),
+        ) else {
+            return;
+        };
+        // SAFETY: every pointer is live, and each thing is freed once.
+        unsafe {
+            let model = smallm_model_load(model.as_ptr());
+            for scale in [1.0, 0.0] {
+                assert_eq!(smallm_model_load_adapter(model, adapter.as_ptr(), scale), 0);
+            }
+            let params = SmallmSessionParams {
+                n_ctx: 256,
+                ..smallm_session_default_params()
+            };
+            let session = smallm_session_new(model, &params);
+            // The tokens that a request did not have to read again.
+            let ask = |lora: &str| {
+                let request = format!(
+                    r#"{{"prompt": "Once upon a time, in a village", "max_tokens": 1{lora}}}"#
+                );
+                let request = CString::new(request).unwrap();
+                let mut stats = SmallmStats::default();
+                let status =
+                    smallm_request(session, request.as_ptr(), None, null_mut(), &mut stats);
+                (status, stats.reused_tokens)
+            };
+            assert_eq!(ask(""), (0, 0));
+            let (status, held) = ask("");
+            assert!(status == 0 && held > 0, "{}", last_error());
+            // Other scales, for one request and for all that follow.
+            assert_eq!(ask(r#", "lora": [{"id": 1, "scale": 1}]"#), (0, 0));
+            assert_eq!(ask(""), (0, 0));
+            let scales = [0.5f32, 0.5];
+            assert_eq!(smallm_session_set_adapters(session, scales.as_ptr(), 2), 0);
+            assert_eq!(ask(""), (0, 0));
+            assert_eq!(
+                ask(r#", "lora": [{"id": 0, "scale": 0.5}, {"id": 1, "scale": 0.5}]"#),
+                (0, held)
+            );
+            assert_eq!(ask(""), (0, held));
+            // One for each adapter, and none that is not there.
+            let invalid = Status::Invalid as i32;
+            assert_eq!(
+                smallm_session_set_adapters(session, scales.as_ptr(), 1),
+                invalid
+            );
+            assert_eq!(smallm_session_set_adapters(session, null(), 2), invalid);
+            assert_eq!(ask(r#", "lora": [{"id": 2, "scale": 1}]"#).0, invalid);
+            assert!(last_error().contains("adapter 2"), "{}", last_error());
+            smallm_session_free(session);
+            smallm_model_free(model);
         }
     }
 

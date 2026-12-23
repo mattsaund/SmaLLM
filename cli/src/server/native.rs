@@ -192,6 +192,10 @@ impl Server {
             false => count(options.max_tokens),
         };
         let stop = options.stop.iter().map(Json::string).collect();
+        let lora = job.lora.iter().map(|&(id, scale)| {
+            let scale = Json::Number(f64::from(scale));
+            Json::object([("id", count(id)), ("scale", scale)])
+        });
         let biases = options.sampler.logit_bias.iter().map(|&(token, bias)| {
             Json::object([
                 ("bias", Json::Number(f64::from(bias))),
@@ -209,6 +213,7 @@ impl Server {
             ("logit_bias", Json::Array(biases.collect())),
             ("n_probs", count(options.probabilities.unwrap_or(0))),
             ("post_sampling_probs", Json::Bool(options.drawn)),
+            ("lora", Json::Array(lora.collect())),
         ]);
         object(members)
     }

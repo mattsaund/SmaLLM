@@ -81,7 +81,7 @@ use crate::gguf::Gguf;
 use crate::grammar::{Grammar, TokenBytes};
 use crate::tokenizer::Tokenizer;
 
-pub use adapter::Adapters;
+pub use adapter::{Adapter, Adapters, Applied, Scales};
 pub use config::{
     ARCHITECTURES, Activation, BlockRows, Candidates, Chunks, Compress, Config, Decay, Decision,
     DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram, EngramLayer, Gating, Hyper, Index,
@@ -218,7 +218,8 @@ impl Model {
 
     /// Adds a LoRA adapter, a GGUF file made for this model, to what the
     /// weights do. `scale` is how much of it, 1 being as it was trained.
-    /// Several adapters add up.
+    /// Several adapters add up. A conversation may have scales of its own
+    /// ([`Session::set_adapters`]).
     pub fn load_adapter(&mut self, path: impl AsRef<Path>, scale: f32) -> Result<()> {
         self.adapters.load(&self.file, path.as_ref(), scale)
     }
@@ -341,12 +342,12 @@ impl Model {
             )));
         }
         let mut row = vec![0.0f32; self.config.n_embd];
-        forward::read_row(
-            self.gguf().mapping(),
-            &self.weights.token_embd,
-            token as usize,
-            &mut row,
-        );
+        let (map, table) = (self.gguf().mapping(), &self.weights.token_embd);
+        forward::read_row(map, table, token as usize, &mut row);
+        let scales = self.adapters.over(&[], self.adapters.scales());
+        let kernels = crate::kernels::best();
+        self.adapters
+            .embed(kernels, scales.at(0), token as usize, &mut row);
         Ok(row)
     }
 

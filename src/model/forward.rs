@@ -864,8 +864,9 @@ impl Worker {
         Some(profile)
     }
 
-    /// Multiplies the rows of `x` by `linear`, a map of `model`.
-    pub fn apply(&mut self, model: &Model, linear: &Linear, x: &[f32]) -> Vec<f32> {
+    /// Multiplies the rows of `x` by `linear`, a map of `model`, whose
+    /// adapters have these `scales`.
+    pub fn apply(&mut self, model: &Model, scales: &[f32], linear: &Linear, x: &[f32]) -> Vec<f32> {
         let rows = x.len() / linear.matrix.cols;
         let mut out = vec![0.0; rows * linear.rows];
         let engine = Engine {
@@ -873,20 +874,23 @@ impl Worker {
             pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales,
         };
         let mut targets = [Target::new(linear, &mut out)];
         engine.multiply(&mut self.scratch.acts, x, linear.matrix.cols, &mut targets);
         out
     }
 
-    /// Writes the logits of rows of the final hidden state to `out`.
-    pub fn logits(&mut self, hidden: &[f32], out: &mut [f32]) {
+    /// Writes the logits of rows of the final hidden state to `out`, with
+    /// adapters of these `scales`.
+    pub fn logits(&mut self, scales: &[f32], hidden: &[f32], out: &mut [f32]) {
         let (model, acts) = (&self.model, &mut self.scratch.acts);
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales,
         };
         score(&engine, acts, model.config(), model.weights(), hidden, out);
     }
@@ -895,13 +899,20 @@ impl Worker {
     /// row of the final hidden state, one range after another. Only their
     /// rows of the output matrix are read, where that has a row for each
     /// token.
-    pub fn logits_among(&mut self, hidden: &[f32], ranges: &[Range<usize>], out: &mut [f32]) {
+    pub fn logits_among(
+        &mut self,
+        scales: &[f32],
+        hidden: &[f32],
+        ranges: &[Range<usize>],
+        out: &mut [f32],
+    ) {
         let (model, acts) = (&self.model, &mut self.scratch.acts);
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales,
         };
         let (config, weights) = (model.config(), model.weights());
         let rows = hidden.len() / config.n_embd;
@@ -940,7 +951,8 @@ impl Worker {
 
     /// Runs one batch through the model, the next tokens of one conversation
     /// or of several, and adds them to their contexts. Only a batch of one
-    /// part may want the output of fewer than all of its rows.
+    /// part may want the output of fewer than all of its rows. All of its
+    /// rows have adapters of the same scales, those of the first one.
     pub fn forward(&mut self, parts: &mut [Part<'_>], want: Want<'_>) {
         let Worker {
             model,
@@ -971,6 +983,8 @@ impl Worker {
         };
         let (config, weights) = (model.config(), model.weights());
         let map = model.gguf().mapping();
+        let adapters = model.adapters();
+        let scales = Arc::clone(parts[0].context.applied.at(parts[0].first_position));
         let Scratch {
             x,
             h,
@@ -1042,6 +1056,7 @@ impl Worker {
                     let switched = config.switch.as_ref().and_then(|switch| switch.find(token));
                     let token = switched.map_or(token, |(_, embedded)| embedded);
                     read_row(map, &weights.token_embd, token as usize, row);
+                    adapters.embed(kernels, &scales, token as usize, row);
                 }
                 if scale != 1.0 {
                     row.iter_mut().for_each(|value| *value *= scale);
@@ -1097,7 +1112,8 @@ impl Worker {
                 kernels,
                 pool,
                 map,
-                adapters: model.adapters(),
+                adapters,
+                scales: &scales,
             },
             config,
             weights,

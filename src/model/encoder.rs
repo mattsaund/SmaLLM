@@ -789,8 +789,15 @@ impl Runner {
         })
     }
 
-    /// What `model`, an encoder, makes of `input`, pooled as `pooling` says.
-    pub fn embed(&mut self, model: &Model, input: Input<'_>, pooling: Pooling) -> Result<Vec<f32>> {
+    /// What `model`, an encoder with adapters of these `scales`, makes of
+    /// `input`, pooled as `pooling` says.
+    pub fn embed(
+        &mut self,
+        model: &Model,
+        scales: &[f32],
+        input: Input<'_>,
+        pooling: Pooling,
+    ) -> Result<Vec<f32>> {
         let (config, encoder) = (model.config(), model.encoder().expect("an encoder"));
         encoder.check(config, input)?;
         let engine = Engine {
@@ -798,6 +805,7 @@ impl Runner {
             pool: &self.pool,
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales,
         };
         let x = read(&engine, &mut self.acts, config, encoder, input);
         let head = &encoder.head;

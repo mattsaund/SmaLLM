@@ -227,6 +227,7 @@ impl Vocoder {
                 pool: &self.pool,
                 map: self.file.mapping(),
                 adapters: &self.adapters,
+                scales: &[],
             },
             acts: &mut self.acts,
             group: self.group,

@@ -121,6 +121,8 @@ pub(crate) struct Engine<'a> {
     pub pool: &'a ThreadPool,
     pub map: &'a Mapping,
     pub adapters: &'a Adapters,
+    /// How much of each adapter is added.
+    pub scales: &'a [f32],
 }
 
 /// One output of a multiplication: a linear map and where its result goes.
@@ -738,7 +740,7 @@ impl Engine<'_> {
                 }
             }
         }
-        if !self.adapters.is_empty() {
+        if self.scales.iter().any(|&scale| scale != 0.0) {
             self.adapt(x, cols, targets);
         }
     }
@@ -751,13 +753,17 @@ impl Engine<'_> {
             let first = target.inputs.as_ref().map_or(0, |inputs| inputs.start);
             let count = target.out.len() / rows.max(1);
             for delta in self.adapters.of(&target.linear.matrix) {
+                let gain = delta.gain(self.scales);
+                if gain == 0.0 {
+                    continue;
+                }
                 let out = SharedOutput(target.out.as_mut_ptr());
                 let one = |index: usize| {
                     let input = &x[(first + index) * cols..][..cols];
                     // SAFETY: the output has a row for every vector, and
                     // each vector is handed to one thread.
                     let out = unsafe { out.slice(index * rows, rows) };
-                    delta.add(self.kernels, input, first_row, out);
+                    delta.add(self.kernels, gain, input, first_row, out);
                 };
                 let work = delta.rank() * (cols + rows);
                 let grain = rows_per_chunk(count, work, self.pool.threads());
@@ -838,6 +844,7 @@ mod tests {
                         pool: &pool,
                         map: &map,
                         adapters: &adapters,
+                        scales: &[],
                     };
                     let mut acts = ActScratch::default();
                     let mut together = vec![0.0; 11 * rows];

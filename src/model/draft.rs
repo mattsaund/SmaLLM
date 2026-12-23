@@ -491,6 +491,7 @@ impl Drafter {
         self.session.context_mut().encoded = Some(Box::new(Encoded {
             tokens: Vec::new(),
             kv: target.kv.some(&borrowed(config)),
+            scales: Vec::new().into(),
         }));
         let mut token = next;
         for _ in 0..limit {

@@ -39,7 +39,8 @@ use crate::models;
 pub const LORA: Spec = value(
     "lora",
     None,
-    "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again",
+    "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. \
+     Requests to a server may set other scales, and file:0 loads one for those that do",
 );
 
 /// Options of every command that runs a model.

@@ -31,7 +31,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::Format;
@@ -170,6 +170,8 @@ impl Server {
             ("POST", "/detokenize") => self.tokens(request, out, false),
             ("POST", "/apply-template") => self.apply_template(request, out),
             ("GET", "/slots") => self.slots(out),
+            ("GET", "/lora-adapters") => self.lora_adapters(out),
+            ("POST", "/lora-adapters") => self.set_lora_adapters(request, out),
             ("POST", path) if path.starts_with("/slots/") => self.slot(request, out),
             ("POST", "/v1/embeddings") => self.embeddings(request, out),
             ("POST", "/embedding" | "/embeddings") => self.own_embeddings(request, out),
@@ -206,6 +208,7 @@ impl Server {
                 | "/detokenize"
                 | "/apply-template"
                 | "/slots"
+                | "/lora-adapters"
                 | "/v1/embeddings"
                 | "/embedding"
                 | "/embeddings"
@@ -289,20 +292,20 @@ impl Server {
     pub(super) fn embedder(
         &self,
         out: &mut impl Client,
-    ) -> std::io::Result<Option<std::sync::MutexGuard<'_, Embedder>>> {
-        match &self.embedder {
-            Some(embedder) => Ok(Some(
-                embedder.lock().unwrap_or_else(|poison| poison.into_inner()),
-            )),
-            None => {
-                send_error(
-                    out,
-                    400,
-                    "this model generates text: serve an embedding or reranking model",
-                )?;
-                Ok(None)
-            }
+    ) -> std::io::Result<Option<MutexGuard<'_, Embedder>>> {
+        let embedder = self.held_embedder();
+        if embedder.is_none() {
+            let message = "this model generates text: serve an embedding or reranking model";
+            send_error(out, 400, message)?;
         }
+        Ok(embedder)
+    }
+
+    /// The embedder of an embedding or reranking model, once no other request
+    /// has it.
+    pub(super) fn held_embedder(&self) -> Option<MutexGuard<'_, Embedder>> {
+        let embedder = self.embedder.as_ref()?.lock();
+        Some(embedder.unwrap_or_else(|poison| poison.into_inner()))
     }
 
     /// The tokens of a text to embed, with those that the model wants around
@@ -577,6 +580,7 @@ impl Server {
         if let Some(slot) = job.slot.filter(|&slot| slot >= pool.len()) {
             return Err(format!("there is no slot {slot}"));
         }
+        job.scales(&self.model)?;
         if let Input::Gap(gap) = &mut job.input {
             gap.suffix_first = self.suffix_first;
         }
@@ -1009,11 +1013,14 @@ pub(super) struct Asked {
 /// Waits for a context to answer `job` in, whose prompt is `tokens`: the one
 /// that the request names, or the one that holds most of the prompt.
 pub(super) fn context<'p>(pool: &'p Pool, job: &Job, tokens: &[u32]) -> Taken<'p> {
-    let named = job.slot.and_then(|slot| pool.take_slot(slot));
+    // Those that the model does not have were refused when the request came.
+    let scales = job.scales(pool.model()).unwrap_or_default();
+    let scales = scales.as_ref();
+    let named = job.slot.and_then(|slot| pool.take_slot(slot, scales));
     named.unwrap_or_else(|| match job.options.fresh {
         // What others have read may stay when all of this is read anyway.
-        true => pool.take(&[]),
-        false => pool.take(tokens),
+        true => pool.take(&[], scales),
+        false => pool.take(tokens, scales),
     })
 }
 
@@ -1106,15 +1113,17 @@ fn others<'p>(
     let mut others = Vec::new();
     let encodes = session.model().decoder_start().is_some();
     if count > 1 && !encodes {
-        let held = session.tokens().iter().zip(tokens);
-        let held = held.take_while(|(a, b)| a == b).count();
+        let adapters = session.model().adapters();
+        let applied = adapters.over(tokens, session.adapters());
         let last = tokens.len() - 1;
-        session.truncate(held.min(last));
+        let held = session.held(tokens, &applied).min(last);
+        session.truncate(held);
+        session.adapt(applied);
         session.start_prompt();
-        session.eval(&tokens[held.min(last)..last])?;
+        session.eval(&tokens[held..last])?;
         let start = session.start();
         while others.len() + 1 < count {
-            let Some(mut other) = pool.take_free() else {
+            let Some(mut other) = pool.take_free(session.adapters()) else {
                 break;
             };
             if let Some(start) = &start {
@@ -1160,6 +1169,8 @@ fn score_prompt(session: &mut Session, tokens: &[u32], top: usize) -> smallm::Re
         choice: None,
     }];
     session.clear();
+    let adapters = session.model().adapters();
+    session.adapt(adapters.over(tokens, session.adapters()));
     session.start_prompt();
     session.eval_each(tokens, |index, logits| {
         if let Some(&token) = tokens.get(index + 1) {

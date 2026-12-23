@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::super::plain::{Plain, Small, T5Shape, VOCAB, damaged, relative_error};
+use super::super::tests::adapters::{adapter_and_merged, gguf};
 use super::super::{CacheType, Embedder, Model, Pooling, Session, SessionConfig};
 use crate::error::Error;
 use crate::generate::{self, Finish, Options};
@@ -237,6 +238,38 @@ fn a_context_shifts_without_losing_its_prompt() {
     assert_eq!(session.tokens(), &kept[..]);
     let expected = spec.logits(&model, &read, &kept).pop().unwrap();
     assert!(relative_error(session.logits(), &expected) < 2e-4);
+}
+
+#[test]
+fn the_encoder_reads_again_for_other_scales_of_adapters() {
+    let bytes = Spec::new().file().build();
+    let pick = |name: &str| name.contains("attn_q") || name.contains("ffn_up");
+    let (adapter, merged) = adapter_and_merged(&bytes, 0.5, 1, pick);
+    let base = Arc::new(Model::from_bytes(bytes.clone()).unwrap());
+    let merged = Arc::new(Model::from_bytes(merged).unwrap());
+    let mut model = Model::from_bytes(bytes).unwrap();
+    model.adapt_from(gguf(adapter), 1.0).unwrap();
+    let model = Arc::new(model);
+    let read = tokens(30, 1);
+    // How many tokens were not read again, and what was written.
+    let answer = |session: &mut Session| {
+        let stats = generate::run_tokens(session, &read, &greedy(6), |_| true).unwrap();
+        (stats.reused_tokens, session.tokens().to_vec())
+    };
+    let of_base = answer(&mut session(&base, 1, 16)).1;
+    let of_merged = answer(&mut session(&merged, 1, 16)).1;
+    assert_ne!(of_base, of_merged);
+    let mut session = session(&model, 1, 16);
+    for (scale, reused, expected) in [
+        (0.5, 0, &of_merged),
+        (0.5, read.len(), &of_merged),
+        (0.0, 0, &of_base),
+        (0.0, read.len(), &of_base),
+        (0.5, 0, &of_merged),
+    ] {
+        session.set_adapters(&[scale]).unwrap();
+        assert_eq!(answer(&mut session), (reused, expected.clone()), "{scale}");
+    }
 }
 
 #[test]

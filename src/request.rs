@@ -14,7 +14,7 @@ use crate::generate::{self, Options, Overflow, ToolUse, Trigger};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::media::{Attachment, Kind as MediaKind};
-use crate::model::Prompt;
+use crate::model::{Adapters, Prompt, Scales};
 use crate::sampler::Step;
 use crate::tokenizer::{Gap, Tokenizer};
 use crate::{Model, SamplerConfig};
@@ -64,6 +64,36 @@ fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
             .collect(),
         _ => Err(bad()),
     }
+}
+
+/// Reads a list of LoRA adapters, each an object with its number as `id` and
+/// how much of it is added as `scale`, as llama.cpp's server takes them.
+pub fn lora(list: &Json) -> Result<Vec<(usize, f32)>, String> {
+    let entry = |entry: &Json| {
+        let id = entry.get("id")?.as_usize()?;
+        let scale = entry.get("scale")?.as_f64()? as f32;
+        scale.is_finite().then_some((id, scale))
+    };
+    let entries = list.as_array().map(|list| list.iter().map(entry).collect());
+    entries.flatten().ok_or_else(|| {
+        "adapters are given as a list of objects with an 'id' and a 'scale'".to_string()
+    })
+}
+
+/// The scales of all of a model's adapters where `chosen` has those of some.
+/// The others are left out.
+pub fn scales(adapters: &Adapters, chosen: &[(usize, f32)]) -> Result<Scales, String> {
+    let count = adapters.list().len();
+    let mut scales = vec![0.0; count];
+    for &(id, scale) in chosen {
+        *scales.get_mut(id).ok_or_else(|| match count {
+            0 => "this model has no LoRA adapters".to_string(),
+            _ => format!(
+                "there is no LoRA adapter {id}: they are numbered from 0, and there are {count}"
+            ),
+        })? = scale;
+    }
+    Ok(scales.into())
 }
 
 /// The most answers a request may ask for.
@@ -139,6 +169,9 @@ pub struct Job {
     pub ignore_end: bool,
     /// The context to use, out of those that a server keeps.
     pub slot: Option<usize>,
+    /// How much of some of the model's LoRA adapters is added, over the
+    /// server's choice: their numbers and scales. Empty for that choice.
+    pub lora: Vec<(usize, f32)>,
     /// Tokens at the start of the prompt to keep when the context is full,
     /// over the server's choice.
     pub keep: Option<usize>,
@@ -171,6 +204,15 @@ pub struct Job {
 }
 
 impl Job {
+    /// The scales of all of the model's LoRA adapters that the request asks
+    /// for, if it does.
+    pub fn scales(&self, model: &Model) -> Result<Option<Scales>, String> {
+        match &self.lora[..] {
+            [] => Ok(None),
+            chosen => scales(model.adapters(), chosen).map(Some),
+        }
+    }
+
     /// Whether the request is for the answer to a conversation.
     pub fn is_chat(&self) -> bool {
         matches!(self.input, Input::Chat(_))
@@ -628,6 +670,10 @@ impl Job {
             echo: kind == Kind::Text && flag("echo"),
             ignore_end: flag("ignore_eos"),
             slot: whole("id_slot"),
+            lora: match body.get("lora") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(list) => lora(list).map_err(|error| format!("'lora': {error}"))?,
+            },
             keep: tokens_back("n_keep"),
             thinking,
             variables: match arguments {
@@ -1448,6 +1494,33 @@ mod tests {
         ] {
             assert!(infill(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn scales_of_adapters_are_read() {
+        let read = |lora: &str| jobs(&format!(r#"{{"prompt": "x", "lora": {lora}}}"#));
+        let of = |lora: &str| read(lora).unwrap().remove(0).lora;
+        assert_eq!(
+            of(r#"[{"id": 1, "scale": 0.5}, {"id": 0, "scale": -1}]"#),
+            [(1, 0.5), (0, -1.0)]
+        );
+        assert_eq!((of("[]"), of("null")), (Vec::new(), Vec::new()));
+        for bad in [
+            r#"{"id": 0, "scale": 1}"#,
+            r#"[{"id": 0}]"#,
+            r#"[{"scale": 1}]"#,
+            r#"[{"id": -1, "scale": 1}]"#,
+            r#"[{"id": 0, "scale": "1"}]"#,
+            r#"[0.5]"#,
+            r#""all""#,
+        ] {
+            let error = read(bad).unwrap_err();
+            assert!(error.contains("'lora'"), "{bad}: {error}");
+        }
+        // A model without adapters has none to scale.
+        let none = Adapters::default();
+        assert_eq!(scales(&none, &[]).unwrap()[..], []);
+        assert!(scales(&none, &[(0, 1.0)]).is_err());
     }
 
     #[test]

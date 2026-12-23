@@ -43,6 +43,13 @@ pub(super) struct Step {
     pub top: bool,
 }
 
+impl Step {
+    /// The scales of the model's adapters for its tokens.
+    fn scales(&self) -> &[f32] {
+        self.context.applied.at(self.context.tokens.len())
+    }
+}
+
 /// What ran last.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ran {
@@ -213,20 +220,26 @@ impl Shared {
     }
 
     /// Takes the steps that fit in one batch, those that wait longest first.
+    /// Those whose adapters have other scales than the first one's wait on.
     /// Who was expected and is not there is not expected any more.
     fn take_batch(&self, queue: &mut Queue) -> Vec<(u64, Step)> {
-        let mut rows = 0;
-        let mut taken = 0;
-        for (_, step) in &queue.waiting {
-            if taken > 0 && rows + step.tokens.len() > self.rows {
-                break;
-            }
-            rows += step.tokens.len();
-            taken += 1;
-        }
         let here: Vec<u64> = queue.waiting.iter().map(|(session, _)| *session).collect();
         queue.expected.retain(|session| here.contains(session));
-        queue.waiting.drain(..taken).collect()
+        let mut rows = 0;
+        let mut full = false;
+        let mut batch: Vec<(u64, Step)> = Vec::new();
+        for (session, step) in std::mem::take(&mut queue.waiting) {
+            let first = batch.first().map(|(_, first)| first);
+            let alike = first.is_none_or(|first| first.scales() == step.scales());
+            full |= alike && first.is_some() && rows + step.tokens.len() > self.rows;
+            if alike && !full {
+                rows += step.tokens.len();
+                batch.push((session, step));
+            } else {
+                queue.waiting.push((session, step));
+            }
+        }
+        batch
     }
 
     /// Runs steps as one batch.

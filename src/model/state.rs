@@ -13,6 +13,7 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
+use super::adapter::{Applied, Scales};
 use super::media::{Canvas, Layout, Media, Span, is_media};
 use super::session::{NO_TOKEN, Session};
 use crate::error::{Error, Result};
@@ -26,6 +27,9 @@ const END: u32 = 0x5d5d_5d5d;
 /// What comes before the media of a context that holds some, in the place
 /// of the end. A file without media ends as files did before there was any.
 const MEDIA: u32 = 0x6d65_6469;
+
+/// The same for the scales that adapters had, in a model that has some.
+const ADAPTED: u32 = 0x6164_6170;
 
 /// The longest note kept with a context.
 const MAX_NOTE: u64 = 64 << 20;
@@ -178,6 +182,18 @@ impl Session {
         writer.u64(self.tokens().len() as u64)?;
         writer.u32s(self.tokens())?;
         self.save_states(&mut writer)?;
+        if !self.model().adapters().is_empty() {
+            writer.u32(ADAPTED)?;
+            let runs = self.applied().runs();
+            writer.u64(runs.len() as u64)?;
+            for (start, scales) in runs {
+                writer.u64(*start as u64)?;
+                writer.f32s(scales)?;
+            }
+            let encoded = self.encoded_with();
+            writer.u32(u32::from(encoded.is_some()))?;
+            writer.f32s(encoded.map_or(&[], |scales| scales))?;
+        }
         let media = self.media_spans();
         if !media.is_empty() {
             writer.u32(MEDIA)?;
@@ -239,25 +255,52 @@ impl Session {
         self.reset();
         let restored = self
             .restore_states(tokens.clone(), &mut reader)
-            .and_then(|()| match reader.u32()? {
-                END => Ok(Vec::new()),
-                MEDIA => {
-                    let media = self.restore_media(&tokens, &mut reader)?;
-                    match reader.u32()? {
-                        END => Ok(media),
-                        _ => Err(damaged()),
-                    }
+            .and_then(|()| {
+                let mut kind = reader.u32()?;
+                if kind == ADAPTED {
+                    self.restore_scales(&mut reader)?;
+                    kind = reader.u32()?;
                 }
-                _ => Err(damaged()),
+                if kind == MEDIA {
+                    let media = self.restore_media(&tokens, &mut reader)?;
+                    self.set_media(media);
+                    kind = reader.u32()?;
+                }
+                match kind {
+                    END => Ok(()),
+                    _ => Err(damaged()),
+                }
             });
-        match restored {
-            Ok(media) => self.set_media(media),
-            Err(error) => {
-                self.reset();
-                return Err(error);
-            }
+        if let Err(error) = restored {
+            self.reset();
+            return Err(error);
         }
         Ok(note)
+    }
+
+    /// Reads the scales of adapters that [`save`](Self::save) wrote, and puts
+    /// them back.
+    fn restore_scales(&mut self, input: &mut Reader<'_>) -> Result<()> {
+        let count = self.model().adapters().list().len();
+        let scales = |input: &mut Reader<'_>| -> Result<Scales> {
+            let mut scales = vec![0.0; count];
+            input.f32s(&mut scales)?;
+            Ok(scales.into())
+        };
+        let changes = input.count(self.n_ctx())?;
+        let mut runs = Vec::new();
+        for _ in 0..changes {
+            let start = input.count(self.n_ctx())?;
+            runs.push((start, scales(input)?));
+        }
+        let applied = Applied::from_runs(runs).ok_or_else(damaged)?;
+        let encoded = match input.u32()? {
+            0 => None,
+            1 => Some(scales(input)?),
+            _ => return Err(damaged()),
+        };
+        self.set_applied(applied, encoded);
+        Ok(())
     }
 
     /// Reads the media that [`save`](Self::save) wrote, and checks that it

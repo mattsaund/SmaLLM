@@ -158,7 +158,7 @@ mod tests {
         let projector = Arc::new(Projector::open(&projector).unwrap());
         let voice = Voice::new(Arc::clone(&server.model), Arc::clone(&projector)).unwrap();
         let options = voice.options();
-        let mut session = server.pool.as_ref().unwrap().take(&[]);
+        let mut session = server.pool.as_ref().unwrap().take(&[], None);
         let spoken = voice.speak(&mut session, question, &options, |_| true);
         drop(session);
         server.encoders = Some(projector);

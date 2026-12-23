@@ -20,6 +20,7 @@ mod tests;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 
+use super::adapter::Scales;
 use super::config::Config;
 use super::distance::Distances;
 use super::encoder::Encoder;
@@ -97,6 +98,8 @@ pub(super) struct Encoded {
     pub tokens: Vec<u32>,
     /// The keys and values of them, in each block of the decoder.
     pub kv: KvCache,
+    /// The scales that adapters had when it read them.
+    pub scales: Scales,
 }
 
 impl Encoded {

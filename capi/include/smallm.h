@@ -247,6 +247,15 @@ smallm_session *smallm_session_sibling(const smallm_session *session);
 void smallm_session_free(smallm_session *session);
 
 /*
+ * Sets how much of each LoRA adapter of the model is added to what the session
+ * reads from here on. scales has count numbers, one for each adapter in the
+ * order they were loaded, and 0 leaves one out. A conversation that goes on is
+ * read again with them. Without this call adapters have the scales they were
+ * loaded with. Returns SMALLM_OK or a negative status.
+ */
+int32_t smallm_session_set_adapters(smallm_session *session, const float *scales, size_t count);
+
+/*
  * Writes the context to a file, or replaces it with one that was saved from
  * the same model and settings. Returns SMALLM_OK or a negative status.
  */

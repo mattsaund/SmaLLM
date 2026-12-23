@@ -218,6 +218,7 @@ SmaLLM/
 │   │   ├── forward/values.rs  values that are more than a projection
 │   │   ├── plain.rs         small models, plain math and damaged files, for tests
 │   │   ├── tests.rs         the forward pass against a slow oracle
+│   │   ├── tests/adapters.rs  LoRA adapters and control vectors, against merged weights
 │   │   ├── tests/media.rs   media in a context, against the oracle
 │   │   ├── tests/streams.rs  models with hyper-connections, against one of their own
 │   │   ├── tests/unusual.rs  the models with parts of their own
@@ -412,6 +413,7 @@ SmaLLM/
 │       │   ├── form.rs      reads forms, which files come in
 │       │   ├── pool.rs      the contexts, and which request gets which
 │       │   ├── slots.rs     shows, saves and loads the contexts
+│       │   ├── adapters.rs  shows and sets the scales of LoRA adapters
 │       │   └── testing.rs   requests and servers for the tests of the endpoints
 │       ├── models.rs        where downloaded models live
 │       ├── config.rs        the settings file, smallm.conf

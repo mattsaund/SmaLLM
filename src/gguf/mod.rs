@@ -893,6 +893,17 @@ pub(crate) mod testing {
             self
         }
 
+        pub fn u32s(&mut self, key: &str, values: &[u32]) -> &mut Builder {
+            self.key(key, 9);
+            self.entries.extend_from_slice(&4u32.to_le_bytes());
+            self.entries
+                .extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                self.entries.extend_from_slice(&value.to_le_bytes());
+            }
+            self
+        }
+
         pub fn i32s(&mut self, key: &str, values: &[i32]) -> &mut Builder {
             self.key(key, 9);
             self.entries.extend_from_slice(&5u32.to_le_bytes());

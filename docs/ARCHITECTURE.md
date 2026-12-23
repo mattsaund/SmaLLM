@@ -81,6 +81,15 @@ one vector at a time (`model/adapter.rs`). Merging them into the weights
 would take a copy of the weights. A control vector is added to the outputs
 of the blocks.
 
+Every conversation has scales of its own for the adapters. What a context holds
+is good only for the scales it was read with, so the context knows the scales of
+each of its places (`Applied`). A new prompt goes on from the first place where
+the tokens or the scales differ, and a saved context has them in its file. In
+one batch all conversations have the same scales, and those with others wait
+their turn. An adapter that tokens turn on (aLoRA) is a change of scales in the
+middle of a prompt: nothing before the tokens, and the adapter from the first of
+them on, as PEFT trains it. llama.cpp begins one token earlier.
+
 A large model comes in several files (`name-00001-of-00004.gguf`). They are
 mapped one after another into a single range of addresses, each from a
 multiple of 64 KB on, and their tensor tables become one. A tensor is still

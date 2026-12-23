@@ -133,6 +133,7 @@ impl Stack {
             pool,
             map,
             adapters: &adapters,
+            scales: &[],
         };
         let mut acts = ActScratch::default();
         let input = Input::Embeddings(rows);
