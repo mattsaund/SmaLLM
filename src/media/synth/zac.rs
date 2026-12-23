@@ -155,25 +155,17 @@ impl Zac {
     pub(crate) fn bind(projector: &Projector) -> Result<Zac> {
         let name = |part: &str| format!("{PREFIX}.{part}");
         let file = projector.gguf();
-        let dims = |name: &str| -> Result<Vec<usize>> {
-            file.tensor(name)
-                .map(|tensor| tensor.dims.clone())
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
-        };
         let wrong = |what: &str| Error::format(format!("ZONOS3's codec decoder has {what}"));
-        let semantic_width = match dims(&name("sem.table"))?[..] {
+        let semantic_width = match projector.shape(&name("sem.table"))? {
             [width, codes] if codes == CODES && width > 0 => width,
             _ => return Err(wrong("no table of 4,096 semantic codes")),
         };
-        let latent = match dims(&name("res.table"))?[..] {
+        let latent = match projector.shape(&name("res.table"))? {
             [width, rows] if rows == (CODEBOOKS - 1) * CODES && width > 0 => width,
             _ => return Err(wrong("no table of nine codebooks of 4,096 residual codes")),
         };
         let semantic_blocks = blocks(projector, &name("sem"), semantic_width)?;
-        let head_width = dims(&name("head.norm.weight"))?
-            .first()
-            .copied()
-            .unwrap_or(0);
+        let [head_width] = projector.shape(&name("head.norm.weight"))?;
         let head_blocks = blocks(projector, &name("head"), head_width)?;
         if semantic_blocks.is_empty() || head_blocks.is_empty() {
             return Err(wrong("no ConvNeXt blocks in its semantic head or its head"));
@@ -335,8 +327,8 @@ fn blocks(projector: &Projector, prefix: &str, width: usize) -> Result<Vec<Block
     let mut found = Vec::new();
     while let Some(tensor) = file.tensor(&format!("{prefix}.{}.dw.weight", found.len())) {
         let part = |part: &str| format!("{prefix}.{}.{part}", found.len());
-        let taps = match tensor.dims[..] {
-            [taps, channels] if channels == width && taps > 1 => taps,
+        let taps = match tensor.shape() {
+            Some([taps, channels]) if channels == width && taps > 1 => taps,
             _ => {
                 return Err(Error::format(format!(
                     "{} is no causal depthwise convolution of {width} channels",

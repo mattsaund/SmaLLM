@@ -157,10 +157,7 @@ impl Transcribe {
         let tf = rows("a.spk.head.proj.weight")?;
         // A convolution's outputs are its outermost dimension, which
         // `rows` multiplies with its kernel's width.
-        let up_rows = file
-            .tensor("a.spk.head.upsample.weight")
-            .and_then(|tensor| tensor.dims.last().copied())
-            .ok_or_else(|| Error::format("missing tensor: a.spk.head.upsample.weight"))?;
+        let [_, _, up_rows] = projector.shape("a.spk.head.upsample.weight")?;
         let mut head_up = vit::matrix_of(projector, "a.spk.head.upsample.weight", up_rows)?;
         if head_up.matrix.cols != tf * 3 || up_rows != stack * tf {
             return Err(Error::format(

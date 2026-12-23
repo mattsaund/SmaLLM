@@ -374,12 +374,12 @@ pub(crate) mod tests {
     struct Oracle<'a>(&'a Projector);
 
     impl Oracle<'_> {
-        fn tensor(&self, name: &str) -> Option<(Vec<usize>, Vec<f64>)> {
+        fn tensor(&self, name: &str) -> Option<([usize; 3], Vec<f64>)> {
             let name = format!("a.gen.vae.{name}");
             let tensor = self.0.gguf().tensor(&name)?;
             let values = self.0.vector(&name, tensor.n_elements()).unwrap();
             let values = values.into_iter().map(f64::from).collect();
-            Some((tensor.dims.clone(), values))
+            Some((tensor.shape().unwrap(), values))
         }
 
         fn bias(&self, name: &str, output: usize) -> f64 {

@@ -931,18 +931,10 @@ impl SplitRvq {
     /// `a.gen.wav.quant` a decoder's. `width` is the rows' width.
     pub fn bind(projector: &Projector, prefix: &str, width: usize) -> Result<SplitRvq> {
         let file = projector.gguf();
-        let book = |name: &str| -> Result<Vec<usize>> {
-            file.tensor(name)
-                .map(|tensor| tensor.dims.clone())
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
-        };
         let first_name = format!("{prefix}.first.codebook.weight");
         let rest_name = format!("{prefix}.rest.codebook.weight");
-        let (dim, bins) = match book(&first_name)?[..] {
-            [dim, bins] => (dim, bins),
-            _ => return Err(Error::format("the first codebook is not a table")),
-        };
-        let rest = match book(&rest_name)?[..] {
+        let [dim, bins] = projector.shape(&first_name)?;
+        let rest = match projector.shape(&rest_name)? {
             [d, b, rest] if d == dim && b == bins => rest,
             _ => return Err(Error::format("the codebooks are not alike")),
         };

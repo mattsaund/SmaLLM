@@ -410,7 +410,7 @@ impl Vit {
             }
             let network = match file.tensor(&name("ffn_gate_exps.weight")) {
                 Some(tensor) => {
-                    let Some(&[_, n_ff, count]) = tensor.dims.get(..3) else {
+                    let Some([_, n_ff, count]) = tensor.shape() else {
                         return Err(Error::format("the experts are not a stack of maps"));
                     };
                     let used = file

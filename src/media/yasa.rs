@@ -87,10 +87,7 @@ impl Yasa {
                 .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
         };
         // The patch convolution's channels: the last of its four sides.
-        let first = file
-            .tensor("v.patch_embd.weight")
-            .and_then(|tensor| tensor.dims.last().copied())
-            .ok_or_else(|| Error::format("missing tensor: v.patch_embd.weight"))?;
+        let [_, _, _, first] = projector.shape("v.patch_embd.weight")?;
         let patches = PatchEmbedding::bind(projector, first, common.patch_size)?;
         let patch_norm = projector.norm("v.patch_ln", first)?;
         let mut stages = Vec::new();

@@ -95,9 +95,7 @@ impl ChatterVoice {
             ));
         }
         let name = "a.gen.code.out_embd.weight";
-        let Some(&[width, codes]) = file.tensor(name).map(|tensor| &tensor.dims[..]) else {
-            return Err(Error::format(format!("{name} is no table of tokens")));
-        };
+        let [width, codes] = projector.shape(name)?;
         let voice = VoiceEncoder::bind(projector)?;
         let filters = mel_filters_to(BANDS, FFT, RATE, HIGH, Scale::Slaney, true);
         Ok(ChatterVoice {

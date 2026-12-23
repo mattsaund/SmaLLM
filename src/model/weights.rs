@@ -656,7 +656,7 @@ impl ExpertTable {
         let name = format!("blk.{layer}.ffn_gate_tid2eid.weight");
         let bad = |what: &str| Error::format(format!("tensor {name}: {what}"));
         let tensor = file.tensor(&name).ok_or_else(|| bad("missing"))?;
-        if tensor.type_id != ExpertTable::I32 || tensor.dims != [used, n_vocab] {
+        if tensor.type_id != ExpertTable::I32 || tensor.shape() != Some([used, n_vocab]) {
             return Err(bad("not a table of experts for every token"));
         }
         // The file reader knows the size of weights only.
@@ -1936,7 +1936,7 @@ fn cca(file: &Gguf, index: usize, d: usize, spec: &LayerSpec) -> Result<CcaWeigh
     // A matrix per head and tap, back to back.
     let part = name("cca_conv_grp.weight");
     let (tensor, ty) = supported(file, &part)?;
-    if tensor.dims != [width, width, channels / width, 2] {
+    if tensor.shape() != Some([width, width, channels / width, 2]) {
         return Err(Error::format(format!(
             "tensor {part} has shape {:?}",
             tensor.dims
@@ -2894,7 +2894,7 @@ pub(crate) fn stacked(
     cols: usize,
 ) -> Result<Matrix> {
     let (tensor, ty) = weights(file, name)?;
-    if tensor.dims != [cols, rows, count] || tensor.n_elements() == 0 {
+    if tensor.shape() != Some([cols, rows, count]) || tensor.n_elements() == 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}, expected [{cols}, {rows}, {count}]",
             tensor.dims
@@ -2973,13 +2973,7 @@ fn factored(name: &str, matrix: Matrix) -> Result<Matrix> {
 /// factors.
 pub(super) fn table(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
     let (tensor, ty) = weights(file, name)?;
-    // A single row may be stored as a vector.
-    let shape_ok = match tensor.dims.len() {
-        1 => rows == 1 && tensor.dims[0] == cols,
-        2 => tensor.cols() == cols && tensor.rows() == rows,
-        _ => false,
-    };
-    if !shape_ok || rows == 0 || cols == 0 {
+    if tensor.shape() != Some([cols, rows]) || rows == 0 || cols == 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}, expected [{cols}, {rows}]",
             tensor.dims

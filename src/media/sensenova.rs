@@ -53,11 +53,7 @@ pub(crate) struct SenseNova {
 impl SenseNova {
     pub fn bind(projector: &Projector) -> Result<SenseNova> {
         let common = Common::read_unsized(projector)?;
-        let width = projector
-            .gguf()
-            .tensor("v.patch_embd.weight")
-            .and_then(|tensor| tensor.dims.last().copied())
-            .ok_or_else(|| Error::format("missing tensor: v.patch_embd.weight"))?;
+        let [_, _, _, width] = projector.shape("v.patch_embd.weight")?;
         if width % 4 != 0 {
             return Err(Error::format("the patches' rows do not split in pairs"));
         }

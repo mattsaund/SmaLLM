@@ -5,6 +5,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Files made with the newest llama.cpp load.** Since December 15, 2026, its
+  programs write four dimensions for every tensor, with ones at the end. SmaLLM
+  0.8.3 and before refuse such files: "has shape [1024, 151936, 1, 1], expected
+  [1024, 151936]".
 - **Photos and sounds are read 1.1 to 3.3 times as fast** on the CPU, and faster
   than llama.cpp reads them on all 16 encoders measured, 1.46 times on average.
   Qwen3-ASR takes 138 ms for 11 seconds of speech on 8 cores of an i7-14700K,

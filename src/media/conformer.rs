@@ -276,7 +276,7 @@ impl Conformer {
             };
             let taps = file
                 .tensor(&name("conv_dw.weight"))
-                .and_then(|tensor| tensor.dims.first().copied())
+                .map(|tensor| tensor.cols())
                 .ok_or_else(|| Error::format(format!("block {index} has no convolution")))?;
             let batch_norm = match flavor {
                 Flavor::Lfm2 => BatchNorm::Folded {

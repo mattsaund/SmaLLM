@@ -327,7 +327,9 @@ enum Stored {
 pub struct TensorInfo {
     /// The tensor's name, for example `blk.0.attn_q.weight`.
     pub name: String,
-    /// Dimensions, innermost first. A matrix is `[columns, rows]`.
+    /// Dimensions, innermost first, without those of one at the end. A matrix
+    /// is `[columns, rows]`, and one of a single row `[columns]`. Compare them
+    /// with [`shape`](Self::shape), which knows that.
     pub dims: Vec<usize>,
     /// The raw GGUF type id.
     pub type_id: u32,
@@ -347,7 +349,7 @@ impl TensorInfo {
 
     /// Length of one row: the innermost dimension.
     pub fn cols(&self) -> usize {
-        self.dims.first().copied().unwrap_or(1)
+        self.dim(0)
     }
 
     /// Number of rows: the product of every dimension but the innermost.
@@ -355,20 +357,18 @@ impl TensorInfo {
         self.dims.iter().skip(1).product()
     }
 
-    /// The dimensions as `N` of them, innermost first, with a 1 for each that
-    /// is missing: llama.cpp's writer, and so its `llama-quantize`, leaves
-    /// out the last ones of a tensor where they are 1. `None` for a tensor of
-    /// more dimensions.
+    /// Dimension `index`, innermost first. Those past the last are one.
+    pub fn dim(&self, index: usize) -> usize {
+        self.dims.get(index).copied().unwrap_or(1)
+    }
+
+    /// The dimensions as `N` of them, innermost first, with ones for those that
+    /// [`dims`](Self::dims) leaves out. `None` for a tensor of more dimensions.
     pub fn shape<const N: usize>(&self) -> Option<[usize; N]> {
-        let mut shape = [1; N];
-        for (index, &dim) in self.dims.iter().enumerate() {
-            match shape.get_mut(index) {
-                Some(place) => *place = dim,
-                None if dim == 1 => {}
-                None => return None,
-            }
+        match self.dims.len() <= N {
+            true => Some(std::array::from_fn(|index| self.dim(index))),
+            false => None,
         }
-        Some(shape)
     }
 
     /// The name of the element type, known or not.
@@ -587,6 +587,13 @@ impl Gguf {
                 let dim = usize::try_from(reader.u64()?)
                     .map_err(|_| Error::format(format!("tensor {name} is too large")))?;
                 dims.push(dim);
+            }
+            // Writers differ in the dimensions of one at the end, which say
+            // nothing. Converters write those that an array has. llama.cpp's
+            // programs left them out, and write four dimensions for every
+            // tensor since December 2026. Here none is kept.
+            while dims.len() > 1 && dims.last() == Some(&1) {
+                dims.pop();
             }
             let type_id = reader.u32()?;
             relative_offsets.push(reader.u64()?);
@@ -1191,6 +1198,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The same tensor with as many dimensions as it needs, with one more, as
+    /// converters may write it, and with all four, as llama.cpp's programs do.
+    #[test]
+    fn dimensions_of_one_at_the_end_are_left_out() {
+        let read = |dims: &[u64]| {
+            let mut builder = Builder::new();
+            builder.tensor_f32("a", dims, &[0.5; 6]);
+            let file = Gguf::from_bytes(builder.build()).unwrap();
+            file.tensor("a").unwrap().clone()
+        };
+        for dims in [&[6][..], &[6, 1], &[6, 1, 1, 1]] {
+            let tensor = read(dims);
+            assert_eq!(tensor.dims, [6], "{dims:?}");
+            assert_eq!(tensor.shape(), Some([6]));
+            assert_eq!(tensor.shape(), Some([6, 1, 1]));
+            assert_eq!((tensor.cols(), tensor.rows(), tensor.size), (6, 1, 24));
+        }
+        // Ones before others count.
+        let kernel = read(&[1, 1, 6, 1]);
+        assert_eq!(kernel.dims, [1, 1, 6]);
+        assert_eq!(kernel.shape::<2>(), None);
+        assert_eq!(kernel.shape(), Some([1, 1, 6, 1]));
+        assert_eq!((kernel.dim(2), kernel.dim(3), kernel.rows()), (6, 1, 6));
+        assert_eq!(read(&[2, 3, 1, 1]).shape(), Some([2, 3]));
     }
 
     #[test]

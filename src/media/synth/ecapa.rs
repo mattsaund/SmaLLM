@@ -329,13 +329,8 @@ impl Conv {
     /// and its bias, its taps `dilation` apart.
     fn bind(projector: &Projector, name: &str, dilation: usize) -> Result<Conv> {
         let weight = format!("{name}.weight");
-        let tensor = projector
-            .gguf()
-            .tensor(&weight)
-            .ok_or_else(|| Error::format(format!("missing tensor: {weight}")))?;
-        let dim = |i: usize| tensor.dims.get(i).copied().unwrap_or(1);
-        let (taps, inputs, outputs) = (dim(0), dim(1), dim(2));
-        if tensor.dims.len() > 3 || taps == 0 || inputs == 0 || outputs == 0 || taps % 2 == 0 {
+        let [taps, inputs, outputs] = projector.shape(&weight)?;
+        if inputs == 0 || outputs == 0 || taps % 2 == 0 {
             return Err(Error::format(format!(
                 "{weight} is not a kernel of an odd length"
             )));

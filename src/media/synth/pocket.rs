@@ -127,15 +127,7 @@ impl PocketTts {
             .get_usize("clip.gen.audio.attention.head_count")
             .filter(|&heads| heads > 0)
             .ok_or_else(|| Error::format("the synthesizer's heads are missing"))?;
-        let dims = |name: &str| -> Result<Vec<usize>> {
-            file.tensor(name)
-                .map(|tensor| tensor.dims.clone())
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
-        };
-        let (latent, hidden) = match dims("a.gen.input_linear.weight")?[..] {
-            [latent, hidden] => (latent, hidden),
-            _ => return Err(Error::format("a.gen.input_linear.weight is not a map")),
-        };
+        let [latent, hidden] = projector.shape("a.gen.input_linear.weight")?;
         let decoder = mimi::Decoder::bind(projector, heads, Gelu::Tanh)?;
         Ok(PocketTts {
             flow: Flow::bind(projector, latent, hidden)?,

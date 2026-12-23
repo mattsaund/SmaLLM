@@ -110,20 +110,18 @@ impl Cfm {
         let file = projector.gguf();
         let name = |part: &str| format!("{PREFIX}.{part}");
         let first = name("down_blocks.0.0.block1.block.0.weight");
-        let width = match file.tensor(&first).map(|t| t.dims.clone()).as_deref() {
-            Some([3, inputs, width]) if *inputs == 4 * MELS => *width,
-            Some(dims) => {
+        let width = match projector.shape(&first)? {
+            [3, inputs, width] if inputs == 4 * MELS => width,
+            dims => {
                 return Err(Error::format(format!(
                     "{first} has shape {dims:?}, not a convolution of {} channels",
                     4 * MELS
                 )));
             }
-            None => return Err(Error::format(format!("missing tensor: {first}"))),
         };
         let time_width = file
             .tensor(&name("time_mlp.linear_1.weight"))
-            .and_then(|t| t.dims.get(1).copied())
-            .unwrap_or(0);
+            .map_or(0, |tensor| tensor.rows());
         let causal = |prefix: &str, inputs: usize| -> Result<Causal> {
             Ok(Causal {
                 conv: Conv::bind(
@@ -153,8 +151,7 @@ impl Cfm {
             let part = |what: &str| name(&format!("{prefix}.{what}"));
             let up = file
                 .tensor(&part("ff.net.0.proj.weight"))
-                .and_then(|t| t.dims.get(1).copied())
-                .unwrap_or(0);
+                .map_or(0, |tensor| tensor.rows());
             Ok(Transformer {
                 norm1: projector.norm(&part("norm1"), width)?,
                 q: projector.linear(&part("attn1.to_q"), inner, width)?,

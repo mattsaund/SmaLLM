@@ -87,16 +87,15 @@ impl Zonos3 {
     /// `zonos3_gen`. The width of the states comes from the heads.
     pub fn bind(projector: &Projector) -> Result<Zonos3> {
         let file = projector.gguf();
-        let shape = |name: &str| file.tensor(name).map(|tensor| tensor.dims.clone());
-        let width = match shape("a.gen.code.head.weight").as_deref() {
-            Some(&[width, rows]) if rows == CODEBOOKS * VOCAB && width > 0 => width,
+        let width = match projector.shape("a.gen.code.head.weight")? {
+            [width, rows] if rows == CODEBOOKS * VOCAB && width > 0 => width,
             _ => {
                 return Err(Error::format(format!(
                     "ZONOS3's synthesizer has no heads of {CODEBOOKS} codebooks of {VOCAB} codes"
                 )));
             }
         };
-        if shape("a.gen.code.out_embd.weight").as_deref() != Some(&[width, CODEBOOKS * VOCAB]) {
+        if projector.shape("a.gen.code.out_embd.weight")? != [width, CODEBOOKS * VOCAB] {
             return Err(Error::format(
                 "ZONOS3's synthesizer has no rows of codes as wide as its heads",
             ));
@@ -106,7 +105,7 @@ impl Zonos3 {
             let Some(name) = tensor.name.strip_prefix("voice.") else {
                 continue;
             };
-            if tensor.dims.first() != Some(&width) || tensor.dims.len() > 2 {
+            if tensor.cols() != width || tensor.dims.len() > 2 {
                 return Err(Error::format(format!("{} is no voice", tensor.name)));
             }
             voices.push(name.to_string());

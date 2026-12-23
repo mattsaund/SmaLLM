@@ -127,11 +127,7 @@ impl Decoder {
         let name = |part: &str| format!("{DECODER}.{part}");
         let latent = channels_of(projector, &name("conv_in_dw.weight"))?;
         let input_around = Conv::depthwise(projector, &name("conv_in_dw"), latent, 1)?;
-        let width = projector
-            .gguf()
-            .tensor(&name("conv_in.weight"))
-            .and_then(|tensor| tensor.dims.get(2).copied())
-            .ok_or_else(|| Error::format(format!("missing tensor: {}", name("conv_in.weight"))))?;
+        let [_, _, width] = projector.shape(&name("conv_in.weight"))?;
         let input = Conv::dense(projector, &name("conv_in"), latent, width, 1, 1)?;
         let (mut blocks, mut channels, mut samples_per_latent) = (Vec::new(), width, 1);
         while let Some(tensor) = projector
@@ -139,7 +135,7 @@ impl Decoder {
             .tensor(&name(&format!("blk.{}.up.weight", blocks.len())))
         {
             let block = |part: &str| name(&format!("blk.{}.{part}", blocks.len()));
-            let outputs = tensor.dims.get(1).copied().unwrap_or(0);
+            let outputs = tensor.dim(1);
             let up = UpConv::bind(projector, &block("up"), channels, outputs)?;
             let units = DILATIONS
                 .iter()
@@ -256,11 +252,7 @@ impl Encoder {
     /// as many as the file has.
     pub fn bind(projector: &Projector) -> Result<Encoder> {
         let name = |part: &str| format!("{ENCODER}.{part}");
-        let width = projector
-            .gguf()
-            .tensor(&name("conv_in.weight"))
-            .and_then(|tensor| tensor.dims.get(2).copied())
-            .ok_or_else(|| Error::format(format!("missing tensor: {}", name("conv_in.weight"))))?;
+        let [_, _, width] = projector.shape(&name("conv_in.weight"))?;
         let input = Conv::dense(projector, &name("conv_in"), 1, width, 1, 1)?;
         let (mut blocks, mut channels, mut samples_per_latent) = (Vec::new(), width, 1);
         while let Some(tensor) = projector
@@ -268,10 +260,7 @@ impl Encoder {
             .tensor(&name(&format!("blk.{}.down.weight", blocks.len())))
         {
             let block = |part: &str| name(&format!("blk.{}.{part}", blocks.len()));
-            let (taps, outputs) = (
-                tensor.dims.first().copied().unwrap_or(0),
-                tensor.dims.get(2).copied().unwrap_or(0),
-            );
+            let (taps, outputs) = (tensor.dim(0), tensor.dim(2));
             let stride = taps / 2;
             let units = DILATIONS
                 .iter()
@@ -303,11 +292,7 @@ impl Encoder {
         if blocks.is_empty() {
             return Err(Error::format("the AudioVAE's encoder has no blocks"));
         }
-        let latent = projector
-            .gguf()
-            .tensor(&name("fc_mu.weight"))
-            .and_then(|tensor| tensor.dims.get(2).copied())
-            .unwrap_or(0);
+        let [_, _, latent] = projector.shape(&name("fc_mu.weight"))?;
         let output = Conv::dense(projector, &name("fc_mu"), channels, latent, 1, 1)?;
         Ok(Encoder {
             input,
@@ -367,9 +352,6 @@ impl Encoder {
 
 /// The channels of the depthwise convolution `name`, its last dimension.
 fn channels_of(projector: &Projector, name: &str) -> Result<usize> {
-    projector
-        .gguf()
-        .tensor(name)
-        .and_then(|tensor| tensor.dims.last().copied())
-        .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
+    let [_, _, channels] = projector.shape(name)?;
+    Ok(channels)
 }

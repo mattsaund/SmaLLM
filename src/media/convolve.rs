@@ -66,18 +66,18 @@ impl Conv {
     /// the bias `{name}.bias` where there is one.
     pub fn bind(projector: &Projector, name: &str, size: usize) -> Result<Conv> {
         let weight = format!("{name}.weight");
-        let outputs = projector
-            .gguf()
-            .tensor(&weight)
-            .and_then(|tensor| tensor.dims.last().copied())
-            .ok_or_else(|| Error::format(format!("the encoder has no {weight}")))?;
-        let mut kernels = vit::matrix_of(projector, &weight, outputs)?;
-        let inputs = kernels.matrix.cols / (size * size);
-        if inputs == 0 || inputs * size * size != kernels.matrix.cols {
+        // The kernel of a single place may be a matrix.
+        let (inputs, outputs) = match projector.shape(&weight)? {
+            [across, down, inputs, outputs] if (across, down) == (size, size) => (inputs, outputs),
+            [inputs, outputs, 1, 1] if size == 1 => (inputs, outputs),
+            _ => (0, 0),
+        };
+        if inputs == 0 {
             return Err(Error::format(format!(
                 "{weight} is not a {size} by {size} kernel"
             )));
         }
+        let mut kernels = vit::matrix_of(projector, &weight, outputs)?;
         let bias = format!("{name}.bias");
         if projector.gguf().tensor(&bias).is_some() {
             kernels.bias = Some(projector.vector(&bias, outputs)?);

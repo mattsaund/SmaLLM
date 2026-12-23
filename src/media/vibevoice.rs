@@ -55,14 +55,7 @@ impl CausalConv {
     /// The convolution `{name}.weight` and its bias.
     fn bind(projector: &Projector, name: &str, stride: usize) -> Result<CausalConv> {
         let weight = format!("{name}.weight");
-        let tensor = projector
-            .gguf()
-            .tensor(&weight)
-            .ok_or_else(|| Error::format(format!("missing tensor: {weight}")))?;
-        let (kernel, inputs, outputs) = match tensor.dims[..] {
-            [kernel, inputs, outputs] => (kernel, inputs, outputs),
-            _ => return Err(Error::format(format!("{weight} is not a convolution"))),
-        };
+        let [kernel, inputs, outputs] = projector.shape(&weight)?;
         if kernel < stride || stride == 0 {
             return Err(Error::format(format!(
                 "{weight} is shorter than its stride"

@@ -186,7 +186,7 @@ impl Lfm3Audio {
             let name = |part: &str| format!("a.blk.{index}.{part}");
             let mixer = match file.tensor(&name("conv_dw.weight")) {
                 Some(tensor) => {
-                    let taps = tensor.dims.first().copied().unwrap_or(0);
+                    let taps = tensor.cols();
                     Mixer::Conv {
                         into: projector.linear(&name("conv_pw1"), 3 * width, width)?,
                         kernel: Depthwise::bind(projector, &name("conv_dw"), width, (taps, 1))?,

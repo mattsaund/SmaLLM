@@ -410,7 +410,7 @@ impl Adapters {
             let Some(layer) = layer.and_then(|number| number.parse::<usize>().ok()) else {
                 continue;
             };
-            let fits = tensor.ty == Some(TensorType::F32) && tensor.dims == [width];
+            let fits = tensor.ty == Some(TensorType::F32) && tensor.shape() == Some([width]);
             if !fits || layer >= layers {
                 return Err(Error::invalid(format!(
                     "{} does not fit a model of {layers} blocks and {width} channels",

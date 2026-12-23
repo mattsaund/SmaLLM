@@ -104,7 +104,6 @@ impl MobileNet {
         let common = Common::read(projector)?;
         let file = projector.gguf();
         let has = |name: &str| file.tensor(name).is_some();
-        let dims = |name: &str| file.tensor(name).map(|tensor| tensor.dims.clone());
         let vector = |name: &str| -> Result<Option<Vec<f32>>> {
             match file.tensor(name) {
                 Some(tensor) => Ok(Some(projector.vector(name, tensor.n_elements())?)),
@@ -113,11 +112,7 @@ impl MobileNet {
         };
         // A convolution's kernel `[size, size, inputs, outputs]` as a matrix.
         let conv = |name: &str| -> Result<Conv> {
-            let shape =
-                dims(name).ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-            let [size, _, inputs, outputs] = shape[..] else {
-                return Err(Error::format(format!("{name} is not a convolution")));
-            };
+            let [size, _, inputs, outputs] = projector.shape(name)?;
             Ok(Conv {
                 kernels: vit::matrix_of(projector, name, outputs)?,
                 size,
@@ -126,11 +121,9 @@ impl MobileNet {
         };
         let pointwise = |name: &str| -> Result<Linear> { Ok(conv(name)?.kernels) };
         let depthwise = |name: &str| -> Result<Depthwise> {
-            let shape =
-                dims(name).ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-            let (size, channels) = (shape[0], shape.iter().skip(2).product());
+            let [size, _, one, channels] = projector.shape(name)?;
             let name = name.trim_end_matches(".weight");
-            Depthwise::bind(projector, name, channels, (size, size))
+            Depthwise::bind(projector, name, one * channels, (size, size))
         };
         let normed =
             |conv_name: &str, norm_name: &str| -> Result<Option<(Linear, Option<Vec<f32>>)>> {

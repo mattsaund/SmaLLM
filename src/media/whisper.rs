@@ -766,7 +766,7 @@ pub(crate) fn convolution(
     let full = format!("{name}.weight");
     let bind = |tensor: &TensorInfo| {
         let (ty, cols) = (tensor.ty?, 3 * from);
-        if tensor.dims != [3, from, to] {
+        if tensor.shape() != Some([3, from, to]) {
             return None;
         }
         Some(Matrix {

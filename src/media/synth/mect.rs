@@ -601,17 +601,11 @@ impl Block {
         // The residual blocks widen the channels, the outputs of their 1x1
         // convolutions, which the last dimension counts. A reduction may
         // narrow them to the bands' share of the frame's values after.
-        let outputs = |part: &str| {
-            let tensor = file.tensor(&name(part));
-            tensor.and_then(|tensor| tensor.dims.last().copied())
-        };
-        let wide = outputs("cnn.0.pw1.weight").unwrap_or(0);
-        if wide == 0 {
-            return Err(Error::format(format!(
-                "missing tensor: {}",
-                name("cnn.0.pw1.weight")
-            )));
-        }
+        let first = file.tensor(&name("cnn.0.pw1.weight"));
+        let wide = first.and_then(|tensor| tensor.dims.last().copied());
+        let wide = wide.filter(|&wide| wide > 0).ok_or_else(|| {
+            Error::format(format!("missing tensor: {}", name("cnn.0.pw1.weight")))
+        })?;
         let mut cnn = Vec::with_capacity(depth);
         for index in 0..depth {
             let inputs = if index == 0 { channels } else { wide };

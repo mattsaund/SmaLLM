@@ -146,8 +146,8 @@ impl Chatterbox {
                 .ok_or_else(|| Error::format(format!("missing tensor: {full}")))
         };
         let table = tensor(&name("flow.input_embedding.weight"))?;
-        let codes = match table.dims[..] {
-            [WIDTH, codes] if codes > 0 => codes,
+        let codes = match table.shape() {
+            Some([WIDTH, codes]) if codes > 0 => codes,
             _ => {
                 return Err(Error::format(format!(
                     "Chatterbox's table of tokens has shape {:?}, not rows of {WIDTH}",
@@ -160,8 +160,7 @@ impl Chatterbox {
             let part = |what: &str| name(&format!("{prefix}.{what}"));
             let up = file
                 .tensor(&part("feed_forward.w_1.weight"))
-                .and_then(|t| t.dims.get(1).copied())
-                .unwrap_or(0);
+                .map_or(0, |tensor| tensor.rows());
             Ok(Conformer {
                 norm_mha: projector.norm(&part("norm_mha"), WIDTH)?,
                 q: projector.linear(&part("self_attn.linear_q"), WIDTH, WIDTH)?,
@@ -188,7 +187,7 @@ impl Chatterbox {
                 .collect()
         };
         let talker = tensor(&name("code.out_embd.weight"))?;
-        let talker_width = talker.dims.first().copied().unwrap_or(0);
+        let talker_width = talker.cols();
         let synth = Chatterbox {
             embedding,
             codes,
@@ -539,7 +538,7 @@ fn voices(projector: &Projector, talker_width: usize) -> Result<Vec<StoredVoice>
             continue;
         }
         let rows = floats(tensor)?;
-        if talker_width == 0 || tensor.dims.first() != Some(&talker_width) {
+        if talker_width == 0 || tensor.cols() != talker_width {
             return Err(Error::format(format!(
                 "voice {name} is not rows of {talker_width}"
             )));

@@ -265,6 +265,19 @@ impl Projector {
         })
     }
 
+    /// The dimensions of the tensor `name` as `N` of them, innermost first. An
+    /// error if it is missing or has more.
+    pub fn shape<const N: usize>(&self, name: &str) -> Result<[usize; N]> {
+        let tensor = self.file.tensor(name);
+        let tensor = tensor.ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
+        tensor.shape().ok_or_else(|| {
+            Error::format(format!(
+                "tensor {name} has shape {:?}, which is not of {N} dimensions",
+                tensor.dims
+            ))
+        })
+    }
+
     /// The tensor `name` of the file as `len` floats.
     pub fn vector(&self, name: &str, len: usize) -> Result<Vec<f32>> {
         model::vector(&self.file, name, len)

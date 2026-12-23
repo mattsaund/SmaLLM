@@ -218,8 +218,8 @@ impl ConvTranspose {
             .gguf()
             .tensor(&full)
             .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-        let taps = match tensor.dims[..] {
-            [taps, o, i] if o == outputs && i == inputs && taps > 0 => taps,
+        let taps = match tensor.shape() {
+            Some([taps, o, i]) if o == outputs && i == inputs && taps > 0 => taps,
             _ => {
                 return Err(Error::format(format!(
                     "tensor {full} has shape {:?}, not a transposed convolution of {inputs} \

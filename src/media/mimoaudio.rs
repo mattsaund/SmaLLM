@@ -148,14 +148,7 @@ impl MimoAudio {
         let window = file
             .get_usize("clip.audio.window_size")
             .ok_or_else(|| missing("clip.audio.window_size"))?;
-        let dims = |name: &str| -> Result<Vec<usize>> {
-            file.tensor(name)
-                .map(|tensor| tensor.dims.clone())
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
-        };
-        let [dim, max_bins, quantizers] = dims("a.rvq.codebook.weight")?[..] else {
-            return Err(Error::format("the codebooks are not a stack of tables"));
-        };
+        let [dim, max_bins, quantizers] = projector.shape("a.rvq.codebook.weight")?;
         let sizes = file
             .get_array("clip.audio.rvq.codebook_size")
             .ok_or_else(|| missing("clip.audio.rvq.codebook_size"))?;
@@ -166,9 +159,7 @@ impl MimoAudio {
         if dim != d || bins.len() != quantizers || bins.iter().any(|&b| b == 0 || b > max_bins) {
             return Err(Error::format("the codebooks do not match their sizes"));
         }
-        let [_, vocab, tables_count] = dims("mm.a.code_embd.weight")?[..] else {
-            return Err(Error::format("the tables of codes are not a stack"));
-        };
+        let [_, vocab, tables_count] = projector.shape("mm.a.code_embd.weight")?;
         if tables_count != quantizers || bins.iter().any(|&b| b > vocab) {
             return Err(Error::format(
                 "the tables of codes do not match the codebooks",

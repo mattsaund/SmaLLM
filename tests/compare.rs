@@ -147,12 +147,11 @@ fn logits_match_the_reference() {
             found.top10
         );
     };
-    for batch in [32, 1] {
+    let against = [32, 1].map(|batch| {
         let found = agreement(&logits(&model, &ids, batch, false), &reference);
         show(&format!("batch {batch} against the reference"), &found);
-        assert!(found.cosine > 0.99, "the logits point elsewhere");
-        assert!(found.top10 >= 7, "the best tokens differ");
-    }
+        found
+    });
     // Both engines round activations before multiplying, each in its own
     // way. Float math without that rounding shows how much of the
     // difference is rounding: the reference should sit about as far from
@@ -171,6 +170,11 @@ fn logits_match_the_reference() {
     // Float math in batches only adds in another order.
     let batched = agreement(&logits(&model, &ids, 32, true), &exact);
     show("float math in batches against one by one", &batched);
+    // Only now, so that what differs is seen in full.
+    for found in against {
+        assert!(found.cosine > 0.99, "the logits point elsewhere");
+        assert!(found.top10 >= 7, "the best tokens differ");
+    }
     assert!(batched.cosine > 0.99999, "batching changes the result");
 }
 

@@ -139,7 +139,7 @@ impl Conv {
             .gguf()
             .tensor(&full)
             .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-        let taps = tensor.dims.first().copied().unwrap_or(0);
+        let taps = tensor.cols();
         let bind = |tensor: &TensorInfo| {
             let (ty, cols) = (tensor.ty?, taps.checked_mul(inputs)?);
             if tensor.shape() != Some([taps, inputs, outputs]) || !gemm::reads(ty) {
@@ -192,8 +192,8 @@ impl Conv {
             .gguf()
             .tensor(&full)
             .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-        let taps = tensor.dims.first().copied().unwrap_or(0);
-        if tensor.dims != [taps, 1, channels] {
+        let taps = tensor.cols();
+        if tensor.shape() != Some([taps, 1, channels]) {
             return Err(Error::format(format!(
                 "{full} is no depthwise convolution of {channels} channels"
             )));
@@ -422,9 +422,9 @@ impl UpConv {
             .gguf()
             .tensor(&full)
             .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-        let taps = tensor.dims.first().copied().unwrap_or(0);
+        let taps = tensor.cols();
         let stride = taps / 2;
-        if tensor.dims != [taps, outputs, inputs] || stride == 0 || taps % 2 != 0 {
+        if tensor.shape() != Some([taps, outputs, inputs]) || stride == 0 || taps % 2 != 0 {
             return Err(Error::format(format!(
                 "{full} is no transposed convolution of {inputs} channels to {outputs} with twice \
                  as many taps as its stride"

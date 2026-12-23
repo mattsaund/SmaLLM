@@ -74,12 +74,9 @@ impl S3Tokenizer {
         let file = projector.gguf();
         let name = |part: &str| format!("{PREFIX}.{part}");
         let first = name("encoder.conv1.weight");
-        let width = match file.tensor(&first).map(|t| t.dims.clone()).as_deref() {
-            Some([3, BANDS, width]) => *width,
-            Some(dims) => {
-                return Err(Error::format(format!("{first} has shape {dims:?}")));
-            }
-            None => return Err(Error::format(format!("missing tensor: {first}"))),
+        let width = match projector.shape(&first)? {
+            [3, BANDS, width] => width,
+            dims => return Err(Error::format(format!("{first} has shape {dims:?}"))),
         };
         if width != HEADS * HEAD_DIM {
             return Err(Error::format(format!(
@@ -93,14 +90,13 @@ impl S3Tokenizer {
             let fsmn = file
                 .tensor(&fsmn_name)
                 .ok_or_else(|| Error::format(format!("missing tensor: {fsmn_name}")))?;
-            let taps = fsmn.dims.first().copied().unwrap_or(0);
+            let taps = fsmn.cols();
             if taps % 2 == 0 || fsmn.n_elements() != taps * width {
                 return Err(Error::format(format!("{fsmn_name} is no depthwise kernel")));
             }
             let up = file
                 .tensor(&part("mlp.0.weight"))
-                .and_then(|t| t.dims.get(1).copied())
-                .unwrap_or(0);
+                .map_or(0, |tensor| tensor.rows());
             Ok(Block {
                 attn_ln: projector.norm(&part("attn_ln"), width)?,
                 query: projector.linear(&part("attn.query"), width, width)?,

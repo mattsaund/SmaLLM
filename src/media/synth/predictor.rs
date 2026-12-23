@@ -366,29 +366,14 @@ impl Layer {
 /// The map `{name}.weight`, of the shape the file gives it, with its bias
 /// where it has one.
 pub(crate) fn map(projector: &Projector, name: &str) -> Result<Linear> {
-    let weight = format!("{name}.weight");
-    let tensor = projector
-        .gguf()
-        .tensor(&weight)
-        .ok_or_else(|| Error::format(format!("missing tensor: {weight}")))?;
-    let [cols, rows] = tensor.dims[..] else {
-        return Err(Error::format(format!("{weight} is not a matrix")));
-    };
+    let [cols, rows] = projector.shape(&format!("{name}.weight"))?;
     projector.linear(name, rows, cols)
 }
 
 /// The tables or heads of a stack, `[width, entries, count]` in the file,
 /// as one matrix of `count * entries` rows. Their width and entries too.
 pub(crate) fn stacked(projector: &Projector, name: &str) -> Result<(Linear, usize, usize)> {
-    let tensor = projector
-        .gguf()
-        .tensor(name)
-        .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-    let (width, entries, count) = match tensor.dims[..] {
-        [width, entries] => (width, entries, 1),
-        [width, entries, count] => (width, entries, count),
-        _ => return Err(Error::format(format!("{name} is not a stack of tables"))),
-    };
+    let [width, entries, count] = projector.shape(name)?;
     if width == 0 || entries == 0 || count == 0 {
         return Err(Error::format(format!("{name} is empty")));
     }
