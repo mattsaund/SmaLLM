@@ -3708,6 +3708,33 @@ fn a_saved_context_goes_on_where_it_was() {
     }
 }
 
+/// Guesses are not in a recurrent state yet when a context is saved. The
+/// session that loads it reads those that stayed again.
+#[test]
+fn a_saved_context_has_the_guesses_that_stayed() {
+    for arch in ["qwen3next", "mamba", "mamba2", "rwkv7", "falcon-h1", "lfm2"] {
+        let model = load(&TinyModel::new(arch, TensorType::Q8_0));
+        let mut alone = session(&model, 1, 16, None);
+        let mut first = session(&model, 1, 16, None);
+        alone.eval(&PROMPT).unwrap();
+        first.eval(&PROMPT).unwrap();
+        first.eval_rows(&[3, 1, 4, 1, 5, 9]).unwrap();
+        first.truncate(PROMPT.len() + 4);
+        let file = saved(&first);
+        let mut second = session(&model, 1, 16, None);
+        second.restore(&mut &file[..]).unwrap();
+        assert_eq!(second.tokens(), first.tokens(), "{arch}");
+        for token in [3, 1, 4, 1, 8, 2] {
+            alone.eval(&[token]).unwrap();
+        }
+        for session in [&mut first, &mut second] {
+            session.eval(&[8]).unwrap();
+            session.eval(&[2]).unwrap();
+            assert!(session.logits() == alone.logits(), "{arch}");
+        }
+    }
+}
+
 #[test]
 fn a_saved_window_keeps_what_it_kept() {
     // A prompt long enough for layers with a window to free parts of it.
@@ -4063,13 +4090,11 @@ fn sessions_that_share_compute_what_they_would_alone() {
 #[test]
 fn guesses_get_the_scores_of_single_tokens() {
     let types = [TensorType::Q4K, TensorType::Q8_0, TensorType::F16];
-    let specs: Vec<(u64, TinyModel)> = (5..)
-        .zip(
-            ARCHS
-                .iter()
-                .flat_map(|arch| types.map(|ty| TinyModel::new(arch, ty))),
-        )
-        .collect();
+    let specs = types.into_iter().flat_map(|ty| {
+        let specs = ARCHS.iter().map(move |arch| TinyModel::new(arch, ty));
+        specs.chain(mamba_models(ty))
+    });
+    let specs: Vec<(u64, TinyModel)> = (5..).zip(specs).collect();
     on_every_core(&specs, |(seed, spec)| {
         let model = load(spec);
         let what = format!("{} {:?}", spec.arch, spec.ty);
@@ -4079,8 +4104,9 @@ fn guesses_get_the_scores_of_single_tokens() {
             session.eval(&PROMPT).unwrap();
         }
         let most = together.max_rows();
-        // A state that cannot go back takes no guesses.
-        assert!(most == 16 || most == 1, "{what}: {most}");
+        // Blocks that make one row of a few cannot go back.
+        let pools = model.config().layers.iter().any(|l| l.pool_floats > 0);
+        assert_eq!(most, if pools { 1 } else { 16 }, "{what}");
         let mut rng = Rng(*seed);
         for (count, kept) in [(16, 16), (16, 1), (8, 5), (16, 9), (6, 6), (16, 2)] {
             let (count, kept) = (most.min(count), most.min(kept));

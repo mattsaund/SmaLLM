@@ -56,6 +56,7 @@ use super::config::Config;
 use super::forward::{LayerRun, Pass};
 use super::matmul::Target;
 use super::profile::Phase;
+use super::recurrent::{Block, Rows, move_on, take};
 use super::weights::{
     FeedForward, Layer, Linear, MixerWeights, TimeMix, TimeMix6, TimeMix7, TimeMixVersion, Weights,
 };
@@ -162,14 +163,14 @@ impl Pass<'_, '_> {
         let rows = count * d;
         let norm = layer.attn_norm.as_ref().expect("RWKV blocks have norms");
         let pool = self.engine.pool;
-        let state = self.only().0.recurrent.block(run.index);
+        let block = self.only().0.recurrent.block(run.index);
         norm_and_shift(
             pool,
             &x[..rows],
             (&norm.gain, &norm.bias),
             eps,
             &mut s.normed[..rows],
-            &mut state[..d],
+            last_row(block, false, (count, d)),
             &mut s.shift[..rows],
         );
         self.lap(Phase::Norm);
@@ -203,11 +204,13 @@ impl Pass<'_, '_> {
         h: &mut [f32],
         s: &mut RwkvScratch,
     ) {
-        let (d, rows) = (self.config.n_embd, self.count * self.config.n_embd);
+        let (d, count) = (self.config.n_embd, self.count);
+        let rows = count * d;
         let pool = self.engine.pool;
-        let state = self.only().0.recurrent.block(run.index);
+        let block = self.only().0.recurrent.block(run.index);
         s.normed[..rows].copy_from_slice(&h[..rows]);
-        token_shift(pool, &h[..rows], &mut state[..d], &mut s.shift[..rows]);
+        let last = last_row(block, false, (count, d));
+        token_shift(pool, &h[..rows], last, &mut s.shift[..rows]);
         self.time_mix_version(run, w, h, s);
         h.copy_within(run.active.start * d..run.active.end * d, 0);
     }
@@ -228,11 +231,16 @@ impl Pass<'_, '_> {
         }
     }
 
-    /// The matrices of a block's heads.
-    fn matrices(&mut self, block: usize) -> &mut [f32] {
+    /// What a block works on, with no more of its state than the matrices of
+    /// the heads.
+    fn matrices(&mut self, block: usize) -> Block<'_> {
         let shifts = self.config.rwkv.map_or(0, |rwkv| rwkv.shifts());
         let start = shifts * self.config.n_embd;
-        &mut self.only().0.recurrent.block(block)[start..]
+        let block = self.only().0.recurrent.block(block);
+        Block {
+            state: &mut block.state[start..],
+            ..block
+        }
     }
 
     /// RWKV-7's time mixing of every row. Reads the normalized rows and
@@ -370,7 +378,12 @@ impl Pass<'_, '_> {
         self.lap(Phase::Rotate);
 
         let pool = self.engine.pool;
-        let state = self.matrices(run.index);
+        let Block {
+            state,
+            kept,
+            certain,
+            guesses,
+        } = self.matrices(run.index);
         let inputs = Wkv7 {
             r,
             w: decay,
@@ -379,7 +392,21 @@ impl Pass<'_, '_> {
             kk,
             b: rate,
         };
-        wkv7(pool, state, head_size, d, &inputs, normed);
+        let of = |index: usize| kept.scan.array(index * d, d, certain);
+        let before = Wkv7 {
+            w: of(0),
+            k: of(1),
+            v: of(2),
+            kk: of(3),
+            b: of(4),
+            ..Wkv7::default()
+        };
+        let scans = (&before, &inputs);
+        wkv7(pool, (state, guesses), head_size, d, scans, normed);
+        if guesses {
+            let Wkv7 { w, k, v, kk, b, .. } = inputs;
+            keep(&mut kept.scan, count, &[w, k, v, kk, b]);
+        }
         self.lap(Phase::Attention);
 
         // Each head's output: normalized, plus a bonus for the current
@@ -542,7 +569,12 @@ impl Pass<'_, '_> {
         self.lap(Phase::Rotate);
 
         let pool = self.engine.pool;
-        let state = self.matrices(run.index);
+        let Block {
+            state,
+            kept,
+            certain,
+            guesses,
+        } = self.matrices(run.index);
         let inputs = Wkv6 {
             r,
             w: decay,
@@ -550,7 +582,19 @@ impl Pass<'_, '_> {
             v,
             u: bonus,
         };
-        wkv6(pool, state, head_size, d, &inputs, normed);
+        let of = |index: usize| kept.scan.array(index * d, d, certain);
+        let before = Wkv6 {
+            w: of(0),
+            k: of(1),
+            v: of(2),
+            ..Wkv6::default()
+        };
+        let scans = (&before, &inputs);
+        wkv6(pool, (state, guesses), head_size, d, scans, normed);
+        if guesses {
+            let Wkv6 { w, k, v, .. } = inputs;
+            keep(&mut kept.scan, count, &[w, k, v]);
+        }
         self.lap(Phase::Attention);
 
         let gate = &*gate;
@@ -592,14 +636,14 @@ impl Pass<'_, '_> {
         let shift = &mut s.shift[..rows];
         let norm = layer.ffn_norm.as_ref().expect("RWKV blocks have norms");
         let pool = self.engine.pool;
-        let state = self.only().0.recurrent.block(run.index);
+        let block = self.only().0.recurrent.block(run.index);
         norm_and_shift(
             pool,
             &x[..rows],
             (&norm.gain, &norm.bias),
             eps,
             normed,
-            &mut state[d..2 * d],
+            last_row(block, true, (count, d)),
             shift,
         );
         self.lap(Phase::Norm);
@@ -717,6 +761,29 @@ fn per_token<const N: usize>(
     }
 }
 
+/// The row that the token shift of a block's first or second half starts
+/// from: the last one before the batch that is certain. If the tokens of the
+/// batch are guesses, there is also a place for their rows.
+fn last_row(block: Block<'_>, second: bool, (count, d): (usize, usize)) -> LastRow<'_> {
+    let (last, kept) = match second {
+        false => (&mut block.state[..d], &mut block.kept.inputs),
+        true => (&mut block.state[d..2 * d], &mut block.kept.second),
+    };
+    move_on(last, kept.array(0, d, block.certain));
+    (last, block.guesses.then(|| kept.room(count, d)))
+}
+
+type LastRow<'s> = (&'s mut [f32], Option<&'s mut [f32]>);
+
+/// Keeps rows of `count` guesses, one array after another.
+fn keep(kept: &mut Rows, count: usize, arrays: &[&[f32]]) {
+    let floats = arrays.iter().map(|array| array.len()).sum::<usize>();
+    let mut room = kept.room(count, floats / count);
+    for array in arrays {
+        take(&mut room, array.len()).copy_from_slice(array);
+    }
+}
+
 /// Layer-normalizes every row of `x` into `normed`, then writes each row's
 /// token shift into `shift`: the previous row minus the current one. The
 /// row before the first is `last`, which holds the previous batch's last
@@ -727,7 +794,7 @@ fn norm_and_shift(
     (weight, bias): (&[f32], &[f32]),
     eps: f32,
     normed: &mut [f32],
-    last: &mut [f32],
+    last: LastRow<'_>,
     shift: &mut [f32],
 ) {
     let d = weight.len();
@@ -741,8 +808,8 @@ fn norm_and_shift(
 
 /// Writes the token shift of every row of `normed` into `shift`: the previous
 /// row minus it. The row before the first is `last`, which then takes the
-/// last one.
-fn token_shift(pool: &ThreadPool, normed: &[f32], last: &mut [f32], shift: &mut [f32]) {
+/// last one. If they are guesses, `later` takes all of them instead.
+fn token_shift(pool: &ThreadPool, normed: &[f32], (last, later): LastRow<'_>, shift: &mut [f32]) {
     let d = last.len();
     let count = normed.len() / d;
     let previous_batch = &*last;
@@ -756,7 +823,10 @@ fn token_shift(pool: &ThreadPool, normed: &[f32], last: &mut [f32], shift: &mut 
             *shift = previous - current;
         }
     });
-    last.copy_from_slice(&normed[(count - 1) * d..]);
+    match later {
+        Some(later) => later.copy_from_slice(normed),
+        None => last.copy_from_slice(&normed[(count - 1) * d..]),
+    }
 }
 
 /// Spreads keys or values that heads share over all of them. The first
@@ -924,6 +994,7 @@ fn each_head(pool: &ThreadPool, heads: usize, work: usize, head: &(dyn Fn(usize)
 }
 
 /// The per-token inputs of RWKV-7's state update, one row of `d` per token.
+#[derive(Default)]
 struct Wkv7<'a> {
     r: &'a [f32],
     /// The decay.
@@ -943,16 +1014,40 @@ struct Wkv7<'a> {
 /// S[i] = S[i] * w + v[i] * k - (S[i] . kk) * b
 /// y[i] = S[i] . r
 /// ```
-fn wkv7(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv7, out: &mut [f32]) {
+///
+/// The state takes in the tokens of `certain` first. If those of `x` are
+/// guesses, they go through a copy of each matrix, and the state stays
+/// without them.
+fn wkv7(
+    pool: &ThreadPool,
+    (state, guesses): (&mut [f32], bool),
+    n: usize,
+    d: usize,
+    (certain, x): (&Wkv7, &Wkv7),
+    out: &mut [f32],
+) {
     let heads = d / n;
-    let count = out.len() / d;
+    let (before, count) = (certain.k.len() / d, out.len() / d);
     let shared = Heads {
         state: state.as_mut_ptr(),
         out: out.as_mut_ptr(),
     };
     let update = |head: usize| {
         // SAFETY: each head takes its own matrix and its own channels.
-        let matrix = unsafe { shared.matrix(head, n * n) };
+        let mut matrix = unsafe { shared.matrix(head, n * n) };
+        for token in 0..before {
+            let at = token * d + head * n;
+            let Wkv7 { w, k, v, kk, b, .. } = certain;
+            let [w, k, v, kk, b] = [w, k, v, kk, b].map(|rows| &rows[at..at + n]);
+            for (row, &value) in matrix.chunks_exact_mut(n).zip(v) {
+                forget_and_add(row, value, (w, k), (kk, b));
+            }
+        }
+        let mut copy = Vec::new();
+        if guesses {
+            copy.extend_from_slice(matrix);
+            matrix = &mut copy;
+        }
         for token in 0..count {
             let at = token * d + head * n;
             let span = at..at + n;
@@ -961,20 +1056,29 @@ fn wkv7(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv7, out:
             // SAFETY: as above.
             let y = unsafe { shared.out(at, n) };
             for ((row, &value), y) in matrix.chunks_exact_mut(n).zip(v).zip(y.iter_mut()) {
-                let removed = dot(row, kk);
-                for (((s, w), k), b) in row.iter_mut().zip(w).zip(k).zip(b) {
-                    *s = *s * w + value * k - removed * b;
-                }
+                forget_and_add(row, value, (w, k), (kk, b));
                 *y = dot(row, r);
             }
         }
     };
-    each_head(pool, heads, count * heads * n * n * 3, &update);
+    each_head(pool, heads, (before + count) * heads * n * n * 3, &update);
 }
+
+/// One token's update of a row of an RWKV-7 head's matrix.
+#[inline(always)]
+fn forget_and_add(row: &mut [f32], value: f32, (w, k): Pair<'_>, (kk, b): Pair<'_>) {
+    let removed = dot(row, kk);
+    for (((s, w), k), b) in row.iter_mut().zip(w).zip(k).zip(b) {
+        *s = *s * w + value * k - removed * b;
+    }
+}
+
+type Pair<'a> = (&'a [f32], &'a [f32]);
 
 /// The per-token inputs of RWKV-6's state update, one row of `d` per token,
 /// and the bonus `u` for the current token, one per channel. The distillation
 /// of Qwen has none.
+#[derive(Default)]
 struct Wkv6<'a> {
     r: &'a [f32],
     w: &'a [f32],
@@ -997,16 +1101,39 @@ struct Wkv6<'a> {
 /// S[i] = S[i] * w[i] + k[i] * v
 /// y    = sum over i of r[i] * S[i] / sqrt(n)
 /// ```
-fn wkv6(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv6, out: &mut [f32]) {
+///
+/// `certain` and `guesses` are as in [`wkv7`].
+fn wkv6(
+    pool: &ThreadPool,
+    (state, guesses): (&mut [f32], bool),
+    n: usize,
+    d: usize,
+    (certain, x): (&Wkv6, &Wkv6),
+    out: &mut [f32],
+) {
     let heads = d / n;
-    let count = out.len() / d;
+    let (before, count) = (certain.k.len() / d, out.len() / d);
     let shared = Heads {
         state: state.as_mut_ptr(),
         out: out.as_mut_ptr(),
     };
     let update = |head: usize| {
         // SAFETY: each head takes its own matrix and its own channels.
-        let matrix = unsafe { shared.matrix(head, n * n) };
+        let mut matrix = unsafe { shared.matrix(head, n * n) };
+        for token in 0..before {
+            let at = token * d + head * n;
+            let decays_and_keys = certain.w[at..at + n].iter().zip(&certain.k[at..at + n]);
+            for (row, (&w, &k)) in matrix.chunks_exact_mut(n).zip(decays_and_keys) {
+                for (s, v) in row.iter_mut().zip(&certain.v[at..at + n]) {
+                    *s = *s * w + k * v;
+                }
+            }
+        }
+        let mut copy = Vec::new();
+        if guesses {
+            copy.extend_from_slice(matrix);
+            matrix = &mut copy;
+        }
         let u = x.u.map(|u| &u[head * n..(head + 1) * n]);
         let scale = 1.0 / (n as f32).sqrt();
         for token in 0..count {
@@ -1049,7 +1176,7 @@ fn wkv6(pool: &ThreadPool, state: &mut [f32], n: usize, d: usize, x: &Wkv6, out:
             }
         }
     };
-    each_head(pool, heads, count * heads * n * n * 2, &update);
+    each_head(pool, heads, (before + count) * heads * n * n * 2, &update);
 }
 
 #[cfg(test)]
@@ -1066,7 +1193,14 @@ mod tests {
         let mut last = [10.0, 20.0];
         let mut shift = [0.0; 8];
         let norm = ([1.0, 1.0].as_slice(), [0.0, 0.0].as_slice());
-        norm_and_shift(&pool, &x, norm, 0.0, &mut normed, &mut last, &mut shift);
+        // Guesses leave the last row as it is, and theirs are kept.
+        let mut later = [0.0; 8];
+        let rows = (&mut last[..], Some(&mut later[..]));
+        norm_and_shift(&pool, &x, norm, 0.0, &mut normed, rows, &mut shift);
+        assert_eq!((last, later), ([10.0, 20.0], normed));
+        assert_eq!(shift, [11.0, 19.0, -2.0, 2.0, 2.0, -2.0, 0.0, 0.0]);
+        let rows = (&mut last[..], None);
+        norm_and_shift(&pool, &x, norm, 0.0, &mut normed, rows, &mut shift);
         assert_eq!(normed, [-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0]);
         assert_eq!(shift, [11.0, 19.0, -2.0, 2.0, 2.0, -2.0, 0.0, 0.0]);
         assert_eq!(last, [-1.0, 1.0]);
@@ -1109,7 +1243,8 @@ mod tests {
             };
             let start = std::time::Instant::now();
             for _ in 0..rounds {
-                wkv7(&pool, &mut state, n, d, &wkv, &mut out);
+                let scans = (&Wkv7::default(), &wkv);
+                wkv7(&pool, (&mut state, false), n, d, scans, &mut out);
             }
             let v7 = start.elapsed().as_secs_f64() / (rounds * count) as f64;
             let wkv = Wkv6 {
@@ -1121,7 +1256,8 @@ mod tests {
             };
             let start = std::time::Instant::now();
             for _ in 0..rounds {
-                wkv6(&pool, &mut state, n, d, &wkv, &mut out);
+                let scans = (&Wkv6::default(), &wkv);
+                wkv6(&pool, (&mut state, false), n, d, scans, &mut out);
             }
             let v6 = start.elapsed().as_secs_f64() / (rounds * count) as f64;
             println!(
@@ -1165,7 +1301,8 @@ mod tests {
         };
         let mut state = vec![0.0; d * n];
         let mut out = vec![0.0; count * d];
-        wkv6(&ThreadPool::new(2), &mut state, n, d, &inputs, &mut out);
+        let (pool, scans) = (ThreadPool::new(2), (&Wkv6::default(), &inputs));
+        wkv6(&pool, (&mut state, false), n, d, scans, &mut out);
         for token in 0..count {
             for head in 0..d / n {
                 for j in 0..n {

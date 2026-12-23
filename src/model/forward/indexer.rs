@@ -328,7 +328,7 @@ impl Pass<'_, '_> {
                 let position = part.position(token);
                 let of = |width: usize| token * width..(token + 1) * width;
                 let inputs = (&values[of(width)], &mut gates[of(gated)]);
-                let state = part.context.recurrent.block(run.index);
+                let state = part.context.recurrent.block(run.index).state;
                 row.clear();
                 let done = blocks.add(kernels, eps, position, inputs, state, &mut row);
                 let Some(block) = done else { continue };

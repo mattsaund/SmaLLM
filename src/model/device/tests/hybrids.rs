@@ -145,12 +145,14 @@ fn hybrid_conversations_do_not_change_each_other() {
     for arch in HYBRIDS {
         let model = hybrid(arch);
         let tokens = random_tokens(&model, 80);
+        let first = session(&model, 64, Some(info.clone()));
+        // Recurrent states take a few together on the CPU only.
+        let rows = first.max_rows().min(4);
         // Each alone, on the CPU: a prompt, a few tokens one by one, and a
         // few together where the model allows that.
         let run = |session: &mut Session, index: usize| {
             session.eval(&tokens[index..index + 17]).unwrap();
             one_by_one(session, &tokens[index + 17..index + 25]);
-            let rows = session.max_rows().min(4);
             session
                 .eval_rows(&tokens[index + 25..index + 25 + rows])
                 .unwrap();
@@ -161,7 +163,6 @@ fn hybrid_conversations_do_not_change_each_other() {
             .map(|index| run(&mut session(&model, 64, None), index))
             .collect();
         // All at the same time, on the GPU.
-        let first = session(&model, 64, Some(info.clone()));
         let sessions: Vec<Session> = (0..4).map(|_| first.sibling()).collect();
         let got: Vec<Vec<f32>> = std::thread::scope(|scope| {
             let threads: Vec<_> = sessions

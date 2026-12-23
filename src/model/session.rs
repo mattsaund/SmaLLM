@@ -17,6 +17,7 @@ use super::forward::{Each, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Wo
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::media::{Layout, Media, Prompt, Span, is_media};
 use super::profile::Profile;
+use super::recurrent;
 use super::shared::{Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::Linear;
@@ -638,6 +639,14 @@ impl Session {
         }
     }
 
+    /// Brings a context from a file up to its last token. Recurrent states may
+    /// be a few guesses behind the rest of it.
+    pub(super) fn catch_up(&mut self) {
+        let len = self.tokens().len();
+        let again = self.context_mut().truncate(len);
+        self.read_again(again);
+    }
+
     /// Reads what a cut-back or a shift left to be read again, as far as it
     /// can be.
     fn read_again(&mut self, again: Prompt) {
@@ -1230,10 +1239,13 @@ impl Session {
     /// How many tokens [`eval_rows`](Self::eval_rows) takes at once.
     ///
     /// One for a model whose state cannot be cut back without reading tokens
-    /// again (Mamba, RWKV). For the others cutting back costs nothing. The
-    /// scores are, to the last bit, those of evaluating the tokens one by one.
+    /// again: a recurrent one on a GPU, and one that makes one row of a few
+    /// (DeepSeek V4). For the others cutting back costs nothing. The scores
+    /// are, to the last bit, those of evaluating the tokens one by one.
     pub fn max_rows(&self) -> usize {
-        match self.context().recurrent.is_empty() {
+        let context = self.context();
+        let waits = context.kv.devices.is_empty() && recurrent::waits(self.model.config());
+        match context.recurrent.is_empty() || waits {
             true => self.shared.rows(),
             false => 1,
         }

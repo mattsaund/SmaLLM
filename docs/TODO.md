@@ -419,6 +419,9 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr and Gemma 4's assistant as draft models (`--model-draft`). All are
       checked against llama.cpp on small random models. Real files were tried of DFlash 2 (Muse Glimmer 1.5) and DSpark
       (LFM2.5 1.2B, LFM3 1.7B, MiniCPM5 2B). No small one of LiLiCorr was found.
+- [x] Guessing with recurrent states: Qwen3.5, Granite 4 H, Falcon-H1, Mamba, RWKV and others. Those that make
+      one row of a few in their cache (DeepSeek V4, Hy 4, Qwen 4 Exp) still take one token at a time, and so do recurrent
+      blocks on GPUs.
 - [x] Up to 15 guesses at a time, and 16 conversations in a batch. Both were bound to 7 rows, since more took the
       prompts' kernels, which round in another way.
 - [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take

@@ -24,7 +24,7 @@
 
 use super::mamba::{active_rows, split};
 use super::{LayerRun, Pass, Phase, SharedOutput, rms_norm_in_place};
-use crate::kernels::exp_approx;
+use crate::kernels::{Kernels, exp_approx};
 use crate::model::config::{Lightning, Mixer};
 use crate::model::matmul::Target;
 use crate::model::weights::LightningWeights;
@@ -91,36 +91,46 @@ impl Pass<'_, '_> {
         for part in self.parts.iter_mut() {
             let tokens = part.rows.clone();
             let (active, outputs) = active_rows(&tokens, &run.active);
-            let state = part.context.recurrent.block(run.index);
+            let block = part.context.recurrent.block(run.index);
+            let (state, guesses) = (block.state, block.guesses);
+            // The tokens of the last batch that stayed go first.
+            let certain = block.kept.scan.array(0, 3 * dim, block.certain);
+            let qkv = &qkv[tokens.start * 3 * dim..tokens.end * 3 * dim];
             let y = &mut y[outputs.start * dim..outputs.end * dim];
             assert!(state.len() >= heads * matrix);
             let states = SharedOutput(state.as_mut_ptr());
             let results = SharedOutput(y.as_mut_ptr());
-            split(pool, heads, 2 * tokens.len() * matrix, &|range| {
+            let count = block.certain + tokens.len();
+            split(pool, heads, 2 * count * matrix, &|range| {
+                let mut copy = Vec::new();
                 for head in range {
                     // SAFETY: each piece updates the matrices of its own
                     // heads, and writes their outputs only.
-                    let state = unsafe { states.slice(head * matrix, matrix) };
+                    let mut state = unsafe { states.slice(head * matrix, matrix) };
                     let decay = w.decays[head];
-                    for (index, token) in tokens.clone().enumerate() {
-                        let qkv = &qkv[(3 * token * heads + 3 * head) * width..][..3 * width];
-                        let (q, rest) = qkv.split_at(width);
-                        let (k, v) = rest.split_at(width);
-                        let mut out = active.contains(&index).then(|| {
+                    let own = 3 * head * width..3 * (head + 1) * width;
+                    for row in certain.chunks_exact(3 * dim) {
+                        step(kernels, state, &row[own.clone()], decay, None);
+                    }
+                    if guesses {
+                        copy.clear();
+                        copy.extend_from_slice(state);
+                        state = &mut copy;
+                    }
+                    for (index, row) in qkv.chunks_exact(3 * dim).enumerate() {
+                        let out = active.contains(&index).then(|| {
                             let at = (index - active.start) * dim + head * width;
                             // SAFETY: as above.
                             unsafe { results.slice(at, width) }
                         });
-                        for (element, (row, &v)) in state.chunks_exact_mut(width).zip(v).enumerate()
-                        {
-                            let read = kernels.scan_row(row, k, q, decay, v);
-                            if let Some(out) = &mut out {
-                                out[element] = read;
-                            }
-                        }
+                        step(kernels, state, &row[own.clone()], decay, out);
                     }
                 }
             });
+            if guesses {
+                let room = block.kept.scan.room(tokens.len(), 3 * dim);
+                room.copy_from_slice(qkv);
+            }
         }
 
         // The output of all heads, normalized together, under its gate.
@@ -133,6 +143,26 @@ impl Pass<'_, '_> {
         self.lap(Phase::Attention);
         self.multiply(y, dim, &mut [Target::new(&w.out, &mut h[..n_active * d])]);
         self.lap(Phase::AttentionOut);
+    }
+}
+
+/// One token through one head's matrix in `state`: its query, key and value
+/// in a row. What it reads goes to `out`, if it is wanted.
+fn step(
+    kernels: &Kernels,
+    state: &mut [f32],
+    qkv: &[f32],
+    decay: f32,
+    mut out: Option<&mut [f32]>,
+) {
+    let width = qkv.len() / 3;
+    let (q, rest) = qkv.split_at(width);
+    let (k, v) = rest.split_at(width);
+    for (element, (row, &v)) in state.chunks_exact_mut(width).zip(v).enumerate() {
+        let read = kernels.scan_row(row, k, q, decay, v);
+        if let Some(out) = &mut out {
+            out[element] = read;
+        }
     }
 }
 

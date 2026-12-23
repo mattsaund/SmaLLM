@@ -553,10 +553,17 @@ tokens after it again.
 
 A recurrent block (Mamba, RWKV) folds each token into a state of fixed
 size, a matrix per head, so it needs no cache that grows. A state cannot be
-taken apart again, though. `model/recurrent.rs` saves every block's state at
-the end of each prompt and keeps the last three. Going back into a reply
-restores the state after the prompt before it, and the reply is read again
-as one batch, which is quick.
+taken apart again, though. `model/recurrent.rs` saves every block's state
+before the last token of each prompt, and keeps one copy. Going back into a
+reply restores the state after the prompt before it, and the reply is read
+again as one batch, which is quick.
+
+Guesses are taken back at every other step, and need no copy. A block leaves
+them out of its state. It runs them through a copy of one head's matrix at a
+time, which stays in a core's cache, and keeps what each of them would put into
+the state: a key, a value and a few factors. The next batch takes in the guesses
+that stayed, before its own tokens. The state is then the one that single tokens
+would have made, to the last bit.
 
 When the window is full, the session drops the oldest tokens after a kept
 start: the first token, or the conversation's opening. The tokens after the
@@ -698,8 +705,8 @@ that it is reached and right is worth more than what it adds. The first few
 add little, since their arithmetic fits in the time that a token waits for
 memory, and those after the seventh have a cost of their own. A match gets
 longer with each guess that is right, and longer matches are right more often.
-Models with a recurrent state cannot take tokens back for free, and do not
-guess.
+Models with a recurrent state guess too. Their blocks leave guesses out of the
+state until it is known which of them stay (see [the cache](#attention-and-the-keyvalue-cache)).
 
 A draft model says how likely each of its tokens is, and is believed as far as
 it was right before. It is asked where it wins more than a look at the context

@@ -1116,6 +1116,11 @@ impl Worker {
             }
             let end = part.first_position + part.rows.len();
             part.context.kv.reserve(end);
+            // The tokens after the first are guesses, and it is one itself in
+            // the eyes of a state, which takes in all of a batch or none.
+            let guesses = matches!(want, Want::Rows(_)) && part.rows.len() > 1;
+            let guessed = if guesses { part.rows.len() } else { 0 };
+            part.context.recurrent.begin(guessed);
             if let Some(given) = &mut part.context.given {
                 // Hidden states that are given of all tokens have to be
                 // computed for all.

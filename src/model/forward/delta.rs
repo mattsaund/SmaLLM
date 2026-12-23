@@ -48,7 +48,8 @@ use super::{LayerRun, Pass, Phase, SharedOutput, rms_norm_in_place};
 use crate::kernels::{Kernels, exp_approx};
 use crate::model::config::{Decay, DeltaKind, DeltaNet, Mixer};
 use crate::model::matmul::Target;
-use crate::model::weights::{DeltaGates, DeltaWeights};
+use crate::model::recurrent::{move_on, take};
+use crate::model::weights::{DeltaGates, DeltaWeights, Linear};
 use crate::threads::ThreadPool;
 
 /// Buffers of the delta nets, sized for a full batch. Empty for models
@@ -95,13 +96,6 @@ impl DeltaScratch {
             y: vec![0.0; batch * shape.value_dim()],
         }
     }
-}
-
-/// Takes the first `len` floats off `rest`.
-fn take<'a>(rest: &mut &'a mut [f32], len: usize) -> &'a mut [f32] {
-    let (part, tail) = std::mem::take(rest).split_at_mut(len);
-    *rest = tail;
-    part
 }
 
 /// Where the queries, the keys or the values lie in the convolved signal.
@@ -256,16 +250,30 @@ impl Pass<'_, '_> {
 
         let signal = &mut s.signal[..count * channels];
         for part in self.parts.iter_mut() {
-            let state = part.context.recurrent.block(run.index);
-            let mut saved = &mut state[..rows * channels];
-            let (mut history, mut signal) = (&mut *history, &mut *signal);
+            let block = part.context.recurrent.block(run.index);
+            let (tokens, kept) = (part.rows.len(), &mut block.kept.inputs);
+            let state = &mut block.state[..rows * channels];
+            let mut before = 0;
+            for input in &w.inputs {
+                let width = input.map.rows;
+                let saved = &mut state[rows * before..][..rows * width];
+                move_on(saved, kept.array(before, width, block.certain));
+                before += width;
+            }
+            let mut later = match block.guesses {
+                true => kept.room(tokens, channels),
+                false => &mut [],
+            };
+            let (mut history, mut signal, mut state) = (&mut *history, &mut *signal, state);
             for input in &w.inputs {
                 let width = input.map.rows;
                 let kernel = (&input.conv[..], &w.conv_bias[..width]);
                 let inputs = take(&mut history, (rows + count) * width);
                 let outputs = take(&mut signal, count * width);
-                let saved = take(&mut saved, rows * width);
-                convolve_part(pool, &part.rows, inputs, kernel, 1, saved, outputs);
+                let saved = take(&mut state, rows * width);
+                let later = block.guesses.then(|| take(&mut later, tokens * width));
+                let kept = (saved, later);
+                convolve_part(pool, &part.rows, inputs, kernel, 1, kept, outputs);
             }
         }
 
@@ -287,6 +295,7 @@ impl Pass<'_, '_> {
             let tokens = part.rows.clone();
             let of = |width: usize| tokens.start * width..tokens.end * width;
             let (active, outputs) = active_rows(&tokens, &run.active);
+            let block = part.context.recurrent.block(run.index);
             let scan = Scan {
                 kernels,
                 shape,
@@ -301,10 +310,53 @@ impl Pass<'_, '_> {
                 alpha_bias: &w.alpha_bias,
                 count: tokens.len(),
                 active,
+                guesses: block.guesses,
             };
-            let state = &mut part.context.recurrent.block(run.index)[rows * channels..];
+            // The keys and values that were kept, then the betas, what the
+            // decays are made of or the decays themselves, and the writes.
+            let kept = &block.kept.scan;
+            let [_, keys, values] = lanes.map(|lane| lane.width);
+            let both = keys + values;
+            let lane = |first, width| Lane {
+                first,
+                stride: width,
+                width,
+            };
+            let writes = |_: &Linear| kept.array(both + heads + decays, heads, block.certain);
+            let certain = Scan {
+                signal: kept.array(0, both, kept.count()),
+                // Nothing is read from the state for them, so any query does.
+                lanes: [
+                    lane(0, keys),
+                    lane(0, keys),
+                    lane(kept.count() * keys, values),
+                ],
+                betas: kept.array(both, heads, block.certain),
+                writes: w.write.as_ref().map(writes),
+                count: block.certain,
+                active: 0..0,
+                guesses: false,
+                ..scan
+            };
+            let factors = kept.array(both + heads, decays, block.certain);
+            let alphas = &mut alphas[of(decays)];
+            let state = &mut block.state[rows * channels..];
             let y = &mut y[outputs.start * value_dim..outputs.end * value_dim];
-            scan.run(pool, &mut alphas[of(decays)], state, y);
+            scan.run((&certain, factors), pool, alphas, state, y);
+            if block.guesses {
+                let written = scan.writes.unwrap_or(&[]);
+                let width = both + heads + decays + written.len() / tokens.len();
+                let mut room = block.kept.scan.room(tokens.len(), width);
+                for lane in &lanes[1..] {
+                    let rows = take(&mut room, tokens.len() * lane.width);
+                    for (row, token) in rows.chunks_exact_mut(lane.width).zip(tokens.clone()) {
+                        row.copy_from_slice(&signal[lane.at(token)..][..lane.width]);
+                    }
+                }
+                for rows in [scan.betas, alphas, written] {
+                    take(&mut room, rows.len()).copy_from_slice(rows);
+                }
+            }
         }
 
         // The output of each head, normalized, under its gate.
@@ -347,13 +399,24 @@ struct Scan<'a> {
     count: usize,
     /// Tokens whose output is wanted.
     active: Range<usize>,
+    /// Whether the state is to stay without the tokens. They go through a copy
+    /// of one head's matrix at a time, which stays in the core's cache.
+    guesses: bool,
 }
 
 impl Scan<'_> {
     /// Runs every token through every head's matrix in `state`, and writes
     /// the active tokens' outputs to `y`. `alphas` is what the decays are
-    /// made of. In Kimi's, the decays take its place.
-    fn run(&self, pool: &ThreadPool, alphas: &mut [f32], state: &mut [f32], y: &mut [f32]) {
+    /// made of. In Kimi's, the decays take its place. The state takes in the
+    /// tokens of `certain` first, which come with theirs.
+    fn run(
+        &self,
+        (certain, factors): (&Scan, &[f32]),
+        pool: &ThreadPool,
+        alphas: &mut [f32],
+        state: &mut [f32],
+        y: &mut [f32],
+    ) {
         let (width, heads) = (self.shape.width, self.shape.heads);
         let matrix = width * width;
         let alphas = SharedOutput(alphas.as_mut_ptr());
@@ -365,11 +428,28 @@ impl Scan<'_> {
             DeltaKind::Gated => 2,
             DeltaKind::Kimi { .. } => 3,
         };
-        split(pool, heads, passes * self.count * matrix, &|range| {
+        let count = certain.count + self.count;
+        split(pool, heads, passes * count * matrix, &|range| {
+            let mut copy = Vec::new();
             for head in range {
                 // SAFETY: each piece updates the matrices of its own heads,
                 // and writes their outputs and decays only.
-                let state = unsafe { states.slice(head * matrix, matrix) };
+                let mut state = unsafe { states.slice(head * matrix, matrix) };
+                for token in 0..certain.count {
+                    let at = token * heads + head;
+                    match self.shape.kind {
+                        DeltaKind::Gated => certain.gated(head, token, factors[at], state, None),
+                        DeltaKind::Kimi { .. } => {
+                            let decays = &factors[at * width..][..width];
+                            certain.kimi(head, token, decays, state, None);
+                        }
+                    }
+                }
+                if self.guesses {
+                    copy.clear();
+                    copy.extend_from_slice(state);
+                    state = &mut copy;
+                }
                 for token in 0..self.count {
                     let out = match self.active.contains(&token) {
                         true => {

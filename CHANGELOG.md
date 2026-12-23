@@ -173,6 +173,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   costs more than it wins, and what stood in the context before is guessed where
   that wins more. By the same reckoning, those answers take 12 to 17 percent less
   time than with the fixed threshold of before.
+- **Qwen3.5, Granite 4 H, Falcon-H1, Mamba and RWKV guess ahead too.** Their
+  recurrent states cannot take a token back, so they used to write one at a
+  time. An answer that repeats much of its prompt comes 1.1 to 6 times as fast.
+  Qwen3.5 0.8B returned one file with a small change at 328 tokens a second on an
+  i7-14700K, where it wrote 71 before. The text is the same.
 - **Up to 15 tokens are guessed at a time**, up from 6. Reckoned from the
   times of single steps, answers that copy much of their prompt, as edits do,
   come 14 percent faster with LFM2.5 1.2B and its draft model, and other answers

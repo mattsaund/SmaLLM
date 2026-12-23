@@ -154,11 +154,12 @@ impl Pass<'_, '_> {
         });
         if let Some(conv) = &w.conv {
             for part in self.parts.iter_mut() {
-                let state = part.context.recurrent.block(layer);
+                let state = part.context.recurrent.block(layer).state;
                 let (_, state) = state.split_at_mut(state.len() - kept);
                 let kernel = (&conv.kernel[..], &conv.bias[..]);
                 let (history, out) = (&mut s.history, &mut s.convolved);
-                convolve_part(pool, &part.rows, history, kernel, engram.tokens, state, out);
+                let step = engram.tokens;
+                convolve_part(pool, &part.rows, history, kernel, step, (state, None), out);
             }
             for (value, added) in streams.iter_mut().zip(&s.convolved) {
                 *value += added;

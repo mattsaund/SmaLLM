@@ -283,6 +283,7 @@ impl Session {
             self.reset();
             return Err(error);
         }
+        self.catch_up();
         Ok(note)
     }
 
