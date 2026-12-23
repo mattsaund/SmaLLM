@@ -137,7 +137,7 @@ pub(super) const LOGIT_ROWS: usize = 8;
 /// Rows of a batch of steps at most: the tokens of conversations that write,
 /// and the guesses after them. It has room for the largest blocks of draft
 /// models, 15 guesses.
-const STEP_ROWS: usize = 16;
+pub(super) const STEP_ROWS: usize = 16;
 
 /// The most likely tokens of a row whose logits [`Want::Top`] may give
 /// alone, the `TOP` of `top.comp`.

@@ -42,6 +42,13 @@ pub(super) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    pub fn over(out: &'a mut dyn Write) -> Writer<'a> {
+        Writer {
+            out,
+            buffer: Vec::new(),
+        }
+    }
+
     pub fn u32(&mut self, value: u32) -> Result<()> {
         Ok(self.out.write_all(&value.to_le_bytes())?)
     }
@@ -89,6 +96,13 @@ pub(super) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    pub fn over(input: &'a mut dyn Read) -> Reader<'a> {
+        Reader {
+            input,
+            buffer: Vec::new(),
+        }
+    }
+
     pub fn u32(&mut self) -> Result<u32> {
         let mut bytes = [0; 4];
         self.input.read_exact(&mut bytes)?;
@@ -171,10 +185,7 @@ impl Session {
     /// The file takes what the context takes in memory, such as 32 KB per
     /// token for Llama 3.2 1B.
     pub fn save(&self, out: &mut impl Write, note: &[u8]) -> Result<()> {
-        let mut writer = Writer {
-            out,
-            buffer: Vec::new(),
-        };
+        let mut writer = Writer::over(out);
         writer.out.write_all(MAGIC)?;
         writer.u64(self.fingerprint().0)?;
         writer.u64(note.len() as u64)?;
@@ -213,10 +224,7 @@ impl Session {
     /// an error that changes nothing. One that turns out to be damaged
     /// leaves an empty context.
     pub fn restore(&mut self, input: &mut impl Read) -> Result<Vec<u8>> {
-        let mut reader = Reader {
-            input,
-            buffer: Vec::new(),
-        };
+        let mut reader = Reader::over(input);
         let mut magic = [0; 8];
         reader.input.read_exact(&mut magic)?;
         if magic[..7] != MAGIC[..7] {

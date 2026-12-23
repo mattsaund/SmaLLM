@@ -4059,7 +4059,7 @@ fn sessions_that_share_compute_what_they_would_alone() {
 }
 
 /// A batch of guesses gives every token the scores that it gets alone, to the
-/// last bit, however many there are.
+/// last bit, however many there are and however many were wrong before.
 #[test]
 fn guesses_get_the_scores_of_single_tokens() {
     let types = [TensorType::Q4K, TensorType::Q8_0, TensorType::F16];
@@ -4082,16 +4082,20 @@ fn guesses_get_the_scores_of_single_tokens() {
         // A state that cannot go back takes no guesses.
         assert!(most == 16 || most == 1, "{what}: {most}");
         let mut rng = Rng(*seed);
-        for count in [most, most.div_ceil(2), most.div_ceil(3)] {
+        for (count, kept) in [(16, 16), (16, 1), (8, 5), (16, 9), (6, 6), (16, 2)] {
+            let (count, kept) = (most.min(count), most.min(kept));
             let tokens = random_tokens(&mut rng, count);
+            let held = together.tokens().len();
             together.eval_rows(&tokens).unwrap();
-            for (row, token) in tokens.iter().enumerate() {
+            for (row, token) in tokens[..kept].iter().enumerate() {
                 alone.eval(&[*token]).unwrap();
                 assert!(
                     together.row_logits(row) == alone.logits(),
                     "{what}: row {row} of {count}"
                 );
             }
+            // The rest were wrong. They go without anything read again.
+            assert_eq!(together.cut(held + kept), 0, "{what}: {kept} of {count}");
         }
     });
 }

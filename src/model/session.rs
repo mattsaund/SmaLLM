@@ -1507,6 +1507,16 @@ impl Session {
         self.follow();
     }
 
+    /// [`truncate`](Self::truncate) for tests. Returns how many tokens it had
+    /// to read again.
+    #[cfg(test)]
+    pub(crate) fn cut(&mut self, len: usize) -> usize {
+        let again = self.context_mut().truncate(len);
+        let count = again.len();
+        self.read_again(again);
+        count
+    }
+
     /// The positions of the saved recurrent states, for tests.
     #[cfg(test)]
     pub(crate) fn saved_positions(&self) -> Vec<usize> {
