@@ -33,6 +33,8 @@ pub static KERNELS: Kernels = Kernels {
     gelu_mul,
     gelu_exact,
     softmax,
+    softmax_part,
+    widen_rows_q8,
     gemm,
     to_panel,
     quantize,
@@ -80,6 +82,8 @@ pub static EXACT: Kernels = Kernels {
     gelu_mul,
     gelu_exact,
     softmax,
+    softmax_part,
+    widen_rows_q8,
     gemm,
     to_panel,
     quantize,
@@ -724,7 +728,7 @@ pub(super) unsafe fn gelu_exact_impl(x: *mut f32, n: usize) {
 
 /// The power of `e` for a score that is `x` from the highest.
 #[inline(always)]
-pub(super) fn softmax_power(x: f32) -> f32 {
+pub(crate) fn softmax_power(x: f32) -> f32 {
     let power = exp_approx(x);
     if x < SOFTMAX_END { 0.0 } else { power }
 }
@@ -732,6 +736,20 @@ pub(super) fn softmax_power(x: f32) -> f32 {
 /// See [`Kernels::softmax`].
 #[inline(always)]
 pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees the pointer is valid for `n` reads and
+    // writes.
+    let (_, sum) = unsafe { softmax_part_impl(x, n, f32::NEG_INFINITY) };
+    // SAFETY: as above.
+    let x = unsafe { slice::from_raw_parts_mut(x, n) };
+    let inverse = 1.0 / sum;
+    for value in x.iter_mut() {
+        *value *= inverse;
+    }
+}
+
+/// See [`Kernels::softmax_part`].
+#[inline(always)]
+pub(super) unsafe fn softmax_part_impl(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
     // SAFETY: the caller guarantees the pointer is valid for `n` reads and
     // writes.
     let x = unsafe { slice::from_raw_parts_mut(x, n) };
@@ -744,7 +762,7 @@ pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
             }
         }
     }
-    let mut max = f32::NEG_INFINITY;
+    let mut max = top;
     for value in max_lanes.iter().chain(chunks.remainder()) {
         if *value > max {
             max = *value;
@@ -766,10 +784,7 @@ pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
     for value in chunks.remainder() {
         sum += value;
     }
-    let inverse = 1.0 / sum;
-    for value in x.iter_mut() {
-        *value *= inverse;
-    }
+    (max, sum)
 }
 
 /// See [`Kernels::quantize`].
@@ -1000,6 +1015,53 @@ pub(super) unsafe fn softmax(x: *mut f32, n: usize) {
     unsafe { softmax_impl(x, n) }
 }
 
+pub(super) unsafe fn softmax_part(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
+    // SAFETY: forwarded contract.
+    unsafe { softmax_part_impl(x, n, top) }
+}
+
+/// See [`Kernels::widen_rows`], for rows of 8-bit integers.
+#[inline(always)]
+pub(super) unsafe fn widen_rows_q8_impl(rows: &Q8Rows, len: usize, out: *mut f32) {
+    let groups = len.div_ceil(Q8_GROUP);
+    // SAFETY: the caller guarantees `n` rows of `len` integers with a scale
+    // for each group of them, and room for as many floats.
+    let (values, scales, out) = unsafe {
+        (
+            slice::from_raw_parts(rows.values, rows.n * len),
+            slice::from_raw_parts(rows.scales, rows.n * groups),
+            slice::from_raw_parts_mut(out, rows.n * len),
+        )
+    };
+    let rows = values.chunks_exact(len).zip(scales.chunks_exact(groups));
+    for ((values, scales), out) in rows.zip(out.chunks_exact_mut(len)) {
+        let groups = values.chunks(Q8_GROUP).zip(out.chunks_mut(Q8_GROUP));
+        for ((values, out), scale) in groups.zip(scales) {
+            for (out, &value) in out.iter_mut().zip(values) {
+                *out = value as f32 * scale;
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
+    // SAFETY: forwarded contract.
+    unsafe { widen_rows_q8_impl(rows, len, out) }
+}
+
+/// See [`rotate`](super::rotate). The rotated products are too large by the
+/// length of a block, which the queries take off.
+pub(super) fn rotate(queries: &mut [f32], len: usize, rotation: usize) {
+    if rotation <= 1 {
+        return;
+    }
+    let spread = 1.0 / rotation as f32;
+    for query in queries.chunks_exact_mut(len) {
+        hadamard(query, rotation);
+        query.iter_mut().for_each(|value| *value *= spread);
+    }
+}
+
 /// See [`Kernels::gemm`]. Each output is a sum over the depth in order,
 /// from zero, which is then added to `c`, as the SIMD kernels add it.
 #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1070,7 @@ pub(super) unsafe fn gemm(
     a_stride: usize,
     rows: usize,
     panel: *const f32,
+    step: usize,
     depth: usize,
     c: *mut f32,
     c_stride: usize,
@@ -1017,9 +1080,9 @@ pub(super) unsafe fn gemm(
         let mut sums = [0.0f32; GEMM_COLS];
         for k in 0..depth {
             // SAFETY: the caller guarantees `rows` rows of `depth` floats,
-            // `a_stride` apart, and a panel of `depth` steps.
+            // `a_stride` apart, and a panel of `depth` steps, `step` apart.
             let (x, step) = unsafe {
-                let step = slice::from_raw_parts(panel.add(k * GEMM_COLS), GEMM_COLS);
+                let step = slice::from_raw_parts(panel.add(k * step), GEMM_COLS);
                 (*a.add(i * a_stride + k), step)
             };
             for (sum, &weight) in sums.iter_mut().zip(step) {

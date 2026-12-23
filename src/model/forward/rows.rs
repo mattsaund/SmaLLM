@@ -432,7 +432,7 @@ fn merge(acc: &mut [f32], stats: &mut [f32], (next_acc, next_stats): (&[f32], &[
 
 /// A head's attended row from its merged blocks, with its sink, a score that
 /// joins the softmax with nothing behind it.
-fn finish(acc: &[f32], stats: &[f32], sink: Option<f32>, out: &mut [f32]) {
+pub(super) fn finish(acc: &[f32], stats: &[f32], sink: Option<f32>, out: &mut [f32]) {
     let (mut scale, mut sum) = (1.0, stats[1]);
     if let Some(sink) = sink {
         let top = stats[0].max(sink);

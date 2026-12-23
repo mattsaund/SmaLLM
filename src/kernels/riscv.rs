@@ -321,6 +321,8 @@ fn table(unit: Unit) -> Kernels {
         gelu_mul,
         gelu_exact,
         softmax,
+        softmax_part,
+        widen_rows_q8,
         gemm,
         to_panel: scalar::to_panel,
         quantize,
@@ -821,6 +823,31 @@ unsafe fn mix_rows_q8(
     }
 }
 
+/// See [`Kernels::widen_rows`], for rows of 8-bit integers. The floats of a
+/// group fill eight registers of any size.
+unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
+    let groups = len.div_ceil(Q8_GROUP);
+    for index in 0..rows.n * groups {
+        let (row, at) = (index / groups, index % groups * Q8_GROUP);
+        // SAFETY: the caller guarantees `n` rows of `len` integers with a
+        // scale for each group of them, and room for as many floats.
+        unsafe {
+            rvv!([
+                "vsetvli zero, {len}, e32, m8, ta, ma",
+                "vle8.v v4, ({q})",
+                "vsext.vf4 v8, v4",
+                "vfcvt.f.x.v v8, v8",
+                "vfmul.vf v8, v8, {scale}",
+                "vse32.v v8, ({out})",
+            ],
+                q = in(reg) rows.values.add(row * len + at),
+                out = in(reg) out.add(row * len + at),
+                len = in(reg) Q8_GROUP.min(len - at), scale = in(freg) *rows.scales.add(index),
+            );
+        }
+    }
+}
+
 /// See [`Kernels::to_half`].
 unsafe fn to_half(x: *const f32, out: *mut u16, n: usize) {
     if !has_half() {
@@ -971,21 +998,46 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
     }
 }
 
-/// See [`Kernels::softmax`]. The sum has as many parts as a group of registers
-/// has lanes, and the place of a number alone says which part it goes to.
-/// `vsetvli` may share out what is left in two halves when it is more than a
-/// group and less than two. Numbers would then change parts with the length,
-/// and hidden scores at the end the last digits of the others.
+/// See [`Kernels::softmax`].
 unsafe fn softmax(x: *mut f32, n: usize) {
     if n == 0 {
         return;
     }
     // SAFETY: the caller guarantees `n` floats behind the pointer.
     unsafe {
+        let (_, sum) = softmax_part(x, n, f32::NEG_INFINITY);
+        rvv!([
+            "2:",
+            "vsetvli {t}, {n}, e32, m8, ta, ma",
+            "vle32.v v0, ({x})",
+            "vfmul.vf v0, v0, {inverse}",
+            "vse32.v v0, ({x})",
+            "slli {s}, {t}, 2",
+            "add {x}, {x}, {s}",
+            "sub {n}, {n}, {t}",
+            "bnez {n}, 2b",
+        ],
+            x = inout(reg) x => _, n = inout(reg) n => _, inverse = in(freg) 1.0f32 / sum,
+            t = out(reg) _, s = out(reg) _,
+        );
+    }
+}
+
+/// See [`Kernels::softmax_part`]. The sum has as many parts as a group of
+/// registers has lanes, and the place of a number alone says which part it
+/// goes to. `vsetvli` may share out what is left in two halves when it is
+/// more than a group and less than two. Numbers would then change parts with
+/// the length, and hidden scores at the end the last digits of the others.
+unsafe fn softmax_part(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
+    if n == 0 {
+        return (top, 0.0);
+    }
+    // SAFETY: the caller guarantees `n` floats behind the pointer.
+    unsafe {
         let max: f32;
         rvv!([
             "vsetvli {t}, zero, e32, m1, ta, ma",
-            "vfmv.s.f v16, {lowest}",
+            "vfmv.s.f v16, {top}",
             "2:",
             "vsetvli {t}, {n}, e32, m8, ta, ma",
             "vle32.v v0, ({x})",
@@ -996,7 +1048,7 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             "bnez {n}, 2b",
             "vfmv.f.s {max}, v16",
         ],
-            x = inout(reg) x => _, n = inout(reg) n => _, lowest = in(freg) f32::NEG_INFINITY,
+            x = inout(reg) x => _, n = inout(reg) n => _, top = in(freg) top,
             max = out(freg) max, t = out(reg) _, s = out(reg) _,
         );
         let sum: f32;
@@ -1032,20 +1084,7 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             end = in(freg) scalar::SOFTMAX_END, zero = in(freg) 0.0f32,
             sum = out(freg) sum, all = out(reg) _, t = out(reg) _, s = out(reg) _,
         );
-        rvv!([
-            "2:",
-            "vsetvli {t}, {n}, e32, m8, ta, ma",
-            "vle32.v v0, ({x})",
-            "vfmul.vf v0, v0, {inverse}",
-            "vse32.v v0, ({x})",
-            "slli {s}, {t}, 2",
-            "add {x}, {x}, {s}",
-            "sub {n}, {n}, {t}",
-            "bnez {n}, 2b",
-        ],
-            x = inout(reg) x => _, n = inout(reg) n => _, inverse = in(freg) 1.0f32 / sum,
-            t = out(reg) _, s = out(reg) _,
-        );
+        (max, sum)
     }
 }
 
@@ -2573,14 +2612,15 @@ macro_rules! block_kernels {
                 a_stride: usize,
                 rows: usize,
                 panel: *const f32,
+                step: usize,
                 depth: usize,
                 c: *mut f32,
                 c_stride: usize,
                 cols: usize,
             ) {
                 // SAFETY: the caller guarantees `rows` rows of `depth` floats,
-                // `a_stride` apart, a panel of `depth` steps, and `cols`
-                // floats in each of the `rows` rows of `c`.
+                // `a_stride` apart, a panel of `depth` steps, `step` apart, and
+                // `cols` floats in each of the `rows` rows of `c`.
                 unsafe {
                     if rows == 6 {
                         rvv!([
@@ -2611,7 +2651,7 @@ macro_rules! block_kernels {
                             "addi {a4}, {a4}, 4",
                             "vfmacc.vf v28, {x5}, v4",
                             "addi {a5}, {a5}, 4",
-                            "addi {panel}, {panel}, 64",
+                            "add {panel}, {panel}, {step}",
                             "addi {depth}, {depth}, -1",
                             "bnez {depth}, 2b",
                             concat!("vsetvli zero, {cols}, e32, ", $h32, ", ta, ma"),
@@ -2629,7 +2669,7 @@ macro_rules! block_kernels {
                             a4 = inout(reg) a.add(4 * a_stride) => _,
                             a5 = inout(reg) a.add(5 * a_stride) => _,
                             c = inout(reg) c => _, stride = in(reg) c_stride * 4,
-                            cols = in(reg) cols,
+                            cols = in(reg) cols, step = in(reg) step * 4,
                             x0 = out(freg) _, x1 = out(freg) _, x2 = out(freg) _,
                             x3 = out(freg) _, x4 = out(freg) _, x5 = out(freg) _,
                         );
@@ -2644,7 +2684,7 @@ macro_rules! block_kernels {
                             "flw {x}, 0({a})",
                             "vfmacc.vf v8, {x}, v4",
                             "addi {a}, {a}, 4",
-                            "addi {panel}, {panel}, 64",
+                            "add {panel}, {panel}, {step}",
                             "addi {depth}, {depth}, -1",
                             "bnez {depth}, 2b",
                             concat!("vsetvli zero, {cols}, e32, ", $h32, ", ta, ma"),
@@ -2654,7 +2694,8 @@ macro_rules! block_kernels {
                         ],
                             panel = inout(reg) panel => _, depth = inout(reg) depth => _,
                             a = inout(reg) a.add(i * a_stride) => _,
-                            c = in(reg) c.add(i * c_stride), cols = in(reg) cols, x = out(freg) _,
+                            c = in(reg) c.add(i * c_stride), cols = in(reg) cols,
+                            step = in(reg) step * 4, x = out(freg) _,
                         );
                     }
                 }

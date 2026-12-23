@@ -474,6 +474,16 @@ fn matrix_multiply_steps_match_the_definition() {
                             assert_close(c[at], start[at] as f64 + sum, depth as f64 + 1.0, &what);
                         }
                     }
+                    // Steps that lie apart give the same, to the bit.
+                    let step = GEMM_COLS + 3;
+                    let mut apart = rng.floats(depth * step, -1.0, 1.0);
+                    for (to, from) in apart.chunks_mut(step).zip(panel.chunks(GEMM_COLS)) {
+                        to[..GEMM_COLS].copy_from_slice(from);
+                    }
+                    let mut other = start.clone();
+                    let panel = (&apart[..], step, depth);
+                    kernels.gemm_apart(&a, a_stride, rows, panel, &mut other, c_stride, cols);
+                    assert_eq!(other, c, "{what}: steps apart");
                 }
             }
         }
@@ -649,6 +659,37 @@ fn softmax_does_not_see_hidden_scores() {
                 assert!(scores[n..].iter().all(|&score| score == 0.0));
             }
         }
+    }
+}
+
+#[test]
+fn a_softmax_in_parts_is_that_of_the_whole() {
+    let mut rng = Rng(16);
+    for kernels in available() {
+        for (n, size) in [(1, 1), (7, 3), (64, 16), (131, 37), (200, 64)] {
+            let scores = rng.floats(n, -12.0, 12.0);
+            let mut whole = scores.clone();
+            kernels.softmax(&mut whole);
+            let mut parts = scores.clone();
+            let (mut top, mut sum) = (f32::NEG_INFINITY, 0.0f32);
+            for start in (0..n).step_by(size) {
+                let part = start..(start + size).min(n);
+                let (high, more) = kernels.softmax_part(&mut parts[part], top);
+                let fade = softmax_power(top - high);
+                parts[..start].iter_mut().for_each(|power| *power *= fade);
+                (top, sum) = (high, sum * fade + more);
+            }
+            let highest = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(top, highest, "{}", kernels.name);
+            for (part, whole) in parts.iter().zip(&whole) {
+                assert_close(part / sum, *whole as f64, 1.0, kernels.name);
+            }
+        }
+        // A part without scores, and one of hidden ones.
+        assert_eq!(kernels.softmax_part(&mut [], 3.0), (3.0, 0.0));
+        let mut hidden = [f32::NEG_INFINITY; 13];
+        assert_eq!(kernels.softmax_part(&mut hidden, -2.0), (-2.0, 0.0));
+        assert_eq!(hidden, [0.0; 13], "{}", kernels.name);
     }
 }
 
@@ -1567,6 +1608,59 @@ fn rotated_rows_keep_their_products() {
                     kernels.name
                 );
             }
+            // As floats, with the queries turned as the rows are.
+            let (mut wide, mut turned) = (vec![0.0f32; n * len], queries.clone());
+            kernels.widen_rows(stored, len, &mut wide);
+            rotate(&mut turned, len);
+            let mut floats = vec![0.0f32; n_queries * n];
+            kernels.dot_rows(&turned, &wide, len, &mut floats, n);
+            assert!(stored.rotated());
+            for (index, score) in floats.iter().enumerate() {
+                let query = &queries[index / n * len..][..len];
+                let row = &rows[index % n * len..][..len];
+                let exact: f32 = query.iter().zip(row).map(|(a, b)| a * b).sum();
+                let bound = 0.012 * size(query) * size(row);
+                assert!((score - exact).abs() <= bound, "{} len {len}", kernels.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_widen_to_the_floats_they_stand_for() {
+    let mut rng = Rng(37);
+    for len in [1usize, 7, 24, 32, 40, 71, 128] {
+        let (n, groups) = (9, len.div_ceil(Q8_GROUP));
+        let floats = rng.floats(n * len, -3.0, 3.0);
+        let halves: Vec<u16> = floats.iter().map(|&value| f32_to_f16(value)).collect();
+        let values: Vec<i8> = rng.bytes(n * len).iter().map(|&b| b as i8).collect();
+        let scales = rng.floats(n * groups, 0.001, 0.02);
+        let bytes = Rows::Q8 {
+            values: &values,
+            scales: &scales,
+            rotated: false,
+        };
+        let of_bytes = |at: usize| {
+            let (row, element) = (at / len, at % len);
+            values[at] as f32 * scales[row * groups + element / Q8_GROUP]
+        };
+        for kernels in available() {
+            // Three rows from the middle, and nothing past them.
+            let part = 3 * len..6 * len;
+            let widen = |rows: Rows<'_>| {
+                let mut out = vec![-7.0f32; 3 * len + 1];
+                kernels.widen_rows(rows.part(3..6, len), len, &mut out);
+                assert_eq!(out.pop(), Some(-7.0), "{} len {len}", kernels.name);
+                out
+            };
+            assert_eq!(widen(Rows::F32(&floats)), floats[part.clone()]);
+            let expected: Vec<f32> = halves[part.clone()]
+                .iter()
+                .map(|&h| f16_to_f32(h))
+                .collect();
+            assert_eq!(widen(Rows::F16(&halves)), expected, "{}", kernels.name);
+            let expected: Vec<f32> = part.map(of_bytes).collect();
+            assert_eq!(widen(bytes), expected, "{} len {len}", kernels.name);
         }
     }
 }

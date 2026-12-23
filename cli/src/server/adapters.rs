@@ -168,35 +168,36 @@ mod tests {
             });
             (likely.collect::<Vec<_>>(), cached, used)
         };
-        // A token read alone gives other last digits than among others.
+        // A token read alone is rounded in another way than among others,
+        // which moves these numbers by up to 0.16. An adapter at three times
+        // its scale moves them by 0.9.
         let same = |a: &[(usize, f64)], b: &[(usize, f64)]| {
             let off = a.iter().flat_map(|(id, value)| {
                 let other = b.iter().find(|(other, _)| other == id);
                 other.map(|(_, other)| (value - other).abs())
             });
-            off.fold(0.0, f64::max) < 0.08
+            off.fold(0.0, f64::max) < 0.4
         };
-        let (both, cached, used) = next("");
-        assert_eq!((cached, &used[..]), (0, "[]"));
-        let (none, cached, used) = next(r#", "lora": [{"id": 1, "scale": 0}]"#);
-        assert_eq!((cached, &used[..]), (0, r#"[{"id":1,"scale":0}]"#));
-        assert!(!same(&none, &both));
-        // Each has a context by now, and gets it back.
-        let (again, cached, _) = next("");
-        assert!(same(&again, &both) && cached > 0, "{cached}");
-        let (again, cached, _) = next(r#", "lora": [{"id": 0, "scale": 0}]"#);
-        assert!(same(&again, &none) && cached > 0, "{cached}");
         // The scales of the server hold for all that do not say.
         post(&server, "/lora-adapters", r#"[{"id": 1, "scale": 3}]"#);
         assert_eq!(scales(&server), [0.0, 3.0]);
-        let (strong, _, used) = next("");
-        assert_eq!(used, "[]");
-        assert!(!same(&strong, &both) && !same(&strong, &none));
-        let (again, ..) = next(r#", "lora": [{"id": 1, "scale": 3}]"#);
-        assert!(same(&again, &strong));
+        let (strong, cached, used) = next("");
+        assert_eq!((cached, &used[..]), (0, "[]"));
+        let (none, cached, used) = next(r#", "lora": [{"id": 1, "scale": 0}]"#);
+        assert_eq!((cached, &used[..]), (0, r#"[{"id":1,"scale":0}]"#));
+        assert!(!same(&none, &strong));
+        // Each has a context by now, and gets it back.
+        let (again, cached, _) = next("");
+        assert!(same(&again, &strong) && cached > 0, "{cached}");
+        let (again, cached, _) = next(r#", "lora": [{"id": 0, "scale": 0}]"#);
+        assert!(same(&again, &none) && cached > 0, "{cached}");
+        // Also when the server's scales change.
         post(&server, "/lora-adapters", "[]");
         assert_eq!(scales(&server), [0.0, 0.0]);
-        assert!(same(&next("").0, &none));
+        let (again, cached, _) = next("");
+        assert!(same(&again, &none) && cached > 0, "{cached}");
+        let (again, cached, _) = next(r#", "lora": [{"id": 1, "scale": 3}]"#);
+        assert!(same(&again, &strong) && cached > 0, "{cached}");
         // What is no list, and an adapter that is not there.
         for (path, body) in [
             ("/lora-adapters", r#"{"id": 0, "scale": 1}"#),

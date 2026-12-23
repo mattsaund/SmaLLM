@@ -43,6 +43,7 @@
 //! its math.
 
 mod altup;
+mod attend;
 mod cca;
 mod compress;
 mod cross;
@@ -80,7 +81,7 @@ use super::Model;
 use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Rope, Routing, Temperature};
 use super::context::Context;
 use super::device::Devices;
-use super::distance::{Distances, slopes, take_slope};
+use super::distance::slopes;
 use super::draft::Smear;
 use super::head_norm::HeadNorm;
 use super::matmul::{ActScratch, Engine, SharedOutput, TILE_BATCH, Target};
@@ -94,6 +95,7 @@ use super::weights::{
     PerLayerInputs, PerLayerWeights, Values, Weights,
 };
 use altup::AltupScratch;
+use attend::{Query, RelBias, attend};
 use cca::CcaScratch;
 pub(super) use cca::{CCA_ROWS, cca_kept};
 use compress::CompressScratch;
@@ -101,7 +103,7 @@ use delta::DeltaScratch;
 use depth::DepthScratch;
 use engram::EngramScratch;
 use hyper::HyperScratch;
-use indexer::{IndexerScratch, Selection, held};
+use indexer::IndexerScratch;
 use inkling::{Buffers, InklingScratch};
 use lightning::LightningScratch;
 pub(super) use lightning::decays;
@@ -126,6 +128,12 @@ const DEFAULT_BATCH: usize = 64;
 /// multiply to fill the prompt route's tiles. On x86, 128 read prompts 21
 /// to 51 percent faster than 32 for 13 to 44 MB more scratch memory.
 const DEFAULT_BATCH_EXPERTS: usize = 128;
+
+/// With more threads than this both are twice as large. Attention shares a
+/// batch out in a few pieces for each head, which are too few for more. On 20
+/// threads prompts read 2 to 16 percent faster so, for 4 to 34 MB more. A
+/// board has no more than 8.
+const FEW_THREADS: usize = 8;
 
 /// The same when layers run on a GPU.
 pub(super) const DEFAULT_BATCH_DEVICES: usize = 512;
@@ -746,13 +754,6 @@ impl Worker {
         let c = model.config();
         let rope = RopeTables::new(c, rope_factors(&model, n_ctx));
         let shares = Devices::plan(&model, config, n_ctx, &rope)?;
-        let batch = match config.batch {
-            0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
-            0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS,
-            0 => DEFAULT_BATCH,
-            chosen => chosen,
-        };
-        let batch = batch.max(c.least_batch());
         let threads = if config.threads == 0 {
             default_threads()
         } else {
@@ -763,6 +764,14 @@ impl Worker {
             (0, _) => threads,
             (chosen, _) => chosen,
         };
+        let more = if batch_threads > FEW_THREADS { 2 } else { 1 };
+        let batch = match config.batch {
+            0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
+            0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS * more,
+            0 => DEFAULT_BATCH * more,
+            chosen => chosen,
+        };
+        let batch = batch.max(c.least_batch());
         if threads > 4096 || batch_threads > 4096 || batch > 1 << 16 {
             return Err(Error::invalid("thread count or batch size out of range"));
         }
@@ -2902,239 +2911,4 @@ pub(super) fn normalize_rows(
         let out = unsafe { out.slice(part.start, d) };
         normalize(kernels, config, &x[part], norm, out);
     });
-}
-
-/// The queries of one attention call.
-struct Query<'a> {
-    /// One row per token, all heads side by side.
-    q: &'a [f32],
-    /// The row of the batch that the first one belongs to.
-    first_row: usize,
-    /// Tokens only attend to earlier ones. Otherwise they attend to all of
-    /// the batch, which is the whole input (embedding models).
-    causal: bool,
-    /// How many positions a token may look back, itself included, or both
-    /// ways. Zero for no limit.
-    window: usize,
-    /// A window is the part of the context that the position falls in.
-    chunked: bool,
-    /// Soft cap on the scores, `cap * tanh(score / cap)`. Zero for none.
-    softcap: f32,
-    /// Each query head's sink score, when the model has them.
-    sinks: Option<&'a [f32]>,
-    /// A bias on each score from the distance between the positions
-    /// (Inkling).
-    bias: Option<RelBias<'a>>,
-    /// Each query head's slope, for a bias that grows with the distance
-    /// (ALiBi). Empty for none.
-    slopes: &'a [f32],
-    /// What an indexer chose of the visible positions, for each key/value
-    /// head. Has neither a bias nor a window beside it.
-    selection: Option<&'a Selection>,
-    /// What is added to each score for the distance (T5).
-    distances: Option<&'a Distances>,
-    /// The keys and values are those of what the encoder read (T5), or of a
-    /// model that a draft model guesses for.
-    encoded: bool,
-    /// A window that is not causal reaches to the end of the context, and
-    /// back as far as a causal one (DFlash).
-    ahead: bool,
-}
-
-impl<'a> Query<'a> {
-    /// Queries that attend to all that came before, with nothing that changes
-    /// their scores.
-    fn plain(q: &'a [f32], first_row: usize) -> Query<'a> {
-        Query {
-            q,
-            first_row,
-            causal: true,
-            window: 0,
-            chunked: false,
-            softcap: 0.0,
-            sinks: None,
-            bias: None,
-            slopes: &[],
-            selection: None,
-            distances: None,
-            encoded: false,
-            ahead: false,
-        }
-    }
-}
-
-/// Inkling's bias on each score from the distance between the positions.
-/// A head's relative query dots with the table's row for the distance, and
-/// distances past the table get none. The head's own sink score is taken
-/// off every score, which makes it a sink next to the zero sink the query
-/// adds. None of it is scaled: llama.cpp adds it to the mask, which joins
-/// the scores after their scale.
-struct RelBias<'a> {
-    /// Relative queries: one row per token, `len` floats per head, the
-    /// heads side by side.
-    queries: &'a [f32],
-    /// Each token's sink score per head.
-    sinks: &'a [f32],
-    /// `len` weights per distance.
-    table: &'a [f32],
-    len: usize,
-}
-
-/// Computes attention for every token and head of `query`, reading the
-/// keys and values of cache layer `layer`.
-///
-/// For one head: score every visible position by the dot product of the
-/// query with that position's key, turn the scores into weights with a
-/// softmax, and sum the positions' values with those weights.
-///
-/// The unit of work is one token and one key/value head. Query heads that
-/// share that head are handled together, so its keys and values are read
-/// from memory once instead of once per query head. Where that leaves
-/// threads without work, as one token does in a model with one key/value
-/// head, the query heads are split between them.
-fn attend(
-    engine: &Engine<'_>,
-    parts: &[Part<'_>],
-    layer: usize,
-    spec: &LayerSpec,
-    query: &Query<'_>,
-    slots: &Slots,
-    out: &mut [f32],
-) {
-    let kernels = engine.kernels;
-    let (head_dim, q_dim, n_kv) = (spec.head_dim, spec.q_dim(), spec.n_head_kv);
-    let (value_dim, out_dim) = (spec.value_width(), spec.out_dim());
-    let shared = spec.n_head / n_kv;
-    let groups = query.q.len() / q_dim * n_kv;
-    // Two query heads at least, since a pair costs little more than one.
-    let pieces = (engine.pool.threads() / groups.max(1)).clamp(1, shared.div_ceil(2));
-    let per_piece = shared.div_ceil(pieces);
-    let pieces = shared.div_ceil(per_piece);
-    let units = groups * pieces;
-    let output = SharedOutput(out.as_mut_ptr());
-
-    let unit = |index: usize, slot: usize| {
-        let (index, piece) = (index / pieces, index % pieces);
-        let (token, kv_head) = (index / n_kv, index % n_kv);
-        // The query heads of this unit, among the ones that share the head.
-        let heads = piece * per_piece..shared.min((piece + 1) * per_piece);
-        let group_dim = heads.len() * head_dim;
-        let row = query.first_row + token;
-        let part = part_of(parts, row);
-        let (kv, position) = (&part.context.kv, part.position(row));
-        let total = part.first_position + part.rows.len();
-        // Rows that attend to each other both ways see the rest of their part.
-        let last = match part.together {
-            true => total,
-            false => position + 1,
-        };
-        let (first, end) = match query.window {
-            0 if query.causal => (0, last),
-            0 => (0, total),
-            window if query.chunked => (position / window * window, last),
-            window if query.causal => ((position + 1).saturating_sub(window), last),
-            window if query.ahead => ((position + 1).saturating_sub(window), total),
-            // Half the window on each side.
-            window => (
-                position.saturating_sub(window / 2),
-                (position + window / 2 + 1).min(total),
-            ),
-        };
-        // Or all that the encoder read, or what of it is in the window.
-        let (kv, first, end) = match &part.context.encoded {
-            Some(encoded) if query.encoded => (&encoded.kv, first, encoded.kv.len()),
-            _ => (kv, first, end),
-        };
-        let all = first as u32..end as u32;
-        let seen = match query.selection {
-            Some(selection) => selection.of(row, kv_head),
-            None => std::slice::from_ref(&all),
-        };
-        let visible = held(seen);
-        // Each head's scores, with room for its sink at the end.
-        let stride = visible + usize::from(query.sinks.is_some());
-        // The query heads that read one key/value head sit side by side.
-        let first_head = kv_head * shared + heads.start;
-        let group = token * q_dim + first_head * head_dim;
-
-        // SAFETY: this thread is the only user of its slot, and this unit
-        // the only writer of its slice of the output.
-        let (scores, scaled) = unsafe { &mut *slots.0[slot].get() };
-        let place = token * out_dim + first_head * value_dim;
-        let out = unsafe { output.slice(place, heads.len() * value_dim) };
-
-        // Scaling the queries once is cheaper than scaling every score.
-        scaled.clear();
-        scaled.extend(
-            query.q[group..group + group_dim]
-                .iter()
-                .map(|value| value * spec.attention_scale),
-        );
-        scores.clear();
-        scores.resize(heads.len() * stride, 0.0);
-
-        kv.for_each_seen(layer, kv_head, seen, |at, keys, _| {
-            kernels.dot_rows_any(scaled, keys, head_dim, &mut scores[at..], stride);
-        });
-        for (head, head_scores) in scores.chunks_exact_mut(stride).enumerate() {
-            if let Some(bias) = &query.bias {
-                let len = bias.len;
-                let extent = bias.table.len() / len;
-                let at = token * spec.n_head + first_head + head;
-                let relative = &bias.queries[at * len..(at + 1) * len];
-                let sink = bias.sinks[at];
-                for (index, score) in head_scores[..visible].iter_mut().enumerate() {
-                    let distance = position - (first + index);
-                    let shift = if distance < extent {
-                        let row = &bias.table[distance * len..(distance + 1) * len];
-                        row.iter().zip(relative).map(|(a, b)| a * b).sum::<f32>()
-                    } else {
-                        0.0
-                    };
-                    *score += shift - sink;
-                }
-            }
-            if let Some(distances) = query.distances {
-                let scores = &mut head_scores[..visible];
-                distances.add(first_head + head, position, first, scores);
-            }
-            if query.softcap > 0.0 {
-                let cap = query.softcap;
-                head_scores[..visible]
-                    .iter_mut()
-                    .for_each(|score| *score = cap * tanh_approx(*score / cap));
-            }
-            if let Some(&slope) = query.slopes.get(first_head + head) {
-                take_slope(&mut head_scores[..visible], first, position, slope);
-            }
-            // A sink joins the softmax as one more score. Its weight is
-            // never used, so the others add up to less than one.
-            if let Some(sinks) = query.sinks {
-                head_scores[visible] = sinks[first_head + head];
-            }
-            kernels.softmax(head_scores);
-        }
-        out.fill(0.0);
-        kv.for_each_seen(layer, kv_head, seen, |at, _, values| {
-            kernels.mix_rows_any(&scores[at..], values, value_dim, out, stride);
-        });
-    };
-
-    // A unit reads about two floats per visible position and head element.
-    let longest = parts.iter().map(|part| match &part.context.encoded {
-        Some(encoded) if query.encoded => encoded.kv.len(),
-        _ => part.first_position + part.rows.len(),
-    });
-    let visible = longest.max().unwrap_or(0);
-    let visible = match (query.window, query.selection) {
-        (0, None) => visible,
-        (0, Some(selection)) => visible.min(selection.most()),
-        (window, _) => visible.min(window),
-    };
-    let work_per_unit = 2 * visible * per_piece * head_dim;
-    if units * work_per_unit <= INLINE_ATTENTION_WORK {
-        (0..units).for_each(|index| unit(index, 0));
-    } else {
-        engine.pool.run_slotted(units, &unit);
-    }
 }

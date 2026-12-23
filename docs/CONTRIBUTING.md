@@ -197,6 +197,7 @@ SmaLLM/
 │   │   ├── profile.rs       where the time of the passes goes
 │   │   ├── forward.rs       the forward pass
 │   │   ├── forward/altup.rs Gemma 3n's residual streams
+│   │   ├── forward/attend.rs  attention: token by token, and prompts in blocks
 │   │   ├── forward/cross.rs reading with T5's encoder, and attending to that
 │   │   ├── forward/delta.rs delta nets (Qwen3.5, Qwen3-Next, Kimi Linear)
 │   │   ├── forward/indexer.rs  sparse attention: choosing what a token attends to

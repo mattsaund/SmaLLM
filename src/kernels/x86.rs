@@ -57,6 +57,8 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         gelu_mul,
         gelu_exact,
         softmax,
+        softmax_part,
+        widen_rows_q8,
         gemm,
         to_panel,
         quantize,
@@ -1638,10 +1640,101 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
     unsafe { scalar::gelu_exact_impl(x, n) }
 }
 
+/// See [`Kernels::softmax`].
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn softmax(x: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees `n` floats behind the pointer.
+    unsafe {
+        let (_, sum) = softmax_part(x, n, f32::NEG_INFINITY);
+        let inverse = 1.0 / sum;
+        for value in std::slice::from_raw_parts_mut(x, n) {
+            *value *= inverse;
+        }
+    }
+}
+
+/// See [`Kernels::softmax_part`]. What is left after the last eight scores
+/// is filled up with hidden ones, so scores hidden at the end change nothing
+/// about the others.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn softmax_part(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
+    let whole = n / 8 * 8;
+    // SAFETY: the caller guarantees `n` floats behind the pointer.
+    unsafe {
+        let mut rest = [f32::NEG_INFINITY; 8];
+        rest[..n - whole].copy_from_slice(std::slice::from_raw_parts(x.add(whole), n - whole));
+        // The highest score. An operand that is not a number is passed over
+        // when it comes first.
+        let mut high = [_mm256_max_ps(_mm256_loadu_ps(rest.as_ptr()), _mm256_set1_ps(top)); 2];
+        for i in (0..whole).step_by(8) {
+            let place = &mut high[i / 8 % 2];
+            *place = _mm256_max_ps(_mm256_loadu_ps(x.add(i)), *place);
+        }
+        let high = _mm256_max_ps(high[0], high[1]);
+        let high = _mm_max_ps(
+            _mm256_castps256_ps128(high),
+            _mm256_extractf128_ps::<1>(high),
+        );
+        let high = _mm_max_ps(high, _mm_movehl_ps(high, high));
+        let high = _mm_cvtss_f32(_mm_max_ss(high, _mm_shuffle_ps::<1>(high, high)));
+
+        let shift = _mm256_set1_ps(high);
+        let mut sums = _mm256_setzero_ps();
+        for i in (0..whole).step_by(8) {
+            let power = softmax_power8(_mm256_sub_ps(_mm256_loadu_ps(x.add(i)), shift));
+            _mm256_storeu_ps(x.add(i), power);
+            sums = _mm256_add_ps(sums, power);
+        }
+        if whole < n {
+            let power = softmax_power8(_mm256_sub_ps(_mm256_loadu_ps(rest.as_ptr()), shift));
+            sums = _mm256_add_ps(sums, power);
+            _mm256_storeu_ps(rest.as_mut_ptr(), power);
+            std::slice::from_raw_parts_mut(x.add(whole), n - whole)
+                .copy_from_slice(&rest[..n - whole]);
+        }
+        (high, hsum(sums))
+    }
+}
+
+/// [`scalar::softmax_power`] on eight lanes, for numbers that are not above
+/// zero. With fused multiply-adds, and a polynomial fitted to the range of
+/// the rest, whose relative error stays under 1e-7 with a term less than the
+/// series of `exp` needs.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn softmax_power8(x: __m256) -> __m256 {
+    const LOG2_E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HIGH: f32 = 0.693_145_75;
+    const LN2_LOW: f32 = 1.428_606_8e-6;
+    // Rounds to a whole number, which is then in the low bits.
+    const ROUND: f32 = 12_582_912.0;
+    let round = _mm256_set1_ps(ROUND);
+    let shifted = _mm256_fmadd_ps(x, _mm256_set1_ps(LOG2_E), round);
+    let k = _mm256_sub_ps(shifted, round);
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(LN2_HIGH), x);
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(LN2_LOW), r);
+    let mut p = _mm256_set1_ps(8.297_584e-3);
+    for c in [
+        4.191_587_5e-2,
+        1.666_757_8e-1,
+        4.999_889e-1,
+        9.999_997e-1,
+        1.000_000_1,
+    ] {
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
+    }
+    // Times `2^k`: the exponent grows by `k`, whose bits above the low ones
+    // are shifted out.
+    let k = _mm256_slli_epi32::<23>(_mm256_castps_si256(shifted));
+    let power = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), k));
+    let far = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(scalar::SOFTMAX_END));
+    _mm256_andnot_ps(far, power)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
     // SAFETY: forwarded contract.
-    unsafe { scalar::softmax_impl(x, n) }
+    unsafe { scalar::widen_rows_q8_impl(rows, len, out) }
 }
 
 /// See [`Kernels::gemm`]. Each row's sixteen sums stay in two registers
@@ -1654,12 +1747,13 @@ unsafe fn gemm(
     a_stride: usize,
     rows: usize,
     panel: *const f32,
+    step: usize,
     depth: usize,
     c: *mut f32,
     c_stride: usize,
     cols: usize,
 ) {
-    let at = (a, a_stride, panel, depth, c, c_stride, cols);
+    let at = (a, a_stride, (panel, step), depth, c, c_stride, cols);
     // SAFETY: forwarded contract, for as many rows as the call has.
     unsafe {
         match rows {
@@ -1674,18 +1768,27 @@ unsafe fn gemm(
 }
 
 /// What [`gemm`] hands on: the operands without the number of rows.
-type GemmAt = (*const f32, usize, *const f32, usize, *mut f32, usize, usize);
+type GemmAt = (
+    *const f32,
+    usize,
+    (*const f32, usize),
+    usize,
+    *mut f32,
+    usize,
+    usize,
+);
 
 /// [`gemm`] for `R` rows.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn gemm_rows<const R: usize>((a, a_stride, panel, depth, c, c_stride, cols): GemmAt) {
+unsafe fn gemm_rows<const R: usize>(at: GemmAt) {
+    let (a, a_stride, (panel, step), depth, c, c_stride, cols) = at;
     // SAFETY: the caller guarantees `R` rows of `a` and `c` and a panel of
-    // `depth` steps of 16 floats.
+    // `depth` steps of 16 floats, `step` apart.
     unsafe {
         let mut sums = [[_mm256_setzero_ps(); 2]; R];
         for k in 0..depth {
-            let step = panel.add(k * 16);
+            let step = panel.add(k * step);
             let (low, high) = (_mm256_loadu_ps(step), _mm256_loadu_ps(step.add(8)));
             for (i, sums) in sums.iter_mut().enumerate() {
                 let x = _mm256_broadcast_ss(&*a.add(i * a_stride + k));

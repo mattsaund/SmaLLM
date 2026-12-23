@@ -32,7 +32,7 @@ pub const SETTINGS: [(&str, &str, &str); 45] = [
         "batch",
         "auto",
         "Prompt tokens read together. More reads prompts faster and takes more memory.\n\
-         # auto: 64, or 128 for models with experts.",
+         # auto: 64, or 128 for models with experts, and twice that on more than 8 threads.",
     ),
     (
         "cache-type",

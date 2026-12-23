@@ -3301,11 +3301,69 @@ fn a_long_context_crosses_cache_chunks() {
         let got = logits(&model, &tokens, 4, 32);
         let error = relative_error(&got, &expected);
         assert!(error < 5e-4, "{arch}: error {error}");
-        assert_eq!(logits(&model, &tokens, 2, 7), got, "{arch}");
+        // The tokens of larger batches go through blocks of positions, which
+        // start at the same places whatever the batch.
+        assert_eq!(logits(&model, &tokens, 2, 20), got, "{arch}");
+        // Those of small ones go through all positions one after the other.
+        let few = logits(&model, &tokens, 2, 7);
+        let error = relative_error(&few, &expected);
+        assert!(error < 5e-4, "{arch}: error {error} in small batches");
         // One token at a time on more threads than tokens: threads take the
         // blocks of a long row of latent attention apart, and the result
         // has to be the same to the bit.
-        assert_eq!(logits(&model, &tokens, 4, 1), got, "{arch} one by one");
+        assert_eq!(logits(&model, &tokens, 4, 1), few, "{arch} one by one");
+    }
+}
+
+/// The time attention takes for the last tokens of a context, token by token
+/// and block by block, in nanoseconds per token, position and query head. Run
+/// it alone and in release mode:
+///
+/// `cargo test --release --lib attention_speed -- --ignored --nocapture`
+///
+/// `SMALLM_TEST_THREADS` sets the threads, one of them if it is not set.
+#[test]
+#[ignore = "prints timings"]
+fn attention_speed() {
+    let threads = std::env::var("SMALLM_TEST_THREADS").ok();
+    let threads = threads.and_then(|n| n.parse().ok()).unwrap_or(1);
+    // Llama 3.2 1B's heads, Qwen3 0.6B's, Gemma 3 1B's, and GPT-2's.
+    for (heads, shared, width) in [(32, 8, 64), (16, 8, 128), (4, 1, 256), (12, 12, 64)] {
+        let mut spec = TinyModel::new("llama", TensorType::F32);
+        (spec.n_head, spec.n_head_kv, spec.n_embd) = (heads, shared, heads * width);
+        let model = load(&spec);
+        for cache in [CacheType::F16, CacheType::Q8] {
+            for len in [64, 256, 1024, 4096] {
+                let mut line = format!("{heads:>3} heads, {shared:>2} shared, {width:>3} wide, ");
+                line += &format!("{cache:?} {len:>5} positions:");
+                for batch in [7, 64] {
+                    let mut best = f64::MAX;
+                    let config = SessionConfig {
+                        n_ctx: len,
+                        threads,
+                        batch,
+                        cache,
+                        ..Default::default()
+                    };
+                    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+                    let mut rng = Rng(5);
+                    let tokens = random_tokens(&mut rng, len);
+                    session.eval(&tokens[..len - 64]).unwrap();
+                    for _ in 0..if len > 1024 { 7 } else { 25 } {
+                        session.truncate(len - 64);
+                        session.set_profiling(true);
+                        session.eval(&tokens[len - 64..]).unwrap();
+                        let profile = session.profile().unwrap();
+                        let time = profile.phases[Phase::Attention as usize].as_secs_f64();
+                        best = best.min(time);
+                    }
+                    // The last block computes the last token alone.
+                    let work = (spec.n_layer - 1) * 64 * len * heads;
+                    line += &format!("  {:.3}", best * 1e9 / work as f64);
+                }
+                println!("{line}");
+            }
+        }
     }
 }
 

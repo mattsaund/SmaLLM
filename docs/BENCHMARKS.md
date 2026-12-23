@@ -131,7 +131,8 @@ the servers hold 64 MB, 9,957 MB and 11,810 MB.
   gpt-oss, LFM2) also free the chunks that fall behind it. `--cache-type q8`
   keeps 8-bit integers in 56 percent of the memory.
 - **Small working set.** Scratch buffers are sized for a 64-token batch,
-  or 128 for models with experts. The vocabulary is read from the mapped
+  or 128 for models with experts, and for twice that on more than 8 threads.
+  The vocabulary is read from the mapped
   file.
   Logits are computed for the last token only.
 - **Per-architecture state.** DeepSeek's latent attention caches one

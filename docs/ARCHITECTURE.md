@@ -484,6 +484,15 @@ every value. Models share one key/value head between several query heads,
 and the kernels handle all the query heads of a group in one pass over the
 keys.
 
+A prompt's tokens would each read the whole history again. They go through it
+together instead, 64 positions at a time (`forward/attend.rs`). The keys and
+values of such a block are unpacked to floats once for up to 48 queries. The
+matrix multiply of the image encoders then computes sixteen scores of six
+queries at a time, and sixteen elements of six sums. The softmax is taken
+block by block. A query keeps its highest score so far and the sums under
+weights relative to it, which shrink when a higher score comes. So a thread
+needs room for one block, however long the context is.
+
 The cache is allocated in chunks of 256 positions, as positions are filled:
 
 - Memory follows the tokens actually in the context, not the configured

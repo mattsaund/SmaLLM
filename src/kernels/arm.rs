@@ -81,6 +81,9 @@ const fn kernels(
         gelu_mul,
         gelu_exact,
         softmax,
+        softmax_part,
+        // NEON is always on, so this vectorizes.
+        widen_rows_q8: scalar::widen_rows_q8,
         gemm,
         to_panel,
         quantize,
@@ -869,10 +872,27 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
 
 /// See [`Kernels::softmax`].
 unsafe fn softmax(x: *mut f32, n: usize) {
+    // SAFETY: forwarded contract, and every access below stays under `n`.
+    unsafe {
+        let (_, sum) = softmax_part(x, n, f32::NEG_INFINITY);
+        let inverse = 1.0 / sum;
+        let mut i = 0;
+        while i + 4 <= n {
+            vst1q_f32(x.add(i), vmulq_n_f32(vld1q_f32(x.add(i)), inverse));
+            i += 4;
+        }
+        for t in i..n {
+            *x.add(t) *= inverse;
+        }
+    }
+}
+
+/// See [`Kernels::softmax_part`].
+unsafe fn softmax_part(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
     // SAFETY: the caller guarantees the pointer is valid for `n` reads and
     // writes, and every access below stays under `n`.
     unsafe {
-        let mut lanes = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut lanes = vdupq_n_f32(top);
         let mut i = 0;
         while i + 4 <= n {
             lanes = vmaxq_f32(lanes, vld1q_f32(x.add(i)));
@@ -899,15 +919,7 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             *x.add(t) = value;
             sum += value;
         }
-        let inverse = 1.0 / sum;
-        i = 0;
-        while i + 4 <= n {
-            vst1q_f32(x.add(i), vmulq_n_f32(vld1q_f32(x.add(i)), inverse));
-            i += 4;
-        }
-        for t in i..n {
-            *x.add(t) *= inverse;
-        }
+        (max, sum)
     }
 }
 
@@ -920,12 +932,13 @@ unsafe fn gemm(
     a_stride: usize,
     rows: usize,
     panel: *const f32,
+    step: usize,
     depth: usize,
     c: *mut f32,
     c_stride: usize,
     cols: usize,
 ) {
-    let at = (a, a_stride, panel, depth, c, c_stride, cols);
+    let at = (a, a_stride, (panel, step), depth, c, c_stride, cols);
     // SAFETY: forwarded contract, for as many rows as the call has.
     unsafe {
         match rows {
@@ -940,17 +953,26 @@ unsafe fn gemm(
 }
 
 /// What [`gemm`] hands on: the operands without the number of rows.
-type GemmAt = (*const f32, usize, *const f32, usize, *mut f32, usize, usize);
+type GemmAt = (
+    *const f32,
+    usize,
+    (*const f32, usize),
+    usize,
+    *mut f32,
+    usize,
+    usize,
+);
 
 /// [`gemm`] for `R` rows.
 #[inline(always)]
-unsafe fn gemm_rows<const R: usize>((a, a_stride, panel, depth, c, c_stride, cols): GemmAt) {
+unsafe fn gemm_rows<const R: usize>(at: GemmAt) {
+    let (a, a_stride, (panel, step), depth, c, c_stride, cols) = at;
     // SAFETY: the caller guarantees `R` rows of `a` and `c` and a panel of
-    // `depth` steps of 16 floats.
+    // `depth` steps of 16 floats, `step` apart.
     unsafe {
         let mut sums = [[vdupq_n_f32(0.0); 4]; R];
         for k in 0..depth {
-            let step = panel.add(k * 16);
+            let step = panel.add(k * step);
             let panel = [
                 vld1q_f32(step),
                 vld1q_f32(step.add(4)),

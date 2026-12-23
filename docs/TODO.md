@@ -446,7 +446,9 @@ What is left for GPUs and NPUs is at the top of this page.
       at 2,000 tokens and reads prompts 9 percent slower, Llama 3.2 1B 2 and 3 percent (i7-14700K, 6 threads).
 - [x] The 8-bit cache measured on an ARM board. It is free on the A733: Qwen3 0.6B with a 1,500-token prompt reads
       44.1 and generates 13.0 tokens per second, and 43.4 and 12.9 with 16-bit floats, in 116 MB instead of 206 MB.
-- [ ] Faster prompts with the 8-bit cache on x86: products of four queries at a time, and AVX-VNNI.
+- [x] Faster attention for prompts, with every type of cache: some tokens go through the context together, 64
+      positions at a time, with the matrix multiply of the image encoders. On one core of an i7-14700K attention takes
+      1.5 to 2.5 times less time.
 - [ ] A 4-bit key/value cache.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the

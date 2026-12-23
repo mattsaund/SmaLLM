@@ -25,6 +25,7 @@ mod riscv;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use crate::tensor::TensorType;
@@ -32,7 +33,7 @@ use crate::tensor::quant::{Tile, dequantize_row};
 
 /// A fast `exp` that loops vectorize, for model code outside the kernels:
 /// the Mamba scan and RWKV's decays.
-pub(crate) use scalar::{exp_approx, tanh_approx};
+pub(crate) use scalar::{exp_approx, softmax_power, tanh_approx};
 
 /// One activation vector, quantized for integer dot products.
 ///
@@ -162,6 +163,8 @@ pub struct Kernels {
     gelu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
     gelu_exact: unsafe fn(x: *mut f32, n: usize),
     softmax: unsafe fn(x: *mut f32, n: usize),
+    softmax_part: unsafe fn(x: *mut f32, n: usize, top: f32) -> (f32, f32),
+    widen_rows_q8: unsafe fn(rows: &Q8Rows, len: usize, out: *mut f32),
     gemm: GemmFn,
     to_panel: ToPanelFn,
     quantize: QuantizeFn,
@@ -206,6 +209,7 @@ type GemmFn = unsafe fn(
     a_stride: usize,
     rows: usize,
     panel: *const f32,
+    step: usize,
     depth: usize,
     c: *mut f32,
     c_stride: usize,
@@ -298,6 +302,12 @@ pub fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotated: bool) {
     scalar::from_q8(values, scales, out, rotation(out.len(), rotated));
 }
 
+/// Turns queries of `len` floats as [`to_q8`] rotates rows, so that their
+/// products with such rows are those with the rows before.
+pub fn rotate(queries: &mut [f32], len: usize) {
+    scalar::rotate(queries, len, rotation(len, true));
+}
+
 /// Length of the blocks a row of `len` elements is rotated in: the largest
 /// power of two that divides it, within what is rounded at a time. 1 for a
 /// row that is not rotated.
@@ -334,6 +344,34 @@ impl<'a> Rows<'a> {
             n,
             rotation: rotation(len, rotated),
         }
+    }
+}
+
+impl<'a> Rows<'a> {
+    /// Some of the rows, which have `len` elements each.
+    pub fn part(&self, rows: Range<usize>, len: usize) -> Rows<'a> {
+        let range = rows.start * len..rows.end * len;
+        match *self {
+            Rows::F32(values) => Rows::F32(&values[range]),
+            Rows::F16(values) => Rows::F16(&values[range]),
+            Rows::Q8 {
+                values,
+                scales,
+                rotated,
+            } => {
+                let groups = len.div_ceil(Q8_GROUP);
+                Rows::Q8 {
+                    values: &values[range],
+                    scales: &scales[rows.start * groups..rows.end * groups],
+                    rotated,
+                }
+            }
+        }
+    }
+
+    /// Whether the rows were rotated before they were rounded.
+    pub fn rotated(&self) -> bool {
+        matches!(self, Rows::Q8 { rotated: true, .. })
     }
 }
 
@@ -505,11 +543,31 @@ impl Kernels {
         c_stride: usize,
         cols: usize,
     ) {
-        let depth = panel.len() / GEMM_COLS;
+        let steps = (panel, GEMM_COLS, panel.len() / GEMM_COLS);
+        self.gemm_apart(a, a_stride, rows, steps, c, c_stride, cols);
+    }
+
+    /// [`gemm`](Self::gemm) with `depth` steps that lie `step` floats
+    /// apart. So a matrix whose columns are the outputs is read as it is,
+    /// [`GEMM_COLS`] of its columns at a time. Each step is read whole, also
+    /// where fewer outputs are asked for.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn gemm_apart(
+        &self,
+        a: &[f32],
+        a_stride: usize,
+        rows: usize,
+        (panel, step, depth): (&[f32], usize, usize),
+        c: &mut [f32],
+        c_stride: usize,
+        cols: usize,
+    ) {
         if rows == 0 || depth == 0 {
             return;
         }
         assert!(rows <= GEMM_ROWS && (1..=GEMM_COLS).contains(&cols));
+        assert!(panel.len() >= (depth - 1) * step + GEMM_COLS);
         assert!(a_stride >= depth && a.len() >= (rows - 1) * a_stride + depth);
         assert!(c_stride >= cols && c.len() >= (rows - 1) * c_stride + cols);
         // SAFETY: the asserts above bound every read of `a` and the panel,
@@ -520,6 +578,7 @@ impl Kernels {
                 a_stride,
                 rows,
                 panel.as_ptr(),
+                step,
                 depth,
                 c.as_mut_ptr(),
                 c_stride,
@@ -691,6 +750,38 @@ impl Kernels {
     pub fn softmax(&self, x: &mut [f32]) {
         // SAFETY: the pointer is valid for `x.len()` reads and writes.
         unsafe { (self.softmax)(x.as_mut_ptr(), x.len()) }
+    }
+
+    /// Some of the scores of a softmax that is taken in parts. Replaces them
+    /// with the powers of `e` for how far each is from the highest score,
+    /// which is `top` or one of theirs, and returns that score and the sum of
+    /// the powers. Dividing by the sum of all parts, once those before a new
+    /// highest score are scaled down to it, gives the softmax.
+    #[inline]
+    pub fn softmax_part(&self, x: &mut [f32], top: f32) -> (f32, f32) {
+        // SAFETY: the pointer is valid for `x.len()` reads and writes.
+        unsafe { (self.softmax_part)(x.as_mut_ptr(), x.len(), top) }
+    }
+
+    /// Writes rows of `len` elements as 32-bit floats. Those that were
+    /// rotated stay so, and meet queries that [`rotate`] turned.
+    pub fn widen_rows(&self, rows: Rows<'_>, len: usize, out: &mut [f32]) {
+        let n = rows.len();
+        assert!(len > 0 && n % len == 0 && out.len() >= n);
+        match rows {
+            Rows::F32(rows) => out[..n].copy_from_slice(rows),
+            Rows::F16(rows) => self.widen_half(rows, &mut out[..n]),
+            Rows::Q8 {
+                values,
+                scales,
+                rotated,
+            } => {
+                let rows = Rows::q8(values, scales, len, rotated);
+                // SAFETY: `Rows::q8` checked the scales, and `out` has room
+                // for all of the elements.
+                unsafe { (self.widen_rows_q8)(&rows, len, out.as_mut_ptr()) }
+            }
+        }
     }
 
     /// Quantizes `x` in groups of `group` elements. See [`ActRef`].

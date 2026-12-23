@@ -64,7 +64,8 @@ pub const SESSION_SPECS: [Spec; 11] = [
     value(
         "batch",
         Some('b'),
-        "Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)",
+        "Prompt tokens evaluated together (default: 64, or 128 for models with \
+         experts, twice that on more than 8 threads, 512 on a GPU)",
     ),
     value(
         "cache-type",
