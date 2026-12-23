@@ -206,7 +206,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let (prompt, options) = fitted(&session, template, &messages, &talk.media, &options)?;
         let reply = aloud::answer(&args, &voice, &mut session, &prompt, &options)?;
         report.answer(&reply.stats);
-        talk.reply(reply.said.marker());
+        talk.reply(reply.said.marker(), String::new());
         talk.media.push(reply.said);
         return save(&talk, &session);
     }
@@ -280,9 +280,12 @@ impl Conversation {
         self.messages.push(Message::new(Role::User, content));
     }
 
-    /// Adds the model's answer.
-    fn reply(&mut self, content: impl Into<String>) {
-        self.messages.push(Message::new(Role::Assistant, content));
+    /// Adds the model's answer, with what it thought before. The model's
+    /// template decides whether the model sees that again.
+    fn reply(&mut self, content: impl Into<String>, reasoning: String) {
+        let mut message = Message::new(Role::Assistant, content);
+        message.reasoning = reasoning;
+        self.messages.push(message);
     }
 
     /// The messages, after a `system` prompt where there is one.
@@ -305,8 +308,8 @@ impl Conversation {
     ) -> Result<Stats, String> {
         self.ask(prompt, images);
         let messages = self.messages(self.system.as_deref());
-        let (reply, stats) = answer(session, template, &messages, &self.media, options)?;
-        self.reply(reply);
+        let (reply, reasoning, stats) = answer(session, template, &messages, &self.media, options)?;
+        self.reply(reply, reasoning);
         Ok(stats)
     }
 
@@ -385,6 +388,7 @@ impl Conversation {
             Json::object([
                 ("role", Json::string(message.role.name())),
                 ("content", Json::string(&message.content)),
+                ("reasoning_content", Json::string(&message.reasoning)),
             ])
         });
         let system = self.system.as_ref().map_or(Json::Null, Json::string);
@@ -431,7 +435,9 @@ impl Conversation {
             let text = |name: &str| message.get(name).and_then(Json::as_str);
             if let Some((role, content)) = text("role").zip(text("content")) {
                 let role = Role::from_name(role).ok_or_else(|| error(&"unknown role"))?;
-                talk.messages.push(Message::new(role, content));
+                let mut message = Message::new(role, content);
+                message.reasoning = text("reasoning_content").unwrap_or("").to_string();
+                talk.messages.push(message);
             }
         }
         if let Some(images) = note.get("images") {
@@ -575,25 +581,26 @@ fn fitted(
 }
 
 /// Answers a conversation whose messages hold the markers of `media`.
-/// Returns the answer and how it went.
+/// Returns the answer, what the model thought before it, and how it went.
 fn answer(
     session: &mut Session,
     template: &Format,
     messages: &[Message],
     media: &[Attachment],
     options: &Options,
-) -> Result<(String, Stats), String> {
+) -> Result<(String, String, Stats), String> {
     let (prompt, mut options) = fitted(session, template, messages, media, options)?;
     // The reasoning of a thinking model is shown faint in a terminal and
-    // left out of a file or pipe. It is not part of the reply that the
-    // conversation keeps.
+    // left out of a file or pipe. The conversation keeps it apart from the
+    // reply.
     options.reasoning = true;
     let show_reasoning = term::stdout_is_terminal();
-    let mut reply = String::new();
+    let (mut reply, mut reasoning) = (String::new(), String::new());
     let mut thinking = false;
     term::begin_generation();
     let result = generate::run_prompt_with(session, &prompt, &options, |piece| {
         if piece.reasoning {
+            reasoning.push_str(piece.text);
             if !show_reasoning {
                 return !term::interrupted();
             }
@@ -611,7 +618,7 @@ fn answer(
     });
     term::end_generation();
     let stats = result.map_err(|error| error.to_string())?;
-    Ok((reply, stats))
+    Ok((reply, reasoning, stats))
 }
 
 const CHAT_HELP: &str = "\

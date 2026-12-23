@@ -121,8 +121,10 @@ and Metal, without CUDA or another toolkit to install.
 
 **Reasoning output.** For models that emit reasoning before the answer
 (Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss), the chat prints it
-dimmed and keeps it out of the conversation history. Piped output omits it.
-The server returns it as `reasoning_content`, the field llama.cpp uses.
+dimmed. Piped output omits it. The server returns it as `reasoning_content`,
+the field llama.cpp uses. The model's template decides whether the model sees
+it again in later turns. Where that has a switch, it does, and
+`--chat-template-kwargs '{"preserve_reasoning": false}'` turns that off.
 `--think off` makes Qwen3, LFM3 and RWKV-7 G1 answer without reasoning, and
 `--think on` turns it on for Gemma 4. gpt-oss always reasons and takes
 `--think low`, `medium` or `high`. Inkling 2 sets its effort from the same

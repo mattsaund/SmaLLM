@@ -1023,7 +1023,11 @@ fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
     };
     let text = |name: &str| json.get(name).and_then(Json::as_str).unwrap_or_default();
     let mut message = Message::new(role, content);
-    message.reasoning = text("reasoning_content").to_string();
+    // Clients of gpt-oss and of newer servers call it `reasoning`.
+    message.reasoning = match text("reasoning_content") {
+        "" => text("reasoning").to_string(),
+        reasoning => reasoning.to_string(),
+    };
     message.tool_call_id = text("tool_call_id").to_string();
     message.name = text("name").to_string();
     for call in json

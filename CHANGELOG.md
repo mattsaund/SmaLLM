@@ -96,6 +96,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   1B comes after 0.22 seconds in place of 0.28, and ERNIE 4.5 0.3B's after 0.08
   in place of 0.16.
 - **`--mlock` works on Windows.**
+- **A chat keeps what the model thought**, and the model sees it again where
+  its template asks for that. LFM3, GLM-4.7 and others have a switch for it,
+  which is on now, as in llama.cpp. Such a chat goes on without reading the last
+  answer again. `--chat-template-kwargs '{"preserve_reasoning": false}'` turns
+  it off.
 - **Grammars can ask for tokens**, by name or number: `<think>`,
   `<[1000,1005-1010]>`, or `!</think>` for any other. One that has the tokens
   around a model's reasoning holds the reasoning as well, and quoted control

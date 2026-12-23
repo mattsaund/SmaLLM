@@ -395,7 +395,9 @@ What is left for GPUs and NPUs is at the top of this page.
       are guessed and evaluated together.
 - [x] Jinja chat templates, the default for every model whose template runs. On llama.cpp's 78 templates the output
       is jinja2's, and prompts are llama-server's on eight models. `--no-jinja` goes back to the built-in formats.
-- [ ] Reasoning shown to the model again in a chat, where its template asks for it. The chat keeps answers only.
+- [x] Reasoning shown to the model again in a chat, where its template asks for it, and kept in later turns where the
+      template has a switch for that (LFM3, GLM-4.7, DeepSeek V4, Nemotron 3 Nano), as in llama.cpp. LFM3's context is
+      used again as it is then: 200 of 200 tokens in a third turn, against 44 of 134.
 - [x] More samplers: Mirostat 1 and 2, typical, XTC, top-n-sigma, dynamic temperature, presence and frequency
       penalties, and a bias on chosen tokens, in llama.cpp's order and with its option names.
 - [x] DRY, llama.cpp's sampler against repeated sequences, and adaptive-p. DRY's penalties match llama.cpp b12711's

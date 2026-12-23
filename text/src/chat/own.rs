@@ -276,6 +276,19 @@ impl OwnTemplate {
             _ => None,
         };
         variables.extend(effort.map(|effort| ("reasoning_effort", effort)));
+        // Where a template lets one choose, what the model thought in earlier
+        // turns stays. So does its context then, which would be read again
+        // from there on. Each family has a name of its own for the choice, and
+        // `preserve_reasoning` is llama.cpp's for all of them.
+        let mut given = choices.variables.iter().rev();
+        let keep = given.find(|(name, _)| name == "preserve_reasoning");
+        let keep = keep.and_then(|(_, keep)| keep.as_bool()).unwrap_or(true);
+        variables.extend([
+            ("preserve_thinking", Value::Bool(keep)),
+            ("clear_thinking", Value::Bool(!keep)),
+            ("truncate_history_thinking", Value::Bool(!keep)),
+            ("drop_thinking", Value::Bool(!keep)),
+        ]);
         for (name, value) in choices.variables {
             let value = Value::from_json(value);
             match variables.iter_mut().find(|(known, _)| known == name) {
@@ -694,6 +707,31 @@ mod tests {
             ("enable_thinking".to_string(), Json::Bool(true)),
         ];
         assert_eq!(with(Thinking::Off, &variables), "q|True||3");
+    }
+
+    /// What was thought in earlier turns stays where a template lets one
+    /// choose, whatever that calls the choice.
+    #[test]
+    fn earlier_reasoning_stays_unless_told_otherwise() {
+        let own = own("{% for m in messages %}{{ m.content }}\
+             {% if preserve_thinking and clear_thinking is false %}({{ m.reasoning_content }})\
+             {% endif %}{% endfor %}");
+        let mut answer = Message::new(Role::Assistant, "b");
+        answer.reasoning = "hm".to_string();
+        let talk = [Message::new(Role::User, "a"), answer];
+        let with = |variables: &[(&str, bool)]| -> String {
+            let variables = variables.iter();
+            let variables = variables.map(|&(name, on)| (name.to_string(), Json::Bool(on)));
+            let variables: Vec<_> = variables.collect();
+            let parts = own.render(&talk, true, Thinking::Default, &[], &variables);
+            parts.unwrap().into_iter().map(|part| part.text).collect()
+        };
+        assert_eq!(with(&[]), "a()b(hm)");
+        assert_eq!(with(&[("preserve_reasoning", false)]), "ab");
+        // The template's own name has the last word.
+        assert_eq!(with(&[("clear_thinking", true)]), "ab");
+        let own_name = [("preserve_reasoning", false), ("preserve_thinking", true)];
+        assert_eq!(with(&own_name), "ab");
     }
 
     /// Prints what is learned from real templates, the `.jinja` files in the
