@@ -950,6 +950,8 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
             // turned already.
             "vfmul.vv v4, v4, v0",
             "vfmul.vv v4, v4, v8",
+            "vmfgt.vf v0, v28, {end}",
+            "vfmerge.vfm v4, v4, {zero}, v0",
             "vfmax.vf v24, v24, {zero}",
             "vfadd.vv v24, v24, v4",
             "vse32.v v24, ({x})",
@@ -963,6 +965,7 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
             p4 = in(freg) scalar::ERF[1], p3 = in(freg) scalar::ERF[2],
             p2 = in(freg) scalar::ERF[3], p1 = in(freg) scalar::ERF[4],
             minus_half = in(freg) -0.5f32, zero = in(freg) 0.0f32,
+            end = in(freg) scalar::GELU_END,
             t = out(reg) _, s = out(reg) _,
         );
     }
@@ -1000,7 +1003,9 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             "vsetvli {t}, {n}, e32, m4, tu, ma",
             "vle32.v v8, ({x})",
             "vfsub.vf v8, v8, {max}",
+            "vmflt.vf v0, v8, {end}",
             exp!(),
+            "vfmerge.vfm v8, v8, {zero}, v0",
             "vse32.v v8, ({x})",
             "vfadd.vv v24, v24, v8",
             "slli {s}, {t}, 2",
@@ -1016,6 +1021,7 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             "vfmv.f.s {sum}, v0",
         ],
             x = inout(reg) x => _, n = inout(reg) n => _, max = in(freg) max,
+            end = in(freg) scalar::SOFTMAX_END, zero = in(freg) 0.0f32,
             sum = out(freg) sum, t = out(reg) _, s = out(reg) _,
         );
         rvv!([

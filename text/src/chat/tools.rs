@@ -12,7 +12,7 @@
 //! - A list of calls as Python writes them (LFM2).
 //! - A notation of its own (Gemma 4).
 //!
-//! gpt-oss and Inkling name the tool in the header of a message, which
+//! gpt-oss, Inkling and Muse name the tool in the header of a message, which
 //! `generate/channels.rs` reads.
 //!
 //! A model whose template knows no tools is told about them in plain words,
@@ -28,6 +28,8 @@ pub use held::Begun;
 #[cfg(test)]
 pub(super) use held::tests::followed;
 pub use live::Live;
+
+use std::sync::LazyLock;
 
 use super::{Message, Role, ToolCall, Vocabulary};
 use crate::grammar::{ANY_WORD, Tags, is_word, kind_of, takes};
@@ -80,6 +82,9 @@ pub enum Syntax {
     Harmony,
     /// In the header as well, the name alone (Inkling).
     Inkling,
+    /// In a message to the tool, as in `to=name`, which holds the call between
+    /// tags of its own (Muse).
+    Muse,
 }
 
 /// What a message of gpt-oss that calls a tool says before its name, as the
@@ -89,6 +94,24 @@ const HARMONY: &str = "<|channel|>commentary to=functions";
 const HARMONY_NAMED: &str = " <|constrain|>json<|message|>";
 /// The markers around a name in Inkling's.
 const INKLING: [&str; 2] = ["<|message_model|>", "<|content_invoke_tool_json|>"];
+/// The markers around a name in the header of Muse's.
+const MUSE: [&str; 2] = [" to=", "<|message|>"];
+
+/// How a message of Muse to a tool has the call. Meta calls the tags ATEM.
+static ATEM: LazyLock<Syntax> = LazyLock::new(|| Syntax::Tagged {
+    open: "<atem:function_calls>\n<atem:invoke name=\"".to_string(),
+    named: "\">".to_string(),
+    tags: Tags {
+        key: "<atem:parameter name=\"".to_string(),
+        keyed: ["\">".to_string(), "\">".to_string()],
+        value: "</atem:parameter>".to_string(),
+        close: "</atem:invoke>\n</atem:function_calls>".to_string(),
+        python: false,
+        cdata: false,
+        lines: false,
+    },
+    again: String::new(),
+});
 
 /// The tool that syntax is learned with.
 pub(super) fn probe_tool() -> Json {
@@ -217,6 +240,9 @@ impl Syntax {
         if turn.contains(INKLING[1]) {
             return Some(Syntax::Inkling);
         }
+        if turn.contains(&format!("{}<atem:function_calls>", MUSE[1])) {
+            return Some(Syntax::Muse);
+        }
         if turn.contains(&format!("call:{PROBE_NAME}{{")) {
             return Some(Syntax::Gemma);
         }
@@ -319,6 +345,7 @@ impl Syntax {
         };
         let close = end.get(value.len()..)?.trim().to_string();
         let again = to_next_call.get(end.len()..).unwrap_or_default();
+        let lines = after[..text].ends_with('\n') && after[text_end..].starts_with('\n');
         // The next call may have another number in its marker.
         let named = before_key.strip_suffix(&key)?.trim();
         let second_named = names.get(1).and_then(|at| {
@@ -337,6 +364,7 @@ impl Syntax {
                 close,
                 python: false,
                 cdata: false,
+                lines,
             },
             again: again.trim().to_string(),
         };
@@ -413,7 +441,7 @@ impl Syntax {
             | Syntax::Tagged { open, .. }
             | Syntax::Python { open, .. } => open,
             Syntax::Gemma => "<|tool_call>",
-            Syntax::Harmony | Syntax::Inkling => "",
+            Syntax::Harmony | Syntax::Inkling | Syntax::Muse => "",
         }
     }
 
@@ -437,7 +465,7 @@ impl Syntax {
 
     /// Whether calls are announced by the header of a message.
     pub fn is_announced(&self) -> bool {
-        matches!(self, Syntax::Harmony | Syntax::Inkling)
+        matches!(self, Syntax::Harmony | Syntax::Inkling | Syntax::Muse)
     }
 
     /// Whether `text`, the text of a control token, is part of how calls are
@@ -474,6 +502,7 @@ impl Syntax {
             }
             Syntax::Gemma => ["<|tool_call>", "<tool_call|>", "<|\"|>"].contains(&text),
             Syntax::Harmony | Syntax::Inkling => false,
+            Syntax::Muse => ATEM.uses(text),
         }
     }
 
@@ -524,6 +553,8 @@ impl Syntax {
             Syntax::Harmony => format!("{HARMONY}.{name}{HARMONY_NAMED}"),
             Syntax::Inkling if name.is_empty() => INKLING[0].to_string(),
             Syntax::Inkling => format!("{}{name}{}", INKLING[0], INKLING[1]),
+            Syntax::Muse if name.is_empty() => MUSE[0].to_string(),
+            Syntax::Muse => format!("{}{name}{}", MUSE[0], MUSE[1]),
         }
     }
 
@@ -645,9 +676,24 @@ impl Syntax {
                     rest = &after[reader.pos..];
                 }
             }
-            Syntax::Harmony | Syntax::Inkling => return None,
+            Syntax::Harmony | Syntax::Inkling | Syntax::Muse => return None,
         }
         (!calls.is_empty()).then_some(calls)
+    }
+
+    /// Reads a call that a header announced: `text` for the tool `name`.
+    pub fn read_announced(&self, name: &str, text: &str, tools: &[Json]) -> Option<ToolCall> {
+        if *self == Syntax::Muse {
+            // The message holds one call, with the name in it.
+            return ATEM.read(text, tools)?.into_iter().next();
+        }
+        let value = Json::parse(text.trim()).ok()?;
+        // Inkling writes the name once more, next to the arguments.
+        let arguments = match (value.get("name"), value.get("args")) {
+            (Some(_), Some(arguments)) => arguments,
+            _ => &value,
+        };
+        Some(new_call(name, arguments))
     }
 }
 
@@ -794,12 +840,15 @@ impl<'t> Tagged<'t> {
 /// What stands around a text with characters that XML has a use for.
 const CDATA: [&str; 2] = ["<![CDATA[", "]]>"];
 
-/// A value without what stands around it: the line ends, and XML's marks for
-/// a text that is no XML.
+/// A value without what stands around it: the line ends where values have lines
+/// of their own, and XML's marks for a text that is no XML.
 fn plain<'t>(value: &'t str, tags: &Tags) -> &'t str {
     let marked = value.trim().strip_prefix(CDATA[0]).filter(|_| tags.cdata);
     if let Some(text) = marked.and_then(|text| text.strip_suffix(CDATA[1])) {
         return text;
+    }
+    if !tags.lines {
+        return value;
     }
     let value = value.strip_prefix('\n').unwrap_or(value);
     value.strip_suffix('\n').unwrap_or(value)

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::channels::Channels;
 use crate::chat::ToolCall;
-use crate::chat::tools::{self, Live, Syntax};
+use crate::chat::tools::{Live, Syntax};
 use crate::grammar::Grammar;
 use crate::json::Json;
 
@@ -249,16 +249,9 @@ impl Watcher {
         let live = self.live.take().filter(|live| !live.calls().is_empty());
         let mut calls = Vec::new();
         for (name, text) in std::mem::take(&mut self.announced) {
-            let text = String::from_utf8_lossy(&text).into_owned();
-            let Ok(value) = Json::parse(text.trim()) else {
-                continue;
-            };
-            // Inkling writes the name once more, next to the arguments.
-            let arguments = match (value.get("name"), value.get("args")) {
-                (Some(_), Some(arguments)) => arguments.clone(),
-                _ => value,
-            };
-            calls.push(tools::new_call(&name, &arguments));
+            let ToolUse { syntax, tools, .. } = &*self.tools;
+            let text = String::from_utf8_lossy(&text);
+            calls.extend(syntax.read_announced(&name, &text, tools));
         }
         let mut rest = std::mem::take(&mut self.held);
         if let Some(written) = self.written.take() {
@@ -271,7 +264,7 @@ impl Watcher {
             }
         }
         let (calls, whole) = match live {
-            Some(live) => live.settle(calls),
+            Some(live) => live.settle(calls, cut),
             None => (calls, true),
         };
         (rest, calls, whole)
@@ -467,6 +460,7 @@ mod tests {
             close: marks("</function>\n</tool_call>"),
             python: false,
             cdata: false,
+            lines: true,
         };
         let syntax = Syntax::Tagged {
             open: marks("<tool_call>\n<function="),
@@ -659,5 +653,18 @@ mod tests {
         assert!(rest.is_empty());
         let calls: Vec<&str> = calls.iter().map(|call| call.arguments.as_str()).collect();
         assert_eq!(calls, ["{\"city\":\"Oslo\"}", "{}"]);
+
+        // Muse's messages to a tool, the second of which was cut.
+        let mut watcher = self::watcher(Syntax::Muse, "");
+        let begun = b"<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n\
+                      <atem:parameter name=\"city\">Os";
+        let end = b"lo</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        watcher.push_announced(1, "get_weather", begun);
+        watcher.push_announced(1, "get_weather", end);
+        watcher.push_announced(2, "get_weather", begun);
+        let (_, calls, whole) = watcher.finish(true);
+        let calls: Vec<&str> = calls.iter().map(|call| call.arguments.as_str()).collect();
+        assert_eq!(calls, ["{\"city\":\"Oslo\"}", "{\"city\":\"Os"]);
+        assert!(!whole);
     }
 }

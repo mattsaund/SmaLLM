@@ -438,7 +438,7 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "kimik25" | "kimik31") => ("<|media_begin|>", "<|media_end|>"),
         (Kind::Image, "exaone4_5") => ("<vision>", "</vision>"),
         (Kind::Image, "inkling2v") => ("<|content_image|>", ""),
-        (Kind::Image, "muse-glimmer") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "muse-glimmer" | "muse-glimmer-1.5") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "minimax_m3") => ("]<]start of image[>[", "]<]end of image[>["),
         (Kind::Image, "yasa2") => ("<image>", "</image>"),
         (Kind::Image, "sensenova_u1") => ("<img>", "</img>"),

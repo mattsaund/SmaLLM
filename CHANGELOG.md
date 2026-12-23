@@ -147,11 +147,30 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a second one or left one out without a word, among them those of Qwen3.5,
   Mistral, DeepSeek R1 and gpt-oss.
 - Chats with K2 Horizon go on after the first answer, which its template refused.
+  What it thinks is told from what it answers, and its calls of tools are read.
 - **`smallm perplexity` asks questions**: HellaSwag's, WinoGrande's, and those of
   MMLU, ARC and TruthfulQA, or one's own as lines of JSON. It also measures the KL
   divergence, which says what quantizing cost a model (`--save-logits`,
   `--kl-divergence`). The files are llama.cpp's, and so are the results.
-  What it thinks is told from what it answers, and its calls of tools are read.
+- **Muse Glimmer and Muse Spark** say to whom each message goes, and the engine
+  reads that now: what they think stays out of the answer, and their calls of
+  tools are read, streamed and held to the tools. Muse Glimmer 1.5 sees images,
+  through its own encoder.
+- Muse Glimmer reads a photo in 6.3 seconds on 8 cores of an i7-14700K, where it
+  took 62. Its network puts out many numbers next to zero, which processors are
+  slow to multiply. They are zero now, which no result shows.
+- Prompts for Muse Glimmer begin with its beginning token. Its files name one,
+  and SmaLLM left it out, as Inkling 2, whose text splits the same way, has none.
+- Tokenizers of the `qwen4` and `bilge` families.
+- **`--think max`** asks for the most effort that a model's template knows, as
+  `reasoning_effort` with `xhigh` or `max` does in a request. Muse and Inkling 2
+  have levels above high. `--think off` is the least for Muse Glimmer, which
+  always thinks.
+- **Templates that show a model the JSON it is asked for** get the schema: Muse,
+  DeepSeek V4, Kimi K3, Command A+ and Solar Open. Muse Glimmer thinks for 62
+  tokens before such an answer, where it thought for over 900 without.
+- A file that a model writes with a call keeps the line break at its end, in the
+  16 notations that put values between tags without lines of their own.
 - An argument that is not valid UTF-8 is refused with a message. It used to
   crash the program.
 

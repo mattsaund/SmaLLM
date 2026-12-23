@@ -689,6 +689,16 @@ pub(super) const ERF: [f32; 5] = [
     0.254_829_6,
 ];
 
+/// Beyond this [`Kernels::gelu_exact`] is the input or zero. What it leaves out
+/// is below 3e-32. Results of 1e-38 and less would be denormal, and a
+/// processor may take a hundred times as long to multiply by those. Most
+/// numbers in the networks of Muse Glimmer's encoder are that far out.
+pub(super) const GELU_END: f32 = 12.0;
+
+/// Powers of `e` below this are zero in [`Kernels::softmax`], for the same
+/// reason. Their share of the sum is less than a float can tell.
+pub(super) const SOFTMAX_END: f32 = -70.0;
+
 /// See [`Kernels::gelu_exact`]: `x / 2 * (1 + erf(x / sqrt(2)))`.
 ///
 /// What the approximation takes off one for a positive `x` is all there is
@@ -707,8 +717,16 @@ pub(super) unsafe fn gelu_exact_impl(x: *mut f32, n: usize) {
             p = p * t + factor;
         }
         let rest = 0.5 * size * (p * t) * exp_approx(-0.5 * size * size);
+        let rest = if size > GELU_END { 0.0 } else { rest };
         *value = value.max(0.0) - rest;
     }
+}
+
+/// The power of `e` for a score that is `x` from the highest.
+#[inline(always)]
+pub(super) fn softmax_power(x: f32) -> f32 {
+    let power = exp_approx(x);
+    if x < SOFTMAX_END { 0.0 } else { power }
 }
 
 /// See [`Kernels::softmax`].
@@ -735,7 +753,7 @@ pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
     // Exponentiate first and sum second: a sum inside the first loop would
     // have to run in order and would stop it from vectorizing.
     for value in x.iter_mut() {
-        *value = exp_approx(*value - max);
+        *value = softmax_power(*value - max);
     }
     let mut lanes = [0.0f32; LANES];
     let mut chunks = x.chunks_exact(LANES);

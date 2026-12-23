@@ -624,8 +624,9 @@ The loop in `generate.rs` does the bookkeeping around it:
   oldest turns are left out and the system message is kept.
 - **It keeps reasoning apart.** Thinking models write their reasoning
   between `<think>` tags, in Gemma 4's `<|channel>thought` block, in
-  Inkling 2's `<|content_thinking|>` messages or, in OpenAI's Harmony
-  format, on a channel other than the final one. A small state machine
+  Inkling 2's `<|content_thinking|>` messages, in OpenAI's Harmony format on a
+  channel other than the final one or, in Muse's messages, to themselves
+  (`to=self`). A small state machine
   follows those markers, so the reasoning can be shown faint, sent as its
   own field, or left out, and the markers never reach the output.
 
@@ -758,7 +759,9 @@ Where a file has no template that runs, one of sixteen formats built in is
 used, recognized from the template text and written out by hand
 (`chat/builtin.rs`). Those write each model's switch for thinking themselves.
 For a model's own template the switch is a variable: `enable_thinking`,
-`thinking` or `reasoning_effort`.
+`thinking`, `disable_reasoning` or `reasoning_effort`, which gets the template's
+own word for the most effort. `response_format` tells it what JSON the answer is
+held to.
 
 ### Tool calls
 
@@ -767,15 +770,16 @@ knows none of them by name. It has the template write a call with a name and
 arguments it made up, next to a plain answer, and reads the syntax off the
 difference: JSON objects after a marker, a name and JSON with a marker
 between them, markers around each argument, or calls as Python writes them.
-Writing two calls shows what comes between them. gpt-oss, Inkling and Gemma 4
-have notations of their own.
+Writing two calls shows what comes between them, and a value of several lines
+whether its marker stands on a line of its own. gpt-oss, Inkling, Gemma 4 and
+Muse have notations of their own.
 
 While an answer is written, `generate/calls.rs` holds back text that could be
 the beginning of a call. From a call on, nothing is answer any more. The call is
 held to a grammar, which `chat/tools/held.rs` makes of the tools and the notation,
-so it always names a tool there is, with arguments that tool takes. gpt-oss and
-Inkling name the tool in the header of a message, and are held from there on. A
-model that has to call a tool finds its call begun at the end of the prompt.
+so it always names a tool there is, with arguments that tool takes. gpt-oss,
+Inkling and Muse name the tool in the header of a message, and are held from there
+on. A model that has to call a tool finds its call begun at the end of the prompt.
 
 `grammar/schema.rs` writes the values of a schema in each notation: JSON,
 Python's literals, Gemma 4's, and values between markers. A text between markers

@@ -540,7 +540,7 @@ engine and explains the design choices.
 | read another kind of tool call | `Syntax` in `text/src/chat/tools.rs`: learning it, reading it whole and in `tools/live.rs` while it grows, its grammar in `tools/held.rs`, and a case in the tests of `own.rs` |
 | add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`cli/src/commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`request.rs`) |
 | follow another JSON schema keyword | `Converter` in `text/src/grammar/schema.rs`, with a case in its `tests.rs` |
-| add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
+| add a word splitting rule | add it to `LATER` in `tools/gen_pretok.py`, and run that on llama.cpp b12870. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
 | add a command | a file in `cli/src/commands/` and a line in `lib.rs`. Then run `tools/man.py`, which writes the manual page |
 | add or change an option | its `Spec` in the command's file. Then run `tools/man.py`: a test fails while the manual page lacks it |
 | add an API endpoint | `route` in `cli/src/server/api.rs` |

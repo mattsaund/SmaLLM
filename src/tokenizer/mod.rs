@@ -331,7 +331,7 @@ impl Tokenizer {
             Kind::Unigram => (None, Some(1)),
             Kind::Rwkv => (None, None),
         };
-        let bos = read_id("tokenizer.ggml.bos_token_id", default_bos).filter(|_| !pre.no_bos);
+        let bos = read_id("tokenizer.ggml.bos_token_id", default_bos);
         let eos = read_id("tokenizer.ggml.eos_token_id", default_eos);
         let mut eot = read_id("tokenizer.ggml.eot_token_id", None);
         let eom = read_id("tokenizer.ggml.eom_token_id", None);

@@ -147,7 +147,9 @@ impl Vision {
             "magevl" => Ok(Vision::MageVl(Box::new(MageVl::bind(projector)?))),
             "phi4" => Ok(Vision::Phi4(Box::new(Phi4::bind(projector)?))),
             "inkling2v" => Ok(Vision::Inkling(Box::new(Inkling::bind(projector)?))),
-            "muse-glimmer" => Ok(Vision::Glimmer(Box::new(Glimmer::bind(projector)?))),
+            "muse-glimmer" | "muse-glimmer-1.5" => {
+                Ok(Vision::Glimmer(Box::new(Glimmer::bind(projector)?)))
+            }
             "deepseek4v" | "deepseek41v" => {
                 Ok(Vision::DeepseekV4(Box::new(DeepseekV4::bind(projector)?)))
             }

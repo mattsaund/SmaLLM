@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use super::{
-    CDATA, Literals, Style, Syntax, Tagged, begins, called, clear_of, new_call, parameters, plain,
-    quoted, skip, skip_anywhere, split, value_of,
+    ATEM, CDATA, Literals, Style, Syntax, Tagged, begins, called, clear_of, new_call, parameters,
+    plain, quoted, skip, skip_anywhere, split, value_of,
 };
 use crate::chat::ToolCall;
 use crate::grammar::Tags;
@@ -68,9 +68,9 @@ impl Live {
             let found = match &self.syntax {
                 Syntax::Json { .. } => self.json(rest),
                 Syntax::Named { .. } => self.named(rest),
-                Syntax::Tagged { .. } => self.tagged(rest),
+                Syntax::Tagged { .. } => self.tagged(&self.syntax, rest),
                 Syntax::Python { .. } | Syntax::Gemma => self.literals(rest),
-                Syntax::Harmony | Syntax::Inkling => Found::Nothing,
+                Syntax::Harmony | Syntax::Inkling | Syntax::Muse => Found::Nothing,
             };
             let Some((fresh, end)) = self.take(found) else {
                 break;
@@ -100,6 +100,7 @@ impl Live {
                 Some(arguments) => Found::Call(name.to_string(), compact(arguments).0, None),
                 None => Found::Nothing,
             },
+            false if self.syntax == Syntax::Muse => self.tagged(&ATEM, text),
             false if start.is_empty() => Found::Nothing,
             false => Found::Strange,
         };
@@ -147,16 +148,19 @@ impl Live {
 
     /// What becomes of `read`, the calls of the whole text, after some were
     /// reported: those stay as they were. The second value tells whether every
-    /// call is whole.
-    pub fn settle(&self, mut read: Vec<ToolCall>) -> (Vec<ToolCall>, bool) {
+    /// call is whole. A text that was `cut` may have ended in one.
+    pub fn settle(&self, mut read: Vec<ToolCall>, cut: bool) -> (Vec<ToolCall>, bool) {
         let mut whole = true;
         for (index, known) in self.calls.iter().enumerate() {
             match read.get_mut(index) {
                 Some(call) if call.name == known.name => {
                     call.id.clone_from(&known.id);
-                    // White space and the spelling of numbers may differ.
-                    if !call.arguments.starts_with(&known.arguments) {
-                        whole &= Json::parse(&known.arguments).is_ok();
+                    // White space and the spelling of numbers may differ. Tags
+                    // around the arguments do not tell that one is missing.
+                    let is_whole = Json::parse(&known.arguments).is_ok();
+                    let ends = is_whole || !cut;
+                    if !ends || !call.arguments.starts_with(&known.arguments) {
+                        whole &= is_whole;
                         call.arguments.clone_from(&known.arguments);
                     }
                 }
@@ -274,14 +278,14 @@ impl Live {
         Found::Call(called(name, &self.tools).to_string(), arguments, end)
     }
 
-    /// Markers before the name and each argument.
-    fn tagged(&self, text: &str) -> Found {
+    /// Markers before the name and each argument, as `syntax` has them.
+    fn tagged(&self, syntax: &Syntax, text: &str) -> Found {
         let Syntax::Tagged {
             open,
             named,
             tags,
             again,
-        } = &self.syntax
+        } = syntax
         else {
             return Found::Strange;
         };
@@ -526,7 +530,7 @@ pub(super) mod tests {
             states.extend(calls.last().map(|call| call.arguments.clone()));
         }
         let read = syntax.read(text, tools).unwrap();
-        let (settled, whole) = live.settle(read.clone());
+        let (settled, whole) = live.settle(read.clone(), false);
         assert!(whole, "{text}");
         assert_eq!(settled.len(), read.len());
         for (index, (settled, read)) in settled.iter().zip(&read).enumerate() {
@@ -561,6 +565,7 @@ pub(super) mod tests {
                 close: "</function>".to_string(),
                 python: true,
                 cdata: true,
+                lines: true,
             },
             again: "<function name=\"".to_string(),
         };
@@ -668,6 +673,7 @@ pub(super) mod tests {
                 close: "</function>\n</tool_call>".to_string(),
                 python: false,
                 cdata: false,
+                lines: true,
             },
             again: "<tool_call>\n<function=".to_string(),
         };
@@ -701,6 +707,7 @@ pub(super) mod tests {
                 close: String::new(),
                 python: false,
                 cdata: false,
+                lines: true,
             },
             again: "</tool_call><tool_call>".to_string(),
         };
@@ -775,6 +782,25 @@ pub(super) mod tests {
             assert_eq!(grown, wanted);
         }
         assert_eq!(live.calls().len(), 4);
+
+        // Muse writes texts as they are, white space and all.
+        let mut live = Live::new(Syntax::Muse, tools());
+        let text = "<atem:function_calls>\n<atem:invoke name=\"weather\">\n\
+                    <atem:parameter name=\"city\"> Rome <b>\"\n</atem:parameter>\n\
+                    <atem:parameter name=\"days\">3</atem:parameter>\n\
+                    </atem:invoke>\n</atem:function_calls>";
+        let mut states = Vec::new();
+        for end in 1..=text.len() {
+            if live.follow_announced(1, "weather", &text[..end]) {
+                states.push(live.calls()[0].arguments.clone());
+            }
+        }
+        assert!(states.windows(2).all(|two| two[1].starts_with(&two[0])));
+        assert!(states.len() > 8, "{states:?}");
+        let whole = "{\"city\":\" Rome <b>\\\"\\n\",\"days\":3}";
+        assert_eq!(states.last().unwrap(), whole);
+        let read = Syntax::Muse.read_announced("weather", text, &tools());
+        assert_eq!(read.unwrap().arguments, whole);
     }
 
     /// Tools that there are not, and text that is no call, are left to the end.
@@ -794,7 +820,7 @@ pub(super) mod tests {
         // One that the answer breaks off in stays as far as it was reported.
         let mut live = Live::new(Syntax::generic(), tools());
         assert!(live.follow("<tool_call>{\"name\": \"now\", \"arguments\": {\"city\": \"O"));
-        let (calls, whole) = live.settle(Vec::new());
+        let (calls, whole) = live.settle(Vec::new(), true);
         assert!(!whole);
         assert_eq!(calls[0].arguments, "{\"city\":\"O");
     }

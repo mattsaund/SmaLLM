@@ -473,7 +473,9 @@ fn translate(body: &Json) -> Result<Json, String> {
     }
     if let Some(config) = body.get("output_config") {
         match config.get("effort").and_then(Json::as_str) {
-            Some(effort @ ("low" | "medium")) => set("reasoning_effort", Json::string(effort)),
+            Some(effort @ ("low" | "medium" | "xhigh" | "max")) => {
+                set("reasoning_effort", Json::string(effort));
+            }
             Some(_) => set("reasoning_effort", Json::string("high")),
             None => {}
         }
@@ -515,7 +517,7 @@ mod tests {
                 "output_config": {"effort": "max", "format": {"type": "json_schema",
                                   "schema": {"type": "array"}}}}"#,
         );
-        let expected = r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather?"},{"role":"assistant","content":"I look.","reasoning_content":"Hm.","tool_calls":[{"id":"a","type":"function","function":{"name":"weather","arguments":{"city":"Oslo"}}}]},{"role":"tool","content":"Rain","tool_call_id":"a"}],"max_tokens":50,"stop":["X"],"stream":true,"tools":[{"type":"function","function":{"name":"weather","description":"d","parameters":{"type":"object"}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"parallel_tool_calls":false,"chat_template_kwargs":{"enable_thinking":true},"reasoning_budget":1024,"reasoning_effort":"high","json_schema":{"type":"array"}}"#;
+        let expected = r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather?"},{"role":"assistant","content":"I look.","reasoning_content":"Hm.","tool_calls":[{"id":"a","type":"function","function":{"name":"weather","arguments":{"city":"Oslo"}}}]},{"role":"tool","content":"Rain","tool_call_id":"a"}],"max_tokens":50,"stop":["X"],"stream":true,"tools":[{"type":"function","function":{"name":"weather","description":"d","parameters":{"type":"object"}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"parallel_tool_calls":false,"chat_template_kwargs":{"enable_thinking":true},"reasoning_budget":1024,"reasoning_effort":"max","json_schema":{"type":"array"}}"#;
         assert_eq!(body.to_text(), expected);
         // And the engine reads it.
         let defaults = smallm::SamplerConfig::default();

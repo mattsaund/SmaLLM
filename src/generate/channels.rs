@@ -11,8 +11,13 @@ pub(super) enum To {
     Call,
 }
 
+/// What comes before the name of whom a message of Muse is for, and who that may
+/// be besides a tool. Only the first is not for the user to read.
+const TO: &str = "to=";
+const OTHERS: [&str; 3] = ["self", "user", "commentary"];
+
 /// Follows which part of its output a model is writing: its reasoning or
-/// its answer. Four conventions are known.
+/// its answer. Five conventions are known.
 ///
 /// - `<think>` and `</think>` around the reasoning (Qwen3, DeepSeek R1).
 ///   A prompt may open the reasoning itself, and then the model starts
@@ -31,6 +36,11 @@ pub(super) enum To {
 ///   `<|content_thinking|>` is reasoning, and text after `<|content_text|>`
 ///   is the answer. Text after `<|content_invoke_tool_json|>` is a call of
 ///   the tool named before it. None of these tokens is output.
+/// - Muse's messages. The header of each says whom it is for, as in
+///   `<|start|>assistant to=self<|message|>`, and `<|eom|>` ends all but the
+///   last. What a model tells itself is reasoning. The user reads what is for
+///   `user` and for `commentary`, and anyone else is a tool. Headers are not
+///   output.
 pub(super) struct Channels {
     /// `<think>` and `</think>`, and other pairs like it.
     think: Vec<(u32, u32)>,
@@ -49,12 +59,14 @@ pub(super) struct Channels {
     inkling: Option<[u32; 4]>,
     /// Inkling 2's `<|content_invoke_tool_json|>`.
     invoke: Option<u32>,
+    /// Muse's `<|start|>`, `<|message|>` and `<|eom|>`.
+    muse: Option<[u32; 3]>,
     /// Harmony's `<|constrain|>`, which can sit in a header.
     constrain: Option<u32>,
     /// What the text now belongs to.
     to: To,
-    /// The header being read, in Harmony and Inkling. Each channel in it
-    /// starts a line.
+    /// The header being read, in Harmony, Inkling and Muse. Each channel in
+    /// Harmony's starts a line.
     header: Option<Vec<u8>>,
     /// How many calls headers announced, and the name in the last.
     pub calls: usize,
@@ -70,7 +82,13 @@ impl Channels {
     /// as answer.
     pub fn new(tokenizer: &Tokenizer, prompt: &[u32], enabled: bool) -> Channels {
         let find = |text: &str| tokenizer.find(text.as_bytes()).filter(|_| enabled);
-        let tags = ["think", "ifm|think", "ifm|think_fast", "ifm|think_faster"];
+        let tags = [
+            "think",
+            "mm:think",
+            "ifm|think",
+            "ifm|think_fast",
+            "ifm|think_faster",
+        ];
         let pair = |tag| find(&format!("<{tag}>")).zip(find(&format!("</{tag}>")));
         let think: Vec<(u32, u32)> = tags.into_iter().filter_map(pair).collect();
         let gemma = find("<|channel>").zip(find("<channel|>"));
@@ -96,6 +114,11 @@ impl Channels {
             }
             _ => None,
         };
+        let muse = match (find("<|start|>"), find("<|message|>"), find("<|eom|>")) {
+            (Some(start), Some(message), Some(end)) => Some([start, message, end]),
+            _ => None,
+        };
+        let harmony = harmony.filter(|_| muse.is_none());
         let opened = opens_thought(&think, prompt);
         let to = match opened {
             Some(_) => To::Reasoning,
@@ -110,6 +133,7 @@ impl Channels {
             harmony,
             inkling,
             invoke: find("<|content_invoke_tool_json|>"),
+            muse,
             constrain: find("<|constrain|>"),
             to,
             header: None,
@@ -119,6 +143,7 @@ impl Channels {
         };
         // A prompt may end inside a message, or in the header of one.
         let framed = harmony.or(inkling).map(|[start, .., end]| (start, end));
+        let framed = framed.or(muse.map(|[start, _, end]| (start, end)));
         let begun = framed.and_then(|(start, end)| {
             let at = prompt.iter().rposition(|&token| token == start)?;
             Some(&prompt[at..]).filter(|message| !message.contains(&end))
@@ -147,6 +172,12 @@ impl Channels {
     /// that it can be no other header.
     pub fn calling(&self, must: bool) -> Option<&str> {
         let header = std::str::from_utf8(self.header.as_ref()?).ok()?;
+        if self.muse.is_some() {
+            // It may still become the name of someone who is no tool.
+            let (_, name) = header.split_once(TO)?;
+            let other = OTHERS.iter().any(|other| other.starts_with(name));
+            return (must || !other).then_some(name);
+        }
         match self.harmony {
             Some(_) => header.split_once("to=functions").map(|(_, name)| name),
             // Nothing else stands in Inkling's as text.
@@ -170,6 +201,9 @@ impl Channels {
         if let Some([message, _, text, end]) = self.inkling {
             return vec![end, message, text];
         }
+        if let Some([start, message, end]) = self.muse {
+            return [vec![end, start], text("assistant to=user"), vec![message]].concat();
+        }
         match (self.gemma, self.think.get(self.pair)) {
             (Some((_, close)), _) => vec![close],
             // K2 Horizon goes on right after it.
@@ -188,6 +222,7 @@ impl Channels {
         markers.extend(self.gemma.map(|(open, _)| open));
         markers.extend(self.harmony.into_iter().flatten());
         markers.extend(self.inkling.into_iter().flatten());
+        markers.extend(self.muse.into_iter().flatten());
         markers.extend(self.constrain);
         markers
     }
@@ -243,6 +278,30 @@ impl Channels {
                 return None;
             }
             if token == end || Some(token) == self.constrain {
+                return None;
+            }
+            if let Some(header) = &mut self.header {
+                header.extend_from_slice(piece);
+                return None;
+            }
+        }
+        if let Some([start, message, end]) = self.muse {
+            if token == start {
+                self.header = Some(Vec::new());
+                return None;
+            }
+            if token == message {
+                if let Some(header) = self.header.take() {
+                    let header = String::from_utf8_lossy(&header);
+                    let to = header.split_once(TO).map_or("user", |(_, to)| to.trim());
+                    match OTHERS.iter().position(|other| *other == to) {
+                        Some(other) => self.think(other == 0),
+                        None => self.announce(to.to_string()),
+                    }
+                }
+                return None;
+            }
+            if token == end {
                 return None;
             }
             if let Some(header) = &mut self.header {
@@ -361,6 +420,7 @@ pub(super) mod tests {
             harmony,
             inkling: None,
             invoke: None,
+            muse: None,
             constrain: Some(5),
             to: To::Answer,
             header: None,
@@ -570,6 +630,57 @@ pub(super) mod tests {
         assert!(router.think.is_empty() && router.gemma.is_none() && router.harmony.is_none());
         // A router that is off finds no markers.
         assert_eq!(Channels::new(&tokenizer, &[], false).inkling, None);
+    }
+
+    #[test]
+    fn muse_says_whom_each_message_is_for() {
+        let muse = |tokens: &[(u32, &str)]| {
+            let mut router = channels(None, None);
+            router.muse = Some([50, 51, 52]);
+            let written = route(&mut router, tokens);
+            (written, router)
+        };
+        let ((answer, reasoning), router) = muse(&[
+            (50, ""),
+            (20, "assistant"),
+            (21, " to"),
+            (22, "=self"),
+            (51, ""),
+            (23, "Seven"),
+            (24, " times six."),
+            (52, ""),
+            (50, ""),
+            (20, "assistant"),
+            (21, " to"),
+            (25, "=user"),
+            (51, ""),
+            (26, "\n42"),
+        ]);
+        assert_eq!((&answer[..], &reasoning[..]), ("42", "Seven times six."));
+        assert!(router.answering() && router.calls == 0);
+        // What it says while it goes on working is for the user as well, and
+        // so is a message for nobody in particular.
+        for to in [" to=commentary", ""] {
+            let ((answer, _), _) = muse(&[(50, ""), (27, to), (51, ""), (28, "Hi.")]);
+            assert_eq!(answer, "Hi.");
+        }
+        let (_, router) = muse(&[(50, ""), (27, "assistant to=get.weather"), (51, "")]);
+        assert_eq!((router.calls, &router.called[..]), (1, "get.weather"));
+        // The name of a tool shows once it can be no other.
+        for (header, name) in [
+            ("assistant", None),
+            ("assistant to=", None),
+            ("assistant to=comment", None),
+            ("assistant to=user", None),
+            ("assistant to=user_of", Some("user_of")),
+            ("assistant to=ge", Some("ge")),
+        ] {
+            let (_, router) = muse(&[(50, ""), (27, header)]);
+            assert_eq!(router.calling(false), name, "{header}");
+            assert!(!router.answering() && !router.reasoning());
+        }
+        let (_, router) = muse(&[(50, ""), (27, "assistant to=")]);
+        assert_eq!(router.calling(true), Some(""));
     }
 
     #[test]

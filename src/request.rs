@@ -696,9 +696,12 @@ impl Job {
             },
             keep: tokens_back("n_keep"),
             thinking,
-            variables: match arguments {
-                Some(Json::Object(variables)) => variables.clone(),
-                _ => Vec::new(),
+            variables: {
+                let mut variables: Vec<_> = shown_format(body).into_iter().collect();
+                if let Some(Json::Object(more)) = arguments {
+                    variables.extend(more.iter().cloned());
+                }
+                variables
             },
             tools: Arc::new(tools),
             tool_choice,
@@ -843,6 +846,29 @@ fn grammar(body: &Json) -> Result<Option<Grammar>, String> {
     }
 }
 
+/// The JSON that a request wants, as the variable `response_format` of chat
+/// templates. Some of them tell the model about it, which does better when it
+/// knows what it is held to.
+fn shown_format(body: &Json) -> Option<(String, Json)> {
+    let given = |name: &str| body.get(name).filter(|value| **value != Json::Null);
+    let format = given("response_format").cloned();
+    let format = format.filter(|format| {
+        let kind = format.get("type").and_then(Json::as_str);
+        matches!(kind, Some("json_object" | "json_schema"))
+    });
+    let format = format.or_else(|| given("json_schema").map(as_response_format));
+    format.map(|format| ("response_format".to_string(), format))
+}
+
+/// A schema in the form of OpenAI's `response_format`.
+pub fn as_response_format(schema: &Json) -> Json {
+    let named = [("name", Json::string("answer")), ("schema", schema.clone())];
+    Json::object([
+        ("type", Json::string("json_schema")),
+        ("json_schema", Json::object(named)),
+    ])
+}
+
 /// What a grammar waits for, as llama.cpp takes it: with `grammar_lazy`, a
 /// list of `grammar_triggers`, tokens and words. Other servers have patterns
 /// too.
@@ -882,8 +908,8 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
         Some("none") => Some(Thinking::Off),
         Some("minimal" | "low") => Some(Thinking::Low),
         Some("medium") => Some(Thinking::Medium),
-        // No model here knows of more.
-        Some("high" | "xhigh" | "max") => Some(Thinking::High),
+        Some("high") => Some(Thinking::High),
+        Some("xhigh" | "max") => Some(Thinking::Max),
         Some(other) => {
             return Err(format!(
                 "'reasoning_effort' is none, minimal, low, medium, high, xhigh or max, not \
@@ -1343,9 +1369,44 @@ mod tests {
             Ok(Some(Thinking::Off))
         );
         for most in ["xhigh", "max"] {
-            assert_eq!(thinking_choice(None, Some(most)), Ok(Some(Thinking::High)));
+            assert_eq!(thinking_choice(None, Some(most)), Ok(Some(Thinking::Max)));
         }
         assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "loud"}}"#)).is_err());
+    }
+
+    /// Templates learn what JSON the answer is held to, however the request
+    /// says it, and a variable of the request's own wins over that.
+    #[test]
+    fn templates_see_the_wanted_format() {
+        let shown = |more: &str| -> Vec<String> {
+            let body = format!(r#"{{"messages": [{{"role": "user", "content": "Hi"}}]{more}}}"#);
+            let variables = job(&body, Kind::Chat).unwrap().variables;
+            let all = variables.iter();
+            all.map(|(name, value)| format!("{name}={}", value.to_text()))
+                .collect()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(shown(""), none);
+        assert_eq!(shown(r#", "response_format": {"type": "text"}"#), none);
+        let object = r#"{"type":"json_object"}"#;
+        assert_eq!(
+            shown(&format!(r#", "response_format": {object}"#)),
+            [format!("response_format={object}")]
+        );
+        let schema =
+            r#"{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"array"}}}"#;
+        let wanted = format!("response_format={schema}");
+        assert_eq!(
+            shown(&format!(r#", "response_format": {schema}"#)),
+            [&wanted[..]]
+        );
+        assert_eq!(
+            shown(r#", "json_schema": {"type": "array"}"#),
+            [&wanted[..]]
+        );
+        let own =
+            r#", "json_schema": {"type": "array"}, "chat_template_kwargs": {"response_format": 1}"#;
+        assert_eq!(shown(own), [&wanted[..], "response_format=1"]);
     }
 
     #[test]

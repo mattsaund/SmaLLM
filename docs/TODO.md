@@ -104,6 +104,8 @@ The leads in speed, memory and size have to hold. These come first:
       and merged in them. Rows only: its model, 17.6 GB, is too large to keep for a golden test.
 - [x] Muse Glimmer's: fifty blocks with a 2D rope in windows of 32 by 32 patches, a channel-first pixel shuffle and
       a three-map adapter. Rows only, against llama.cpp and a computation in double precision.
+- [x] Muse Glimmer 1.5's, with a patch kernel for each of two frames, and its positions the other way around. The rows
+      are those of a patched llama.cpp, and the 30B model answers questions about a photo as llama.cpp b13642 does.
 - [x] Muse Spark's encoder of sounds: a pyramid of causal convolutions over the waveform at 24 kHz. Rows only.
 - [x] DeepSeek-V4.1's: a ViT with Qwen's 2D rope, an aligner of 3 by 3 squares and a block with start, newline and
       end rows from the file. Rows only. DeepSeek-V4's (`deepseek4v`, the same with another block) has no file
@@ -238,6 +240,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 ### Later, for models
 
+- [ ] What llama.cpp has gained between b12870 and b13642: the architectures `aion`, `bienenelfe1`, `clef2`,
+      `clef-omni`, `cohere_asr_v2`, `ergo`, `nemochonk` and `quark`, the encoders `cohere_asr_v2`, `fish_rt_a`,
+      `reverb_spkenc` and `voxcpm2_spkenc`, and the voice `reverb_gen`.
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
       them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
       Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
@@ -546,10 +551,14 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       on Qwen3, Qwen3.5, Llama 3.2, LFM2, LFM2.5, LFM3, Granite 4.0, Gemma 4, gpt-oss and Inkling 2 Mini, and on Gemma
       3 and SmolLM2, whose templates have no tools.
 - [x] Calls held to the tools' schemas in every notation: JSON, markers around each argument (LFM3, Qwen3-Coder, GLM),
-      Python's (LFM2), Gemma 4's, and those that a header announces (gpt-oss, Inkling). What the 77 chat templates in
-      llama.cpp's repository write of calls fits, and is read back as it was.
-- [ ] Calls in the notations of MiniMax M3, Muse Glimmer and Muse Spark. Their templates show tools, but how they write
-      calls is not learned, so they are told about tools in words.
+      Python's (LFM2), Gemma 4's, and those that a header announces (gpt-oss, Inkling, Muse). What the 77 chat
+      templates in llama.cpp's repository write of calls fits, and is read back as it was.
+- [x] The messages of Muse Glimmer and Muse Spark, which say to whom they go: themselves, the user or a tool. Tried on
+      Muse Glimmer 1.5 30B.
+- [x] The schema of a JSON answer shown to the models whose templates have a place for it.
+- [ ] Calls in MiniMax M3's notation. Its template shows tools, but how it writes calls is not learned, since a tag has
+      the name of an argument in its end as well, and lists and objects are tags within tags. It is told about tools in
+      words. The smallest files of it take 129 GB.
 - [ ] Tool calls tried on real Mistral and DeepSeek models. Their syntax is learned from their templates, and the tests
       cover reading it.
 - [x] Arguments of a tool call streamed as they are written, in OpenAI's, Anthropic's and the realtime API. Ollama's API

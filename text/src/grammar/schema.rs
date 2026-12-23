@@ -141,6 +141,8 @@ pub struct Tags {
     pub python: bool,
     /// Texts may stand in a CDATA section, as in XML.
     pub cdata: bool,
+    /// A value stands on lines of its own, whose ends are none of it.
+    pub lines: bool,
 }
 
 /// Which values are meant, where the marker before a value tells texts from
@@ -595,9 +597,14 @@ impl<'a, 'b> Converter<'a, 'b> {
             Notation::Gemma => between(GEMMA_QUOTE, Spelling::Plain('<')),
             Notation::Tags | Notation::Tagged if self.kinds == Kinds::Others => Ok(never()),
             Notation::Tags | Notation::Tagged => {
-                let end = self.build.tags.as_ref();
-                let end = end.and_then(|tags| tags.value.chars().next());
-                let line = || optional(literal("\n"));
+                let tags = self.build.tags.as_ref();
+                let end = tags.and_then(|tags| tags.value.chars().next());
+                // The line ends are part of a text that has no lines of its own.
+                let lines = tags.is_some_and(|tags| tags.lines);
+                let line = || match lines {
+                    true => optional(literal("\n")),
+                    false => empty(),
+                };
                 let inner = inner(Spelling::Plain(end.unwrap_or('<')))?;
                 Ok(Node::Sequence(vec![line(), inner, line(), rule("end")]))
             }

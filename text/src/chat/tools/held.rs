@@ -6,7 +6,7 @@
 //! What stands around the names and values is spelled the way the model's
 //! template spells it, but for the white space between tags.
 
-use super::{INKLING, Syntax, name_of, split};
+use super::{ATEM, INKLING, MUSE, Syntax, name_of, split};
 use crate::grammar::{
     ANY_WORD, Builder, Grammar, Node, Notation, literal, marker, optional, repeat, rule, word,
 };
@@ -42,7 +42,7 @@ impl Syntax {
                 marker.split_at(end.unwrap_or(marker.len()))
             }
             Syntax::Gemma => ("<|tool_call>", ""),
-            Syntax::Harmony | Syntax::Inkling => return None,
+            Syntax::Harmony | Syntax::Inkling | Syntax::Muse => return None,
         };
         let rest = match marker.is_empty() {
             // Llama's bare objects, which it marks as code at times. There is
@@ -90,14 +90,7 @@ impl Syntax {
         one: bool,
         loose: bool,
     ) -> Option<Grammar> {
-        let (notation, tags) = match self {
-            Syntax::Json { .. } | Syntax::Named { .. } => (Notation::Json, None),
-            Syntax::Harmony | Syntax::Inkling => (Notation::Json, None),
-            Syntax::Tagged { tags, .. } => (Notation::Tags, Some(tags.clone())),
-            Syntax::Python { .. } => (Notation::Keywords, None),
-            Syntax::Gemma => (Notation::Gemma, None),
-        };
-        let mut build = Builder::calls(notation, tags).ok()?;
+        let mut build = self.builder()?;
         if let Syntax::Json {
             name, arguments, ..
         } = self
@@ -133,12 +126,25 @@ impl Syntax {
                 ]
             }
             Syntax::Harmony => vec![literal("."), rule("call")],
-            Syntax::Inkling => vec![rule("call")],
+            Syntax::Inkling | Syntax::Muse => vec![rule("call")],
             Syntax::Json { .. } | Syntax::Named { .. } => {
                 vec![marker(more), rule("gap"), rule("call")]
             }
         };
         build.grammar(Node::Sequence(parts)).ok()
+    }
+
+    /// What makes a grammar in the notation that the arguments have.
+    fn builder(&self) -> Option<Builder> {
+        let (notation, tags) = match self {
+            Syntax::Json { .. } | Syntax::Named { .. } => (Notation::Json, None),
+            Syntax::Harmony | Syntax::Inkling => (Notation::Json, None),
+            Syntax::Tagged { tags, .. } => (Notation::Tags, Some(tags.clone())),
+            Syntax::Muse => return ATEM.builder(),
+            Syntax::Python { .. } => (Notation::Keywords, None),
+            Syntax::Gemma => (Notation::Gemma, None),
+        };
+        Builder::calls(notation, tags).ok()
     }
 
     /// A call of the tool `name`, with its `arguments`.
@@ -224,6 +230,7 @@ impl Syntax {
                 rule("gap"),
                 inkling(name, arguments),
             ],
+            Syntax::Muse => vec![literal(name), literal(MUSE[1]), atem(name, arguments)],
             Syntax::Python { .. } | Syntax::Gemma => vec![literal(name), arguments],
         };
         Node::Sequence(parts)
@@ -233,10 +240,11 @@ impl Syntax {
     /// announced it.
     pub fn arguments(&self, tools: &[Json], name: &str) -> Option<Grammar> {
         let tool = tools.iter().find(|tool| name_of(tool) == Some(name))?;
-        let mut build = Builder::calls(Notation::Json, None).ok()?;
+        let mut build = self.builder()?;
         let arguments = build.arguments(&takes(tool, false)).ok()?;
         let arguments = match self {
             Syntax::Inkling => inkling(name, arguments),
+            Syntax::Muse => atem(name, arguments),
             _ => arguments,
         };
         let parts = vec![rule("gap"), arguments];
@@ -262,6 +270,16 @@ fn inkling(name: &str, arguments: Node) -> Node {
         rule("ws"),
         literal("}"),
     ])
+}
+
+/// Muse writes the name once more as well, in the first of the tags around the
+/// arguments.
+fn atem(name: &str, arguments: Node) -> Node {
+    let (open, close) = match &*ATEM {
+        Syntax::Tagged { open, tags, .. } => (marker(open), marker(&tags.close)),
+        _ => unreachable!("Muse's calls stand between tags"),
+    };
+    Node::Sequence(vec![rule("gap"), open, ATEM.call(name, arguments), close])
 }
 
 /// What a tool takes. One without parameters takes nothing.
@@ -292,7 +310,6 @@ pub(super) mod tests {
     use std::sync::Arc;
 
     use super::super::live::tests::follow_with;
-    use super::super::new_call;
     use super::*;
     use crate::chat::ToolCall;
     use crate::grammar::Tags;
@@ -341,6 +358,7 @@ pub(super) mod tests {
                 close,
                 python: false,
                 cdata: false,
+                lines: named == ">",
             },
             again,
         }
@@ -615,6 +633,7 @@ pub(super) mod tests {
                 "<|message_model|>run<|content_invoke_tool_json|>",
             ]
         );
+        assert_eq!(start(Syntax::Muse), [" to=", " to=run<|message|>"]);
     }
 
     #[test]
@@ -645,7 +664,9 @@ pub(super) mod tests {
         };
         assert_eq!(marks(&solar), ["|<begin>"]);
         assert_eq!(marks(&Syntax::Gemma), ["|<|tool_call>"]);
-        assert!(marks(&Syntax::Harmony).is_empty() && marks(&Syntax::Inkling).is_empty());
+        for announced in [Syntax::Harmony, Syntax::Inkling, Syntax::Muse] {
+            assert!(marks(&announced).is_empty());
+        }
     }
 
     /// Reads the calls in `text`, an answer that a template wrote, once each of
@@ -675,11 +696,13 @@ pub(super) mod tests {
         if syntax.is_announced() {
             let (before, marker) = match syntax {
                 Syntax::Harmony => ("to=functions", "<|message|>"),
+                Syntax::Muse => MUSE.into(),
                 _ => INKLING.into(),
             };
+            let others = ["<|content_", "self<", "user<", "commentary<"];
             let mut calls = Vec::new();
             for rest in text.split(before).skip(1) {
-                if rest.starts_with("<|content_") {
+                if others.iter().any(|other| rest.starts_with(other)) {
                     continue;
                 }
                 let end = follow(syntax.announced(tools), rest)?;
@@ -687,8 +710,8 @@ pub(super) mod tests {
                 let name = head.trim_start_matches('.').split([' ', '<']).next();
                 let name = name.unwrap_or_default();
                 follow(syntax.arguments(tools, name), held)?;
-                let value = Json::parse(held)?;
-                calls.push(new_call(name, value.get("args").unwrap_or(&value)));
+                let call = syntax.read_announced(name, held, tools);
+                calls.push(call.ok_or("it cannot be read")?);
             }
             return Ok(calls);
         }
@@ -884,6 +907,27 @@ pub(super) mod tests {
         let arguments = Syntax::Harmony.arguments(&tools, "run").unwrap();
         assert!(matches(&arguments, command) && !matches(&arguments, "{}"));
         assert!(Syntax::Harmony.arguments(&tools, "walk").is_none());
+        // In Muse's, both have the call between its tags.
+        let muse = Syntax::Muse.announced(&tools).unwrap();
+        let arguments = Syntax::Muse.arguments(&tools, "run").unwrap();
+        let tags = |name: &str, value: &str| {
+            format!(
+                "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n\
+                 <atem:parameter name=\"command\">{value}</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls>"
+            )
+        };
+        for (to, name, value, good) in [
+            ("run", "run", "[\"ls\"]", true),
+            ("run", "run", "ls", false),
+            ("run", "now", "[\"ls\"]", false),
+            ("walk", "walk", "[\"ls\"]", false),
+        ] {
+            let text = tags(name, value);
+            let whole = format!("{to}<|message|>{text}");
+            assert_eq!(matches(&muse, &whole), good, "{whole}");
+            assert_eq!(matches(&arguments, &text), good, "{text}");
+        }
         let arguments = Syntax::Inkling.arguments(&tools, "run").unwrap();
         assert!(matches(&arguments, &text[text.find('{').unwrap()..]));
     }

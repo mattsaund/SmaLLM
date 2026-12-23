@@ -790,6 +790,13 @@ unsafe fn exp4(x: float32x4_t) -> float32x4_t {
     }
 }
 
+/// The lanes of `x`, with zero in those of `mask`.
+#[inline(always)]
+unsafe fn none_where(x: float32x4_t, mask: uint32x4_t) -> float32x4_t {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe { vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(x), mask)) }
+}
+
 /// See [`Kernels::silu_mul`]. `silu(x) = x / (1 + exp(-x))`.
 unsafe fn silu_mul(gate: *mut f32, up: *const f32, n: usize) {
     // SAFETY: the caller guarantees `gate` is valid for `n` writes and `up`
@@ -847,6 +854,7 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
             let half = vmulq_n_f32(size, 0.5);
             let power = exp4(vnegq_f32(vmulq_f32(half, size)));
             let rest = vmulq_f32(vmulq_f32(half, vmulq_f32(p, t)), power);
+            let rest = none_where(rest, vcgtq_f32(size, vdupq_n_f32(scalar::GELU_END)));
             let positive = vmaxq_f32(value, vdupq_n_f32(0.0));
             vst1q_f32(x.add(i), vsubq_f32(positive, rest));
             i += 4;
@@ -874,14 +882,16 @@ unsafe fn softmax(x: *mut f32, n: usize) {
         let mut sums = vdupq_n_f32(0.0);
         i = 0;
         while i + 4 <= n {
-            let value = exp4(vsubq_f32(vld1q_f32(x.add(i)), shift));
+            let score = vsubq_f32(vld1q_f32(x.add(i)), shift);
+            let far = vcltq_f32(score, vdupq_n_f32(scalar::SOFTMAX_END));
+            let value = none_where(exp4(score), far);
             vst1q_f32(x.add(i), value);
             sums = vaddq_f32(sums, value);
             i += 4;
         }
         let mut sum = vaddvq_f32(sums);
         for t in i..n {
-            let value = scalar::exp_approx(*x.add(t) - max);
+            let value = scalar::softmax_power(*x.add(t) - max);
             *x.add(t) = value;
             sum += value;
         }

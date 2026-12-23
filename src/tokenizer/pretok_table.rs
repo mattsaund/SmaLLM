@@ -16,7 +16,7 @@ pub(super) const DEFAULT_PATTERNS: &[&str] = &[
 /// Each family: its names, the expressions that split text into words,
 /// and its switches.
 #[rustfmt::skip]
-pub(super) static FAMILIES: [Family; 72] = [
+pub(super) static FAMILIES: [Family; 74] = [
     Family {
         names: &["flint"],
         patterns: &[
@@ -27,7 +27,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -41,7 +40,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -53,7 +51,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -64,7 +61,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: true,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -75,7 +71,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: true,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -91,7 +86,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -106,7 +100,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -119,7 +112,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -133,7 +125,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -145,7 +136,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -158,7 +148,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -169,7 +158,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -181,7 +169,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -192,7 +179,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -203,7 +189,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -214,7 +199,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: true,
-        no_bos: false,
         raw_bytes: true,
     },
     Family {
@@ -225,7 +209,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: true,
-        no_bos: false,
         raw_bytes: true,
     },
     Family {
@@ -236,7 +219,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: true,
-        no_bos: false,
         raw_bytes: true,
     },
     Family {
@@ -247,7 +229,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -258,7 +239,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: true,
     },
     Family {
@@ -270,7 +250,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -282,7 +261,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -293,7 +271,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -304,7 +281,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -315,7 +291,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -326,7 +301,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -337,7 +311,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -348,7 +321,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -359,7 +331,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -370,7 +341,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -381,7 +351,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: true,
         raw_bytes: false,
     },
     Family {
@@ -392,7 +361,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: false,
         escape_spaces: false,
-        no_bos: true,
         raw_bytes: false,
     },
     Family {
@@ -404,7 +372,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -415,7 +382,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -426,7 +392,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: true,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -437,7 +402,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: true,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -449,7 +413,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -461,7 +424,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -472,7 +434,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -483,7 +444,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -495,7 +455,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -506,7 +465,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -517,7 +475,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -533,7 +490,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: true,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -545,7 +501,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -556,7 +511,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: true,
-        no_bos: false,
         raw_bytes: true,
     },
     Family {
@@ -567,7 +521,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -578,7 +531,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -589,7 +541,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: false,
         escape_spaces: false,
-        no_bos: true,
         raw_bytes: false,
     },
     Family {
@@ -600,7 +551,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -612,7 +562,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -624,7 +573,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -635,7 +583,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -646,7 +593,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -657,7 +603,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -668,7 +613,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -679,7 +623,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -692,7 +635,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -705,7 +647,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -718,7 +659,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -729,7 +669,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -740,7 +679,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -751,7 +689,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -764,7 +701,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -776,7 +712,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -787,7 +722,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -798,7 +732,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -810,7 +743,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -821,7 +753,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -832,7 +763,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: true,
         add_bos: true,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: false,
     },
     Family {
@@ -844,7 +774,6 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
         raw_bytes: true,
     },
     Family {
@@ -855,7 +784,26 @@ pub(super) static FAMILIES: [Family; 72] = [
         ignore_merges: false,
         add_bos: false,
         escape_spaces: false,
-        no_bos: false,
+        raw_bytes: false,
+    },
+    Family {
+        names: &["bilge"],
+        patterns: &[
+            r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ],
+        ignore_merges: false,
+        add_bos: false,
+        escape_spaces: false,
+        raw_bytes: false,
+    },
+    Family {
+        names: &["qwen4"],
+        patterns: &[
+            r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ],
+        ignore_merges: true,
+        add_bos: false,
+        escape_spaces: false,
         raw_bytes: false,
     },
 ];

@@ -385,6 +385,17 @@ fn special_ids_come_from_the_file_when_valid() {
     assert_eq!(tokenizer.encode("a", true, false), [1, 0, 2]);
     assert!(tokenizer.is_end(2));
 
+    // Inkling 2 has no such token, and Muse Glimmer, whose words split the
+    // same way, has one.
+    let inkling = bpe(&["a", "b"], &[], "inkling2", |_| {});
+    assert_eq!((inkling.bos(), inkling.adds_bos()), (None, false));
+    let muse = bpe(&["a", "b"], &[], "inkling2", |builder| {
+        builder
+            .u32("tokenizer.ggml.bos_token_id", 1)
+            .bool("tokenizer.ggml.add_bos_token", true);
+    });
+    assert_eq!(muse.encode("a", true, false), [1, 0]);
+
     // Ids outside the vocabulary are ignored instead of trusted.
     let broken = bpe(&["a", "b", "c"], &[], "gpt-2", |builder| {
         builder

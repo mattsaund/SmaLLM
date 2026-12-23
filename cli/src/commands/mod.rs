@@ -28,6 +28,7 @@ use smallm::gpu::DeviceChoice;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
+use smallm::request;
 use smallm::sampler::Step;
 use smallm::tensor::type_name;
 use smallm::{Model, SamplerConfig, Session, SessionConfig};
@@ -364,8 +365,9 @@ pub const TEMPLATE_SPECS: [Spec; 7] = [
     value(
         "think",
         None,
-        "Whether a reasoning model thinks first: on or off, or low, medium or high for gpt-oss and \
-         Inkling. gpt-oss cannot turn it off (default: as the model does)",
+        "Whether a reasoning model thinks first: on or off, or low, medium, high or max for those \
+         that know levels, such as gpt-oss, Inkling and Muse. gpt-oss and Muse Glimmer cannot turn \
+         it off (default: as the model does)",
     ),
     value(
         "reasoning-budget",
@@ -399,8 +401,8 @@ pub const GRAMMAR_SPECS: [Spec; 4] = [
     ),
 ];
 
-/// Reads the grammar options.
-pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
+/// The text of the grammar options, and whether it is a JSON schema.
+fn grammar_text(args: &Args) -> Result<Option<(bool, String)>, String> {
     let mut texts = Vec::new();
     for spec in &GRAMMAR_SPECS {
         let Some(given) = args.get(spec.long) else {
@@ -412,14 +414,23 @@ pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
         };
         texts.push((spec.long.starts_with("json"), text));
     }
-    let grammar = match &texts[..] {
-        [] => return Ok(None),
-        [(false, text)] => Grammar::parse(text),
-        [(true, text)] => {
-            let schema = Json::parse(text).map_err(|error| format!("JSON schema: {error}"))?;
-            Grammar::from_schema(&schema)
-        }
-        _ => return Err("give one grammar or one JSON schema".to_string()),
+    match texts.len() {
+        0 | 1 => Ok(texts.pop()),
+        _ => Err("give one grammar or one JSON schema".to_string()),
+    }
+}
+
+/// Reads a JSON schema from a text.
+fn json_schema(text: &str) -> Result<Json, String> {
+    Json::parse(text).map_err(|error| format!("JSON schema: {error}"))
+}
+
+/// Reads the grammar options.
+pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
+    let grammar = match grammar_text(args)? {
+        None => return Ok(None),
+        Some((false, text)) => Grammar::parse(&text),
+        Some((true, text)) => Grammar::from_schema(&json_schema(&text)?),
     };
     Ok(Some(Arc::new(grammar.map_err(|error| error.to_string())?)))
 }
@@ -715,7 +726,7 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
         None if reasoning_budget(args)? == Some(0) => Thinking::Off,
         None => Thinking::Default,
         Some(name) => Thinking::from_name(name).ok_or_else(|| {
-            format!("--think is on, off, low, medium, high or auto, not '{name}'")
+            format!("--think is on, off, low, medium, high, max or auto, not '{name}'")
         })?,
     };
     let built_in = |template| Format::built_in(template, model.chat_template());
@@ -744,9 +755,14 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
         return Ok(None);
     };
     format.thinking = thinking;
+    // Some templates tell the model what JSON it is held to.
+    if let Some((true, text)) = grammar_text(args)? {
+        let shown = request::as_response_format(&json_schema(&text)?);
+        format.variables = vec![("response_format".to_string(), shown)];
+    }
     if let Some(text) = args.get("chat-template-kwargs") {
         match Json::parse(text) {
-            Ok(Json::Object(variables)) => format.variables = variables,
+            Ok(Json::Object(variables)) => format.variables.extend(variables),
             _ => return Err("--chat-template-kwargs wants a JSON object".to_string()),
         }
     }

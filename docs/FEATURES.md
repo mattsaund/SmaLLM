@@ -123,15 +123,16 @@ stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
 and Metal, without CUDA or another toolkit to install.
 
 **Reasoning output.** For models that emit reasoning before the answer
-(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon), the chat
-prints it dimmed. Piped output omits it. The server returns it as
+(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon, Muse), the
+chat prints it dimmed. Piped output omits it. The server returns it as
 `reasoning_content`, the field llama.cpp uses. The model's template decides whether the model sees
 it again in later turns. Where that has a switch, it does, and
 `--chat-template-kwargs '{"preserve_reasoning": false}'` turns that off.
 `--think off` makes Qwen3, LFM3 and RWKV-7 G1 answer without reasoning, and
-`--think on` turns it on for Gemma 4. gpt-oss and K2 Horizon always reason and
-take `--think low`, `medium` or `high`. Inkling 2 sets its effort from the same
-choices: off is 0, which shortens its reasoning but does not end it. In the
+`--think on` turns it on for Gemma 4. gpt-oss, K2 Horizon and Muse Glimmer
+always reason and take `--think low`, `medium` or `high`, and `max` where a model
+knows of more. Inkling 2 sets its effort from the same choices: off is 0, which
+shortens its reasoning but does not end it. In the
 server, `chat_template_kwargs.enable_thinking` and `reasoning_effort` choose
 per request. `--reasoning-budget 200` ends the reasoning after 200 tokens, so
 that the answer begins.
@@ -140,7 +141,7 @@ that the answer begins.
 follows a schema, and `--grammar` to a grammar in llama.cpp's GBNF notation.
 That may ask for tokens by name or number, `<think>` or `<[1000,1005-1010]>`.
 The server takes OpenAI's `response_format` and llama.cpp's `grammar` and
-`json_schema`.
+`json_schema`. A model whose template has a place for the schema is shown it.
 
 ```sh
 smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",

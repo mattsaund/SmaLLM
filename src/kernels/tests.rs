@@ -540,7 +540,12 @@ fn the_exact_gelu_is_exact() {
         kernels.gelu_exact(&mut x);
         assert_eq!(x[..3], [0.0, 0.0, 50.0]);
         assert!(x[3].abs() < 1e-30 && x[4] == 1e30 && x[5].abs() < 1e-7);
-        assert!((x[6] - 0.5e-30).abs() < 1e-36 && x[7].is_nan(), "{x:?}");
+        assert!((x[6] - 0.5e-30).abs() < 1e-36, "{x:?}");
+        // Nor is anything denormal, which processors are slow with.
+        let mut x: Vec<f32> = (-4000..4000).map(|i| i as f32 * 0.05).collect();
+        kernels.gelu_exact(&mut x);
+        let slow = x.iter().find(|x| x.is_subnormal());
+        assert_eq!(slow, None, "{}", kernels.name);
     }
 }
 
@@ -611,6 +616,17 @@ fn softmax_matches_the_definition() {
             assert!((sum - 1.0).abs() < 1e-5, "{}: sums to {sum}", kernels.name);
         }
         kernels.softmax(&mut []);
+        // What is far below the highest score gets nothing, not even a
+        // denormal number.
+        let mut x: Vec<f32> = (0..4000).map(|i| i as f32 * -0.05).collect();
+        x[1] = f32::NEG_INFINITY;
+        kernels.softmax(&mut x);
+        let slow = x.iter().find(|x| x.is_subnormal());
+        assert_eq!((slow, x[1]), (None, 0.0), "{}", kernels.name);
+        // A geometric series without its second term.
+        let ratio = (-0.05f64).exp();
+        let total = 1.0 / (1.0 - ratio) - ratio;
+        assert_close(x[0], 1.0 / total, 1.0, kernels.name);
     }
 }
 

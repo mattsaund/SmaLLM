@@ -54,9 +54,12 @@ struct Abilities {
 struct Switches {
     on_off: bool,
     effort: bool,
+    /// The word for the most effort.
+    most: &'static str,
     /// Reasoning before a tool call is in a field of its own (gpt-oss).
     thinking_field: bool,
-    /// The model always thinks, and less at a low effort (gpt-oss, K2 Horizon).
+    /// The model always thinks, and less at a low effort (gpt-oss, K2 Horizon,
+    /// Muse Glimmer).
     always: bool,
     /// The markers of Inkling.
     inkling: bool,
@@ -74,6 +77,7 @@ impl OwnTemplate {
     /// Parses a template, and finds out what it can do.
     pub fn new(source: &str, vocabulary: &dyn Vocabulary) -> Result<OwnTemplate> {
         let has = |text: &str| source.contains(text);
+        let quotes = |word: &str| has(&format!("'{word}'")) || has(&format!("\"{word}\""));
         let mut own = OwnTemplate {
             template: jinja::Template::parse(source)?,
             bos: vocabulary.bos_text(),
@@ -93,10 +97,19 @@ impl OwnTemplate {
             },
             syntax: Syntax::generic(),
             switches: Switches {
-                on_off: has("enable_thinking") || has("thinking"),
-                effort: has("reasoning_effort"),
+                on_off: ["enable_thinking", "thinking", "disable_reasoning"]
+                    .into_iter()
+                    .any(has),
+                effort: has("reasoning_effort") || has("reasoning_strength"),
+                most: match (quotes("max"), quotes("xhigh")) {
+                    (true, _) => "max",
+                    (false, true) => "xhigh",
+                    _ => "high",
+                },
                 thinking_field: has("message.thinking") || has("message['thinking']"),
-                always: has("<|channel|>") || (has("ifm|think_faster") && !has("enable_thinking")),
+                always: has("<|channel|>")
+                    || (has("ifm|think_faster") && !has("enable_thinking"))
+                    || (has("to=self") && !has("disable_reasoning")),
                 inkling: has("<|content_thinking|>"),
             },
         };
@@ -340,16 +353,21 @@ impl OwnTemplate {
                 // Some templates write the reasoning of a message with a
                 // variable of this name.
                 variables.push(("thinking", on));
+                let off = Value::Bool(chosen == Thinking::Off);
+                variables.push(("disable_reasoning", off));
             }
         }
         let effort = match choices.thinking {
             Thinking::Low => Some(Value::own("low")),
             Thinking::Medium => Some(Value::own("medium")),
             Thinking::High => Some(Value::own("high")),
+            Thinking::Max => Some(Value::own(self.switches.most)),
             Thinking::Off if self.switches.always => Some(Value::own("low")),
             Thinking::Off if self.switches.inkling => Some(Value::Float(0.0)),
             _ => None,
         };
+        // The first Muse Glimmer has another name for it.
+        variables.extend(effort.clone().map(|effort| ("reasoning_strength", effort)));
         variables.extend(effort.map(|effort| ("reasoning_effort", effort)));
         // Where a template lets one choose, what the model thought in earlier
         // turns stays. So does its context then, which would be read again
@@ -654,6 +672,18 @@ mod tests {
                 assert_eq!(live.collect::<Vec<_>>(), expected, "{syntax:?} in {turn}");
             }
         }
+        // Muse has each call in a message of its own.
+        let muse = template(
+            &format!(
+                "<|start|>to={{{{ f.name }}}}<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"{{{{ f.name }}}}\">\n{}</atem:invoke>\n\
+                 </atem:function_calls>",
+                pairs("<atem:parameter name=\"", "\">", "</atem:parameter>\n")
+            ),
+            "<|eom|>",
+            ["", ""],
+        );
+        assert_eq!(own(&muse).tool_syntax(), tools::Syntax::Muse);
         // Llama's call is the whole answer, one at a time.
         let bare = template(&json.replace("arguments\"", "parameters\""), "", ["", ""]);
         let bare = own(&bare);
@@ -826,12 +856,38 @@ mod tests {
         };
         assert_eq!(with(Thinking::Default, &[]), "q|||");
         assert_eq!(with(Thinking::Off, &[]), "q|False||");
-        assert_eq!(with(Thinking::High, &[]), "q|True|high|");
+        for most in [Thinking::High, Thinking::Max] {
+            assert_eq!(with(most, &[]), "q|True|high|");
+        }
         let variables = [
             ("extra".to_string(), Json::Number(3.0)),
             ("enable_thinking".to_string(), Json::Bool(true)),
         ];
         assert_eq!(with(Thinking::Off, &variables), "q|True||3");
+    }
+
+    /// Templates have words of their own for the most effort, and for none.
+    #[test]
+    fn efforts_have_the_template_s_words() {
+        let question = [Message::new(Role::User, "q")];
+        let written = |source: &str, thinking: Thinking| -> String {
+            let source = format!("{{{{ messages[0].content }}}}{source}");
+            let parts = own(&source).render(&question, true, thinking, &[], &[]);
+            parts.unwrap().into_iter().map(|part| part.text).collect()
+        };
+        let known =
+            "{% if reasoning_effort in ['low', 'xhigh'] %}{{ reasoning_effort }}{% endif %}";
+        assert_eq!(written(known, Thinking::Max), "qxhigh");
+        let known = known.replace("'low'", "'low', 'max'");
+        assert_eq!(written(&known, Thinking::Max), "qmax");
+        // The first Muse Glimmer always thinks, and Muse Spark can be told not
+        // to.
+        let glimmer = "{{ reasoning_strength }}{# to=self #}";
+        assert_eq!(written(glimmer, Thinking::Off), "qlow");
+        assert_eq!(written(glimmer, Thinking::Default), "q");
+        let spark = "{{ disable_reasoning }}{{ reasoning_effort }}{# to=self #}";
+        assert_eq!(written(spark, Thinking::Off), "qTrue");
+        assert_eq!(written(spark, Thinking::Medium), "qFalsemedium");
     }
 
     /// What was thought in earlier turns stays where a template lets one
