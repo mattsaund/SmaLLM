@@ -29,8 +29,14 @@ pub struct OwnTemplate {
 /// What a template can write.
 #[derive(Clone, Copy, Debug)]
 struct Abilities {
-    /// System messages.
+    /// System messages: one at the start, several there, and others later.
     system: bool,
+    systems: bool,
+    later_system: bool,
+    /// Two messages of the user in a row.
+    repeats: bool,
+    /// Answers only with what was thought before them, even if it was nothing.
+    needs_reasoning: bool,
     /// The tools there are.
     tools: bool,
     /// Tool calls.
@@ -50,8 +56,9 @@ struct Switches {
     effort: bool,
     /// Reasoning before a tool call is in a field of its own (gpt-oss).
     thinking_field: bool,
-    /// The markers of gpt-oss and of Inkling.
-    harmony: bool,
+    /// The model always thinks, and less at a low effort (gpt-oss, K2 Horizon).
+    always: bool,
+    /// The markers of Inkling.
     inkling: bool,
 }
 
@@ -74,6 +81,10 @@ impl OwnTemplate {
             adds_bos: vocabulary.adds_bos(),
             abilities: Abilities {
                 system: true,
+                systems: true,
+                later_system: true,
+                repeats: true,
+                needs_reasoning: false,
                 tools: true,
                 calls: true,
                 results: true,
@@ -85,7 +96,7 @@ impl OwnTemplate {
                 on_off: has("enable_thinking") || has("thinking"),
                 effort: has("reasoning_effort"),
                 thinking_field: has("message.thinking") || has("message['thinking']"),
-                harmony: has("<|channel|>"),
+                always: has("<|channel|>") || (has("ifm|think_faster") && !has("enable_thinking")),
                 inkling: has("<|content_thinking|>"),
             },
         };
@@ -110,11 +121,27 @@ impl OwnTemplate {
                 }));
             }
         }
-        let system = [
-            Message::new(Role::System, "probe system"),
-            question[0].clone(),
-        ];
-        self.abilities.system = shows(self.probe(&system, &[]), "probe system");
+        let [asked] = &question;
+        let system = Message::new(Role::System, "probe system");
+        let shows_all = |own: &OwnTemplate, talk: &[&Message]| {
+            let talk: Vec<Message> = talk.iter().map(|&message| message.clone()).collect();
+            let text = own.probe(&talk, &[]);
+            talk.iter().all(|said| shows_ref(&text, &said.content))
+        };
+        self.abilities.system = shows_all(self, &[&system, asked]);
+        let answer = Message::new(Role::Assistant, "probe answer");
+        if !shows_all(self, &[asked, &answer]) {
+            self.abilities.needs_reasoning = true;
+            self.abilities.needs_reasoning = shows_all(self, &[asked, &answer]);
+        }
+        // More of them, which templates may refuse or leave out. Where turns
+        // have to alternate, one may pass in the place of an answer alone.
+        let other = Message::new(Role::System, "probe other");
+        let more = Message::new(Role::User, "probe more");
+        self.abilities.systems = shows_all(self, &[&system, &other, asked]);
+        self.abilities.later_system = shows_all(self, &[&system, asked, &other])
+            && shows_all(self, &[&system, asked, &answer, &other, &more]);
+        self.abilities.repeats = shows_all(self, &[asked, &more]);
 
         let tool = tools::probe_tool();
         let tools = std::slice::from_ref(&tool);
@@ -215,9 +242,7 @@ impl OwnTemplate {
         } else if has_calls && !self.abilities.results {
             messages = tools::in_plain_words(&messages, &[]);
         }
-        if !self.abilities.system {
-            merge_system(&mut messages);
-        }
+        let messages = self.arrange(messages);
         let choices = Choices {
             add_assistant,
             thinking,
@@ -240,6 +265,50 @@ impl OwnTemplate {
             }
         }
         Ok(parts)
+    }
+
+    /// Puts messages where the template writes them. Most templates have one
+    /// system message at the start in mind. They refuse others or leave them out
+    /// without a word, and some refuse two messages of the user in a row. The
+    /// conversations of programs that use tools have both. System messages at
+    /// the start become one there. Later ones, and all where a template knows
+    /// none, are said by the user, together with what the user says next to
+    /// them.
+    fn arrange(&self, messages: Vec<Message>) -> Vec<Message> {
+        let can = &self.abilities;
+        let mut arranged: Vec<Message> = Vec::with_capacity(messages.len());
+        // Whether the last message was one of the system's.
+        let mut moved = false;
+        for mut message in messages {
+            let before = arranged.last().map(|last| last.role);
+            let mut moves = false;
+            let joins = match (before, message.role) {
+                (None, Role::System) if can.system => false,
+                (Some(Role::System), Role::System) => !can.systems,
+                (Some(_), Role::System) if can.system && can.later_system => false,
+                (_, Role::System) => {
+                    if message.content.trim().is_empty() {
+                        continue;
+                    }
+                    message.role = Role::User;
+                    moves = true;
+                    before == Some(Role::User)
+                }
+                (Some(Role::User), Role::User) => moved || !can.repeats,
+                _ => false,
+            };
+            moved = moves;
+            match arranged.last_mut() {
+                Some(last) if joins => {
+                    let text = last.content.trim_end().len();
+                    last.content.truncate(text);
+                    last.content.push_str("\n\n");
+                    last.content.push_str(message.content.trim_start());
+                }
+                _ => arranged.push(message),
+            }
+        }
+        arranged
     }
 
     /// Runs the template.
@@ -271,7 +340,7 @@ impl OwnTemplate {
             Thinking::Low => Some(Value::own("low")),
             Thinking::Medium => Some(Value::own("medium")),
             Thinking::High => Some(Value::own("high")),
-            Thinking::Off if self.switches.harmony => Some(Value::own("low")),
+            Thinking::Off if self.switches.always => Some(Value::own("low")),
             Thinking::Off if self.switches.inkling => Some(Value::Float(0.0)),
             _ => None,
         };
@@ -323,7 +392,8 @@ impl OwnTemplate {
             ("role", Value::own(message.role.name())),
             ("content", content),
         ];
-        if !message.reasoning.is_empty() {
+        let needed = self.abilities.needs_reasoning && message.role == Role::Assistant;
+        if needed || !message.reasoning.is_empty() {
             let reasoning = || Value::outside(message.reasoning.as_str());
             fields.push(("reasoning_content", reasoning()));
             if self.switches.thinking_field {
@@ -368,28 +438,6 @@ impl OwnTemplate {
 
 fn shows_ref(text: &Result<String>, needle: &str) -> bool {
     text.as_ref().is_ok_and(|text| text.contains(needle))
-}
-
-/// Puts what system messages say in front of the first message of the user.
-fn merge_system(messages: &mut Vec<Message>) {
-    let mut system = String::new();
-    messages.retain(|message| {
-        if message.role == Role::System {
-            system.push_str(message.content.trim());
-            system.push_str("\n\n");
-        }
-        message.role != Role::System
-    });
-    if system.is_empty() {
-        return;
-    }
-    match messages
-        .iter_mut()
-        .find(|message| message.role == Role::User)
-    {
-        Some(first) => first.content.insert_str(0, &system),
-        None => messages.insert(0, Message::new(Role::User, system.trim_end())),
-    }
 }
 
 #[cfg(test)]
@@ -628,6 +676,61 @@ mod tests {
             written(&strict, &talk, &[]),
             "<|user|>system text\n\nquestion"
         );
+        // Several, for templates that take one at the start: written, lost
+        // or refused.
+        let turns = "<|{{ m.role }}|>{{ m.content }}";
+        let of = |role: Role, text: &str| Message::new(role, text);
+        let (sys, user, model) = (Role::System, Role::User, Role::Assistant);
+        let agent = [
+            of(sys, "a\n"),
+            of(sys, "b"),
+            of(user, "c"),
+            of(user, "d"),
+            of(model, "e"),
+            of(sys, "f"),
+            of(user, "g"),
+            of(user, "h"),
+        ];
+        let any = own(&format!("{{% for m in messages %}}{turns}{{% endfor %}}"));
+        let as_it_is = "<|system|>a\n<|system|>b<|user|>c<|user|>d<|assistant|>e<|system|>f\
+                        <|user|>g<|user|>h";
+        assert_eq!(written(&any, &agent, &[]), as_it_is);
+        let lost = "{% for m in messages %}{% if m.role != 'system' or loop.first %}";
+        let refused = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}\
+                       {{ raise_exception('first only') }}{% else %}";
+        for one in [lost, refused] {
+            let one = own(&format!("{one}{turns}{{% endif %}}{{% endfor %}}"));
+            assert!(one.abilities.system && one.abilities.repeats);
+            assert_eq!(
+                written(&one, &agent, &[]),
+                "<|system|>a\n\nb<|user|>c<|user|>d<|assistant|>e<|user|>f\n\ng<|user|>h"
+            );
+        }
+        let alternate = own(&format!(
+            "{{% if messages[0].role == 'system' %}}[{{{{ messages[0].content }}}}]\
+             {{% set messages = messages[1:] %}}{{% endif %}}{{% for m in messages %}}\
+             {{% if (m.role == 'user') != (loop.index0 % 2 == 0) %}}\
+             {{{{ raise_exception('by turns') }}}}{{% endif %}}{turns}{{% endfor %}}"
+        ));
+        assert!(alternate.abilities.system && !alternate.abilities.repeats);
+        assert_eq!(
+            written(&alternate, &agent, &[]),
+            "[a\n\nb]<|user|>c\n\nd<|assistant|>e<|user|>f\n\ng\n\nh"
+        );
+        // One that wants to know what was thought before every answer.
+        let thoughts = own(&format!(
+            "{{% for m in messages %}}{{% if m.role == 'assistant' and \
+             m.reasoning_content is not string %}}{{{{ raise_exception('no thoughts') }}}}\
+             {{% endif %}}{turns}{{% endfor %}}"
+        ));
+        assert!(thoughts.abilities.needs_reasoning && thoughts.abilities.later_system);
+        assert_eq!(written(&thoughts, &agent, &[]), as_it_is);
+        assert!(!any.abilities.needs_reasoning);
+        // An empty one leaves no trace where the user would have to say it.
+        assert_eq!(
+            written(&strict, &[of(sys, " "), question.clone()], &[]),
+            "<|user|>question"
+        );
         // No tools: they are described, and results come from the user.
         let text = written(&strict, &talk, tools);
         assert!(
@@ -767,9 +870,39 @@ mod tests {
         for path in files {
             let source = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
-            match OwnTemplate::new(&source, &Words) {
-                Ok(own) => println!("{name}: {:?} {:?}", own.abilities, own.syntax),
-                Err(error) => println!("{name}: {error}"),
+            let own = match OwnTemplate::new(&source, &Words) {
+                Ok(own) => own,
+                Err(error) => {
+                    println!("{name}: {error}");
+                    continue;
+                }
+            };
+            println!("{name}: {:?} {:?}", own.abilities, own.syntax);
+            // Nothing that is said may get lost, whoever says it when.
+            let roles = [
+                "system",
+                "system",
+                "user",
+                "user",
+                "assistant",
+                "system",
+                "user",
+                "assistant",
+                "user",
+                "system",
+            ];
+            let talk = roles.iter().enumerate().map(|(index, role)| {
+                Message::new(Role::from_name(role).unwrap(), format!("said {index}"))
+            });
+            let talk: Vec<Message> = talk.collect();
+            match own.render(&talk, true, Thinking::Default, &[], &[]) {
+                Ok(parts) => {
+                    let text: String = parts.into_iter().map(|part| part.text).collect();
+                    let lost = talk.iter().filter(|said| !text.contains(&said.content));
+                    let lost: Vec<_> = lost.map(|said| (said.role, &said.content)).collect();
+                    assert!(lost.is_empty(), "{name} loses {lost:?}: {text}");
+                }
+                Err(error) => panic!("{name}: {error}"),
             }
         }
     }

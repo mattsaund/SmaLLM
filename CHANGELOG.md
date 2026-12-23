@@ -121,6 +121,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   on, and `preserved_tokens` are shown, as in llama.cpp's server.
 - Models in 8-bit floats (F8_E4M3) run, as `convert_hf_to_gguf.py` writes them
   from checkpoints in FP8.
+- **System messages may stand anywhere in a chat**, as programs that work with
+  tools send them. 18 of the 77 chat templates in llama.cpp's repository refused
+  a second one or left one out without a word, among them those of Qwen3.5,
+  Mistral, DeepSeek R1 and gpt-oss.
+- Chats with K2 Horizon go on after the first answer, which its template refused.
+  What it thinks is told from what it answers, and its calls of tools are read.
 - An argument that is not valid UTF-8 is refused with a message. It used to
   crash the program.
 

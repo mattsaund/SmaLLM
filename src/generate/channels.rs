@@ -16,7 +16,9 @@ pub(super) enum To {
 ///
 /// - `<think>` and `</think>` around the reasoning (Qwen3, DeepSeek R1).
 ///   A prompt may open the reasoning itself, and then the model starts
-///   inside it.
+///   inside it. K2 Horizon has three such pairs, one for each effort, may
+///   close one with the tag of another, and may go on to its tool calls
+///   without closing it at all.
 /// - OpenAI's Harmony format (gpt-oss). Each message starts with a header,
 ///   `<|start|>assistant<|channel|>final<|message|>`, and ends with
 ///   `<|end|>`. The final channel is the answer and the others (analysis,
@@ -30,8 +32,12 @@ pub(super) enum To {
 ///   is the answer. Text after `<|content_invoke_tool_json|>` is a call of
 ///   the tool named before it. None of these tokens is output.
 pub(super) struct Channels {
-    /// `<think>` and `</think>`.
-    think: Option<(u32, u32)>,
+    /// `<think>` and `</think>`, and other pairs like it.
+    think: Vec<(u32, u32)>,
+    /// Which of them the reasoning opened with.
+    pair: usize,
+    /// K2 Horizon's `<ifm|tool_calls>`, which ends the reasoning too.
+    cut: Option<u32>,
     /// Gemma 4's `<|channel>` and `<channel|>`.
     gemma: Option<(u32, u32)>,
     /// True while the name line of a Gemma 4 channel is read.
@@ -64,7 +70,9 @@ impl Channels {
     /// as answer.
     pub fn new(tokenizer: &Tokenizer, prompt: &[u32], enabled: bool) -> Channels {
         let find = |text: &str| tokenizer.find(text.as_bytes()).filter(|_| enabled);
-        let think = find("<think>").zip(find("</think>"));
+        let tags = ["think", "ifm|think", "ifm|think_fast", "ifm|think_faster"];
+        let pair = |tag| find(&format!("<{tag}>")).zip(find(&format!("</{tag}>")));
+        let think: Vec<(u32, u32)> = tags.into_iter().filter_map(pair).collect();
         let gemma = find("<|channel>").zip(find("<channel|>"));
         let harmony = match (
             find("<|start|>"),
@@ -94,12 +102,15 @@ impl Channels {
             last(start).is_some_and(|start| last(end).is_none_or(|end| end < start))
         };
         let in_header = harmony.is_some_and(|[start, _, message, _]| in_header(start, message));
-        let to = match opens_thought(think, prompt) {
-            true => To::Reasoning,
-            false => To::Answer,
+        let opened = opens_thought(&think, prompt);
+        let to = match opened {
+            Some(_) => To::Reasoning,
+            None => To::Answer,
         };
         Channels {
             think,
+            pair: opened.unwrap_or(0),
+            cut: find("<ifm|tool_calls>"),
             gemma,
             naming: false,
             harmony,
@@ -141,10 +152,12 @@ impl Channels {
         if let Some([message, _, text, end]) = self.inkling {
             return vec![end, message, text];
         }
-        match (self.gemma, self.think) {
+        match (self.gemma, self.think.get(self.pair)) {
             (Some((_, close)), _) => vec![close],
+            // K2 Horizon goes on right after it.
+            (None, Some(&(_, close))) if self.cut.is_some() => vec![close],
             // On a line of its own, as models are trained to write it.
-            (None, Some((_, close))) => [text("\n"), vec![close], text("\n\n")].concat(),
+            (None, Some(&(_, close))) => [text("\n"), vec![close], text("\n\n")].concat(),
             (None, None) => Vec::new(),
         }
     }
@@ -153,7 +166,7 @@ impl Channels {
     /// the reasoning.
     pub fn markers(&self) -> Vec<u32> {
         let mut markers = Vec::new();
-        markers.extend(self.think.map(|(open, _)| open));
+        markers.extend(self.think.iter().map(|&(open, _)| open));
         markers.extend(self.gemma.map(|(open, _)| open));
         markers.extend(self.harmony.into_iter().flatten());
         markers.extend(self.inkling.into_iter().flatten());
@@ -164,7 +177,7 @@ impl Channels {
     /// The tokens that stand around the reasoning.
     pub fn around(&self) -> Vec<u32> {
         let mut around = self.markers();
-        around.extend(self.think.map(|(_, close)| close));
+        around.extend(self.think.iter().map(|&(_, close)| close));
         around.extend(self.gemma.map(|(_, close)| close));
         around
     }
@@ -219,11 +232,17 @@ impl Channels {
                 return None;
             }
         }
-        if let Some((open, close)) = self.think {
-            if token == open || token == close {
-                self.think(token == open);
-                return None;
-            }
+        if let Some(pair) = self.think.iter().position(|&(open, _)| open == token) {
+            self.pair = pair;
+            self.think(true);
+            return None;
+        }
+        if self.think.iter().any(|&(_, close)| close == token) {
+            self.think(false);
+            return None;
+        }
+        if self.cut == Some(token) && self.to == To::Reasoning {
+            self.think(false);
         }
         if let Some([message, thinking, text, end]) = self.inkling {
             // The content token says what the message holds. The tokens
@@ -279,13 +298,15 @@ impl Channels {
     }
 }
 
-/// True when `prompt` ends inside a `<think>` block, as DeepSeek R1's
-/// prompts do: its last `<think>` is not closed.
-fn opens_thought(think: Option<(u32, u32)>, prompt: &[u32]) -> bool {
-    think.is_some_and(|(open, close)| {
-        let last = |id: u32| prompt.iter().rposition(|&token| token == id);
-        last(open).is_some_and(|opened| last(close).is_none_or(|closed| closed < opened))
-    })
+/// Which of the pairs `think` is open at the end of `prompt`, as in DeepSeek
+/// R1's prompts: the last of their tags in it is one that opens.
+fn opens_thought(think: &[(u32, u32)], prompt: &[u32]) -> Option<usize> {
+    let mut tags = prompt.iter().rev().filter_map(|&token| {
+        let is_tag = |&(open, close): &(u32, u32)| token == open || token == close;
+        think.iter().position(is_tag).map(|pair| (pair, token))
+    });
+    let (pair, token) = tags.next()?;
+    (think[pair].0 == token).then_some(pair)
 }
 
 #[cfg(test)]
@@ -311,7 +332,9 @@ mod tests {
 
     fn channels(think: Option<(u32, u32)>, harmony: Option<[u32; 4]>) -> Channels {
         Channels {
-            think,
+            think: think.into_iter().collect(),
+            pair: 0,
+            cut: None,
             gemma: None,
             naming: false,
             harmony,
@@ -371,6 +394,38 @@ mod tests {
         // Without tags, everything is answer, leading space included.
         let mut router = channels(Some((10, 11)), None);
         assert_eq!(route(&mut router, &[(20, " Hi")]).0, " Hi");
+    }
+
+    #[test]
+    fn k2_horizon_has_a_pair_of_tags_for_each_effort() {
+        let router = || {
+            let mut router = channels(None, None);
+            router.think = vec![(10, 11), (14, 15)];
+            router.cut = Some(16);
+            router
+        };
+        // It may close one with the tag of another.
+        let mut other = router();
+        let written = [
+            (14, "<ifm|think_fast>"),
+            (20, "\nplan"),
+            (11, "</ifm|think>"),
+            (21, "Done."),
+        ];
+        let (answer, reasoning) = route(&mut other, &written);
+        assert_eq!((answer.as_str(), reasoning.as_str()), ("Done.", "plan"));
+        assert_eq!(other.pair, 1);
+        // It may begin its calls without closing any. Their tag is shown, since
+        // calls are found by it.
+        let written = [
+            (10, "<ifm|think>"),
+            (20, "plan"),
+            (16, "<ifm|tool_calls>"),
+            (21, "\n<ifm|tool_call>f"),
+        ];
+        let (answer, reasoning) = route(&mut router(), &written);
+        assert_eq!(reasoning, "plan");
+        assert_eq!(answer, "<ifm|tool_calls>\n<ifm|tool_call>f");
     }
 
     #[test]
@@ -481,19 +536,24 @@ mod tests {
         let tokenizer = Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap();
         let router = Channels::new(&tokenizer, &[], true);
         assert_eq!(router.inkling, Some([1, 2, 3, 4]));
-        assert!(router.think.is_none() && router.gemma.is_none() && router.harmony.is_none());
+        assert!(router.think.is_empty() && router.gemma.is_none() && router.harmony.is_none());
         // A router that is off finds no markers.
         assert_eq!(Channels::new(&tokenizer, &[], false).inkling, None);
     }
 
     #[test]
     fn a_prompt_can_open_the_reasoning() {
-        let think = Some((10, 11));
-        assert!(opens_thought(think, &[1, 10, 12]));
-        assert!(!opens_thought(think, &[1, 10, 12, 11]));
-        assert!(opens_thought(think, &[10, 11, 10]));
-        assert!(!opens_thought(think, &[1, 2]));
-        assert!(!opens_thought(None, &[10]));
+        let think = [(10, 11)];
+        assert_eq!(opens_thought(&think, &[1, 10, 12]), Some(0));
+        assert_eq!(opens_thought(&think, &[1, 10, 12, 11]), None);
+        assert_eq!(opens_thought(&think, &[10, 11, 10]), Some(0));
+        assert_eq!(opens_thought(&think, &[1, 2]), None);
+        assert_eq!(opens_thought(&[], &[10]), None);
+        // One of several pairs.
+        let think = [(10, 11), (14, 15)];
+        assert_eq!(opens_thought(&think, &[10, 11, 14, 9]), Some(1));
+        assert_eq!(opens_thought(&think, &[14, 9, 15]), None);
+        assert_eq!(opens_thought(&think, &[14, 11]), None);
     }
 
     #[test]

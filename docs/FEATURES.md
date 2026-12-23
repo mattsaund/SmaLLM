@@ -94,7 +94,8 @@ the CPU.
 built in. Sixteen formats are written out by hand for files without one that
 runs: ChatML, Llama 3, Llama 2, Mistral, Gemma, Gemma 4, Granite, Phi-3,
 Phi-4-mini, Zephyr, DeepSeek, DeepSeek V2, Kimi, OpenAI's Harmony (gpt-oss),
-RWKV World and Inkling.
+RWKV World and Inkling. System messages may stand anywhere in a chat. Where a
+template takes one at the start alone, the others are put another way.
 
 **Tool calls.** The server takes OpenAI's `tools` and answers with
 `tool_calls`. How a model writes calls is learned from its template, and they
@@ -120,14 +121,14 @@ stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
 and Metal, without CUDA or another toolkit to install.
 
 **Reasoning output.** For models that emit reasoning before the answer
-(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss), the chat prints it
-dimmed. Piped output omits it. The server returns it as `reasoning_content`,
-the field llama.cpp uses. The model's template decides whether the model sees
+(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon), the chat
+prints it dimmed. Piped output omits it. The server returns it as
+`reasoning_content`, the field llama.cpp uses. The model's template decides whether the model sees
 it again in later turns. Where that has a switch, it does, and
 `--chat-template-kwargs '{"preserve_reasoning": false}'` turns that off.
 `--think off` makes Qwen3, LFM3 and RWKV-7 G1 answer without reasoning, and
-`--think on` turns it on for Gemma 4. gpt-oss always reasons and takes
-`--think low`, `medium` or `high`. Inkling 2 sets its effort from the same
+`--think on` turns it on for Gemma 4. gpt-oss and K2 Horizon always reason and
+take `--think low`, `medium` or `high`. Inkling 2 sets its effort from the same
 choices: off is 0, which shortens its reasoning but does not end it. In the
 server, `chat_template_kwargs.enable_thinking` and `reasoning_effort` choose
 per request. `--reasoning-budget 200` ends the reasoning after 200 tokens, so

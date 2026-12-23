@@ -740,10 +740,12 @@ keep that, and the tokenizer reads control tokens from the rest only.
 
 What a template can do differs, and is found out when it loads, by having it
 write a few short conversations and looking for the texts in them
-(`chat/own.rs`). A template without system messages gets theirs in front of
-the first message of the user. One that cannot list tools has them described
-in plain words. Arguments of tool calls are passed as objects or as text,
-whichever comes out right.
+(`chat/own.rs`). Most take one system message, at the start, and refuse others
+or leave them out without a word. Several at the start are joined for those. A
+later one, or any where a template knows none, is said by the user, together with
+what the user says next to it. A template that cannot list tools has them
+described in plain words. Arguments of tool calls are passed as objects or as
+text, whichever comes out right.
 
 Where a file has no template that runs, one of sixteen formats built in is
 used, recognized from the template text and written out by hand

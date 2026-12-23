@@ -318,7 +318,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
 | Token probabilities | Yes, and scoring a prompt (`echo`) | Yes | Yes |
 | Sampling defaults from the model file | Yes | Yes | Own model parameters |
-| Thinking switch | Qwen3, LFM3, SmolLM3, RWKV-7 G1, Gemma 4, gpt-oss, Inkling 2 | Yes | Yes |
+| Thinking switch | Qwen3, LFM3, SmolLM3, RWKV-7 G1, Gemma 4, gpt-oss, Inkling 2, K2 Horizon | Yes | Yes |
 | Earlier reasoning in a chat | Kept where the template allows it, with a switch | The same | As the template does by itself |
 
 ## Server and tools
