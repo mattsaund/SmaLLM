@@ -545,9 +545,9 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   A733's two A76 cores (41.5 against 44.5 tokens per second; it was 3.6
   times slower), and 2 to 8 percent on all eight. See "After the NEON work"
   above for what is left.
-- **Formats without SIMD.** TQ1_0 and TQ2_0 have no NEON kernels, and the
-  ternary formats, Q1_0, Q4_1 and Q5_1 use the portable tile fill on both
-  backends.
+- **NEON kernels not timed yet.** Those of the ternary formats TQ1_0 and
+  TQ2_0, and the tile fills of these, Q1_0, Q4_1 and Q5_1, were tested in an
+  emulator only. `kernel_speed` times them on a board.
 - **Row kernels for four vectors** exist for floats, Q4_K, Q6_K and the
   32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). The
   other formats unpack a row once per vector when several requests run

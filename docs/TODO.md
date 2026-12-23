@@ -334,7 +334,11 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] Vector kernels for RISC-V, for version 1.0 of the extension and registers of any size.
 - [ ] NEON kernels for 32-bit ARM.
 - [x] NEON kernels for IQ1, IQ2, IQ3, Q1_0, Q2_K and Q3_K, and AVX2 kernels for Q1_0.
-- [ ] NEON kernels for the ternary formats, TQ1_0 and TQ2_0.
+- [x] NEON kernels for the ternary formats, TQ1_0 and TQ2_0, and an AVX2 one for TQ1_0, which was decoded by the
+      portable code: 131 to 25 picoseconds per weight on the i7-14700K.
+- [x] Tile fills for these two, Q1_0, Q4_1 and Q5_1 on both, the last formats that took the portable one. They take
+      18 to 45 picoseconds per weight on the i7-14700K, from 516 to 1,070, and prompts come 1.2 to 1.4 times as fast.
+- [ ] Those timed on an ARM board. They ran in an emulator only.
 - [x] `--cpus`, to run on a chosen set of CPUs (one cluster) without `taskset`, as llama.cpp's `--cpu-range` does.
       Linux and Android.
 - [x] `--mlock`, opt-in, to keep the weights resident on boards with slow storage. On an SD card, pages dropped

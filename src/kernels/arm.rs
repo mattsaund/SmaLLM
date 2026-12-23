@@ -120,6 +120,8 @@ fn row_quant_widening(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4,
         TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
+        TensorType::Tq1_0 => row_tq1_0,
+        TensorType::Tq2_0 => row_tq2_0,
         TensorType::Q4K => row_q4_k,
         TensorType::Q5K => row_q5_k,
         TensorType::Q6K => row_q6_k,
@@ -150,6 +152,8 @@ fn row_quant_sdot(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4_sdot,
         TensorType::Q1_0 => row_q1_0_sdot,
         TensorType::Q2_0 => row_q2_0_sdot,
+        TensorType::Tq1_0 => row_tq1_0_sdot,
+        TensorType::Tq2_0 => row_tq2_0_sdot,
         TensorType::Q4K => row_q4_k_sdot,
         TensorType::Q5K => row_q5_k_sdot,
         TensorType::Q6K => row_q6_k_sdot,
@@ -2465,6 +2469,133 @@ unsafe fn q2_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Ternary formats
+// ---------------------------------------------------------------------------
+
+/// A format whose weights are minus one, zero or one times a half scale, which
+/// is the end of each block of 256.
+trait Ternary {
+    /// Bytes in one block.
+    const BYTES: usize;
+    /// What makes the weights plus one of [`digits`](Self::digits).
+    const SIGN: i32;
+
+    /// What run `run` of 16 weights, of 16, of the block at `p` is unpacked to
+    /// with the least work: the weights plus one, times [`SIGN`](Self::SIGN).
+    unsafe fn digits(p: *const u8, run: usize) -> uint8x16_t;
+
+    /// The weights themselves, of what `digits` returned.
+    unsafe fn weights(digits: uint8x16_t) -> uint8x16_t;
+}
+
+/// TQ2_0, 66 bytes: two halves of 32 bytes of 2-bit values. Byte `m` of a half
+/// holds weights `m`, `m + 32`, `m + 64` and `m + 96` of its 128, lowest bits
+/// first.
+struct Tq2_0;
+
+impl Ternary for Tq2_0 {
+    const BYTES: usize = 66;
+    const SIGN: i32 = 1;
+
+    #[inline(always)]
+    unsafe fn digits(p: *const u8, run: usize) -> uint8x16_t {
+        // SAFETY: the caller guarantees a whole block at `p`, and `run` is
+        // below 16.
+        unsafe {
+            let bytes = vld1q_u8(p.add(run / 8 * 32 + run % 2 * 16));
+            // Negative counts shift right.
+            let shift = vdupq_n_s8(-2 * (run / 2 % 4) as i8);
+            vandq_u8(vshlq_u8(bytes, shift), vdupq_n_u8(3))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn weights(digits: uint8x16_t) -> uint8x16_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vsubq_u8(digits, vdupq_n_u8(1)) }
+    }
+}
+
+/// TQ1_0, 54 bytes: a run of 32 bytes of five weights each, one of 16, and one
+/// of 4 bytes of four weights each. Digit `n` of byte `m` in a run is weight
+/// `n * length + m` of its weights.
+///
+/// A byte holds its digits as a fraction of 256, the first one most
+/// significant. Times three to the `n`, without what goes over a byte, it is
+/// the fraction that begins with digit `n`: below a third for a zero, and above
+/// two thirds for a two. So the two comparisons count the digit.
+struct Tq1_0;
+
+/// Three to the number of a digit.
+const POWERS: [u8; 5] = [1, 3, 9, 27, 81];
+
+/// Those of the last 16 weights, of which each four are one digit.
+static LAST_POWERS: [u8; 16] = [1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27];
+
+impl Ternary for Tq1_0 {
+    const BYTES: usize = 54;
+    const SIGN: i32 = -1;
+
+    #[inline(always)]
+    unsafe fn digits(p: *const u8, run: usize) -> uint8x16_t {
+        // SAFETY: the caller guarantees a whole block at `p`, and `run` is
+        // below 16. The table is 16 bytes.
+        unsafe {
+            let (bytes, powers) = match run {
+                0..=9 => (vld1q_u8(p.add(run % 2 * 16)), vdupq_n_u8(POWERS[run / 2])),
+                10..=14 => (vld1q_u8(p.add(32)), vdupq_n_u8(POWERS[run - 10])),
+                _ => (
+                    vreinterpretq_u8_u32(vdupq_n_u32(word(p.add(48)))),
+                    vld1q_u8(LAST_POWERS.as_ptr()),
+                ),
+            };
+            let fraction = vmulq_u8(bytes, powers);
+            // A comparison that holds is minus one.
+            vaddq_u8(
+                vcgtq_u8(fraction, vdupq_n_u8(85)),
+                vcgtq_u8(fraction, vdupq_n_u8(170)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn weights(digits: uint8x16_t) -> uint8x16_t {
+        // The complement is the negative minus one.
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vmvnq_u8(digits) }
+    }
+}
+
+/// Row kernel for the ternary formats.
+///
+/// The digits are multiplied as they are unpacked. The sums of the activations
+/// per 16, which their quantizer already computed, then take the one back off
+/// every weight, in integers.
+#[inline(always)]
+unsafe fn ternary_row<F: Ternary, D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    let mut total = 0.0f32;
+    // SAFETY: the caller guarantees `row` holds `n / 256` blocks and `act`
+    // describes `n` activations in groups of 256.
+    unsafe {
+        for block in 0..n / 256 {
+            let p = row.add(block * F::BYTES);
+            let q = act.q.add(block * 256);
+            let mut sum = vdupq_n_s32(0);
+            for run in 0..16 {
+                let digits = vreinterpretq_s8_u8(F::digits(p, run));
+                sum = D::add_products(sum, digits, vld1q_s8(q.add(16 * run)));
+            }
+            let sums = act.sums.add(block * 16);
+            let all = vpaddlq_s16(vld1q_s16(sums));
+            let all = vaddvq_s32(vpadalq_s16(all, vld1q_s16(sums.add(8))));
+            let scale = half(p.add(F::BYTES - 2)) * *act.scale.add(block);
+            total += (F::SIGN * vaddvq_s32(sum) - all) as f32 * scale;
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
 // Formats with 256-weight super-blocks
 // ---------------------------------------------------------------------------
 
@@ -2894,9 +3025,8 @@ unsafe fn iq4_xs_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
 
 /// See [`TileFill`](super::TileFill).
 ///
-/// The common formats are unpacked 16 weights at a time for all four rows,
-/// and the four registers are transposed straight into the tile. The other
-/// formats take the portable fill.
+/// Every format is unpacked 16 weights at a time for all four rows, and the
+/// four registers are transposed straight into the tile.
 unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8], row_bytes: usize) {
     let fill: unsafe fn(&mut Tile, [*const u8; 4]) -> bool = match ty {
         TensorType::Q4_0 => fill_block32::<Q4_0>,
@@ -2905,7 +3035,12 @@ unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8],
         TensorType::Iq4Nl => fill_block32::<Iq4Nl>,
         TensorType::Mxfp4 => fill_block32::<Mxfp4>,
         TensorType::Nvfp4 => fill_nvfp4,
+        TensorType::Q4_1 => fill_block32::<Q4_1>,
+        TensorType::Q5_1 => fill_block32::<Q5_1>,
+        TensorType::Q1_0 => fill_q1_0,
         TensorType::Q2_0 => fill_q2_0,
+        TensorType::Tq1_0 => fill_ternary::<Tq1_0>,
+        TensorType::Tq2_0 => fill_ternary::<Tq2_0>,
         TensorType::Q4K => fill_k4::<false>,
         TensorType::Q5K => fill_k4::<true>,
         TensorType::Q6K => fill_q6_k,
@@ -3019,6 +3154,12 @@ trait TileBlock {
         // SAFETY: the caller guarantees a whole block at each address.
         unsafe { halves4(at) }
     }
+    /// What each block adds to its weights. Most formats add nothing.
+    #[inline(always)]
+    unsafe fn minimums(_at: [*const u8; 4]) -> float32x4_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vdupq_n_f32(0.0) }
+    }
 }
 
 impl TileBlock for Iq4Nl {
@@ -3066,6 +3207,42 @@ impl TileBlock for Q4_0 {
     unsafe fn weights(p: *const u8) -> (uint8x16_t, uint8x16_t) {
         // SAFETY: the caller guarantees an 18-byte block at `p`.
         unsafe { nibbles(p.add(2)) }
+    }
+}
+
+impl TileBlock for Q4_1 {
+    const BYTES: usize = 20;
+    const BIAS: u8 = 0;
+    #[inline(always)]
+    unsafe fn weights(p: *const u8) -> (uint8x16_t, uint8x16_t) {
+        // SAFETY: the caller guarantees a 20-byte block at `p`.
+        unsafe { nibbles(p.add(4)) }
+    }
+    #[inline(always)]
+    unsafe fn minimums(at: [*const u8; 4]) -> float32x4_t {
+        // SAFETY: the caller guarantees a 20-byte block at each address.
+        unsafe { halves4(at.map(|p| p.add(2))) }
+    }
+}
+
+impl TileBlock for Q5_1 {
+    const BYTES: usize = 24;
+    const BIAS: u8 = 0;
+    #[inline(always)]
+    unsafe fn weights(p: *const u8) -> (uint8x16_t, uint8x16_t) {
+        // SAFETY: the caller guarantees a 24-byte block at `p`.
+        unsafe {
+            let (low, high) = nibbles(p.add(8));
+            (
+                vorrq_u8(low, fifth_bits(p.add(4))),
+                vorrq_u8(high, fifth_bits(p.add(6))),
+            )
+        }
+    }
+    #[inline(always)]
+    unsafe fn minimums(at: [*const u8; 4]) -> float32x4_t {
+        // SAFETY: the caller guarantees a 24-byte block at each address.
+        unsafe { halves4(at.map(|p| p.add(2))) }
     }
 }
 
@@ -3121,10 +3298,11 @@ unsafe fn fill_block32<F: TileBlock>(tile: &mut Tile, rows: [*const u8; 4]) -> b
             store_columns(q.add(block * 128), low);
             store_columns(q.add(block * 128 + 64), high);
             // One scale per row, the four rows in the four lanes, shared by
-            // both sub-blocks. The offset is zero, computed as the portable
-            // fill computes it, which keeps a scale that is not a number.
+            // both sub-blocks. The offset is the minimum, computed as the
+            // portable fill computes it, which keeps a scale that is not a
+            // number.
             let d = F::scales(at);
-            let shift = vsubq_f32(vdupq_n_f32(0.0), vmulq_n_f32(d, 0.0));
+            let shift = vsubq_f32(F::minimums(at), vmulq_n_f32(d, 0.0));
             for sub in block * 2..block * 2 + 2 {
                 vst1q_f32(scale.add(sub * 4), d);
                 vst1q_f32(offset.add(sub * 4), shift);
@@ -3171,6 +3349,62 @@ unsafe fn fill_nvfp4(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
     false
 }
 
+/// The fill of Q1_0: blocks of 128 signs, a set bit for plus one, and one half
+/// scale per block. Returns whether any offset is not zero.
+unsafe fn fill_q1_0(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
+    const BYTES: usize = 18;
+    let (q, scale, offset) = (
+        tile.q.as_mut_ptr(),
+        tile.scale.as_mut_ptr(),
+        tile.offset.as_mut_ptr(),
+    );
+    let mut any = false;
+    // SAFETY: the caller guarantees `tile.cols / 128` blocks behind every
+    // row pointer and a tile sized for them.
+    unsafe {
+        let one = vdupq_n_u8(1);
+        for block in 0..tile.cols / 128 {
+            let at = rows.map(|row| row.add(block * BYTES));
+            for run in 0..4 {
+                // All ones is minus one, which a set bit takes the place of.
+                let signs = at.map(|p| {
+                    let [first, second] = masks_of(!word(p.add(2 + 4 * run)));
+                    [vorrq_u8(first, one), vorrq_u8(second, one)]
+                });
+                let to = q.add((block * 8 + run * 2) * 64);
+                store_columns(to, signs.map(|[first, _]| first));
+                store_columns(to.add(64), signs.map(|[_, second]| second));
+            }
+            any |= store_block_scales(scale, offset, at, block * 8..block * 8 + 8);
+        }
+    }
+    any
+}
+
+/// Writes the half scale at the start of each of four blocks for the sub-blocks
+/// `subs` of 16 columns that they cover, and the offsets, which are zero. They
+/// are computed as the portable fill computes them. Returns whether any is not
+/// zero, because its scale is not a number.
+#[inline(always)]
+unsafe fn store_block_scales(
+    scale: *mut f32,
+    offset: *mut f32,
+    at: [*const u8; 4],
+    subs: std::ops::Range<usize>,
+) -> bool {
+    // SAFETY: the caller guarantees two readable bytes at each address, and
+    // room for four floats for each sub-block.
+    unsafe {
+        let scales = halves4(at);
+        let shift = vsubq_f32(vdupq_n_f32(0.0), vmulq_n_f32(scales, 0.0));
+        for sub in subs {
+            vst1q_f32(scale.add(sub * 4), scales);
+            vst1q_f32(offset.add(sub * 4), shift);
+        }
+        vmaxvq_u32(nonzero(shift)) != 0
+    }
+}
+
 /// The fill of Q2_0: blocks of 64 values of 0 to 3, stored with a bias of
 /// one, which is how the tile wants them, and one half scale per block.
 /// Returns whether any offset is not zero.
@@ -3186,26 +3420,43 @@ unsafe fn fill_q2_0(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
     // row pointer and a tile sized for them.
     unsafe {
         for block in 0..tile.cols / 64 {
+            let at = rows.map(|row| row.add(block * BYTES));
             let mut subs = [[vdupq_n_u8(0); 4]; 4];
             for r in 0..4 {
-                let p = rows[r].add(block * BYTES);
                 // Stored with a bias of one, which comes off the weights.
-                for (s, values) in q2_0_values(p.add(2)).into_iter().enumerate() {
+                for (s, values) in q2_0_values(at[r].add(2)).into_iter().enumerate() {
                     subs[s][r] = vsubq_u8(values, vdupq_n_u8(1));
                 }
-                // One scale per row for all four sub-blocks. The offsets are
-                // zero, computed as the portable fill computes them.
-                let d = half(p);
-                let shift = 0.0 - 0.0 * d;
-                for sub in block * 4..block * 4 + 4 {
-                    *scale.add(sub * 4 + r) = d;
-                    *offset.add(sub * 4 + r) = shift;
-                }
-                any |= shift != 0.0;
             }
             for (s, values) in subs.into_iter().enumerate() {
                 store_columns(q.add((block * 4 + s) * 64), values);
             }
+            any |= store_block_scales(scale, offset, at, block * 4..block * 4 + 4);
+        }
+    }
+    any
+}
+
+/// The fill of the ternary formats: blocks of 256 weights with one half scale.
+/// Returns whether any offset is not zero.
+unsafe fn fill_ternary<F: Ternary>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
+    let (q, scale, offset) = (
+        tile.q.as_mut_ptr(),
+        tile.scale.as_mut_ptr(),
+        tile.offset.as_mut_ptr(),
+    );
+    let mut any = false;
+    // SAFETY: the caller guarantees `tile.cols / 256` blocks behind every
+    // row pointer and a tile sized for them.
+    unsafe {
+        for block in 0..tile.cols / 256 {
+            let at = rows.map(|row| row.add(block * F::BYTES));
+            for run in 0..16 {
+                let weights = at.map(|p| F::weights(F::digits(p, run)));
+                store_columns(q.add((block * 16 + run) * 64), weights);
+            }
+            let scales = at.map(|p| p.add(F::BYTES - 2));
+            any |= store_block_scales(scale, offset, scales, block * 16..block * 16 + 16);
         }
     }
     any
@@ -3739,6 +3990,8 @@ variants!(row_iq4_xs, row_iq4_xs_sdot, iq4_xs_row);
 variants!(row_nvfp4, row_nvfp4_sdot, nvfp4_row);
 variants!(row_q1_0, row_q1_0_sdot, q1_0_row);
 variants!(row_q2_0, row_q2_0_sdot, q2_0_row);
+variants!(row_tq1_0, row_tq1_0_sdot, ternary_row, Tq1_0);
+variants!(row_tq2_0, row_tq2_0_sdot, ternary_row, Tq2_0);
 variants!(row_q4_k, row_q4_k_sdot, q4_k_row);
 variants!(row_q5_k, row_q5_k_sdot, q5_k_row);
 variants!(row_q6_k, row_q6_k_sdot, q6_k_row);

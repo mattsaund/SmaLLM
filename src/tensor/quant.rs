@@ -126,6 +126,8 @@ pub fn scales_pair_up(ty: TensorType) -> bool {
             | TensorType::Iq4Xs
             | TensorType::Q1_0
             | TensorType::Q2_0
+            | TensorType::Tq1_0
+            | TensorType::Tq2_0
     )
 }
 
@@ -145,13 +147,13 @@ pub fn unsigned_range(ty: TensorType) -> Option<(i8, u8)> {
         TensorType::Q5_0 => Some((16, 31)),
         TensorType::Q5_1 | TensorType::Q5K => Some((0, 31)),
         TensorType::Q6K => Some((32, 63)),
-        // The two small formats are stored with a bias of one. Kept that
-        // way, the shift costs a tile an offset term and saves the sign
-        // handling of every multiply.
-        TensorType::Q1_0 => Some((1, 2)),
-        TensorType::Q2_0 => Some((1, 3)),
+        // The small formats are stored with a bias of one. Kept that way, the
+        // shift costs a tile an offset term and saves the sign handling of
+        // every multiply. TQ2_0 has no use for a three, but room for it.
+        TensorType::Q1_0 | TensorType::Tq1_0 => Some((1, 2)),
+        TensorType::Q2_0 | TensorType::Tq2_0 => Some((1, 3)),
         TensorType::Q8_0 | TensorType::Iq4Nl | TensorType::Iq4Xs => None,
-        // Grid, ternary and FP4 weights are signed, and they stay that way.
+        // Grid and FP4 weights are signed, and they stay that way.
         TensorType::Iq3S
         | TensorType::Iq3Xxs
         | TensorType::Iq2S
@@ -159,8 +161,6 @@ pub fn unsigned_range(ty: TensorType) -> Option<(i8, u8)> {
         | TensorType::Iq2Xxs
         | TensorType::Iq1M
         | TensorType::Iq1S
-        | TensorType::Tq2_0
-        | TensorType::Tq1_0
         | TensorType::Mxfp4
         | TensorType::Nvfp4 => None,
         TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => None,

@@ -17,7 +17,6 @@
 
 use std::arch::asm;
 use std::arch::x86_64::*;
-use std::slice;
 
 use super::scalar;
 use super::{
@@ -26,7 +25,7 @@ use super::{
 use crate::tensor::TensorType;
 use crate::tensor::f16::{E4M3, bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::low;
-use crate::tensor::quant::{self, Decoder, Group, Tile};
+use crate::tensor::quant::{self, Tile};
 
 /// Kernels for every CPU with AVX2.
 pub static KERNELS: Kernels = kernels("avx2", tile_dot, tile_dot4);
@@ -443,9 +442,8 @@ unsafe fn dpbusd<const FORM: u8>(mut sums: __m256i, weights: __m256i, acts: __m2
 
 /// See [`TileFill`](super::TileFill).
 ///
-/// The common formats are unpacked 32 weights at a time for all eight rows,
-/// and the eight registers are transposed straight into the tile. The other
-/// formats take the portable fill.
+/// Every format is unpacked 32 weights at a time for all eight rows, and the
+/// eight registers are transposed straight into the tile.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8], row_bytes: usize) {
     let fill: unsafe fn(&mut Tile, [*const u8; 8]) -> bool = match ty {
@@ -455,7 +453,12 @@ unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8],
         TensorType::Iq4Nl => fill_iq4_nl,
         TensorType::Mxfp4 => fill_mxfp4,
         TensorType::Nvfp4 => fill_nvfp4,
+        TensorType::Q4_1 => fill_q4_1,
+        TensorType::Q5_1 => fill_q5_1,
+        TensorType::Q1_0 => fill_q1_0,
         TensorType::Q2_0 => fill_q2_0,
+        TensorType::Tq1_0 => fill_tq1_0,
+        TensorType::Tq2_0 => fill_tq2_0,
         TensorType::Q4K => fill_q4_k,
         TensorType::Q5K => fill_q5_k,
         TensorType::Q6K => fill_q6_k,
@@ -594,10 +597,13 @@ unsafe fn e8m0_scales(rows: &[*const u8; 8], at: usize) -> __m256 {
 /// Defines the fill of a format with blocks of 32 weights. `$weights`
 /// unpacks the block at `$p` into 32 bytes, shifted by `$bias` where the
 /// format is signed. `$scales` reads the scale of each row's block, one of
-/// [`half_scales`] and [`e8m0_scales`]. Returns whether any offset is not
-/// zero.
+/// [`half_scales`] and [`e8m0_scales`]. A format with minimums has a half of
+/// them at byte `$minimum`. Returns whether any offset is not zero.
 macro_rules! block32_fill {
     ($name:ident, $bytes:expr, $bias:expr, $scales:ident, |$p:ident| $weights:expr) => {
+        block32_fill!($name, $bytes, $bias, $scales, None, |$p| $weights);
+    };
+    ($name:ident, $bytes:expr, $bias:expr, $scales:ident, $minimum:expr, |$p:ident| $weights:expr) => {
         #[target_feature(enable = "avx2,fma,f16c")]
         unsafe fn $name(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
             let (q, scale, offset) = (
@@ -619,7 +625,13 @@ macro_rules! block32_fill {
                     store_columns(q.add(block * 256), weights);
                     // One scale per row, shared by both sub-blocks.
                     let scales = $scales(&rows, block * $bytes);
-                    let offsets = _mm256_sub_ps(zero, _mm256_mul_ps(_mm256_set1_ps($bias), scales));
+                    let minimum: Option<usize> = $minimum;
+                    let minimums = match minimum {
+                        Some(at) => half_scales(&rows, block * $bytes + at),
+                        None => zero,
+                    };
+                    let bias = _mm256_mul_ps(_mm256_set1_ps($bias), scales);
+                    let offsets = _mm256_sub_ps(minimums, bias);
                     for sub in block * 2..block * 2 + 2 {
                         _mm256_storeu_ps(scale.add(sub * 8), scales);
                         _mm256_storeu_ps(offset.add(sub * 8), offsets);
@@ -637,6 +649,12 @@ block32_fill!(fill_q5_0, 22, 16.0, half_scales, |p| _mm256_or_si256(
     nibbles(p.add(6)),
     fifth_bits(p.add(2))
 ));
+block32_fill!(fill_q4_1, 20, 0.0, half_scales, Some(2), |p| nibbles(
+    p.add(4)
+));
+block32_fill!(fill_q5_1, 24, 0.0, half_scales, Some(2), |p| {
+    _mm256_or_si256(nibbles(p.add(8)), fifth_bits(p.add(4)))
+});
 block32_fill!(fill_q8_0, 34, 0.0, half_scales, |p| _mm256_loadu_si256(
     p.add(2) as *const __m256i
 ));
@@ -688,45 +706,64 @@ unsafe fn fill_nvfp4(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
     false
 }
 
-/// The fill of Q2_0: blocks of 64 values of 0 to 3, stored with a bias of
-/// one, which is how the tile wants them, and one half scale per block.
-/// Returns whether any offset is not zero.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn fill_q2_0(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
-    const BYTES: usize = 18;
-    let (q, scale, offset) = (
-        tile.q.as_mut_ptr(),
-        tile.scale.as_mut_ptr(),
-        tile.offset.as_mut_ptr(),
-    );
-    let zero = _mm256_setzero_ps();
-    let mut any = zero;
-    // SAFETY: the caller guarantees `tile.cols / 64` blocks behind every
-    // row pointer and a tile sized for them.
-    unsafe {
-        for block in 0..tile.cols / 64 {
-            for half in 0..2 {
-                let mut values = [_mm256_setzero_si256(); 8];
-                for r in 0..8 {
-                    let p = rows[r].add(block * BYTES + 2);
-                    let bytes = _mm256_castsi128_si256(_mm_loadu_si128(p as *const __m128i));
-                    values[r] = q2_0_values(bytes, half);
+/// Defines the fill of a format with one half scale, at byte `$scale`, for
+/// blocks of `$runs` times 32 weights, whose weights are minus one or more.
+/// `$values` unpacks the block at `$p` to the weights plus one, 32 to a
+/// register, which is how the tile wants them. Returns whether any offset is
+/// not zero.
+macro_rules! small_fill {
+    ($name:ident, $bytes:expr, $scale:expr, $runs:expr, |$p:ident| $values:expr) => {
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn $name(tile: &mut Tile, rows: [*const u8; 8]) -> bool {
+            let (q, scale, offset) = (
+                tile.q.as_mut_ptr(),
+                tile.scale.as_mut_ptr(),
+                tile.offset.as_mut_ptr(),
+            );
+            let zero = _mm256_setzero_ps();
+            let mut any = zero;
+            // SAFETY: the caller guarantees `tile.cols / 32 / $runs` blocks
+            // behind every row pointer and a tile sized for them.
+            unsafe {
+                for block in 0..tile.cols / (32 * $runs) {
+                    let mut runs = [[_mm256_setzero_si256(); 8]; $runs];
+                    for (r, row) in rows.iter().enumerate() {
+                        let $p = row.add(block * $bytes);
+                        let values: [__m256i; $runs] = $values;
+                        for (run, values) in runs.iter_mut().zip(values) {
+                            run[r] = values;
+                        }
+                    }
+                    for (run, values) in runs.into_iter().enumerate() {
+                        store_columns(q.add((block * $runs + run) * 256), values);
+                    }
+                    // One scale per row for all of the block. The offsets take
+                    // the one off, as `0 - 1 * scale`, the portable fill's sum.
+                    let scales = half_scales(&rows, block * $bytes + $scale);
+                    let offsets = _mm256_sub_ps(zero, _mm256_mul_ps(_mm256_set1_ps(1.0), scales));
+                    for sub in block * 2 * $runs..(block + 1) * 2 * $runs {
+                        _mm256_storeu_ps(scale.add(sub * 8), scales);
+                        _mm256_storeu_ps(offset.add(sub * 8), offsets);
+                    }
+                    any = _mm256_or_ps(any, nonzero(offsets));
                 }
-                store_columns(q.add((block * 2 + half) * 256), values);
             }
-            // One scale per row for all four sub-blocks. The offsets take
-            // the bias off, as `0 - 1 * scale`, the portable fill's sum.
-            let scales = half_scales(&rows, block * BYTES);
-            let offsets = _mm256_sub_ps(zero, _mm256_mul_ps(_mm256_set1_ps(1.0), scales));
-            for sub in block * 4..block * 4 + 4 {
-                _mm256_storeu_ps(scale.add(sub * 8), scales);
-                _mm256_storeu_ps(offset.add(sub * 8), offsets);
-            }
-            any = _mm256_or_ps(any, nonzero(offsets));
+            _mm256_movemask_ps(any) != 0
         }
-    }
-    _mm256_movemask_ps(any) != 0
+    };
 }
+
+small_fill!(fill_q2_0, 18, 0, 2, |p| {
+    let bytes = _mm256_castsi128_si256(_mm_loadu_si128(p.add(2) as *const __m128i));
+    [q2_0_values(bytes, 0), q2_0_values(bytes, 1)]
+});
+// Two for a set bit, which is plus one, and zero for minus one.
+small_fill!(fill_q1_0, 18, 0, 4, |p| [0, 1, 2, 3].map(|run| {
+    let set = _mm256_srli_epi16::<3>(fifth_bits(p.add(2 + 4 * run)));
+    _mm256_and_si256(set, _mm256_set1_epi8(2))
+}));
+small_fill!(fill_tq2_0, 66, 64, 8, |p| tq2_0_digits(p));
+small_fill!(fill_tq1_0, 54, 52, 8, |p| tq1_0_digits(p));
 
 /// The scales and offsets of the Q4_K or Q5_K super-block at `p`, as
 /// floats: eight of each, one per sub-block of 32 weights.
@@ -2852,130 +2889,127 @@ unsafe fn row_iq4_xs(row: *const u8, n: usize, act: ActRef) -> f32 {
     }
 }
 
-/// Row kernel for TQ2_0: 2-bit values of 0, 1 or 2 that stand for -1, 0
-/// and 1, with one scale per 256.
+// ---------------------------------------------------------------------------
+// Ternary formats
+// ---------------------------------------------------------------------------
+
+/// The weights plus one of the TQ2_0 block at `p`, in order, 32 to a register.
+/// A valid file has none above two.
 ///
-/// The values are multiplied as they are, unsigned, which needs no sign
-/// handling. The sum of the activations, which their quantizer already
-/// computed as `act.wsum`, then takes the 1 back off every weight.
+/// The block has two halves of 32 bytes of 2-bit values. Byte `m` of a half
+/// holds weights `m`, `m + 32`, `m + 64` and `m + 96` of its 128, lowest bits
+/// first.
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_tq2_0(row: *const u8, n: usize, act: ActRef) -> f32 {
-    let two_bits = _mm256_set1_epi8(3);
-    let ones = _mm256_set1_epi16(1);
-    let mut acc = _mm256_setzero_ps();
-    let mut correction = 0.0f32;
-    // SAFETY: the caller guarantees `row` holds `n / 256` blocks of 66
-    // bytes and `act` describes `n` quantized activations.
+#[inline]
+unsafe fn tq2_0_digits(p: *const u8) -> [__m256i; 8] {
+    let mut digits = [_mm256_setzero_si256(); 8];
+    for (half, digits) in digits.chunks_exact_mut(4).enumerate() {
+        // SAFETY: the caller guarantees a block of 66 bytes at `p`.
+        let bytes = unsafe { _mm256_loadu_si256(p.add(32 * half) as *const __m256i) };
+        let parts = [
+            bytes,
+            _mm256_srli_epi16::<2>(bytes),
+            _mm256_srli_epi16::<4>(bytes),
+            _mm256_srli_epi16::<6>(bytes),
+        ];
+        for (digits, part) in digits.iter_mut().zip(parts) {
+            *digits = _mm256_and_si256(part, _mm256_set1_epi8(3));
+        }
+    }
+    digits
+}
+
+/// The weights plus one of the TQ1_0 block at `p`, in order, 32 to a register.
+///
+/// The block has a run of 32 bytes of five weights each, one of 16, and one of
+/// 4 bytes of four weights each. Digit `n` of byte `m` in a run is weight
+/// `n * length + m` of its weights.
+///
+/// A byte holds its digits as a fraction of 256, the first one most
+/// significant. Times three, without what goes over a byte, it is the fraction
+/// that begins with the next digit. A digit is zero below a third and two above
+/// two thirds, so two comparisons count it. AVX2 compares signed bytes only.
+/// So the bytes get 128 more, and still have it after each step, as three times
+/// 128 is 128 above a multiple of 256.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn tq1_0_digits(p: *const u8) -> [__m256i; 8] {
+    let more = _mm256_set1_epi8(-128);
+    let limits = [85, 170].map(|limit: i32| _mm256_set1_epi8((limit - 128) as i8));
+    let next = |x: __m256i| _mm256_add_epi8(x, _mm256_add_epi8(x, x));
+    let digit = |x: __m256i| {
+        let above = limits.map(|limit| _mm256_cmpgt_epi8(x, limit));
+        _mm256_abs_epi8(_mm256_add_epi8(above[0], above[1]))
+    };
+    let mut digits = [_mm256_setzero_si256(); 8];
+    // SAFETY: the caller guarantees a block of 54 bytes at `p`.
     unsafe {
-        for sb in 0..n / 256 {
-            let p = row.add(sb * 66);
-            let acts = act.q.add(sb * 256);
-            let mut sum = _mm256_setzero_si256();
-            for half_index in 0..2 {
-                // Byte `m` of each half holds weights `m`, `m + 32`, `m + 64`
-                // and `m + 96` of it, lowest bits first.
-                let bytes = _mm256_loadu_si256(p.add(32 * half_index) as *const __m256i);
-                let parts = [
-                    bytes,
-                    _mm256_srli_epi16::<2>(bytes),
-                    _mm256_srli_epi16::<4>(bytes),
-                    _mm256_srli_epi16::<6>(bytes),
-                ];
-                for (l, part) in parts.into_iter().enumerate() {
-                    let values = _mm256_and_si256(part, two_bits);
-                    let run =
-                        _mm256_loadu_si256(acts.add(128 * half_index + 32 * l) as *const __m256i);
-                    let pairs = _mm256_maddubs_epi16(values, run);
-                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, ones));
-                }
-            }
-            let d = f16_to_f32((p.add(64) as *const u16).read_unaligned());
-            let scale = _mm256_set1_ps(d * *act.scale.add(sb));
-            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), scale, acc);
-            correction += d * *act.wsum.add(sb);
+        let mut run = _mm256_xor_si256(_mm256_loadu_si256(p as *const __m256i), more);
+        for digits in &mut digits[..5] {
+            *digits = digit(run);
+            run = next(run);
         }
-        hsum(acc) - correction
+        // Two digits of the 16 bytes fit a register, and the last one of them
+        // with all of the 4 bytes.
+        let bytes = _mm_loadu_si128(p.add(32) as *const __m128i);
+        let twice = _mm256_xor_si256(_mm256_broadcastsi128_si256(bytes), more);
+        let pair = _mm256_blend_epi32::<0xf0>(twice, next(twice));
+        let after = next(next(pair));
+        let last = _mm256_castsi256_si128(next(next(after)));
+        digits[5] = digit(pair);
+        digits[6] = digit(after);
+        // Each four of these bytes are one digit.
+        let four = _mm_set1_epi32((word(p.add(48)) ^ 0x8080_8080) as i32);
+        let powers = _mm256_setr_epi16(1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27);
+        let wide = _mm256_mullo_epi16(_mm256_cvtepu8_epi16(four), powers);
+        let wide = _mm256_and_si256(wide, _mm256_set1_epi16(0xff));
+        let four = _mm_packus_epi16(
+            _mm256_castsi256_si128(wide),
+            _mm256_extracti128_si256::<1>(wide),
+        );
+        digits[7] = digit(_mm256_set_m128i(four, last));
     }
+    digits
 }
 
-// ---------------------------------------------------------------------------
-// Formats without a kernel of their own
-// ---------------------------------------------------------------------------
-
-/// The exact integer sums of 32 products of signed bytes: one for the
-/// first 16 and one for the last 16.
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn sub_block_sums(weights: __m256i, acts: __m256i) -> [i32; 2] {
-    let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(weights), _mm256_sign_epi8(acts, weights));
-    // Four 32-bit lanes for each sub-block, the first sub-block lowest.
-    let fours = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-    let low = _mm256_castsi256_si128(fours);
-    let high = _mm256_extracti128_si256::<1>(fours);
-    let twos = _mm_hadd_epi32(low, high);
-    let ones = _mm_hadd_epi32(twos, twos);
-    [_mm_cvtsi128_si32(ones), _mm_extract_epi32::<1>(ones)]
-}
-
-/// The row kernel of a format that has no AVX2 decoder.
+/// Defines the row kernel of a ternary format. `$digits` unpacks a block of 256
+/// weights to those plus one. Its half scale is the end of the block.
 ///
-/// Each block is decoded by its portable decoder in `tensor::quant` into
-/// signed bytes and sub-block scales. The bytes are multiplied with AVX2,
-/// 32 at a time, into one exact integer per sub-block. The float steps
-/// that follow are the scalar kernel's, in its order, so the result is the
-/// scalar kernel's to the bit. They are a few operations per 16 weights,
-/// next to a decoder that takes far longer. The decoders are inlined
-/// here, so they are compiled with AVX2 as well.
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn dot_decoded(
-    decode: Decoder,
-    block_bytes: usize,
-    group: usize,
-    row: *const u8,
-    n: usize,
-    act: ActRef,
-) -> f32 {
-    let mut decoded = Group::new();
-    let mut total = 0.0f32;
-    for g in 0..n / group {
-        // SAFETY: the caller guarantees `row` holds `n / group` blocks and
-        // `act` describes `n` quantized activations. A group holds 256
-        // weights and 16 scales, so every index below is in bounds.
-        unsafe {
-            let block = slice::from_raw_parts(row.add(g * block_bytes), block_bytes);
-            decode(block, &mut decoded);
-            let acts = act.q.add(g * group);
-            let sums = act.sums.add(g * group / 16);
-            let mut partial = 0.0f32;
-            for pair in 0..group / 32 {
-                let at = pair * 32;
-                let weights = _mm256_loadu_si256(decoded.q.as_ptr().add(at) as *const __m256i);
-                let run = _mm256_loadu_si256(acts.add(at) as *const __m256i);
-                let integers = sub_block_sums(weights, run);
-                for (sub, integer) in (2 * pair..).zip(integers) {
-                    partial += decoded.scale[sub] * integer as f32
-                        + decoded.offset[sub] * *sums.add(sub) as f32;
-                }
-            }
-            total += partial * *act.scale.add(g);
-        }
-    }
-    total
-}
-
-/// Defines the row kernel of one format on top of [`dot_decoded`].
-macro_rules! decoded_row {
-    ($name:ident, $decode:path, $block_bytes:expr, $group:expr) => {
+/// They are multiplied as they are, unsigned, which needs no sign handling. The
+/// sums of all products of a block fit in 16 bits. The sums of the activations
+/// per 16, which their quantizer already computed, then take the one back off
+/// every weight, also in integers.
+macro_rules! ternary_row {
+    ($name:ident, $bytes:expr, $digits:ident) => {
         #[target_feature(enable = "avx2,fma,f16c")]
         unsafe fn $name(row: *const u8, n: usize, act: ActRef) -> f32 {
-            // SAFETY: forwarded contract.
-            unsafe { dot_decoded($decode, $block_bytes, $group, row, n, act) }
+            let mut acc = _mm256_setzero_ps();
+            // SAFETY: the caller guarantees `row` holds `n / 256` blocks and
+            // `act` describes `n` activations in groups of 256.
+            unsafe {
+                for block in 0..n / 256 {
+                    let p = row.add(block * $bytes);
+                    let mut sum = _mm256_setzero_si256();
+                    for (run, digits) in $digits(p).into_iter().enumerate() {
+                        let acts = act.q.add(block * 256 + 32 * run) as *const __m256i;
+                        let pairs = _mm256_maddubs_epi16(digits, _mm256_loadu_si256(acts));
+                        sum = _mm256_add_epi16(sum, pairs);
+                    }
+                    let sums = act.sums.add(block * 16) as *const __m256i;
+                    let sum = _mm256_sub_epi16(sum, _mm256_loadu_si256(sums));
+                    let sum = _mm256_madd_epi16(sum, _mm256_set1_epi16(1));
+                    let scale =
+                        _mm256_mul_ps(half(p.add($bytes - 2)), broadcast(act.scale.add(block)));
+                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), scale, acc);
+                }
+            }
+            hsum(acc)
         }
     };
 }
 
-decoded_row!(row_tq1_0, quant::decode_tq1_0, 54, 256);
+ternary_row!(row_tq2_0, 66, tq2_0_digits);
+ternary_row!(row_tq1_0, 54, tq1_0_digits);
 
 // ---------------------------------------------------------------------------
 // Low-bit formats

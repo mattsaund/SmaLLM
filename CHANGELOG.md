@@ -214,6 +214,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Qwen3.5's small models by default, and LFM3 with `--think off`. No answer came:
   the model could open its reasoning all the same, and wrote empty thoughts until
   the limit.
+- **Q4_1, Q5_1, Q1_0, TQ1_0 and TQ2_0 read prompts 1.2 to 1.4 times as fast** on
+  an i7-14700K, where their weights are unpacked by vectors now, and TQ1_0 writes
+  1.7 times as fast. On ARM the two ternary formats have kernels of their own, and
+  all five the faster unpacking.
 - A file that a model writes with a call keeps the line break at its end, in the
   16 notations that put values between tags without lines of their own.
 - An argument that is not valid UTF-8 is refused with a message. It used to

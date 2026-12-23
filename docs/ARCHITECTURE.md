@@ -333,11 +333,15 @@ with a scale for every 128. They all fit the same shape. `tests/quant.rs`
 checks every format against ggml's own expansion, number for number.
 
 `tensor/quant.rs` is the single description of each format's bit layout, as
-plain scalar code. The kernels for the common formats are written again
-with SIMD in `kernels/x86.rs` and `kernels/arm.rs`, and the tests hold every
-one of them to the scalar result on random blocks, on extreme values and on
-every row length. The ternary formats have no SIMD decoder. On x86 the
-scalar code decodes their blocks, and AVX2 multiplies.
+plain scalar code. All of them are written again with SIMD in
+`kernels/x86.rs` and `kernels/arm.rs`, and the tests hold every kernel to the
+scalar result on random blocks, on extreme values and on every row length.
+
+TQ1_0 packs five ternary digits in a byte, as a fraction of 256 whose first
+digit is the most significant. A digit is zero below a third and two above two
+thirds, so two comparisons count it, for every byte of a register at once.
+Three times the byte, without what goes over, is the fraction that begins with
+the next digit.
 
 The low-bit formats with blocks of 256 weights (Q2_K, Q3_K, IQ1, IQ2 and
 IQ3) share one kernel shape on each CPU. Their weights are small integers
