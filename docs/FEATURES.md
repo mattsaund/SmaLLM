@@ -133,6 +133,7 @@ that the answer begins.
 
 **Structured output.** `--json-schema` (`-j`) keeps an answer to JSON that
 follows a schema, and `--grammar` to a grammar in llama.cpp's GBNF notation.
+That may ask for tokens by name or number, `<think>` or `<[1000,1005-1010]>`.
 The server takes OpenAI's `response_format` and llama.cpp's `grammar` and
 `json_schema`.
 

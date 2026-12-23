@@ -1,9 +1,10 @@
 //! Reads GBNF, llama.cpp's notation for grammars: rules of the form
 //! `name ::= alternatives`, with `"literals"`, `[character classes]`, `.`
-//! for any character, groups, the operators `* + ? {m,n}` and names of other
-//! rules.
+//! for any character, tokens by number or name (`<[1000,1005-1010]>`,
+//! `<think>`, and `!<think>` for any other), groups, the operators
+//! `* + ? {m,n}` and names of other rules.
 
-use super::{MAX_REPEAT, Node, Rules, complement, merged};
+use super::{MAX_REPEAT, Node, Rules, TokenSet, complement, merged};
 use crate::error::{Error, Result};
 
 /// Reads the rules of a grammar.
@@ -144,12 +145,57 @@ impl Parser<'_> {
                 byte if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') => {
                     Node::Rule(self.name()?)
                 }
-                b'<' => return Err(self.error("token literals are not supported")),
+                b'<' | b'!' => Node::Tokens(self.tokens()?),
                 _ => break,
             };
             items.push(self.repeated(node)?);
         }
         Ok(Node::Sequence(items))
+    }
+
+    /// `<text>` for the token with that text, brackets and all, or
+    /// `<[numbers and ranges]>`. A `!` before either stands for every other
+    /// token.
+    fn tokens(&mut self) -> Result<TokenSet> {
+        let not = self.take(b'!');
+        let start = self.pos;
+        if !self.take(b'<') {
+            return Err(self.error("expected a token after \"!\", such as <think>"));
+        }
+        let mut set = TokenSet {
+            name: None,
+            ids: Vec::new(),
+            not,
+        };
+        if self.take(b'[') {
+            loop {
+                let Some(low) = self.number()? else {
+                    return Err(self.error("expected the number of a token"));
+                };
+                let high = match self.take(b'-') {
+                    true => self.number()?.unwrap_or(0),
+                    false => low,
+                };
+                if high < low {
+                    return Err(self.error("a range of tokens runs backwards"));
+                }
+                set.ids.push((low, high));
+                if !self.take(b',') {
+                    break;
+                }
+            }
+            if !(self.take(b']') && self.take(b'>')) {
+                return Err(self.error("expected \"]>\" after the numbers of tokens"));
+            }
+            return Ok(set);
+        }
+        let rest = &self.text[start..];
+        let Some(end) = rest.iter().position(|&byte| byte == b'>') else {
+            return Err(self.error("a token has no closing \">\""));
+        };
+        self.pos = start + end + 1;
+        set.name = Some(String::from_utf8_lossy(&rest[..=end]).into_owned());
+        Ok(set)
     }
 
     /// `node`, repeated if an operator follows it.

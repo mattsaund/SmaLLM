@@ -78,7 +78,7 @@ use std::sync::{Arc, OnceLock};
 use crate::chat::Format;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
-use crate::grammar::TokenBytes;
+use crate::grammar::{Grammar, TokenBytes};
 use crate::tokenizer::Tokenizer;
 
 pub use adapter::Adapters;
@@ -377,6 +377,21 @@ impl Model {
         Format::of_template(self.chat_template()?, &self.tokenizer)
     }
 
+    /// `grammar` with the numbers that the tokens it asks for by name, such as
+    /// `<think>`, have in this vocabulary. Fails where one is not a single
+    /// token here.
+    pub fn with_tokens(&self, grammar: &Arc<Grammar>) -> Result<Arc<Grammar>> {
+        let mut grammar = Arc::clone(grammar);
+        if grammar.needs_tokens() {
+            let find = |text: &str| match self.tokenizer.encode(text, false, true)[..] {
+                [token] => Some(token),
+                _ => None,
+            };
+            Arc::make_mut(&mut grammar).find_tokens(find)?;
+        }
+        Ok(grammar)
+    }
+
     /// The vocabulary as grammars follow it. Made the first time, since it
     /// takes a few megabytes that most uses never need.
     pub fn token_bytes(&self) -> Arc<TokenBytes> {
@@ -385,10 +400,15 @@ impl Model {
             let tokens = 0..tokenizer.n_tokens() as u32;
             let ends = tokens.clone();
             let ends = ends.filter(|&token| tokenizer.is_end(token)).collect();
-            // A control token writes nothing.
-            Arc::new(TokenBytes::collect(tokens, ends, |token, out| {
+            // A control token writes nothing, but a grammar may name it.
+            let control = tokens
+                .clone()
+                .filter(|&token| tokenizer.is_control(token))
+                .map(|token| (token, tokenizer.token_text(token).to_vec()));
+            let bytes = TokenBytes::collect(tokens.clone(), ends, |token, out| {
                 tokenizer.append_piece(token, false, out);
-            }))
+            });
+            Arc::new(bytes.with_control(control))
         };
         Arc::clone(self.token_bytes.get_or_init(made))
     }

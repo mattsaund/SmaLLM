@@ -633,6 +633,15 @@ states, so nearly every byte is one look at a table. The tables are dropped
 when there are more than 2,048 states, which only a grammar with long
 counted repeats reaches.
 
+GBNF can ask for tokens too, by number or by name (`<think>`). Those stand on a
+stack like a byte range does, and a token passes them as a whole. A token that
+is asked for anywhere is never met by its text, as in llama.cpp. Control tokens
+write nothing, so no class of characters lets them through, but a literal that
+spells one out, such as `"<|channel|>final<|message|>"`, is met by the tokens. A
+grammar with the tokens around the reasoning holds the reasoning as well, and
+any other the answer alone. One may also wait for a trigger: the answer is free
+until that is written, and then the grammar follows what was written since.
+
 The sampler picks a token freely first, and the grammar checks it, which
 takes about a microsecond. Only if it does not fit is the whole vocabulary
 masked and a second token picked. Drawing by probability, the two steps

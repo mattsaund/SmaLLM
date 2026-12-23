@@ -96,6 +96,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   1B comes after 0.22 seconds in place of 0.28, and ERNIE 4.5 0.3B's after 0.08
   in place of 0.16.
 - **`--mlock` works on Windows.**
+- **Grammars can ask for tokens**, by name or number: `<think>`,
+  `<[1000,1005-1010]>`, or `!</think>` for any other. One that has the tokens
+  around a model's reasoning holds the reasoning as well, and quoted control
+  tokens such as `"<|channel|>final<|message|>"` are met by the tokens. With
+  `grammar_lazy` and `grammar_triggers`, a grammar holds from a token or a word
+  on, and `preserved_tokens` are shown, as in llama.cpp's server.
 - Models in 8-bit floats (F8_E4M3) run, as `convert_hf_to_gguf.py` writes them
   from checkpoints in FP8.
 - An argument that is not valid UTF-8 is refused with a message. It used to

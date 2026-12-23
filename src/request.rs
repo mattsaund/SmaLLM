@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::audio::wav::{self, Encoding, Sound};
 use crate::chat::{Format, Message, Role, Thinking, ToolCall};
 use crate::error::{Error, Result as EngineResult};
-use crate::generate::{self, Options, Overflow, ToolUse};
+use crate::generate::{self, Options, Overflow, ToolUse, Trigger};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::media::{Attachment, Kind as MediaKind};
@@ -222,6 +222,7 @@ impl Job {
         let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
+        self.name_tokens(model)?;
         if !self.sounds.is_empty() {
             return Err(Error::unsupported(
                 "sounds here: they need the encoders of a model that hears",
@@ -242,6 +243,15 @@ impl Job {
         Ok(prompt.tokens().to_vec())
     }
 
+    /// Finds the tokens that the grammar names, before anything is generated,
+    /// so that a request with others is refused.
+    fn name_tokens(&mut self, model: &Model) -> EngineResult<()> {
+        if let Some(grammar) = &mut self.options.grammar {
+            *grammar = model.with_tokens(grammar)?;
+        }
+        Ok(())
+    }
+
     /// Like [`prompt`](Self::prompt), for a chat or a text that holds the
     /// sounds and images of `attachments`, one for each [`MEDIA_MARK`], in
     /// order. What has no mark in a text goes before it.
@@ -257,6 +267,7 @@ impl Job {
         let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
+        self.name_tokens(model)?;
         self.place(attachments)?;
         if let Input::Text(text) = &self.input {
             return Ok(generate::text_prompt(model.tokenizer(), text, attachments));
@@ -545,6 +556,7 @@ impl Job {
         let limit = limits.iter().find(|name| number(name).is_some());
         let max_tokens = limit.and_then(|name| whole(name));
         let above_zero = |name: &str| whole(name).filter(|&number| number > 0);
+        let grammar = grammar(body)?.map(Arc::new);
         let options = Options {
             max_tokens: max_tokens.unwrap_or(0),
             // A text is scored that way, with an echo of it, and a prompt
@@ -553,11 +565,22 @@ impl Job {
             sampler,
             stop,
             show_special: false,
+            shown: match body.get("preserved_tokens") {
+                Some(Json::Array(texts)) => {
+                    let texts = texts.iter().filter_map(Json::as_str);
+                    texts.map(str::to_string).collect()
+                }
+                _ => Vec::new(),
+            },
             // A chat answer keeps the model's reasoning apart, as
             // `reasoning_content`. A plain completion is raw text.
             reasoning: kind == Kind::Chat,
             probabilities: probabilities(body, kind)?,
-            grammar: grammar(body)?.map(Arc::new),
+            triggers: match &grammar {
+                Some(_) => triggers(body)?,
+                None => Vec::new(),
+            },
+            grammar,
             reasoning_budget: whole("reasoning_budget")
                 .or_else(|| whole("reasoning_budget_tokens"))
                 .or_else(|| whole("thinking_budget_tokens")),
@@ -719,6 +742,33 @@ fn grammar(body: &Json) -> Result<Option<Grammar>, String> {
             .map(Some)
             .map_err(|e| e.to_string()),
         (None, None) => Ok(any_object.then(Grammar::json_object)),
+    }
+}
+
+/// What a grammar waits for, as llama.cpp takes it: with `grammar_lazy`, a
+/// list of `grammar_triggers`, tokens and words. Other servers have patterns
+/// too.
+fn triggers(body: &Json) -> Result<Vec<Trigger>, String> {
+    if body.get("grammar_lazy").and_then(Json::as_bool) != Some(true) {
+        return Ok(Vec::new());
+    }
+    let trigger = |one: &Json| {
+        let number = |name: &str| one.get(name).and_then(Json::as_f64);
+        let word = one.get("value").and_then(Json::as_str);
+        match (number("type"), number("token"), word) {
+            (Some(0.0), Some(token), _) if token >= 0.0 => Ok(Trigger::Token(token as u32)),
+            (Some(1.0), _, Some(word)) if !word.is_empty() => Ok(Trigger::Word(word.to_string())),
+            (Some(2.0 | 3.0), ..) => Err("patterns that start a grammar are not supported"),
+            _ => Err("'grammar_triggers' are tokens (type 0) and words (type 1)"),
+        }
+    };
+    let list = body.get("grammar_triggers").and_then(Json::as_array);
+    match list.filter(|list| !list.is_empty()) {
+        Some(list) => {
+            let triggers: Result<Vec<Trigger>, &str> = list.iter().map(trigger).collect();
+            Ok(triggers?)
+        }
+        None => Err("'grammar_lazy' needs 'grammar_triggers'".to_string()),
     }
 }
 
@@ -1401,6 +1451,39 @@ mod tests {
         let sampler = options.sampler;
         assert_eq!((sampler.top_k, sampler.repeat_last_n), (0, usize::MAX));
         assert_eq!(sampler.dry_penalty_last_n, usize::MAX);
+
+        // A grammar may wait for tokens and words.
+        let lazy = r#", "grammar": "root ::= [a-z]", "grammar_lazy": true"#;
+        let triggers = r#""grammar_triggers": [{"type": 0, "value": "{", "token": 9},
+            {"type": 1, "value": "call:"}]"#;
+        let shown = r#""preserved_tokens": ["<a>", "<b>"]"#;
+        let options = read(&format!("{lazy}, {triggers}, {shown}")).options;
+        let word = Trigger::Word("call:".to_string());
+        assert_eq!(options.triggers, [Trigger::Token(9), word]);
+        assert_eq!(options.shown, ["<a>", "<b>"]);
+        // They mean nothing without the switch, or without a grammar.
+        let ready = lazy.replace("true", "false");
+        assert!(
+            read(&format!("{ready}, {triggers}"))
+                .options
+                .triggers
+                .is_empty()
+        );
+        assert!(
+            read(r#", "grammar_lazy": true"#)
+                .options
+                .triggers
+                .is_empty()
+        );
+        for wrong in [
+            "[]",
+            "[7]",
+            r#"[{"type": 2, "value": "a+"}]"#,
+            r#"[{"type": 1, "value": ""}]"#,
+        ] {
+            let body = format!(r#"{{"prompt": "x"{lazy}, "grammar_triggers": {wrong}}}"#);
+            assert!(jobs(&body).is_err(), "{wrong}");
+        }
 
         // Its name for the limit goes first, and none of a prompt only reads
         // it.

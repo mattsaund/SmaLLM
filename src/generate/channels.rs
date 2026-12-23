@@ -161,6 +161,14 @@ impl Channels {
         markers
     }
 
+    /// The tokens that stand around the reasoning.
+    pub fn around(&self) -> Vec<u32> {
+        let mut around = self.markers();
+        around.extend(self.think.map(|(_, close)| close));
+        around.extend(self.gemma.map(|(_, close)| close));
+        around
+    }
+
     /// Where the text of `token`, `piece`, goes: `None` to drop it, or the
     /// text to show and what it belongs to.
     pub fn route<'p>(&mut self, token: u32, piece: &'p [u8]) -> Option<(&'p [u8], To)> {

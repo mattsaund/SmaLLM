@@ -389,7 +389,8 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] Grammars, tools, every sampler, the thinking switch and the model file's sampling defaults in the C API and the
       Python binding: `smallm_request` takes the server's JSON requests. Also sibling sessions, saved contexts,
       embeddings and reranking.
-- [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
+- [x] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger, a token or a word
+      (`grammar_lazy`, `grammar_triggers`).
 - [x] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the tokens
       are guessed and evaluated together.
 - [x] Jinja chat templates, the default for every model whose template runs. On llama.cpp's 78 templates the output

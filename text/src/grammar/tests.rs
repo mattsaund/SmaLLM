@@ -62,6 +62,8 @@ fn rests<'t>(node: &Node, rules: &Rules, text: &'t str, depth: usize) -> Vec<&'t
                 .into_iter()
                 .collect()
         }
+        // Text alone holds no tokens.
+        Node::Tokens(_) => Vec::new(),
         Node::Rule(name) => {
             let (_, rule) = rules.iter().find(|(known, _)| known == name).unwrap();
             rests(rule, rules, text, depth + 1)
@@ -280,7 +282,11 @@ fn mistakes_are_reported_with_their_line() {
     assert!(error_of("root ::= \"\\q\"").contains("unknown escape"));
     assert!(error_of("root ::= x\nx ::= x \"a\" | \"b\"").contains("x is left recursive"));
     assert!(error_of("root ::= (\"a\"?)*").contains("left recursive"));
-    assert!(error_of("root ::= <[5]>").contains("token literals"));
+    assert!(error_of("root ::= <[5>").contains("after the numbers"));
+    assert!(error_of("root ::= <[5-3]>").contains("backwards"));
+    assert!(error_of("root ::= <[5,]>").contains("the number of a token"));
+    assert!(error_of("root ::= <think").contains("no closing \">\""));
+    assert!(error_of("root ::= !\"a\"").contains("expected a token"));
     assert!(error_of("root ::= \"a\"\nroot2 = \"b\"").contains("line 2"));
     assert!(error_of("root").contains("::="));
 }
@@ -368,18 +374,31 @@ fn masks_agree_with_trying_each_token() {
         words.push(word);
     }
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-    let grammar = Arc::new(parse(
-        "root ::= \"{\" ((\"\\\"\" [ab]* \"\\\"\" \":\" [0-9]+ | \"{}\") \",\"?)* \"}\"",
-    ));
     let tokens = Arc::new(vocabulary(&refs));
-    let mut constraint = Constraint::new(Arc::clone(&grammar), Arc::clone(&tokens));
+    let texts = "root ::= \"{\" ((\"\\\"\" [ab]* \"\\\"\" \":\" [0-9]+ | \"{}\") \",\"?)* \"}\"";
+    let mixed = "root ::= (<[3-9,40]> \"a\" | !<[2-90]> | [a-b]{2} \",\" | \"{\" root \"}\")*";
+    for grammar in [texts, mixed] {
+        walk(&Arc::new(parse(grammar)), &tokens, &refs, &mut next);
+    }
+}
+
+/// Goes through a grammar at random, and compares the mask of every state it
+/// comes by with trying each token.
+fn walk(
+    grammar: &Arc<Grammar>,
+    tokens: &Arc<TokenBytes>,
+    refs: &[&str],
+    next: &mut impl FnMut() -> u64,
+) {
+    let mut constraint = Constraint::new(Arc::clone(grammar), Arc::clone(tokens));
     for _ in 0..80 {
-        let mask = allowed(&mut constraint, &refs);
+        let mut mask = vec![0.0; refs.len()];
+        constraint.apply(&mut mask, &[]);
         let mut choices = Vec::new();
         for token in 0..refs.len() as u32 {
             let slow = constraint.allows(token);
             let word = refs[token as usize];
-            assert_eq!(mask.iter().any(|w| w == word), slow, "{word}");
+            assert_eq!(mask[token as usize] == 0.0, slow, "{word} ({token})");
             if slow {
                 choices.push(token);
             }
@@ -387,11 +406,94 @@ fn masks_agree_with_trying_each_token() {
         // Take a random one, but not the end, so that the walk goes on.
         let usable: Vec<u32> = choices.into_iter().filter(|&t| t != 0).collect();
         let Some(&token) = usable.get(next() as usize % usable.len().max(1)) else {
-            constraint = Constraint::new(Arc::clone(&grammar), Arc::clone(&tokens));
+            constraint = Constraint::new(Arc::clone(grammar), Arc::clone(tokens));
             continue;
         };
         constraint.accept(token);
     }
+}
+
+/// llama.cpp's example of a block of reasoning: the tokens around it are met
+/// as tokens, and never as the characters that they write.
+#[test]
+fn tokens_are_asked_for_by_name_and_number() {
+    let words = ["<end>", "<think>", "</think>", "<", "think>", "a", "ab", ""];
+    let named = "root ::= <think> thinking </think> .*\nthinking ::= !</think>*";
+    let numbered = "root ::= <[1]> thinking <[2]> .*\nthinking ::= !<[2]>*";
+    let find = |name: &str| words.iter().position(|word| *word == name);
+    let mut grammar = parse(named);
+    assert!(grammar.needs_tokens());
+    grammar
+        .find_tokens(|name| find(name).map(|token| token as u32))
+        .unwrap();
+    assert!(!grammar.needs_tokens());
+    for grammar in [grammar, parse(numbered)] {
+        let tokens = Arc::new(vocabulary(&words));
+        let mut constraint = Constraint::new(Arc::new(grammar), tokens);
+        assert_eq!(allowed(&mut constraint, &words), ["<think>"]);
+        assert!(!constraint.complete());
+        constraint.accept(1);
+        // Reasoning may hold any token, one that writes nothing too.
+        let inside = ["", "<", "</think>", "<think>", "a", "ab", "think>"];
+        for token in [7, 1, 3, 2] {
+            assert_eq!(allowed(&mut constraint, &words), inside);
+            assert!(!constraint.complete());
+            constraint.accept(token);
+        }
+        let after = ["<", "<end>", "a", "ab", "think>"];
+        for token in [6, 3, 0] {
+            assert_eq!(allowed(&mut constraint, &words), after);
+            assert!(constraint.complete());
+            constraint.accept(token);
+        }
+    }
+    let error = parse(named).find_tokens(|_| None).unwrap_err().to_string();
+    assert!(error.contains("<think> is not one token"), "{error}");
+}
+
+/// A token may fit as a token and by its text at once, unless it is named.
+#[test]
+fn a_token_and_its_text_are_ways_of_their_own() {
+    let words = ["<end>", "a", "b", "c"];
+    let grammar = parse("root ::= !<[3]> \"b\" | \"a\" \"c\" | \"c\" \"a\"");
+    let tokens = Arc::new(vocabulary(&words));
+    let mut constraint = Constraint::new(Arc::new(grammar), tokens);
+    // The third is named, so its text fits nowhere.
+    assert_eq!(allowed(&mut constraint, &words), ["a", "b"]);
+    constraint.accept(1);
+    assert_eq!(allowed(&mut constraint, &words), ["b"]);
+    // What was not chosen for the grammar may still fit, or not.
+    assert!(constraint.accept_as(2, b"b"));
+    assert!(constraint.finished());
+    assert!(!constraint.accept_as(2, b"b"));
+}
+
+/// A control token writes nothing, so no class of characters takes it. It
+/// stands where a literal spells its name.
+#[test]
+fn control_tokens_stand_for_their_names_in_literals() {
+    let words = ["<end>", "a", "<|", "x", "|>", "b", "", ""];
+    let control = [(7, b"<|y|>".to_vec()), (6, b"<|x|>".to_vec())];
+    let tokens = vocabulary(&words).with_control(control.into_iter());
+    let grammar = parse("root ::= \"a<|x|>b\" .{1,9}");
+    assert!(grammar.spells(b"<|x|>") && !grammar.spells(b"<|y|>"));
+    let mut constraint = Constraint::new(Arc::new(grammar), Arc::new(tokens));
+    let mut next = |token: u32, fits: &[u32]| {
+        constraint.accept(token);
+        let mut logits = [0.0; 8];
+        constraint.apply(&mut logits, &[]);
+        let mask = logits.iter().map(|&logit| logit == 0.0);
+        assert!(
+            mask.eq((0..8).map(|token| fits.contains(&token))),
+            "{logits:?}"
+        );
+        assert!((0..8).all(|token| constraint.allows(token) == fits.contains(&token)));
+    };
+    // The end changes nothing, so this is the start.
+    next(0, &[1]);
+    next(1, &[2, 6]);
+    next(6, &[5]);
+    next(5, &[1, 2, 3, 4, 5]);
 }
 
 #[test]

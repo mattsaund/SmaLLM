@@ -95,6 +95,8 @@ pub struct Options {
     pub stop: Vec<String>,
     /// Show control tokens in the output instead of hiding them.
     pub show_special: bool,
+    /// Control tokens to show all the same, by their text.
+    pub shown: Vec<String>,
     /// Tell the model's reasoning from its answer, and leave out the
     /// markers between them. See [`run_tokens_with`].
     pub reasoning: bool,
@@ -116,9 +118,14 @@ pub struct Options {
     /// come with the last piece, as [`Piece::calls`].
     pub tools: Option<Arc<ToolUse>>,
     /// What the answer must look like. Reasoning is free, when it is told
-    /// from the answer (see [`reasoning`](Options::reasoning)). An answer
-    /// that the grammar has nothing to add to ends there.
+    /// from the answer (see [`reasoning`](Options::reasoning)), unless the
+    /// grammar asks for the tokens around it. An answer that the grammar has
+    /// nothing to add to ends there.
     pub grammar: Option<Arc<Grammar>>,
+    /// What the grammar waits for. The answer is free until one of these is
+    /// written, and follows the grammar from the start of it. With none, the
+    /// grammar holds from the start.
+    pub triggers: Vec<Trigger>,
     /// Read all of the prompt, also what the context holds of it. The last
     /// tokens of a prompt that is mostly there are computed a few at a time,
     /// with sums that end in other digits, so only this gives a prompt the
@@ -138,6 +145,16 @@ pub struct Options {
     /// Report the probabilities as they were after the sampling steps, when
     /// the token was drawn, and not as the model gave them.
     pub drawn: bool,
+}
+
+/// What a grammar may wait for, see [`Options::triggers`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// The token with this number.
+    Token(u32),
+    /// This text, wherever its tokens begin and end. The text of control
+    /// tokens counts.
+    Word(String),
 }
 
 /// A piece of generated text.
@@ -627,10 +644,11 @@ fn run_loop(
     }
     let model = Arc::clone(session.model());
     let tokenizer = model.tokenizer();
-    let mut rail = options
-        .grammar
-        .as_ref()
-        .map(|grammar| Rail::new(Arc::clone(grammar), model.token_bytes()));
+    let mut rail = None;
+    if let Some(grammar) = &options.grammar {
+        let grammar = model.with_tokens(grammar)?;
+        rail = Some(Rail::new(grammar, model.token_bytes()).after(&options.triggers));
+    }
     let mut keep = options.keep.unwrap_or(prompt.len());
     let mut dropped = 0;
 
@@ -712,6 +730,9 @@ fn run_loop(
         prompt.tokens(),
         options.reasoning && !options.show_special,
     );
+    if let Some(rail) = &mut rail {
+        rail.look_at(&channels, tokenizer);
+    }
     // Reasoning has no stop strings, so its stream only joins characters
     // split across tokens.
     let mut answer = TextStream::new(&options.stop, options.indent);
@@ -854,8 +875,9 @@ fn run_loop(
             };
             let history = &session.tokens()[..base + right];
             let held = match &mut rail {
-                Some(rail) if channels.answering() => {
-                    match rail.sample(&mut sampler, logits, history, &channels) {
+                Some(rail) if closing.is_empty() && rail.holds(&channels) => {
+                    let around = (&channels, tokenizer);
+                    match rail.sample(&mut sampler, logits, history, around)? {
                         None if !rail.is_part() => break Some(Finish::End),
                         picked => picked,
                     }
@@ -863,7 +885,12 @@ fn run_loop(
                 _ => None,
             };
             let token = match closing.pop_front() {
-                Some(token) => token,
+                Some(token) => {
+                    if let Some(rail) = &mut rail {
+                        rail.accept(token);
+                    }
+                    token
+                }
                 None => {
                     let token = held.unwrap_or_else(|| sampler.sample(logits, history));
                     sampler.accept();
@@ -892,11 +919,11 @@ fn run_loop(
 
             let mut piece = Vec::new();
             // Control tokens that calls are written with have to be seen.
-            let marker = match &watcher {
-                Some(watcher) if tokenizer.is_control(token) => {
-                    watcher.needs(tokenizer.token_text(token))
-                }
-                _ => false,
+            let marker = tokenizer.is_control(token) && {
+                let text = tokenizer.token_text(token);
+                let needs = |watcher: &Watcher| watcher.needs(text);
+                watcher.as_ref().is_some_and(needs)
+                    || options.shown.iter().any(|shown| shown.as_bytes() == text)
             };
             let special = options.show_special || marker;
             tokenizer.append_piece(token, special, &mut piece);
@@ -1579,6 +1606,106 @@ mod tests {
             assert_eq!(choice.top.len(), 2);
             assert!(choice.log_probability < 0.0 && choice.top[1].1 <= choice.top[0].1);
         }
+    }
+
+    /// What a tiny model says at random, for each of many seeds, with a
+    /// grammar and what that waits for.
+    fn said(grammar: &str, triggers: &[Trigger]) -> Vec<Result<(String, Finish)>> {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap());
+        let config = SessionConfig {
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(model, config).unwrap();
+        let grammar = Arc::new(Grammar::parse(grammar).unwrap());
+        let mut answer = |seed: u64| {
+            let options = Options {
+                max_tokens: 40,
+                sampler: SamplerConfig {
+                    temperature: 2.0,
+                    seed,
+                    ..Default::default()
+                },
+                grammar: Some(Arc::clone(&grammar)),
+                triggers: triggers.to_vec(),
+                ..Default::default()
+            };
+            let mut text = String::new();
+            let stats = run_tokens(&mut session, &[1, 5, 9], &options, |piece| {
+                text.push_str(piece);
+                true
+            })?;
+            Ok((text, stats.finish))
+        };
+        (0..60).map(&mut answer).collect()
+    }
+
+    /// A grammar that waits leaves the answer free up to its trigger, which
+    /// may begin within a token, and holds from there on.
+    #[test]
+    fn a_grammar_may_wait_for_a_trigger() {
+        let word = |text: &str| Trigger::Word(text.to_string());
+        let texts = "root ::= \"w5w1\" [0-2] \"w29\"";
+        let tokens = "root ::= <[5]> \"w1\" [0-2] \"w29\"";
+        let within = "root ::= \"5w1\" [0-9]? \"w29\"";
+        for (grammar, triggers, begins) in [
+            (texts, vec![word("w5")], "w5"),
+            (texts, vec![Trigger::Token(5)], "w5"),
+            (tokens, vec![word("w5")], "w5"),
+            (within, vec![word("nothing"), word("5w1")], "5w1"),
+        ] {
+            let mut held = 0;
+            for said in said(grammar, &triggers) {
+                let (text, finish) = said.unwrap();
+                let Some(at) = text.find(begins) else {
+                    continue;
+                };
+                // Nothing goes on after "w29", and little time may be left.
+                let rest = text[at..].strip_prefix(begins).unwrap();
+                let rest = rest.strip_prefix("w1").unwrap_or(rest);
+                let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                assert!(rest.len() <= digits.len() + 1, "{text}");
+                match finish {
+                    Finish::End => assert_eq!(digits, "w29", "{text}"),
+                    _ => assert_eq!(digits, "", "{text}"),
+                }
+                held += usize::from(finish == Finish::End);
+            }
+            assert!(held > 10, "{grammar}: {held}");
+        }
+        // What began the grammar has to fit it.
+        let failed = said("root ::= \"w6\"", &[word("w5")]);
+        let errors = failed.into_iter().filter_map(Result::err);
+        let errors: Vec<String> = errors.map(|error| error.to_string()).collect();
+        assert!(errors.len() > 10);
+        assert!(
+            errors[0].contains("does not fit what began it, \"w5\""),
+            "{errors:?}"
+        );
+    }
+
+    /// Tokens are asked for by number, whatever they write. A name that the
+    /// vocabulary does not have is refused.
+    #[test]
+    fn a_grammar_may_ask_for_tokens() {
+        for said in said("root ::= <[5-7]> !<[0-19,25-99]>{2} \"w5\"", &[]) {
+            let (text, finish) = said.unwrap();
+            let numbers: Vec<u32> = text
+                .split('w')
+                .skip(1)
+                .map(|n| n.parse().unwrap())
+                .collect();
+            // The last one is asked for by number, so its text fits nowhere.
+            assert_eq!((finish, numbers.len()), (Finish::End, 3), "{text}");
+            assert!((5..8).contains(&numbers[0]), "{text}");
+            assert!(numbers[1..].iter().all(|n| (20..25).contains(n)), "{text}");
+        }
+        let error = said("root ::= <think>", &[]).remove(0).err().unwrap();
+        assert!(
+            error.to_string().contains("<think> is not one token"),
+            "{error}"
+        );
     }
 
     #[test]
