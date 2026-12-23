@@ -108,6 +108,7 @@ impl Embedder {
         if pooling == Pooling::Rank && !ranks {
             return Err(Error::invalid("this model has no classifier to rank with"));
         }
+        model.gguf().read_ahead();
         let runs = match model.is_encoder() {
             true => Runs::Encoder(Box::new(Runner::new(threads)?)),
             false => Runs::Decoder(Box::new(session(&model, threads, 1)?)),

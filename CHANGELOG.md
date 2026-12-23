@@ -91,6 +91,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   first of four after 1.5 s, where all of them take 5.1.
 - RISC-V's vectors take NVFP4, Q1_0 and Q2_0 as well now, so every weight
   format has kernels for them.
+- **Models that are not in memory yet start sooner** on Linux and Android, since
+  their weights are read ahead. From an NVMe drive the first token of Llama 3.2
+  1B comes after 0.22 seconds in place of 0.28, and ERNIE 4.5 0.3B's after 0.08
+  in place of 0.16.
+- **`--mlock` works on Windows.**
 - An argument that is not valid UTF-8 is refused with a message. It used to
   crash the program.
 

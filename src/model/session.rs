@@ -250,6 +250,7 @@ impl Session {
                 c.n_ctx_train
             )));
         }
+        model.gguf().read_ahead();
         let worker = Worker::new(Arc::clone(&model), &config, n_ctx)?;
         let shared = Arc::new(Shared::new(worker, model.config().n_vocab));
         Ok(Session::with(model, config, n_ctx, &shared))

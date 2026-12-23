@@ -66,6 +66,15 @@ This is why a model loads in a few milliseconds. The pages of the file are
 shared with the system's page cache, so the weights cost no memory of the
 process's own, and a second program on the same model shares them.
 
+A page that is not in the cache yet has to come from the drive, and a thread
+that meets one waits for it. On Linux and Android a thread of its own asks for
+the weights ahead of the first token, 128 KB at a time, so the drive has much
+to do at once (`Gguf::read_ahead`). Llama 3.2 1B has its first token after 0.22
+seconds in place of 0.28 that way, from an NVMe drive. The weights of experts
+are left out: a token meets a few of them, and reading them all ahead made the
+first token of LFM2 8B A1B come later. So is a model that does not fit in the
+memory that is free.
+
 A LoRA adapter is a GGUF file too, with two narrow matrices for each weight
 matrix it changes. The multiply adds their product to the matrix's output,
 one vector at a time (`model/adapter.rs`). Merging them into the weights

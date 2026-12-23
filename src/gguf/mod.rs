@@ -22,7 +22,7 @@ pub use split::{Part, parts};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use crate::error::{Error, Result};
 use crate::tensor::{TensorType, type_name};
@@ -386,6 +386,8 @@ pub struct Gguf {
     tensor_index: HashMap<String, usize>,
     data_start: usize,
     alignment: usize,
+    /// Whether the weights were read ahead.
+    ahead: Once,
 }
 
 impl Gguf {
@@ -414,7 +416,38 @@ impl Gguf {
     /// Reads the whole file into memory and keeps it there. See
     /// [`Mapping::lock`].
     pub fn lock_in_memory(&self) -> std::io::Result<()> {
+        // Locking waits for page after page, a few at a time. So they are on
+        // their way before it comes to them.
+        self.ahead.call_once(|| {
+            self.map
+                .read_ahead(std::iter::once(0..self.map.len()).collect())
+        });
         self.map.lock()
+    }
+
+    /// Has the system read the weights that every token meets into its cache,
+    /// in the background and once, where that is faster than reading them as
+    /// they are used (see [`Mapping::read_ahead`]). A session does this when it
+    /// begins. A program that knows that one will begin may do it before the
+    /// model is made of the file.
+    ///
+    /// The weights of experts are left to the tokens that choose them. LFM2 8B
+    /// A1B, whose tokens meet one weight of eight, had its first token after
+    /// 0.63 seconds, and after 1.1 when the whole file was read ahead. Tables
+    /// are read by the row as well.
+    pub fn read_ahead(&self) {
+        self.ahead.call_once(|| {
+            let tied = self.tensor("output.weight").is_none();
+            let every_token = |tensor: &&TensorInfo| match &tensor.name[..] {
+                "token_embd.weight" => tied,
+                "per_layer_token_embd.weight" => false,
+                name => !name.contains("_exps.") && !name.contains("engram"),
+            };
+            let place = |tensor: &TensorInfo| tensor.offset..tensor.offset + tensor.size;
+            let mut places: Vec<_> = self.tensors.iter().filter(every_token).map(place).collect();
+            places.sort_by_key(|place| place.start);
+            self.map.read_ahead(places);
+        });
     }
 
     /// Parses a file that is already in memory.
@@ -449,6 +482,7 @@ impl Gguf {
             tensor_index: HashMap::new(),
             data_start: 0,
             alignment: DEFAULT_ALIGNMENT,
+            ahead: Once::new(),
         };
         // The metadata is the first file's. The others only number
         // themselves.
@@ -523,6 +557,7 @@ impl Gguf {
             tensor_index: HashMap::new(),
             data_start: 0,
             alignment: DEFAULT_ALIGNMENT,
+            ahead: Once::new(),
         };
         if let Some(alignment) = file.get("general.alignment").and_then(|v| v.as_u64()) {
             if alignment == 0 || alignment > 1 << 20 || !alignment.is_power_of_two() {

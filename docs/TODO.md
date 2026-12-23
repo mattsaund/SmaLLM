@@ -333,8 +333,9 @@ What is left for GPUs and NPUs is at the top of this page.
       Linux and Android.
 - [x] `--mlock`, opt-in, to keep the weights resident on boards with slow storage. On an SD card, pages dropped
       under memory pressure are slow to read again (6.2 GB takes about 95 seconds at 65 MB/s). Unix systems only.
-- [ ] `--mlock` on Windows, through `VirtualLock`.
-- [ ] Reading ahead at load (`MADV_WILLNEED`). Low value: at most 15 percent off a cold start from an SD card.
+- [x] `--mlock` on Windows, through `VirtualLock`.
+- [x] Reading ahead at load (`MADV_WILLNEED`), on Linux and Android. The first token of a model that is not in memory
+      yet comes 10 to 50 percent sooner from an NVMe drive. From an SD card at most 15 percent, not measured.
 
 ## Models
 

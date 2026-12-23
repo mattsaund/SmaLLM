@@ -180,9 +180,9 @@ Findings:
   file, and the board's is 8 MB (`ulimit -l`), so a service needs
   `LimitMEMLOCK=infinity`. A cold start is fine: LFM3's first token
   (1.05 GB of weights) took 18.7 seconds straight off the card through page
-  faults, against 16.1 to read the file in order and 1.2 warm. Asking the
-  kernel to read ahead at load (`MADV_WILLNEED`) would save at most 15
-  percent.
+  faults, against 16.1 to read the file in order and 1.2 warm. Since then the
+  kernel is asked to read ahead at load (`MADV_WILLNEED`), which can save at
+  most 15 percent of that. It has not been measured on a card yet.
 - **Thinking costs a lot here.** At about 7 tokens per second on two A76
   cores, LFM3 reasons for tens of seconds before every answer. 0.3.0 had no
   switch to turn that off. `--think off` does now (added in 0.4.0).

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::{Format, Template, Thinking};
 use smallm::generate::{Finish, Overflow, Stats};
+use smallm::gguf::Gguf;
 use smallm::gpu::DeviceChoice;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
@@ -89,7 +90,7 @@ pub const SESSION_SPECS: [Spec; 11] = [
         "mlock",
         None,
         "Read the whole model into memory at load and keep it there, for slow storage. \
-         Needs a locked-memory limit (ulimit -l) as large as the file",
+         Needs a locked-memory limit (ulimit -l) as large as the file, but not on Windows",
     ),
     LORA,
     value(
@@ -437,15 +438,24 @@ pub fn load_model(name: &str, args: &Args) -> Result<Loaded, String> {
     }
     let path = models::resolve(name)?;
     let start = Instant::now();
-    let mut model = Model::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let open = || {
+        let file = Gguf::open(&path)?;
+        // The drive works while the vocabulary is read. Locking reads more.
+        if !args.has("mlock") {
+            file.read_ahead();
+        }
+        Model::from_gguf(file)
+    };
+    let mut model = open().map_err(|error| format!("{}: {error}", path.display()))?;
     add_adapters(&mut model, args)?;
     if args.has("mlock") {
         let size = models::human_bytes(model.file_size() as u64);
         model.lock_in_memory().map_err(|error| {
-            format!(
-                "--mlock: could not keep the model's {size} in memory: {error}. The limit is \
-                 'ulimit -l'. Raise it, or set LimitMEMLOCK= for a service."
-            )
+            let help = match cfg!(unix) {
+                true => " The limit is 'ulimit -l'. Raise it, or set LimitMEMLOCK= for a service.",
+                false => "",
+            };
+            format!("--mlock: could not keep the model's {size} in memory: {error}.{help}")
         })?;
         eprintln!("locked the model's {size} in memory");
     }
