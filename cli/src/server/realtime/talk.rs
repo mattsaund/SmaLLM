@@ -541,11 +541,12 @@ impl<'a, W: Write> Talk<'a, W> {
         let mut answer = Answer::begin(self.out, settings.output, own.get("metadata"));
         let mut session = self.pool.take(prompt.tokens());
         let form = settings.output.form();
-        let mut calls = Vec::new();
         let on_piece = |piece: generate::Piece<'_>| {
-            calls.extend_from_slice(job.allowed_calls(piece.calls));
             let text = if piece.reasoning { "" } else { piece.text };
-            let open = answer.write(text) && answer.say(piece.samples);
+            let mut open = answer.write(text) && answer.say(piece.samples);
+            for calls in [piece.begun, piece.calls] {
+                open &= answer.call_tools(job.allowed_calls(calls));
+            }
             open && !self.mail.is_canceled(number)
         };
         let result = match &voice {
@@ -563,12 +564,11 @@ impl<'a, W: Write> Talk<'a, W> {
                 return Ok(());
             }
         };
-        answer.call_tools(&calls);
         answer.end(stats.finish, Usage::from(&stats));
         self.server.log(&answer.id, &stats);
         // An answer on the side is no part of the conversation.
         if own.get("conversation").and_then(Json::as_str) != Some("none") {
-            self.keep(&answer, calls, said);
+            self.keep(&answer, said);
         }
         Ok(())
     }
@@ -624,7 +624,8 @@ impl<'a, W: Write> Talk<'a, W> {
     }
 
     /// Makes an answer part of the conversation, as far as the model came.
-    fn keep(&mut self, answer: &Answer<'_, W>, calls: Vec<ToolCall>, said: Option<Attachment>) {
+    fn keep(&mut self, answer: &Answer<'_, W>, said: Option<Attachment>) {
+        let calls = answer.whole_calls();
         if let Some(item) = answer.last_item() {
             self.last = Some(item.to_string());
         }

@@ -302,11 +302,13 @@ mod tests {
             .find(|event| text(event, "type") == "response.function_call_arguments.done");
         let call = call.expect("a call");
         assert_eq!(text(call, "name"), "get_weather");
-        assert!(
-            text(call, "arguments").contains("Oslo"),
-            "{}",
-            call.to_text()
-        );
+        let arguments = text(call, "arguments");
+        assert!(arguments.contains("Oslo"), "{}", call.to_text());
+        // They came as they were written.
+        let kind = "response.function_call_arguments.delta";
+        let parts = events.iter().filter(|event| text(event, "type") == kind);
+        let parts: Vec<String> = parts.map(|event| text(event, "delta")).collect();
+        assert!(parts.len() > 2 && parts.concat() == arguments, "{parts:?}");
         let output = format!(
             r#""item":{{"type":"function_call_output","call_id":"{}","output":"Snow, -4 degrees"}}"#,
             text(call, "call_id")

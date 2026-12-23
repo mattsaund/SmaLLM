@@ -288,6 +288,7 @@ impl Settings {
         ]);
         let mut job = Job::from_json(&body, Kind::Chat, &server.sampler, server.seed)?;
         job.input = Input::Chat(messages);
+        job.live_calls = true;
         Ok(job)
     }
 }

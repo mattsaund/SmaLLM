@@ -582,6 +582,22 @@ mod tests {
                     .map(|call| Json::parse(&call.arguments).unwrap())
                     .collect();
                 assert_eq!(read, expected, "{syntax:?} in {turn}");
+                // The same while it is written.
+                let mut live = tools::Live::new(syntax.clone(), tools.to_vec().into());
+                let mut grown = String::new();
+                for (at, c) in turn.char_indices() {
+                    live.follow(&turn[..at + c.len_utf8()]);
+                    let last = live.calls().last().map(|call| call.arguments.clone());
+                    let last = last.unwrap_or_default();
+                    assert!(
+                        last.starts_with(&grown) || last == "{",
+                        "{syntax:?}: {last}"
+                    );
+                    grown = last;
+                }
+                let live = live.calls().iter();
+                let live = live.map(|call| Json::parse(&call.arguments).unwrap());
+                assert_eq!(live.collect::<Vec<_>>(), expected, "{syntax:?} in {turn}");
             }
         }
         // Llama's call is the whole answer, one at a time.

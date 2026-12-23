@@ -40,7 +40,7 @@ use smallm::generate::{self, Choice, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::media::{Attachment, Kind as MediaKind, Projector};
 use smallm::model::{Embedder, Pooling, Prompt, normalize};
-use smallm::request::{self, Input, Job, Kind};
+use smallm::request::{self, Input, Job, Kind, SentCalls};
 use smallm::{Model, SamplerConfig, Session};
 
 use super::http::{self, Client, Request};
@@ -791,7 +791,11 @@ impl Server {
     ) -> std::io::Result<()> {
         let read = parse_body(request)
             .and_then(|body| Job::each_from_json(&body, kind, &self.sampler, self.seed))
-            .and_then(|jobs| self.prepare_each(jobs));
+            .and_then(|mut jobs| {
+                // A stream sends calls of tools while they are written.
+                jobs.iter_mut().for_each(|job| job.live_calls = job.stream);
+                self.prepare_each(jobs)
+            });
         let (pool, asked) = match read {
             Ok(read) => read,
             Err(message) => return send_error(out, 400, &message),
@@ -952,12 +956,17 @@ impl Server {
         let options = asked.options(index % job.count);
         let mut answer = begun.clone();
         let mut sent = answer.text.chars().count();
+        let mut sent_calls = SentCalls::default();
         let stats = run(session, tokens, job, &options, |piece| {
             if job.stream {
+                let calls = [piece.begun, piece.calls].concat();
                 let chunk = if piece.reasoning {
                     envelope.reasoning_chunk(index, piece.text)
-                } else if !piece.calls.is_empty() {
-                    envelope.calls_chunk(index, job.allowed_calls(piece.calls))
+                } else if !calls.is_empty() {
+                    match &sent_calls.news(job.allowed_calls(&calls))[..] {
+                        [] => return !out().gone(),
+                        news => envelope.calls_chunk(index, news),
+                    }
                 } else {
                     let scored: Vec<Scored> = piece.tokens.iter().map(Scored::from).collect();
                     let logprobs = job.options.probabilities;

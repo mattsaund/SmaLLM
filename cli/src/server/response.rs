@@ -5,7 +5,7 @@ use smallm::chat::ToolCall;
 use smallm::generate::{Choice, Finish, Stats};
 use smallm::json::Json;
 
-use smallm::request::{Kind, calls_json};
+use smallm::request::{CallNews, Kind, calls_json};
 
 /// What was generated, as far as a response reports it.
 #[derive(Clone, Default)]
@@ -93,7 +93,7 @@ impl Envelope<'_> {
                     message.push(("reasoning_content".to_string(), reasoning));
                 }
                 if !answer.calls.is_empty() {
-                    message.push(("tool_calls".to_string(), calls_json(&answer.calls, false)));
+                    message.push(("tool_calls".to_string(), calls_json(&answer.calls)));
                 }
                 ("message", Json::Object(message))
             }
@@ -195,9 +195,26 @@ impl Envelope<'_> {
         }
     }
 
-    /// One event of a streamed chat answer that carries tool calls.
-    pub fn calls_chunk(&self, index: usize, calls: &[ToolCall]) -> Json {
-        let delta = Json::object([("tool_calls", calls_json(calls, true))]);
+    /// One event of a streamed chat answer that carries what is new of its
+    /// tool calls: for the first part of one its id and name as well.
+    pub fn calls_chunk(&self, index: usize, news: &[CallNews<'_>]) -> Json {
+        let calls = news.iter().map(|news| {
+            let number = ("index", Json::Number(news.index as f64));
+            let arguments = ("arguments", Json::string(news.arguments));
+            match news.first {
+                true => Json::object([
+                    number,
+                    ("id", Json::string(&news.call.id)),
+                    ("type", Json::string("function")),
+                    (
+                        "function",
+                        Json::object([("name", Json::string(&news.call.name)), arguments]),
+                    ),
+                ]),
+                false => Json::object([number, ("function", Json::object([arguments]))]),
+            }
+        });
+        let delta = Json::object([("tool_calls", Json::Array(calls.collect()))]);
         let choice = Json::object([
             ("index", Json::Number(index as f64)),
             ("delta", delta),
@@ -381,6 +398,8 @@ pub fn to_base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use smallm::request::SentCalls;
+
     use super::*;
 
     #[test]
@@ -629,11 +648,28 @@ mod tests {
             message.get("tool_calls").unwrap().to_text(),
             r#"[{"id":"a1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]"#
         );
-        let chunk = envelope.calls_chunk(0, &[call]).to_text();
-        assert!(
-            chunk.contains(r#""delta":{"tool_calls":[{"index":0,"id":"a1""#),
-            "{chunk}"
-        );
+        // A stream sends each part of a call once.
+        let mut sent = SentCalls::default();
+        let mut begun = call.clone();
+        begun.arguments.truncate(4);
+        for (calls, wanted) in [
+            (
+                vec![begun],
+                r#"{"index":0,"id":"a1","type":"function","function":{"name":"f","arguments":"{\"x\""}}"#,
+            ),
+            (
+                vec![call.clone()],
+                r#"{"index":0,"function":{"arguments":":1}"}}"#,
+            ),
+            (
+                vec![call.clone(), call],
+                r#"{"index":1,"id":"a1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}"#,
+            ),
+        ] {
+            let chunk = envelope.calls_chunk(0, &sent.news(&calls)).to_text();
+            let wanted = format!(r#""delta":{{"tool_calls":[{wanted}]}}"#);
+            assert!(chunk.contains(&wanted), "{chunk}");
+        }
         assert_eq!(finish_reason(Finish::Calls), "tool_calls");
     }
 

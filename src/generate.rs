@@ -170,6 +170,10 @@ pub struct Piece<'a> {
     pub tokens: &'a [Choice],
     /// The tools the model calls, in the last piece of an answer that does.
     pub calls: &'a [ToolCall],
+    /// Where [`ToolUse::live`] asks for it, the calls so far each time there is
+    /// more of them. The arguments of the last are the beginning of a JSON
+    /// text, which only grows.
+    pub begun: &'a [ToolCall],
     /// The tokens written since the piece before, when [`Options::ids`] asks
     /// for them, reasoning and all. The last piece may have no text, and the
     /// tokens that made none, such as those of a stop string.
@@ -188,6 +192,7 @@ impl<'a> Piece<'a> {
             reasoning,
             tokens: &[],
             calls: &[],
+            begun: &[],
             ids: &[],
             samples: &[],
         }
@@ -538,6 +543,33 @@ pub fn opening_places(
             alone.take_while(|(a, b)| a == b).count()
         }
         Err(_) => 0,
+    }
+}
+
+/// Delivers the text that streams still hold, each with whether it is
+/// reasoning, and with it the tokens and ids that wait for a piece.
+fn deliver_held(
+    streams: [(&mut TextStream<'_>, bool); 2],
+    (waiting, ids): (&mut Vec<Choice>, &mut Vec<u32>),
+    on_piece: &mut dyn FnMut(Piece<'_>) -> bool,
+) {
+    for (stream, reasoning) in streams {
+        let tokens: &[Choice] = if reasoning { &[] } else { waiting };
+        let mut delivered = false;
+        stream.finish(&mut |text: &str| {
+            delivered = true;
+            on_piece(Piece {
+                tokens,
+                ids,
+                ..Piece::text(text, reasoning)
+            })
+        });
+        if delivered {
+            ids.clear();
+        }
+        if delivered && !reasoning {
+            waiting.clear();
+        }
     }
 }
 
@@ -996,6 +1028,20 @@ fn run_loop(
                 Flow::Outdented => break Some(Finish::Length),
                 Flow::Cancel => break Some(Finish::Canceled),
             }
+            if let Some(begun) = watcher.as_mut().and_then(Watcher::news) {
+                // What was said before a call comes before it.
+                let held = [(&mut thoughts, true), (&mut answer, false)];
+                deliver_held(held, (&mut waiting, &mut ids), on_piece);
+                let piece = Piece {
+                    begun,
+                    ids: &ids,
+                    ..Piece::text("", false)
+                };
+                if !on_piece(piece) {
+                    break Some(Finish::Canceled);
+                }
+                ids.clear();
+            }
             if lines
                 && options
                     .time_limit
@@ -1038,30 +1084,17 @@ fn run_loop(
         }
     }
     // What was held back for a call is answer, if it turned out to be none.
-    let (rest, calls) = watcher.map(Watcher::finish).unwrap_or_default();
+    let (rest, calls, whole) = watcher.map(Watcher::finish).unwrap_or_default();
     let mut finish = finish;
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
         answer.push(&rest, &mut |text: &str| on_piece(Piece::text(text, false)));
-        for (stream, reasoning) in [(&mut thoughts, true), (&mut answer, false)] {
-            let tokens: &[Choice] = if reasoning { &[] } else { &waiting };
-            let mut delivered = false;
-            stream.finish(&mut |text: &str| {
-                delivered = true;
-                on_piece(Piece {
-                    tokens,
-                    ids: &ids,
-                    ..Piece::text(text, reasoning)
-                })
-            });
-            if delivered {
-                ids.clear();
-            }
-            if delivered && !reasoning {
-                waiting.clear();
-            }
-        }
+        let held = [(&mut thoughts, true), (&mut answer, false)];
+        deliver_held(held, (&mut waiting, &mut ids), on_piece);
         if !calls.is_empty() {
-            finish = Finish::Calls;
+            // One that the answer broke off in is no call yet.
+            if whole {
+                finish = Finish::Calls;
+            }
             on_piece(Piece {
                 calls: &calls,
                 ids: &ids,

@@ -759,6 +759,13 @@ made of the tools' schemas, so it always names a tool there is, with
 arguments that tool takes. A model that has to call a tool finds its call
 begun at the end of the prompt.
 
+A stream sends calls while they are written, which `chat/tools/live.rs` reads
+from the text so far. It turns every notation into JSON arguments that only
+grow. What is not certain is held back: a number that may have more digits, or
+a `<` in a text that may be the beginning of the marker after it. When the
+answer ends, the whole text is read as usual, and calls that were sent stay as
+they were.
+
 ## Images and sounds in a prompt
 
 An encoder turns an image or a sound into rows of embeddings, one for each

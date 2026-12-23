@@ -542,11 +542,12 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Several answers to one request (`n`), at the same time, from one reading of the prompt. Four take 0.47 seconds
       where one takes 0.17 (Llama 3.2 1B, short answers, i7-14700K, 8 threads).
 - [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
-      held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5 and Granite 4.0, and on Gemma 3 and SmolLM2, whose
-      templates have no tools.
-- [ ] Tool calls tried on real gpt-oss, Gemma 4, Mistral, DeepSeek, LFM3 and Inkling models. Their syntax is learned
-      from their templates, and the tests cover reading it.
-- [ ] Arguments of a tool call streamed as they are written. A call comes in one piece today.
+      held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5, LFM3, Granite 4.0, Gemma 4, gpt-oss and Inkling 2
+      Mini, and on Gemma 3 and SmolLM2, whose templates have no tools.
+- [ ] Tool calls tried on real Mistral and DeepSeek models. Their syntax is learned from their templates, and the tests
+      cover reading it.
+- [x] Arguments of a tool call streamed as they are written, in OpenAI's, Anthropic's and the realtime API. Ollama's API
+      has whole calls.
 - [ ] Tools in the chat and the one-shot command, with MCP servers.
 - [x] Filling gaps in code: `/infill`, a `suffix` in OpenAI's and Ollama's requests, and the sampling step for it. On
       three models the prompts are llama.cpp's to the token.

@@ -1,6 +1,6 @@
 //! The events of a response, in the order that OpenAI's API has them in.
 //!
-//! A response is a list of items: a message, and the calls of tools after it.
+//! A response is a list of items: a message, and the calls of tools.
 //! The message has a part for its text and one for its sound, each announced
 //! with its first piece. Where the client asked for sound alone, the text goes
 //! out as the transcript of the sound.
@@ -11,6 +11,7 @@ use smallm::audio::wav;
 use smallm::chat::ToolCall;
 use smallm::generate::{Finish, Stats};
 use smallm::json::Json;
+use smallm::request::SentCalls;
 
 use super::super::response::{object, to_base64};
 use super::events::Outbox;
@@ -32,9 +33,13 @@ pub struct Answer<'a, W> {
     item: String,
     /// Its parts, in the order they came in.
     parts: Vec<Part>,
+    /// How many calls came before the message.
+    before: usize,
     pub text: String,
-    /// The calls of tools, each with the name of its item.
+    /// The calls of tools, each with the name of its item, and what of them
+    /// was sent.
     calls: Vec<(String, ToolCall)>,
+    sent: SentCalls,
     /// What the client wants to find in the response, whatever it means.
     metadata: Option<Json>,
 }
@@ -109,8 +114,10 @@ impl<'a, W: Write> Answer<'a, W> {
             output,
             item: out.id("item"),
             parts: Vec::new(),
+            before: 0,
             text: String::new(),
             calls: Vec::new(),
+            sent: SentCalls::default(),
             metadata: metadata.cloned(),
         };
         let response = answer.response("in_progress", Json::Null, false, None);
@@ -154,8 +161,9 @@ impl<'a, W: Write> Answer<'a, W> {
             return index;
         }
         if self.parts.is_empty() {
+            self.before = self.calls.len();
             let message = self.message("in_progress", false);
-            self.item_event("response.output_item.added", 0, message);
+            self.item_event("response.output_item.added", self.before, message);
         }
         self.parts.push(part);
         let index = self.parts.len() - 1;
@@ -173,7 +181,7 @@ impl<'a, W: Write> Answer<'a, W> {
         [
             ("response_id", Json::string(&self.id)),
             ("item_id", Json::string(&self.item)),
-            ("output_index", Json::Number(0.0)),
+            ("output_index", Json::Number(self.before as f64)),
             ("content_index", Json::Number(index as f64)),
         ]
     }
@@ -211,21 +219,35 @@ impl<'a, W: Write> Answer<'a, W> {
         self.out.send(kind, members)
     }
 
-    /// Sends calls of tools, whose arguments are whole.
+    /// Sends what is new in the answer's calls of tools, of which `calls` are
+    /// all so far.
     pub fn call_tools(&mut self, calls: &[ToolCall]) -> bool {
         let mut open = true;
-        for call in calls {
-            let item = self.out.id("item");
-            let index = self.items();
-            let begun = call_item(&item, call, "in_progress", false);
-            open &= self.item_event("response.output_item.added", index, begun);
+        for news in self.sent.news(calls) {
+            let index = self.call_index(news.index);
+            if news.first {
+                let item = self.out.id("item");
+                let begun = call_item(&item, news.call, "in_progress", false);
+                open &= self.item_event("response.output_item.added", index, begun);
+                let mut call = news.call.clone();
+                call.arguments.clear();
+                self.calls.push((item, call));
+            }
+            self.calls[news.index].1.arguments.push_str(news.arguments);
             let kind = "response.function_call_arguments.delta";
-            let delta = [("delta", Json::string(&call.arguments))];
-            let place = self.call_place(&item, call, index);
+            let delta = [("delta", Json::string(news.arguments))];
+            let (item, call) = &self.calls[news.index];
+            let place = self.call_place(item, call, index);
             open &= self.out.send(kind, place.into_iter().chain(delta));
-            self.calls.push((item, call.clone()));
         }
         open
+    }
+
+    /// The calls that the answer did not break off in.
+    pub fn whole_calls(&self) -> Vec<ToolCall> {
+        let calls = self.calls.iter().map(|(_, call)| call);
+        let whole = calls.filter(|call| Json::parse(&call.arguments).is_ok());
+        whole.cloned().collect()
     }
 
     fn call_place(&self, item: &str, call: &ToolCall, index: usize) -> [(&'static str, Json); 4] {
@@ -237,20 +259,20 @@ impl<'a, W: Write> Answer<'a, W> {
         ]
     }
 
-    /// The items there are, of which the message is the first.
-    fn items(&self) -> usize {
-        usize::from(!self.parts.is_empty()) + self.calls.len()
+    /// Where the call of this number is among the items.
+    fn call_index(&self, number: usize) -> usize {
+        number + usize::from(!self.parts.is_empty() && self.before <= number)
     }
 
     /// The response as the API shows it. Items appear in it once it is `done`.
     fn response(&self, status: &str, details: Json, done: bool, usage: Option<Usage>) -> Json {
         let mut output = Vec::new();
         if done {
-            if !self.parts.is_empty() {
-                output.push(self.message(item_status(status), true));
-            }
             let calls = self.calls.iter();
             output.extend(calls.map(|(item, call)| call_item(item, call, status, true)));
+            if !self.parts.is_empty() {
+                output.insert(self.before, self.message(item_status(status), true));
+            }
         }
         let metadata = self.metadata.clone().map(|own| ("metadata", own));
         let members = [
@@ -268,7 +290,7 @@ impl<'a, W: Write> Answer<'a, W> {
     /// Ends the response, for the reason `finish`. It took `usage`.
     pub fn end(&mut self, finish: Finish, usage: Usage) {
         // A client looks for a message in every answer, even in an empty one.
-        if self.items() == 0 && finish != Finish::Canceled {
+        if self.calls.is_empty() && self.parts.is_empty() && finish != Finish::Canceled {
             self.place(match self.output {
                 Output::Sound => Part::Sound,
                 _ => Part::Text,
@@ -335,9 +357,8 @@ impl<'a, W: Write> Answer<'a, W> {
             self.out
                 .send("response.content_part.done", place().chain(part));
         }
-        let first = usize::from(!self.parts.is_empty());
         for (index, (item, call)) in self.calls.iter().enumerate() {
-            let place = self.call_place(item, call, first + index);
+            let place = self.call_place(item, call, self.call_index(index));
             let whole = [
                 ("name", Json::string(&call.name)),
                 ("arguments", Json::string(&call.arguments)),
@@ -345,13 +366,13 @@ impl<'a, W: Write> Answer<'a, W> {
             let kind = "response.function_call_arguments.done";
             self.out.send(kind, place.into_iter().chain(whole));
         }
-        if first == 1 {
+        if !self.parts.is_empty() {
             let message = self.message(item_status(status), true);
-            self.item_event("response.output_item.done", 0, message);
+            self.item_event("response.output_item.done", self.before, message);
         }
         for (index, (item, call)) in self.calls.iter().enumerate() {
             let call = call_item(item, call, item_status(status), true);
-            self.item_event("response.output_item.done", first + index, call);
+            self.item_event("response.output_item.done", self.call_index(index), call);
         }
         let response = self.response(status, details, true, usage);
         self.out.send("response.done", [("response", response)]);

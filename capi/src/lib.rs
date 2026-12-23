@@ -1131,7 +1131,7 @@ pub unsafe extern "C" fn smallm_request(
     let result =
         generate::run_tokens_with(&mut session.0, &tokens, &job.options, |piece: Piece| {
             if !piece.calls.is_empty() {
-                let calls = calls_json(job.allowed_calls(piece.calls), false);
+                let calls = calls_json(job.allowed_calls(piece.calls));
                 return send(2, &calls.to_text());
             }
             send(i32::from(piece.reasoning), piece.text)

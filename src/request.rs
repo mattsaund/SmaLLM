@@ -151,6 +151,9 @@ pub struct Job {
     pub tool_choice: ToolChoice,
     /// Whether an answer may hold several calls.
     pub parallel_calls: bool,
+    /// Report calls while they are written, for a stream that sends them so.
+    /// See [`Piece::begun`](generate::Piece::begun).
+    pub live_calls: bool,
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
@@ -201,6 +204,7 @@ impl Job {
                 syntax,
                 tools: Arc::clone(&self.tools),
                 begun: begun.unwrap_or_default(),
+                live: self.live_calls,
             }));
         }
         format
@@ -633,6 +637,7 @@ impl Job {
             tools: Arc::new(tools(body)?),
             tool_choice: tool_choice(body)?,
             parallel_calls: body.get("parallel_tool_calls") != Some(&Json::Bool(false)),
+            live_calls: false,
             stream: flag("stream"),
             include_usage,
             sounds: media.sounds,
@@ -643,31 +648,58 @@ impl Job {
     }
 }
 
-/// Tool calls in the API's shape. The calls of a stream are numbered.
-pub fn calls_json(calls: &[ToolCall], numbered: bool) -> Json {
-    let calls = calls.iter().enumerate().map(|(index, call)| {
-        let mut members = vec![
+/// Tool calls in the API's shape.
+pub fn calls_json(calls: &[ToolCall]) -> Json {
+    let calls = calls.iter().map(|call| {
+        let function = Json::object([
+            ("name", Json::string(&call.name)),
+            ("arguments", Json::string(&call.arguments)),
+        ]);
+        Json::object([
             ("id", Json::string(&call.id)),
             ("type", Json::string("function")),
-            (
-                "function",
-                Json::object([
-                    ("name", Json::string(&call.name)),
-                    ("arguments", Json::string(&call.arguments)),
-                ]),
-            ),
-        ];
-        if numbered {
-            members.insert(0, ("index", Json::Number(index as f64)));
-        }
-        let members = members.into_iter();
-        Json::Object(
-            members
-                .map(|(name, value)| (name.to_string(), value))
-                .collect(),
-        )
+            ("function", function),
+        ])
     });
     Json::Array(calls.collect())
+}
+
+/// Finds what is new in the calls of a stream, which sends each part of them
+/// once. It holds how much of each call's arguments was sent.
+#[derive(Default)]
+pub struct SentCalls(Vec<usize>);
+
+/// What is new of a call.
+pub struct CallNews<'c> {
+    /// The number of the call in the answer.
+    pub index: usize,
+    pub call: &'c ToolCall,
+    /// Whether nothing of it was sent before.
+    pub first: bool,
+    /// What the arguments go on with.
+    pub arguments: &'c str,
+}
+
+impl SentCalls {
+    /// What is new in `calls`, the answer's calls so far or all of them.
+    pub fn news<'c>(&mut self, calls: &'c [ToolCall]) -> Vec<CallNews<'c>> {
+        let sent = &mut self.0;
+        let news = calls.iter().enumerate().filter_map(|(index, call)| {
+            let first = index >= sent.len();
+            if first {
+                sent.push(0);
+            }
+            let arguments = call.arguments.get(sent[index]..).unwrap_or_default();
+            sent[index] += arguments.len();
+            (first || !arguments.is_empty()).then_some(CallNews {
+                index,
+                call,
+                first,
+                arguments,
+            })
+        });
+        news.collect()
+    }
 }
 
 /// How many of the most likely tokens to report for each one of the answer.

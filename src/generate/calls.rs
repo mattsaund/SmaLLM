@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::chat::ToolCall;
-use crate::chat::tools::{self, Syntax};
+use crate::chat::tools::{self, Live, Syntax};
 use crate::grammar::Grammar;
 use crate::json::Json;
 
@@ -24,6 +24,9 @@ pub struct ToolUse {
     /// The beginning of a call that the prompt ends with, for a model that
     /// has to make one.
     pub begun: String,
+    /// Report calls while they are written, see
+    /// [`Piece::begun`](super::Piece::begun).
+    pub live: bool,
 }
 
 /// Follows one answer.
@@ -39,6 +42,8 @@ pub(super) struct Watcher {
     seen: usize,
     /// Calls that a header announced: their names, and their texts.
     announced: Vec<(String, Vec<u8>)>,
+    /// The calls as far as they are written, for who wants to know.
+    live: Option<Live>,
 }
 
 impl Watcher {
@@ -50,6 +55,9 @@ impl Watcher {
             plain: false,
             seen: 0,
             announced: Vec::new(),
+            live: tools
+                .live
+                .then(|| Live::new(tools.syntax.clone(), Arc::clone(&tools.tools))),
             tools,
         }
     }
@@ -185,6 +193,22 @@ impl Watcher {
         Some((grammar, begun.to_string()))
     }
 
+    /// The calls as far as they are written, if there is more of them than
+    /// the last time.
+    pub fn news(&mut self) -> Option<&[ToolCall]> {
+        let live = self.live.as_mut()?;
+        let mut news = false;
+        if let Some(text) = &self.written {
+            news = live.follow(whole_characters(text));
+        }
+        // The last that is known, and those after it.
+        let known = live.calls().len().saturating_sub(1);
+        for (index, (name, text)) in self.announced.iter().enumerate().skip(known) {
+            news |= live.follow_announced(index + 1, name, whole_characters(text));
+        }
+        news.then(|| live.calls())
+    }
+
     /// Whether the answer is a bare call, and whole.
     pub fn complete(&self) -> bool {
         let bare = matches!(&self.tools.syntax, Syntax::Json { open, .. } if open.is_empty());
@@ -199,8 +223,10 @@ impl Watcher {
         }
     }
 
-    /// Ends the answer. Returns the rest of its text, and the calls.
-    pub fn finish(mut self) -> (Vec<u8>, Vec<ToolCall>) {
+    /// Ends the answer. Returns the rest of its text, the calls, and whether
+    /// those are whole.
+    pub fn finish(mut self) -> (Vec<u8>, Vec<ToolCall>, bool) {
+        let live = self.live.take().filter(|live| !live.calls().is_empty());
         let mut calls = Vec::new();
         for (name, text) in std::mem::take(&mut self.announced) {
             let text = String::from_utf8_lossy(&text).into_owned();
@@ -219,11 +245,26 @@ impl Watcher {
             let text = String::from_utf8_lossy(&written);
             match self.tools.syntax.read(&text, &self.tools.tools) {
                 Some(read) => calls.extend(read),
+                // What was reported as a call is no answer.
+                None if live.is_some() => {}
                 None => rest.extend_from_slice(&written),
             }
         }
-        (rest, calls)
+        let (calls, whole) = match live {
+            Some(live) => live.settle(calls),
+            None => (calls, true),
+        };
+        (rest, calls, whole)
     }
+}
+
+/// The text of `bytes`, up to a character that is not whole.
+fn whole_characters(bytes: &[u8]) -> &str {
+    let valid = match std::str::from_utf8(bytes) {
+        Ok(text) => return text,
+        Err(error) => &bytes[..error.valid_up_to()],
+    };
+    std::str::from_utf8(valid).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -240,6 +281,7 @@ mod tests {
             syntax,
             tools: tools(),
             begun: begun.to_string(),
+            live: false,
         }))
     }
 
@@ -250,7 +292,7 @@ mod tests {
         for piece in text.as_bytes().chunks(size) {
             answer.extend(watcher.push(piece));
         }
-        let (rest, calls) = watcher.finish();
+        let (rest, calls, _) = watcher.finish();
         answer.extend(rest);
         let calls = calls.into_iter().map(|call| (call.name, call.arguments));
         (String::from_utf8(answer).unwrap(), calls.collect())
@@ -409,10 +451,56 @@ mod tests {
         assert_eq!(watcher.guide().unwrap().1, &begun[12..]);
         assert!(watcher.push(b"{\"city\": \"Oslo\"}}").is_empty());
         assert!(watcher.guide().is_none());
-        let (rest, calls) = watcher.finish();
+        let (rest, calls, _) = watcher.finish();
         assert!(rest.is_empty());
         assert_eq!(calls[0].arguments, "{\"city\":\"Oslo\"}");
         assert_eq!(calls[0].id.len(), 9);
+    }
+
+    /// What is known of a call grows with it, and stays when it is whole.
+    #[test]
+    fn calls_are_reported_while_they_are_written() {
+        let live = |syntax: Syntax| {
+            Watcher::new(Arc::new(ToolUse {
+                syntax,
+                tools: tools(),
+                begun: String::new(),
+                live: true,
+            }))
+        };
+        let mut watcher = live(Syntax::generic());
+        assert_eq!(watcher.push(b"Yes. <tool"), b"Yes. ");
+        assert!(watcher.news().is_none());
+        watcher.push(b"_call>{\"name\": \"get_weather\", \"arguments\": ");
+        assert!(watcher.news().is_none());
+        // Half of a character waits for the rest.
+        watcher.push(b"{\"city\": \"Troms\xc3");
+        let id = watcher.news().unwrap()[0].id.clone();
+        assert!(watcher.news().is_none());
+        watcher.push(b"\xb8\"");
+        let begun = watcher.news().unwrap();
+        assert_eq!(begun[0].arguments, "{\"city\":\"Troms\u{f8}\"");
+        watcher.push(b"}}</tool_call>");
+        let (rest, calls, whole) = watcher.finish();
+        assert!(rest.is_empty() && whole);
+        assert_eq!(calls[0].arguments, "{\"city\":\"Troms\u{f8}\"}");
+        assert_eq!((calls.len(), &calls[0].id), (1, &id));
+
+        // One that is not whole at the end is no text either.
+        let mut watcher = live(Syntax::generic());
+        watcher.push(b"<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"ci");
+        assert!(watcher.news().is_some());
+        let (rest, calls, whole) = watcher.finish();
+        assert!(rest.is_empty() && !whole);
+        assert_eq!(calls[0].arguments, "{\"ci");
+
+        let mut watcher = live(Syntax::Header);
+        watcher.push_announced(1, "get_weather", b"{\"city\": ");
+        assert_eq!(watcher.news().unwrap()[0].arguments, "{\"city\":");
+        watcher.push_announced(1, "get_weather", b"\"Oslo\"}");
+        watcher.push_announced(2, "get_weather", b"{}");
+        assert_eq!(watcher.news().unwrap().len(), 2);
+        assert!(watcher.finish().2);
     }
 
     #[test]
@@ -422,7 +510,7 @@ mod tests {
         watcher.push_announced(1, "get_weather", b"{\"city\": ");
         watcher.push_announced(1, "get_weather", b"\"Oslo\"}");
         watcher.push_announced(2, "get_weather", b"{\"name\":\"get_weather\",\"args\":{}}");
-        let (rest, calls) = watcher.finish();
+        let (rest, calls, _) = watcher.finish();
         assert!(rest.is_empty());
         let calls: Vec<&str> = calls.iter().map(|call| call.arguments.as_str()).collect();
         assert_eq!(calls, ["{\"city\":\"Oslo\"}", "{}"]);

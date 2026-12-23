@@ -99,7 +99,7 @@ RWKV World and Inkling.
 **Tool calls.** The server takes OpenAI's `tools` and answers with
 `tool_calls`. How a model writes calls is learned from its template, and they
 are held to the tools' schemas. Models whose template has no tools are told
-about them in words.
+about them in words. A stream sends a call while the model writes it.
 
 ## Running models
 

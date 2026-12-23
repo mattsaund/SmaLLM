@@ -446,7 +446,8 @@ SmaLLM/
 │       └── chat/            how conversations are written
 │           ├── own.rs       the template of the model file
 │           ├── builtin.rs   the formats built in
-│           └── tools.rs     how tool calls are written, and reading them
+│           ├── tools.rs     how tool calls are written, and reading them
+│           └── tools/live.rs  reading them while they are written
 ├── capi/                    the C API
 │   ├── README.md            how to use the library
 │   ├── src/lib.rs           the exported functions and their tests
@@ -525,7 +526,7 @@ engine and explains the design choices.
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
 | run more of Jinja | a filter, test, method or function in `text/src/jinja/filters.rs`, with a case in its `tests.rs` that jinja2 confirms |
-| read another kind of tool call | `Syntax` in `text/src/chat/tools.rs`: learning it, reading it, and a case in the tests of `own.rs` |
+| read another kind of tool call | `Syntax` in `text/src/chat/tools.rs`: learning it, reading it whole and in `tools/live.rs` while it grows, and a case in the tests of `own.rs` |
 | add a sampler | `SamplerConfig` and `Sampler::sample` in `sampler.rs`, with a test. The option goes in `SAMPLER_SPECS` and `sampler_config` (`cli/src/commands/mod.rs`), the setting in `config.rs`, and the request field in `Job::from_json` (`request.rs`) |
 | follow another JSON schema keyword | `Converter` in `text/src/grammar/schema.rs`, with a case in its `tests.rs` |
 | add a word splitting rule | run `tools/gen_pretok.py` on a newer llama.cpp. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |

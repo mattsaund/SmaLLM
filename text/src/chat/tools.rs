@@ -18,6 +18,10 @@
 //! A model whose template knows no tools is told about them in plain words,
 //! and asked to write calls as Qwen does.
 
+mod live;
+
+pub use live::Live;
+
 use super::{Message, Role, ToolCall, Vocabulary};
 use crate::grammar::Grammar;
 use crate::json::Json;
