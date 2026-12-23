@@ -971,7 +971,11 @@ unsafe fn gelu_exact(x: *mut f32, n: usize) {
     }
 }
 
-/// See [`Kernels::softmax`].
+/// See [`Kernels::softmax`]. The sum has as many parts as a group of registers
+/// has lanes, and the place of a number alone says which part it goes to.
+/// `vsetvli` may share out what is left in two halves when it is more than a
+/// group and less than two. Numbers would then change parts with the length,
+/// and hidden scores at the end the last digits of the others.
 unsafe fn softmax(x: *mut f32, n: usize) {
     if n == 0 {
         return;
@@ -997,10 +1001,14 @@ unsafe fn softmax(x: *mut f32, n: usize) {
         );
         let sum: f32;
         with_exp!([
-            "vsetvli {t}, zero, e32, m4, ta, ma",
+            "vsetvli {all}, zero, e32, m4, ta, ma",
             "vmv.v.i v24, 0",
             "2:",
-            "vsetvli {t}, {n}, e32, m4, tu, ma",
+            "mv {t}, {n}",
+            "bltu {n}, {all}, 3f",
+            "mv {t}, {all}",
+            "3:",
+            "vsetvli zero, {t}, e32, m4, tu, ma",
             "vle32.v v8, ({x})",
             "vfsub.vf v8, v8, {max}",
             "vmflt.vf v0, v8, {end}",
@@ -1022,7 +1030,7 @@ unsafe fn softmax(x: *mut f32, n: usize) {
         ],
             x = inout(reg) x => _, n = inout(reg) n => _, max = in(freg) max,
             end = in(freg) scalar::SOFTMAX_END, zero = in(freg) 0.0f32,
-            sum = out(freg) sum, t = out(reg) _, s = out(reg) _,
+            sum = out(freg) sum, all = out(reg) _, t = out(reg) _, s = out(reg) _,
         );
         rvv!([
             "2:",

@@ -630,6 +630,28 @@ fn softmax_matches_the_definition() {
     }
 }
 
+/// Sixteen hidden scores more at the end change nothing about the others, not
+/// in the last digit. A window that moves along with a sound has more or fewer
+/// of them, depending on how many rows come at once.
+#[test]
+fn softmax_does_not_see_hidden_scores() {
+    let mut rng = Rng(15);
+    for kernels in available() {
+        for n in [16, 32, 48, 80, 112, 208] {
+            let given = rng.floats(n, -12.0, 12.0);
+            let mut alone = given.clone();
+            kernels.softmax(&mut alone);
+            for more in [16, 32, 48, 112] {
+                let mut scores = given.clone();
+                scores.resize(n + more, f32::NEG_INFINITY);
+                kernels.softmax(&mut scores);
+                assert_eq!(scores[..n], alone, "{}: {n} and {more}", kernels.name);
+                assert!(scores[n..].iter().all(|&score| score == 0.0));
+            }
+        }
+    }
+}
+
 #[test]
 fn quantized_activations_reconstruct_their_input() {
     let mut rng = Rng(14);
