@@ -655,17 +655,21 @@ fn voices_stream_what_they_say_at_once() {
 fn draft_models_guess_what_their_targets_write() {
     use smallm::model::Next;
     let prompt = "Here is a Python function that says whether a number is prime:\n\n```python\n";
+    // Qwen3.5 has a block in its own file that guesses.
     for (name, draft, least) in [
         (
             "LFM2.5-1.2B-Instruct-Q4_K_M",
-            "LFM2.5-1.2B-Instruct-DSpark-Q8_0",
+            Some("LFM2.5-1.2B-Instruct-DSpark-Q8_0"),
             0.85,
         ),
-        ("LFM3-1.7B-Q4_K_M", "LFM3-1.7B-DSpark-Q8_0", 0.75),
+        ("LFM3-1.7B-Q4_K_M", Some("LFM3-1.7B-DSpark-Q8_0"), 0.75),
+        ("mtp/Qwen3.5-0.8B-MTP-Q4_K_M", None, 0.75),
+        ("mtp/Qwen3.5-2B-MTP-Q4_K_M", None, 0.75),
     ] {
-        let (Some(model), Some(draft)) = (
+        let draft = draft.map(|draft| find_model(name, &format!("dspark/{draft}.gguf")));
+        let (Some(model), false) = (
             find_model(name, &format!("{name}.gguf")),
-            find_model(name, &format!("dspark/{draft}.gguf")),
+            matches!(draft, Some(None)),
         ) else {
             continue;
         };
@@ -674,9 +678,14 @@ fn draft_models_guess_what_their_targets_write() {
             n_ctx: 1024,
             ..Default::default()
         };
-        let drafter = Session::for_drafting(load(&draft), config.clone()).unwrap();
-        let mut session = Session::new(load(&model), config).unwrap();
-        session.set_drafter(drafter).unwrap();
+        let mut session = Session::new(load(&model), config.clone()).unwrap();
+        match draft.flatten() {
+            Some(draft) => {
+                let drafter = Session::for_drafting(load(&draft), config).unwrap();
+                session.set_drafter(drafter).unwrap();
+            }
+            None => assert!(session.use_predictor().unwrap()),
+        }
         let context = session.model().tokenizer().encode(prompt, true, false);
         session.eval(&context).unwrap();
         let answer: Vec<u32> = (0..80)
@@ -693,8 +702,14 @@ fn draft_models_guess_what_their_targets_write() {
             let mut guess = Vec::new();
             let mut chances = Vec::new();
             session.draft(token, 3, &mut guess, &mut |place| {
-                chances.push(place.sure.expect("DSpark says how sure it is"));
-                Next::Token(argmax(place.scores) as usize)
+                let best = argmax(place.scores);
+                // DSpark says how sure it is. The scores of others tell.
+                chances.push(place.sure.unwrap_or_else(|| {
+                    let top = place.scores[best as usize];
+                    let powers = place.scores.iter().map(|score| (score - top).exp());
+                    1.0 / powers.sum::<f32>()
+                }));
+                Next::Token(best as usize)
             });
             // What comes after a wrong one says nothing.
             let pairs = guess.iter().zip(&answer[at + 1..]);

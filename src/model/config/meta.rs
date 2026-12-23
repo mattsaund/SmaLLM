@@ -89,16 +89,20 @@ impl Meta<'_> {
     }
 
     /// Which layers are recurrent, in models where attention takes the last
-    /// place of every `interval` layers, unless the file says otherwise.
+    /// place of every `interval` layers, unless the file says otherwise. A
+    /// block for multi-token prediction always has attention.
     pub(super) fn recurrent_layers(&self, n_layer: usize, interval: usize) -> Vec<bool> {
         let interval = self.usize("full_attention_interval").unwrap_or(interval);
         match self.usize_array("attention.recurrent_layers") {
             Some(flags) => (0..n_layer)
                 .map(|layer| flags.get(layer).is_some_and(|flag| *flag != 0))
                 .collect(),
-            None => (0..n_layer)
-                .map(|layer| interval == 0 || (layer + 1) % interval != 0)
-                .collect(),
+            None => {
+                let trained = self.predictor().unwrap_or(n_layer);
+                let recurrent =
+                    |layer| layer < trained && (interval == 0 || (layer + 1) % interval != 0);
+                (0..n_layer).map(recurrent).collect()
+            }
         }
     }
 
@@ -354,6 +358,14 @@ impl Meta<'_> {
             true => 0,
             false => named,
         }
+    }
+
+    /// The first block for multi-token prediction, if the file has one.
+    pub(super) fn predictor(&self) -> Option<usize> {
+        let blocks = self.usize("block_count")?;
+        let first = blocks.checked_sub(self.prediction_blocks(blocks))?;
+        let projection = format!("blk.{first}.nextn.eh_proj.weight");
+        self.file.tensor(&projection).map(|_| first)
     }
 
     /// Which layers use the sliding window, for models that begin with one

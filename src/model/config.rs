@@ -18,7 +18,7 @@ mod meta;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorInfo};
 
 use super::embed::Pooling;
 
@@ -1260,6 +1260,43 @@ impl Config {
     /// Reads the configuration of a model file. `n_vocab` comes from the
     /// tokenizer, which is loaded first.
     pub fn from_gguf(file: &Gguf, n_vocab: usize) -> Result<Config> {
+        Config::read(file, n_vocab, false)
+    }
+
+    /// Whether a file has blocks for multi-token prediction and none of the
+    /// model that they are for. llama.cpp's converter writes such files, named
+    /// `mtp-<model>.gguf`.
+    pub fn is_predictor(file: &Gguf) -> bool {
+        let arch = file.get_str("general.architecture").unwrap_or("");
+        let block = Meta { file, arch }.predictor();
+        let first = |tensor: &TensorInfo| tensor.name.starts_with("blk.0.");
+        block.is_some_and(|block| block > 0) && !file.tensors().iter().any(first)
+    }
+
+    /// The block that a file may have for multi-token prediction, and the
+    /// configuration of a draft model with this block alone. The first one,
+    /// where there are several. `None` for a file without one, and for those
+    /// that this engine does not run.
+    pub fn of_predictor(file: &Gguf, n_vocab: usize) -> Result<Option<(usize, Config)>> {
+        let arch = file.get_str("general.architecture").unwrap_or("");
+        let meta = Meta { file, arch };
+        let Some(block) = meta.predictor() else {
+            return Ok(None);
+        };
+        let Some(draft) = Draft::predictor(arch, block, meta.required("embedding_length")?) else {
+            return Ok(None);
+        };
+        // The rules see it as one more layer of the model.
+        let mut config = Config::read(file, n_vocab, true)?;
+        config.layers = vec![config.layers.swap_remove(block)];
+        config.n_layer = 1;
+        config.draft = Some(draft);
+        Ok(Some((block, config)))
+    }
+
+    /// Reads the configuration of the layers, and `with_predictors` of the
+    /// blocks for multi-token prediction as well.
+    fn read(file: &Gguf, n_vocab: usize, with_predictors: bool) -> Result<Config> {
         let arch = file
             .get_str("general.architecture")
             .ok_or_else(|| Error::format("the file does not name its architecture"))?
@@ -1275,12 +1312,13 @@ impl Config {
         let n_ctx_train = meta.required("context_length")?;
         let n_embd = meta.required("embedding_length")?;
         // A file with multi-token prediction counts its extra blocks as
-        // layers. They come last, and this engine does not run them.
+        // layers. They come last, and are no part of the model itself.
         let blocks = meta.required("block_count")?;
-        let n_layer = blocks
+        let trained = blocks
             .checked_sub(meta.prediction_blocks(blocks))
             .filter(|&layers| layers > 0)
             .ok_or_else(|| Error::format("more prediction blocks than blocks"))?;
+        let n_layer = if with_predictors { blocks } else { trained };
         // Guard the sizes that later multiply into buffer lengths. Two of them
         // do in 32 bits.
         let plausible = |what: &str, value: usize, most: usize| match value > most {

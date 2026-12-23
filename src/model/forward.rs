@@ -234,11 +234,15 @@ impl<'a> Part<'a> {
         }
     }
 
-    /// The same from something else than embeddings, and at a position. Such
-    /// a part makes a batch of its own.
-    pub fn from(self, start: Start<'a>, first_position: usize) -> Part<'a> {
+    /// The same from something else than embeddings. Such a part makes a
+    /// batch of its own.
+    pub fn from(self, start: Start<'a>) -> Part<'a> {
+        Part { start, ..self }
+    }
+
+    /// The same at a position that the context does not end at.
+    pub fn at(self, first_position: usize) -> Part<'a> {
         Part {
-            start,
             first_position,
             rotary: Rotary::From(first_position),
             ..self
@@ -715,9 +719,9 @@ pub(super) struct Worker {
     model: Arc<Model>,
     kernels: &'static Kernels,
     /// Threads for generating, one token at a time.
-    pool: ThreadPool,
+    pool: Arc<ThreadPool>,
     /// Threads for reading prompts, when their number differs.
-    batch_pool: Option<ThreadPool>,
+    batch_pool: Option<Arc<ThreadPool>>,
     /// Tokens evaluated together at most.
     batch: usize,
     /// One past the last block that keeps something for later tokens: a
@@ -763,8 +767,9 @@ impl Worker {
             return Err(Error::invalid("thread count or batch size out of range"));
         }
         let kernels = config.kernels.unwrap_or_else(kernels::best);
-        let pool = ThreadPool::new(threads);
-        let batch_pool = (batch_threads != threads).then(|| ThreadPool::new(batch_threads));
+        let new = |threads| Arc::new(ThreadPool::new(threads));
+        let pool = new(threads);
+        let batch_pool = (batch_threads != threads).then(|| new(batch_threads));
 
         let scratch = Scratch::new(&model, batch, threads.max(batch_threads), n_ctx, rope);
         let state_end = (0..c.n_layer)
@@ -785,6 +790,17 @@ impl Worker {
             devices,
             n_ctx,
         })
+    }
+
+    /// Runs on the threads of `other` from here on, if they are as many. A
+    /// model and its draft model take turns, and the idle threads of one would
+    /// be in the way of the other's for a moment each time.
+    pub fn share_threads(&mut self, other: &Worker) {
+        let own = (self.threads(), self.batch_threads());
+        if own == (other.threads(), other.batch_threads()) {
+            self.pool = Arc::clone(&other.pool);
+            self.batch_pool = other.batch_pool.clone();
+        }
     }
 
     /// Makes room for batches of `rows` tokens. Media whose rows attend to
@@ -886,17 +902,51 @@ impl Worker {
     pub fn apply(&mut self, model: &Model, scales: &[f32], linear: &Linear, x: &[f32]) -> Vec<f32> {
         let rows = x.len() / linear.matrix.cols;
         let mut out = vec![0.0; rows * linear.rows];
+        let (engine, acts) = self.engine_for(model, scales, rows);
+        let mut targets = [Target::new(linear, &mut out)];
+        engine.multiply(acts, x, linear.matrix.cols, &mut targets);
+        out
+    }
+
+    /// The same with some rows of the map, those of `ranges`. For each row of
+    /// `x` there is what one range after another makes of it.
+    pub fn apply_parts(
+        &mut self,
+        model: &Model,
+        scales: &[f32],
+        linear: &Linear,
+        ranges: &[Range<usize>],
+        x: &[f32],
+    ) -> Vec<f32> {
+        let rows = x.len() / linear.matrix.cols;
+        let each: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+        let mut out = vec![0.0; rows * each];
+        let (engine, acts) = self.engine_for(model, scales, rows);
+        multiply_parts(&engine, acts, linear, ranges, x, &mut out);
+        out
+    }
+
+    /// What multiplies `rows` rows by weights of `model`. A few rows are
+    /// arithmetic and get every core. One waits on memory and gets the fast
+    /// ones, as in the forward pass.
+    fn engine_for<'w>(
+        &'w mut self,
+        model: &'w Model,
+        scales: &'w [f32],
+        rows: usize,
+    ) -> (Engine<'w>, &'w mut ActScratch) {
         let engine = Engine {
             kernels: self.kernels,
-            pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
+            pool: match &self.batch_pool {
+                Some(batch_pool) if rows > 1 => batch_pool,
+                _ => &self.pool,
+            },
             map: model.gguf().mapping(),
             adapters: model.adapters(),
             scales,
             tiles: true,
         };
-        let mut targets = [Target::new(linear, &mut out)];
-        engine.multiply(&mut self.scratch.acts, x, linear.matrix.cols, &mut targets);
-        out
+        (engine, &mut self.scratch.acts)
     }
 
     /// Writes the logits of rows of the final hidden state to `out`, with
@@ -945,27 +995,7 @@ impl Worker {
             out.iter_mut().zip(picked).for_each(|(o, p)| *o = *p);
             return;
         }
-        // An empty range has no rows to multiply by.
-        let parts = ranges.iter().filter(|range| !range.is_empty());
-        let mut parts: Vec<(Linear, Vec<f32>)> = parts
-            .map(|range| {
-                let part = weights.output.part(range.start, range.len());
-                (part, vec![0.0; rows * range.len()])
-            })
-            .collect();
-        let mut targets: Vec<Target<'_>> = parts
-            .iter_mut()
-            .map(|(part, scores)| Target::new(part, scores))
-            .collect();
-        engine.multiply(acts, hidden, config.n_embd, &mut targets);
-        let mut rest = &mut *out;
-        for row in 0..rows {
-            for (part, scores) in &parts {
-                let (here, after) = rest.split_at_mut(part.rows);
-                here.copy_from_slice(&scores[row * part.rows..(row + 1) * part.rows]);
-                rest = after;
-            }
-        }
+        multiply_parts(&engine, acts, &weights.output, ranges, hidden, out);
         soften(&engine, config, out);
     }
 
@@ -1534,6 +1564,51 @@ impl Worker {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Multiplies the rows of `x` by some rows of a map, those of `ranges`. `out`
+/// gets for each row of `x` what one range after another makes of it.
+fn multiply_parts(
+    engine: &Engine<'_>,
+    acts: &mut ActScratch,
+    linear: &Linear,
+    ranges: &[Range<usize>],
+    x: &[f32],
+    out: &mut [f32],
+) {
+    let cols = linear.matrix.cols;
+    // An empty range has no rows to multiply by.
+    let parts = ranges.iter().filter(|range| !range.is_empty());
+    let parts: Vec<Linear> = parts
+        .map(|range| linear.part(range.start, range.len()))
+        .collect();
+    // The products of a range are side by side, so those of a single row are
+    // where they belong.
+    let rows = x.len() / cols;
+    let mut products = vec![0.0; if rows > 1 { out.len() } else { 0 }];
+    let mut rest = if rows > 1 {
+        &mut products[..]
+    } else {
+        &mut *out
+    };
+    let mut targets = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let (own, after) = rest.split_at_mut(rows * part.rows);
+        targets.push(Target::new(part, own));
+        rest = after;
+    }
+    engine.multiply(acts, x, cols, &mut targets);
+    if rows > 1 {
+        let each = out.len() / rows;
+        let mut before = 0;
+        for part in &parts {
+            let own = &products[rows * before..][..rows * part.rows];
+            for (out, own) in out.chunks_exact_mut(each).zip(own.chunks_exact(part.rows)) {
+                out[before..before + part.rows].copy_from_slice(own);
+            }
+            before += part.rows;
         }
     }
 }

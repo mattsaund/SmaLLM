@@ -699,12 +699,14 @@ check that for every architecture, and the golden tests for every real model.
 A guess is the only way a grammar leaves, the tokens of a draft model, or
 what followed the longest earlier match of the end of the context, at least
 three tokens long. How far it goes depends on what it is worth. The loop
-measures what a guessed token adds to the time of a batch, and how often
-each kind of guess was right of late. A token is guessed while the chance
-that it is reached and right is worth more than what it adds. The first few
-add little, since their arithmetic fits in the time that a token waits for
-memory, and those after the seventh have a cost of their own. A match gets
-longer with each guess that is right, and longer matches are right more often.
+measures what a guessed token adds to the time of a batch (`model/cost.rs`), and
+how often each kind of guess was right of late. A token is guessed while the
+chance that it is reached and right is worth more than what it adds. The first
+few add little, since their arithmetic fits in the time that a token waits for
+memory, and those after the seventh have a cost of their own. The times of
+batches jump about where other programs run, so each one changes what is known
+by no more than it can tell. A match gets longer with each guess that is right,
+and longer matches are right more often.
 Models with a recurrent state guess too. Their blocks leave guesses out of the
 state until it is known which of them stay (see [the cache](#attention-and-the-keyvalue-cache)).
 
@@ -721,6 +723,23 @@ place. In DFlash 2 the tokens of a block also look at the one before them. What
 attention and the network of each layer read and put out of a token takes in a
 share of its neighbor's, with weights that the token makes itself
 (`model/draft.rs`).
+
+Some models bring a block of their own for this, trained with them (multi-token
+prediction). Qwen3.5's comes after its last block, and models with experts have
+one too. It reads what the model made of a token and the embedding of the token
+after it, and scores the one after that with the model's own output matrix. Its
+output is what the next guess goes on from. The program and the server use it
+without being asked (`Session::use_predictor`). It may also have a file of its
+own, for `--model-draft`.
+
+Such a block is small, and the output matrix is not. Qwen3.5 0.8B has 248,320
+tokens, and scoring them reads two fifths of its file. So a block scores only
+those that the text is likely to use, 256 at a time (`model/draft/listed.rs`):
+those near the tokens it had so far, and the common ones, which come first in a
+vocabulary. In English and in code that is an eighth of them, with 95 of 100
+tokens that come. A guess takes 5 to 10 percent of a token's time then, where
+it took 40. A token that is not scored is not guessed, and the model finds it
+anyway.
 
 The masks of a block know nothing of what the others settle on, and a word that
 fits in its place may not fit after the one chosen before it. So the later
@@ -753,6 +772,14 @@ Sessions that generate come back for their next step as soon as their token
 is sampled. The first one waits for those that were there the last time, at
 most an eighth of what the last step took and never more than 4 ms. One that
 stays away longer is not waited for until it comes back.
+
+Draft models run on the same threads. They take turns with everything else, and
+a step waits for those that run or are about to. Without that, sessions that
+guess fell out of step, and each paid for batches of its own: two of them came
+at half the speed that they have without guesses. With many sessions a token
+costs little, as they share the weights, so a guess has to win more to be worth
+its time. With eight or more most draft models rest. What a row and a guess take
+is known to all sessions together, so a new answer does not learn it again.
 
 A batch of steps has at most 16 rows, seven where layers run on a GPU. They are
 computed exactly as single tokens are, like guesses. So an answer does not

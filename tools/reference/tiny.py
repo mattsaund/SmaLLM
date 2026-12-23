@@ -2938,8 +2938,40 @@ ENTRIES.update({
     "gemma4-own": lambda: gemma4(shared=0, layers=4, window=64),
 })
 
-# Draft models, and the models that they guess for.
+
+def with_predictor(model, own=False, alone=False):
+    """Qwen3.5 with its block for multi-token prediction, which always has attention. It may have
+    embeddings, a norm and scores of its `own`. A file with the block `alone` has none of the
+    others, and copies of the model's embeddings and scores."""
+    i = model.meta[model.arch + ".block_count"]
+    model.set(block_count=i + 1, nextn_predict_layers=1)
+    norms = ("attn_norm", "post_attention_norm")
+    predictor(model, i, norms + (("nextn.shared_head_norm",) if own else ()))
+    attention(model, i, head=32, norm="head", q_rows=2 * HEADS * 32)
+    if model.arch == "qwen35moe":
+        experts(model, i, 6, shared=64, shared_gate=True)
+    else:
+        network(model, i)
+    if own:
+        for part in ("embed_tokens", "shared_head_head"):
+            model.add("blk.%d.nextn.%s.weight" % (i, part), VOCAB, D)
+    if alone:
+        kept = ("blk.%d." % i, "output", "token_embd")
+        model.tensors = [tensor for tensor in model.tensors if tensor[0].startswith(kept)]
+    return model
+
+
+# Draft models, and the models that they guess for. Where there is none, a
+# block in the model's own file guesses.
 DRAFTS = {
+    "qwen35-mtp": (lambda: with_predictor(delta_net("qwen35")), None),
+    "qwen35-mtp-own": (lambda: with_predictor(delta_net("qwen35", tied=True), own=True), None),
+    "qwen35-mtp-alone": (lambda: delta_net("qwen35"),
+                         lambda: with_predictor(delta_net("qwen35"), alone=True)),
+    "qwen35moe-mtp": (lambda: with_predictor(delta_net("qwen35moe", moe=True)), None),
+    "qwen35moe-mtp-alone": (
+        lambda: delta_net("qwen35moe", moe=True),
+        lambda: with_predictor(delta_net("qwen35moe", moe=True), own=True, alone=True)),
     "eagle3": (lambda: decoder("llama"), lambda: eagle3()),
     "eagle3-shared": (lambda: mimo2(), lambda: eagle3(
         d=D, own=False, listed=0, first=True, residual=True, freqs=True, read=(4, 0, 2))),
@@ -3122,7 +3154,10 @@ def drafts(ref, root, name, out, ids):
     """Whether the engines score the same guesses."""
     paths = [os.path.join(out, name + ending) for ending in (".target.gguf", ".gguf", ".bin")]
     for path, model in zip(paths, DRAFTS[name]):
-        model().write(path)
+        if model:
+            model().write(path)
+    if not DRAFTS[name][1]:
+        paths[1] = paths[0]
     if not ref:
         return True
     theirs = subprocess.run([ref, "draft", paths[0], paths[1], ids, paths[2], str(GUESSES)],

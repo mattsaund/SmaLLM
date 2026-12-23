@@ -25,27 +25,39 @@
 //!            attention and the network read and put out of a token also gets
 //!            a share of the token before it
 //!
+//! Prediction h    = norm(what the last layer put out)     for each token
+//! block      x    = fuse(norm(embedding of the token after it), norm(h))
+//!            h    = norm(block(x))            scores the token after that,
+//!                                             and is the h that goes with it
+//!
 //! Gemma 4    x    = fuse(embedding of the last token, h)
 //!            layers attend to the keys and values of the target's last ones
 //!            h    = back(norm(x))             goes with the next token. The
 //!                                             first one is the target's
 //! ```
 //!
+//! A prediction block is part of the target's own file, or has one of its own.
+//! All others are models in files of their own.
+//!
 //! What is kept of a text and how guesses are made of it is as in llama.cpp
 //! (`common/speculative.cpp`).
 
 mod heads;
+mod listed;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use heads::HeadWeights;
+use listed::{Listed, RUN};
 
 use super::config::{Config, Draft, DraftKind, Head, LayerSpec, Reach};
 use super::context::Context;
-use super::forward::{Start, Want, normalize, read_row, rms_norm_in_place};
+use super::forward::{Rotary, Start, Want, Worker, normalize, read_row, rms_norm_in_place};
 use super::given::Given;
+use super::media::{Span, axes, is_media};
 use super::t5::Encoded;
 use super::weights::{Linear, Matrix, Norm, matrix, norm, optional_vector, vector, whole};
 use super::{Model, Session};
@@ -63,8 +75,9 @@ pub struct DraftWeights {
     norm_after: Vec<f32>,
     /// The same for what each layer of the target gave, one after the other.
     norm_each: Vec<f32>,
-    /// The norm of the second part of a pair (EAGLE-3).
-    pair_norm: Norm,
+    /// The norms of both parts of a pair: the embedding of a token, and what
+    /// goes with it (EAGLE-3 and prediction blocks).
+    pair_norms: [Norm; 2],
     /// The gains of an RMS norm of embeddings. Empty for none.
     embd_norm: Vec<f32>,
     /// Back to the target's width (Gemma 4's assistant).
@@ -84,12 +97,13 @@ impl DraftWeights {
         let mut weights = DraftWeights {
             fuse: match draft.kind {
                 DraftKind::Assistant => whole(file, "nextn.pre_projection", d, 2 * draft.width)?,
+                DraftKind::Predictor => whole(file, "blk.0.nextn.eh_proj", d, 2 * d)?,
                 _ => whole(file, "fc", d, read)?,
             },
             norm_first: Vec::new(),
             norm_after: Vec::new(),
             norm_each: Vec::new(),
-            pair_norm: Norm::default(),
+            pair_norms: Default::default(),
             embd_norm: Vec::new(),
             back: None,
             smears: Vec::new(),
@@ -101,7 +115,8 @@ impl DraftWeights {
                 if norm_first {
                     weights.norm_first = vector(file, "enc.output_norm.weight", read)?;
                 }
-                weights.pair_norm = norm(file, "blk.0.attn_norm_2", d)?;
+                let both = ["blk.0.attn_norm", "blk.0.attn_norm_2"];
+                weights.pair_norms = [norm(file, both[0], d)?, norm(file, both[1], d)?];
                 // What else attention may have reads single rows.
                 for part in ["qkv", "gate", "ve_gate", "vres_lambda"] {
                     if file.tensor(&format!("blk.0.attn_{part}.weight")).is_some() {
@@ -127,6 +142,10 @@ impl DraftWeights {
             }
             DraftKind::Assistant => {
                 weights.back = Some(whole(file, "nextn.post_projection", draft.width, d)?);
+            }
+            DraftKind::Predictor => {
+                let both = ["blk.0.nextn.enorm", "blk.0.nextn.hnorm"];
+                weights.pair_norms = [norm(file, both[0], d)?, norm(file, both[1], d)?];
             }
         }
         Ok(weights)
@@ -296,9 +315,15 @@ pub(super) struct Drafter {
     session: Session,
     /// The model that it guesses for.
     target: Arc<Model>,
-    /// The first token of the text, for EAGLE-3. Its context has the token
-    /// that comes after each, so this one is not in there.
+    /// The place in the target's text that its context begins at. It knows
+    /// nothing of what the target took from a file, or from another
+    /// conversation, and begins after that.
+    from: usize,
+    /// The token at that place, for those that read pairs. Their contexts have
+    /// the token that comes after each, so this one is not in there.
     first: u32,
+    /// The tokens that a prediction block scores with the target's matrix.
+    listed: Option<Listed>,
 }
 
 impl Drafter {
@@ -312,16 +337,28 @@ impl Drafter {
 
     fn with(target: Arc<Model>, mut session: Session) -> Drafter {
         let config = session.model().config();
+        let kind = config.draft.as_ref().map(|draft| draft.kind);
         // EAGLE-3 goes on from what its block puts out.
-        if let Some(DraftKind::Eagle { .. }) = config.draft.as_ref().map(|draft| draft.kind) {
+        if let Some(DraftKind::Eagle { .. }) = kind {
             let given = Given::new(vec![config.n_layer], config.n_embd, false);
             session.context_mut().given = Some(Box::new(given));
         }
+        let borrows = session.model().weights().output.rows == 0;
+        let listed = (kind == Some(DraftKind::Predictor) && borrows)
+            .then(|| Listed::new(target.config().n_vocab, share_of_scores(&target), RUN));
         Drafter {
             session,
             target,
+            from: 0,
             first: 0,
+            listed,
         }
+    }
+
+    /// Scores tokens in runs of `run`, for tests of small vocabularies.
+    #[cfg(test)]
+    pub fn list(&mut self, cost: f32, run: usize) {
+        self.listed = Some(Listed::new(self.target.config().n_vocab, cost, run));
     }
 
     /// The same for a sibling of the target's session.
@@ -329,8 +366,17 @@ impl Drafter {
         Drafter::with(Arc::clone(&self.target), self.session.sibling())
     }
 
+    /// Runs on the threads of the target's `worker`, if they are as many.
+    pub fn share_threads(&self, worker: &Worker) {
+        self.session.share_threads(worker);
+    }
+
     fn draft(&self) -> Option<&Draft> {
         self.session.model().config().draft.as_ref()
+    }
+
+    fn kind(&self) -> Option<DraftKind> {
+        self.draft().map(|draft| draft.kind)
     }
 
     fn weights(&self) -> &DraftWeights {
@@ -340,11 +386,10 @@ impl Drafter {
 
     /// Whether it makes all guesses in one run.
     pub fn at_once(&self) -> bool {
-        let kind = self.draft().map(|draft| draft.kind);
-        matches!(kind, Some(DraftKind::Block { .. }))
+        matches!(self.kind(), Some(DraftKind::Block { .. }))
     }
 
-    /// Whether it must have read the text from its start.
+    /// Whether it reads what the target made of every token.
     pub fn reads_all(&self) -> bool {
         self.draft()
             .is_some_and(|draft| draft.kind != DraftKind::Assistant)
@@ -363,12 +408,10 @@ impl Drafter {
         Some(Box::new(given))
     }
 
-    /// Reads what the target gave, once it fills a batch.
-    pub fn follow(&mut self, target: &mut Context) {
-        match &target.given {
-            Some(given) if given.len() >= self.session.batch() => self.catch_up(target),
-            _ => {}
-        }
+    /// Whether what the target gave fills a batch, and should be read.
+    pub fn is_behind(&self, target: &Context) -> bool {
+        let given = target.given.as_ref();
+        given.is_some_and(|given| given.len() >= self.session.batch())
     }
 
     /// Reads what the target gave.
@@ -381,53 +424,83 @@ impl Drafter {
         }
         // LiLiCorr looks at the last one again with each guess.
         let again = usize::from(self.reads_text());
-        // What of the context is of this text. EAGLE-3 pairs a token with the
-        // one after it, and its context holds that one.
+        // What of the context is of this text. Pairs are of a token and the
+        // one after it, and the context holds that one.
         let after = self.after();
         let (tokens, held) = (&target.tokens, self.session.tokens());
         let mut same = match after {
-            1 if tokens.first() != Some(&self.first) => 0,
+            1 if tokens.get(self.from) != Some(&self.first) => 0,
             _ => {
-                let pairs = held.iter().zip(&tokens[after.min(tokens.len())..]);
+                let pairs = held.iter().zip(tokens.iter().skip(self.from + after));
                 // What a token is paired with changes little.
                 pairs.take_while(|(a, b)| a == b).count() + after
             }
         };
         same = same.min(held.len());
-        if given.first() > same {
-            // Something was not read, so there are no guesses from here on.
-            return given.forget(given.end().saturating_sub(again));
-        }
         let context = self.session.context_mut();
         context.truncate(same);
+        // It is not cut inside media.
+        same = context.tokens.len();
+        if same == 0 || given.first() > self.from + same {
+            // It begins with what is there, after something it did not read.
+            context.reset();
+            (self.from, same) = (given.first(), 0);
+        }
         // The pair that stays with another token counts as one with this.
-        if let (1, Some(&token), Some(last)) = (after, tokens.get(same), context.tokens.last_mut())
-        {
+        let next = tokens.get(self.from + same);
+        if let (1, Some(&token), Some(last)) = (after, next, context.tokens.last_mut()) {
             *last = token;
         }
-        self.first = tokens.first().copied().unwrap_or(0);
+        self.first = tokens.get(self.from).copied().unwrap_or(0);
+        // The media are at the same places as in the target's text.
+        let own = |span: &Span| {
+            let start = span.start.checked_sub(self.from)?;
+            Some(Span {
+                start,
+                ..span.clone()
+            })
+        };
+        let mut media: Vec<Span> = target.media.iter().filter_map(own).collect();
+        let grid = !media.is_empty() && self.session.model().config().places_media();
+
         let end = given.end().min(tokens.len().saturating_sub(after));
-        while same < end {
-            let count = (end - same).min(self.session.batch());
-            let fused = self.fuse(given.rows(same..same + count));
-            let tokens = &tokens[same + after..][..count];
+        let mut at = self.from + same;
+        if let (Some(listed), true) = (&mut self.listed, at < end) {
+            listed.see(&tokens[at + after..end + after]);
+        }
+        while at < end {
+            let places = at..end.min(at + self.session.batch());
+            let fused = self.fuse(given.rows(places.clone()));
+            let read = places.start + after..places.end + after;
+            let axes = match grid {
+                true => axes(&media, places.start - self.from..places.end - self.from),
+                false => Vec::new(),
+            };
+            let place = grid.then_some(Rotary::Axes(&axes));
             match after {
-                1 => drop(self.run_pairs(&fused, tokens, false)),
+                1 => {
+                    let embedded = self.embed_all(tokens, &target.media, read.clone());
+                    self.run_pairs(&fused, &embedded, &tokens[read], place, false);
+                }
                 _ => {
                     let start = Start::Kept(&fused);
-                    self.session.run_from(tokens, start, None, Want::State);
+                    self.session
+                        .run_from(&tokens[read], start, place, Want::State);
                 }
             }
-            same += count;
+            at = places.end;
         }
+        // The rest of an image comes with the target's next batch.
+        let context = self.session.context_mut();
+        media.retain(|span| span.end() <= context.tokens.len());
+        context.media = media;
         given.forget(end.saturating_sub(again));
     }
 
     /// Whether a guess starts from what was made of the last token, beside the
     /// cache.
     fn reads_text(&self) -> bool {
-        let kind = self.draft().map(|draft| draft.kind);
-        let Some(DraftKind::Block { head, .. }) = kind else {
+        let Some(DraftKind::Block { head, .. }) = self.kind() else {
             return false;
         };
         matches!(head, Head::Lattice(_))
@@ -436,14 +509,26 @@ impl Drafter {
     /// How far behind its position the token is that a row of the context
     /// goes with.
     fn after(&self) -> usize {
-        let kind = self.draft().map(|draft| draft.kind);
-        usize::from(matches!(kind, Some(DraftKind::Eagle { .. })))
+        let pairs = matches!(
+            self.kind(),
+            Some(DraftKind::Eagle { .. } | DraftKind::Predictor)
+        );
+        usize::from(pairs)
     }
 
     /// Follows tokens `keep..keep + discard` of the target being dropped, and
     /// those after them moving down.
     pub fn shift(&mut self, keep: usize, discard: usize) {
         if !self.reads_all() || discard == 0 {
+            return;
+        }
+        // What of that is before the place that its context begins at.
+        let end = keep + discard;
+        let before = self.from.min(end) - self.from.min(keep);
+        let discard = discard - before;
+        let keep = keep.saturating_sub(self.from);
+        self.from -= before;
+        if discard == 0 {
             return;
         }
         let held = self.session.tokens();
@@ -462,7 +547,8 @@ impl Drafter {
     }
 
     /// Guesses up to `limit` tokens that follow the target's context and
-    /// `next`, as long as `pick` chooses some.
+    /// `next`, as long as `pick` chooses some. What the target gave must have
+    /// been read ([`catch_up`](Self::catch_up)).
     pub fn guess(
         &mut self,
         target: &mut Context,
@@ -474,25 +560,22 @@ impl Drafter {
         if limit == 0 {
             return;
         }
-        let Some(kind) = self.draft().map(|draft| draft.kind) else {
+        let Some(kind) = self.kind() else {
             return self.guess_alone(&target.tokens, next, limit, out, pick);
         };
-        self.catch_up(target);
         let n = target.tokens.len();
         let Some(given) = &target.given else { return };
+        let read = self.from + self.session.tokens().len();
         match kind {
-            DraftKind::Eagle { .. } => {
+            DraftKind::Eagle { .. } | DraftKind::Predictor => {
                 // Only the last token is left, which goes with `next`.
-                let Some(last) = given
-                    .last_of(n)
-                    .filter(|_| self.session.tokens().len() + 1 >= n)
-                else {
+                let Some(last) = given.last_of(n).filter(|_| read + 1 >= n) else {
                     return;
                 };
-                self.guess_by_pairs(last, n, next, limit, out, pick);
+                self.guess_by_pairs(last, n - self.from, next, limit, out, pick);
             }
             DraftKind::Block { size, mask, head } => {
-                if n == 0 || self.session.tokens().len() != n {
+                if n == 0 || read != n {
                     return;
                 }
                 let skipped = head.before_first();
@@ -524,12 +607,14 @@ impl Drafter {
         out: &mut Vec<u32>,
         pick: Pick<'_>,
     ) {
-        // Bring the draft model's context in line.
+        // Bring the draft model's context in line. It sees and hears nothing,
+        // and reads the text around images and sounds.
+        let text = || context.iter().filter(|&&token| !is_media(token));
         let drafter = &mut self.session;
-        let pairs = drafter.tokens().iter().zip(context);
+        let pairs = drafter.tokens().iter().zip(text());
         let shared = pairs.take_while(|(a, b)| a == b).count();
         drafter.truncate(shared);
-        let mut missing = context[shared..].to_vec();
+        let mut missing: Vec<u32> = text().skip(shared).copied().collect();
         missing.push(next);
         if drafter.tokens().len() + missing.len() + limit > drafter.n_ctx() {
             return;
@@ -552,8 +637,9 @@ impl Drafter {
         }
     }
 
-    /// EAGLE-3: guesses one token after another, from what the target gave of
-    /// the last of `n` tokens on.
+    /// EAGLE-3 and prediction blocks: guesses one token after another, from
+    /// what the target gave of the last of `n` tokens on, counted from where
+    /// its own context begins.
     fn guess_by_pairs(
         &mut self,
         last: &[f32],
@@ -566,17 +652,22 @@ impl Drafter {
         let mut fused = self.fuse(last);
         self.session.context_mut().truncate(n - 1);
         let mut token = next;
+        let mut embedded = vec![0.0; fused.len()];
         for _ in 0..limit {
-            let hidden = self.run_pairs(&fused, &[token], true);
-            // What the block put out stands for what the target would give.
-            let context = self.session.context_mut();
-            let len = context.tokens.len();
-            let own = context.given.as_ref().and_then(|given| given.last_of(len));
-            fused = own.expect("it was just computed").to_vec();
+            self.embed(token, &mut embedded);
+            let hidden = self.run_pairs(&fused, &embedded, &[token], None, true);
             match self.choose_one(&hidden, out, pick) {
                 Some(chosen) => token = chosen,
                 None => break,
             }
+            // What the block put out stands for what the target would give.
+            // EAGLE-3 goes on without the norm.
+            let context = self.session.context_mut();
+            let len = context.tokens.len();
+            fused = match context.given.as_ref() {
+                Some(given) => given.last_of(len).expect("just computed").to_vec(),
+                None => hidden,
+            };
         }
         self.session.context_mut().truncate(n);
     }
@@ -608,9 +699,18 @@ impl Drafter {
     /// Has `pick` choose a token by one row of the last, normalized hidden
     /// state.
     fn choose_one(&self, hidden: &[f32], out: &mut Vec<u32>, pick: Pick<'_>) -> Option<u32> {
+        let (scores, tokens) = match &self.listed {
+            Some(listed) => {
+                let output = &self.target.weights().output;
+                let ranges = listed.ranges();
+                let scores = (self.session).apply_parts(&self.target, output, ranges, hidden);
+                (scores, listed.tokens())
+            }
+            None => (self.scores(hidden), &self.weights().tokens[..]),
+        };
         let place = Place {
-            scores: &self.scores(hidden),
-            tokens: &self.weights().tokens,
+            scores: &scores,
+            tokens,
             sure: None,
         };
         choose(&self.target, place, out, pick).map(|(_, token)| token)
@@ -647,7 +747,8 @@ impl Drafter {
             let mut hidden = Vec::new();
             let mut each = |_: usize, row: &[f32]| hidden = row.to_vec();
             let (start, want) = (Start::Rows(&x), Want::Hidden(&mut each));
-            self.session.run_from(&[token], start, Some(n), want);
+            let place = Some(Rotary::From(n));
+            self.session.run_from(&[token], start, place, want);
             self.session.context_mut().truncate(0);
             match self.choose_one(&hidden, out, pick) {
                 Some(chosen) => token = chosen,
@@ -662,6 +763,16 @@ impl Drafter {
     /// Makes rows of the model's own width of what the target gave.
     fn fuse(&self, given: &[f32]) -> Vec<f32> {
         let (w, kernels) = (self.weights(), self.session.table());
+        if self.kind() == Some(DraftKind::Predictor) {
+            // What the target's own scores are made of.
+            let (config, norm) = (self.target.config(), &self.target.weights().output_norm);
+            let mut rows = vec![0.0; given.len()];
+            let both = rows.chunks_exact_mut(config.n_embd);
+            for (out, row) in both.zip(given.chunks_exact(config.n_embd)) {
+                normalize(kernels, config, row, norm, out);
+            }
+            return rows;
+        }
         let eps = self.session.model().config().norm_eps;
         let normalized;
         let given = match w.norm_first.len() {
@@ -696,6 +807,25 @@ impl Drafter {
             }
         }
         fused
+    }
+
+    /// The embeddings of the target's tokens at `places`, and the rows of its
+    /// media there.
+    fn embed_all(&self, tokens: &[u32], media: &[Span], places: Range<usize>) -> Vec<f32> {
+        let d = self.session.model().config().n_embd;
+        let mut rows = vec![0.0; places.len() * d];
+        for (place, row) in places.zip(rows.chunks_exact_mut(d)) {
+            let within = |span: &&Span| (span.start..span.end()).contains(&place);
+            match media.iter().find(within) {
+                Some(Span { start, media, .. }) => {
+                    // They may be wider, with what later layers add.
+                    let own = &media.rows()[(place - start) * media.width()..];
+                    row.copy_from_slice(&own[..d]);
+                }
+                None => self.embed(tokens[place], row),
+            }
+        }
+        rows
     }
 
     /// The embedding of a token as the blocks read it.
@@ -738,35 +868,48 @@ impl Drafter {
             .apply_of(model, &model.weights().output, hidden)
     }
 
-    /// EAGLE-3: evaluates the pairs that `fused` makes with `tokens`. Returns
-    /// the last hidden state of the last one, normalized, if it is `wanted`.
-    fn run_pairs(&mut self, fused: &[f32], tokens: &[u32], wanted: bool) -> Vec<f32> {
+    /// EAGLE-3 and prediction blocks: evaluates the pairs that `fused` makes
+    /// with `tokens`, which are `embedded`, at the rotary positions of `place`.
+    /// Returns the last hidden state of the last one, normalized, if it is
+    /// `wanted`.
+    fn run_pairs(
+        &mut self,
+        fused: &[f32],
+        embedded: &[f32],
+        tokens: &[u32],
+        place: Option<Rotary<'_>>,
+        wanted: bool,
+    ) -> Vec<f32> {
         let model = Arc::clone(self.session.model());
         let (config, w) = (model.config(), self.weights());
         let (d, kernels) = (config.n_embd, self.session.table());
-        let kind = config.draft.as_ref().map(|draft| draft.kind);
-        let Some(DraftKind::Eagle { norm_residual, .. }) = kind else {
-            unreachable!("only EAGLE-3 has pairs");
-        };
-        let none = Norm::default();
-        let embd_norm = model.weights().layers[0].attn_norm.as_ref();
-        let mut x = fused.to_vec();
-        let mut pairs = vec![0.0; 2 * x.len()];
-        let mut embedded = vec![0.0; d];
-        let rows = pairs.chunks_exact_mut(2 * d).zip(x.chunks_exact_mut(d));
-        for ((pair, x), &token) in rows.zip(tokens) {
+        let mut pairs = vec![0.0; 2 * fused.len()];
+        let rows = embedded.chunks_exact(d).zip(fused.chunks_exact(d));
+        for (pair, (token, row)) in pairs.chunks_exact_mut(2 * d).zip(rows) {
             let (first, second) = pair.split_at_mut(d);
-            self.embed(token, &mut embedded);
-            normalize(
-                kernels,
-                config,
-                &embedded,
-                embd_norm.unwrap_or(&none),
-                first,
-            );
-            normalize(kernels, config, x, &w.pair_norm, second);
-            if norm_residual {
-                x.copy_from_slice(second);
+            normalize(kernels, config, token, &w.pair_norms[0], first);
+            normalize(kernels, config, row, &w.pair_norms[1], second);
+        }
+        // EAGLE-3's attention reads the pairs themselves, beside the residual
+        // stream. A prediction block is an ordinary one, and reads one row.
+        let (x, start);
+        match self.kind() {
+            Some(DraftKind::Eagle { norm_residual, .. }) => {
+                x = match norm_residual {
+                    true => pairs
+                        .chunks_exact(d)
+                        .skip(1)
+                        .step_by(2)
+                        .flatten()
+                        .copied()
+                        .collect(),
+                    false => fused.to_vec(),
+                };
+                start = Start::Pairs(&x, &pairs);
+            }
+            _ => {
+                x = self.session.apply(&w.fuse, &pairs);
+                start = Start::Rows(&x);
             }
         }
         let mut hidden = Vec::new();
@@ -775,8 +918,7 @@ impl Drafter {
             true => Want::Hidden(&mut each),
             false => Want::State,
         };
-        let start = Start::Pairs(&x, &pairs);
-        self.session.run_from(tokens, start, None, want);
+        self.session.run_from(tokens, start, place, want);
         hidden
     }
 }
@@ -802,6 +944,27 @@ fn choose(
     let known = (token as usize) < target.config().n_vocab;
     out.extend(known.then_some(token));
     (known && more).then_some((index, token))
+}
+
+/// The part of a token's time that a model takes to score the vocabulary. The
+/// weights that are read for each say it well enough.
+fn share_of_scores(model: &Model) -> f32 {
+    let config = model.config();
+    let used = |tensor: &TensorInfo| {
+        let block = tensor.name.strip_prefix("blk.")?;
+        let block: usize = block.split('.').next()?.parse().ok()?;
+        let share = match &config.routing {
+            Some(routing) if tensor.name.contains("_exps.") => {
+                routing.used as f32 / routing.count as f32
+            }
+            _ => 1.0,
+        };
+        (block < config.n_layer).then_some(share * tensor.size as f32)
+    };
+    let blocks: f32 = model.gguf().tensors().iter().filter_map(used).sum();
+    let output = &model.weights().output;
+    let scores = (output.rows * output.matrix.row_bytes) as f32;
+    scores / (scores + blocks)
 }
 
 /// The places of the `count` highest scores, the highest first.
@@ -850,6 +1013,9 @@ fn fits(draft: &Draft, model: &Model, target: &Model) -> Result<()> {
     }
     if draft.layers.iter().any(|&layer| layer > own.n_layer) {
         return other("with more layers");
+    }
+    if draft.kind == DraftKind::Predictor && draft.layers[0] != own.n_layer {
+        return other("with fewer layers");
     }
     // These carry more than one row from block to block.
     if weights.altup.is_some()

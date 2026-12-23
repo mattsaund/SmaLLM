@@ -52,7 +52,7 @@ second:
 | A 250-word explanation | 53 | **57** |
 
 `--draft-max 0` turns it off, and `--model-draft` adds a small model that
-guesses.
+guesses. Models with a block for multi-token prediction guess with that as well.
 
 Speech, in seconds of work for a second of sound (below 1 is faster than it
 is heard):

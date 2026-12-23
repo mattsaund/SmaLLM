@@ -112,7 +112,16 @@ pub enum DraftKind {
     /// Gemma 4's assistant guesses one token after another. Its layers attend
     /// to the keys and values of two of the target's.
     Assistant,
+    /// A block in the target's own file that was trained along with it, to
+    /// predict the token after the next one (multi-token prediction). It is
+    /// built as the target's layers are, and reads the target's last hidden
+    /// state and the next token. It goes on from what it puts out itself.
+    Predictor,
 }
+
+/// The architectures whose blocks for multi-token prediction this engine
+/// runs.
+const PREDICTING: [&str; 2] = ["qwen35", "qwen35moe"];
 
 /// The width of a target's hidden state, where a model that wide can be. A
 /// damaged file may name any number, and sizes are computed from it.
@@ -131,6 +140,17 @@ impl Draft {
             DraftKind::Eagle { .. } => 2 * d,
             _ => d,
         }
+    }
+
+    /// The settings of the block for multi-token prediction of a model that
+    /// has `layers` before it and is `width` wide.
+    pub(super) fn predictor(arch: &str, layers: usize, width: usize) -> Option<Draft> {
+        PREDICTING.contains(&arch).then(|| Draft {
+            kind: DraftKind::Predictor,
+            layers: vec![layers],
+            width,
+            smear: None,
+        })
     }
 
     /// Reads which layers of the target are read, at most 64 of them.

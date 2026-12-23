@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use smallm::decide::Decider;
 use smallm::diffuse::Diffuser;
-use smallm::model::{Asked, CacheType, Embedder, Input, Next, Pooling, QuestionKind, Vocoder};
+use smallm::model::{
+    Asked, CacheType, DraftKind, Embedder, Input, Next, Pooling, QuestionKind, Vocoder,
+};
 use smallm::{Model, Session, SessionConfig};
 
 /// How the logits compare.
@@ -561,6 +563,9 @@ fn decisions_match_the_reference() {
 /// SMALLM_COMPARE_DRAFT="model.gguf draft.gguf ids.txt reference.bin" \
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
+///
+/// Where the draft model is the model itself, its block for multi-token
+/// prediction guesses.
 #[test]
 #[ignore = "needs models and a reference file, see above"]
 fn drafts_match_the_reference() {
@@ -586,6 +591,11 @@ fn drafts_match_the_reference() {
     let model = Arc::new(Model::load(model_path).expect("the model loads"));
     let draft = Arc::new(Model::load(draft_path).expect("the draft model loads"));
     let (n_vocab, (&next, text)) = (model.config().n_vocab, ids.split_last().expect("ids"));
+    let own_block = draft_path == model_path;
+    // Such a block scores the tokens that are likely, and the others count as
+    // they are in the reference.
+    let head = draft.config().draft.as_ref();
+    let predicts = own_block || head.is_some_and(|draft| draft.kind == DraftKind::Predictor);
     let mut sure = Vec::new();
     let mut scores = |batch: usize, exact: bool| -> Vec<f32> {
         let config = SessionConfig {
@@ -600,8 +610,15 @@ fn drafts_match_the_reference() {
             ..Default::default()
         };
         let mut session = Session::new(Arc::clone(&model), config.clone()).expect("session");
-        let drafter = Session::for_drafting(Arc::clone(&draft), config).expect("a draft model");
-        session.set_drafter(drafter).expect("they fit");
+        if own_block {
+            let there = session
+                .use_predictor()
+                .expect("a prediction block that runs");
+            assert!(there, "no prediction block that runs");
+        } else {
+            let drafter = Session::for_drafting(Arc::clone(&draft), config).expect("a draft model");
+            session.set_drafter(drafter).expect("they fit");
+        }
         session.eval(text).expect("evaluation");
         let mut all = Vec::new();
         let count = reference.len() / n_vocab;
@@ -609,7 +626,10 @@ fn drafts_match_the_reference() {
         session.draft(next, count, &mut Vec::new(), &mut |place| {
             let (scores, tokens) = (place.scores, place.tokens);
             sure.extend(place.sure.map(|sure| format!(" {sure:.5}")));
-            let mut row = vec![f32::MIN; n_vocab];
+            let mut row = match predicts {
+                true => reference[all.len()..][..n_vocab].to_vec(),
+                false => vec![f32::MIN; n_vocab],
+            };
             for (index, &score) in scores.iter().enumerate() {
                 row[tokens.get(index).map_or(index, |&token| token as usize)] = score;
             }

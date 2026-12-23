@@ -6,11 +6,13 @@
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::Model;
 use super::adapter::{Applied, Scales};
 use super::config::{LayerSpec, Mixer};
 use super::context::Context;
+use super::cost::Cost;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
 use super::forward::{Each, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
@@ -18,7 +20,7 @@ use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::media::{Layout, Media, Prompt, Span, is_media};
 use super::profile::Profile;
 use super::recurrent;
-use super::shared::{Shared, Step};
+use super::shared::{Batch, Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::Linear;
 use crate::error::{Error, Result};
@@ -122,6 +124,8 @@ pub struct Session {
     top: bool,
     /// How much of each of the model's LoRA adapters is added.
     scales: Scales,
+    /// The batch that the last step ran in.
+    ran: Option<Batch>,
     /// A small model that guesses this one's next tokens.
     drafter: Option<Box<Drafter>>,
 }
@@ -195,12 +199,11 @@ impl Session {
     /// Replaces the context with the first `len` tokens of `start`. The
     /// memory is shared until this conversation writes to it. Returns false,
     /// with nothing changed, when the start is not a sibling's. The logits
-    /// are stale until the next [`eval`](Self::eval).
+    /// are stale until the next [`eval`](Self::eval). A draft model that reads
+    /// hidden states knows only what comes after the start.
     pub fn go_on_from(&mut self, start: &Start, len: usize) -> bool {
         let len = start.floor(len.min(start.tokens.len()));
-        // A draft model that reads hidden states would miss those of it.
-        let follows = self.drafter.as_ref().is_some_and(|d| d.reads_all());
-        if !Arc::ptr_eq(&self.shared, &start.shared) || len == 0 || follows {
+        if !Arc::ptr_eq(&self.shared, &start.shared) || len == 0 {
             return false;
         }
         let Some(kv) = start.kv.start(len) else {
@@ -302,6 +305,7 @@ impl Session {
             n_ctx,
             logit_rows: Vec::new(),
             top: false,
+            ran: None,
             drafter: None,
         }
     }
@@ -429,7 +433,7 @@ impl Session {
     /// The vocabularies must be the same, and the smaller model one that
     /// can be cut back (see [`max_rows`](Self::max_rows)). A draft model that
     /// reads hidden states must have been made for this session's model, and
-    /// empties its context.
+    /// knows only what is evaluated from here on.
     pub fn set_drafter(&mut self, drafter: Session) -> Result<()> {
         let (draft, own) = (drafter.model.tokenizer(), self.model.tokenizer());
         if !draft.same_vocabulary(own) {
@@ -457,12 +461,31 @@ impl Session {
         Ok(())
     }
 
-    fn use_drafter(&mut self, drafter: Drafter) {
-        self.context_mut().given = drafter.given();
-        // It has not seen what is in the context.
-        if drafter.reads_all() {
-            self.reset();
+    /// Lets the block that some models have for multi-token prediction guess
+    /// this session's next tokens while it generates. Returns whether there is
+    /// one that can. It knows only what is evaluated from here on.
+    pub fn use_predictor(&mut self) -> Result<bool> {
+        if !self.places().is_empty() {
+            return Ok(false);
         }
+        let Some(block) = self.model.predictor()? else {
+            return Ok(false);
+        };
+        let config = SessionConfig {
+            n_ctx: self.n_ctx,
+            device: DeviceChoice::Cpu,
+            gpu_layers: None,
+            ..self.config.clone()
+        };
+        let session = Session::unchecked(Arc::new(block), config)?;
+        let drafter = Drafter::new(&self.model, session)?;
+        self.use_drafter(drafter);
+        Ok(true)
+    }
+
+    fn use_drafter(&mut self, drafter: Drafter) {
+        drafter.share_threads(&self.shared.worker());
+        self.context_mut().given = drafter.given();
         self.drafter = Some(Box::new(drafter));
     }
 
@@ -480,29 +503,81 @@ impl Session {
 
     /// Adds up to `limit` tokens to `out` that the draft model, if there is
     /// one, takes to follow the context and `next`. `pick` chooses each of
-    /// them by the scores of all.
-    pub fn draft(&mut self, next: u32, limit: usize, out: &mut Vec<u32>, pick: Pick<'_>) {
-        if let (Some(drafter), Some(context)) = (&mut self.drafter, &mut self.context) {
-            drafter.guess(context, next, limit, out, pick);
-        }
+    /// them by the scores of all. The tokens are expected to be evaluated next,
+    /// and sessions that share with this one wait for that. Returns how long
+    /// it took, without the wait for others.
+    pub fn draft(
+        &mut self,
+        next: u32,
+        limit: usize,
+        out: &mut Vec<u32>,
+        pick: Pick<'_>,
+    ) -> Duration {
+        let (Some(drafter), Some(context)) = (&mut self.drafter, &mut self.context) else {
+            return Duration::ZERO;
+        };
+        self.shared.draft(self.number, || {
+            // What it still has to read of the text is not the cost of a guess.
+            drafter.catch_up(context);
+            let begun = Instant::now();
+            let mut places = 0;
+            drafter.guess(context, next, limit, out, &mut |place| {
+                places += 1;
+                pick(place)
+            });
+            // Some models make a block of guesses in one run.
+            let runs = if drafter.at_once() {
+                places.min(1)
+            } else {
+                places
+            };
+            (runs, begun.elapsed())
+        })
+    }
+
+    /// The batch that the last token ran in, or the last few
+    /// ([`eval_rows`](Self::eval_rows)). None before there is one.
+    pub(crate) fn last_batch(&self) -> Option<Batch> {
+        self.ran
+    }
+
+    /// Has guesses cost nothing from here on, for tests.
+    #[cfg(test)]
+    pub(crate) fn guess_freely(&self) {
+        *self.shared.cost() = Cost::free();
+    }
+
+    /// What generating takes, as this session and those that it shares with
+    /// found so far.
+    pub(crate) fn cost(&self) -> Cost {
+        *self.shared.cost()
     }
 
     /// Evaluates tokens of a draft model's context, from rows that it made of
-    /// what its target computed. They come at the end of the context, or at
-    /// `position`.
+    /// what its target computed. They come at the end of the context, unless
+    /// `place` has another position for them, or rotary positions.
     pub(super) fn run_from(
         &mut self,
         tokens: &[u32],
         start: RowStart<'_>,
-        position: Option<usize>,
+        place: Option<Rotary<'_>>,
         want: Want<'_>,
     ) {
         let context = self.context.as_mut().expect(HERE);
-        let position = position.unwrap_or(context.tokens.len());
         self.shared.alone(self.number, |worker| {
-            let part = Part::new(context, tokens).from(start, position);
+            let part = Part::new(context, tokens).from(start);
+            let part = match place {
+                Some(Rotary::From(position)) => part.at(position),
+                Some(axes) => part.placed(axes, false),
+                None => part,
+            };
             worker.forward(&mut [part], want);
         });
+    }
+
+    /// Runs on the threads of `worker`, if they are as many.
+    pub(super) fn share_threads(&self, worker: &Worker) {
+        self.shared.worker().share_threads(worker);
     }
 
     /// The model this session runs.
@@ -922,8 +997,8 @@ impl Session {
     /// positions there as its longer side. The rows of media that attend to
     /// each other both ways (Gemma 3's images) are read in one batch, for
     /// which the buffers grow if they have to. On a GPU, whose buffers do not
-    /// grow, they have to fit into a batch. Media cannot run with a draft
-    /// model, nor on Metal's GPUs yet.
+    /// grow, they have to fit into a batch. Media cannot run on Metal's GPUs
+    /// yet.
     pub fn eval_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
         self.read_prompt(prompt, from, Goal::Last)
     }
@@ -997,9 +1072,6 @@ impl Session {
             return Err(Error::unsupported(
                 "media of more rows than a batch, on a GPU",
             ));
-        }
-        if self.drafter.is_some() {
-            return Err(Error::unsupported("media with a draft model"));
         }
         // Rows that see each other are read in one batch, by attention.
         let attends = |layer: &LayerSpec| {
@@ -1212,6 +1284,21 @@ impl Session {
         let applied = adapters.over(&[], adapters.scales());
         let mut worker = self.shared.worker();
         worker.apply(model, applied.at(0), linear, x)
+    }
+
+    /// The same with some rows of the map, those of `ranges`. For each row of
+    /// `x` there is what one range after another makes of it.
+    pub(super) fn apply_parts(
+        &self,
+        model: &Model,
+        linear: &Linear,
+        ranges: &[Range<usize>],
+        x: &[f32],
+    ) -> Vec<f32> {
+        let adapters = model.adapters();
+        let applied = adapters.over(&[], adapters.scales());
+        let mut worker = self.shared.worker();
+        worker.apply_parts(model, applied.at(0), linear, ranges, x)
     }
 
     /// Like [`eval`](Self::eval), and calls `each` with the logits after
@@ -1482,7 +1569,10 @@ impl Session {
     /// Lets a draft model read what the last batch gave it.
     fn follow(&mut self) {
         if let (Some(drafter), Some(context)) = (&mut self.drafter, &mut self.context) {
-            drafter.follow(context);
+            if drafter.is_behind(context) {
+                // It runs on the same threads, so it takes its turn.
+                (self.shared).alone(self.number, |_| drafter.catch_up(context));
+            }
         }
     }
 
@@ -1504,9 +1594,11 @@ impl Session {
                 embeddings: embeddings.to_vec(),
                 out,
                 top,
+                batch: None,
             },
         );
         self.context = Some(step.context);
+        self.ran = step.batch;
         match rows {
             true => {
                 let last = (tokens.len() - 1) * n_vocab;
@@ -1527,6 +1619,12 @@ impl Session {
         let count = again.len();
         self.read_again(again);
         count
+    }
+
+    /// What guesses for this session, for tests.
+    #[cfg(test)]
+    pub(super) fn drafter_mut(&mut self) -> &mut Drafter {
+        self.drafter.as_mut().expect("a draft model")
     }
 
     /// The positions of the saved recurrent states, for tests.

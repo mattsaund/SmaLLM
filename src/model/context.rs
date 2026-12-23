@@ -12,7 +12,7 @@ use super::device::Devices;
 use super::forward::{CCA_ROWS, cca_kept};
 use super::given::Given;
 use super::kv::{CacheType, KvCache};
-use super::media::{Prompt, Span};
+use super::media::{Prompt, Span, axes};
 use super::recurrent::{self, RecurrentState};
 use super::rope::{RopeTables, rotate};
 use super::state::{Reader, Writer};
@@ -195,21 +195,9 @@ impl Context {
         self.media.iter().map(Span::lag).sum()
     }
 
-    /// The rotary position of place `index` as M-RoPE's four numbers: a
-    /// row of media where its media placed it, text at its place less the
-    /// lag of the media before it, in all four.
+    /// The rotary position of place `index` as M-RoPE's four numbers.
     pub fn axes_of(&self, index: usize) -> [u32; 4] {
-        let mut lag = 0;
-        for span in &self.media {
-            if index < span.start {
-                break;
-            }
-            if index < span.end() {
-                return span.media.axes(span.start - lag)[index - span.start];
-            }
-            lag += span.lag();
-        }
-        [(index - lag) as u32; 4]
+        axes(&self.media, index..index + 1)[0]
     }
 
     /// `len`, or the start of the media whose rows it falls among. A context

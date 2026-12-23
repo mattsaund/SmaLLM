@@ -148,6 +148,7 @@ SmaLLM/
 │   │   ├── head_norm.rs     the norms of queries and keys
 │   │   ├── session.rs       the Session type: one conversation
 │   │   ├── shared.rs        sessions that share their threads and run together
+│   │   ├── cost.rs          what a batch of a few tokens takes, and a draft model
 │   │   ├── context.rs       what a model keeps of one conversation
 │   │   ├── adapter.rs       LoRA adapters and control vectors
 │   │   ├── kv.rs            the key/value cache
@@ -165,6 +166,7 @@ SmaLLM/
 │   │   ├── vocoder.rs       spectrogram frames from codes of sound (WavTokenizer)
 │   │   ├── draft.rs         draft models, which guess for another model
 │   │   ├── draft/heads.rs   how a block of guesses becomes tokens
+│   │   ├── draft/listed.rs  which tokens a draft model scores
 │   │   ├── draft/tests.rs   its tests
 │   │   ├── given.rs         the hidden states that one gives to its draft model
 │   │   ├── decide.rs        the heads of decision models

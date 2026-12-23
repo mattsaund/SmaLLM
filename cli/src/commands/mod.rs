@@ -123,12 +123,15 @@ pub const DRAFT_SPECS: [Spec; 2] = [
         "draft-max",
         None,
         "The most tokens to guess ahead at a time, 0 for none. Guesses are \
-         checked, so they change the speed and not the answer (default: 15)",
+         checked, so they change the speed and not the answer. They come from \
+         the context, and from the model's own block for multi-token \
+         prediction if its file has one (default: 15)",
     ),
     value(
         "model-draft",
         None,
-        "A small model with the same vocabulary that guesses tokens ahead",
+        "A small model with the same vocabulary that guesses tokens ahead, or \
+         one that was made for this model",
     ),
 ];
 
@@ -158,9 +161,16 @@ fn add_adapters(model: &mut Model, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Gives a session the draft model of `--model-draft`, if there is one.
+/// Gives a session the draft model of `--model-draft`. Without one, the block
+/// for multi-token prediction guesses that the model itself may have.
 pub fn add_drafter(session: &mut Session, args: &Args) -> Result<(), String> {
     let Some(name) = args.get("model-draft") else {
+        if guess_option(args)? != Some(0) {
+            // It only saves time, so the model runs without a damaged one.
+            if let Err(error) = session.use_predictor() {
+                eprintln!("smallm: warning: guessing without its prediction block: {error}");
+            }
+        }
         return Ok(());
     };
     let path = models::resolve(name)?;

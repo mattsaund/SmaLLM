@@ -39,6 +39,7 @@ mod blocks;
 mod config;
 mod context;
 mod conv;
+mod cost;
 mod decide;
 mod device;
 mod distance;
@@ -88,6 +89,7 @@ pub use config::{
     Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
     Routing, RowSlot, Rwkv, Scored, Ssm, Switch, T5, Temperature, Yarn,
 };
+pub(crate) use cost::Cost;
 pub use decide::{Asked, DecisionHead, QuestionKind};
 pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};
@@ -101,6 +103,7 @@ pub use media::{
 };
 pub use profile::{Phase, Profile};
 pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
+pub(crate) use shared::Batch;
 pub use t5::{CrossWeights, T5Weights};
 pub use vocoder::Vocoder;
 pub use weights::{
@@ -184,6 +187,11 @@ impl Model {
                 adapters: Adapters::default(),
             });
         }
+        if Config::is_predictor(&file) {
+            let refused = format!("the prediction block of '{arch}' models");
+            let block = Model::of_predictor(&file, tokenizer.n_tokens(), tokenizer)?;
+            return block.ok_or_else(|| Error::unsupported(refused));
+        }
         let mut config = Config::from_gguf(&file, tokenizer.n_tokens())?;
         let weights = Weights::bind(&file, &mut config)?;
         Ok(Model {
@@ -214,6 +222,50 @@ impl Model {
             token_bytes: OnceLock::new(),
             adapters: Adapters::default(),
         })
+    }
+
+    /// The block that this model's file may have for multi-token prediction,
+    /// as a draft model for it.
+    pub(crate) fn predictor(&self) -> Result<Option<Model>> {
+        Model::of_predictor(&self.file, self.config.n_vocab, Tokenizer::none()?)
+    }
+
+    /// The block of `file` for multi-token prediction, as a draft model. It
+    /// shares the file. The matrices of tokens are its target's unless it has
+    /// its own, also where a file with the block alone has copies of them.
+    /// `None` without a block that this engine runs.
+    fn of_predictor(file: &Gguf, n_vocab: usize, tokenizer: Tokenizer) -> Result<Option<Model>> {
+        let Some((block, mut config)) = Config::of_predictor(file, n_vocab)? else {
+            return Ok(None);
+        };
+        let block = format!("blk.{block}.");
+        let own_norm = format!("{block}nextn.shared_head_norm.weight");
+        let own_norm = file.tensor(&own_norm).is_some();
+        let file = file.renamed(|name| {
+            let own = match name.strip_prefix(&block) {
+                Some("nextn.shared_head_norm.weight") => "output_norm.weight",
+                Some("nextn.shared_head_head.weight") => "output.weight",
+                Some("nextn.embed_tokens.weight") => "token_embd.weight",
+                Some(part) => return Some(format!("blk.0.{part}")),
+                None if name.starts_with("blk.") => return None,
+                None => match name {
+                    "token_embd.weight" | "output.weight" => return None,
+                    "output_norm.weight" if own_norm => return None,
+                    shared => shared,
+                },
+            };
+            Some(own.to_string())
+        });
+        let weights = Weights::bind(&file, &mut config)?;
+        Ok(Some(Model {
+            file,
+            config,
+            weights,
+            encoder: None,
+            tokenizer,
+            token_bytes: OnceLock::new(),
+            adapters: Adapters::default(),
+        }))
     }
 
     /// Adds a LoRA adapter, a GGUF file made for this model, to what the

@@ -1,9 +1,12 @@
 //! Tests of draft models: their math against plain math, and that answers are
 //! the same with them.
 
+use std::time::Duration;
+
 use super::*;
 use crate::generate::{Options, Overflow, Stats, run_tokens_with};
 use crate::kernels::{self, Rows};
+use crate::model::media::{Layout, Media, Prompt};
 use crate::model::plain::{
     Plain, Small, VOCAB, add, attend, damaged_for, dot, gelu, product, relative_error, softmax,
 };
@@ -45,6 +48,15 @@ const KINDS: [&str; 8] = [
     "lilicorr",
     "assistant",
 ];
+
+/// The block for multi-token prediction in the target's own file, with a norm
+/// and scores of its own or the target's.
+const PREDICTORS: [&str; 2] = ["predictor", "predictor-own"];
+
+/// All of them.
+fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS.into_iter().chain(PREDICTORS)
+}
 
 fn start(arch: &'static str, d: usize, layers: usize, seed: u64) -> Small {
     start_of(arch, d, layers, seed, TensorType::F32)
@@ -106,9 +118,23 @@ fn target(kind: &str, sure: Option<usize>) -> Arc<Model> {
 }
 
 fn target_of(kind: &str, sure: Option<usize>, ty: TensorType) -> Arc<Model> {
+    Arc::new(Model::from_bytes(target_file(kind, sure, ty)).unwrap())
+}
+
+fn target_file(kind: &str, sure: Option<usize>, ty: TensorType) -> Vec<u8> {
+    model_file(kind, sure, ty, 0)
+}
+
+/// The file of a kind's target, with its blocks from `first` on.
+fn model_file(kind: &str, sure: Option<usize>, ty: TensorType, first: usize) -> Vec<u8> {
     let gemma = kind == "assistant";
-    let arch = if gemma { "gemma4" } else { "llama" };
-    let mut file = start_of(arch, D, LAYERS, 11, ty);
+    let predicts = PREDICTORS.contains(&kind);
+    let (arch, layers) = match gemma {
+        true => ("gemma4", LAYERS),
+        false if predicts => ("qwen35", LAYERS + 1),
+        false => ("llama", LAYERS),
+    };
+    let mut file = start_of(arch, D, layers, 11, ty);
     if gemma {
         file.set("attention.key_length_swa", HEAD);
         file.set("attention.sliding_window", 6);
@@ -117,14 +143,28 @@ fn target_of(kind: &str, sure: Option<usize>, ty: TensorType) -> Arc<Model> {
         let pattern = "gemma4.attention.sliding_window_pattern";
         file.builder.bools(pattern, &windows);
     }
-    file.scaled("token_embd.weight", VOCAB, D, 1.0);
-    file.norm("output_norm", D, false);
-    file.scaled("output.weight", VOCAB, D, 2.0);
+    let ends = |file: &mut Small| {
+        file.scaled("token_embd.weight", VOCAB, D, 1.0);
+        file.norm("output_norm", D, false);
+        file.scaled("output.weight", VOCAB, D, 2.0);
+    };
+    // Some files have the model's own ends after its blocks.
+    let last = kind == "predictor-own";
+    if !last {
+        ends(&mut file);
+    }
     if let Some(token) = sure {
         let mut bias = [0.0; VOCAB];
         bias[token] = 1000.0;
         let dims = [VOCAB as u64];
         file.builder.tensor_f32("output.bias", &dims, &bias);
+    }
+    if predicts {
+        qwen(&mut file, kind == "predictor-own", first);
+        if last {
+            ends(&mut file);
+        }
+        return file.build();
     }
     for index in 0..LAYERS {
         let mut parts = QKV.to_vec();
@@ -134,12 +174,84 @@ fn target_of(kind: &str, sure: Option<usize>, ty: TensorType) -> Arc<Model> {
         }
         block(&mut file, index, D, D, &parts);
     }
-    Arc::new(Model::from_bytes(file.build()).unwrap())
+    file.build()
 }
 
-/// The bytes of a draft model's file.
+/// The blocks of Qwen3.5: delta nets and attention by turns, and the one for
+/// multi-token prediction, which may have ends of its `own`. The file has
+/// those from `first` on.
+fn qwen(file: &mut Small, own: bool, first: usize) {
+    let (heads, width, inner) = (4, D / 2, HEADS * HEAD);
+    for (key, value) in [
+        ("nextn_predict_layers", 1),
+        ("full_attention_interval", 2),
+        ("ssm.conv_kernel", 3),
+        ("ssm.inner_size", heads * width),
+        ("ssm.state_size", width),
+        ("ssm.time_step_rank", heads),
+        ("ssm.group_count", heads / 2),
+    ] {
+        file.set(key, value);
+    }
+    let sections = "qwen35.rope.dimension_sections";
+    file.builder.i32s(sections, &[2, 1, 1, 0]);
+    for index in first..=LAYERS {
+        let name = |part: &str| format!("blk.{index}.{part}");
+        let delta = index < LAYERS && index % 2 == 0;
+        let (value, channels) = (heads * width, 2 * heads * width);
+        let parts: &[(&str, usize, usize)] = match delta {
+            true => &[
+                ("attn_qkv", channels, D),
+                ("attn_gate", value, D),
+                ("ssm_out", D, value),
+                ("ssm_beta", heads, D),
+                ("ssm_alpha", heads, D),
+            ],
+            // Each query comes with a gate.
+            false => &[
+                ("attn_q", 2 * inner, D),
+                ("attn_k", inner, D),
+                ("attn_v", inner, D),
+                ("attn_output", D, inner),
+            ],
+        };
+        let feed = [("ffn_gate", FF, D), ("ffn_up", FF, D), ("ffn_down", D, FF)];
+        for &(part, rows, cols) in parts.iter().chain(&feed) {
+            file.linear(&name(part), rows, cols, false);
+        }
+        let norms: &[(&str, usize)] = match delta {
+            true => &[("ssm_norm", width)],
+            false => &[("attn_q_norm", HEAD), ("attn_k_norm", HEAD)],
+        };
+        for &(norm, len) in norms
+            .iter()
+            .chain(&[("attn_norm", D), ("post_attention_norm", D)])
+        {
+            file.norm(&name(norm), len, false);
+        }
+        if delta {
+            let kernel = vec![0.4; 3 * channels];
+            let dims = [3, channels as u64];
+            (file.builder).tensor_f32(&name("ssm_conv1d.weight"), &dims, &kernel);
+            file.vector(&name("ssm_dt.bias"), heads, -1.0);
+            file.vector(&name("ssm_a"), heads, -1.2);
+        }
+    }
+    let name = |part: &str| format!("blk.{LAYERS}.nextn.{part}");
+    file.linear(&name("eh_proj"), D, 2 * D, false);
+    file.norm(&name("enorm"), D, false);
+    file.norm(&name("hnorm"), D, false);
+    if own {
+        file.norm(&name("shared_head_norm"), D, false);
+        file.linear(&name("shared_head_head"), VOCAB, D, false);
+        file.linear(&name("embed_tokens"), VOCAB, D, false);
+    }
+}
+
+/// The bytes of a draft model's file. None for one that is in the target's.
 fn draft_file(kind: &str) -> Vec<u8> {
     match kind {
+        "predictor" | "predictor-own" => Vec::new(),
         "eagle" | "eagle-shared" => eagle(kind == "eagle"),
         "assistant" => assistant(),
         _ => dflash(kind),
@@ -325,10 +437,18 @@ fn exact() -> SessionConfig {
 /// A session with a draft model.
 fn drafted(target: &Arc<Model>, draft: Vec<u8>, config: &SessionConfig) -> Session {
     let mut session = Session::new(Arc::clone(target), config.clone()).unwrap();
+    add_drafter(&mut session, draft, config);
+    session
+}
+
+fn add_drafter(session: &mut Session, draft: Vec<u8>, config: &SessionConfig) {
+    if draft.is_empty() {
+        assert!(session.use_predictor().unwrap());
+        return;
+    }
     let draft = Arc::new(Model::from_bytes(draft).unwrap());
     let drafter = Session::for_drafting(draft, config.clone()).unwrap();
     session.set_drafter(drafter).unwrap();
-    session
 }
 
 /// The scores of up to `limit` guesses, each the best by the scores before.
@@ -883,6 +1003,199 @@ fn the_assistant_matches_plain_math() {
     }
 }
 
+/// What a prediction block makes of the last of some tokens, normalized: they
+/// are `embedded`, `rows` are the target's hidden states before each, and
+/// `axes` say where they are.
+fn predicted(
+    file: &Plain<'_>,
+    embedded: &[Vec<f64>],
+    rows: &[Vec<f64>],
+    axes: &[[u32; 4]],
+) -> Vec<f64> {
+    let block = format!("blk.{LAYERS}");
+    let name = |part: &str| format!("{block}.{part}");
+    let normed = |norm: &str, x: &[f64]| file.rms_norm(&name(norm), x, EPS);
+    let fuse = |(token, row): (&Vec<f64>, &Vec<f64>)| {
+        let pair = [normed("nextn.enorm", token), normed("nextn.hnorm", row)];
+        file.apply(&name("nextn.eh_proj"), &pair.concat())
+    };
+    let x: Vec<Vec<f64>> = embedded.iter().zip(rows).map(fuse).collect();
+    let read: Vec<Vec<f64>> = x.iter().map(|x| normed("attn_norm", x)).collect();
+    // The pairs of a head turn by the time, the line, the column and the time.
+    let turned = |norm: &str, row: Vec<f64>, axes: &[u32; 4]| -> Vec<f64> {
+        let heads = row.chunks(HEAD);
+        let mut row: Vec<f64> = heads.flat_map(|head| normed(norm, head)).collect();
+        for head in row.chunks_exact_mut(HEAD) {
+            for (pair, axis) in [0, 1, 2, 0].into_iter().enumerate() {
+                let speed = 10000f64.powf(-2.0 * pair as f64 / HEAD as f64);
+                let (sin, cos) = (axes[axis] as f64 * speed).sin_cos();
+                let (a, b) = (head[pair], head[pair + HEAD / 2]);
+                head[pair] = a * cos - b * sin;
+                head[pair + HEAD / 2] = a * sin + b * cos;
+            }
+        }
+        row
+    };
+    let last = read.len() - 1;
+    // Each head's gate comes after its query.
+    let both = file.apply(&name("attn_q"), &read[last]);
+    let half = |second: usize| -> Vec<f64> {
+        let heads = both.chunks(2 * HEAD);
+        heads
+            .flat_map(|head| &head[second * HEAD..][..HEAD])
+            .copied()
+            .collect()
+    };
+    let query = turned("attn_q_norm", half(0), &axes[last]);
+    let keys: Vec<Vec<f64>> = (read.iter().zip(axes))
+        .map(|(h, axes)| turned("attn_k_norm", file.apply(&name("attn_k"), h), axes))
+        .collect();
+    let values: Vec<Vec<f64>> = (read.iter())
+        .map(|h| file.apply(&name("attn_v"), h))
+        .collect();
+    let scale = 1.0 / (HEAD as f64).sqrt();
+    let attended = attend(&[query], &keys, &values, HEAD, scale, |_, _, _| 0.0);
+    let gated: Vec<f64> = (attended[0].iter().zip(half(1)))
+        .map(|(value, gate)| value / (1.0 + (-gate).exp()))
+        .collect();
+    let mut out = x[last].clone();
+    add(&mut out, &file.apply(&name("attn_output"), &gated));
+    let h = normed("post_attention_norm", &out);
+    add(&mut out, &feed(file, &block, &h, silu));
+    match file.has(&name("nextn.shared_head_norm.weight")) {
+        true => normed("nextn.shared_head_norm", &out),
+        false => file.rms_norm("output_norm", &out, EPS),
+    }
+}
+
+#[test]
+fn a_prediction_block_matches_plain_math() {
+    // Read from the start, and from a place in the middle on, as after a
+    // context from a file. With an image in the text, whose rows are the
+    // embeddings of some tokens, and without.
+    for (kind, from, image) in [
+        ("predictor", 0, false),
+        ("predictor-own", 0, false),
+        ("predictor", 7, false),
+        ("predictor-own", 0, true),
+        ("predictor", 3, true),
+        ("predictor", 13, true),
+    ] {
+        let told = format!("{kind} {from} {image}");
+        let target = target(kind, None);
+        let file = Plain(target.gguf());
+        let own = |part: &str, shared: &str| {
+            let own = format!("blk.{LAYERS}.nextn.{part}");
+            match file.has(&format!("{own}.weight")) {
+                true => own,
+                false => shared.to_string(),
+            }
+        };
+        let ends = [
+            own("embed_tokens", "token_embd"),
+            own("shared_head_head", "output"),
+        ];
+        let text = text(19);
+        // Six rows, three to a line, after six tokens.
+        let grid = Layout::Grid {
+            width: 3,
+            height: 2,
+        };
+        let mut prompt = Prompt::from_tokens(text[..6].to_vec());
+        let mut axes: Vec<[u32; 4]> = (0..6).map(|at| [at; 4]).collect();
+        match image {
+            true => {
+                let rows = text[6..12].iter();
+                let rows = rows.flat_map(|&token| file.row("token_embd.weight", token as usize));
+                let rows = rows.map(|value| value as f32).collect();
+                let media = Media::new(rows, D, grid, 5).unwrap();
+                prompt.push_media(Arc::new(media));
+                axes.extend((0..6).map(|row| [6, 6 + row / 3, 6 + row % 3, 0]));
+                // It takes as many positions as its longer side.
+                axes.extend((9..30).map(|at| [at; 4]));
+            }
+            false => {
+                prompt.push_tokens(&text[6..12]);
+                axes.extend((6..30).map(|at| [at; 4]));
+            }
+        }
+        prompt.push_tokens(&text[12..]);
+
+        let mut session = Session::new(Arc::clone(&target), exact()).unwrap();
+        session.context_mut().given = Some(Box::new(Given::new(vec![LAYERS], D, true)));
+        session.eval_prompt(&prompt, 0).unwrap();
+        let given = session.context_mut().given.take().unwrap();
+        let mut rows: Vec<Vec<f64>> = (given.rows(from..text.len()).chunks(D))
+            .map(|row| {
+                let row: Vec<f64> = row.iter().map(|&value| value as f64).collect();
+                file.rms_norm("output_norm", &row, EPS)
+            })
+            .collect();
+        let next = 9;
+        let mut embedded: Vec<Vec<f64>> = (from + 1..text.len())
+            .map(|at| match image && (6..12).contains(&at) {
+                true => file.row("token_embd.weight", text[at] as usize),
+                false => file.row(&format!("{}.weight", ends[0]), text[at] as usize),
+            })
+            .collect();
+
+        let mut session = Session::new(Arc::clone(&target), exact()).unwrap();
+        if from > 0 {
+            session.eval_prompt(&prompt.slice(0..from.max(6)), 0).ok();
+            session.truncate(from);
+        }
+        assert!(session.use_predictor().unwrap());
+        session.eval_prompt(&prompt, from).unwrap();
+        let (guess, got) = scores(&mut session, next, 4);
+        assert_eq!(got.len(), 4, "{told}");
+        let mut token = next;
+        for (index, got) in got.iter().enumerate() {
+            embedded.push(file.row(&format!("{}.weight", ends[0]), token as usize));
+            let last = predicted(&file, &embedded, &rows, &axes[from..from + rows.len()]);
+            let expected = file.apply(&ends[1], &last);
+            let error = relative_error(got, &expected);
+            assert!(error < 1e-4, "{told}: guess {index}: {error}");
+            // It goes on from what it put out.
+            rows.push(last);
+            token = guess[index];
+        }
+    }
+}
+
+#[test]
+fn some_of_the_tokens_are_scored_as_among_all_of_them() {
+    let target = target("predictor", None);
+    let mut session = drafted(&target, Vec::new(), &exact());
+    session.drafter_mut().list(0.5, 4);
+    // A text of a few tokens, so that most of the others are not scored.
+    let text: Vec<u32> = (0..60).map(|at| [5, 6, 21, 34][at * at % 4]).collect();
+    session.eval(&text).unwrap();
+    let mut listed: Vec<(Vec<u32>, Vec<f32>)> = Vec::new();
+    let mut guess = Vec::new();
+    session.draft(7, 5, &mut guess, &mut |place| {
+        listed.push((place.tokens.to_vec(), place.scores.to_vec()));
+        Next::Token(argmax(place.scores) as usize)
+    });
+    assert_eq!((guess.len(), listed.len()), (5, 5));
+    // The same guesses from the scores of all.
+    let mut whole = drafted(&target, Vec::new(), &exact());
+    whole.eval(&text).unwrap();
+    let mut at = 0;
+    let mut same = Vec::new();
+    whole.draft(7, 5, &mut same, &mut |place| {
+        assert!(place.tokens.is_empty() && place.scores.len() == VOCAB);
+        let (tokens, scores) = &listed[at];
+        assert!(!tokens.is_empty() && tokens.len() < VOCAB / 2, "{tokens:?}");
+        assert!([5, 6, 21, 34].iter().any(|token| tokens.contains(token)));
+        for (&token, score) in tokens.iter().zip(scores) {
+            assert_eq!(*score, place.scores[token as usize], "{at} {token}");
+        }
+        at += 1;
+        Next::Token(guess[at - 1] as usize)
+    });
+    assert_eq!(same, guess);
+}
+
 /// Goes on from `prompt` with up to so many guesses. Returns the tokens of
 /// the answer, the context it leaves and the stats.
 fn answer(
@@ -922,7 +1235,7 @@ fn answers_are_the_same_with_a_draft_model() {
         },
         ..Default::default()
     };
-    for kind in KINDS {
+    for kind in kinds() {
         let mut guessed = 0;
         for sure in [None, Some(7)] {
             let target = target(kind, sure);
@@ -930,6 +1243,9 @@ fn answers_are_the_same_with_a_draft_model() {
             let mut with = drafted(&target, draft_file(kind), &config);
             let mut sibling = with.sibling();
             for limit in [1, 3, 6] {
+                if limit > 1 {
+                    with.guess_freely();
+                }
                 plain.clear();
                 with.clear();
                 let mut prompt = text(20);
@@ -972,14 +1288,14 @@ fn answers_are_the_same_with_a_draft_model() {
                 }
             }
         }
-        assert!(guessed > 0, "{kind}");
+        assert!(guessed > 100, "{kind}: {guessed}");
     }
 }
 
 #[test]
 fn guesses_follow_the_context() {
     let config = exact();
-    for kind in KINDS {
+    for kind in kinds() {
         let target = target(kind, None);
         let mut session = drafted(&target, draft_file(kind), &config);
         // The token that is guessed from comes next, as when text is generated.
@@ -1028,22 +1344,262 @@ fn guesses_follow_the_context() {
         session.eval(&[5]).unwrap();
         let (guess, _) = scores(&mut session, 9, 4);
         assert_eq!(guess.len(), 4, "{kind}: a context that slid");
-        // What was not given is not guessed from.
-        if kind == "assistant" {
-            continue;
-        }
+        // After something that it did not read, as in a context from a file, a
+        // draft model guesses from what follows.
+        let late = |known: &[u32], tokens: &[u32]| {
+            let mut late = Session::new(Arc::clone(&target), config.clone()).unwrap();
+            late.eval(known).unwrap();
+            add_drafter(&mut late, draft_file(kind), &config);
+            late.eval(tokens).unwrap();
+            scores(&mut late, 9, 4)
+        };
+        session.clear();
+        session.eval(&text[..40]).unwrap();
         let mut saved = Vec::new();
         session.save(&mut saved, &[]).unwrap();
-        let mut session = session.sibling();
-        session.restore(&mut &saved[..]).unwrap();
-        session.eval(&[5, 6]).unwrap();
-        assert!(scores(&mut session, 9, 4).0.is_empty(), "{kind}");
-        let start = session.start();
-        assert!(start.is_none_or(|start| !session.go_on_from(&start, 8)));
-        session.clear();
-        session.eval(&text[..9]).unwrap();
-        same(&mut session, &text[..9], 9, "read again");
+        let mut other = session.sibling();
+        other.restore(&mut &saved[..]).unwrap();
+        assert!(kind == "assistant" || scores(&mut other, 9, 4).0.is_empty());
+        other.eval(&text[40..47]).unwrap();
+        let after = late(&text[..40], &text[40..47]);
+        assert_eq!(after.0.len(), 4, "{kind}");
+        assert_eq!(scores(&mut other, 9, 4), after, "{kind}: from a file");
+        // Another text from the start is read whole again.
+        other.clear();
+        other.eval(&text[..9]).unwrap();
+        same(&mut other, &text[..9], 9, "read again");
     }
+}
+
+#[test]
+fn a_draft_model_goes_on_after_the_start_of_another_context() {
+    let config = SessionConfig {
+        n_ctx: 600,
+        ..exact()
+    };
+    let text = text(300);
+    for kind in ["eagle", "dflash"] {
+        let target = target(kind, None);
+        let mut session = drafted(&target, draft_file(kind), &config);
+        session.eval(&text).unwrap();
+        let start = session.start().unwrap();
+        let mut other = session.sibling();
+        other.eval(&text[..20]).unwrap();
+        assert!(other.go_on_from(&start, 256));
+        other.eval(&text[..7]).unwrap();
+        // It is one that knows nothing of the start.
+        let mut late = Session::new(Arc::clone(&target), config.clone()).unwrap();
+        late.eval(&text[..256]).unwrap();
+        add_drafter(&mut late, draft_file(kind), &config);
+        late.eval(&text[..7]).unwrap();
+        let guess = scores(&mut late, 9, 4);
+        assert_eq!(guess.0.len(), 4, "{kind}");
+        assert_eq!(scores(&mut other, 9, 4), guess, "{kind}");
+        // The context slides, first over tokens that it never read and then
+        // over some that it did.
+        let known = |session: &mut Session| {
+            let drafter = session.drafter_mut();
+            (drafter.from, drafter.session.tokens().len())
+        };
+        let (from, held) = known(&mut other);
+        assert!(from == 256 && held > 4, "{kind}: {held}");
+        for (keep, discard, from, gone) in [(10, 100, 156, 0), (100, 58, 100, 2)] {
+            for session in [&mut other, &mut late] {
+                let (_, held) = known(session);
+                session.shift(keep, discard);
+                // It keeps what it knows of the tokens that stay.
+                assert_eq!(known(session), (from, held - gone), "{kind}");
+                session.eval(&[5]).unwrap();
+            }
+            assert_eq!(other.tokens(), late.tokens());
+            let guess = scores(&mut late, 9, 4);
+            assert_eq!(guess.0.len(), 4, "{kind}");
+            assert_eq!(scores(&mut other, 9, 4), guess, "{kind}");
+        }
+    }
+}
+
+/// A step waits for a draft model that runs, since both sessions can share a
+/// batch then.
+#[test]
+fn a_step_waits_for_the_guesses_of_others() {
+    let target = target("predictor", None);
+    let mut one = drafted(&target, Vec::new(), &exact());
+    let mut two = one.sibling();
+    one.eval(&text(20)).unwrap();
+    two.eval(&text(20)).unwrap();
+    let mut together = || {
+        std::thread::scope(|scope| {
+            let (tell, begun) = std::sync::mpsc::channel();
+            let (one, two) = (&mut one, &mut two);
+            scope.spawn(move || {
+                let mut tokens = vec![7];
+                let took = one.draft(9, 1, &mut tokens, &mut |place| {
+                    tell.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    Next::Last(argmax(place.scores) as usize)
+                });
+                assert!(took >= Duration::from_millis(20) && tokens.len() == 2);
+                one.eval_rows(&tokens).unwrap();
+                one.truncate(20);
+            });
+            begun.recv().unwrap();
+            two.eval_rows(&[5]).unwrap();
+            two.truncate(20);
+            let batch = two.last_batch().unwrap();
+            (batch.sessions, batch.rows) == (2, 3)
+        })
+    };
+    // The first one may come too late for the other on a machine that does
+    // much else.
+    assert!((0..20).any(|_| together()));
+}
+
+/// Sessions that guess at once share batches and take turns with what each
+/// other reads. Every one still writes what it writes alone.
+#[test]
+fn sessions_that_guess_at_once_write_what_they_write_alone() {
+    const SESSIONS: usize = 4;
+    let config = SessionConfig {
+        n_ctx: 64,
+        threads: 1,
+        batch: 8,
+        ..Default::default()
+    };
+    let prompt = |at: usize| text(40)[at..at + 7 + 3 * at].to_vec();
+    for kind in ["predictor", "eagle", "dspark"] {
+        let target = target(kind, None);
+        let ends = target.tokenizer().end_tokens().iter();
+        let options = Options {
+            max_tokens: 20,
+            sampler: SamplerConfig {
+                temperature: 0.8,
+                seed: 11,
+                // No answer ends early.
+                logit_bias: ends.map(|&token| (token, f32::NEG_INFINITY)).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut first = drafted(&target, draft_file(kind), &config);
+        first.guess_freely();
+        let mut alone = |at| answer(&mut first, &prompt(at), 0, &options).0;
+        let alone: Vec<Vec<u32>> = (0..2 * SESSIONS).map(&mut alone).collect();
+        let sessions: Vec<Session> = (0..SESSIONS).map(|_| first.sibling()).collect();
+        let shared = std::thread::scope(|scope| {
+            let write = |(at, mut session): (usize, Session)| {
+                let (alone, prompt, options) = (&alone, &prompt, &options);
+                scope.spawn(move || {
+                    let mut shared = 0;
+                    // Two conversations, one after the other.
+                    for at in [at, at + SESSIONS] {
+                        session.clear();
+                        let (tokens, _, stats) = answer(&mut session, &prompt(at), 5, options);
+                        assert_eq!(tokens, alone[at], "{kind} {at}");
+                        assert!(stats.guessed_tokens > 0, "{kind} {at}");
+                        shared += session.last_batch().map_or(0, |batch| batch.sessions - 1);
+                    }
+                    shared
+                })
+            };
+            let threads: Vec<_> = sessions.into_iter().enumerate().map(write).collect();
+            let shared = threads.into_iter().map(|thread| thread.join().unwrap());
+            shared.sum::<usize>()
+        });
+        assert!(shared > 0, "{kind}");
+    }
+}
+
+/// A draft model that fails takes no other session with it.
+#[test]
+fn a_draft_model_that_fails_holds_nobody_up() {
+    let target = target("predictor", None);
+    let mut one = drafted(&target, Vec::new(), &exact());
+    let mut two = one.sibling();
+    one.eval(&text(20)).unwrap();
+    two.eval(&text(20)).unwrap();
+    let failed = std::thread::scope(|scope| {
+        let guess = || {
+            one.draft(9, 1, &mut Vec::new(), &mut |_| panic!("on purpose"));
+        };
+        scope.spawn(guess).join().is_err()
+    });
+    assert!(failed);
+    drop(one);
+    // Neither a step nor what runs alone waits for it.
+    two.eval_rows(&[5]).unwrap();
+    two.eval(&text(9)).unwrap();
+    assert_eq!(two.last_batch().unwrap().sessions, 1);
+}
+
+#[test]
+fn a_prediction_block_may_have_a_file_of_its_own() {
+    let blocks = |kind: &str, first: usize| {
+        let file = model_file(kind, None, TensorType::F32, first);
+        Arc::new(Model::from_bytes(file).unwrap())
+    };
+    let model = target("predictor", None);
+    let (whole, alone) = (blocks("predictor", 0), blocks("predictor", LAYERS));
+    assert!(!whole.is_draft() && alone.is_draft());
+    assert!(Session::new(Arc::clone(&alone), exact()).is_err());
+    let drafter = |model: &Arc<Model>| Session::for_drafting(Arc::clone(model), exact()).unwrap();
+    let mut session = Session::new(Arc::clone(&model), exact()).unwrap();
+    session.set_drafter(drafter(&alone)).unwrap();
+    let guesses = |session: &mut Session| {
+        session.eval(&text(20)).unwrap();
+        scores(session, 9, 4)
+    };
+    // Copies of the target's matrices are not read, but its own are.
+    let weights = alone.weights();
+    assert_eq!((weights.token_embd.rows, weights.output.rows), (0, 0));
+    let own = blocks("predictor-own", LAYERS);
+    let weights = own.weights();
+    assert_eq!(
+        (weights.token_embd.rows, weights.output.rows),
+        (VOCAB, VOCAB)
+    );
+    // Its weights are others than those in the model's file, which are as good.
+    assert_eq!(guesses(&mut session).0.len(), 4);
+    let mut session = Session::new(Arc::clone(&model), exact()).unwrap();
+    session.set_drafter(drafter(&own)).unwrap();
+    assert_eq!(guesses(&mut session).0.len(), 4);
+    // Not for a model with fewer or more layers, which is as wide.
+    for layers in [LAYERS - 1, LAYERS + 1] {
+        let mut other = start("llama", D, layers, 3);
+        other.scaled("token_embd.weight", VOCAB, D, 1.0);
+        other.norm("output_norm", D, false);
+        (0..layers).for_each(|index| block(&mut other, index, D, D, &QKV));
+        let other = Arc::new(Model::from_bytes(other.build()).unwrap());
+        let mut session = Session::new(other, exact()).unwrap();
+        assert!(session.set_drafter(drafter(&alone)).is_err(), "{layers}");
+    }
+}
+
+#[test]
+fn only_some_models_have_a_block_that_guesses() {
+    // None, and one of a kind that is not run.
+    let mut plain = Session::new(target("eagle", None), exact()).unwrap();
+    assert!(!plain.use_predictor().unwrap() && !plain.has_drafter());
+    let mut other = start("llama", D, LAYERS + 1, 3);
+    other.set("nextn_predict_layers", 1);
+    other.scaled("token_embd.weight", VOCAB, D, 1.0);
+    other.norm("output_norm", D, false);
+    (0..=LAYERS).for_each(|index| block(&mut other, index, D, D, &QKV));
+    other.linear(&format!("blk.{LAYERS}.nextn.eh_proj"), D, 2 * D, false);
+    let other = Arc::new(Model::from_bytes(other.build()).unwrap());
+    assert!(
+        !Session::new(other, exact())
+            .unwrap()
+            .use_predictor()
+            .unwrap()
+    );
+    // The model is the same with it as without.
+    let model = target("predictor", None);
+    assert_eq!(model.config().n_layer, LAYERS);
+    let mut session = Session::new(model, exact()).unwrap();
+    assert!(!session.has_drafter());
+    assert!(session.use_predictor().unwrap() && session.has_drafter());
+    assert!(!session.drafts_at_once());
 }
 
 #[test]
@@ -1151,6 +1707,19 @@ fn damaged_draft_models_do_no_harm() {
             scores(&mut session, 5, 6);
         });
     }
+    let file = target_file("predictor-own", None, TensorType::F32);
+    damaged_for(&file, &|model| {
+        let Ok(mut session) = Session::new(model, config.clone()) else {
+            return;
+        };
+        if !session.use_predictor().unwrap_or(false) {
+            return;
+        }
+        if session.eval(&[1, 2, 0, 0, 1, 0, 2, 2, 0]).is_ok() {
+            scores(&mut session, 1, 6);
+            session.shift(1, 2);
+        }
+    });
     // Kinds of DFlash that are not run.
     for (name, dims) in [
         ("joint_proj.weight", [D as u64, 8]),

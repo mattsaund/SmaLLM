@@ -711,6 +711,31 @@ impl Gguf {
         }
     }
 
+    /// The same file with other names for its tensors, those that `name` gives
+    /// them. A tensor that gets none is not in there, so a part of a model can
+    /// be bound as one of its own.
+    pub fn renamed(&self, name: impl Fn(&str) -> Option<String>) -> Gguf {
+        let named = |tensor: &TensorInfo| {
+            let name = name(&tensor.name)?;
+            Some(TensorInfo {
+                name,
+                ..tensor.clone()
+            })
+        };
+        let tensors: Vec<TensorInfo> = self.tensors.iter().filter_map(named).collect();
+        let index = tensors.iter().enumerate();
+        Gguf {
+            map: Arc::clone(&self.map),
+            version: self.version,
+            entries: self.entries.clone(),
+            tensor_index: index.map(|(at, own)| (own.name.clone(), at)).collect(),
+            tensors,
+            data_start: self.data_start,
+            alignment: self.alignment,
+            ahead: Once::new(),
+        }
+    }
+
     /// Looks up a tensor by name.
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensor_index

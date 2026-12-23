@@ -21,7 +21,7 @@ ARM64. Or build it:
 cargo build --release -p smallm-capi
 ```
 
-The libraries land in `target/release`. The shared library is about 0.6 MB
+The libraries land in `target/release`. The shared library is 2 to 3 MB
 and depends on nothing but the system's C library.
 
 ## From C
@@ -136,6 +136,10 @@ made of. Use them to drive generation yourself.
   several conversations at once, make the others with
   `smallm_session_sibling`: they share those threads, and what they generate
   at the same time is computed together.
+- **Speed.** Generation guesses what is likely to follow from what the context
+  holds already, and checks it. Some models can guess more, such as Qwen3.5 in
+  files with its block for multi-token prediction. `smallm_session_use_predictor`
+  turns that on. The answers are the same either way.
 - **Memory.** Whatever a `_load` or `_new` function returns is released by
   its `_free` function. A model may be freed while its sessions live.
   Strings and buffers you pass in are only read during the call.

@@ -219,10 +219,10 @@ Keep the answer to JSON that follows this schema ({} for any object)
 Keep the answer to JSON that follows the schema in a file
 .TP
 \fB\-\-draft\-max\fR \fIvalue\fR
-The most tokens to guess ahead at a time, 0 for none. Guesses are checked, so they change the speed and not the answer (default: 15)
+The most tokens to guess ahead at a time, 0 for none. Guesses are checked, so they change the speed and not the answer. They come from the context, and from the model's own block for multi\-token prediction if its file has one (default: 15)
 .TP
 \fB\-\-model\-draft\fR \fIvalue\fR
-A small model with the same vocabulary that guesses tokens ahead
+A small model with the same vocabulary that guesses tokens ahead, or one that was made for this model
 .TP
 \fB\-\-template\fR \fIvalue\fR
 A built\-in chat format instead of the model's own template: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4\-mini, zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv\-world
@@ -460,10 +460,10 @@ Lower the score of every recently used token (default: 0)
 Seed of the random draw (default: random)
 .TP
 \fB\-\-draft\-max\fR \fIvalue\fR
-The most tokens to guess ahead at a time, 0 for none. Guesses are checked, so they change the speed and not the answer (default: 15)
+The most tokens to guess ahead at a time, 0 for none. Guesses are checked, so they change the speed and not the answer. They come from the context, and from the model's own block for multi\-token prediction if its file has one (default: 15)
 .TP
 \fB\-\-model\-draft\fR \fIvalue\fR
-A small model with the same vocabulary that guesses tokens ahead
+A small model with the same vocabulary that guesses tokens ahead, or one that was made for this model
 .SS smallm pull
 .B smallm pull <user/repo>[:quantization]
 .PP

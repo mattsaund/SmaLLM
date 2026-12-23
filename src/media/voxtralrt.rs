@@ -27,8 +27,6 @@
 //! keep them and llama.cpp keeps these, so the memory stays the same however
 //! long the sound.
 
-use std::time::Instant;
-
 use super::scribe::{self, Desk, Until, likeliest};
 use super::vit;
 use super::window::Window;
@@ -36,7 +34,7 @@ use super::{Kind, Projector};
 use crate::audio::mel::LogMel;
 use crate::error::{Error, Result};
 use crate::generate::{Guesser, Source};
-use crate::model::{Linear, Model};
+use crate::model::{Cost, Linear, Model};
 
 /// The rate it hears at.
 pub(crate) const SAMPLE_RATE: u32 = 16_000;
@@ -375,7 +373,7 @@ impl Hand {
             token: None,
             pad,
             word: tokenizer.find(b"[STREAMING_WORD]"),
-            guesser: Guesser::new(MOST_GUESSES),
+            guesser: Guesser::new(MOST_GUESSES, Cost::new()),
             delay,
             read: 0,
             end: None,
@@ -461,7 +459,6 @@ impl Hand {
                     self.guesser.worth(Source::Rest, room)
                 }
             };
-            let begun = Instant::now();
             let mut batch = rows[done * width..(done + 1 + guesses) * width].to_vec();
             for (index, row) in batch.chunks_exact_mut(width).enumerate() {
                 let token = if index == 0 { token } else { self.pad };
@@ -474,7 +471,9 @@ impl Hand {
                 .collect();
             let rests = chosen[..guesses].iter();
             let right = rests.take_while(|&&token| token == self.pad).count();
-            self.guesser.evaluated(guesses, begun.elapsed());
+            if let Some(batch) = desk.session.last_batch() {
+                self.guesser.evaluated(guesses, batch);
+            }
             self.guesser.turned_out(Source::Rest, guesses, right);
             desk.session.truncate(place + 1 + right);
             desk.count(1 + right);
@@ -706,7 +705,7 @@ mod tests {
             for n_ctx in [400, 60] {
                 let hear = |piece: usize, guesses: usize| {
                     let mut hand = Hand::new(&projector, &model).unwrap();
-                    hand.guesser = Guesser::new(guesses);
+                    hand.guesser = Guesser::new(guesses, Cost::new());
                     let sounds = [first, second];
                     write((&model, &projector), hand, &sounds, piece, n_ctx)
                 };

@@ -676,6 +676,26 @@ pub unsafe extern "C" fn smallm_session_set_adapters(
     }
 }
 
+/// Lets the block for multi-token prediction that some models have in their
+/// file guess the next tokens of a session. Guesses are checked, so answers
+/// come faster and stay the same. Returns 1 when the model has such a block, 0
+/// when it has none that can guess here, or a negative status.
+///
+/// # Safety
+///
+/// `session` must be null or a live session that no other thread is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_session_use_predictor(session: *mut SmallmSession) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return fail(Status::Invalid, "the session is null") as i32;
+    };
+    match session.0.use_predictor() {
+        Ok(found) => i32::from(found),
+        Err(error) => fail_with(&error) as i32,
+    }
+}
+
 /// Writes the context of a session to a file, to be read back by
 /// [`smallm_session_load`]. Returns zero or a negative status.
 ///
@@ -1412,6 +1432,10 @@ mod tests {
             assert!(smallm_session_sibling(null()).is_null());
             assert_eq!(
                 smallm_session_set_adapters(null_mut(), null(), 0),
+                Status::Invalid as i32
+            );
+            assert_eq!(
+                smallm_session_use_predictor(null_mut()),
                 Status::Invalid as i32
             );
             assert_eq!(smallm_session_save(null(), null()), Status::Invalid as i32);

@@ -146,6 +146,7 @@ def _load_library():
         "smallm_token_is_end": ([c_void, c_int], ctypes.c_bool),
         "smallm_session_new": ([c_void, ctypes.POINTER(_SessionParams)], c_void),
         "smallm_session_sibling": ([c_void], c_void),
+        "smallm_session_use_predictor": ([c_void], c_int),
         "smallm_session_free": ([c_void], None),
         "smallm_session_save": ([c_void, c_char], c_int),
         "smallm_session_load": ([c_void, c_char], c_int),
@@ -328,6 +329,17 @@ class Session:
         other = Session.__new__(Session)
         other._start(self.model, _lib.smallm_session_sibling(self._handle))
         return other
+
+    def use_predictor(self):
+        """Lets the model's own block for multi-token prediction guess ahead.
+
+        Answers come faster and stay the same. Returns whether the model has
+        such a block, as some files of Qwen3.5 do.
+        """
+        found = _lib.smallm_session_use_predictor(self._handle)
+        if found < 0:
+            raise SmallmError(_last_error())
+        return found > 0
 
     def save(self, path):
         """Writes the context to a file."""

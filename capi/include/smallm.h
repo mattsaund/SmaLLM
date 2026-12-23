@@ -258,6 +258,15 @@ void smallm_session_free(smallm_session *session);
 int32_t smallm_session_set_adapters(smallm_session *session, const float *scales, size_t count);
 
 /*
+ * Lets the block for multi-token prediction that some models have in their
+ * file, such as Qwen3.5's, guess the next tokens of the session. Guesses are
+ * checked, so answers come faster and stay the same. It takes some memory.
+ * Returns 1 when the model has such a block, 0 when it has none that can guess
+ * here, or a negative status.
+ */
+int32_t smallm_session_use_predictor(smallm_session *session);
+
+/*
  * Writes the context to a file, or replaces it with one that was saved from
  * the same model and settings. Returns SMALLM_OK or a negative status.
  */

@@ -38,7 +38,10 @@
 //                                              model reads the ids but the last
 //                                              one, and the tokens come after
 //                                              that: each is the best by the
-//                                              scores before it
+//                                              scores before it. Where DRAFT
+//                                              is a model with a block for
+//                                              multi-token prediction, as MODEL
+//                                              itself may be, that block drafts
 //   ref mem    MODEL N_CTX N_TOKENS THREADS    memory in use after loading,
 //                                              with a context, and after
 //                                              reading tokens (Linux only)
@@ -143,11 +146,12 @@ static void draft(struct llama_model * model, struct llama_model * draft_model, 
     char arch[64] = "", text[64];
     llama_model_meta_val_str(draft_model, "general.architecture", arch, sizeof arch);
     const int eagle = strcmp(arch, "eagle3") == 0, assists = strcmp(arch, "gemma4-assistant") == 0;
+    const int predicts = !assists && llama_model_n_layer_nextn(draft_model) > 0;
     const int d = llama_model_n_embd(model), own = llama_model_n_embd(draft_model);
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(draft_model));
     const int n_layer = llama_model_n_layer(model);
     const int32_t * layers = llama_model_target_layer_ids(draft_model);
-    const int n_read = llama_model_target_layer_ids_n(draft_model), width = n_read * d;
+    const int n_read = llama_model_target_layer_ids_n(draft_model), width = (predicts ? 1 : n_read) * d;
 
     struct llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n + count + 64;
@@ -157,7 +161,7 @@ static void draft(struct llama_model * model, struct llama_model * draft_model, 
     cp.no_perf = true;
     struct llama_context * ctx = llama_init_from_model(model, cp);
     if (ctx) cp.ctx_other = ctx;
-    if (assists) cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    if (assists || predicts) cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     struct llama_context * dft = ctx ? llama_init_from_model(draft_model, cp) : NULL;
     if (!dft) { fprintf(stderr, "cannot make the contexts\n"); exit(1); }
 
@@ -166,7 +170,7 @@ static void draft(struct llama_model * model, struct llama_model * draft_model, 
         if (eagle && layers[i] == n_layer) llama_set_embeddings_nextn(ctx, true, false);
         else llama_set_embeddings_layer_inp(ctx, layers[i], true);
     }
-    if (assists) llama_set_embeddings_nextn(ctx, true, true);
+    if (assists || predicts) llama_set_embeddings_nextn(ctx, true, assists);
     llama_set_embeddings_nextn(dft, true, true);
     if (llama_decode(ctx, llama_batch_get_one((llama_token *) toks, n))) { fprintf(stderr, "decode failed\n"); exit(1); }
     float * read = malloc(sizeof(float) * (width + 1) * n);
@@ -175,9 +179,10 @@ static void draft(struct llama_model * model, struct llama_model * draft_model, 
             ? llama_get_embeddings_nextn(ctx) : llama_get_embeddings_layer_inp(ctx, layers[i]);
         for (int row = 0; row < n; row++) memcpy(read + row * width + i * d, given + row * d, d * sizeof(float));
     }
+    if (predicts) memcpy(read, llama_get_embeddings_nextn(ctx), sizeof(float) * d * n);
     struct llama_batch_ext * batch = llama_batch_ext_init(dft);
 
-    if (eagle || assists) {
+    if (eagle || assists || predicts) {
         const float * row;
         float * state = malloc(sizeof(float) * (own > d ? own : d));
         const int carried = eagle ? own : d;
@@ -190,13 +195,19 @@ static void draft(struct llama_model * model, struct llama_model * draft_model, 
             for (int i = 0; i + 1 < n; i++) add(batch, toks[i + 1], i, false, fused + i * own, own, NULL, 0);
             if (n > 1) run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
             row = fused + (n - 1) * own;
+        } else if (predicts) {
+            // What the model made of each token goes with the next one. llama.cpp's driver also has the
+            // first token go with a row of zeros, which the block never saw in training.
+            for (int i = 0; i + 1 < n; i++) add(batch, toks[i + 1], i, false, NULL, 0, read + i * d, d);
+            if (n > 1) run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+            row = read + (n - 1) * d;
         } else {
             row = llama_get_embeddings_nextn_ith(ctx, n - 1);
         }
         memcpy(state, row, sizeof(float) * carried);
         for (int i = 0; i < count; i++) {
             if (eagle) add(batch, next, n - 1 + i, true, state, own, NULL, 0);
-            else add(batch, next, n, true, NULL, 0, state, d);
+            else add(batch, next, predicts ? n - 1 + i : n, true, NULL, 0, state, d);
             run(dft, LLAMA_PROCESS_TYPE_DECODE, batch);
             const float * scores = llama_get_logits_ith(dft, 0);
             fwrite(scores, sizeof(float), n_vocab, out);
@@ -431,6 +442,7 @@ int main(int argc, char ** argv) {
 
     if (strcmp(mode, "draft") == 0) {
         if (argc < 7) { fprintf(stderr, "draft MODEL DRAFT IDSFILE OUTFILE N\n"); return 2; }
+        mp.load_mtp = true;
         struct llama_model * draft_model = llama_model_load_from_file(argv[3], mp);
         if (!draft_model) { fprintf(stderr, "cannot load the draft model\n"); return 1; }
         size_t len;

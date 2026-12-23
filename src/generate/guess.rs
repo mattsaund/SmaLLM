@@ -33,11 +33,15 @@
 //!   more than what it adds to the batch.
 //! - A draft model is asked when it wins more than the context would. When it
 //!   has cost more than it won, it rests for a few tokens.
+//!
+//! A batch may have the tokens of several sessions, which get theirs from it at
+//! little cost. Then a guess has to win more, since it takes time from all of
+//! them. The sessions are taken to be alike.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::model::{Next, Session, is_media};
+use crate::model::{Batch, Cost, Next, Session, is_media};
 use crate::sampler::argmax;
 
 /// Tokens at the end of the context that must have occurred before, in the
@@ -99,11 +103,8 @@ const EXPECTATION_WEIGHT: f64 = 4.0;
 const RECORD_KEPT: f64 = 0.92;
 const RECORD_KEPT_UNUSED: f64 = 0.985;
 
-/// What a draft model costs and wins, in the time of single tokens.
+/// What a draft model wins, in the time of single tokens.
 struct Drafts {
-    /// What a run of it takes, as a running average. That is one guess, or a
-    /// whole block of them.
-    run: f64,
     /// What a try wins, as a running average.
     gain: f64,
     /// What the last tries won together. It counts up to a limit, so that what
@@ -129,8 +130,8 @@ struct Drafts {
 /// alone says little.
 const PATIENCE: [f64; 2] = [3.0, 1.0];
 
-/// Tokens of its first rest. Each one without a gain in between is twice as
-/// long as the one before, up to the second number.
+/// Tokens of its first rest. Each one is twice as long as the one before, up
+/// to the second number, unless it has won back what it may lose.
 const RESTS: [usize; 2] = [4, 64];
 
 /// How likely a token is right after one that is, about. Whether a draft model
@@ -150,7 +151,6 @@ const MORE_PLACES: usize = 3;
 impl Drafts {
     fn new() -> Drafts {
         Drafts {
-            run: 0.3,
             gain: 1.5,
             balance: PATIENCE[0],
             rest: 0,
@@ -180,7 +180,8 @@ impl Drafts {
         self.right = self.right * RECORD_KEPT + right as f64;
         self.gain += 0.2 * (gain - self.gain);
         self.balance = (self.balance + gain).min(PATIENCE[0]);
-        if gain > 0.0 {
+        // One good try among bad ones is not enough.
+        if self.balance == PATIENCE[0] {
             self.next_rest = RESTS[0];
         }
         if self.balance < 0.0 {
@@ -199,57 +200,67 @@ impl Drafts {
 pub(crate) struct Guesser {
     /// The most tokens to guess at a time. Zero makes no guesses.
     limit: usize,
-    /// Seconds that one token takes to evaluate, as a running average.
-    single: Option<f64>,
-    /// What each guessed token adds to that, as a share of it. A token waits
-    /// for memory, and the arithmetic of a few more fits into that time. So
-    /// the first [`FEW`] of a batch have a cost, and those after them another.
-    cost: [f64; 2],
+    /// What one token takes to evaluate, what each guessed one adds, and what
+    /// the draft model takes.
+    cost: Cost,
     records: [Record; 7],
     drafts: Drafts,
-    /// Tokens of the last steps, and what they took in single ones.
+    /// Tokens of the last steps, of all sessions, and what they took in single
+    /// ones.
     won: f64,
     took: f64,
-    /// Seconds that this step has taken so far.
+    /// Seconds that the draft model has taken in this step, and those of the
+    /// batch. Zero before there is one.
+    drafting: f64,
     step: f64,
+    /// Sessions that the last batch had tokens of, and the rows in it that
+    /// were not this one's.
+    sessions: usize,
+    others: usize,
 }
 
-/// Guesses that fit into the time that a token waits for memory, about.
-const FEW: usize = 7;
-
 impl Guesser {
-    pub fn new(limit: usize) -> Guesser {
+    /// For at most `limit` guesses at a time. `cost` is what is known already
+    /// of the time that generating takes.
+    pub fn new(limit: usize, cost: Cost) -> Guesser {
         Guesser {
             limit,
-            single: None,
-            cost: [0.15; 2],
+            cost,
             records: [Record::default(); 7],
             drafts: Drafts::new(),
             won: EXPECTATION_WEIGHT,
             took: EXPECTATION_WEIGHT,
+            drafting: 0.0,
             step: 0.0,
+            sessions: 1,
+            others: 0,
         }
     }
 
     /// The most tokens there can be guesses for, with room for `room`. None
     /// before it is known what a single token takes.
     pub fn room(&self, room: usize) -> usize {
-        match self.single {
+        match self.cost.single() {
             Some(_) => self.limit.min(room),
             None => 0,
         }
     }
 
-    /// How many tokens come in the time of a single one. Never less than one,
-    /// since tokens can always be evaluated one by one.
+    /// How many tokens all sessions get in the time of a single one. Never
+    /// less than they get without guesses.
     fn pace(&self) -> f64 {
-        (self.won / self.took).max(1.0)
+        (self.won / self.took).max(self.plain_pace())
     }
 
-    /// What guess number `place` of a batch adds to it.
+    /// The same without guesses. One for a session alone.
+    fn plain_pace(&self) -> f64 {
+        self.sessions as f64 / (1.0 + self.cost.rows(self.sessions - 1))
+    }
+
+    /// What guess number `place` of a step adds to its batch, which may have
+    /// rows of other sessions.
     fn added(&self, place: usize) -> f64 {
-        let [few, more] = self.cost;
-        if place < FEW { few } else { more.max(few) }
+        self.cost.row(self.others + place)
     }
 
     /// How likely guess number `place` must be reached and right to be worth
@@ -275,9 +286,7 @@ impl Guesser {
             reached *= self.chance(source, place);
             if reached <= self.least(place) {
                 if place == 0 {
-                    let record = &mut self.records[source.record(0)];
-                    record.right *= RECORD_KEPT_UNUSED;
-                    record.tried *= RECORD_KEPT_UNUSED;
+                    self.fade(source);
                 }
                 return place;
             }
@@ -285,59 +294,68 @@ impl Guesser {
         count
     }
 
+    /// Lets go of a little of what is known of first guesses from `source`,
+    /// since none was made because of it.
+    fn fade(&mut self, source: Source) {
+        let record = &mut self.records[source.record(0)];
+        record.right *= RECORD_KEPT_UNUSED;
+        record.tried *= RECORD_KEPT_UNUSED;
+    }
+
+    /// Whether guesses of the draft model can be worth its time, when they are
+    /// right as often as those of late.
+    fn may_win(&self, at_once: bool) -> bool {
+        let (run, pace) = (self.cost.run(), self.pace());
+        // Either each guess takes a run, or all of them do.
+        let (each, all) = if at_once { (0.0, run) } else { (run, 0.0) };
+        let mut reached = 1.0;
+        let mut gain = -all * pace;
+        for place in 0..self.limit {
+            reached *= self.chance(Source::Draft, place);
+            let win = reached - (self.added(place) + each) * pace;
+            if win <= 0.0 {
+                break;
+            }
+            gain += win;
+        }
+        gain > 0.0
+    }
+
     /// Whether to ask the draft model, where `count` guesses from `source`
-    /// are the other way.
-    fn asks(&mut self, source: Source, count: usize) -> bool {
+    /// are the other way. It makes one guess in a run, or all `at_once`.
+    fn asks(&mut self, source: Source, count: usize, at_once: bool) -> bool {
         if self.drafts.rest > 0 {
             self.drafts.rest -= 1;
             return false;
         }
-        let mut reached = 1.0;
+        if !self.may_win(at_once) {
+            // It is asked again when this has faded.
+            self.fade(Source::Draft);
+            return false;
+        }
+        let (mut reached, pace) = (1.0, self.plain_pace());
         let gain: f64 = (0..count)
             .map(|place| {
                 reached *= self.chance(source, place);
-                reached - self.added(place)
+                reached - self.added(place) * pace
             })
             .sum();
         count == 0 || self.drafts.gain > gain
     }
 
-    /// Takes note that the draft model ran `runs` times in this step, which
-    /// took `time`.
-    fn drafted(&mut self, runs: usize, time: Duration) {
-        let time = time.as_secs_f64();
-        self.step += time;
+    /// Takes note that the draft model took `time` in this step.
+    fn drafted(&mut self, time: Duration) {
+        self.drafting += time.as_secs_f64();
         self.drafts.asked = true;
-        if let Some(single) = self.single.filter(|&single| single > 0.0) {
-            // It may have read a part of the prompt first.
-            let run = time / single / runs.max(1) as f64;
-            let run = run.min(4.0 * self.drafts.run);
-            self.drafts.run += 0.2 * (run - self.drafts.run);
-        }
     }
 
-    /// Takes note that a token and `count` guesses after it took `time` to
-    /// evaluate.
-    pub fn evaluated(&mut self, count: usize, time: Duration) {
-        let time = time.as_secs_f64();
-        self.step += time;
-        let single = match (self.single, count) {
-            (None, _) => time,
-            // A slow token among fast ones is most likely the system's doing.
-            (Some(average), 0) => average + 0.2 * (time.min(2.0 * average) - average),
-            // One token takes no longer than several do.
-            (Some(average), _) => average.min(time),
-        };
-        self.single = Some(single);
-        if count > 0 && single > 0.0 {
-            let added = time / single - 1.0;
-            let [few, more] = &mut self.cost;
-            let (cost, each) = match count.checked_sub(FEW) {
-                None | Some(0) => (few, added / count as f64),
-                Some(rest) => (more, (added - *few * FEW as f64) / rest as f64),
-            };
-            *cost += 0.1 * (each.clamp(0.0, 2.0) - *cost);
-        }
+    /// Takes note of the `batch` that a token and `count` guesses after it were
+    /// evaluated in.
+    pub fn evaluated(&mut self, count: usize, batch: Batch) {
+        self.step = batch.time.as_secs_f64();
+        self.sessions = batch.sessions.max(1);
+        self.others = batch.rows.saturating_sub(1 + count);
+        self.cost = batch.cost;
     }
 
     /// Takes note that of this step's `count` guesses from `source`, the first
@@ -359,14 +377,22 @@ impl Guesser {
             record.right += f64::from(u8::from(place < right));
             record.tried += 1.0;
         }
-        let single = self.single.filter(|&single| single > 0.0);
-        let took = single.map_or(1.0, |single| self.step / single);
-        self.step = 0.0;
-        self.won = self.won * RECORD_KEPT + 1.0 + right as f64;
-        self.took = self.took * RECORD_KEPT + took;
+        let (mut batch, mut drafting) = (1.0, 0.0);
+        if let Some(single) = self.cost.single() {
+            batch = self.step / single;
+            drafting = self.drafting / single;
+        }
+        (self.step, self.drafting) = (0.0, 0.0);
+        let sessions = self.sessions as f64;
+        self.won = self.won * RECORD_KEPT + sessions * (1.0 + right as f64);
+        self.took = self.took * RECORD_KEPT + sessions * drafting + batch;
         if std::mem::take(&mut self.drafts.asked) {
-            // One token would have taken the time of one.
-            self.drafts.settle(right, 1.0 + right as f64 - took);
+            // Without the draft model and its guesses, their time would have
+            // been one for tokens as they come anyway.
+            let share = count as f64 / (count + self.others).max(1) as f64;
+            let spent = drafting + (batch - 1.0) * share;
+            let gain = right as f64 - spent * self.plain_pace();
+            self.drafts.settle(right, gain);
         }
     }
 }
@@ -385,7 +411,7 @@ pub(super) fn find(
     let tokenizer = session.model().tokenizer();
     let end = out.iter().position(|&token| tokenizer.is_end(token));
     out.truncate(guesser.worth(found, end.unwrap_or(out.len())));
-    if session.has_drafter() && guesser.asks(found, out.len()) {
+    if session.has_drafter() && guesser.asks(found, out.len(), session.drafts_at_once()) {
         out.clear();
         draft(session, next, limit, guesser, out);
         return Source::Draft;
@@ -402,7 +428,6 @@ fn draft(
     guesser: &mut Guesser,
     out: &mut Vec<u32>,
 ) {
-    let begun = Instant::now();
     let model = Arc::clone(session.model());
     let (at_once, trust) = (session.drafts_at_once(), guesser.drafts.trust());
     // One more guess takes another run of most draft models. The others make a
@@ -412,13 +437,13 @@ fn draft(
             0.0,
             limit.min(guesser.drafts.longest as usize + MORE_PLACES),
         ),
-        false => (guesser.drafts.run * guesser.pace(), limit),
+        false => (guesser.cost.run() * guesser.pace(), limit),
     };
     let mut sure = std::mem::take(&mut guesser.drafts.sure);
     sure.clear();
     let mut reached = 1.0;
     let mut runs = 0;
-    session.draft(next, limit, out, &mut |place| {
+    let took = session.draft(next, limit, out, &mut |place| {
         let least = guesser.least(runs);
         runs += 1;
         let best = argmax(place.scores);
@@ -427,7 +452,8 @@ fn draft(
             likely.log_probability.exp()
         });
         reached *= (f64::from(chance) * trust).min(1.0);
-        if reached <= least || model.tokenizer().is_end(best) {
+        let token = place.tokens.get(best as usize).copied().unwrap_or(best);
+        if reached <= least || model.tokenizer().is_end(token) {
             return Next::Nothing;
         }
         sure.push(f64::from(chance));
@@ -437,7 +463,7 @@ fn draft(
         }
     });
     guesser.drafts.sure = sure;
-    guesser.drafted(if at_once { 1 } else { runs }, begun.elapsed());
+    guesser.drafted(took);
 }
 
 /// Guesses up to `limit` tokens after `context` and `next`, from what
@@ -563,16 +589,39 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
+    /// The guesser evaluates `count` guesses in a batch of `rows` rows of
+    /// `sessions` sessions, which takes so many milliseconds.
+    fn batch(guesser: &mut Guesser, count: usize, (rows, sessions): (usize, usize), took: u32) {
+        let time = MS * took;
+        let mut cost = guesser.cost;
+        cost.see(rows, time);
+        let batch = Batch {
+            rows,
+            sessions,
+            time,
+            cost,
+        };
+        guesser.evaluated(count, batch);
+    }
+
     /// A step of a token and `count` guesses, of which `right` are. Each token
     /// takes 20 ms alone, and each guess adds `added`.
     fn step(guesser: &mut Guesser, source: Source, (count, right): (usize, usize), added: u32) {
-        guesser.evaluated(count, MS * (20 + count as u32 * added));
+        batch(guesser, count, (1 + count, 1), 20 + count as u32 * added);
         guesser.turned_out(source, count, right);
+    }
+
+    /// The draft model is `sure` of each of `count` guesses, and took so many
+    /// milliseconds in one run.
+    fn made(guesser: &mut Guesser, sure: f64, count: usize, took: u32) {
+        guesser.drafts.sure = vec![sure; count];
+        guesser.cost.drafted(1, MS * took);
+        guesser.drafted(MS * took);
     }
 
     #[test]
     fn guesses_are_made_when_they_pay() {
-        let mut guesser = Guesser::new(6);
+        let mut guesser = Guesser::new(6, Cost::new());
         // Nothing is guessed before a single token's time is known.
         assert_eq!(guesser.room(100), 0);
         step(&mut guesser, Source::Match(3), (0, 0), 0);
@@ -604,13 +653,14 @@ mod tests {
             guesser.chance(Source::Match(5), 0)
         );
         // Where a guess costs as much as a token, only sure ones are made.
-        for _ in 0..50 {
-            step(&mut guesser, Source::Match(10), (6, 6), 16);
+        for _ in 0..100 {
+            step(&mut guesser, Source::Match(10), (6, 6), 18);
+            step(&mut guesser, Source::Match(10), (0, 0), 0);
         }
         assert_eq!(guesser.worth(Source::Match(4), 6), 0);
         assert!(guesser.worth(Source::Match(10), 6) > 0);
         // A limit of zero never guesses.
-        let mut off = Guesser::new(0);
+        let mut off = Guesser::new(0, Cost::new());
         step(&mut off, Source::Match(3), (0, 0), 0);
         assert_eq!(off.room(100), 0);
     }
@@ -619,25 +669,55 @@ mod tests {
     /// more of them do not.
     #[test]
     fn guesses_after_the_first_few_have_a_cost_of_their_own() {
-        let mut guesser = Guesser::new(15);
+        let mut guesser = Guesser::new(15, Cost::new());
         step(&mut guesser, Source::Forced, (0, 0), 0);
-        assert_eq!(guesser.worth(Source::Match(16), 15), 11);
-        for _ in 0..100 {
-            // 1 ms each, and 6 ms for each after the seventh.
-            for (count, took) in [(4, 24), (FEW, 27), (15, 75)] {
-                guesser.evaluated(count, MS * took);
-                guesser.turned_out(Source::Match(16), count, count / 2);
+        assert!(guesser.worth(Source::Match(16), 15) > 10);
+        for _ in 0..40 {
+            // 1 ms each, and 14 ms for each after the seventh.
+            for (count, took) in [(4, 24), (7, 27), (9, 55)] {
+                batch(&mut guesser, count, (1 + count, 1), took);
+                guesser.turned_out(Source::Match(16), count, count);
             }
         }
-        let [few, more] = guesser.cost;
-        assert!((few - 0.05).abs() < 0.001, "{few}");
-        assert!((more - 0.3).abs() < 0.001, "{more}");
-        // Where all cost the same, as on a slow processor, a batch that never
-        // had more than a few says enough.
-        for _ in 0..100 {
-            guesser.evaluated(4, MS * 60);
-        }
-        assert_eq!(guesser.added(0), guesser.added(14));
+        assert_eq!(guesser.worth(Source::Match(16), 15), 7);
+    }
+
+    /// What a guess takes is time of all sessions that share a batch, so it has
+    /// to win more.
+    #[test]
+    fn guesses_must_be_surer_with_several_sessions() {
+        // How often a draft model is asked that takes 2 ms and is right half of
+        // the time. A batch takes 20 ms, and 2 more for each row after the
+        // first. The other sessions guess as much.
+        let asked = |sessions: usize| {
+            let mut guesser = Guesser::new(6, Cost::new());
+            let shared = |guesser: &mut Guesser, count: usize| {
+                let rows = sessions * (1 + count);
+                batch(guesser, count, (rows, sessions), 18 + 2 * rows as u32);
+            };
+            shared(&mut guesser, 0);
+            guesser.turned_out(Source::Draft, 0, 0);
+            let mut asked = 0;
+            for turn in 0..200 {
+                let count = usize::from(guesser.asks(Source::Match(3), 0, false));
+                if count > 0 {
+                    made(&mut guesser, 0.5, 1, 2);
+                }
+                shared(&mut guesser, count);
+                guesser.turned_out(Source::Draft, count, count * (turn % 2));
+                asked += count;
+            }
+            (asked, guesser)
+        };
+        let ((alone, one), (among, five)) = (asked(1), asked(5));
+        assert!(alone == 200 && among < 60, "{alone} {among}");
+        // Five tokens without guesses take 28 ms, which is their pace.
+        assert_eq!(one.plain_pace(), 1.0);
+        let pace = five.plain_pace();
+        assert!((pace - 5.0 / 1.4).abs() < 0.2, "{pace}");
+        assert!(five.least(0) > 2.0 * one.least(0));
+        // Rows of others come before its own.
+        assert_eq!((one.others, five.others), (0, 4));
     }
 
     /// A draft model that makes a block of guesses is asked for as many as are
@@ -660,11 +740,10 @@ mod tests {
     /// A step with a draft model that takes 10 ms and is `sure` of each of six
     /// guesses. Returns whether it was asked.
     fn drafted(guesser: &mut Guesser, sure: f64, right: usize) -> bool {
-        let asked = guesser.asks(Source::Match(3), 0);
+        let asked = guesser.asks(Source::Match(3), 0, true);
         let count = if asked { 6 } else { 0 };
         if asked {
-            guesser.drafts.sure = vec![sure; count];
-            guesser.drafted(1, 10 * MS);
+            made(guesser, sure, count, 10);
         }
         step(guesser, Source::Draft, (count, right.min(count)), 1);
         asked
@@ -684,9 +763,8 @@ mod tests {
         let mut target = session();
         let end = target.model().tokenizer().end_tokens()[0];
         // Every guess is worth its cost here.
-        let mut guesser = Guesser::new(6);
-        guesser.cost = [1e-9; 2];
-        guesser.drafts.run = 0.0;
+        let mut guesser = Guesser::new(6, Cost::new());
+        guesser.cost = Cost::free();
         // What stood before goes on past the end of an answer.
         let mut out = Vec::new();
         target.eval(&[1, 5, 9, 12, 8, end, 7, 1, 5, 9]).unwrap();
@@ -710,18 +788,37 @@ mod tests {
     }
 
     #[test]
+    fn a_guess_takes_time_from_all_sessions() {
+        // A token takes 20 ms, and each one that is evaluated with it 2 more.
+        let mut guesser = Guesser::new(6, Cost::fixed(0.02, 0.002));
+        guesser.drafts.sure = vec![0.5];
+        guesser.drafted(MS * 2);
+        // Four sessions have a guess each, and this one's is right.
+        batch(&mut guesser, 1, (8, 4), 34);
+        guesser.turned_out(Source::Draft, 1, 1);
+        // The draft model took a tenth of a token's time, and the guess did.
+        // Without guesses the four get their tokens in 1.3 times that.
+        let gain = 1.0 - 0.2 * 4.0 / 1.3;
+        let average = 1.5 + 0.2 * (gain - 1.5);
+        assert!((guesser.drafts.gain - average).abs() < 1e-9);
+        // Four tokens and four guesses, if the others were as lucky.
+        let kept = EXPECTATION_WEIGHT * RECORD_KEPT;
+        assert!((guesser.won - (kept + 8.0)).abs() < 1e-9);
+        assert!((guesser.took - (kept + 4.0 * 0.1 + 1.7)).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_draft_model_rests_when_it_does_not_pay() {
-        let mut guesser = Guesser::new(6);
+        let mut guesser = Guesser::new(6, Cost::new());
         step(&mut guesser, Source::Draft, (0, 0), 0);
         // It costs 0.8 of a token, so one that is right is a gain.
         assert!((0..200).all(|_| drafted(&mut guesser, 0.8, 1)));
         // None are right. After a few tries it is asked less and less.
         let asked: Vec<usize> = (0..400).filter(|_| drafted(&mut guesser, 0.8, 0)).collect();
-        let rests = asked.windows(2).map(|pair| pair[1] - pair[0] - 1);
-        let rests: Vec<usize> = rests.filter(|&rest| rest > 0).collect();
         assert!((5..30).contains(&asked.len()), "{asked:?}");
-        assert_eq!(rests.last(), Some(&RESTS[1]), "{rests:?}");
-        assert!(rests.is_sorted(), "{rests:?}");
+        let late = asked.iter().filter(|&&at| at >= 200).count();
+        assert!((1..10).contains(&late), "{asked:?}");
+        assert_eq!(guesser.drafts.next_rest, RESTS[1]);
         // One good try after a rest, and it is asked again.
         while !drafted(&mut guesser, 0.8, 6) {}
         assert!((0..20).all(|_| drafted(&mut guesser, 0.8, 1)));
@@ -729,7 +826,7 @@ mod tests {
 
     #[test]
     fn a_draft_model_is_believed_as_far_as_it_is_right() {
-        let mut guesser = Guesser::new(6);
+        let mut guesser = Guesser::new(6, Cost::new());
         step(&mut guesser, Source::Draft, (0, 0), 0);
         assert_eq!(guesser.drafts.trust(), 1.0);
         // It says 0.9 and is right on 1 of 2.
@@ -748,19 +845,19 @@ mod tests {
 
     #[test]
     fn the_context_is_asked_first_where_it_wins_more() {
-        let mut guesser = Guesser::new(6);
+        let mut guesser = Guesser::new(6, Cost::new());
         step(&mut guesser, Source::Draft, (0, 0), 0);
         // Tries of the draft model win about two tokens.
         for _ in 0..60 {
             drafted(&mut guesser, 0.8, 3);
         }
-        assert!(guesser.asks(Source::Match(3), 1));
-        assert!(guesser.asks(Source::Match(10), 1));
-        assert!(!guesser.asks(Source::Match(10), 6));
+        assert!(guesser.asks(Source::Match(3), 1, true));
+        assert!(guesser.asks(Source::Match(10), 1, true));
+        assert!(!guesser.asks(Source::Match(10), 6, true));
         // Guesses from there turn out wrong.
         for _ in 0..30 {
             step(&mut guesser, Source::Match(10), (6, 0), 1);
         }
-        assert!(guesser.asks(Source::Match(10), 6));
+        assert!(guesser.asks(Source::Match(10), 6, true));
     }
 }

@@ -202,7 +202,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
 - [x] Control vectors on Vulkan.
 - [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
-- [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
+- [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant, prediction blocks), and the hidden states that they read of a
+      model on a GPU.
 - [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.
 - [ ] The same on Metal (`Feature::Embeddings`): its attention shaders read the end of each row.
 - [ ] What few models have: norms inside of blocks (BitNet), blocks that run several times (Nanbeige, HRM-Text), adapters
@@ -426,7 +427,13 @@ What is left for GPUs and NPUs is at the top of this page.
       prompts' kernels, which round in another way.
 - [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take
       12 to 17 percent less time than with a fixed threshold, reckoned from the times of single steps.
-- [ ] Multi-token prediction heads as drafters.
+- [x] Multi-token prediction heads as drafters, for Qwen3.5 to 3.8 with and without experts: the block in a model's
+      own file by default, one in a file of its own with `--model-draft`. Checked against llama.cpp on small random
+      models, and on Qwen3.5 0.8B and 2B.
+- [x] Draft models with several conversations at once. They take turns with the steps, which wait for them.
+- [ ] The same heads of the 18 other architectures that llama.cpp runs them for: Qwen3-Next, GLM, DeepSeek, Hunyuan,
+      MiMo V2, Step 3.5, Nemotron, Cohere 2 MoE, Mellum and others.
+- [ ] Draft models of several conversations run as one batch, where eight or more get nothing from them today.
 - [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
       instead of 3.8.

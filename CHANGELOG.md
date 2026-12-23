@@ -178,6 +178,18 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   time. An answer that repeats much of its prompt comes 1.1 to 6 times as fast.
   Qwen3.5 0.8B returned one file with a small change at 328 tokens a second on an
   i7-14700K, where it wrote 71 before. The text is the same.
+- **Models that bring a block to guess with use it.** Many files of Qwen3.5,
+  3.6 and 3.8 have one after their last block, for multi-token prediction. Over
+  eight questions Qwen3.5 0.8B writes 1.6 times as fast with it and 2B 1.7 times,
+  on an i7-14700K with other work to do. Code and edits come 2 to 4 times as
+  fast, and some chats no faster. The text is the same, and images may be in it.
+  It needs no option, and `--draft-max 0` turns it off. Where the block has a
+  file of its own (`mtp-*.gguf`), `--model-draft` takes that. In C there is
+  `smallm_session_use_predictor`, and `use_predictor` in Python.
+- **Draft models help several conversations at once.** Each used to fall out of
+  step with the others, which made two of them slower than without. They take
+  turns now. They also go on guessing after a conversation is loaded from a file,
+  and after a start that it shares with another.
 - **Up to 15 tokens are guessed at a time**, up from 6. Reckoned from the
   times of single steps, answers that copy much of their prompt, as edits do,
   come 14 percent faster with LFM2.5 1.2B and its draft model, and other answers

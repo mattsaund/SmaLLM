@@ -106,10 +106,10 @@ pub struct Options {
     /// `None` keeps the prompt. At most half the window is kept either way.
     pub keep: Option<usize>,
     /// Evaluate up to this many guessed tokens along with the last one, to
-    /// generate faster. Guesses come from the grammar and the context, and
-    /// are checked, so they never change the answer. `None` guesses up to
-    /// six, and zero none. Models with a recurrent state (Mamba, RWKV) never
-    /// guess.
+    /// generate faster. Guesses come from the grammar, the context and a
+    /// draft model if the session has one ([`Session::set_drafter`],
+    /// [`Session::use_predictor`]). They are checked, so they never change the
+    /// answer. `None` guesses up to 15, and zero none.
     pub guess: Option<usize>,
     /// Report how likely the model found each token of the answer, and this
     /// many of the most likely tokens it chose among. See [`Piece::tokens`].
@@ -837,7 +837,8 @@ fn run_loop(
         aside.wrote(token);
     }
     let rows = session.max_rows();
-    let mut guesser = Guesser::new(options.guess.unwrap_or(DEFAULT_GUESS).min(rows - 1));
+    let most = options.guess.unwrap_or(DEFAULT_GUESS).min(rows - 1);
+    let mut guesser = Guesser::new(most, session.cost());
     let mut guesses: Vec<u32> = Vec::new();
     let mut source = Source::Match(0);
     let (mut guessed, mut accepted) = (0, 0);
@@ -905,7 +906,6 @@ fn run_loop(
                 if guesses.is_empty() && room > 0 {
                     source = guess::find(session, token, room, &mut guesser, &mut guesses);
                 }
-                let begun = Instant::now();
                 if guesses.is_empty() {
                     // Where the pick depends only on the most likely tokens, a
                     // GPU behind a slow bus sends no more. Grammars, calls of
@@ -920,7 +920,9 @@ fn run_loop(
                     session.eval_rows(&guesses)?;
                     guesses.remove(0);
                 }
-                guesser.evaluated(guesses.len(), begun.elapsed());
+                if let Some(batch) = session.last_batch() {
+                    guesser.evaluated(guesses.len(), batch);
+                }
             }
         }
 
@@ -1544,6 +1546,9 @@ mod tests {
             "mamba2",
         ] {
             let mut session = Session::new(load(arch, TensorType::Q8_0), config.clone()).unwrap();
+            // Every guess is made in one of them.
+            let mut free = Session::new(load(arch, TensorType::Q8_0), config.clone()).unwrap();
+            free.guess_freely();
             for (sampler, grammar, max_tokens) in [
                 (sampled(0.0, 0), None, 60),
                 (sampled(0.8, 7), None, 60),
@@ -1572,8 +1577,9 @@ mod tests {
                 };
                 let (answer, context, stats) = guessing(&mut session, 0, &options);
                 assert_eq!(stats.guessed_tokens, 0);
-                for limit in [1, 3, 6, 100] {
-                    let (again, left, with) = guessing(&mut session, limit, &options);
+                for (limit, all) in [(1, true), (3, false), (6, true), (100, true), (100, false)] {
+                    let session = if all { &mut free } else { &mut session };
+                    let (again, left, with) = guessing(session, limit, &options);
                     assert_eq!(again, answer, "{arch} {limit} {:?}", options.sampler);
                     assert_eq!(left, context, "{arch} {limit} {:?}", options.sampler);
                     assert_eq!(with.finish, stats.finish);
@@ -1584,7 +1590,7 @@ mod tests {
                 }
             }
         }
-        assert!(guessed > 300, "{guessed}");
+        assert!(guessed > 1000, "{guessed}");
     }
 
     #[test]
@@ -1614,12 +1620,15 @@ mod tests {
             let mut drafted = session("llama");
             drafted.set_drafter(session(arch)).unwrap();
             for limit in [1, 4, 6] {
+                if limit == 6 {
+                    drafted.guess_freely();
+                }
                 let (again, left, stats) = guessing(&mut drafted, limit, &options);
                 assert_eq!((again, left), (answer.clone(), context.clone()), "{arch}");
                 guessed += stats.guessed_tokens;
             }
         }
-        assert!(guessed > 0);
+        assert!(guessed > 100, "{guessed}");
         // The same model is the best drafter there is.
         let mut drafted = session("llama");
         drafted.set_drafter(session("llama")).unwrap();
