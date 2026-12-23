@@ -54,9 +54,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-// From llama.cpp's llama-ext.h, which only C++ can include.
+// From llama.cpp's llama-ext.h, which only C++ can include. Decision models
+// are told what a token belongs to by a number for each token, or, in newer
+// builds, by spans of tokens. A build has one of the two.
 extern bool set_decision_order(struct llama_batch_ext * batch, int32_t idx, int order)
-    __asm__("_Z34llama_batch_ext_set_decision_orderP15llama_batch_exti20llama_decision_order");
+    __asm__("_Z34llama_batch_ext_set_decision_orderP15llama_batch_exti20llama_decision_order")
+    __attribute__((weak));
+extern bool set_span(struct llama_batch_ext * batch, int32_t idx, int32_t span)
+    __asm__("_Z29llama_batch_ext_set_pool_spanP15llama_batch_extii") __attribute__((weak));
+extern bool set_span_type(struct llama_batch_ext * batch, int32_t span, int type)
+    __asm__("_Z34llama_batch_ext_set_pool_span_typeP15llama_batch_exti20llama_pool_span_type")
+    __attribute__((weak));
+extern float * span_result(struct llama_context * ctx, int32_t span)
+    __asm__("_Z30llama_get_embeddings_pool_spanP13llama_contexti") __attribute__((weak));
 
 static void quiet_log(enum ggml_log_level level, const char * text, void * user) {
     (void) user;
@@ -423,18 +433,35 @@ int main(int argc, char ** argv) {
         struct llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
         struct llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        // The number of a token's span, and whether each span is an option.
+        int span = 0;
+        bool * is_option = calloc(n + 2, sizeof(bool));
         for (int i = 0; i < n; i++) {
             llama_pos pos = i;
             int at = llama_batch_ext_add_token(batch, 0, toks[i]);
-            if (at < 0 || !llama_batch_ext_set_pos(batch, at, &pos) ||
-                !llama_batch_ext_set_output_embd(batch, at, true) || !set_decision_order(batch, at, order[i])) {
+            bool ok = at >= 0 && llama_batch_ext_set_pos(batch, at, &pos) &&
+                      llama_batch_ext_set_output_embd(batch, at, true);
+            if (ok && set_decision_order) {
+                ok = set_decision_order(batch, at, order[i]);
+            } else if (ok && order[i] != 0) {
+                bool begins = i == 0 || order[i - 1] != order[i];
+                span += begins;
+                is_option[span] = order[i] == 4;
+                ok = set_span(batch, at, span) && (!begins || set_span_type(batch, span, order[i]));
+            }
+            if (!ok) {
                 fprintf(stderr, "cannot fill the batch\n");
                 return 1;
             }
         }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) { fprintf(stderr, "decode failed\n"); return 1; }
         FILE * out = fopen(argv[5], "wb");
-        fwrite(llama_get_embeddings(ctx), sizeof(float), n_options, out);
+        if (set_decision_order) {
+            fwrite(llama_get_embeddings(ctx), sizeof(float), n_options, out);
+        }
+        for (int i = 1; i <= span; i++) {
+            if (is_option[i]) fwrite(span_result(ctx, i), sizeof(float), 1, out);
+        }
         fclose(out);
         printf("%d tokens, %d options\n", n, n_options);
         return 0;

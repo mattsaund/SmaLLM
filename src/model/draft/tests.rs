@@ -125,10 +125,15 @@ fn target_file(kind: &str, sure: Option<usize>, ty: TensorType) -> Vec<u8> {
     model_file(kind, sure, ty, 0)
 }
 
+/// The bytes of a list of tokens, which an output matrix has rows for.
+fn list(tokens: Range<i64>) -> Vec<u8> {
+    tokens.flat_map(i64::to_le_bytes).collect()
+}
+
 /// The file of a kind's target, with its blocks from `first` on.
 fn model_file(kind: &str, sure: Option<usize>, ty: TensorType, first: usize) -> Vec<u8> {
     let gemma = kind == "assistant";
-    let predicts = PREDICTORS.contains(&kind);
+    let predicts = kind.starts_with("predictor");
     let (arch, layers) = match gemma {
         true => ("gemma4", LAYERS),
         false if predicts => ("qwen35", LAYERS + 1),
@@ -146,7 +151,13 @@ fn model_file(kind: &str, sure: Option<usize>, ty: TensorType, first: usize) -> 
     let ends = |file: &mut Small| {
         file.scaled("token_embd.weight", VOCAB, D, 1.0);
         file.norm("output_norm", D, false);
-        file.scaled("output.weight", VOCAB, D, 2.0);
+        match kind {
+            "predictor-listed" => {
+                file.builder.tensor("d2t", &[30], 27, list(3..33));
+                file.scaled("output.weight", 30, D, 2.0);
+            }
+            _ => file.scaled("output.weight", VOCAB, D, 2.0),
+        }
     };
     // Some files have the model's own ends after its blocks.
     let last = kind == "predictor-own";
@@ -275,8 +286,7 @@ fn eagle(own: bool) -> Vec<u8> {
     file.norm("blk.0.attn_norm_2", d, false);
     if own {
         // It scores some of the tokens, and is sure of what it says.
-        let tokens: Vec<u8> = (3..33i64).flat_map(i64::to_le_bytes).collect();
-        file.builder.tensor("d2t", &[30], 27, tokens);
+        file.builder.tensor("d2t", &[30], 27, list(3..33));
         file.scaled("token_embd.weight", VOCAB, d, 1.0);
         file.scaled("output.weight", 30, d, 6.0);
     } else {
@@ -1565,7 +1575,18 @@ fn a_prediction_block_may_have_a_file_of_its_own() {
         (weights.token_embd.rows, weights.output.rows),
         (VOCAB, VOCAB)
     );
+    // An output matrix that scores a list of tokens is no copy.
+    let listed = blocks("predictor-listed", LAYERS);
+    let weights = listed.weights();
+    assert_eq!((weights.token_embd.rows, weights.output.rows), (0, 30));
+    let mut session = Session::new(Arc::clone(&model), exact()).unwrap();
+    session.set_drafter(drafter(&listed)).unwrap();
+    let (guessed, places) = guesses(&mut session);
+    assert!(guessed.iter().all(|token| (3..33).contains(token)));
+    assert!(guessed.len() == 4 && places.iter().all(|scores| scores.len() == 30));
     // Its weights are others than those in the model's file, which are as good.
+    let mut session = Session::new(Arc::clone(&model), exact()).unwrap();
+    session.set_drafter(drafter(&alone)).unwrap();
     assert_eq!(guesses(&mut session).0.len(), 4);
     let mut session = Session::new(Arc::clone(&model), exact()).unwrap();
     session.set_drafter(drafter(&own)).unwrap();

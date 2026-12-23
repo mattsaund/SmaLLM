@@ -405,6 +405,7 @@ impl TinyModel {
             qk_norm: matches!(
                 arch,
                 "qwen3"
+                    | "aion"
                     | "qwen3moe"
                     | "gemma3"
                     | "gemma4"
@@ -469,7 +470,7 @@ impl TinyModel {
             longrope: arch == "phi3",
             yarn: matches!(
                 arch,
-                "qwen3" | "gpt-oss" | "deepseek2" | "olmo2" | "mistral3"
+                "qwen3" | "gpt-oss" | "deepseek2" | "olmo2" | "mistral3" | "aion"
             ),
             expert_groups: 0,
             groups_used: 0,
@@ -671,6 +672,11 @@ impl TinyModel {
                 model.n_layer = 4;
                 model.window = 3;
             }
+            // Windowed layers with a base of their own, beside stretched ones.
+            "aion" => {
+                model.n_layer = 4;
+                model.window = 3;
+            }
             // Every fourth layer is left unrotated.
             "smollm3" => model.n_layer = 4,
             "gemma-embedding" => {
@@ -819,6 +825,7 @@ impl TinyModel {
             "domynedge",
             "dots3note",
             "gemma-embedding2",
+            "aion",
         ];
         arches.contains(&self.arch) && self.window > 0
     }

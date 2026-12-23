@@ -63,6 +63,7 @@ fn models() -> Vec<(String, Tiny)> {
         "llama",
         "qwen2",
         "qwen3",
+        "aion",
         "gemma3",
         "smollm3",
         "gemma2",

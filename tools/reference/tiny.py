@@ -275,6 +275,39 @@ def decoder(arch, norms=("attn_norm", "ffn_norm"), post=(), layer_norm=False, no
     return model
 
 
+def loud(model, part=".ffn_up."):
+    """Networks whose activations are as large as those of trained models, where the exact GELU and
+    its approximation differ."""
+    for name, _, data in model.tensors:
+        if part in name:
+            for i, value in enumerate(data):
+                data[i] = 8 * value
+    return model
+
+
+def lfm3():
+    """Short convolutions between layers of attention, one of which has a window."""
+    model = base("lfm3", head=HEAD)
+    model.set(attention__head_count_kv=[0, KV, 0, KV], shortconv__l_cache=3,
+              attention__sliding_window=8, rope__freq_base=1e6, rope__freq_base_swa=1e4,
+              attention__sliding_window_pattern=[False, True, False, False])
+    ends(model, tied=True)
+    model.add("rope_freqs.weight", HEAD // 2, around=2.0)
+    for i in range(LAYERS):
+        name = "blk.%d." % i
+        for part in ("attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm"):
+            model.norm(name + part, D)
+        if i % 2:
+            attention(model, i, norm="head")
+            model.linear(name + "attn_gate", HEADS, D)
+        else:
+            model.add(name + "shortconv.conv.weight", D, 3, scale=0.5)
+            model.linear(name + "shortconv.in_proj", 3 * D, D)
+            model.linear(name + "shortconv.out_proj", D, D)
+        network(model, i)
+    return model
+
+
 PLAIN = {"kind": "plain"}
 BIASED = {"kind": "plain", "bias": True}
 POST = ("post_attention_norm", "post_ffw_norm")
@@ -282,17 +315,19 @@ QUARTERS = [True, True, True, False]
 MIDDLE = [False, True, True, False]
 
 # How many tokens some models need: those that have rows for long blocks of
-# them, and those whose graph in llama.cpp b12870 computes the logits of every
-# token of a batch and gives out the first one's. The latter get one token more
-# than fits in a batch.
-LENGTHS = {"deepseek4": 200, "deepseek4-plain": 300, "cogvlm": 513}
+# them, and those whose graph in llama.cpp computes the logits of every token of
+# a batch and gives out the first one's. The latter get one token more than fits
+# in a batch.
+LENGTHS = {"deepseek4": 200, "deepseek4-plain": 300, "cogvlm": 513, "cogvlm2": 513}
 
 # Where llama.cpp's table of GELU values, read by 16-bit floats, adds up over
-# many layers.
-LOOSE = {"gemma3n": 0.03}
+# many layers. And DeepSeek V4.1, whose last layers read only the end of a
+# prompt in newer builds.
+LOOSE = {"gemma3n": 0.03, "deepseek41": 0.03, "deepseek41-plain": 0.03, "deepseek41-vl": 0.05}
 
 ENTRIES = {
     "llama": lambda: decoder("llama"),
+    "lfm3": lfm3,
     "gemma": lambda: decoder("gemma", tied=True, base_args={"head": 24, "kv": 1}),
     "olmo": lambda: decoder("olmo", norms=(), layer_norm=True, gains=False,
                             meta={"attention__clamp_kqv": 0.5}),
@@ -327,6 +362,12 @@ ENTRIES = {
     "exaone4-32b": lambda: decoder("exaone4", norms=(), post=POST, attn={"norm": "head"},
                                    base_args={"layers": 64},
                                    meta={"attention__sliding_window": 16}),
+    "exaone4-windows": lambda: decoder("exaone4", norms=(), post=POST, attn={"norm": "head"}, meta={
+        "attention__sliding_window": 16, "attention__sliding_window_pattern": MIDDLE,
+        "rope__freq_base": 50000.0, "rope__freq_base_swa": 5000.0}),
+    "exaone4-no-windows": lambda: decoder(
+        "exaone4", norms=(), post=POST, attn={"norm": "head"}, meta={
+            "attention__sliding_window": 16, "attention__sliding_window_pattern": [False] * 4}),
     "seed_oss": lambda: decoder("seed_oss", norms=("attn_norm", "post_attention_norm"),
                                 attn={"bias": True, "head": 24}, base_args={"head": 24}),
     "glm4": lambda: decoder("glm4", post=POST, attn={"bias": True}, ffn={"kind": "fused"},
@@ -379,6 +420,15 @@ ENTRIES = {
                                       attn={"fused": True, "bias": True, "out_bias": True},
                                       meta={"use_parallel_residual": False,
                                             "rope__dimension_count": 4}),
+    "gptneox-loud": lambda: loud(decoder(
+        "gptneox", layer_norm=True, norm_bias=True, base_args={"kv": 4}, ffn=BIASED,
+        attn={"fused": True, "bias": True, "out_bias": True},
+        meta={"rope__dimension_count": 4, "use_parallel_residual": True})),
+    "gptneox-fast": lambda: loud(decoder(
+        "gptneox", layer_norm=True, norm_bias=True, base_args={"kv": 4}, ffn=BIASED,
+        attn={"fused": True, "bias": True, "out_bias": True},
+        meta={"rope__dimension_count": 4, "hidden_activation": "gelu_fast",
+              "use_parallel_residual": True})),
     "gpt2": lambda: learned(decoder("gpt2", layer_norm=True, norm_bias=True, tied=True,
                                     base_args={"kv": 4}, ffn=BIASED,
                                     attn={"fused": True, "bias": True, "out_bias": True})),
@@ -398,6 +448,8 @@ ENTRIES = {
                              attn={"bias": True, "out_bias": True}),
     "arcee": lambda: decoder("arcee", ffn=PLAIN),
     "apertus": lambda: xielu(decoder("apertus", ffn=PLAIN, attn={"norm": "head"})),
+    "apertus-scored": lambda: xielu(decoder("apertus", ffn=PLAIN, attn={"norm": "head"},
+                                            scored=200, meta={"vocab_size_out": 200})),
     "qwen": lambda: decoder("qwen", base_args={"kv": 4, "ff": 2 * FF}, ffn={"ff": FF},
                             attn={"fused": True, "bias": True}),
     "qwen2vl": lambda: decoder("qwen2vl", attn={"bias": True},
@@ -415,7 +467,9 @@ ENTRIES = {
                                     meta={"rope__freq_base": 1e6,
                                           "rope__freq_base_spatial": 10000.0}),
     "cogvlm": lambda: decoder("cogvlm", base_args={"kv": 4}, attn={"fused": True},
-                              extra=vision_expert, meta={"rope__freq_base": 5e5}),
+                              extra=vision_expert, meta={"rope__freq_base": 1e4}),
+    "cogvlm2": lambda: decoder("cogvlm", base_args={"kv": 4}, attn={"fused": True},
+                               extra=vision_expert, meta={"rope__freq_base": 5e5}),
     "chameleon": lambda: decoder("chameleon", base_args={"vocab": 8300}, extra=biased_norms),
     "chameleon-swin": lambda: decoder("chameleon", base_args={"vocab": 8300}, extra=own_norms,
                                       meta={"swin_norm": True}),
@@ -587,14 +641,16 @@ ENTRIES = {
                                 moe={"count": 6, "used": 3}, meta={
                                     "expert_chunk_feed_forward_length": HEAD,
                                     "experts_per_group": 2, "expert_group_scale": 0.5}),
-    "kolibri1": lambda: decoder("kolibri1", post=POST, attn={"norm": "head"},
-                                moe={"count": 6, "shared": 64, "choice_bias": True}, meta={
-                                    "expert_shared_count": 1, "expert_weights_norm": True,
-                                    "expert_shared_feed_forward_length": 64,
-                                    "expert_weights_scale": 2.0, "expert_gating_func": 2,
-                                    "attention__sliding_window": 16,
-                                    "rope__freq_base_swa": 5000.0, "rope__freq_base": 1e6,
-                                    "attention__sliding_window_pattern": QUARTERS}),
+    "kolibri1": lambda: kolibri("kolibri1"),
+    "bienenelfe1": lambda: kolibri("bienenelfe1"),
+    "aion": lambda: decoder("aion", attn={"norm": "head"}, meta={
+        "attention__sliding_window": 16, "attention__sliding_window_pattern": MIDDLE,
+        "rope__freq_base": 50000.0, "rope__freq_base_swa": 5000.0,
+        "rope__scaling__type": "yarn", "rope__scaling__factor": 8.0,
+        "rope__scaling__original_context_length": 64}),
+    "aion-global": lambda: decoder("aion", attn={"norm": "head"}, tied=True, meta={
+        "attention__sliding_window": 16, "attention__sliding_window_pattern": [False] * 4,
+        "rope__freq_base_swa": 5000.0}),
     "laguna": lambda: laguna(),
     "laguna-m": lambda: laguna(windowed=False),
     "maion-coder": lambda: decoder("maion-coder", post=POST, attn={"norm": "head"},
@@ -629,6 +685,7 @@ ENTRIES = {
     "qwen4exp": lambda: qwen4exp(fused=True, nextn=1),
     "qwen4exp-apart": lambda: qwen4exp(tied=True, ratio=2, streams=2, listed=True, small=True),
     "qwen4exp-plain": lambda: qwen4exp(fused=True, ratio=0, streams=3, table=False),
+    "qwen4exp-dense": lambda: qwen4exp(fused=True, moe=False),
     "qwen3next": lambda: delta_net("qwen3next", moe=True, grouped=True),
     "clover_moe": lambda: delta_net("clover_moe", moe=True),
     "clover_moe-list": lambda: delta_net("clover_moe", moe=True, tied=True, listed=True),
@@ -668,6 +725,12 @@ ENTRIES = {
     "nemotron_h_moe": lambda: nemotron_h("nemotron_h_moe"),
     "llama4": lambda: decoder("llama4", moe={"count": 16, "shared": 48}, meta={
         "interleave_moe_layer_step": 1, "expert_shared_count": 1}),
+    "llama4-pattern": lambda: decoder("llama4", moe={"count": 16, "shared": 48}, meta={
+        "interleave_moe_layer_step": 1, "expert_shared_count": 1,
+        "attention__rope_pattern": MIDDLE}),
+    "llama4-global": lambda: decoder("llama4", moe={"count": 16, "shared": 48}, meta={
+        "interleave_moe_layer_step": 1, "expert_shared_count": 1, "attention__sliding_window": 0,
+        "attention__rope_pattern": QUARTERS}),
     "llama4-128": lambda: decoder("llama4", moe={"count": 128, "shared": 48}, meta={
         "interleave_moe_layer_step": 1, "expert_shared_count": 1}),
     "afmoe": lambda: decoder("afmoe", post=POST, dense_lead=1, extra=element_gate,
@@ -698,6 +761,9 @@ ENTRIES = {
                                         "logit_scale": 0.5, "final_logit_softcapping": 8.0}),
     "spark2_5": lambda: decoder("spark2_5", extra=head_gate, meta={
         "attention__sliding_window": 16, "attention__sliding_window_pattern": QUARTERS}),
+    "spark2_5-loud": lambda: loud(decoder("spark2_5", extra=head_gate, meta={
+        "attention__sliding_window": 16, "attention__sliding_window_pattern": QUARTERS}),
+        ".ffn_gate."),
     "bitnet": lambda: decoder("bitnet", tied=True, extra=sub_norms),
     "gemma3n": lambda: gemma3n(),
     "granite_swa": lambda: decoder("granite_swa", extra=sinks, meta={
@@ -867,6 +933,17 @@ def chunk_experts(model, i):
     model.add(name + "gate_chexps.weight", 3, HEAD, D)
     model.add(name + "up_chexps.weight", 3, HEAD, D)
     model.add(name + "down_chexps.weight", 3, D, HEAD)
+
+
+def kolibri(arch):
+    """Kolibri, or Bienenelfe, as newer files call it."""
+    return decoder(arch, post=POST, attn={"norm": "head"},
+                   moe={"count": 6, "shared": 64, "choice_bias": True}, meta={
+                       "expert_shared_count": 1, "expert_weights_norm": True,
+                       "expert_shared_feed_forward_length": 64, "expert_weights_scale": 2.0,
+                       "expert_gating_func": 2, "attention__sliding_window": 16,
+                       "rope__freq_base_swa": 5000.0, "rope__freq_base": 1e6,
+                       "attention__sliding_window_pattern": QUARTERS})
 
 
 def laguna(windowed=True):
@@ -1107,17 +1184,17 @@ def channel_hyper(model, name, streams, rank, fused=False, writes=True):
 
 
 def qwen4exp(fused=False, tied=False, ratio=3, streams=4, listed=False, nextn=0, table=True,
-             small=False):
+             small=False, moe=True):
     """Qwen 4 Exp: the layers of Qwen3.5 between streams, attention to the blocks of `ratio`
     positions that an indexer chooses, and a table of n-grams with a convolution. The table may
     have `small` floats."""
     layers, rank, index, tokens, heads, width = 8, 12, 64, 3, 2, D // 4
-    model = delta_net("qwen4exp", moe=True, fused=fused, tied=tied)
+    model = delta_net("qwen4exp", moe=moe, fused=fused, tied=tied)
     gone = ("attn_norm.weight", "post_attention_norm.weight", "output_norm.weight")
     model.tensors = [tensor for tensor in model.tensors if not tensor[0].endswith(gone)]
     model.set(hyper_connection__count=streams, hyper_connection__low_rank=rank,
-              expert_weights_scale=1.5, attention__indexer__head_count=4,
-              attention__indexer__key_length=index, attention__indexer__top_k=12)
+              attention__indexer__head_count=4, attention__indexer__key_length=index,
+              attention__indexer__top_k=12, **({"expert_weights_scale": 1.5} if moe else {}))
     full = [i % 4 == 3 for i in range(layers)] + [True] * nextn
     if ratio:
         model.set(attention__compress_ratios=[ratio * own for own in full])
@@ -1130,7 +1207,8 @@ def qwen4exp(fused=False, tied=False, ratio=3, streams=4, listed=False, nextn=0,
         experts(model, layers, 6, shared=64, shared_gate=True)
         model.linear(name + "nextn.eh_proj", D, 2 * D)
         model.norm(name + "nextn.enorm", D)
-        model.add(name + "nextn.hnorm.weight", streams, D, around=1.0, scale=0.2)
+        # One norm over all streams, which older builds of llama.cpp took for one of each.
+        model.add(name + "nextn.hnorm.weight", streams * D, around=1.0, scale=0.2)
         channel_hyper(model, name + "nextn.hc_head_", streams, rank, writes=False)
     channel_hyper(model, "output_hc_", streams, rank, writes=False)
     for i, own in enumerate(full):
@@ -2836,7 +2914,7 @@ def eagle3(d=48, own=True, listed=200, first=False, residual=False, freqs=False,
 
 
 def dflash(layers=3, read=(1, 3), values=True, own=False, listed=0, post=(), norm=False,
-           extra=None, meta=None):
+           extra=None, meta=None, attn=None):
     """Blocks that attend to rows of the target, and to a block of masks."""
     model = base("dflash", layers=layers)
     model.meta["tokenizer.ggml.mask_token_id"] = 5
@@ -2854,7 +2932,7 @@ def dflash(layers=3, read=(1, 3), values=True, own=False, listed=0, post=(), nor
     for i in range(layers):
         for part in ("attn_norm", "ffn_norm") + post:
             model.norm("blk.%d.%s" % (i, part), D)
-        attention(model, i, norm="head")
+        attention(model, i, **{"norm": "head", **(attn or {})})
         network(model, i)
         if not values:
             model.tensors = [entry for entry in model.tensors if ".attn_v." not in entry[0]]
@@ -2939,10 +3017,11 @@ ENTRIES.update({
 })
 
 
-def with_predictor(model, own=False, alone=False):
+def with_predictor(model, own=False, alone=False, listed=0):
     """Qwen3.5 with its block for multi-token prediction, which always has attention. It may have
     embeddings, a norm and scores of its `own`. A file with the block `alone` has none of the
-    others, and copies of the model's embeddings and scores."""
+    others, and copies of the model's embeddings and scores, the latter maybe of the tokens
+    `listed` only."""
     i = model.meta[model.arch + ".block_count"]
     model.set(block_count=i + 1, nextn_predict_layers=1)
     norms = ("attn_norm", "post_attention_norm")
@@ -2958,6 +3037,10 @@ def with_predictor(model, own=False, alone=False):
     if alone:
         kept = ("blk.%d." % i, "output", "token_embd")
         model.tensors = [tensor for tensor in model.tensors if tensor[0].startswith(kept)]
+    if listed:
+        model.tensors = [entry for entry in model.tensors if entry[0] != "output.weight"]
+        model.linear("output", listed, D)
+        model.add_tokens("d2t", listed)
     return model
 
 
@@ -2968,6 +3051,8 @@ DRAFTS = {
     "qwen35-mtp-own": (lambda: with_predictor(delta_net("qwen35", tied=True), own=True), None),
     "qwen35-mtp-alone": (lambda: delta_net("qwen35"),
                          lambda: with_predictor(delta_net("qwen35"), alone=True)),
+    "qwen35-mtp-listed": (lambda: delta_net("qwen35"),
+                          lambda: with_predictor(delta_net("qwen35"), alone=True, listed=150)),
     "qwen35moe-mtp": (lambda: with_predictor(delta_net("qwen35moe", moe=True)), None),
     "qwen35moe-mtp-alone": (
         lambda: delta_net("qwen35moe", moe=True),
@@ -2988,6 +3073,9 @@ DRAFTS = {
             "attention__causal": True, "attention__value_scale": 0.8, "attention__scale": 0.3,
             "attention__rope_pattern": [True, False, True],
             "rope__dimension_sections": [HEAD // 2, 0, 0, 0]})),
+    "dflash-biased": (lambda: decoder("llama"), lambda: dflash(attn={
+        "bias": True, "out_bias": True, "norm": None}, meta={"hidden_activation": "gelu"})),
+    "dflash-gated": (lambda: decoder("llama"), lambda: dflash(extra=head_gate)),
     "dflash2": (lambda: decoder("llama"), lambda: dflash2()),
     "dflash2-capped-last": (lambda: decoder("llama", tied=True), lambda: dflash2(
         meta={"selector_softcap_after_correction": True})),
@@ -3031,12 +3119,18 @@ STATES = {"kokoro", "kokoro-fused", "tiny-voca", "tiny-voca-base", "wavtokenizer
 # them.
 ROWS = {"llama", "qwen3tts", "moshi", "pockettts", "zonos3", "kokoro", "tiny-voca"}
 
-# Models whose graph in llama.cpp b12870 only runs without flash attention.
+# Models whose graph in llama.cpp only runs without flash attention.
 NO_FLASH = ("plm",)
 
-# Where llama.cpp b12870 computes something else than the model does.
+# Where llama.cpp computes something else than the model does.
 ELSEWHERE = {
     "chameleon-swin": "its networks read what attention put out, without the hidden state",
+    "cogvlm2": "it rotates by a base of 10,000, where CogVLM2 was trained with 500,000",
+    # With images, from a llama.cpp that has standard.patch. Others resize a
+    # photo in their own way, and then every row differs.
+    "deepseek4-vl + image 1": "the padding before an image sees the image",
+    "hy_v4_flash-vl + image 0": "its windows and blocks count an image as one place",
+    "hy_v4_flash-vl + image 1": "its windows and blocks count an image as one place",
 }
 
 # Models that also run with an adapter, and the matrices it changes.
@@ -3291,6 +3385,16 @@ def png(path, width, height):
                   + chunk(b"IDAT", zlib.compress(b"".join(lines))) + chunk(b"IEND", b""))
 
 
+def judge(name, good):
+    """Whether a result is the expected one, and what to say about it. `good`
+    is whether the engines agree."""
+    if name not in ELSEWHERE:
+        return good, "" if good else "   <-- DIFFERENT"
+    if good:
+        return False, "   <-- llama.cpp now agrees"
+    return True, "   (llama.cpp is wrong: %s)" % ELSEWHERE[name]
+
+
 def images(ref, root, name, path, given):
     """Whether the engines give the same logits after a prompt with an image,
     llama.cpp through `media` beside `ref`."""
@@ -3318,9 +3422,9 @@ def images(ref, root, name, path, given):
         lines = [line for line in (ours.stdout + ours.stderr).splitlines() if "rror" in line]
         print("%-16s SmaLLM refuses it: %s" % (name, " | ".join(lines[:3])))
         return False
-    good = float(found[1]) < 0.01 and found[3] == "true"
-    print("%-16s max error %s, cosine %s%s" % (name, found[1], found[2],
-                                                "" if good else "   <-- DIFFERENT"))
+    good = float(found[1]) < LOOSE.get(name.split(" ")[0], 0.01) and found[3] == "true"
+    good, verdict = judge(name, good)
+    print("%-16s max error %s, cosine %s%s" % (name, found[1], found[2], verdict))
     return good
 
 
@@ -3421,13 +3525,7 @@ def main():
             continue
         worst = max(float(error) for error, _ in errors)
         limit = LOOSE.get(name, 0.01)
-        good = worst < limit and exact and float(exact[0]) < limit
-        verdict = "" if good else "   <-- DIFFERENT"
-        if name in ELSEWHERE:
-            good = not good
-            verdict = "   <-- llama.cpp now agrees"
-            if good:
-                verdict = "   (llama.cpp is wrong: %s)" % ELSEWHERE[name]
+        good, verdict = judge(name, worst < limit and exact and float(exact[0]) < limit)
         print("%-16s max error %.4f, against float math %s%s" % (
             name, worst, exact[0] if exact else "?", verdict))
         if not good:

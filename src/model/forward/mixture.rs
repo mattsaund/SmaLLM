@@ -8,7 +8,7 @@
 //!   projected into it once, and the sum of the experts' outputs is
 //!   projected back.
 //! - A norm of what each expert puts out (Muse Spark).
-//! - A second mixture on what the first one puts out (GroveMoE).
+//! - A second mixture beside the first one (GroveMoE).
 //!
 //! And what runs the experts that are in other places: those of values (K2
 //! Horizon), and of encoders.
@@ -117,13 +117,11 @@ impl Pass<'_, '_> {
         }
     }
 
-    /// Adds what GroveMoE's chunk experts make of the rows of `h`, which hold
-    /// what its experts put out. A row goes through the chunk experts of the
-    /// experts it went through.
-    ///
-    /// llama.cpp weighs chunk expert number `c` by the probability of expert
-    /// number `c`, and not by that of the experts that share it. So does
-    /// this. The scratch still holds the probabilities and the choice.
+    /// Adds what GroveMoE's chunk experts put out to `h`, which holds what its
+    /// experts did. They read the same rows, which `experts` has kept in the
+    /// scratch, and a row goes through the chunk experts of the experts it
+    /// went through, with the weights of those. The scratch still holds the
+    /// choice.
     pub(super) fn chunk_experts(
         &mut self,
         w: &Experts,
@@ -134,16 +132,11 @@ impl Pass<'_, '_> {
     ) {
         let chunks = routing.chunks.expect("a model with chunk experts");
         let d = self.config.n_embd;
-        let rows = s.chosen.chunks_exact_mut(routing.used);
-        for (weights, probabilities) in rows.zip(s.scores.chunks_exact(routing.count)) {
+        for weights in s.chosen.chunks_exact_mut(routing.used) {
             for (expert, weight) in weights.iter_mut() {
                 *expert /= chunks.size;
-                *weight = probabilities[*expert];
+                *weight *= chunks.scale;
             }
-            // The floor is llama.cpp's, as in `choose`.
-            let sum = weights.iter().map(|w| w.1).sum::<f32>().max(6.103_515_6e-5);
-            let scale = routing.scale * chunks.scale / sum;
-            weights.iter_mut().for_each(|w| w.1 *= scale);
             // Experts of one row that share a chunk expert run it once, with
             // both their weights. Running it twice would make larger batches
             // of rows than there are, which round in other ways.
@@ -156,7 +149,10 @@ impl Pass<'_, '_> {
                 }
             }
         }
-        self.run_experts(w, spec, routing.used, h, s);
+        // The experts use the rest of the scratch meanwhile.
+        let input = std::mem::take(&mut s.latent_out);
+        self.run_experts(w, spec, routing.used, &input[..h.len()], s);
+        s.latent_out = input;
         add_experts(self.engine.pool, h, d, s);
     }
 }

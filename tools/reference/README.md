@@ -199,6 +199,12 @@ The weights are 32-bit floats, so the engines should agree to about four
 digits. The last column is llama.cpp against SmaLLM in exact float math with
 a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
 
+What llama.cpp gained after b12870 needs a newer one. The entries for `aion`,
+`bienenelfe1` and the names with `folded` were compared with b13642, whose
+official build works too: `ref.c` compiled against the headers of its source and
+linked with the libraries of the release. `quant.c` needs that version as well,
+for PTQ1_0.
+
 llama.cpp names GPT-J but cannot run it. `hf.py` writes the same kind of
 random model and compares SmaLLM with Hugging Face's transformers on it.
 Unlike the rest of this folder it needs packages, in a venv of their own:

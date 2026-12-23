@@ -232,15 +232,18 @@ impl Model {
 
     /// The block of `file` for multi-token prediction, as a draft model. It
     /// shares the file. The matrices of tokens are its target's unless it has
-    /// its own, also where a file with the block alone has copies of them.
-    /// `None` without a block that this engine runs.
+    /// its own, also where a file with the block alone has copies of them. An
+    /// output matrix for a list of tokens is no copy. `None` without a block
+    /// that this engine runs.
     fn of_predictor(file: &Gguf, n_vocab: usize, tokenizer: Tokenizer) -> Result<Option<Model>> {
         let Some((block, mut config)) = Config::of_predictor(file, n_vocab)? else {
             return Ok(None);
         };
         let block = format!("blk.{block}.");
-        let own_norm = format!("{block}nextn.shared_head_norm.weight");
-        let own_norm = file.tensor(&own_norm).is_some();
+        let has = |name: &str| file.tensor(name).is_some();
+        let own_norm = has(&format!("{block}nextn.shared_head_norm.weight"));
+        let own_scores = has(&format!("{block}nextn.shared_head_head.weight"));
+        let listed = has("d2t") && !own_scores;
         let file = file.renamed(|name| {
             let own = match name.strip_prefix(&block) {
                 Some("nextn.shared_head_norm.weight") => "output_norm.weight",
@@ -249,6 +252,7 @@ impl Model {
                 Some(part) => return Some(format!("blk.0.{part}")),
                 None if name.starts_with("blk.") => return None,
                 None => match name {
+                    "output.weight" if listed => name,
                     "token_embd.weight" | "output.weight" => return None,
                     "output_norm.weight" if own_norm => return None,
                     shared => shared,

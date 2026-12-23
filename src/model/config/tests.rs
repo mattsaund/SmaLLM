@@ -1171,6 +1171,152 @@ fn muse_glimmer_and_domyn_edge_rotate_their_windows() {
 }
 
 #[test]
+fn windows_of_exaone_4_follow_the_file() {
+    let with = |layers: u32, window: Option<u32>, flags: Option<bool>| {
+        let mut builder = Builder::new();
+        builder
+            .string("general.architecture", "exaone4")
+            .u32("exaone4.context_length", 2048)
+            .u32("exaone4.embedding_length", 64)
+            .u32("exaone4.block_count", layers)
+            .u32("exaone4.attention.head_count", 8)
+            .f32("exaone4.rope.freq_base", 5e5)
+            .f32("exaone4.rope.freq_base_swa", 2000.0);
+        if let Some(window) = window {
+            builder.u32("exaone4.attention.sliding_window", window);
+        }
+        if let Some(flag) = flags {
+            let key = "exaone4.attention.sliding_window_pattern";
+            builder.bools(key, &vec![flag; layers as usize]);
+        }
+        config(&builder).unwrap()
+    };
+    // The largest model has windows also where its file does not say so.
+    for (layers, window, expected) in [
+        (64, None, 4096),
+        (64, Some(0), 4096),
+        (64, Some(32), 32),
+        (12, Some(32), 32),
+    ] {
+        for (index, layer) in with(layers, window, None).layers.iter().enumerate() {
+            let local = index % 4 != 3;
+            let shape = if local { (expected, 8) } else { (0, 0) };
+            assert_eq!((layer.window, layer.rope_dims), shape, "{layers} {index}");
+            // All of them turn by the same angles.
+            assert_eq!(layer.rope_base, 5e5);
+        }
+    }
+    // Without windowed layers all of them rotate.
+    for (window, flags) in [(None, None), (Some(0), None), (Some(32), Some(false))] {
+        let c = with(12, window, flags);
+        let plain = |layer: &LayerSpec| (layer.window, layer.rope_dims) == (0, 8);
+        assert!(c.layers.iter().all(plain));
+    }
+    let c = with(12, Some(32), Some(true));
+    assert!(c.layers.iter().all(|layer| layer.window == 32));
+}
+
+#[test]
+fn aion_rotates_its_windows_by_a_base_of_their_own() {
+    let mut builder = base("aion");
+    builder
+        .f32("aion.rope.freq_base", 5e5)
+        .f32("aion.rope.freq_base_swa", 2000.0)
+        .string("aion.rope.scaling.type", "yarn")
+        .f32("aion.rope.scaling.factor", 8.0)
+        .u32("aion.attention.sliding_window", 64);
+    assert!(
+        config(&builder).is_err(),
+        "it says which layers have a window"
+    );
+    let flags: Vec<bool> = (0..12).map(|index| index % 3 == 0).collect();
+    builder.bools("aion.attention.sliding_window_pattern", &flags);
+    let c = config(&builder).unwrap();
+    for (layer, local) in c.layers.iter().zip(flags) {
+        let shape = (layer.window, layer.rope_base, layer.rope_scale);
+        let expected = if local {
+            (64, 2000.0, 1.0)
+        } else {
+            (0, 5e5, 0.125)
+        };
+        assert_eq!((shape, layer.stretched), (expected, !local));
+    }
+}
+
+#[test]
+fn llama_4_may_say_which_layers_rotate() {
+    let with = |window: Option<u32>, rotates: Option<&[bool]>| {
+        let mut builder = base("llama4");
+        if let Some(window) = window {
+            builder.u32("llama4.attention.sliding_window", window);
+        }
+        if let Some(rotates) = rotates {
+            builder.bools("llama4.attention.rope_pattern", rotates);
+        }
+        let layers = config(&builder).unwrap().layers;
+        layers.iter().map(|layer| layer.rope_dims > 0).collect()
+    };
+    let every: Vec<bool> = (0..12).map(|index| index % 4 != 3).collect();
+    let own: Vec<bool> = (0..12).map(|index| index % 5 != 1).collect();
+    let rotating: Vec<bool> = with(None, None);
+    assert_eq!(rotating, every);
+    // A model without windows rotates everywhere.
+    assert_eq!(with(Some(0), None), [true; 12]);
+    assert_eq!(with(None, Some(&own)), own);
+    assert_eq!(with(Some(0), Some(&own)), own);
+}
+
+#[test]
+fn a_gelu_is_the_one_that_a_model_was_trained_with() {
+    let with = |arch: &str, layers: u32, ff: u32, named: Option<&str>| {
+        let mut builder = Builder::new();
+        builder
+            .string("general.architecture", arch)
+            .u32(&format!("{arch}.context_length"), 2048)
+            .u32(&format!("{arch}.embedding_length"), 64)
+            .u32(&format!("{arch}.block_count"), layers)
+            .u32(&format!("{arch}.feed_forward_length"), ff)
+            .u32(&format!("{arch}.attention.head_count"), 8);
+        if let Some(name) = named {
+            builder.string(&format!("{arch}.hidden_activation"), name);
+        }
+        config(&builder).map(|c| c.activation)
+    };
+    use Activation::{Gelu, GeluExact, Relu, Silu};
+    for arch in ["gptneox", "falcon", "mpt"] {
+        assert_eq!(with(arch, 12, 256, None).unwrap(), GeluExact, "{arch}");
+    }
+    assert_eq!(with("gpt2", 12, 256, None).unwrap(), Gelu);
+    // GPT-NeoX 20B is the one of its kind with the approximation.
+    assert_eq!(with("gptneox", 44, 24576, None).unwrap(), Gelu);
+    assert_eq!(with("gptneox", 44, 256, None).unwrap(), GeluExact);
+    for (name, activation) in [
+        ("gelu", GeluExact),
+        ("gelu_python", GeluExact),
+        ("gelu_fast", Gelu),
+        ("gelu_new", Gelu),
+        ("gelu_pytorch_tanh", Gelu),
+        ("silu", Silu),
+        ("relu", Relu),
+    ] {
+        let found = with("gptneox", 44, 24576, Some(name)).unwrap();
+        assert_eq!(found, activation, "{name}");
+    }
+    assert!(with("gptneox", 12, 256, Some("snake")).is_err());
+}
+
+#[test]
+fn norms_may_name_the_other_constant() {
+    // Files of the first Qwen do.
+    let mut builder = base("qwen");
+    assert_eq!(config(&builder).unwrap().norm_eps, 1e-5);
+    builder.f32("qwen.attention.layer_norm_epsilon", 1e-6);
+    assert_eq!(config(&builder).unwrap().norm_eps, 1e-6);
+    builder.f32("qwen.attention.layer_norm_rms_epsilon", 1e-7);
+    assert_eq!(config(&builder).unwrap().norm_eps, 1e-7);
+}
+
+#[test]
 fn a_clamped_gate_is_one_whose_input_is_clamped() {
     let silu = |x: f64| x / (1.0 + (-x).exp());
     for limit in [1e-3f32, 0.2, 1.0, 7.0, 30.0] {
@@ -1204,6 +1350,7 @@ fn only_windowed_layers_rotate_where_the_others_have_no_positions() {
     for (arch, own_base) in [
         ("exaone-moe", false),
         ("kolibri1", false),
+        ("bienenelfe1", false),
         ("maion-coder", false),
         ("maple", true),
         ("beam", true),

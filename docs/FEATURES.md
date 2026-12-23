@@ -5,22 +5,22 @@ short version, and `man smallm` has every command, option and chat command.
 
 ## What it runs
 
-**Models.** 182 of the 183 architectures that llama.cpp b12870 names, GPT-J
-included, which llama.cpp names but cannot run. Of the 183rd, `clip`, the encoders and
-synthesizers in `mmproj` files, 93 of its 99 kinds run: every encoder of
-images and sounds, and 15 of the 21 kinds that speech models need.
+**Models.** 184 of the 191 architectures that llama.cpp b13642 names, GPT-J
+included, which llama.cpp names but cannot run. One more is `clip`, the encoders
+and synthesizers in `mmproj` files. 100 of its 104 kinds run: 79 encoders of
+images and sounds, and 21 that speech models need.
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
   OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
-  Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
-  Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
+  Granite, SmolLM3, Seed-OSS, Apertus, Aion, Nemotron, StableLM, StarCoder 1
+  and 2, Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
-  GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
-  MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX, MiMo V2, Hunyuan V4,
-  DeepSeek from MoE to V4 with latent and sparse attention and
-  hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend over
-  the outputs of earlier blocks and whose middle layers run three times.
+  GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, GroveMoE,
+  Bienenelfe, dots.llm1, MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX,
+  MiMo V2, Hunyuan V4, DeepSeek from MoE to V4 with latent and sparse attention
+  and hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend
+  over the outputs of earlier blocks and whose middle layers run three times.
 - Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
   (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
@@ -60,9 +60,8 @@ images and sounds, and 15 of the 21 kinds that speech models need.
 
 The engine is tested against llama.cpp on 60 models. Tokens match exactly,
 and greedy output matches up to near ties between two candidates. Every
-architecture added since 0.4.0 is also compared with llama.cpp b12870 on a
-small random model ([tools/reference](../tools/reference/README.md)). LFM3 is
-checked against llama.cpp's source.
+architecture added since 0.4.0 is also compared with llama.cpp b12870 or b13642
+on a small random model ([tools/reference](../tools/reference/README.md)).
 
 **Tokenizers.** SentencePiece, byte-level BPE with the word splitting rules
 of all 71 families llama.cpp knows, Gemma 4's, RWKV's World tokenizer, and

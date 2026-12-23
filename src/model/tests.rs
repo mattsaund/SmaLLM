@@ -22,10 +22,11 @@ use crate::tensor::TensorType;
 use crate::testing::{MIXTURES, Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 82] = [
+const ARCHS: [&str; 84] = [
     "llama",
     "qwen2",
     "qwen3",
+    "aion",
     "qwen2moe",
     "qwen3moe",
     "gemma3",
@@ -98,6 +99,7 @@ const ARCHS: [&str; 82] = [
     "grok",
     "grovemoe",
     "kolibri1",
+    "bienenelfe1",
     "laguna",
     "maion-coder",
     "maple",
@@ -645,14 +647,12 @@ mod oracle {
                 *o = (*o + g * r) * scale;
             }
         }
-        // GroveMoE's chunk experts read that, each with the probability of
-        // the expert that has its number.
+        // GroveMoE's chunk experts read the same, and stand for the experts
+        // that were chosen.
         if let (Some(chunks), Some(shape)) = (&w.chunks, routing.chunks) {
-            let numbers: Vec<usize> = chosen.iter().map(|e| e / shape.size).collect();
-            let total: f64 = numbers.iter().map(|&e| probs[e]).sum();
-            let weight = |e: usize| probs[e] / total * shape.scale as f64;
-            let picked: Vec<_> = numbers.iter().map(|&e| (e, weight(e))).collect();
-            let second = run(chunks, &picked, &out);
+            let part = |&(e, weight): &(usize, f64)| (e / shape.size, weight * shape.scale as f64);
+            let picked: Vec<_> = picked.iter().map(part).collect();
+            let second = run(chunks, &picked, h);
             add(&mut out, &second);
         }
         out
@@ -2508,6 +2508,7 @@ fn windowed_models_free_their_cache_without_changing_anything() {
         ("lfm3", 3),
         ("muse-glimmer", 40),
         ("domynedge", 3),
+        ("aion", 3),
         ("dots3note", 5),
         ("beam", 40),
         ("mimo2", 3),

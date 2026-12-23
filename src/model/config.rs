@@ -226,9 +226,9 @@ impl Routing {
     }
 }
 
-/// GroveMoE's chunk experts, a second mixture that reads what the first one
-/// puts out. `size` experts next to each other share one chunk expert, and
-/// a token goes through those of its experts.
+/// GroveMoE's chunk experts, a second mixture beside the first one, which
+/// reads the same. `size` experts next to each other share one chunk expert,
+/// and a token goes through those of its experts, with their weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chunks {
     pub size: usize,
@@ -1413,7 +1413,11 @@ impl Config {
             })
             .collect();
         let mut config = Config {
-            norm_eps: meta.f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
+            // Files of the first Qwen and of EXAONE may name the other one.
+            norm_eps: meta
+                .f32("attention.layer_norm_rms_epsilon")
+                .or_else(|| meta.f32("attention.layer_norm_epsilon"))
+                .unwrap_or(1e-5),
             rope_attn_factor: meta.rope_attn_factor(),
             long_context_after: meta
                 .usize("rope.scaling.original_context_length")

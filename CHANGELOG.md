@@ -22,6 +22,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   percent slower. Keys are packed without their mean and the first tokens keep 8
   bits. The perplexity of the nine models measured moves by less than half a
   percent. 3 is its number in the C API.
+- **Aion 1.0 and Aleph Alpha's Bienenelfe run.**
+- **GroveMoE answers rightly.** Its second set of experts read what the first
+  had put out, where it was trained to read what came into the block. That was
+  wrong in every version so far.
+- EXAONE 4 has its window in every file that names one, Llama 4's files may say
+  which layers rotate, and Apertus 1.5 scores the first of its tokens only.
+  Falcon, MPT, GPT-NeoX (Pythia) and Spark 2.5 compute the GELU that they were
+  trained with, where an approximation of it moved their logits a little.
 - **Photos and sounds are read 1.1 to 3.3 times as fast** on the CPU, and faster
   than llama.cpp reads them on all 16 encoders measured, 1.46 times on average.
   Qwen3-ASR takes 138 ms for 11 seconds of speech on 8 cores of an i7-14700K,

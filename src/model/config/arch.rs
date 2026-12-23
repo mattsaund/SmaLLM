@@ -19,7 +19,7 @@ pub const MAX_RUNS: usize = 512;
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 173] = [
+pub const ARCHITECTURES: [&str; 175] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -44,8 +44,8 @@ pub const ARCHITECTURES: [&str; 173] = [
     "kimi-linear", "kimi-k3", "kimi-k31", "raon1", "glm5-next", "bailingmoe3", "clover_moe",
     "deepseek32", "glm-dsa", "mistral-large4", "dots3note", "minimax-m3",
     "arctic", "beam", "cohere2moe", "dbrx", "exaone-moe", "flint", "grok",
-    "grovemoe", "kolibri1", "laguna", "maion-coder", "maple", "mimo2",
-    "muse-spark", "smallthinker", "step35",
+    "grovemoe", "kolibri1", "bienenelfe1", "laguna", "maion-coder", "maple",
+    "mimo2", "muse-spark", "smallthinker", "step35", "aion",
     "t5", "gemma-embedding2", "dream", "llada", "llada-moe", "rnd1", "clef",
     "vllm-decision2", "qwen3tts", "moshi", "pockettts", "zonos3", "eagle3",
     "dflash", "gemma4-assistant",
@@ -301,6 +301,21 @@ fn scale_tokens(config: &mut Config) {
 fn use_ungated(config: &mut Config, activation: Activation) {
     config.ungated = true;
     config.activation = activation;
+}
+
+/// The activation that a file names, in Hugging Face's words, or `other`
+/// where it names none. Plain "gelu" is the one with the error function.
+pub(super) fn named_activation(meta: &Meta, other: Activation) -> Result<Activation> {
+    Ok(match meta.text("hidden_activation") {
+        None => other,
+        Some("gelu" | "gelu_python") => Activation::GeluExact,
+        Some(
+            "gelu_accurate" | "gelu_fast" | "gelu_new" | "gelu_python_tanh" | "gelu_pytorch_tanh",
+        ) => Activation::Gelu,
+        Some("silu" | "swish") => Activation::Silu,
+        Some("relu") => Activation::Relu,
+        Some(name) => return Err(Error::unsupported(format!("the activation {name}"))),
+    })
 }
 
 /// Weighs the experts as llama.cpp hard-codes it for the architecture,
@@ -772,10 +787,11 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 layer.attention_scale = 1.0 / layer.head_dim as f32;
             }
         }
-        // MPT has the bias, or learned positions, or neither.
+        // MPT has the bias, or learned positions, or neither. It was trained
+        // with the exact GELU, for which llama.cpp has the approximation.
         "mpt" => {
             use_layer_norm(config, meta);
-            use_ungated(config, Activation::Gelu);
+            use_ungated(config, Activation::GeluExact);
             use_alibi(config, meta.alibi()?);
             config.clamp_qkv = meta.f32("attention.clamp_kqv").unwrap_or(0.0);
             config.learned_positions = meta.file.tensor("position_embd.weight").is_some();
@@ -1046,15 +1062,23 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                     power: false,
                     unrotated: true,
                 });
-                for (index, (layer, local)) in settings.windows(config, 4).enumerate() {
+                for (layer, local) in settings.windows(config, 4) {
                     if local {
                         layer.window = 8192;
                         layer.rope_base = settings.local_rope_base;
                     }
-                    if index % 4 == 3 {
-                        unrotated(layer);
-                    }
                 }
+            }
+            // Every fourth layer rotates nothing, unless the file says which.
+            let named = meta.file.get(&meta.key("attention.rope_pattern")).is_some();
+            let rotates = match named {
+                true => meta.flags("attention.rope_pattern", n_layer),
+                false => (0..n_layer)
+                    .map(|i| !config.chunked || i % 4 != 3)
+                    .collect(),
+            };
+            for (layer, _) in config.layers.iter_mut().zip(rotates).filter(|(_, r)| !r) {
+                unrotated(layer);
             }
         }
         // MiniCPM 5: gates on the attention output and, after the first
@@ -1076,7 +1100,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         }
         // Spark 2.5: a gate per head, and windowed layers.
         "spark2_5" => {
-            config.activation = Activation::Gelu;
+            config.activation = Activation::GeluExact;
             settings.make_windows(config, 0, true);
         }
         // Muse Glimmer: normalized embeddings, gates on the attention output,
@@ -1316,13 +1340,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.causal = false;
             config.embedding_norm = true;
             use_layer_norm(config, meta);
-            config.activation = match meta.text("hidden_activation") {
-                None | Some("gelu") => Activation::GeluExact,
-                Some("silu") => Activation::Silu,
-                Some(other) => {
-                    return Err(Error::unsupported(format!("the activation {other}")));
-                }
-            };
+            config.activation = named_activation(meta, Activation::GeluExact)?;
             let every = meta
                 .usize("attention.sliding_window_pattern")
                 .unwrap_or(3)
@@ -1478,19 +1496,22 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
         }
-        // EXAONE 4 normalizes as OLMo 2 does. In its largest model three of
-        // four layers are windowed, and only those rotate.
+        // EXAONE 4 normalizes as OLMo 2 does. Where it has windowed layers,
+        // only those rotate, by the angles of the whole model. They are three
+        // of four in its largest one, whose first files do not name the
+        // window.
         "exaone4" => {
             config.pre_norms = false;
-            if n_layer == 64 {
+            let window = match window {
+                0 if n_layer == 64 => 4096,
+                window => window,
+            };
+            let windowed = meta.window_pattern(n_layer, 4).contains(&true);
+            if window > 0 && windowed {
                 for (layer, local) in settings.windows(config, 4) {
-                    if local {
-                        settings.make_local(layer);
-                        layer.window = if window > 0 { window } else { 4096 };
-                        layer.rope_scale = rope_scale;
-                        layer.rope_factors = true;
-                    } else {
-                        unrotated(layer);
+                    match local {
+                        true => layer.window = window,
+                        false => unrotated(layer),
                     }
                 }
             }
@@ -1561,10 +1582,11 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             let base = config.layers[0].rope_base;
             settings.rotate_windows_only(config, 4, base)?;
         }
-        // Kolibri: experts in every layer, chosen by their biased scores and
-        // weighed by the sigmoid of the plain ones, and norms around both
-        // halves. Only the windowed layers rotate.
-        "kolibri1" => {
+        // Kolibri, whose newer files call it Bienenelfe: experts in every
+        // layer, chosen by their biased scores and weighed by the sigmoid of
+        // the plain ones, and norms around both halves. Only the windowed
+        // layers rotate.
+        "kolibri1" | "bienenelfe1" => {
             config.required = &[
                 "attn_q_norm",
                 "attn_k_norm",
@@ -1641,6 +1663,17 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                         layer.rope_base = base;
                         layer.stretched = false;
                     }
+                }
+            }
+        }
+        // Aion: Qwen 3 with windowed layers. These rotate by a base of their
+        // own, and nothing stretches it.
+        "aion" => {
+            settings.need_windows(config, 0)?;
+            for (layer, local) in settings.windows(config, 0) {
+                if local {
+                    settings.make_local(layer);
+                    rotate_plainly(layer);
                 }
             }
         }
@@ -1927,9 +1960,16 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.parallel = meta.file.tensor("blk.0.ffn_norm.weight").is_none();
         }
         // GPT-NeoX and Pythia: side by side, each behind its own norm.
+        // GPT-NeoX's model of 20 billion parameters has the approximation of
+        // GELU. Those made after it, like Pythia, have the exact one. Newer
+        // files name it.
         "gptneox" => {
             use_layer_norm(config, meta);
-            use_ungated(config, Activation::Gelu);
+            let other = match (n_layer, config.layers[0].n_ff) {
+                (44, 24576) => Activation::Gelu,
+                _ => Activation::GeluExact,
+            };
+            use_ungated(config, named_activation(meta, other)?);
             config.parallel = meta.bool("use_parallel_residual").unwrap_or(true);
         }
         // GPT-J: attention and an ungated GELU network side by side behind
@@ -1943,9 +1983,10 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.parallel = true;
         }
         // Falcon: side by side, behind one norm or two.
+        // Falcon's GELU is the exact one too.
         "falcon" => {
             use_layer_norm(config, meta);
-            use_ungated(config, Activation::Gelu);
+            use_ungated(config, Activation::GeluExact);
             config.parallel = true;
             if meta.file.tensor("blk.0.attn_norm_2.weight").is_some() {
                 config.attn_norm = "attn_norm_2";
@@ -1987,6 +2028,9 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             let (alpha_n, alpha_p) = (each("xielu.alpha_n")?, each("xielu.alpha_p")?);
             let (beta, eps) = (each("xielu.beta")?, each("xielu.eps")?);
             config.ungated = true;
+            // Version 1.5 reads images and sounds as tokens that it never
+            // writes. Its output matrix ends before them.
+            config.scored = Scored::First;
             for (index, layer) in config.layers.iter_mut().enumerate() {
                 layer.activation = Some(Activation::Xielu {
                     alpha_n: beta[index] + softplus(alpha_n[index]),

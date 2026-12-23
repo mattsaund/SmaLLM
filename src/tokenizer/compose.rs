@@ -40,7 +40,8 @@ const FAMILIES: [&str; 18] = [
 /// vocabulary of composed text, where the file itself does not say.
 pub(super) fn composes(family: &str, architecture: &str) -> bool {
     // Kolibri has a vocabulary of its own that is split into words as Qwen's.
-    FAMILIES.contains(&family) && architecture != "kolibri1"
+    // Bienenelfe is its newer name.
+    FAMILIES.contains(&family) && !matches!(architecture, "kolibri1" | "bienenelfe1")
 }
 
 /// The bits of a character in `DECOMPOSITIONS`, and of two of them.
@@ -276,6 +277,7 @@ mod tests {
     fn families_that_compose() {
         assert!(composes("qwen2", "qwen3"));
         assert!(!composes("qwen2", "kolibri1"));
+        assert!(!composes("qwen2", "bienenelfe1"));
         assert!(!composes("llama-bpe", "llama"));
         assert!(FAMILIES.is_sorted());
     }

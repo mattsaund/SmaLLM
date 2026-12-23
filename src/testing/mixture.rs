@@ -6,7 +6,7 @@ use super::{Rng, TinyModel, fitting, random_weights, type_id};
 use crate::gguf::testing::Builder;
 
 /// The architectures written here.
-pub(crate) const MIXTURES: [&str; 16] = [
+pub(crate) const MIXTURES: [&str; 17] = [
     "arctic",
     "beam",
     "cohere2moe",
@@ -16,6 +16,7 @@ pub(crate) const MIXTURES: [&str; 16] = [
     "grok",
     "grovemoe",
     "kolibri1",
+    "bienenelfe1",
     "laguna",
     "maion-coder",
     "maple",
@@ -260,7 +261,7 @@ impl TinyModel {
                 f.number("experts_per_group", 2);
                 f.float("expert_group_scale", 0.5);
             }
-            "kolibri1" => {
+            "kolibri1" | "bienenelfe1" => {
                 f.number("expert_gating_func", 2);
                 f.flag("expert_weights_norm", true);
             }
@@ -361,7 +362,7 @@ impl TinyModel {
         let name = |part: &str| format!("blk.{layer}.{part}");
         let norms: &[&str] = match self.arch {
             "arctic" => &["ffn_norm", "ffn_norm_exps"],
-            "beam" | "kolibri1" | "maion-coder" => {
+            "beam" | "kolibri1" | "bienenelfe1" | "maion-coder" => {
                 &["ffn_norm", "post_attention_norm", "post_ffw_norm"]
             }
             "cohere2moe" => &[],
@@ -411,6 +412,7 @@ impl TinyModel {
             "exaone-moe",
             "flint",
             "kolibri1",
+            "bienenelfe1",
             "laguna",
             "mimo2",
             "muse-spark",
@@ -424,6 +426,7 @@ impl TinyModel {
             "exaone-moe",
             "flint",
             "kolibri1",
+            "bienenelfe1",
             "laguna",
             "step35",
         ];

@@ -465,7 +465,8 @@ struct ExpertScratch {
     /// The shared expert's gate, one per row.
     shared_gates: Vec<f32>,
     /// The rows in the space the experts work in, and their output out of
-    /// it. Empty for models whose experts work on the hidden state.
+    /// it. Empty for models whose experts work on the hidden state. GroveMoE
+    /// keeps the input of its two mixtures in the latter.
     latent: Vec<f32>,
     latent_out: Vec<f32>,
     /// What routers pass on from block to block.
@@ -635,6 +636,7 @@ impl Scratch {
                 // where they work in a space of their own.
                 let width = most(|experts, _| experts.width(), d);
                 let latent = most(|experts, _| experts.latent_width(), 0);
+                let keeps_rows = latent > 0 || routing.chunks.is_some();
                 let mut routers = experts.clone().filter_map(|(w, _)| w.depth.as_ref());
                 ExpertScratch {
                     depth: routers.next().map_or(DepthScratch::default(), |router| {
@@ -642,7 +644,7 @@ impl Scratch {
                     }),
                     shared_gates: vec![0.0; batch],
                     latent: vec![0.0; batch * latent],
-                    latent_out: vec![0.0; if latent > 0 { batch * d } else { 0 }],
+                    latent_out: vec![0.0; if keeps_rows { batch * d } else { 0 }],
                     ..ExpertScratch::new(batch * count, pairs, [width, n_ff_expert])
                 }
             }
@@ -2287,6 +2289,9 @@ impl Pass<'_, '_> {
         match &w.latent {
             None => self.run_experts(w, spec, routing.used, h, s),
             Some(_) => self.run_latent(w, spec, rows, s),
+        }
+        if w.chunks.is_some() {
+            s.latent_out[..h.len()].copy_from_slice(h);
         }
 
         // A shared expert sees every row, scaled by its own gate. Then the

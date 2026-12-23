@@ -1,7 +1,7 @@
 //! The settings of draft models, which guess the next tokens of another
 //! model from what that one makes of the text. `model/draft.rs` runs them.
 
-use super::arch::Settings;
+use super::arch::{Settings, named_activation};
 use super::{Activation, Config};
 use crate::error::{Error, Result};
 
@@ -202,11 +202,8 @@ impl Draft {
         }
         config.causal = meta.bool("attention.causal").unwrap_or(false);
         config.activation = match meta.text("hidden_activation") {
-            None | Some("silu") => Activation::Silu,
-            Some("gelu") => Activation::GeluExact,
-            Some("gelu_pytorch_tanh") => Activation::Gelu,
             Some("swigluoai") => Activation::SwigluOai,
-            Some(other) => return Err(Error::unsupported(format!("DFlash with {other}"))),
+            _ => named_activation(meta, Activation::Silu)?,
         };
         let scale = |key: &str| meta.f32(key).filter(|&scale| scale != 0.0);
         config.embedding_scale = scale("embedding_scale").unwrap_or(1.0);
