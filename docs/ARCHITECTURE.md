@@ -441,15 +441,17 @@ apart came from memory 20 to 50 percent slower on a Cortex-A76.
 
 ### Rows of floats
 
-Weights that are floats, in 32 bits or 16, are multiplied as they are
-(`mul_f32` and its kin in each backend). Every output is one running sum with
-as many lanes as a register has. It is the same sum whatever else is computed
-beside it, so a token's results do not depend on its batch here either.
+Weights that are floats, in 32 bits, 16 or 8, are multiplied as they are
+(`mul_f32` and its kin in each backend). Those in 8 bits have factors beside
+them, one for a matrix or one for each of its rows, which the outputs are
+multiplied by at the end. Every output is one running sum with as many lanes as
+a register has. It is the same sum whatever else is computed beside it, so a
+token's results do not depend on its batch here either.
 
 A sum alone leaves a core waiting: a multiply-add takes four cycles, and two
 can start in each. So a batch's outputs are made in blocks whose sums fill the
 registers, three rows with four vectors on AVX2 and four with four on NEON.
-Rows of 16-bit floats are widened once for the whole batch. The inputs are
+Rows of smaller floats are widened once for the whole batch. The inputs are
 taken 1,024 at a time, which keeps the vectors in the first cache and a set of
 24 rows in the second. A lone vector meets four rows at a time, or two on ARM,
 and each row is read from its start to its end, since few long streams come

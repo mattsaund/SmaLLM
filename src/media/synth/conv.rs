@@ -264,6 +264,7 @@ impl ConvTranspose {
                 cols: inputs,
                 offset: 0,
                 row_bytes: inputs * width,
+                scales: None,
             },
             first_row: 0,
             rows: taps * outputs,

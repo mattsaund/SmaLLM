@@ -96,6 +96,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   1B comes after 0.22 seconds in place of 0.28, and ERNIE 4.5 0.3B's after 0.08
   in place of 0.16.
 - **`--mlock` works on Windows.**
+- Models in 8-bit floats (F8_E4M3) run, as `convert_hf_to_gguf.py` writes them
+  from checkpoints in FP8.
 - An argument that is not valid UTF-8 is refused with a message. It used to
   crash the program.
 

@@ -26,12 +26,11 @@ use std::ops::Range;
 
 use super::hyper::HyperScratch;
 use super::mamba::convolve_part;
-use super::{Pass, Phase, SharedOutput, each_row, read_row, rms_norm_in_place, rms_norm_unit};
+use super::{Pass, Phase, SharedOutput, each_row, rms_norm_in_place, rms_norm_unit};
 use crate::kernels::Kernels;
-use crate::model::engram::{EngramLayerWeights, EngramTable};
+use crate::model::engram::EngramLayerWeights;
 use crate::model::matmul::Target;
 use crate::model::media::is_media;
-use crate::tensor::f16::e4m3_to_f32;
 
 /// What Hy 4 Flash's norms divide by at least.
 const NORM_EPS: f32 = f32::EPSILON;
@@ -95,15 +94,7 @@ impl Pass<'_, '_> {
                 media[row - rows.start] = is_media(part.tokens[at]);
                 let out = &mut s.rows[(row - rows.start) * wide..][..wide];
                 for (&number, out) in picked.iter().zip(out.chunks_exact_mut(width)) {
-                    match &table.table {
-                        EngramTable::Rows(matrix) => read_row(map, matrix, number, out),
-                        EngramTable::Bytes(start) => {
-                            let bytes = &map.as_slice()[start + number * width..][..width];
-                            for (out, &byte) in out.iter_mut().zip(bytes) {
-                                *out = e4m3_to_f32(byte);
-                            }
-                        }
-                    }
+                    table.table.read(map, number, out);
                 }
                 if table.scale != 1.0 {
                     out.iter_mut().for_each(|value| *value *= table.scale);

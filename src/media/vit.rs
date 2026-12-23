@@ -1667,6 +1667,7 @@ pub(crate) fn matrix_of(projector: &Projector, name: &str, rows: usize) -> Resul
             cols,
             offset: tensor.offset,
             row_bytes,
+            scales: None,
         },
         first_row: 0,
         rows,

@@ -19,6 +19,8 @@ pub enum TensorType {
     F16,
     /// 16-bit brain float: the top half of an f32.
     BF16,
+    /// 8-bit float with 4 bits of exponent and 3 of mantissa.
+    F8E4M3,
     /// 4 bits per weight, one scale per 32.
     Q4_0,
     /// 4 bits per weight, one scale and one minimum per 32.
@@ -139,6 +141,7 @@ impl TensorType {
             40 => TensorType::Nvfp4,
             41 => TensorType::Q1_0,
             42 => TensorType::Q2_0,
+            43 => TensorType::F8E4M3,
             _ => return None,
         })
     }
@@ -149,6 +152,7 @@ impl TensorType {
             TensorType::F32 => "F32",
             TensorType::F16 => "F16",
             TensorType::BF16 => "BF16",
+            TensorType::F8E4M3 => "F8_E4M3",
             TensorType::Q4_0 => "Q4_0",
             TensorType::Q4_1 => "Q4_1",
             TensorType::Q5_0 => "Q5_0",
@@ -192,6 +196,7 @@ impl TensorType {
         match self {
             TensorType::F32 => 4,
             TensorType::F16 | TensorType::BF16 => 2,
+            TensorType::F8E4M3 => 1,
             TensorType::Q4_0 | TensorType::Iq4Nl => 18,
             TensorType::Q4_1 => 20,
             TensorType::Q5_0 => 22,
@@ -220,7 +225,9 @@ impl TensorType {
     /// The block grouping of this type.
     pub fn family(self) -> Family {
         match self {
-            TensorType::F32 | TensorType::F16 | TensorType::BF16 => Family::Float,
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
+                Family::Float
+            }
             TensorType::Q4_0
             | TensorType::Q4_1
             | TensorType::Q5_0

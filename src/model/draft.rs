@@ -140,6 +140,7 @@ pub(super) fn ends(file: &Gguf, config: &Config, draft: &Draft) -> Result<(Matri
         cols: d,
         offset: 0,
         row_bytes: 0,
+        scales: None,
     };
     let assists = draft.kind == DraftKind::Assistant;
     let token_embd = match file.tensor("token_embd.weight") {

@@ -182,7 +182,9 @@ pub(super) struct Layer {
     network_out_norm: Option<Vec<f32>>,
 }
 
-/// What mixes the rows of a layer.
+/// What mixes the rows of a layer. There are few layers, so its size does not
+/// matter.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Mixer {
     /// Boxed, as it is the larger by far.
     Attention(Box<Attention>),

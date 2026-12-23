@@ -721,6 +721,15 @@ impl Engine<'_> {
         self.pool.ranges(total_rows, grain, &|range| job.run(range));
 
         for target in targets.iter_mut() {
+            let (matrix, first) = (&target.linear.matrix, target.linear.first_row);
+            if matrix.scales.is_some() {
+                let rows = first..first + target.linear.rows;
+                let scales: Vec<f32> = rows.map(|row| matrix.scale(self.map, row)).collect();
+                for row in target.out.chunks_exact_mut(scales.len()) {
+                    let pairs = row.iter_mut().zip(&scales);
+                    pairs.for_each(|(value, scale)| *value *= scale);
+                }
+            }
             if let Some(bias) = &target.linear.bias {
                 for row in target.out.chunks_exact_mut(target.linear.rows) {
                     for (value, bias) in row.iter_mut().zip(bias) {
@@ -776,7 +785,7 @@ mod tests {
     use super::*;
     use crate::model::Matrix;
     use crate::tensor::f16::f32_to_f16;
-    use crate::testing::Rng;
+    use crate::testing::{Rng, f32_to_e4m3};
 
     /// A matrix of floats gives each vector of a batch the bits it gives
     /// the vector alone, and those are the products, whatever the backend.
@@ -789,17 +798,23 @@ mod tests {
         for (rows, cols) in [(5, 24), (70, 1024), (37, 2500)] {
             let weights = rng.floats(rows * cols, -1.0, 1.0);
             let x = rng.floats(11 * cols, -1.0, 1.0);
-            for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+            for ty in [
+                TensorType::F32,
+                TensorType::F16,
+                TensorType::BF16,
+                TensorType::F8E4M3,
+            ] {
                 let bytes: Vec<u8> = match ty {
                     TensorType::F32 => weights.iter().flat_map(|w| w.to_le_bytes()).collect(),
                     TensorType::F16 => weights
                         .iter()
                         .flat_map(|&w| f32_to_f16(w).to_le_bytes())
                         .collect(),
-                    _ => weights
+                    TensorType::BF16 => weights
                         .iter()
                         .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
                         .collect(),
+                    _ => weights.iter().map(|&w| f32_to_e4m3(w)).collect(),
                 };
                 let mut stored = vec![0.0; rows * cols];
                 quant::dequantize_row(ty, &bytes, &mut stored);
@@ -810,6 +825,7 @@ mod tests {
                         cols,
                         offset: 0,
                         row_bytes: ty.row_bytes(cols).unwrap(),
+                        scales: None,
                     },
                     first_row: 0,
                     rows,

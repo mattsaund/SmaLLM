@@ -24,7 +24,7 @@ use super::{
     ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4, Vectors,
 };
 use crate::tensor::TensorType;
-use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{E4M3, bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::low;
 use crate::tensor::quant::{self, Decoder, Group, Tile};
 
@@ -64,9 +64,11 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         mul_f32: mul_floats::<F32>,
         mul_f16: mul_floats::<F16>,
         mul_bf16: mul_floats::<BF16>,
+        mul_f8: mul_floats::<F8>,
         lone_rows: 4,
         widen_f16: widen::<F16>,
         widen_bf16: widen::<BF16>,
+        widen_f8: widen::<F8>,
         widen_q8,
         row_quant,
         row_quant4,
@@ -1809,6 +1811,7 @@ unsafe fn quantize(
 const F32: u8 = 0;
 const F16: u8 = 1;
 const BF16: u8 = 2;
+const F8: u8 = 3;
 
 /// Elements `i..i + 8` of a row of floats, as 32-bit ones.
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -1820,12 +1823,34 @@ unsafe fn eight<const KIND: u8>(row: *const u8, i: usize) -> __m256 {
             F32 => _mm256_loadu_ps(row.add(i * 4) as *const f32),
             F16 => _mm256_cvtph_ps(_mm_loadu_si128(row.add(i * 2) as *const __m128i)),
             // A brain float is the top 16 bits of an f32.
-            _ => {
+            BF16 => {
                 let shorts = _mm_loadu_si128(row.add(i * 2) as *const __m128i);
                 _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(shorts)))
             }
+            _ => eight_small(_mm_loadl_epi64(row.add(i) as *const __m128i)),
         }
     }
+}
+
+/// Eight 8-bit floats as 32-bit ones, for every byte that is a number. The
+/// exponent moves up by 120, the difference of the two biases. An exponent of
+/// zero stands for the same power of two as one of 1, without the leading one
+/// of the mantissa, which is taken off again. Rows of weights have many such
+/// small numbers, so they do not go through the slow path of a CPU for floats
+/// that are too small for a leading one of their own.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn eight_small(bytes: __m128i) -> __m256 {
+    let bytes = _mm256_cvtepu8_epi32(bytes);
+    let magnitude = _mm256_and_si256(bytes, _mm256_set1_epi32(0x7f));
+    let bits = _mm256_slli_epi32::<20>(magnitude);
+    let normal = _mm256_castsi256_ps(_mm256_add_epi32(bits, _mm256_set1_epi32(120 << 23)));
+    let next = _mm256_castsi256_ps(_mm256_add_epi32(bits, _mm256_set1_epi32(121 << 23)));
+    let small = _mm256_sub_ps(next, _mm256_set1_ps(1.0 / 64.0));
+    let is_small = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), magnitude));
+    let value = _mm256_blendv_ps(normal, small, is_small);
+    let sign = _mm256_and_si256(_mm256_slli_epi32::<24>(bytes), _mm256_set1_epi32(i32::MIN));
+    _mm256_or_ps(value, _mm256_castsi256_ps(sign))
 }
 
 /// Element `i` of a row of floats.
@@ -1836,7 +1861,8 @@ unsafe fn one<const KIND: u8>(row: *const u8, i: usize) -> f32 {
         match KIND {
             F32 => (row.add(i * 4) as *const f32).read_unaligned(),
             F16 => f16_to_f32((row.add(i * 2) as *const u16).read_unaligned()),
-            _ => bf16_to_f32((row.add(i * 2) as *const u16).read_unaligned()),
+            BF16 => bf16_to_f32((row.add(i * 2) as *const u16).read_unaligned()),
+            _ => E4M3[usize::from(*row.add(i))],
         }
     }
 }

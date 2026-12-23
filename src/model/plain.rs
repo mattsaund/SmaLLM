@@ -10,7 +10,7 @@ use crate::gguf::{Gguf, TensorInfo, Value, ValueType};
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
 pub use crate::testing::gelu_exact;
-use crate::testing::{Rng, fitting, random_weights, type_id};
+use crate::testing::{Rng, fitting, random_weights};
 
 /// Tokens in the vocabulary of a small model.
 pub const VOCAB: usize = 40;
@@ -67,7 +67,7 @@ impl Small {
         let ty = fitting(self.ty, cols);
         let data = random_weights(&mut self.rng, ty, rows * cols, magnitude);
         let dims = [cols as u64, rows as u64];
-        self.builder.tensor(name, &dims, type_id(ty), data);
+        self.builder.weights(name, &dims, ty, data);
     }
 
     /// A linear map, with a bias if it has one.
@@ -98,7 +98,7 @@ impl Small {
         let magnitude = 1.5 / (cols as f32).sqrt();
         let data = random_weights(&mut self.rng, ty, count * rows * cols, magnitude);
         let dims = [cols as u64, rows as u64, count as u64];
-        self.builder.tensor(name, &dims, type_id(ty), data);
+        self.builder.weights(name, &dims, ty, data);
     }
 
     /// The bytes of the file.

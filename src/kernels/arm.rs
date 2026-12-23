@@ -26,7 +26,7 @@ use super::{
     Vectors,
 };
 use crate::tensor::TensorType;
-use crate::tensor::f16::bf16_to_f32;
+use crate::tensor::f16::{E4M3, bf16_to_f32};
 use crate::tensor::low;
 use crate::tensor::quant::{self, Tile};
 
@@ -87,9 +87,11 @@ const fn kernels(
         mul_f32: mul_floats::<F32>,
         mul_f16: mul_floats::<F16>,
         mul_bf16: mul_floats::<BF16>,
+        mul_f8: mul_floats::<F8>,
         lone_rows: 2,
         widen_f16: widen::<F16>,
         widen_bf16: widen::<BF16>,
+        widen_f8: widen::<F8>,
         widen_q8: scalar::widen_q8,
         row_quant,
         row_quant4,
@@ -1071,6 +1073,7 @@ unsafe fn quantize(
 const F32: u8 = 0;
 const F16: u8 = 1;
 const BF16: u8 = 2;
+const F8: u8 = 3;
 
 /// Elements `i..i + 4` of a row of floats, as 32-bit ones.
 #[inline(always)]
@@ -1081,11 +1084,36 @@ unsafe fn four<const KIND: u8>(row: *const u8, i: usize) -> float32x4_t {
             F32 => vld1q_f32(row.add(i * 4) as *const f32),
             F16 => halves(row.add(i * 2)),
             // A brain float is the top 16 bits of an f32.
-            _ => {
+            BF16 => {
                 let shorts = vld1_u16(row.add(i * 2) as *const u16);
                 vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(shorts)))
             }
+            _ => {
+                let bytes = vdup_n_u32((row.add(i) as *const u32).read_unaligned());
+                four_small(vreinterpret_u8_u32(bytes))
+            }
         }
+    }
+}
+
+/// The first four of `bytes`, 8-bit floats, as 32-bit ones, for every byte that
+/// is a number. The exponent moves up by 120, the difference of the two biases.
+/// An exponent of zero stands for the same power of two as one of 1, without
+/// the leading one of the mantissa, which is taken off again.
+#[inline(always)]
+unsafe fn four_small(bytes: uint8x8_t) -> float32x4_t {
+    // SAFETY: NEON is part of every ARM CPU that this table is for.
+    unsafe {
+        let bytes = vmovl_u16(vget_low_u16(vmovl_u8(bytes)));
+        let magnitude = vandq_u32(bytes, vdupq_n_u32(0x7f));
+        let bits = vshlq_n_u32::<20>(magnitude);
+        let normal = vreinterpretq_f32_u32(vaddq_u32(bits, vdupq_n_u32(120 << 23)));
+        let next = vreinterpretq_f32_u32(vaddq_u32(bits, vdupq_n_u32(121 << 23)));
+        let small = vsubq_f32(next, vdupq_n_f32(1.0 / 64.0));
+        let is_small = vcltq_u32(magnitude, vdupq_n_u32(8));
+        let value = vreinterpretq_u32_f32(vbslq_f32(is_small, small, normal));
+        let sign = vshlq_n_u32::<24>(vbicq_u32(bytes, vdupq_n_u32(0x7f)));
+        vreinterpretq_f32_u32(vorrq_u32(value, sign))
     }
 }
 
@@ -1097,10 +1125,11 @@ unsafe fn one<const KIND: u8>(row: *const u8, i: usize) -> f32 {
         match KIND {
             F32 => (row.add(i * 4) as *const f32).read_unaligned(),
             F16 => half(row.add(i * 2)),
-            _ => {
+            BF16 => {
                 let short = (row.add(i * 2) as *const u16).read_unaligned();
                 bf16_to_f32(u16::from_le(short))
             }
+            _ => E4M3[usize::from(*row.add(i))],
         }
     }
 }

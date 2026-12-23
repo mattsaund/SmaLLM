@@ -327,9 +327,11 @@ fn table(unit: Unit) -> Kernels {
         mul_f32,
         mul_f16,
         mul_bf16,
+        mul_f8,
         lone_rows: 1,
         widen_f16,
         widen_bf16,
+        widen_f8: scalar::widen_f8,
         widen_q8,
         row_quant,
         row_quant4: |_| None,
@@ -1135,13 +1137,18 @@ unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
     }
 }
 
-/// The most elements of a row of 16-bit floats that are widened at once,
-/// where the row cannot be read as it is.
+/// The most elements of a row of floats that are widened at once, where the
+/// row cannot be read as it is.
 const WIDE: usize = 1024;
 
-/// The dot product of a row of 16-bit floats with a vector, by way of 32-bit
-/// ones: [`WIDE`] of them at a time.
-unsafe fn dot_widened(widen: Widen, row: *const u8, x: *const f32, n: usize) -> f32 {
+/// The dot product of a row of floats of `SIZE` bytes with a vector, by way of
+/// 32-bit ones: [`WIDE`] of them at a time.
+unsafe fn dot_widened<const SIZE: usize>(
+    widen: Widen,
+    row: *const u8,
+    x: *const f32,
+    n: usize,
+) -> f32 {
     let mut wide = [0.0f32; WIDE];
     let mut sum = 0.0;
     for from in (0..n).step_by(WIDE) {
@@ -1149,7 +1156,7 @@ unsafe fn dot_widened(widen: Widen, row: *const u8, x: *const f32, n: usize) -> 
         // SAFETY: the caller guarantees `n` elements behind both pointers,
         // and `wide` has room for `count`.
         unsafe {
-            widen(row.add(from * 2), wide.as_mut_ptr(), count);
+            widen(row.add(from * SIZE), wide.as_mut_ptr(), count);
             sum += dot(wide.as_ptr(), x.add(from), count);
         }
     }
@@ -1163,7 +1170,7 @@ unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
     unsafe {
         match has_half() && row as usize % 2 == 0 {
             true => dot_half(x, row.cast(), n),
-            false => dot_widened(scalar::widen_f16, row, x, n),
+            false => dot_widened::<2>(scalar::widen_f16, row, x, n),
         }
     }
 }
@@ -1184,6 +1191,18 @@ unsafe fn mul_f16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride:
 unsafe fn mul_bf16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
     // SAFETY: forwarded contract.
     unsafe { scalar::mul_each(row_bf16, a, x, n, out, out_stride) }
+}
+
+/// Row of 8-bit floats, which are looked up.
+unsafe fn row_f8(row: *const u8, x: *const f32, n: usize) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { dot_widened::<1>(scalar::widen_f8, row, x, n) }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f8(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::mul_each(row_f8, a, x, n, out, out_stride) }
 }
 
 /// See [`Widen`](super::Widen): half floats.
@@ -1271,7 +1290,7 @@ unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
 unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     if row as usize % 2 != 0 {
         // SAFETY: forwarded contract.
-        return unsafe { dot_widened(scalar::widen_bf16, row, x, n) };
+        return unsafe { dot_widened::<2>(scalar::widen_bf16, row, x, n) };
     }
     let out: f32;
     // SAFETY: the caller guarantees `n` elements behind both pointers.

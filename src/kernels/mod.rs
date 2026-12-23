@@ -168,12 +168,14 @@ pub struct Kernels {
     mul_f32: MulFloats,
     mul_f16: MulFloats,
     mul_bf16: MulFloats,
-    /// The rows of floats that those three read side by side for a lone
+    mul_f8: MulFloats,
+    /// The rows of floats that those four read side by side for a lone
     /// vector. Such rows come from memory, which is fastest when they are
     /// few, but each has one sum, and a sum alone leaves a core waiting.
     lone_rows: usize,
     widen_f16: Widen,
     widen_bf16: Widen,
+    widen_f8: Widen,
     widen_q8: Widen,
     row_quant: fn(TensorType) -> DotQuant,
     row_quant4: fn(TensorType) -> Option<DotQuant4>,
@@ -776,6 +778,7 @@ impl Kernels {
             TensorType::F32 => RowDot::Float(self.mul_f32),
             TensorType::F16 => RowDot::Float(self.mul_f16),
             TensorType::BF16 => RowDot::Float(self.mul_bf16),
+            TensorType::F8E4M3 => RowDot::Float(self.mul_f8),
             _ => RowDot::Quant((self.row_quant)(ty)),
         }
     }
@@ -792,11 +795,12 @@ impl Kernels {
         (self.row_quant4)(ty)
     }
 
-    /// Turns `bytes`, a row of `F32`, `F16` or `BF16`, into 32-bit floats.
+    /// Turns `bytes`, a row of floats of any size, into 32-bit ones.
     pub fn widen(&self, ty: TensorType, bytes: &[u8], out: &mut [f32]) {
         let widen = match ty {
             TensorType::F16 => self.widen_f16,
             TensorType::BF16 => self.widen_bf16,
+            TensorType::F8E4M3 => self.widen_f8,
             _ => {
                 assert_eq!(ty, TensorType::F32, "only floats can be widened");
                 assert_eq!(bytes.len(), out.len() * 4);
@@ -806,8 +810,8 @@ impl Kernels {
                 return;
             }
         };
-        assert_eq!(bytes.len(), out.len() * 2);
-        // SAFETY: `bytes` holds two bytes for each float of `out`.
+        assert_eq!(bytes.len(), out.len() * ty.block_bytes());
+        // SAFETY: `bytes` holds a float of type `ty` for each of `out`.
         unsafe { widen(bytes.as_ptr(), out.as_mut_ptr(), out.len()) }
     }
 
@@ -816,7 +820,9 @@ impl Kernels {
     /// of images and sounds come in take the backend's instructions.
     pub fn floats(&self, ty: TensorType, bytes: &[u8], out: &mut [f32]) {
         match ty {
-            TensorType::F32 | TensorType::F16 | TensorType::BF16 => self.widen(ty, bytes, out),
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
+                self.widen(ty, bytes, out)
+            }
             TensorType::Q8_0 => {
                 let (len, size) = (ty.block_len(), ty.block_bytes());
                 assert!(out.len() % len == 0 && bytes.len() == out.len() / len * size);

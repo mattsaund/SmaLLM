@@ -11,7 +11,7 @@ use std::slice;
 
 use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors};
 use crate::tensor::TensorType;
-use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{E4M3, bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Group, Tile};
 
 pub static KERNELS: Kernels = Kernels {
@@ -39,9 +39,11 @@ pub static KERNELS: Kernels = Kernels {
     mul_f32,
     mul_f16,
     mul_bf16,
+    mul_f8,
     lone_rows: 1,
     widen_f16,
     widen_bf16,
+    widen_f8,
     widen_q8,
     row_quant,
     row_quant4: |_| None,
@@ -84,9 +86,11 @@ pub static EXACT: Kernels = Kernels {
     mul_f32,
     mul_f16,
     mul_bf16,
+    mul_f8,
     lone_rows: 1,
     widen_f16,
     widen_bf16,
+    widen_f8,
     widen_q8,
     row_quant: exact::row_quant,
     row_quant4: |_| None,
@@ -1107,6 +1111,12 @@ unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     }
 }
 
+/// Row of 8-bit floats.
+unsafe fn row_f8(row: *const u8, x: *const f32, n: usize) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { row_float::<1>(row, x, n, |raw| E4M3[usize::from(raw[0])]) }
+}
+
 /// See [`MulFloats`](super::MulFloats): each output alone, with `dot`.
 #[inline(always)]
 pub(super) unsafe fn mul_each(
@@ -1147,6 +1157,12 @@ unsafe fn mul_bf16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride
     unsafe { mul_each(row_bf16, a, x, n, out, out_stride) }
 }
 
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f8(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { mul_each(row_f8, a, x, n, out, out_stride) }
+}
+
 /// Calls `convert` with the bytes of each of the `n` 16-bit floats of a row,
 /// and writes what it makes of them to `out`.
 #[inline(always)]
@@ -1174,6 +1190,21 @@ pub(super) unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
 pub(super) unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { widen(row, out, n, bf16_to_f32) }
+}
+
+/// See [`Widen`](super::Widen).
+pub(super) unsafe fn widen_f8(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees `n` bytes behind `row` and room for `n`
+    // floats at `out`.
+    let (row, out) = unsafe {
+        (
+            slice::from_raw_parts(row, n),
+            slice::from_raw_parts_mut(out, n),
+        )
+    };
+    for (value, &raw) in out.iter_mut().zip(row) {
+        *value = E4M3[usize::from(raw)];
+    }
 }
 
 /// See [`Widen`](super::Widen): blocks of a scale, a half float, and 32
@@ -1445,7 +1476,7 @@ pub(super) fn row_quant(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4,
         TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
-        TensorType::F32 | TensorType::F16 | TensorType::BF16 => {
+        TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
             unreachable!("float types use the float row kernels")
         }
     }
@@ -1546,7 +1577,7 @@ mod exact {
             TensorType::Nvfp4 => row_nvfp4,
             TensorType::Q1_0 => row_q1_0,
             TensorType::Q2_0 => row_q2_0,
-            TensorType::F32 | TensorType::F16 | TensorType::BF16 => {
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
                 unreachable!("float types use the float row kernels")
             }
         }

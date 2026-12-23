@@ -374,7 +374,8 @@ What is left for GPUs and NPUs is at the top of this page.
       per request (llama-server's `/lora-adapters`).
 - [x] Control vectors (`--control-vector file.gguf:scale`), checked against llama.cpp b12711 on four architectures.
 - [x] The weight formats NVFP4, Q1_0 and Q2_0, with AVX2 and NEON kernels for NVFP4 and Q2_0.
-- [ ] The weight format F8_E4M3, which llama.cpp added after b11846.
+- [x] The weight format F8_E4M3, with the factors of its rows. The logits of a dense model and of one with experts
+      match llama.cpp's (c2d2fc6).
 - [x] Models split across several GGUF files (`-00001-of-00004.gguf`), the way large models ship. `pull` gets all
       the files, and they are mapped as one.
 

@@ -28,7 +28,7 @@ use super::{Projector, SharedOut};
 use crate::gguf::Mapping;
 use crate::kernels::{GEMM_COLS, GEMM_ROWS, Kernels};
 use crate::model::Linear;
-use crate::tensor::TensorType;
+use crate::tensor::{Family, TensorType};
 
 /// Inputs packed at a time. A panel of them is 16 KiB.
 const DEPTH: usize = 256;
@@ -76,10 +76,10 @@ fn unit_of(n: usize, outputs: usize, threads: usize) -> (usize, usize) {
     (down * ROWS, across)
 }
 
-/// Whether a matrix of this type holds floats of 32 or 16 bits, which the
-/// engine's multiply keeps as floats too: a few rows meet it faster there.
+/// Whether a matrix of this type holds floats, which the engine's multiply
+/// keeps as floats too: a few rows meet it faster there.
 pub(crate) fn takes(ty: TensorType) -> bool {
-    matches!(ty, TensorType::F32 | TensorType::F16 | TensorType::BF16)
+    ty.family() == Family::Float
 }
 
 /// Whether [`multiply`] can read a matrix of this type: one whose blocks
@@ -264,6 +264,7 @@ mod tests {
                         cols,
                         offset: 0,
                         row_bytes,
+                        scales: None,
                     },
                     first_row: 1,
                     rows: outputs,

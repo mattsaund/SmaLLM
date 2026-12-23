@@ -166,6 +166,18 @@ pub(crate) fn set_scales(rng: &mut Rng, ty: TensorType, row: &mut [u8], magnitud
     }
 }
 
+/// The 8-bit float (E4M3) nearest to `value`, the even one of two.
+pub(crate) fn f32_to_e4m3(value: f32) -> u8 {
+    let size = value.abs().min(448.0);
+    // The distance of two neighbors, a power of two: an eighth of the largest
+    // power that is not above `size`, or that of the smallest numbers.
+    let power = ((size.to_bits() >> 23) as i32 - 127).max(-6);
+    let steps = (size / 2f32.powi(power - 3)).round_ties_even() as i32;
+    // From 8 on, the steps have the leading one that belongs to the exponent.
+    let byte = (power + 6) * 8 + steps;
+    byte as u8 | if value.is_sign_negative() { 0x80 } else { 0 }
+}
+
 /// The bytes of `n` random weights of type `ty`.
 pub(crate) fn random_weights(rng: &mut Rng, ty: TensorType, n: usize, magnitude: f32) -> Vec<u8> {
     match ty {
@@ -184,6 +196,10 @@ pub(crate) fn random_weights(rng: &mut Rng, ty: TensorType, n: usize, magnitude:
             .iter()
             .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
             .collect(),
+        TensorType::F8E4M3 => {
+            let values = rng.floats(n, -magnitude, magnitude);
+            values.into_iter().map(f32_to_e4m3).collect()
+        }
         _ => {
             let mut bytes = rng.bytes(ty.row_bytes(n).expect("whole blocks"));
             // Quantized values reach about 127, so the scale carries the
@@ -1216,12 +1232,11 @@ impl TinyModel {
             .f32s("tokenizer.ggml.scores", &vec![0.0; self.n_vocab])
             .i32s("tokenizer.ggml.token_type", &types);
 
-        let id = type_id(self.ty);
         let mut matrix =
             |builder: &mut Builder, name: &str, rows: usize, cols: usize, magnitude: f32| {
                 let ty = fitting(self.ty, cols);
                 let data = random_weights(&mut rng, ty, rows * cols, magnitude);
-                builder.tensor(name, &[cols as u64, rows as u64], type_id(ty), data);
+                builder.weights(name, &[cols as u64, rows as u64], ty, data);
             };
         let weight_scale = 1.5 / (d as f32).sqrt();
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d, 1.0);
@@ -1371,7 +1386,7 @@ impl TinyModel {
                         let n = n_head * rows * cols;
                         let data = random_weights(&mut head_rng, ty, n, latent_scale);
                         let dims = [cols as u64, rows as u64, n_head as u64];
-                        builder.tensor(&name(part), &dims, type_id(ty), data);
+                        builder.weights(&name(part), &dims, ty, data);
                     };
                     per_head(&mut builder, "attn_k_b.weight", rank, nope);
                     per_head(&mut builder, "attn_v_b.weight", value, rank);
@@ -1477,7 +1492,7 @@ impl TinyModel {
                     let n = count * rows * cols;
                     let data = random_weights(&mut expert_rng, self.ty, n, weight_scale);
                     let dims = [cols as u64, rows as u64, count as u64];
-                    builder.tensor(&name(part), &dims, id, data);
+                    builder.weights(&name(part), &dims, self.ty, data);
                 };
                 if self.fused_experts {
                     stacked(&mut builder, "ffn_gate_up_exps.weight", 2 * n_ff, d);
@@ -2116,7 +2131,7 @@ impl TinyModel {
             };
             let magnitude = 1.5 / (cols as f32).sqrt();
             let data = random_weights(&mut rng, ty, rows * cols, magnitude);
-            builder.tensor(name, &[cols as u64, rows as u64], type_id(ty), data);
+            builder.weights(name, &[cols as u64, rows as u64], ty, data);
         };
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d);
         // Mamba models tie the output to the embeddings.
@@ -2275,12 +2290,11 @@ impl TinyModel {
             .u32("tokenizer.ggml.eos_token_id", 0);
 
         // The large matrices, in the model's type.
-        let id = type_id(self.ty);
         let mut rng = Rng(self.seed);
         let mut matrix =
             |builder: &mut Builder, name: &str, rows: usize, cols: usize, magnitude: f32| {
                 let data = random_weights(&mut rng, self.ty, rows * cols, magnitude);
-                builder.tensor(name, &[cols as u64, rows as u64], id, data);
+                builder.weights(name, &[cols as u64, rows as u64], self.ty, data);
             };
         let scale = |width: usize| 1.5 / (width as f32).sqrt();
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d, 1.0);

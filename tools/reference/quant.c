@@ -30,7 +30,7 @@
 #define ROWS 2
 #define COLS 256
 
-// Every quantized format SmaLLM reads. A new format goes at the end: the
+// Every quantized format SmaLLM reads, and the 8-bit floats. A new format goes at the end: the
 // rows come from one stream of random numbers, so the formats before it
 // keep the vectors they have.
 static const enum ggml_type TYPES[] = {
@@ -45,6 +45,7 @@ static const enum ggml_type TYPES[] = {
     GGML_TYPE_TQ1_0,   GGML_TYPE_TQ2_0,
     GGML_TYPE_MXFP4,
     GGML_TYPE_NVFP4,   GGML_TYPE_Q1_0,   GGML_TYPE_Q2_0,
+    GGML_TYPE_F8_E4M3,
 };
 
 // The formats that round each weight to -1, 0 or 1 times the largest

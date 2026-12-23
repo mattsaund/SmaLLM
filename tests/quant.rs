@@ -76,7 +76,7 @@ fn same(a: f32, b: f32) -> bool {
 
 #[test]
 fn every_format_expands_to_the_floats_of_ggml() {
-    for ty in FORMATS {
+    for ty in FORMATS.into_iter().chain([TensorType::F8E4M3]) {
         let Vectors { blocks, floats } = vectors(ty);
         let mut got = vec![f32::NAN; floats.len()];
         dequantize_row(ty, &blocks, &mut got);
@@ -114,7 +114,7 @@ fn the_tile_route_sees_the_same_weights() {
 #[test]
 fn the_vectors_are_worth_checking() {
     // Guards the vectors themselves: a file of zeros would prove nothing.
-    for ty in FORMATS {
+    for ty in FORMATS.into_iter().chain([TensorType::F8E4M3]) {
         let Vectors { floats, .. } = vectors(ty);
         let nonzero = floats.iter().filter(|v| **v != 0.0).count();
         assert!(2 * nonzero > floats.len(), "{}: mostly zeros", ty.name());

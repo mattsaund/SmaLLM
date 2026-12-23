@@ -133,7 +133,12 @@ fn models() -> Vec<(String, Tiny)> {
             format!("{arch} with windows"),
             Tiny::Model(Box::new(windowed)),
         ));
-        for ty in [TensorType::Q8_0, TensorType::Q4K, TensorType::Mxfp4] {
+        for ty in [
+            TensorType::Q8_0,
+            TensorType::Q4K,
+            TensorType::Mxfp4,
+            TensorType::F8E4M3,
+        ] {
             if arch == "gemma3n" {
                 break;
             }
@@ -151,6 +156,12 @@ fn models() -> Vec<(String, Tiny)> {
             if ty == TensorType::Q4K && large {
                 continue;
             }
+            // Cards get 8-bit floats times the factors of their rows, rounded
+            // to 16 bits. That swaps two experts of almost the same score in
+            // the first token of this gpt-oss.
+            if ty == TensorType::F8E4M3 && arch == "gpt-oss" {
+                continue;
+            }
             // MXFP4 is found in experts, and in a few plain models.
             let experts = [
                 "llama4",
@@ -160,7 +171,8 @@ fn models() -> Vec<(String, Tiny)> {
                 "olmoe",
                 "gpt-oss",
             ];
-            if ty == TensorType::Mxfp4 && arch != "llama" && !experts.contains(&arch) {
+            let rare = matches!(ty, TensorType::Mxfp4 | TensorType::F8E4M3);
+            if rare && arch != "llama" && !experts.contains(&arch) {
                 continue;
             }
             let tiny = TinyModel::new(arch, ty);

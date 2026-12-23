@@ -2,9 +2,9 @@
 //! and every other backend against the scalar kernels.
 
 use super::*;
-use crate::tensor::f16::{f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{e4m3_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{Tile, dequantize_row};
-use crate::testing::{Rng, erf, gelu_exact, random_weights, set_scales};
+use crate::testing::{Rng, erf, f32_to_e4m3, gelu_exact, random_weights, set_scales};
 
 const QUANT_TYPES: [TensorType; 25] = [
     TensorType::Q4_0,
@@ -293,8 +293,38 @@ fn stored(ty: TensorType, values: &[f32]) -> Vec<u8> {
             let brains = values.iter().map(|w| (w.to_bits() >> 16) as u16);
             brains.flat_map(|brain| brain.to_le_bytes()).collect()
         }
+        TensorType::F8E4M3 => values.iter().map(|&w| f32_to_e4m3(w)).collect(),
         _ => panic!("{} is not a type of floats", ty.name()),
     }
+}
+
+/// The types of floats that weights have.
+const FLOATS: [TensorType; 4] = [
+    TensorType::F32,
+    TensorType::F16,
+    TensorType::BF16,
+    TensorType::F8E4M3,
+];
+
+/// Every 8-bit float but the two that are not numbers becomes what it stands
+/// for, and comes back from there.
+#[test]
+fn small_floats_are_widened_exactly() {
+    let bytes: Vec<u8> = (0..=u8::MAX).filter(|byte| byte & 0x7f != 0x7f).collect();
+    let values: Vec<f32> = bytes.iter().map(|&byte| e4m3_to_f32(byte)).collect();
+    for kernels in available() {
+        for n in [bytes.len(), 13, 5] {
+            let mut wide = vec![0.0; n];
+            kernels.widen(TensorType::F8E4M3, &bytes[..n], &mut wide);
+            assert_eq!(wide, values[..n], "{}", kernels.name);
+        }
+    }
+    assert_eq!(stored(TensorType::F8E4M3, &values), bytes);
+    // Halfway between two, and beyond the largest.
+    assert_eq!(f32_to_e4m3(1.0 + 1.0 / 16.0), 0x38);
+    assert_eq!(f32_to_e4m3(1.0 + 3.0 / 16.0), 0x3a);
+    assert_eq!(f32_to_e4m3(1.96), 0x40);
+    assert_eq!(f32_to_e4m3(-1e9), 0xfe);
 }
 
 /// An output of rows of floats has the same bits whatever else is computed
@@ -305,7 +335,7 @@ fn float_rows_give_the_same_in_any_company() {
     let mut rng = Rng(29);
     let (most_rows, most_vectors) = (14, 9);
     for kernels in available() {
-        for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+        for ty in FLOATS {
             let RowDot::Float(multiply) = kernels.row_dot(ty) else {
                 panic!("{ty:?} is a float type");
             };
@@ -1073,7 +1103,7 @@ fn float_rows_match_the_definition() {
             let weights = rng.floats(n, -2.0, 2.0);
             let x = rng.floats(n, -2.0, 2.0);
 
-            for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+            for ty in FLOATS {
                 let row = stored(ty, &weights);
                 let mut values = vec![0.0; n];
                 dequantize_row(ty, &row, &mut values);

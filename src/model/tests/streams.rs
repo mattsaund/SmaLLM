@@ -2463,13 +2463,12 @@ fn tables_of_small_floats_are_read_and_checked() {
     let got = logits(&model, &tokens, 2, 8);
     let error = relative_error(&got, &oracle(&tiny, &tokens));
     assert!(error < 1e-4, "{error}");
-    // Nothing is multiplied by matrices of them.
+    // What is multiplied by a matrix of them needs the factors of its rows.
     let mut wrong = tiny.clone();
     let matrix = wrong.tensors.get_mut("blk.1.ple_value.weight").unwrap();
     matrix.data = Data::Bytes(vec![0x38; matrix.dims.iter().product()]);
     let error = Model::from_bytes(wrong.file()).err().unwrap().to_string();
-    assert!(error.contains("F8_E4M3"), "{error}");
-    // The file reader does not know how long they are.
+    assert!(error.contains("has no scale"), "{error}");
     let mut wrong = tiny.clone();
     wrong.tensors.get_mut(name).unwrap().dims.reverse();
     assert!(Model::from_bytes(wrong.file()).is_err());

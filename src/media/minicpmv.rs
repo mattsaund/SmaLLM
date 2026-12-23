@@ -97,7 +97,9 @@ struct InnerMerger {
     down: Linear,
 }
 
-/// What makes the language model's rows of a piece's patches.
+/// What makes the language model's rows of a piece's patches. There is one, so
+/// its size does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Projection {
     /// MiniCPM-V 2.5 to 4.5's resampler, boxed for its size.
     Resampler(Box<Resampler>),

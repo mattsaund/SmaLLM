@@ -69,8 +69,8 @@ the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa).
 llama.cpp's own tokenizer test texts pass on every vocabulary it ships that
 uses one of these, and on RWKV's.
 
-**Weights.** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
-Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+**Weights.** F32, F16, BF16, F8_E4M3, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
+Q4_K, Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
 IQ3_S, IQ4_NL and IQ4_XS, the ternary TQ1_0 and TQ2_0, MXFP4, NVFP4, and the
 1- and 2-bit Q1_0 and Q2_0.
 Dequantization is bit-exact with ggml for every format, checked by

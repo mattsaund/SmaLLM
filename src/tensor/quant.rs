@@ -22,7 +22,7 @@
 //! ggml quantized.
 
 use super::TensorType;
-use super::f16::{bf16_to_f32, f16_to_f32};
+use super::f16::{E4M3, bf16_to_f32, f16_to_f32};
 use super::iq_tables::{
     IQ1S_GRID, IQ1S_LEVELS, IQ2_LEVELS, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
 };
@@ -163,7 +163,7 @@ pub fn unsigned_range(ty: TensorType) -> Option<(i8, u8)> {
         | TensorType::Tq1_0
         | TensorType::Mxfp4
         | TensorType::Nvfp4 => None,
-        TensorType::F32 | TensorType::F16 | TensorType::BF16 => None,
+        TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => None,
     }
 }
 
@@ -408,7 +408,7 @@ impl Tile {
 /// The decoder for a quantized type, or `None` for float types.
 pub fn decoder(ty: TensorType) -> Option<Decoder> {
     Some(match ty {
-        TensorType::F32 | TensorType::F16 | TensorType::BF16 => return None,
+        TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => return None,
         TensorType::Q4_0 => decode_q4_0,
         TensorType::Q4_1 => decode_q4_1,
         TensorType::Q5_0 => decode_q5_0,
@@ -455,6 +455,11 @@ pub fn dequantize_row(ty: TensorType, bytes: &[u8], out: &mut [f32]) {
         TensorType::BF16 => {
             for (value, raw) in out.iter_mut().zip(bytes.chunks_exact(2)) {
                 *value = bf16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+            }
+        }
+        TensorType::F8E4M3 => {
+            for (value, &raw) in out.iter_mut().zip(bytes) {
+                *value = E4M3[usize::from(raw)];
             }
         }
         _ => {
@@ -1227,6 +1232,8 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         dequantize_row(TensorType::BF16, &bytes, &mut out);
+        assert_eq!(out, [1.0, -2.0]);
+        dequantize_row(TensorType::F8E4M3, &[0x38, 0xc0], &mut out);
         assert_eq!(out, [1.0, -2.0]);
     }
 

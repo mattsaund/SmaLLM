@@ -820,6 +820,8 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
 pub(crate) mod testing {
     //! A minimal GGUF writer, for building model files inside tests.
 
+    use crate::tensor::TensorType;
+
     /// Accumulates metadata and tensors, then serializes them.
     #[derive(Clone, Default)]
     pub struct Builder {
@@ -935,6 +937,24 @@ pub(crate) mod testing {
             self.tensors
                 .push((name.to_string(), dims.to_vec(), type_id, data));
             self
+        }
+
+        /// Adds random weights. Those in 8-bit floats get the factors of their
+        /// rows: by turns one for all, one for each row, and one for each of
+        /// the matrices that are stacked in the tensor.
+        pub fn weights(&mut self, name: &str, dims: &[u64], ty: TensorType, data: Vec<u8>) {
+            self.tensor(name, dims, crate::testing::type_id(ty), data);
+            let (Some(name), TensorType::F8E4M3) = (name.strip_suffix(".weight"), ty) else {
+                return;
+            };
+            let dims = match self.tensors.len() / 2 % 3 {
+                0 => vec![1],
+                1 => dims[1..].to_vec(),
+                _ => vec![dims.get(2).copied().unwrap_or(1)],
+            };
+            let count = dims.iter().product::<u64>();
+            let scales: Vec<f32> = (0..count).map(|n| 0.7 + (n % 7) as f32 / 9.0).collect();
+            self.tensor_f32(&format!("{name}.scale"), &dims, &scales);
         }
 
         /// Adds an f32 tensor from its values.

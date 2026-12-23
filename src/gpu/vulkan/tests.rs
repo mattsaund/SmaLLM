@@ -59,7 +59,7 @@ fn matvec_multiplies_every_format() {
         for out in packed.chunks_exact_mut(4 * quads) {
             let row = random_weights(&mut rng, ty, cols, 1.0);
             assert_eq!(row.len(), row_bytes);
-            pack_row(format, ty, cols, &row, &mut decoded, out);
+            pack_row(format, ty, cols, (&row, 1.0), &mut decoded, out);
             let mut values = vec![0.0; cols];
             dequantize_row(ty, &row, &mut values);
             weights.push(values);
@@ -556,7 +556,7 @@ fn rows_do_not_depend_on_how_many_there_are() {
         let mut decoded = DecodedRow::default();
         for out in packed.chunks_exact_mut(4 * quads) {
             let row = random_weights(&mut rng, ty, cols, 1.0);
-            pack_row(format, ty, cols, &row, &mut decoded, out);
+            pack_row(format, ty, cols, (&row, 1.0), &mut decoded, out);
         }
         let bytes: Vec<u8> = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
         let padded = vulkan

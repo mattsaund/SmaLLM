@@ -14,6 +14,7 @@
 //! of sixteen levels, which the shaders look up.
 
 use crate::tensor::TensorType;
+use crate::tensor::f16::{E4M3, f32_to_f16};
 use crate::tensor::quant::{DecodedRow, decode_row};
 
 /// A format as the shaders number them.
@@ -44,7 +45,9 @@ impl Format {
     pub fn of(ty: TensorType) -> Format {
         match ty {
             TensorType::F32 => Format::F32,
-            TensorType::F16 => Format::F16,
+            // 8-bit floats become 16-bit ones, times the factor of their row.
+            // The rounding is a hundredth of the format's own.
+            TensorType::F16 | TensorType::F8E4M3 => Format::F16,
             TensorType::BF16 => Format::Bf16,
             TensorType::Q4_0 => Format::Q4_0,
             TensorType::Q4_1 => Format::Q4_1,
@@ -148,12 +151,13 @@ fn k_head(block: &[u8]) -> [u32; 4] {
 
 /// Packs one row of `cols` weights of type `ty` into `out`, which holds as
 /// many words as `format` takes. That is the type's own format, or the wide
-/// one, which every type can be read in. `decoded` is scratch.
+/// one, which every type can be read in. The row comes with the factor that
+/// 8-bit floats have, which is 1 for the other types. `decoded` is scratch.
 pub fn pack_row(
     format: Format,
     ty: TensorType,
     cols: usize,
-    row: &[u8],
+    (row, scale): (&[u8], f32),
     decoded: &mut DecodedRow,
     out: &mut [u32],
 ) {
@@ -168,6 +172,10 @@ pub fn pack_row(
                 *out = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
             }
             return;
+        }
+        Format::F16 if ty == TensorType::F8E4M3 => {
+            let half = |&raw: &u8| u32::from(f32_to_f16(scale * E4M3[usize::from(raw)]));
+            return put_halves(row.iter().map(half), out);
         }
         Format::F16 | Format::Bf16 => {
             let halves = row.chunks_exact(2).map(|half| u16_at(half, 0));

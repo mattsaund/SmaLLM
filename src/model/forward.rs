@@ -74,7 +74,6 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use crate::kernels::{self, Kernels, exp_approx, tanh_approx};
-use crate::tensor::quant::dequantize_row;
 use crate::threads::{ThreadPool, default_batch_threads, default_threads};
 
 use super::Model;
@@ -373,12 +372,7 @@ fn split_gates(rows: &mut [f32], gates: &mut [f32], q_dim: usize, head_dim: usiz
 
 /// Reads row `row` of `matrix` as f32.
 pub(super) fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
-    let start = matrix.offset + row * matrix.row_bytes;
-    dequantize_row(
-        matrix.ty,
-        &map.as_slice()[start..start + matrix.row_bytes],
-        out,
-    );
+    matrix.read(map, row, out);
 }
 
 /// Buffers of the attention blocks, sized for a full batch.

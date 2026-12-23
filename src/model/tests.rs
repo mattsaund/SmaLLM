@@ -209,6 +209,7 @@ mod oracle {
 
     use super::super::weights::Norm;
     use super::super::*;
+    use crate::tensor::TensorType;
     use crate::tensor::quant::dequantize_row;
 
     /// Where rows stand where they are not where text would, for
@@ -254,6 +255,24 @@ mod oracle {
         logits
     }
 
+    /// What a file has beside a matrix of 8-bit floats: a factor for all of
+    /// it, for each row, or for each run of rows. Row `row`'s, or 1.
+    fn factor(model: &Model, matrix: &Matrix, row: usize) -> f64 {
+        let file = model.gguf();
+        let mut tensors = file.tensors().iter();
+        let weights = tensors.find(|tensor| tensor.offset == matrix.offset);
+        let name = &weights.expect("the matrix is there").name;
+        match file.tensor(&name.replace(".weight", ".scale")) {
+            Some(tensor) if matrix.ty == TensorType::F8E4M3 => {
+                let factors = file.tensor_data(tensor).chunks_exact(4);
+                let run = matrix.rows / factors.len();
+                let factor = factors.clone().nth(row / run).unwrap();
+                f64::from(f32::from_le_bytes(factor.try_into().unwrap()))
+            }
+            _ => 1.0,
+        }
+    }
+
     /// Applies a linear map to one vector.
     fn apply(model: &Model, linear: &Linear, x: &[f64]) -> Vec<f64> {
         let matrix = &linear.matrix;
@@ -264,6 +283,7 @@ mod oracle {
                 let start = matrix.offset + (linear.first_row + r) * matrix.row_bytes;
                 dequantize_row(matrix.ty, &data[start..start + matrix.row_bytes], &mut row);
                 let dot: f64 = row.iter().zip(x).map(|(w, v)| *w as f64 * v).sum();
+                let dot = dot * factor(model, matrix, linear.first_row + r);
                 dot + linear.bias.as_ref().map_or(0.0, |bias| bias[r] as f64)
             })
             .collect()
@@ -275,7 +295,8 @@ mod oracle {
         let mut out = vec![0.0f32; matrix.cols];
         let start = matrix.offset + row * matrix.row_bytes;
         dequantize_row(matrix.ty, &data[start..start + matrix.row_bytes], &mut out);
-        out.iter().map(|v| *v as f64).collect()
+        let factor = factor(model, matrix, row);
+        out.iter().map(|v| *v as f64 * factor).collect()
     }
 
     /// A whole tensor of the file, as stored.
@@ -2277,13 +2298,29 @@ fn float_models_match_the_oracle() {
 }
 
 #[test]
-fn half_float_models_match_the_oracle() {
-    for ty in [TensorType::F16, TensorType::BF16] {
-        let model = load(&TinyModel::new("llama", ty));
-        let expected = oracle::logits(&model, &PROMPT);
-        let error = relative_error(&logits(&model, &PROMPT, 2, 4), &expected);
-        assert!(error < 2e-4, "{}: error {error}", ty.name());
+fn small_float_models_match_the_oracle() {
+    for ty in [TensorType::F16, TensorType::BF16, TensorType::F8E4M3] {
+        for arch in ["llama", "qwen2moe", "granitemoe"] {
+            let model = load(&TinyModel::new(arch, ty));
+            let expected = oracle::logits(&model, &PROMPT);
+            let error = relative_error(&logits(&model, &PROMPT, 2, 4), &expected);
+            assert!(error < 2e-4, "{arch} {}: error {error}", ty.name());
+        }
     }
+}
+
+/// Weights in 8-bit floats mean nothing without the factors of their rows.
+#[test]
+fn small_floats_need_their_factors() {
+    let mut model = TinyModel::new("llama", TensorType::F8E4M3).build();
+    let name = b"blk.1.ffn_down.scale";
+    let at = model.windows(name.len()).position(|bytes| bytes == name);
+    model[at.unwrap() + name.len() - 1] = b'!';
+    let error = Model::from_bytes(model).err().unwrap().to_string();
+    assert!(
+        error.contains("blk.1.ffn_down.weight is in 8-bit floats and has no scale"),
+        "{error}"
+    );
 }
 
 #[test]
