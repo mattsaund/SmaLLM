@@ -46,6 +46,9 @@ pub(super) struct Channels {
     think: Vec<(u32, u32)>,
     /// Which of them the reasoning opened with.
     pair: usize,
+    /// Whether the reasoning is over: the model has ended it, or the prompt
+    /// did for a model that is not to think.
+    closed: bool,
     /// K2 Horizon's `<ifm|tool_calls>`, which ends the reasoning too.
     cut: Option<u32>,
     /// Gemma 4's `<|channel>` and `<channel|>`.
@@ -124,9 +127,12 @@ impl Channels {
             Some(_) => To::Reasoning,
             None => To::Answer,
         };
+        let mut closers: Vec<u32> = think.iter().map(|&(_, close)| close).collect();
+        closers.extend(gemma.map(|(_, close)| close));
         let mut channels = Channels {
             think,
             pair: opened.unwrap_or(0),
+            closed: closes_thought(&closers, prompt, tokenizer),
             cut: find("<ifm|tool_calls>"),
             gemma,
             naming: false,
@@ -215,11 +221,14 @@ impl Channels {
     }
 
     /// The tokens that may come before an answer, such as the one that opens
-    /// the reasoning.
+    /// the reasoning. Once that is over it is not opened again. A model that is
+    /// held to a grammar may prefer that to anything the grammar allows, and
+    /// would do it without end.
     pub fn markers(&self) -> Vec<u32> {
-        let mut markers = Vec::new();
-        markers.extend(self.think.iter().map(|&(open, _)| open));
-        markers.extend(self.gemma.map(|(open, _)| open));
+        let mut markers = match self.closed {
+            true => Vec::new(),
+            false => self.openers(),
+        };
         markers.extend(self.harmony.into_iter().flatten());
         markers.extend(self.inkling.into_iter().flatten());
         markers.extend(self.muse.into_iter().flatten());
@@ -227,9 +236,17 @@ impl Channels {
         markers
     }
 
+    /// The tokens that open the reasoning, `<think>` and those like it.
+    fn openers(&self) -> Vec<u32> {
+        let mut openers: Vec<u32> = self.think.iter().map(|&(open, _)| open).collect();
+        openers.extend(self.gemma.map(|(open, _)| open));
+        openers
+    }
+
     /// The tokens that stand around the reasoning.
     pub fn around(&self) -> Vec<u32> {
         let mut around = self.markers();
+        around.extend(self.openers());
         around.extend(self.think.iter().map(|&(_, close)| close));
         around.extend(self.gemma.map(|(_, close)| close));
         around
@@ -363,6 +380,7 @@ impl Channels {
             true => To::Reasoning,
             false => To::Answer,
         };
+        self.closed |= !reasoning;
         self.fresh = true;
     }
 
@@ -384,6 +402,19 @@ fn opens_thought(think: &[(u32, u32)], prompt: &[u32]) -> Option<usize> {
     });
     let (pair, token) = tags.next()?;
     (think[pair].0 == token).then_some(pair)
+}
+
+/// Whether `prompt` ends with reasoning that is over: with one of `closers`, and
+/// nothing but white space after it. Those of models that can think or not end
+/// that way when they are not to.
+fn closes_thought(closers: &[u32], prompt: &[u32], tokenizer: &Tokenizer) -> bool {
+    let is_blank = |token: u32| {
+        let mut piece = Vec::new();
+        tokenizer.append_piece(token, true, &mut piece);
+        !piece.is_empty() && piece.trim_ascii().is_empty()
+    };
+    let last = prompt.iter().rev().find(|&&token| !is_blank(token));
+    last.is_some_and(|token| closers.contains(token))
 }
 
 #[cfg(test)]
@@ -414,6 +445,7 @@ pub(super) mod tests {
         Channels {
             think: think.into_iter().collect(),
             pair: 0,
+            closed: false,
             cut: None,
             gemma: None,
             naming: false,
@@ -442,6 +474,9 @@ pub(super) mod tests {
         assert!(!router.answering());
         router.route(11, b"</think>");
         assert!(router.answering() && router.fresh);
+        // It does not think twice, but a grammar can still have the tags.
+        assert_eq!(router.markers(), [5]);
+        assert!([10, 11].iter().all(|tag| router.around().contains(tag)));
         // Harmony's headers are free too, and so are its other channels.
         let mut router = channels(None, Some([1, 2, 3, 4]));
         assert!(router.answering());
@@ -595,10 +630,49 @@ pub(super) mod tests {
         assert_eq!((answer.as_str(), reasoning.as_str()), ("Hi", ""));
     }
 
-    #[test]
-    fn inkling_markers_are_found_by_their_text() {
+    /// A tokenizer of these texts. The first `plain` of them are no control
+    /// tokens.
+    fn tokenizer(pre: &str, texts: &[&str], plain: usize) -> Tokenizer {
         use crate::gguf::Gguf;
         use crate::gguf::testing::Builder;
+        let tokens: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
+        let kind = |at| if at < plain { 1 } else { 3 };
+        let kinds: Vec<i32> = (0..texts.len()).map(kind).collect();
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "gpt2")
+            .string("tokenizer.ggml.pre", pre)
+            .strings("tokenizer.ggml.tokens", &tokens)
+            .strings("tokenizer.ggml.merges", &[])
+            .i32s("tokenizer.ggml.token_type", &kinds);
+        Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_prompt_can_open_or_close_the_reasoning() {
+        // The third is a line break in the letters of these vocabularies.
+        let texts = ["a", "b", "\u{10a}", "<think>", "</think>", "<|im_end|>"];
+        let tokenizer = tokenizer("qwen2", &texts, 3);
+        let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, true);
+        // The model may think first, also when it did in an earlier turn.
+        for prompt in [&[0, 1][..], &[3, 0, 4, 2, 1, 5, 2], &[4, 1]] {
+            let router = after(prompt);
+            assert!(router.answering() && router.markers() == [3], "{prompt:?}");
+        }
+        assert!(after(&[0, 3, 2]).reasoning());
+        // It is not to think after an empty thought.
+        for prompt in [&[0, 3, 2, 4, 2][..], &[3, 4]] {
+            let router = after(prompt);
+            assert!(
+                router.answering() && router.markers().is_empty(),
+                "{prompt:?}"
+            );
+            assert!(router.around().contains(&3));
+        }
+    }
+
+    #[test]
+    fn inkling_markers_are_found_by_their_text() {
         let texts = [
             "a",
             "<|message_model|>",
@@ -606,15 +680,7 @@ pub(super) mod tests {
             "<|content_text|>",
             "<|end_message|>",
         ];
-        let tokens: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
-        let mut builder = Builder::new();
-        builder
-            .string("tokenizer.ggml.model", "gpt2")
-            .string("tokenizer.ggml.pre", "inkling2")
-            .strings("tokenizer.ggml.tokens", &tokens)
-            .strings("tokenizer.ggml.merges", &[])
-            .i32s("tokenizer.ggml.token_type", &[1, 3, 3, 3, 3]);
-        let tokenizer = Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap();
+        let tokenizer = tokenizer("inkling2", &texts, 1);
         // The parts of a message that a prompt ends in count as well.
         let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, true);
         assert!(after(&[1, 2, 0]).reasoning() && after(&[1, 3, 0]).answering());

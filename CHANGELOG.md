@@ -210,6 +210,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Templates that show a model the JSON it is asked for** get the schema: Muse,
   DeepSeek V4, Kimi K3, Command A+ and Solar Open. Muse Glimmer thinks for 62
   tokens before such an answer, where it thought for over 900 without.
+- **JSON and grammars hold in a chat with a model that is not to think**, as
+  Qwen3.5's small models by default, and LFM3 with `--think off`. No answer came:
+  the model could open its reasoning all the same, and wrote empty thoughts until
+  the limit.
 - A file that a model writes with a call keeps the line break at its end, in the
   16 notations that put values between tags without lines of their own.
 - An argument that is not valid UTF-8 is refused with a message. It used to
