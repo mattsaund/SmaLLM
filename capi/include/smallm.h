@@ -72,8 +72,9 @@ typedef struct smallm_session_params {
                                  physical core, or n_threads when that is set. */
     uint32_t cache_type; /* What the key/value cache keeps: 0 for 16-bit
                             floats, 1 for 32-bit floats, twice the memory,
-                            2 for 8-bit integers, about half. GPUs keep
-                            16-bit floats. */
+                            2 for 8-bit integers, about half, 3 for 4-bit
+                            integers, about a third. GPUs keep 16-bit
+                            floats. */
     uint32_t n_gpu_layers; /* Layers that run on a GPU, counted from the
                               model's end. 0 is for as many as fit. */
 } smallm_session_params;

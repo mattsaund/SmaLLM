@@ -37,8 +37,8 @@ pub const SETTINGS: [(&str, &str, &str); 45] = [
     (
         "cache-type",
         "f16",
-        "What the key/value cache keeps. q8: about half the memory of f16. f32: exact, in\n\
-         # twice the memory.",
+        "What the key/value cache keeps. q8: about half the memory of f16. q4: about a\n\
+         # third, a little less exact. f32: exact, in twice the memory.",
     ),
     (
         "overflow",

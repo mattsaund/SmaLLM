@@ -20,7 +20,8 @@ use std::arch::x86_64::*;
 
 use super::scalar;
 use super::{
-    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q8_GROUP, Q8Rows, TileDot, TileDot4, Vectors,
+    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q4_BYTES, Q4Rows, Q8_GROUP, Q8Rows, TileDot,
+    TileDot4, Vectors,
 };
 use crate::tensor::TensorType;
 use crate::tensor::f16::{E4M3, bf16_to_f32, f16_to_f32, f32_to_f16};
@@ -52,6 +53,8 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         mix_rows_half,
         dot_rows_q8,
         mix_rows_q8,
+        dot_rows_q4,
+        mix_rows_q4,
         to_half,
         silu_mul,
         gelu_mul,
@@ -59,8 +62,10 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         softmax,
         softmax_part,
         to_q8,
+        to_q4,
         rotate,
         widen_rows_q8,
+        widen_rows_q4,
         gemm,
         to_panel,
         quantize,
@@ -1487,6 +1492,73 @@ unsafe fn mix_rows_q8(
     }
 }
 
+/// [`scalar::unpack_q4`] with a group at a time.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn unpack_q4(packed: *const u8, groups: usize, out: *mut i8) {
+    let (low, eight) = (_mm256_set1_epi8(15), _mm256_set1_epi8(8));
+    for group in 0..groups {
+        // SAFETY: the caller guarantees `groups` packed groups, and room for
+        // their integers.
+        unsafe {
+            let bytes = _mm_loadu_si128(packed.add(group * Q4_BYTES).cast());
+            let both = _mm256_set_m128i(_mm_srli_epi16::<4>(bytes), bytes);
+            let integers = _mm256_sub_epi8(_mm256_and_si256(both, low), eight);
+            _mm256_storeu_si256(out.add(group * Q8_GROUP).cast(), integers);
+        }
+    }
+}
+
+/// See [`Kernels::dot_rows_any`], for rows of 4-bit integers.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_rows_q4(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q4_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |query, factors, row, scales| product_q8(query, factors, row, scales),
+        )
+    }
+}
+
+/// See [`Kernels::mix_rows_any`], for rows of 4-bit integers.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn mix_rows_q4(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows handed on keep.
+    unsafe {
+        scalar::mix_rows_q4_with(
+            weights,
+            n_queries,
+            rows,
+            len,
+            outs,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |weights, some| mix_rows_q8(weights, n_queries, some, len, outs, stride),
+        )
+    }
+}
+
 /// [`mix_rows_block`] with rows of 16-bit floats.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
@@ -1736,6 +1808,17 @@ unsafe fn softmax_power8(x: __m256) -> __m256 {
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
     scalar::to_q8_impl(values, scales, out, rotation);
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn to_q4(values: &[f32], scales: &mut [u16], out: &mut [u8]) {
+    scalar::to_q4_impl(values, scales, out);
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn widen_rows_q4(rows: &Q4Rows, len: usize, out: *mut f32) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::widen_rows_q4_impl(rows, len, out) }
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]

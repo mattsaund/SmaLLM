@@ -581,7 +581,7 @@ impl Choice<'_, '_> {
                 continue;
             }
             kv.for_each_run(self.slot, 0, from, to, |first, keys, _| {
-                let n = keys.len() / width;
+                let n = keys.count(width);
                 products.clear();
                 products.resize(heads * n, 0.0);
                 kernels.dot_rows_any(queries, keys, width, products, n);

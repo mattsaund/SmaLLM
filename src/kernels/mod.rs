@@ -158,6 +158,8 @@ pub struct Kernels {
     mix_rows_half: RowsHalfFn,
     dot_rows_q8: RowsQ8Fn,
     mix_rows_q8: RowsQ8Fn,
+    dot_rows_q4: RowsQ4Fn,
+    mix_rows_q4: RowsQ4Fn,
     to_half: unsafe fn(x: *const f32, out: *mut u16, n: usize),
     silu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
     gelu_mul: unsafe fn(gate: *mut f32, up: *const f32, n: usize),
@@ -165,8 +167,10 @@ pub struct Kernels {
     softmax: unsafe fn(x: *mut f32, n: usize),
     softmax_part: unsafe fn(x: *mut f32, n: usize, top: f32) -> (f32, f32),
     to_q8: ToQ8Fn,
+    to_q4: ToQ4Fn,
     rotate: RotateFn,
     widen_rows_q8: unsafe fn(rows: &Q8Rows, len: usize, out: *mut f32),
+    widen_rows_q4: unsafe fn(rows: &Q4Rows, len: usize, out: *mut f32),
     gemm: GemmFn,
     to_panel: ToPanelFn,
     quantize: QuantizeFn,
@@ -284,12 +288,40 @@ struct Q8Rows {
     rotation: usize,
 }
 
-/// Elements of a row of 8-bit integers that share a scale.
+/// [`RowsFn`] with rows of 4-bit integers.
+type RowsQ4Fn = unsafe fn(
+    scalars: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    out: *mut f32,
+    stride: usize,
+);
+
+/// Rows of 4-bit integers, as [`PackedRows`] has them, for a [`RowsQ4Fn`].
+struct Q4Rows {
+    values: *const u8,
+    scales: *const u16,
+    /// What every row lacks, `len` floats, or null when that is nothing.
+    center: *const f32,
+    /// How many rows there are.
+    n: usize,
+    /// Length of the blocks that were rotated, or 1.
+    rotation: usize,
+}
+
+/// Elements of a row of 8-bit or 4-bit integers that share a scale.
 pub const Q8_GROUP: usize = 32;
+
+/// Bytes that a group of 4-bit integers takes.
+pub const Q4_BYTES: usize = Q8_GROUP / 2;
 
 /// See [`Kernels::to_q8`]. The number is the length of the blocks that are
 /// rotated.
 type ToQ8Fn = unsafe fn(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize);
+
+/// See [`Kernels::to_q4`].
+type ToQ4Fn = unsafe fn(values: &[f32], scales: &mut [u16], out: &mut [u8]);
 
 /// See [`Kernels::rotate`].
 type RotateFn = unsafe fn(queries: &mut [f32], len: usize, rotation: usize);
@@ -303,14 +335,14 @@ pub fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotated: bool) {
 /// power of two that divides it, within what is rounded at a time. 1 for a
 /// row that is not rotated.
 fn rotation(len: usize, rotated: bool) -> usize {
-    match rotated {
+    match rotated && len > 0 {
         true => (1 << len.trailing_zeros()).min(scalar::Q8_PIECE),
         false => 1,
     }
 }
 
 /// Rows for the attention kernels, in 32-bit floats, in IEEE 16-bit floats
-/// stored as their bits, or in 8-bit integers with a scale for every
+/// stored as their bits, or in integers of 8 or 4 bits with a scale for every
 /// [`Q8_GROUP`] of them.
 #[derive(Clone, Copy, Debug)]
 pub enum Rows<'a> {
@@ -322,6 +354,75 @@ pub enum Rows<'a> {
         /// Whether the rows were rotated before they were rounded.
         rotated: bool,
     },
+    Q4(PackedRows<'a>),
+}
+
+/// Rows of 4-bit integers from 0 to 15, which stand for -8 to 7.
+///
+/// Every row takes whole groups of [`Q8_GROUP`] elements. The lower halves of
+/// a group's [`Q4_BYTES`] bytes hold its first sixteen, the upper halves the
+/// others.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedRows<'a> {
+    pub values: &'a [u8],
+    /// The upper halves of 32-bit floats, one for each group.
+    pub scales: &'a [u16],
+    /// What was taken from every row before it was rounded, or empty.
+    pub center: &'a [f32],
+    /// The first of the rows as 8-bit integers with their scales. They count,
+    /// and not what `values` has in their place.
+    pub kept: (&'a [i8], &'a [f32]),
+    /// Whether the rows were rotated before they were rounded.
+    pub rotated: bool,
+}
+
+impl<'a> PackedRows<'a> {
+    /// How many rows of `len` elements there are.
+    fn count(&self, len: usize) -> usize {
+        self.scales.len() / len.div_ceil(Q8_GROUP)
+    }
+
+    /// Some of the rows, which have `len` elements each.
+    fn part(&self, rows: Range<usize>, len: usize) -> PackedRows<'a> {
+        let groups = len.div_ceil(Q8_GROUP);
+        let of_groups = rows.start * groups..rows.end * groups;
+        let (values, scales) = self.kept;
+        let kept = values.len() / len;
+        let kept = rows.start.min(kept)..rows.end.min(kept);
+        PackedRows {
+            values: &self.values[of_groups.start * Q4_BYTES..of_groups.end * Q4_BYTES],
+            scales: &self.scales[of_groups],
+            kept: (
+                &values[kept.start * len..kept.end * len],
+                &scales[kept.start * groups..kept.end * groups],
+            ),
+            ..*self
+        }
+    }
+
+    /// The rows that are kept in 8-bit integers, and those behind them as
+    /// the kernels take them.
+    fn split(&self, len: usize) -> (Rows<'a>, Q4Rows) {
+        let kept = Rows::Q8 {
+            values: self.kept.0,
+            scales: self.kept.1,
+            rotated: self.rotated,
+        };
+        let rest = self.part(self.kept.0.len() / len..self.count(len), len);
+        assert!(rest.values.len() >= rest.scales.len() * Q4_BYTES);
+        assert!(rest.center.is_empty() || rest.center.len() >= len);
+        let raw = Q4Rows {
+            values: rest.values.as_ptr(),
+            scales: rest.scales.as_ptr(),
+            center: match rest.center.is_empty() {
+                true => std::ptr::null(),
+                false => rest.center.as_ptr(),
+            },
+            n: rest.count(len),
+            rotation: rotation(len, self.rotated),
+        };
+        (kept, raw)
+    }
 }
 
 impl<'a> Rows<'a> {
@@ -357,28 +458,28 @@ impl<'a> Rows<'a> {
                     rotated,
                 }
             }
+            Rows::Q4(packed) => Rows::Q4(packed.part(rows, len)),
         }
     }
 
     /// Whether the rows were rotated before they were rounded.
     pub fn rotated(&self) -> bool {
-        matches!(self, Rows::Q8 { rotated: true, .. })
-    }
-}
-
-impl Rows<'_> {
-    /// Elements in all the rows together.
-    pub fn len(&self) -> usize {
         match self {
-            Rows::F32(rows) => rows.len(),
-            Rows::F16(rows) => rows.len(),
-            Rows::Q8 { values, .. } => values.len(),
+            Rows::Q8 { rotated, .. } => *rotated,
+            Rows::Q4(rows) => rows.rotated,
+            _ => false,
         }
     }
 
-    /// True when there are no elements.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// How many rows of `len` elements there are.
+    pub fn count(&self, len: usize) -> usize {
+        match self {
+            _ if len == 0 => 0,
+            Rows::F32(rows) => rows.len() / len,
+            Rows::F16(rows) => rows.len() / len,
+            Rows::Q8 { values, .. } => values.len() / len,
+            Rows::Q4(rows) => rows.count(len),
+        }
     }
 }
 
@@ -625,7 +726,7 @@ impl Kernels {
     }
 
     /// [`dot_rows`](Self::dot_rows) on rows of any precision. With rows of
-    /// 8-bit integers, the queries are rounded the same way first.
+    /// integers, the queries are rounded to 8-bit integers first.
     #[inline]
     pub fn dot_rows_any(
         &self,
@@ -635,7 +736,7 @@ impl Kernels {
         scores: &mut [f32],
         stride: usize,
     ) {
-        let (n_queries, n) = (queries.len() / len, rows.len() / len);
+        let (n_queries, n) = (queries.len() / len, rows.count(len));
         if n_queries == 0 || n == 0 {
             return;
         }
@@ -656,10 +757,22 @@ impl Kernels {
                 // SAFETY: as in `dot_rows`, and every group has its scale.
                 unsafe { (self.dot_rows_q8)(queries_at, n_queries, &rows, len, out, stride) }
             }
+            Rows::Q4(rows) => {
+                let (kept, rest) = rows.split(len);
+                self.dot_rows_any(queries, kept, len, scores, stride);
+                if rest.n > 0 {
+                    let behind = &mut scores[kept.count(len)..];
+                    let out = behind.as_mut_ptr();
+                    // SAFETY: as in `dot_rows`. `split` checked the rows.
+                    unsafe { (self.dot_rows_q4)(queries_at, n_queries, &rest, len, out, stride) }
+                }
+            }
         }
     }
 
-    /// [`mix_rows`](Self::mix_rows) on rows of any precision.
+    /// [`mix_rows`](Self::mix_rows) on rows of any precision. What comes out
+    /// of rows that were rotated is rotated as well, and
+    /// [`rotate`](Self::rotate) turns it back.
     #[inline]
     pub fn mix_rows_any(
         &self,
@@ -669,7 +782,7 @@ impl Kernels {
         outs: &mut [f32],
         stride: usize,
     ) {
-        let (n_queries, n) = (outs.len() / len, rows.len() / len);
+        let (n_queries, n) = (outs.len() / len, rows.count(len));
         if n_queries == 0 || n == 0 {
             return;
         }
@@ -686,10 +799,19 @@ impl Kernels {
                 scales,
                 rotated,
             } => {
-                debug_assert!(!rotated, "what is mixed would come out rotated");
                 let rows = Rows::q8(values, scales, len, rotated);
                 // SAFETY: as in `dot_rows`, and every group has its scale.
                 unsafe { (self.mix_rows_q8)(weights_at, n_queries, &rows, len, out, stride) }
+            }
+            Rows::Q4(rows) => {
+                let (kept, rest) = rows.split(len);
+                self.mix_rows_any(weights, kept, len, outs, stride);
+                if rest.n > 0 {
+                    let weights = weights[kept.count(len)..].as_ptr();
+                    let out = outs.as_mut_ptr();
+                    // SAFETY: as in `dot_rows`. `split` checked the rows.
+                    unsafe { (self.mix_rows_q4)(weights, n_queries, &rest, len, out, stride) }
+                }
             }
         }
     }
@@ -768,8 +890,22 @@ impl Kernels {
         unsafe { (self.to_q8)(values, scales, out, rotation(values.len(), rotate)) }
     }
 
+    /// Rounds a row to 4-bit integers as [`PackedRows`] has them, with a
+    /// scale for every [`Q8_GROUP`]. The last group may be cut short, and has
+    /// zeros behind its end.
+    ///
+    /// The end that reaches further from zero gets the integers below it, of
+    /// which there is one more. The scale is the best of a few attempts.
+    pub fn to_q4(&self, values: &[f32], scales: &mut [u16], out: &mut [u8]) {
+        let groups = values.len().div_ceil(Q8_GROUP);
+        assert!(scales.len() >= groups && out.len() >= groups * Q4_BYTES);
+        // SAFETY: as in `to_q8`.
+        unsafe { (self.to_q4)(values, scales, out) }
+    }
+
     /// Turns queries of `len` floats as [`to_q8`](Self::to_q8) rotates rows,
     /// so that their products with such rows are those with the rows before.
+    /// It also turns sums of rotated rows back into sums of the rows.
     pub fn rotate(&self, queries: &mut [f32], len: usize) {
         // SAFETY: as in `to_q8`.
         unsafe { (self.rotate)(queries, len, rotation(len, true)) }
@@ -779,8 +915,9 @@ impl Kernels {
     /// rotated stay so, and meet queries that [`rotate`](Self::rotate)
     /// turned.
     pub fn widen_rows(&self, rows: Rows<'_>, len: usize, out: &mut [f32]) {
-        let n = rows.len();
-        assert!(len > 0 && n % len == 0 && out.len() >= n);
+        assert!(len > 0);
+        let n = rows.count(len) * len;
+        assert!(out.len() >= n);
         match rows {
             Rows::F32(rows) => out[..n].copy_from_slice(rows),
             Rows::F16(rows) => self.widen_half(rows, &mut out[..n]),
@@ -793,6 +930,14 @@ impl Kernels {
                 // SAFETY: `Rows::q8` checked the scales, and `out` has room
                 // for all of the elements.
                 unsafe { (self.widen_rows_q8)(&rows, len, out.as_mut_ptr()) }
+            }
+            Rows::Q4(rows) => {
+                let (kept, rest) = rows.split(len);
+                self.widen_rows(kept, len, out);
+                let out = out[kept.count(len) * len..].as_mut_ptr();
+                // SAFETY: `split` checked the rows, and `out` has room for
+                // all of the elements.
+                unsafe { (self.widen_rows_q4)(&rest, len, out) }
             }
         }
     }

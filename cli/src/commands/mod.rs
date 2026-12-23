@@ -70,7 +70,8 @@ pub const SESSION_SPECS: [Spec; 11] = [
     value(
         "cache-type",
         None,
-        "What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)",
+        "What the key/value cache keeps: f16 (default), q8 (about half the memory), \
+         q4 (about a third) or f32 (exact)",
     ),
     value(
         "device",
@@ -589,7 +590,7 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
         cache: match args.get("cache-type") {
             None => CacheType::default(),
             Some(name) => CacheType::from_name(name)
-                .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, f32"))?,
+                .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, q4, f32"))?,
         },
         device: device_option(args)?,
         gpu_layers: args.number("gpu-layers")?,

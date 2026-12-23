@@ -520,20 +520,54 @@ scores are integer products. Keys are rotated before they are rounded
 (`to_q8` in `kernels/mod.rs`): the Hadamard transform spreads an element
 that stands out over the whole row, where it no longer takes the precision
 of the 31 others in its group. Queries are rotated too, so the products stay
-the same. llama.cpp does this as well. Values are not rotated, since it made
-no difference there.
+the same. llama.cpp does this as well. On Qwen3 0.6B the rounding costs three
+times as much without it. Values are not rotated, since it made no difference
+there.
 
-| Qwen3 0.6B (Q4_K_M) | f16 | q8 | q8, keys not rotated |
-|---|---|---|---|
-| Perplexity (17,340 tokens) | 32.56 | 32.55 | 32.91 |
-| Mean KL divergence from f32 | 0.0143 | 0.0186 | 0.0563 |
-| Cache for 2,048 tokens | 235 MB | 132 MB | 132 MB |
-| Prompt of 2,000 tokens, tokens/s | 1,117 | 1,095 | |
-| Generation after it, tokens/s | 62.0 | 75.0 | |
+`--cache-type q4` keeps 4-bit integers, in 29 percent of the memory when the
+context is long. Rounding each key to 4 bits as it comes ruins some models:
+the perplexity of Qwen3 0.6B goes from 24 to 111. In its first layers one of
+128 elements makes up more than nine tenths of a key, and it is nearly the
+same for every token. The error follows the size of the whole key and drowns
+what tells the tokens apart. So the cache does more (`Packed` in
+`model/kv.rs`):
 
-The 0.0143 is what any change in rounding does to this model. llama.cpp's
-8-bit cache measures 0.0178 against its own (i7-14700K, 6 threads, while the
-desktop was in use).
+- A chunk of 256 positions has 8 bits while it is written. It is packed when 32
+  more positions have followed, which is further back than a step ever goes.
+- The mean of a chunk's keys is taken out and kept once.
+- The first 4 rows of the context stay in 8 bits. Models rest most of their
+  attention on the first token, so an error there reaches every answer.
+- Values are rotated as well, and the sum of them is turned back.
+- The scale of every 32 is the best of eight attempts.
+- A chunk that is opened again, since the conversation was cut back within it,
+  knows what its rows were packed as. The rows that stay get the same bits
+  again. The start that many requests share would otherwise be rounded anew
+  for each and wear down.
+
+| Qwen3 0.6B (Q4_K_M) | f32 | f16 | q8 | q4 |
+|---|---|---|---|---|
+| Perplexity (20,480 tokens of WikiText-2) | 16.90 | 16.90 | 16.93 | 16.94 |
+| Mean KL divergence from f32 | 0 | 0.0102 | 0.0122 | 0.0156 |
+| Cache for 8,000 tokens | 1,879 MB | 940 MB | 529 MB | 276 MB |
+| Prompt of 2,000 tokens, tokens/s | | 1,140 | 1,127 | 1,087 |
+| Generation after it, tokens/s | | 64.3 | 75.1 | 81.5 |
+| Prompt of 8,000 tokens, tokens/s | | 523 | 511 | 473 |
+| Generation after it, tokens/s | | 27.6 | 37.8 | 48.0 |
+
+The 0.0102 is what any change in rounding does to this model (i7-14700K, 6
+threads, best of several runs while the desktop was in use). The same
+divergence for other models, with 8 and with 4 bits:
+
+| Model (Q4_K_M) | q8 | q4 |
+|---|---|---|
+| Llama 3.2 1B | 0.0027 | 0.0049 |
+| Qwen3.5 0.8B | 0.0035 | 0.0050 |
+| LFM2.5 1.2B | 0.0042 | 0.0059 |
+| Gemma 2 2B | 0.0055 | 0.0060 |
+| Phi-4-mini | 0.0045 | 0.0054 |
+| Granite 3.1 1B MoE | 0.0110 | 0.0139 |
+| DeepSeek Coder V2 Lite | 0.0124 | 0.0146 |
+| Gemma 3 270M | 0.0148 | 0.0259 |
 
 Layers that attend over a window (Gemma 2, 3 and 4, gpt-oss, LFM2, Inkling)
 free the chunks that fall behind it. How far back a chunk may still be

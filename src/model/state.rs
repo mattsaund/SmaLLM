@@ -84,6 +84,10 @@ impl<'a> Writer<'a> {
         self.slice(values, i8::to_le_bytes)
     }
 
+    pub fn u8s(&mut self, values: &[u8]) -> Result<()> {
+        Ok(self.out.write_all(values)?)
+    }
+
     pub fn f32s(&mut self, values: &[f32]) -> Result<()> {
         self.slice(values, f32::to_le_bytes)
     }
@@ -113,6 +117,15 @@ impl<'a> Reader<'a> {
         let mut bytes = [0; 8];
         self.input.read_exact(&mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// A number that is 0 or 1.
+    pub fn mark(&mut self) -> Result<bool> {
+        match self.u32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(damaged()),
+        }
     }
 
     /// A number that must not be above `limit`.
@@ -149,6 +162,10 @@ impl<'a> Reader<'a> {
 
     pub fn i8s(&mut self, values: &mut [i8]) -> Result<()> {
         self.slice(values, i8::from_le_bytes)
+    }
+
+    pub fn u8s(&mut self, values: &mut [u8]) -> Result<()> {
+        Ok(self.input.read_exact(values)?)
     }
 
     pub fn f32s(&mut self, values: &mut [f32]) -> Result<()> {

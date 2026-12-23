@@ -22,8 +22,8 @@ use std::arch::asm;
 
 use super::scalar;
 use super::{
-    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q8_GROUP, Q8Rows, RowsQ8Fn, TileDot, TileDot4,
-    Vectors,
+    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q4Rows, Q8_GROUP, Q8Rows, RowsQ4Fn, RowsQ8Fn,
+    TileDot, TileDot4, Vectors,
 };
 use crate::tensor::TensorType;
 use crate::tensor::f16::{E4M3, bf16_to_f32};
@@ -35,7 +35,7 @@ pub static KERNELS: Kernels = kernels(
     "neon",
     row_quant_widening,
     |_| None,
-    dot_rows_q8,
+    (dot_rows_q8, dot_rows_q4),
     tile_dot,
     None,
 );
@@ -45,7 +45,7 @@ pub static KERNELS_DOTPROD: Kernels = kernels(
     "neon+dotprod",
     row_quant_sdot,
     row_quant4,
-    dot_rows_q8_sdot,
+    (dot_rows_q8_sdot, dot_rows_q4_sdot),
     tile_dot_sdot,
     Some(tile_dot4_sdot),
 );
@@ -56,7 +56,7 @@ const fn kernels(
     name: &'static str,
     row_quant: fn(TensorType) -> DotQuant,
     row_quant4: fn(TensorType) -> Option<DotQuant4>,
-    dot_rows_q8: RowsQ8Fn,
+    (dot_rows_q8, dot_rows_q4): (RowsQ8Fn, RowsQ4Fn),
     tile_dot: TileDot,
     tile_dot4: Option<TileDot4>,
 ) -> Kernels {
@@ -77,6 +77,8 @@ const fn kernels(
         mix_rows_half,
         dot_rows_q8,
         mix_rows_q8,
+        dot_rows_q4,
+        mix_rows_q4,
         silu_mul,
         gelu_mul,
         gelu_exact,
@@ -84,8 +86,10 @@ const fn kernels(
         softmax_part,
         // NEON is always on, so these vectorize.
         to_q8: scalar::to_q8,
+        to_q4: scalar::to_q4,
         rotate: scalar::rotate,
         widen_rows_q8: scalar::widen_rows_q8,
+        widen_rows_q4: scalar::widen_rows_q4,
         gemm,
         to_panel,
         quantize,
@@ -635,6 +639,81 @@ unsafe fn mix_rows_q8(
             }
             h += 2;
         }
+    }
+}
+
+/// See [`Kernels::dot_rows_any`], for rows of 4-bit integers. They are
+/// unpacked by the portable loop, which the compiler turns into NEON.
+#[inline(always)]
+unsafe fn dot_rows_q4_of<D: ByteDot>(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q4_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |packed, groups, out| scalar::unpack_q4(packed, groups, out),
+            |query, factors, row, scales| product_q8::<D>(query, factors, row, scales),
+        )
+    }
+}
+
+unsafe fn dot_rows_q4(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract.
+    unsafe { dot_rows_q4_of::<Widening>(queries, n_queries, rows, len, scores, stride) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_rows_q4_sdot(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract.
+    unsafe { dot_rows_q4_of::<Sdot>(queries, n_queries, rows, len, scores, stride) }
+}
+
+/// See [`Kernels::mix_rows_any`], for rows of 4-bit integers.
+unsafe fn mix_rows_q4(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows handed on keep.
+    unsafe {
+        scalar::mix_rows_q4_with(
+            weights,
+            n_queries,
+            rows,
+            len,
+            outs,
+            stride,
+            |packed, groups, out| scalar::unpack_q4(packed, groups, out),
+            |weights, some| mix_rows_q8(weights, n_queries, some, len, outs, stride),
+        )
     }
 }
 

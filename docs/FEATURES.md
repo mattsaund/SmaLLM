@@ -403,7 +403,10 @@ line wins over the file.
 
 The context window has no built-in limit. The key/value cache is allocated
 in 256-token chunks as the context fills, so a large window allocates
-nothing up front.
+nothing up front. It keeps 16-bit floats. `--cache-type q8` takes 56 percent of
+that memory and `--cache-type q4` 29 percent when the context is long, both at a
+small cost in accuracy that [ARCHITECTURE.md](ARCHITECTURE.md) measures. They
+write faster too, since attention has less to read. GPUs keep 16-bit floats.
 
 ```sh
 smallm run model.gguf --ctx 262144

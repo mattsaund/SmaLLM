@@ -27,9 +27,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::scalar;
-use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors, Widen};
+use super::{
+    ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q4_BYTES, Q4Rows, Q8_GROUP, Q8Rows, Vectors,
+    Widen,
+};
 use crate::tensor::TensorType;
-use crate::tensor::f16::f16_to_f32;
+use crate::tensor::f16::{bf16_to_f32, f16_to_f32};
 use crate::tensor::quant::{self, Group, Tile};
 
 /// Assembly with the vector extension: the lines, then the operands. Every
@@ -316,6 +319,8 @@ fn table(unit: Unit) -> Kernels {
         mix_rows_half,
         dot_rows_q8,
         mix_rows_q8,
+        dot_rows_q4,
+        mix_rows_q4,
         to_half,
         silu_mul,
         gelu_mul,
@@ -323,8 +328,10 @@ fn table(unit: Unit) -> Kernels {
         softmax,
         softmax_part,
         to_q8: scalar::to_q8,
+        to_q4: scalar::to_q4,
         rotate: scalar::rotate,
         widen_rows_q8,
+        widen_rows_q4,
         gemm,
         to_panel: scalar::to_panel,
         quantize,
@@ -754,6 +761,20 @@ unsafe fn dot_bytes(a: *const i8, b: *const i8, n: usize) -> i32 {
     out as i32
 }
 
+/// [`scalar::product_q8_impl`] with the integers of a group at a time.
+unsafe fn product_q8(query: &[i8], factors: &[f32], row: *const i8, scales: *const f32) -> f32 {
+    let mut sum = 0.0;
+    for (group, (query, factor)) in query.chunks(Q8_GROUP).zip(factors).enumerate() {
+        // SAFETY: the caller guarantees a row as long as the query, and a
+        // scale for every group of it.
+        unsafe {
+            let integers = dot_bytes(query.as_ptr(), row.add(group * Q8_GROUP), query.len());
+            sum += integers as f32 * (factor * *scales.add(group));
+        }
+    }
+    sum
+}
+
 /// See [`Kernels::dot_rows_any`], for rows of 8-bit integers.
 unsafe fn dot_rows_q8(
     queries: *const f32,
@@ -763,20 +784,90 @@ unsafe fn dot_rows_q8(
     scores: *mut f32,
     stride: usize,
 ) {
-    let product = |query: &[i8], factors: &[f32], row: *const i8, scales: *const f32| {
-        let mut sum = 0.0;
-        for (group, (query, factor)) in query.chunks(Q8_GROUP).zip(factors).enumerate() {
-            // SAFETY: the caller guarantees a row as long as the query, and
-            // a scale for every group of it.
-            unsafe {
-                let integers = dot_bytes(query.as_ptr(), row.add(group * Q8_GROUP), query.len());
-                sum += integers as f32 * (factor * *scales.add(group));
-            }
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q8_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |query, factors, row, scales| product_q8(query, factors, row, scales),
+        )
+    }
+}
+
+/// [`scalar::unpack_q4`]. Half a group fits in a register of any size.
+unsafe fn unpack_q4(packed: *const u8, groups: usize, out: *mut i8) {
+    for group in 0..groups {
+        // SAFETY: the caller guarantees `groups` packed groups, and room for
+        // their integers.
+        unsafe {
+            rvv!([
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v0, ({packed})",
+                "vand.vi v1, v0, 15",
+                "vsrl.vi v2, v0, 4",
+                "vadd.vi v1, v1, -8",
+                "vadd.vi v2, v2, -8",
+                "vse8.v v1, ({low})",
+                "vse8.v v2, ({high})",
+            ],
+                packed = in(reg) packed.add(group * Q4_BYTES),
+                low = in(reg) out.add(group * Q8_GROUP),
+                high = in(reg) out.add(group * Q8_GROUP + Q4_BYTES),
+            );
         }
-        sum
-    };
-    // SAFETY: forwarded contract.
-    unsafe { scalar::dot_rows_q8_with(queries, n_queries, rows, len, scores, stride, product) }
+    }
+}
+
+/// See [`Kernels::dot_rows_any`], for rows of 4-bit integers.
+unsafe fn dot_rows_q4(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q4_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |query, factors, row, scales| product_q8(query, factors, row, scales),
+        )
+    }
+}
+
+/// See [`Kernels::mix_rows_any`], for rows of 4-bit integers.
+unsafe fn mix_rows_q4(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows handed on keep.
+    unsafe {
+        scalar::mix_rows_q4_with(
+            weights,
+            n_queries,
+            rows,
+            len,
+            outs,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |weights, some| mix_rows_q8(weights, n_queries, some, len, outs, stride),
+        )
+    }
 }
 
 /// See [`Kernels::mix_rows_any`], for rows of 8-bit integers.
@@ -845,6 +936,41 @@ unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
                 q = in(reg) rows.values.add(row * len + at),
                 out = in(reg) out.add(row * len + at),
                 len = in(reg) Q8_GROUP.min(len - at), scale = in(freg) *rows.scales.add(index),
+            );
+        }
+    }
+}
+
+/// See [`Kernels::widen_rows`], for rows of 4-bit integers.
+unsafe fn widen_rows_q4(rows: &Q4Rows, len: usize, out: *mut f32) {
+    let groups = len.div_ceil(Q8_GROUP);
+    let zeros = [0.0f32; Q8_GROUP];
+    let mut integers = [0i8; Q8_GROUP];
+    for index in 0..rows.n * groups {
+        let (row, at) = (index / groups, index % groups * Q8_GROUP);
+        // SAFETY: the caller guarantees `rows.n` rows of whole groups, each
+        // with a scale, room for `len` floats of each, and as many behind
+        // `center` unless it is null. A group fits in eight registers.
+        unsafe {
+            unpack_q4(rows.values.add(index * Q4_BYTES), 1, integers.as_mut_ptr());
+            rvv!([
+                "vsetvli zero, {len}, e32, m8, ta, ma",
+                "vle8.v v4, ({q})",
+                "vsext.vf4 v8, v4",
+                "vfcvt.f.x.v v8, v8",
+                "vle32.v v16, ({center})",
+                "vfmul.vf v8, v8, {scale}",
+                "vfadd.vv v8, v8, v16",
+                "vse32.v v8, ({out})",
+            ],
+                q = in(reg) integers.as_ptr(),
+                center = in(reg) match rows.center.is_null() {
+                    true => zeros.as_ptr(),
+                    false => rows.center.add(at),
+                },
+                out = in(reg) out.add(row * len + at),
+                len = in(reg) Q8_GROUP.min(len - at),
+                scale = in(freg) bf16_to_f32(*rows.scales.add(index)),
             );
         }
     }

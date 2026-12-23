@@ -129,7 +129,8 @@ the servers hold 64 MB, 9,957 MB and 11,810 MB.
   session starts. Memory scales with the tokens in the context, not with
   the configured window. Layers that attend over a sliding window (Gemma,
   gpt-oss, LFM2) also free the chunks that fall behind it. `--cache-type q8`
-  keeps 8-bit integers in 56 percent of the memory.
+  keeps 8-bit integers in 56 percent of the memory, and `q4` 4-bit integers in
+  29 percent when the context is long.
 - **Small working set.** Scratch buffers are sized for a 64-token batch,
   or 128 for models with experts, and for twice that on more than 8 threads.
   The vocabulary is read from the mapped

@@ -15,6 +15,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   as fast, and Llama 3.2 1B 8,000 tokens 1.3 times. With the 8-bit cache
   prompts are read as fast as with 16-bit floats, where they took 9 percent
   longer.
+- **The key/value cache can keep 4-bit integers**, with `--cache-type q4`. That
+  takes 29 percent of the memory of 16-bit floats at long contexts: 276 MB for
+  8,000 tokens of Qwen3 0.6B, where it was 940. Answers come faster too, 48.0
+  tokens a second there and 27.6 with 16 bits, and prompts are read 5 to 10
+  percent slower. Keys are packed without their mean and the first tokens keep 8
+  bits. The perplexity of the nine models measured moves by less than half a
+  percent. 3 is its number in the C API.
 - **Photos and sounds are read 1.1 to 3.3 times as fast** on the CPU, and faster
   than llama.cpp reads them on all 16 encoders measured, 1.46 times on average.
   Qwen3-ASR takes 138 ms for 11 seconds of speech on 8 cores of an i7-14700K,

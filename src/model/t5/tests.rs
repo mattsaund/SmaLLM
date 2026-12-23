@@ -160,6 +160,7 @@ fn quantized_models_and_smaller_caches_stay_close_to_a_plain_one() {
             (TensorType::Q8_0, CacheType::F32, 0.1),
             (TensorType::F32, CacheType::F16, 0.02),
             (TensorType::F32, CacheType::Q8, 0.2),
+            (TensorType::F32, CacheType::Q4, 0.2),
         ] {
             spec.ty = ty;
             let model = spec.load();

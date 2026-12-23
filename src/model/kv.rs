@@ -21,7 +21,8 @@
 //! memory and the reading of a long context. That is the precision
 //! llama.cpp keeps too. 32-bit floats keep them exactly as computed, which
 //! the tests that compare against exact math use. 8-bit integers halve the
-//! memory once more, and cost a little accuracy.
+//! memory once more, and cost a little accuracy. 4-bit integers halve that,
+//! for all but the latest positions, see [`Packed`].
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use super::device::DeviceCache;
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
-use crate::kernels::{Kernels, Q8_GROUP, Rows, from_q8};
+use crate::kernels::{Kernels, PackedRows, Q4_BYTES, Q8_GROUP, Rows, from_q8};
 use crate::tensor::f16::f16_to_f32;
 use crate::threads::ThreadPool;
 
@@ -42,6 +43,15 @@ pub const CHUNK_POSITIONS: usize = 256;
 /// chunks.
 pub const HEAD_POSITIONS: usize = CHUNK_POSITIONS;
 
+/// Positions that follow a full chunk before a cache of 4-bit integers packs
+/// it. A step takes back fewer guesses than this, so a chunk that is packed
+/// is not written to again right after.
+const PACK_AFTER: usize = 32;
+
+/// Rows at the start of the context that stay in 8-bit integers when the rest
+/// of their chunk is packed.
+const KEPT_ROWS: usize = 4;
+
 /// What the cache stores keys and values as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheType {
@@ -52,6 +62,9 @@ pub enum CacheType {
     F32,
     /// 8-bit integers, with a scale for every 32 of a key or a value.
     Q8,
+    /// 4-bit integers in chunks that are full, and 8-bit integers in the one
+    /// that is being filled.
+    Q4,
 }
 
 impl CacheType {
@@ -61,6 +74,7 @@ impl CacheType {
             CacheType::F16 => "f16",
             CacheType::F32 => "f32",
             CacheType::Q8 => "q8",
+            CacheType::Q4 => "q4",
         }
     }
 
@@ -69,8 +83,9 @@ impl CacheType {
         match name {
             "f16" => Some(CacheType::F16),
             "f32" => Some(CacheType::F32),
-            // llama.cpp's name for its own.
+            // llama.cpp's names for its own.
             "q8" | "q8_0" => Some(CacheType::Q8),
+            "q4" | "q4_0" => Some(CacheType::Q4),
             _ => None,
         }
     }
@@ -88,7 +103,106 @@ enum Chunk {
         scales: Box<[f32]>,
         dim: usize,
         rotated: bool,
+        /// What the chunk was packed as before it was opened, and how many of
+        /// its first rows are still as they were then.
+        was: Option<(Arc<Packed>, usize)>,
     },
+    Q4(Arc<Packed>),
+}
+
+/// A chunk in 4-bit integers.
+///
+/// Rounding keys to 4 bits one by one as they come ruins some models. In the
+/// first layers of Qwen3 0.6B a single element makes up most of a key and is
+/// nearly the same for every token, and the error follows the size of the
+/// whole key. So a chunk has 8 bits while it is written, and is packed when
+/// it is full and others follow it. Three things keep the error small then:
+///
+/// - The mean of its keys is taken out, 40 to 98 percent of what they are.
+///   It adds the same to the scores of all of them.
+/// - The first rows of the context stay in 8 bits. Models rest most of their
+///   attention on the first token, so an error there reaches every answer.
+/// - Keys and values are rotated, as keys of 8 bits are ([`Kernels::to_q8`]).
+///
+/// Values keep their mean. That of a first token is almost zero, which would
+/// be lost, and it has the largest weight. Rows that are key and value in one,
+/// as latent attention has them, are packed like keys.
+///
+/// A conversation that is cut back within a packed chunk opens it to 8 bits
+/// again, and packs it once more when it is full. Rows that stayed get the
+/// bits they had, see [`Chunk::Q8`]. Rounded anew each time, the prompt that
+/// all requests of a server share would wear down.
+#[derive(Clone)]
+struct Packed {
+    values: Box<[u8]>,
+    scales: Box<[u16]>,
+    /// The mean of the keys. Empty for values.
+    center: Box<[f32]>,
+    /// The first rows, in the first chunk of a context, and their scales.
+    kept: (Box<[i8]>, Box<[f32]>),
+    dim: usize,
+    rotated: bool,
+}
+
+impl Packed {
+    /// Room for a chunk of `rows` rows of `dim` elements.
+    fn new(rows: usize, dim: usize, rotated: bool, role: Role, chunk: usize) -> Packed {
+        let groups = dim.div_ceil(Q8_GROUP);
+        let kept = if chunk == 0 { KEPT_ROWS.min(rows) } else { 0 };
+        let centered = if role == Role::Keys { dim } else { 0 };
+        Packed {
+            values: vec![0; rows * groups * Q4_BYTES].into_boxed_slice(),
+            scales: vec![0; rows * groups].into_boxed_slice(),
+            center: vec![0.0; centered].into_boxed_slice(),
+            kept: (
+                vec![0; kept * dim].into_boxed_slice(),
+                vec![0.0; kept * groups].into_boxed_slice(),
+            ),
+            dim,
+            rotated,
+        }
+    }
+
+    /// All rows, for the kernels.
+    fn rows(&self) -> Rows<'_> {
+        Rows::Q4(PackedRows {
+            values: &self.values,
+            scales: &self.scales,
+            center: &self.center,
+            kept: (&self.kept.0, &self.kept.1),
+            rotated: self.rotated,
+        })
+    }
+
+    /// Bytes the chunk holds.
+    fn bytes(&self) -> usize {
+        let kept = size_of_val(&*self.kept.0) + size_of_val(&*self.kept.1);
+        let center = size_of_val(&*self.center);
+        size_of_val(&*self.values) + size_of_val(&*self.scales) + center + kept
+    }
+
+    fn save(&self, out: &mut Writer<'_>) -> Result<()> {
+        out.u8s(&self.values)?;
+        out.u16s(&self.scales)?;
+        out.f32s(&self.center)?;
+        out.i8s(&self.kept.0)?;
+        out.f32s(&self.kept.1)
+    }
+
+    fn restore(&mut self, input: &mut Reader<'_>) -> Result<()> {
+        input.u8s(&mut self.values)?;
+        input.u16s(&mut self.scales)?;
+        input.f32s(&mut self.center)?;
+        input.i8s(&mut self.kept.0)?;
+        input.f32s(&mut self.kept.1)
+    }
+}
+
+/// What a chunk holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Keys,
+    Values,
 }
 
 impl Chunk {
@@ -99,11 +213,13 @@ impl Chunk {
         match ty {
             CacheType::F32 => Chunk::F32(vec![0.0; len].into_boxed_slice()),
             CacheType::F16 => Chunk::F16(vec![0; len].into_boxed_slice()),
-            CacheType::Q8 => Chunk::Q8 {
+            // Those of 4-bit integers start with 8 as well.
+            CacheType::Q8 | CacheType::Q4 => Chunk::Q8 {
                 values: vec![0; len].into_boxed_slice(),
                 scales: vec![0.0; rows * dim.div_ceil(Q8_GROUP)].into_boxed_slice(),
                 dim,
                 rotated,
+                was: None,
             },
         }
     }
@@ -113,8 +229,120 @@ impl Chunk {
         match self {
             Chunk::F32(values) => size_of_val(&**values),
             Chunk::F16(values) => size_of_val(&**values),
-            Chunk::Q8 { values, scales, .. } => size_of_val(&**values) + size_of_val(&**scales),
+            Chunk::Q8 {
+                values,
+                scales,
+                was,
+                ..
+            } => {
+                let was = was.as_ref().map_or(0, |(packed, _)| packed.bytes());
+                size_of_val(&**values) + size_of_val(&**scales) + was
+            }
+            Chunk::Q4(packed) => packed.bytes(),
         }
+    }
+
+    /// The rows in 4-bit integers, if the chunk holds some in 8 bits. `chunk`
+    /// is its place in the context.
+    fn pack(&self, role: Role, chunk: usize, kernels: &Kernels) -> Option<Chunk> {
+        /// Rows that are widened at a time.
+        const SOME: usize = 16;
+        let Chunk::Q8 {
+            values,
+            scales,
+            dim,
+            rotated,
+            was,
+        } = self
+        else {
+            return None;
+        };
+        if values.is_empty() {
+            return None;
+        }
+        let (dim, rotated) = (*dim, *rotated);
+        let (rows, groups) = (values.len() / dim, dim.div_ceil(Q8_GROUP));
+        let all = self.rows(0..values.len());
+        let mut packed = Packed::new(rows, dim, rotated, role, chunk);
+        let kept = packed.kept.0.len();
+        packed.kept.0.copy_from_slice(&values[..kept]);
+        let kept = packed.kept.1.len();
+        packed.kept.1.copy_from_slice(&scales[..kept]);
+        let mut floats = vec![0.0f32; SOME * dim];
+        // Rotated rows stay so, and their mean is rotated with them.
+        let some = |first: usize| all.part(first..(first + SOME).min(rows), dim);
+        let mut first = packed.kept.0.len() / dim;
+        if let Some((was, same)) = was {
+            // Those that stayed need the mean that was taken out of them.
+            packed.center.copy_from_slice(&was.center);
+            let own = 0..same * groups;
+            let bytes = 0..own.end * Q4_BYTES;
+            packed.values[bytes.clone()].copy_from_slice(&was.values[bytes]);
+            packed.scales[own.clone()].copy_from_slice(&was.scales[own]);
+            first = *same;
+        } else if !packed.center.is_empty() {
+            for first in (first..rows).step_by(SOME) {
+                let some = some(first);
+                kernels.widen_rows(some, dim, &mut floats);
+                for row in floats.chunks_exact(dim).take(some.count(dim)) {
+                    kernels.axpy(1.0, row, &mut packed.center);
+                }
+            }
+            let share = 1.0 / (rows - first).max(1) as f32;
+            packed.center.iter_mut().for_each(|sum| *sum *= share);
+        }
+        for first in (first..rows).step_by(SOME) {
+            let some = some(first);
+            kernels.widen_rows(some, dim, &mut floats);
+            for (index, row) in floats
+                .chunks_exact_mut(dim)
+                .take(some.count(dim))
+                .enumerate()
+            {
+                if !packed.center.is_empty() {
+                    kernels.axpy(-1.0, &packed.center, row);
+                }
+                let own = (first + index) * groups..(first + index + 1) * groups;
+                let bytes = own.start * Q4_BYTES..own.end * Q4_BYTES;
+                kernels.to_q4(row, &mut packed.scales[own], &mut packed.values[bytes]);
+            }
+        }
+        Some(Chunk::Q4(Arc::new(packed)))
+    }
+
+    /// A packed chunk in 8-bit integers again, to be written to.
+    fn open(packed: &Arc<Packed>, kernels: &Kernels) -> Chunk {
+        let (dim, groups) = (packed.dim, packed.dim.div_ceil(Q8_GROUP));
+        let all = packed.rows();
+        let rows = all.count(dim);
+        let mut open = Chunk::new(CacheType::Q8, rows, dim, packed.rotated);
+        if let Chunk::Q8 {
+            values,
+            scales,
+            was,
+            ..
+        } = &mut open
+        {
+            *was = Some((Arc::clone(packed), rows));
+            let mut row = vec![0.0f32; dim];
+            let parts = values
+                .chunks_exact_mut(dim)
+                .zip(scales.chunks_exact_mut(groups));
+            for (index, (values, scales)) in parts.enumerate() {
+                kernels.widen_rows(all.part(index..index + 1, dim), dim, &mut row);
+                // If they are rotated, they are already.
+                kernels.to_q8(&row, scales, values, false);
+            }
+        }
+        open
+    }
+
+    /// The chunk to write to, apart from those that share it.
+    fn writable<'a>(chunk: &'a mut Arc<Chunk>, kernels: &Kernels) -> &'a mut Chunk {
+        if let Chunk::Q4(packed) = &**chunk {
+            *chunk = Arc::new(Chunk::open(packed, kernels));
+        }
+        Arc::make_mut(chunk)
     }
 
     /// Gives back the chunk's memory. What it held is gone, and it holds
@@ -122,6 +350,7 @@ impl Chunk {
     fn free(chunk: &mut Arc<Chunk>) {
         let empty = match **chunk {
             Chunk::Q8 { dim, rotated, .. } => Chunk::new(CacheType::Q8, 0, dim, rotated),
+            Chunk::Q4(ref packed) => Chunk::new(CacheType::Q8, 0, packed.dim, packed.rotated),
             _ => Chunk::new(chunk.ty(), 0, 0, false),
         };
         *chunk = Arc::new(empty);
@@ -134,6 +363,7 @@ impl Chunk {
             Chunk::F32(values) => values.is_empty(),
             Chunk::F16(values) => values.is_empty(),
             Chunk::Q8 { values, .. } => values.is_empty(),
+            Chunk::Q4(_) => false,
         };
         if allocate && rows * dim > 0 {
             let rotated = matches!(self, Chunk::Q8 { rotated: true, .. });
@@ -147,6 +377,7 @@ impl Chunk {
             Chunk::F32(_) => CacheType::F32,
             Chunk::F16(_) => CacheType::F16,
             Chunk::Q8 { .. } => CacheType::Q8,
+            Chunk::Q4(_) => CacheType::Q4,
         }
     }
 
@@ -160,11 +391,16 @@ impl Chunk {
                 scales,
                 dim,
                 rotated,
+                ..
             } => Rows::Q8 {
                 scales: &scales[groups(&range, *dim)],
                 values: &values[range],
                 rotated: *rotated,
             },
+            Chunk::Q4(packed) => {
+                let dim = packed.dim;
+                packed.rows().part(range.start / dim..range.end / dim, dim)
+            }
         }
     }
 
@@ -179,10 +415,19 @@ impl Chunk {
                 scales,
                 dim,
                 rotated,
+                was,
             } => {
+                if let Some((packed, same)) = was {
+                    *same = (*same).min(at / *dim);
+                    // Rows of 8 bits need nothing of it.
+                    if *same * *dim <= packed.kept.0.len() {
+                        *was = None;
+                    }
+                }
                 let scales = &mut scales[groups(&range, *dim)];
                 kernels.to_q8(values, scales, &mut stored[range], *rotated);
             }
+            Chunk::Q4(_) => unreachable!("a packed chunk is opened to be written to"),
         }
     }
 
@@ -200,6 +445,8 @@ impl Chunk {
                 out.f32s(&scales[groups(&range, *dim)])?;
                 out.i8s(&values[range])
             }
+            // All of it, whatever is asked for.
+            Chunk::Q4(packed) => packed.save(out),
         }
     }
 
@@ -217,11 +464,12 @@ impl Chunk {
                 input.f32s(&mut scales[groups(&range, *dim)])?;
                 input.i8s(&mut values[range])
             }
+            Chunk::Q4(packed) => Arc::make_mut(packed).restore(input),
         }
     }
 
     /// Reads `out.len()` elements, one row, from element `at` on, widened.
-    fn get(&self, at: usize, out: &mut [f32]) {
+    fn get(&self, at: usize, out: &mut [f32], kernels: &Kernels) {
         match self {
             Chunk::F32(stored) => out.copy_from_slice(&stored[at..at + out.len()]),
             Chunk::F16(stored) => {
@@ -234,10 +482,18 @@ impl Chunk {
                 scales,
                 dim,
                 rotated,
+                ..
             } => {
                 let range = at..at + out.len();
                 let scales = &scales[groups(&range, *dim)];
                 from_q8(&values[range], scales, out, *rotated);
+            }
+            Chunk::Q4(packed) => {
+                let dim = packed.dim;
+                kernels.widen_rows(self.rows(at..at + dim), dim, out);
+                if packed.rotated {
+                    kernels.rotate(out, dim);
+                }
             }
         }
     }
@@ -276,12 +532,39 @@ impl HeadCache {
         kernels: &Kernels,
     ) {
         let (dim, value_dim) = (shape.head_dim, shape.value_dim);
-        let (chunk, row) = (position / CHUNK_POSITIONS, position % CHUNK_POSITIONS);
-        let keys = Arc::make_mut(&mut self.keys[chunk]);
-        keys.put(row * dim, &key[index * dim..][..dim], kernels);
-        let values = Arc::make_mut(&mut self.values[chunk]);
+        let key = &key[index * dim..][..dim];
         let value = &value[index * value_dim..][..value_dim];
-        values.put(row * value_dim, value, kernels);
+        self.put(shape, position, key, value, kernels);
+    }
+
+    /// Stores the head's own key and value of `position`, and packs the chunk
+    /// before when it is time to.
+    fn put(
+        &mut self,
+        shape: LayerShape,
+        position: usize,
+        key: &[f32],
+        value: &[f32],
+        kernels: &Kernels,
+    ) {
+        let (chunk, row) = (position / CHUNK_POSITIONS, position % CHUNK_POSITIONS);
+        let keys = Chunk::writable(&mut self.keys[chunk], kernels);
+        keys.ensure(CHUNK_POSITIONS, key.len());
+        keys.put(row * key.len(), key, kernels);
+        let values = Chunk::writable(&mut self.values[chunk], kernels);
+        values.ensure(CHUNK_POSITIONS, value.len());
+        values.put(row * value.len(), value, kernels);
+        if shape.packs_at(position) {
+            let before = chunk - 1;
+            for (chunk, role) in [
+                (&mut self.keys[before], Role::Keys),
+                (&mut self.values[before], Role::Values),
+            ] {
+                if let Some(packed) = chunk.pack(role, before, kernels) {
+                    *chunk = Arc::new(packed);
+                }
+            }
+        }
     }
 }
 
@@ -314,9 +597,12 @@ struct LayerShape {
     value_dim: usize,
     /// Positions that a row stands for, one in most layers.
     ratio: usize,
-    /// Keys are rotated before they are rounded to 8-bit integers. Those that
-    /// values are read out of are not.
+    /// Keys are rotated before they are rounded to integers. In 8 bits, those
+    /// that values are read out of are not.
     rotated: bool,
+    /// Full chunks are packed into 4-bit integers. Values are then rotated
+    /// too, in all chunks, so that a sum of them takes one turn back.
+    packed: bool,
 }
 
 impl LayerShape {
@@ -328,6 +614,12 @@ impl LayerShape {
     /// The chunks that hold the rows of `positions` positions.
     fn chunks(&self, positions: usize) -> usize {
         (positions / self.ratio).div_ceil(CHUNK_POSITIONS)
+    }
+
+    /// Whether the chunk before that of `position` is packed once `position`
+    /// is written.
+    fn packs_at(&self, position: usize) -> bool {
+        self.packed && position > CHUNK_POSITIONS && position % CHUNK_POSITIONS == PACK_AFTER - 1
     }
 }
 
@@ -372,7 +664,8 @@ impl KvCache {
                 head_dim,
                 value_dim,
                 ratio: 1,
-                rotated: value_dim > 0,
+                rotated: value_dim > 0 || ty == CacheType::Q4,
+                packed: ty == CacheType::Q4,
             });
             first += n_heads;
         }
@@ -472,7 +765,8 @@ impl KvCache {
                 while head.keys.len() < shape.chunks(positions) {
                     let keys = Chunk::new(self.ty, CHUNK_POSITIONS, shape.head_dim, shape.rotated);
                     head.keys.push(Arc::new(keys));
-                    let values = Chunk::new(self.ty, CHUNK_POSITIONS, shape.value_dim, false);
+                    let values = (CHUNK_POSITIONS, shape.value_dim);
+                    let values = Chunk::new(self.ty, values.0, values.1, shape.packed);
                     head.values.push(Arc::new(values));
                 }
             }
@@ -531,6 +825,12 @@ impl KvCache {
         let mut start = self.some(&(0..self.layers.len()).collect::<Vec<_>>());
         start.truncate(len);
         Some(start)
+    }
+
+    /// Whether the keys of a layer are kept rotated, in integers. Only who
+    /// adds up keys has to know.
+    pub fn rotates(&self, layer: usize) -> bool {
+        self.layers[layer].rotated && matches!(self.ty, CacheType::Q8 | CacheType::Q4)
     }
 
     /// Whether all of it is in this machine's own memory, none on a GPU.
@@ -672,6 +972,10 @@ impl KvCache {
                 for range in &held {
                     for (chunk, rows) in chunk_rows(range.clone()) {
                         let scaled = |dim: usize| rows.start * dim..rows.end * dim;
+                        if shape.packed {
+                            let packed = matches!(&*head.keys[chunk], Chunk::Q4(_));
+                            out.u32(u32::from(packed))?;
+                        }
                         head.keys[chunk].save(scaled(shape.head_dim), out)?;
                         head.values[chunk].save(scaled(shape.value_dim), out)?;
                     }
@@ -719,10 +1023,24 @@ impl KvCache {
                 let ty = self.ty;
                 let empty = |dim, rotated| Arc::new(Chunk::new(ty, 0, dim, rotated));
                 head.keys.resize_with(chunks, || empty(dim, shape.rotated));
-                head.values.resize_with(chunks, || empty(value_dim, false));
+                head.values
+                    .resize_with(chunks, || empty(value_dim, shape.packed));
                 for range in &held {
                     for (chunk, rows) in chunk_rows(range.clone()) {
                         let scaled = |dim: usize| rows.start * dim..rows.end * dim;
+                        if shape.packed && input.mark()? {
+                            // Keys and values are packed together, but for
+                            // values that a layer has none of.
+                            let room = |dim, rotated, role| {
+                                Packed::new(CHUNK_POSITIONS, dim, rotated, role, chunk)
+                            };
+                            let keys = room(dim, shape.rotated, Role::Keys);
+                            head.keys[chunk] = Arc::new(Chunk::Q4(Arc::new(keys)));
+                            if value_dim > 0 {
+                                let values = room(value_dim, true, Role::Values);
+                                head.values[chunk] = Arc::new(Chunk::Q4(Arc::new(values)));
+                            }
+                        }
                         let keys = Arc::make_mut(&mut head.keys[chunk]);
                         keys.ensure(CHUNK_POSITIONS, shape.head_dim);
                         keys.restore(scaled(shape.head_dim), input)?;
@@ -780,12 +1098,6 @@ impl KvCache {
             }
             moved.push(ranges);
         }
-        let at = |position: usize, dim: usize| {
-            (
-                position / CHUNK_POSITIONS,
-                (position % CHUNK_POSITIONS) * dim,
-            )
-        };
         let kernels = self.kernels;
         let whole = 0..len;
         for (layer, shape) in self.layers.iter().enumerate() {
@@ -802,21 +1114,13 @@ impl KvCache {
                 };
                 for range in held {
                     for from in range.start.max(keep + discard)..range.end {
-                        let ((source, start), (target, place)) =
-                            (at(from, dim), at(from - discard, dim));
-                        head.keys[source].get(start, &mut row);
+                        let (source, start) = (from / CHUNK_POSITIONS, from % CHUNK_POSITIONS);
+                        head.keys[source].get(start * dim, &mut row, kernels);
                         fix_key(layer, &mut row);
+                        head.values[source].get(start * value_dim, &mut value_row, kernels);
                         // A layer with a window may have freed the chunk the
-                        // row moves to.
-                        let keys = Arc::make_mut(&mut head.keys[target]);
-                        keys.ensure(CHUNK_POSITIONS, dim);
-                        keys.put(place, &row, kernels);
-                        let ((source, start), (target, place)) =
-                            (at(from, value_dim), at(from - discard, value_dim));
-                        head.values[source].get(start, &mut value_row);
-                        let values = Arc::make_mut(&mut head.values[target]);
-                        values.ensure(CHUNK_POSITIONS, value_dim);
-                        values.put(place, &value_row, kernels);
+                        // row moves to. It then gets room again.
+                        head.put(*shape, from - discard, &row, &value_row, kernels);
                     }
                 }
             }
@@ -868,7 +1172,10 @@ impl KvCache {
                 head.write(shape, index, first + row, key, value, kernels);
             }
         };
-        if keys.len() + values.len() <= ALONE {
+        // Packing a chunk is as much work as many rows.
+        let rows = keys.len() / width.max(1);
+        let packs = (first..first + rows).any(|position| shape.packs_at(position));
+        if keys.len() + values.len() <= ALONE && !packs {
             (0..shape.n_heads).for_each(write);
         } else {
             pool.run(shape.n_heads, &write);
@@ -1019,7 +1326,7 @@ mod tests {
         match rows {
             Rows::F32(values) => values.to_vec(),
             Rows::F16(values) => values.iter().map(|&half| f16_to_f32(half)).collect(),
-            Rows::Q8 { .. } => unreachable!("no test reads these back"),
+            Rows::Q8 { .. } | Rows::Q4(_) => unreachable!("no test reads these back"),
         }
     }
 
@@ -1073,7 +1380,7 @@ mod tests {
         // chunk, and there are enough of them for more than one thread.
         let shapes = [(5, 40, 24), (3, 128, 0)];
         let (first, rows) = (CHUNK_POSITIONS - 30, 70);
-        for ty in [CacheType::F32, CacheType::F16, CacheType::Q8] {
+        for ty in [CacheType::F32, CacheType::F16, CacheType::Q8, CacheType::Q4] {
             let [mut one, mut many] = [0, 1].map(|_| {
                 let mut kv = KvCache::new(&shapes, ty, kernels);
                 kv.reserve(first + rows);
@@ -1096,7 +1403,7 @@ mod tests {
                         kv.for_each_run(layer, head, first, first + rows, |_, keys, values| {
                             for (rows, len) in [(keys, dim), (values, value_dim.max(1))] {
                                 let from = out.len();
-                                out.resize(from + rows.len(), 0.0);
+                                out.resize(from + rows.count(len) * len, 0.0);
                                 kernels.widen_rows(rows, len, &mut out[from..]);
                             }
                         });
@@ -1108,6 +1415,233 @@ mod tests {
             assert!(one.iter().any(|&value| value != 0.0));
             assert!(one == many, "{ty:?}");
         }
+    }
+
+    /// Two layers of keys and values as models have them, and what was
+    /// written. An element of each key is large and nearly the same for all,
+    /// and the first position is unlike the others.
+    struct Real {
+        cache: KvCache,
+        keys: Vec<Vec<f32>>,
+        values: Vec<Vec<f32>>,
+        rng: crate::testing::Rng,
+    }
+
+    /// Width of a key and of a value of [`Real`], whose layers have two heads.
+    const WIDTHS: (usize, usize) = (64, 48);
+
+    impl Real {
+        fn new(ty: CacheType, positions: usize) -> Real {
+            let shape = (2, WIDTHS.0, WIDTHS.1);
+            let mut real = Real {
+                cache: KvCache::new(&[shape, shape], ty, kernels::best()),
+                keys: Vec::new(),
+                values: Vec::new(),
+                rng: crate::testing::Rng(6),
+            };
+            real.go_on(positions);
+            real
+        }
+
+        /// Writes the positions from the present end up to `end`.
+        fn go_on(&mut self, end: usize) {
+            self.cache.reserve(end);
+            self.keys.truncate(self.cache.len());
+            self.values.truncate(self.cache.len());
+            for position in self.cache.len()..end {
+                let mut key = self.rng.floats(2 * WIDTHS.0, -1.0, 1.0);
+                let mut value = self.rng.floats(2 * WIDTHS.1, -1.0, 1.0);
+                for head in key.chunks_mut(WIDTHS.0) {
+                    head[5] += 60.0;
+                    head[9] += if position == 0 { 30.0 } else { 0.0 };
+                }
+                if position == 0 {
+                    value.iter_mut().for_each(|value| *value *= 0.01);
+                }
+                for layer in 0..2 {
+                    self.cache.write(layer, position, &key, &value);
+                }
+                self.keys.push(key);
+                self.values.push(value);
+            }
+            self.cache.set_len(end);
+        }
+
+        /// How many of the chunks of each head are packed.
+        fn packed(&self) -> usize {
+            let of = |chunks: &[Arc<Chunk>]| {
+                let packed = chunks
+                    .iter()
+                    .filter(|chunk| matches!(***chunk, Chunk::Q4(_)));
+                packed.count()
+            };
+            let head = &self.cache.heads[0];
+            for other in &self.cache.heads {
+                assert_eq!(of(&other.keys), of(&head.keys));
+                assert_eq!(of(&other.values), of(&head.keys));
+            }
+            of(&head.keys)
+        }
+
+        /// How far the keys and the values of `position` are from what was
+        /// written, at most, relative to the size of what a key has besides
+        /// its large element, and of a value.
+        fn error(&self, position: usize) -> (f32, f32) {
+            let kernels = kernels::best();
+            let distance = |cached: &[f32], written: &[f32], size: f32| {
+                let error = cached.iter().zip(written).map(|(a, b)| (a - b).powi(2));
+                error.sum::<f32>().sqrt() / size
+            };
+            let (chunk, row) = (position / CHUNK_POSITIONS, position % CHUNK_POSITIONS);
+            let mut worst = (0.0f32, 0.0f32);
+            for (index, head) in self.cache.heads.iter().enumerate() {
+                let of = |all: &[f32], len: usize| all[index % 2 * len..][..len].to_vec();
+                let key = of(&self.keys[position], WIDTHS.0);
+                let value = of(&self.values[position], WIDTHS.1);
+                let (mut own_key, mut own_value) = (key.clone(), value.clone());
+                head.keys[chunk].get(row * WIDTHS.0, &mut own_key, kernels);
+                head.values[chunk].get(row * WIDTHS.1, &mut own_value, kernels);
+                let size = value.iter().map(|v| v * v).sum::<f32>().sqrt();
+                worst.0 = worst.0.max(distance(&own_key, &key, 4.6));
+                worst.1 = worst.1.max(distance(&own_value, &value, size));
+            }
+            worst
+        }
+
+        /// The largest of these errors among `positions`.
+        fn worst(&self, positions: Range<usize>) -> (f32, f32) {
+            let errors = positions.map(|position| self.error(position));
+            errors.fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
+        }
+
+        /// The mean of these errors among `positions`.
+        fn mean(&self, positions: Range<usize>) -> (f32, f32) {
+            let n = positions.len() as f32;
+            let errors = positions.map(|position| self.error(position));
+            errors.fold((0.0, 0.0), |a, b| (a.0 + b.0 / n, a.1 + b.1 / n))
+        }
+    }
+
+    #[test]
+    fn full_chunks_are_packed_once_others_follow() {
+        let mut real = Real::new(CacheType::Q4, CHUNK_POSITIONS + PACK_AFTER - 1);
+        assert_eq!(real.packed(), 0);
+        let open = real.cache.allocated_bytes();
+        real.go_on(CHUNK_POSITIONS + PACK_AFTER);
+        assert_eq!(real.packed(), 1);
+        // Half a byte an element and two for 32 of them, where there were 1
+        // and 4. The mean of the keys and the first rows are little.
+        let whole = 4 * CHUNK_POSITIONS * (WIDTHS.0 * 36 / 32 + WIDTHS.1 + 2 * 4);
+        assert_eq!(open, 2 * whole);
+        let packed = 4 * CHUNK_POSITIONS * (WIDTHS.0 * 18 / 32 + 2 * 18);
+        let extra = 4 * (4 * WIDTHS.0 + KEPT_ROWS * (WIDTHS.0 * 36 / 32 + WIDTHS.1 + 2 * 4));
+        assert_eq!(real.cache.allocated_bytes(), whole + packed + extra);
+
+        real.go_on(3 * CHUNK_POSITIONS + 10);
+        assert_eq!(real.packed(), 2);
+        // The first rows and the last chunks have 8 bits. A key is 60 long,
+        // which 8 bits see and 4 bits do not, for the mean is gone.
+        let (key, value) = real.worst(0..KEPT_ROWS);
+        assert!(key < 0.06 && value < 0.01, "{key} {value}");
+        let (key, value) = real.worst(2 * CHUNK_POSITIONS..3 * CHUNK_POSITIONS + 10);
+        assert!(key < 0.06 && value < 0.01, "{key} {value}");
+        let (key, value) = real.worst(KEPT_ROWS..2 * CHUNK_POSITIONS);
+        assert!(key > 0.06 && key < 0.13, "{key}");
+        assert!(value > 0.05 && value < 0.13, "{value}");
+    }
+
+    #[test]
+    fn a_packed_chunk_opens_to_be_written_to() {
+        let mut real = Real::new(CacheType::Q4, 600);
+        assert_eq!(real.packed(), 2);
+        let start = real.cache.start(600).unwrap();
+        // Into the middle of the second chunk.
+        real.cache.truncate(400);
+        assert_eq!(real.packed(), 2);
+        real.go_on(401);
+        assert_eq!(real.packed(), 1);
+        let (key, value) = real.error(400);
+        assert!(key < 0.06 && value < 0.01, "{key} {value}");
+        // What was packed is as near as before.
+        let (key, value) = real.worst(CHUNK_POSITIONS..400);
+        assert!(key < 0.14 && value < 0.14, "{key} {value}");
+        // It is packed again when others follow, and rounded a second time.
+        real.go_on(600);
+        assert_eq!(real.packed(), 2);
+        let (key, value) = real.worst(CHUNK_POSITIONS..512);
+        assert!(key < 0.18 && value < 0.18, "{key} {value}");
+        // The other cache keeps what it had.
+        let other = Real {
+            cache: start,
+            ..Real::new(CacheType::Q4, 600)
+        };
+        let (key, value) = other.worst(KEPT_ROWS..512);
+        assert!(key < 0.13 && value < 0.13, "{key} {value}");
+    }
+
+    /// The requests of a server often share a start that ends within a chunk.
+    /// Each opens the chunk to write its answer, and packs it again.
+    #[test]
+    fn a_start_that_many_answers_share_does_not_wear_down() {
+        let mut real = Real::new(CacheType::Q4, 600);
+        let shared = CHUNK_POSITIONS + 100;
+        let once = real.worst(KEPT_ROWS..shared);
+        let answer = shared..2 * CHUNK_POSITIONS;
+        let before = real.mean(answer.clone());
+        for _ in 0..40 {
+            real.cache.truncate(shared);
+            real.go_on(600);
+            assert_eq!(real.packed(), 2);
+        }
+        assert_eq!(real.worst(KEPT_ROWS..shared), once);
+        // The answers are as near as ever.
+        let after = real.mean(answer);
+        assert!(after.0 < 1.05 * before.0 && after.1 < 1.05 * before.1);
+        // One that shares nothing starts anew.
+        real.cache.truncate(CHUNK_POSITIONS);
+        real.go_on(600);
+        let anew = real.mean(CHUNK_POSITIONS..2 * CHUNK_POSITIONS);
+        assert!(anew.0 < 1.05 * before.0 && anew.1 < 1.05 * before.1);
+    }
+
+    #[test]
+    fn packed_chunks_shift_and_come_back_from_a_file() {
+        let mut real = Real::new(CacheType::Q4, 900);
+        assert_eq!(real.packed(), 3);
+        let mut file = Vec::new();
+        real.cache.save_to(&mut Writer::over(&mut file)).unwrap();
+        let mut again = Real::new(CacheType::Q4, 0);
+        let mut input = &file[..];
+        again
+            .cache
+            .restore_from(900, &mut Reader::over(&mut input))
+            .unwrap();
+        assert!(input.is_empty());
+        (again.keys, again.values) = (real.keys.clone(), real.values.clone());
+        assert_eq!(again.packed(), 3);
+        assert_eq!(again.worst(0..900), real.worst(0..900));
+        // A file that says anything else than packed or not is refused.
+        let mark = 8 + 8 + 16;
+        assert_eq!(file[mark..mark + 4], [1, 0, 0, 0]);
+        file[mark] = 2;
+        let mut broken = Real::new(CacheType::Q4, 0);
+        let mut input = &file[..];
+        assert!(
+            broken
+                .cache
+                .restore_from(900, &mut Reader::over(&mut input))
+                .is_err()
+        );
+
+        // Without 300 positions behind the first 100.
+        assert!(real.cache.shift(100, 300, |_, _| {}));
+        real.keys.drain(100..400);
+        real.values.drain(100..400);
+        assert_eq!((real.cache.len(), real.packed()), (600, 2));
+        let (key, value) = real.worst(0..KEPT_ROWS);
+        assert!(key < 0.06 && value < 0.01, "{key} {value}");
+        let (key, value) = real.worst(KEPT_ROWS..600);
+        assert!(key < 0.18 && value < 0.18, "{key} {value}");
     }
 
     #[test]

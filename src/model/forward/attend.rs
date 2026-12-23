@@ -272,9 +272,14 @@ fn token_by_token(
             kernels.softmax(head_scores);
         }
         out.fill(0.0);
+        let mut turned = false;
         kv.for_each_seen(layer, kv_head, seen, |at, _, values| {
             kernels.mix_rows_any(&scores[at..], values, value_dim, out, stride);
+            turned |= values.rotated();
         });
+        if turned {
+            kernels.rotate(out, value_dim);
+        }
     };
 
     // A unit reads about two floats per visible position and head element.
@@ -422,7 +427,7 @@ fn through_blocks(
     let (kv, of_first) = seen(tokens.start);
     let (mut first, to) = (of_first.start, seen(tokens.end - 1).1.end);
     debug_assert!(first < to, "a token sees itself at least");
-    let mut turned = false;
+    let (mut turned, mut sums_turned) = (false, false);
     while first < to {
         let end = ((first / BLOCK + 1) * BLOCK).min(to);
         let n = end - first;
@@ -472,6 +477,7 @@ fn through_blocks(
                 stats[1] += sum;
             }
             kernels.widen_rows(values, value_dim, unpacked);
+            sums_turned |= values.rotated();
             for at in (0..value_dim).step_by(GEMM_COLS) {
                 let cols = GEMM_COLS.min(value_dim - at);
                 for group in (0..count).step_by(GEMM_ROWS) {
@@ -484,6 +490,9 @@ fn through_blocks(
             }
         });
         first = end;
+    }
+    if sums_turned {
+        kernels.rotate(sums, value_dim);
     }
 
     for (index, (sums, stats)) in sums
@@ -553,7 +562,8 @@ mod tests {
         (spec.head_dim, spec.value_dim) = (KEY, VALUE);
         let mut rng = Rng(41);
         // Two conversations, one far into its context and one at its start.
-        let (long, short) = (150, 3);
+        // The first has a chunk that a cache of 4-bit integers packs.
+        let (long, short) = (300, 3);
         let tokens = [7u32; 70];
         let q = rng.floats(tokens.len() * spec.q_dim(), -1.0, 1.0);
         let sinks = rng.floats(HEADS.0, -1.0, 1.0);
@@ -612,6 +622,7 @@ mod tests {
                 (CacheType::F16, 2e-6),
                 // Alone, the queries are rounded too.
                 (CacheType::Q8, 4e-3),
+                (CacheType::Q4, 4e-3),
             ] {
                 let mut contexts = [long, short].map(|len| {
                     let mut context = Context::new(&model, ty, 512, scalar(), None);

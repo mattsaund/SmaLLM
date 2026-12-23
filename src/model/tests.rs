@@ -3332,7 +3332,7 @@ fn attention_speed() {
         let mut spec = TinyModel::new("llama", TensorType::F32);
         (spec.n_head, spec.n_head_kv, spec.n_embd) = (heads, shared, heads * width);
         let model = load(&spec);
-        for cache in [CacheType::F16, CacheType::Q8] {
+        for cache in [CacheType::F16, CacheType::Q8, CacheType::Q4] {
             for len in [64, 256, 1024, 4096] {
                 let mut line = format!("{heads:>3} heads, {shared:>2} shared, {width:>3} wide, ");
                 line += &format!("{cache:?} {len:>5} positions:");
@@ -3662,6 +3662,92 @@ fn caches_of_8_bit_integers_stay_close_to_the_oracle() {
         session.eval(&[6]).unwrap();
         assert!(session.logits().iter().all(|logit| logit.is_finite()));
     }
+}
+
+#[test]
+fn caches_of_4_bit_integers_stay_close_to_the_exact_one() {
+    // Two chunks are packed at the end of it, and one in the middle.
+    let long: Vec<u32> = (0..600u32).map(|i| 3 + (i * 7 + i / 11) % 37).collect();
+    let mut shared = 0;
+    for arch in [
+        "llama",
+        "qwen3",
+        "gemma3",
+        "gpt-oss",
+        "deepseek2",
+        "qwen35",
+        "deepseek32",
+        "minimax-m3",
+        "mimo2",
+    ] {
+        // Heads and latent rows that fill whole groups of 32, as real ones do.
+        let mut spec = TinyModel::new(arch, TensorType::F32);
+        spec.n_embd = 32 * spec.n_head;
+        if spec.kv_rank > 0 {
+            spec.kv_rank = 64 - spec.rope_dims;
+        }
+        let model = load(&spec);
+        // These read a few rows that they choose by their scores. In a random
+        // model many are nearly equal, and a little decides among them.
+        let chooses = matches!(arch, "deepseek32" | "minimax-m3");
+        let limit = if chooses { 1.0 } else { 0.12 };
+        let with = |cache: CacheType| {
+            let config = SessionConfig {
+                n_ctx: 2048,
+                threads: 2,
+                cache,
+                ..Default::default()
+            };
+            Session::new(Arc::clone(&model), config).unwrap()
+        };
+        let read = |cache: CacheType| {
+            let mut session = with(cache);
+            session.eval(&long).unwrap();
+            session
+        };
+        let error = |session: &Session, expected: &[f32]| {
+            let expected: Vec<f64> = expected.iter().map(|v| *v as f64).collect();
+            relative_error(session.logits(), &expected)
+        };
+        let exact = read(CacheType::F32).logits().to_vec();
+        let eight = read(CacheType::Q8);
+        let mut session = read(CacheType::Q4);
+        let off = error(&session, &exact);
+        assert!(off < limit, "{arch}: error {off}");
+        let (small, large) = (session.cache_bytes(), eight.cache_bytes());
+        assert!(small < large, "{arch}: {small} and {large} bytes");
+
+        // Cut back into a packed chunk, it goes on, also from a file.
+        session.truncate(300);
+        let start = session.start();
+        session.eval(&long[300..]).unwrap();
+        let off = error(&session, &exact);
+        assert!(off < limit, "{arch}: error {off} after going back");
+        let mut file = Vec::new();
+        session.save(&mut file, b"").unwrap();
+        let mut other = with(CacheType::Q4);
+        other.restore(&mut &file[..]).unwrap();
+        assert_eq!(session.cache_bytes(), other.cache_bytes(), "{arch}");
+        session.eval(&[5]).unwrap();
+        other.eval(&[5]).unwrap();
+        assert_eq!(session.logits(), other.logits(), "{arch}");
+        assert!(with(CacheType::Q8).restore(&mut &file[..]).is_err());
+
+        // Another conversation shares what was packed, where a model has
+        // neither windows nor a recurrent state.
+        if let Some(start) = start {
+            shared += 1;
+            let mut second = session.sibling();
+            assert!(second.go_on_from(&start, 256), "{arch}");
+            second.eval(&long[256..]).unwrap();
+            let off = error(&second, &exact);
+            assert!(off < limit, "{arch}: error {off} from another's start");
+        }
+        session.shift(2, 290);
+        session.eval(&[6]).unwrap();
+        assert!(session.logits().iter().all(|logit| logit.is_finite()));
+    }
+    assert!(shared >= 4);
 }
 
 #[test]

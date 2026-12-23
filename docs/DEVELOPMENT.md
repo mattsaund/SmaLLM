@@ -27,9 +27,9 @@ engine matches llama.cpp on real models there.
   `src/threads.rs` count them, by `cpu_capacity` on Linux, among the CPUs
   in the process's affinity mask. Physical cores are told apart by their
   sibling lists, since some boards number each cluster's cores from zero.
-- **Memory.** The key/value cache keeps 16-bit floats, or 8-bit integers
-  with `--cache-type q8`, and grows in chunks of 256 positions as the
-  context fills. Recurrent models (Mamba, RWKV)
+- **Memory.** The key/value cache keeps 16-bit floats, or 8- or 4-bit
+  integers with `--cache-type q8` or `q4`, and grows in chunks of 256
+  positions as the context fills. Recurrent models (Mamba, RWKV)
   keep a fixed state plus one saved copy of it.
 
 The desktop's numbers against llama.cpp are in the README.
@@ -40,8 +40,9 @@ board:
 - Guessing ahead (`--draft-max 0` against the default), on code and on
   prose. A wrong guess costs arithmetic, which a board has less of next to
   its memory speed.
-- `--cache-type q8` at contexts of several thousand tokens. At 1,500 it costs
-  nothing on the A733.
+- `--cache-type q8` and `q4` at contexts of several thousand tokens. At 1,500
+  `q8` costs nothing on the A733. `cargo test --release --lib cached_rows_speed
+  -- --ignored --nocapture` times what each type takes to be written and read.
 - Long prompts, whose tokens go through the cache together since 0.8.3
   (`src/model/forward/attend.rs`). `cargo test --release --lib attention_speed --
   --ignored --nocapture` times that against one token at a time. The desktop

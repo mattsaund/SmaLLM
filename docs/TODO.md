@@ -222,7 +222,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       as llama.cpp's CUDA build: fewer steps that wait for each other in their layers
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
-- [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
+- [ ] An 8- or 4-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Guessing ahead that pays on GPUs. A batch of guesses takes about as long there as its tokens one by one: Llama 3.2
       1B copies a list at 358 tokens a second on an RTX 5060 Ti with 376 of 420 guesses right, and at 365 without.
       The logits of every guessed row are read back whole, where a single row gives its best 128.
@@ -451,7 +451,12 @@ What is left for GPUs and NPUs is at the top of this page.
       1.5 to 2.5 times less time. The threads also share out the writing of keys and values, which makes the 8-bit cache
       as fast as the 16-bit one: 1,095 and 1,117 tokens per second for 2,000 tokens of Qwen3 0.6B on 6 threads, 820 and
       890 before.
-- [ ] A 4-bit key/value cache.
+- [x] A 4-bit key/value cache (`--cache-type q4`), in 29 percent of the memory at long contexts. Full chunks of 256
+      positions are packed without the mean of their keys, and the first rows and the latest chunk stay in 8 bits. The
+      perplexity of nine models moves by less than half a percent. At 8,000 tokens Qwen3 0.6B writes 48.0 tokens per
+      second with it, 37.8 with 8 bits and 27.6 with 16, and reads the prompt 10 percent slower than with 16
+      (i7-14700K, 6 threads).
+- [ ] The 4-bit cache measured on an ARM board.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the
       point where the answer starts. On Gemma 3 270M, 84 MB became 38 MB at 3,964 tokens. High value on boards:

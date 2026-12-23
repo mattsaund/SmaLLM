@@ -141,8 +141,8 @@ pub struct SmallmSessionParams {
     pub device: u32,
     /// Threads to read prompts with.
     pub n_threads_batch: u32,
-    /// What the key/value cache keeps: 0 for 16-bit floats, half the
-    /// memory, or 1 for 32-bit floats.
+    /// What the key/value cache keeps: 0 for 16-bit floats, 1 for 32-bit
+    /// floats, 2 for 8-bit integers or 3 for 4-bit integers.
     pub cache_type: u32,
     /// Layers that run on a GPU, counted from the model's end. Zero is for as
     /// many as fit.
@@ -588,10 +588,11 @@ pub unsafe extern "C" fn smallm_session_new(
         0 => CacheType::F16,
         1 => CacheType::F32,
         2 => CacheType::Q8,
+        3 => CacheType::Q4,
         _ => {
             fail(
                 Status::Invalid,
-                "cache_type is 0 (16-bit), 1 (32-bit) or 2 (8-bit)",
+                "cache_type is 0 (16-bit), 1 (32-bit), 2 (8-bit) or 3 (4-bit)",
             );
             return std::ptr::null_mut();
         }

@@ -87,7 +87,7 @@ _PieceCallback = ctypes.CFUNCTYPE(
 
 # The names of smallm_piece values, and of cache_type values, by number.
 _PIECES = ["text", "reasoning", "tool_calls"]
-_CACHE_TYPES = ["f16", "f32", "q8"]
+_CACHE_TYPES = ["f16", "f32", "q8", "q4"]
 
 # The names of smallm_finish values, by number.
 _FINISH = ["end", "length", "stop", "context", "canceled"]
@@ -290,7 +290,8 @@ class Model:
         """Starts an empty conversation. Zero lets the engine choose.
 
         cache_type is what the key/value cache keeps: "f16", "q8" for about
-        half the memory, or "f32" for exactly what was computed.
+        half the memory, "q4" for about a third, or "f32" for exactly what
+        was computed.
         """
         return Session(self, n_ctx, threads, batch, cache_type)
 
