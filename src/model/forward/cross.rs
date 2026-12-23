@@ -28,6 +28,7 @@ impl Worker {
             map: model.gguf().mapping(),
             adapters: model.adapters(),
             scales: &scales,
+            tiles: true,
         };
         let acts = &mut self.scratch.acts;
         let input = Input::Tokens(tokens);

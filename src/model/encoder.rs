@@ -806,6 +806,7 @@ impl Runner {
             map: model.gguf().mapping(),
             adapters: model.adapters(),
             scales,
+            tiles: true,
         };
         let x = read(&engine, &mut self.acts, config, encoder, input);
         let head = &encoder.head;

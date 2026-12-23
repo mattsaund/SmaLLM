@@ -25,8 +25,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::context::Context;
-use super::forward::{LOGIT_ROWS, Part, Want, Worker};
-use super::matmul::TILE_BATCH;
+use super::forward::{Part, Want, Worker};
 
 /// The shortest and the longest wait for sessions that are expected.
 const SHORTEST_WAIT: Duration = Duration::from_micros(200);
@@ -36,6 +35,9 @@ const LONGEST_WAIT: Duration = Duration::from_millis(4);
 pub(super) struct Step {
     pub context: Box<Context>,
     pub tokens: Vec<u32>,
+    /// Rows that take the place of their embeddings. Empty for tokens that
+    /// have some.
+    pub embeddings: Vec<f32>,
     /// The logits after each of the tokens, row after row, once it is done.
     pub out: Vec<f32>,
     /// Whether only the most likely tokens need theirs, as
@@ -47,6 +49,11 @@ impl Step {
     /// The scales of the model's adapters for its tokens.
     fn scales(&self) -> &[f32] {
         self.context.applied.at(self.context.tokens.len())
+    }
+
+    /// Its part of a batch.
+    fn part(&mut self) -> Part<'_> {
+        Part::new(&mut self.context, &self.tokens).with(&self.embeddings)
     }
 }
 
@@ -83,18 +90,16 @@ pub(super) struct Shared {
     worker: Mutex<Worker>,
     queue: Mutex<Queue>,
     changed: Condvar,
-    /// Rows of a batch of steps at most. One when the model runs one
-    /// conversation at a time.
+    /// Rows of a batch of steps at most.
     rows: usize,
+    /// Whether it may have those of several conversations.
+    together: bool,
     n_vocab: usize,
 }
 
 impl Shared {
     pub fn new(worker: Worker, n_vocab: usize) -> Shared {
-        let rows = match worker.batches_parts() {
-            true => worker.batch().min(TILE_BATCH - 1).min(LOGIT_ROWS),
-            false => 1,
-        };
+        let (rows, together) = (worker.step_rows(), worker.batches_parts());
         Shared {
             worker: Mutex::new(worker),
             queue: Mutex::new(Queue {
@@ -111,6 +116,7 @@ impl Shared {
             }),
             changed: Condvar::new(),
             rows,
+            together,
             n_vocab,
         }
     }
@@ -152,9 +158,18 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Rows of a batch of steps at most.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// The rows of a batch that each of the sessions that generate may use.
+    /// All of them where they take turns.
     pub fn free_rows(&self) -> usize {
-        (self.rows / self.queue().expected.len().max(1)).max(1)
+        match self.together {
+            true => (self.rows / self.queue().expected.len().max(1)).max(1),
+            false => self.rows,
+        }
     }
 
     /// Runs `work` while nothing else runs.
@@ -231,7 +246,8 @@ impl Shared {
         for (session, step) in std::mem::take(&mut queue.waiting) {
             let first = batch.first().map(|(_, first)| first);
             let alike = first.is_none_or(|first| first.scales() == step.scales());
-            full |= alike && first.is_some() && rows + step.tokens.len() > self.rows;
+            let fits = self.together && rows + step.tokens.len() <= self.rows;
+            full |= alike && first.is_some() && !fits;
             if alike && !full {
                 rows += step.tokens.len();
                 batch.push((session, step));
@@ -247,8 +263,9 @@ impl Shared {
         let mut worker = self.worker();
         let top = batch.iter().all(|(_, step)| step.top);
         if let [(_, step)] = &mut batch[..] {
-            let mut part = [Part::new(&mut step.context, &step.tokens)];
-            worker.forward(&mut part, logits(&mut step.out, top));
+            let mut out = std::mem::take(&mut step.out);
+            worker.forward(&mut [step.part()], logits(&mut out, top));
+            step.out = out;
             return batch;
         }
         let rows = batch
@@ -259,10 +276,7 @@ impl Shared {
         if scores.len() < rows * self.n_vocab {
             scores.resize(rows * self.n_vocab, 0.0);
         }
-        let mut parts: Vec<Part<'_>> = batch
-            .iter_mut()
-            .map(|(_, step)| Part::new(&mut step.context, &step.tokens))
-            .collect();
+        let mut parts: Vec<Part<'_>> = batch.iter_mut().map(|(_, step)| step.part()).collect();
         worker.forward(&mut parts, logits(&mut scores, top));
         drop(parts);
         let mut from = 0;

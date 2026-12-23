@@ -467,10 +467,11 @@ impl Hand {
                 let token = if index == 0 { token } else { self.pad };
                 vit::add(row, &desk.model.token_row(token)?);
             }
-            let mut chosen = Vec::with_capacity(1 + guesses);
-            desk.session.eval_embeddings_each(&batch, |_, logits| {
-                chosen.push(likeliest(logits, &[]));
-            })?;
+            desk.session.eval_embedding_rows(&batch)?;
+            let rows = 0..=guesses;
+            let chosen: Vec<u32> = rows
+                .map(|row| likeliest(desk.session.row_logits(row), &[]))
+                .collect();
             let rests = chosen[..guesses].iter();
             let right = rests.take_while(|&&token| token == self.pad).count();
             self.guesser.evaluated(guesses, begun.elapsed());

@@ -426,7 +426,7 @@ impl Pass<'_, '_> {
     /// token gets would depend on how many others are computed with it.
     fn multiply_streams(&mut self, x: &[f32], n: usize, linear: &Linear, out: &mut [f32]) {
         let (cols, width) = (linear.matrix.cols, n * linear.rows);
-        if out.len() / width >= TILE_BATCH {
+        if self.engine.tiles && out.len() / width >= TILE_BATCH {
             return self.multiply(x, cols, &mut [Target::new(linear, out)]);
         }
         let rows = out.chunks_exact_mut(width).enumerate();

@@ -83,7 +83,7 @@ use super::device::Devices;
 use super::distance::{Distances, slopes, take_slope};
 use super::draft::Smear;
 use super::head_norm::HeadNorm;
-use super::matmul::{ActScratch, Engine, SharedOutput, Target};
+use super::matmul::{ActScratch, Engine, SharedOutput, TILE_BATCH, Target};
 use super::media::is_media;
 use super::profile::{Phase, Profile, lap};
 use super::rope::{RopeTables, rope_factors, rotate};
@@ -134,6 +134,11 @@ pub(super) const DEFAULT_BATCH_DEVICES: usize = 512;
 /// a float per vocabulary entry, half a megabyte for the larger ones.
 pub(super) const LOGIT_ROWS: usize = 8;
 
+/// Rows of a batch of steps at most: the tokens of conversations that write,
+/// and the guesses after them. It has room for the largest blocks of draft
+/// models, 15 guesses.
+const STEP_ROWS: usize = 16;
+
 /// The most likely tokens of a row whose logits [`Want::Top`] may give
 /// alone, the `TOP` of `top.comp`.
 pub(super) const TOP_TOKENS: usize = 128;
@@ -148,7 +153,8 @@ pub(super) enum Want<'e> {
     State,
     /// The logits after the last token.
     Last(&'e mut [f32]),
-    /// The logits after every token, at most [`LOGIT_ROWS`], row after row.
+    /// The logits after every token of a batch of steps, row after row. They
+    /// are what each token would get in a batch of its own, to the last bit.
     Rows(&'e mut [f32]),
     /// The same, where only the most likely tokens of each row need theirs
     /// and the others may be negative infinity: a GPU behind a slow bus
@@ -836,6 +842,16 @@ impl Worker {
         &self.scratch.rope
     }
 
+    /// Rows of a batch of steps at most.
+    pub fn step_rows(&self) -> usize {
+        // GPUs have a kernel for a few rows, and more take the prompts'.
+        let most = match self.devices {
+            Some(_) => TILE_BATCH - 1,
+            None => STEP_ROWS,
+        };
+        self.batch.min(most)
+    }
+
     /// Whether the tokens of several conversations can run as one batch.
     pub fn batches_parts(&self) -> bool {
         // RWKV's and Inkling's blocks run one conversation at a time.
@@ -876,6 +892,7 @@ impl Worker {
             map: model.gguf().mapping(),
             adapters: model.adapters(),
             scales,
+            tiles: true,
         };
         let mut targets = [Target::new(linear, &mut out)];
         engine.multiply(&mut self.scratch.acts, x, linear.matrix.cols, &mut targets);
@@ -892,6 +909,7 @@ impl Worker {
             map: model.gguf().mapping(),
             adapters: model.adapters(),
             scales,
+            tiles: true,
         };
         score(&engine, acts, model.config(), model.weights(), hidden, out);
     }
@@ -914,6 +932,7 @@ impl Worker {
             map: model.gguf().mapping(),
             adapters: model.adapters(),
             scales,
+            tiles: true,
         };
         let (config, weights) = (model.config(), model.weights());
         let rows = hidden.len() / config.n_embd;
@@ -1115,6 +1134,7 @@ impl Worker {
                 map,
                 adapters,
                 scales: &scales,
+                tiles: !matches!(want, Want::Rows(_) | Want::Top(_)),
             },
             config,
             weights,

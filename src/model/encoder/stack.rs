@@ -134,6 +134,7 @@ impl Stack {
             map,
             adapters: &adapters,
             scales: &[],
+            tiles: true,
         };
         let mut acts = ActScratch::default();
         let input = Input::Embeddings(rows);

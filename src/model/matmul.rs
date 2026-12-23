@@ -51,9 +51,9 @@ const INLINE_WORK: usize = 128 * 1024;
 /// thread.
 const INLINE_QUANTIZE: usize = 16 * 1024;
 
-/// A batch of at least this many vectors takes the tile route. Below it,
-/// unpacking a row inside each dot product costs less than decoding it up
-/// front.
+/// A batch of at least this many vectors takes the tile route, where it may
+/// ([`Engine::tiles`]). Below it, unpacking a row inside each dot product
+/// costs less than decoding it up front.
 pub const TILE_BATCH: usize = 8;
 
 /// The same for rows of 16-bit floats, which a batch meets widened.
@@ -123,6 +123,9 @@ pub(crate) struct Engine<'a> {
     pub adapters: &'a Adapters,
     /// How much of each adapter is added.
     pub scales: &'a [f32],
+    /// Whether many vectors may take the tile route. It is faster and rounds
+    /// in another way, so a vector gets other digits there than alone.
+    pub tiles: bool,
 }
 
 /// One output of a multiplication: a linear map and where its result goes.
@@ -643,6 +646,7 @@ impl Engine<'_> {
         let tiles = |target: &Target<'_>| {
             !exact
                 && height > 0
+                && self.tiles
                 && inputs(target).len() >= TILE_BATCH
                 && target.linear.matrix.ty.family() != Family::Float
         };
@@ -845,6 +849,7 @@ mod tests {
                         map: &map,
                         adapters: &adapters,
                         scales: &[],
+                        tiles: true,
                     };
                     let mut acts = ActScratch::default();
                     let mut together = vec![0.0; 11 * rows];

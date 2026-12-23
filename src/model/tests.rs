@@ -4034,8 +4034,10 @@ fn sessions_that_share_compute_what_they_would_alone() {
     on_every_core(&specs, |(seed, spec)| {
         let mut rng = Rng(*seed);
         let model = load(spec);
-        // More of them than fit in one batch, at different positions.
-        let jobs: Vec<(Vec<u32>, Vec<u32>)> = (0..9)
+        // At different positions. There are enough of them for the tiles that
+        // prompts take, and for one model more than fit in one batch.
+        let count = if spec.arch == "llama" { 18 } else { 9 };
+        let jobs: Vec<(Vec<u32>, Vec<u32>)> = (0..count)
             .map(|index| {
                 let prompt = random_tokens(&mut rng, 3 + 5 * index);
                 (prompt, random_tokens(&mut rng, 6))
@@ -4051,6 +4053,44 @@ fn sessions_that_share_compute_what_they_would_alone() {
             for (token, seen) in tokens.iter().zip(&seen[1..]) {
                 alone.eval(&[*token]).unwrap();
                 assert!(seen == alone.logits(), "{what}: a token differs");
+            }
+        }
+    });
+}
+
+/// A batch of guesses gives every token the scores that it gets alone, to the
+/// last bit, however many there are.
+#[test]
+fn guesses_get_the_scores_of_single_tokens() {
+    let types = [TensorType::Q4K, TensorType::Q8_0, TensorType::F16];
+    let specs: Vec<(u64, TinyModel)> = (5..)
+        .zip(
+            ARCHS
+                .iter()
+                .flat_map(|arch| types.map(|ty| TinyModel::new(arch, ty))),
+        )
+        .collect();
+    on_every_core(&specs, |(seed, spec)| {
+        let model = load(spec);
+        let what = format!("{} {:?}", spec.arch, spec.ty);
+        let (mut alone, mut together) =
+            (session(&model, 1, 64, None), session(&model, 2, 64, None));
+        for session in [&mut alone, &mut together] {
+            session.eval(&PROMPT).unwrap();
+        }
+        let most = together.max_rows();
+        // A state that cannot go back takes no guesses.
+        assert!(most == 16 || most == 1, "{what}: {most}");
+        let mut rng = Rng(*seed);
+        for count in [most, most.div_ceil(2), most.div_ceil(3)] {
+            let tokens = random_tokens(&mut rng, count);
+            together.eval_rows(&tokens).unwrap();
+            for (row, token) in tokens.iter().enumerate() {
+                alone.eval(&[*token]).unwrap();
+                assert!(
+                    together.row_logits(row) == alone.logits(),
+                    "{what}: row {row} of {count}"
+                );
             }
         }
     });

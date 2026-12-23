@@ -434,8 +434,8 @@ that SmaLLM runs in a few.
 fills the common formats with its own instructions. A test holds those to
 the portable fill bit for bit.
 
-Generation does not use tiles, and neither do batches of fewer than 8
-vectors. One vector per row leaves nothing to share the unpacking with, and at
+Generation does not use tiles, and neither do prompts with fewer than 8
+tokens left to read. One vector per row leaves nothing to share the unpacking with, and at
 that point speed is set by how fast memory delivers the weights, not by the
 multiply. The row kernels add their floats in another order than the tiles, so
 the last digits of a result differ between the two. A prompt that is mostly in
@@ -682,21 +682,28 @@ logits after each. The sampler then picks the tokens one by one, as always.
 The first pick that differs from the guess ends the batch, and the context
 is cut back to there.
 
-Batches of up to seven tokens are multiplied row by row, as single tokens
-are, so their logits are the same to the last bit. The random draws come in
-the same order too. An answer is the same byte for byte with and without
-guesses, which a test checks for fifteen architectures.
+A batch of guesses, a token and up to 15 after it, is multiplied row by row
+as a single token is. Tiles would be faster for so many and round in another
+way, so the batch says that it does not want them (`Engine::tiles`). Its
+logits are the same to the last bit, and the random draws come in the same
+order too. An answer is the same byte for byte with and without guesses. Tests
+check that for every architecture, and the golden tests for every real model.
 
 A guess is the only way a grammar leaves, the tokens of a draft model, or
 what followed the longest earlier match of the end of the context, at least
 three tokens long. How far it goes depends on what it is worth. The loop
 measures what a guessed token adds to the time of a batch, and how often
 each kind of guess was right of late. A token is guessed while the chance
-that it is reached and right is worth more than what it adds. A draft model
-says how likely each of its tokens is, and is believed as far as it was right
-before. It is asked where it wins more than a look at the context would. When
-it has cost more time than it won, it rests for a few tokens. Models with a
-recurrent state cannot take tokens back for free, and do not guess.
+that it is reached and right is worth more than what it adds. The first few
+add little, since their arithmetic fits in the time that a token waits for
+memory, and those after the seventh have a cost of their own. A match gets
+longer with each guess that is right, and longer matches are right more often.
+Models with a recurrent state cannot take tokens back for free, and do not
+guess.
+
+A draft model says how likely each of its tokens is, and is believed as far as
+it was right before. It is asked where it wins more than a look at the context
+would. When it has cost more time than it won, it rests for a few tokens.
 
 A draft model can be any small one with the same vocabulary. Others are
 trained for one big model, and read what its layers make of each token, which
@@ -717,6 +724,10 @@ three models tried. In LiLiCorr a small transformer reads the best tokens
 of all places at once, and makes two rows of each: what should stand before it
 and what after.
 
+A block has as many masks as there were right guesses in a row of late, and
+three more. Each one takes time. They also see each other, and with one of the
+models tried, more of them made the first ones worse.
+
 ### Several conversations at once
 
 Sessions can share what runs the model, its threads and buffers
@@ -736,14 +747,16 @@ is sampled. The first one waits for those that were there the last time, at
 most an eighth of what the last step took and never more than 4 ms. One that
 stays away longer is not waited for until it comes back.
 
-A batch of steps has at most seven rows, few enough to compute exactly as
-single tokens do. So an answer does not depend on what else runs, which a
-test checks to the last bit for every architecture. With several sessions
-the guesses of each are cut to what fits. RWKV's and Inkling's blocks run one
-conversation at a time, so their steps take turns.
+A batch of steps has at most 16 rows, seven where layers run on a GPU. They are
+computed exactly as single tokens are, like guesses. So an answer does not
+depend on what else runs, which a test checks to the last bit for every
+architecture. With several sessions the guesses of each are cut to what fits.
+RWKV's and Inkling's blocks run one conversation at a time, so their steps take
+turns.
 
 On Llama 3.2 1B (i7-14700K, 8 threads) one session generates 45 tokens per
-second, two 86 together, four 150 and six 188.
+second, two 86 together, four 150 and six 188. Sixteen get 396 from LFM2.5
+1.2B, where they got 246 in batches of seven.
 
 Conversations that begin with the same tokens, such as the instructions of an
 app, share them. When a request is done, the server keeps the start of its

@@ -136,6 +136,7 @@ impl Rows {
             map: projector.gguf().mapping(),
             adapters: &self.adapters,
             scales: &[],
+            tiles: true,
         };
         let mut targets: Vec<Target<'_>> = targets
             .iter_mut()

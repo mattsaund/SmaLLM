@@ -122,8 +122,8 @@ pub const DRAFT_SPECS: [Spec; 2] = [
     value(
         "draft-max",
         None,
-        "Tokens to guess ahead from what the context and the grammar say, 0 for none. \
-         Guesses are checked, so they change the speed and not the answer (default: 6)",
+        "The most tokens to guess ahead at a time, 0 for none. Guesses are \
+         checked, so they change the speed and not the answer (default: 15)",
     ),
     value(
         "model-draft",

@@ -13,9 +13,8 @@ use super::config::{LayerSpec, Mixer};
 use super::context::Context;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
-use super::forward::{Each, LOGIT_ROWS, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
+use super::forward::{Each, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
-use super::matmul::TILE_BATCH;
 use super::media::{Layout, Media, Prompt, Span, is_media};
 use super::profile::Profile;
 use super::shared::{Shared, Step};
@@ -1215,16 +1214,6 @@ impl Session {
         Ok(())
     }
 
-    /// Like [`eval_each`](Self::eval_each), for rows that take the place of
-    /// token embeddings.
-    pub fn eval_embeddings_each(
-        &mut self,
-        rows: &[f32],
-        mut each: impl FnMut(usize, &[f32]),
-    ) -> Result<()> {
-        self.run_input(Input::Embeddings(rows), Goal::Logits(&mut each))
-    }
-
     /// Like [`eval_each`](Self::eval_each), for the logits after some of the
     /// tokens: those whose indices are in `rows`, in order.
     pub(crate) fn eval_some(
@@ -1241,14 +1230,12 @@ impl Session {
     /// How many tokens [`eval_rows`](Self::eval_rows) takes at once.
     ///
     /// One for a model whose state cannot be cut back without reading tokens
-    /// again (Mamba, RWKV). For the others it is the largest batch whose
-    /// scores are, to the last bit, those of evaluating the tokens one by
-    /// one, and cutting the context back by that much costs nothing.
+    /// again (Mamba, RWKV). For the others cutting back costs nothing. The
+    /// scores are, to the last bit, those of evaluating the tokens one by one.
     pub fn max_rows(&self) -> usize {
-        if self.context().recurrent.is_empty() {
-            self.batch.min(TILE_BATCH - 1).min(LOGIT_ROWS)
-        } else {
-            1
+        match self.context().recurrent.is_empty() {
+            true => self.shared.rows(),
+            false => 1,
         }
     }
 
@@ -1264,11 +1251,28 @@ impl Session {
     /// [`row_logits`](Self::row_logits).
     pub fn eval_rows(&mut self, tokens: &[u32]) -> Result<()> {
         self.check(tokens)?;
-        if tokens.len() > self.max_rows() {
-            return Err(Error::invalid("too many tokens for one batch of rows"));
-        }
+        self.check_rows(tokens.len())?;
         self.run(tokens, Goal::Rows);
         Ok(())
+    }
+
+    /// Like [`eval_rows`](Self::eval_rows), for rows that take the place of
+    /// token embeddings.
+    pub fn eval_embedding_rows(&mut self, rows: &[f32]) -> Result<()> {
+        let (tokens, rows) = self.admit(Input::Embeddings(rows))?;
+        self.check_rows(tokens.len())?;
+        if !tokens.is_empty() {
+            self.step(&tokens, rows, true, false);
+        }
+        Ok(())
+    }
+
+    /// Whether `count` tokens can be evaluated for the logits after each.
+    fn check_rows(&self, count: usize) -> Result<()> {
+        match count > self.max_rows() {
+            true => Err(Error::invalid("too many tokens for one batch of rows")),
+            false => Ok(()),
+        }
     }
 
     /// The logits after token `row` of the last
@@ -1349,8 +1353,8 @@ impl Session {
     fn run(&mut self, tokens: &[u32], goal: Goal<'_>) {
         let top = std::mem::take(&mut self.top);
         match goal {
-            Goal::Last if tokens.len() == 1 => self.step(tokens, false, top),
-            Goal::Rows if !tokens.is_empty() => self.step(tokens, true, false),
+            Goal::Last if tokens.len() == 1 => self.step(tokens, &[], false, top),
+            Goal::Rows if !tokens.is_empty() => self.step(tokens, &[], true, false),
             _ => self.run_batches(tokens, &[], goal, true),
         }
     }
@@ -1472,7 +1476,8 @@ impl Session {
 
     /// Evaluates a few tokens for the logits after each of them, together
     /// with what the sessions this one shares with evaluate at the time.
-    fn step(&mut self, tokens: &[u32], rows: bool, top: bool) {
+    /// `embeddings` are the rows that take the place of theirs, if any do.
+    fn step(&mut self, tokens: &[u32], embeddings: &[f32], rows: bool, top: bool) {
         let n_vocab = self.logits.len();
         // A single token's logits go where they are read from.
         let out = match rows {
@@ -1484,6 +1489,7 @@ impl Session {
             Step {
                 context: self.context.take().expect(HERE),
                 tokens: tokens.to_vec(),
+                embeddings: embeddings.to_vec(),
                 out,
                 top,
             },

@@ -161,9 +161,10 @@ fn check(name: &str) {
         threads: 4,
         ..Default::default()
     };
-    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    let mut session = Session::new(Arc::clone(&model), config.clone()).unwrap();
     session.eval(&context).unwrap();
     let mut ties = 0;
+    let mut alone = Vec::new();
     for (step, &expected) in golden.greedy.iter().enumerate() {
         let logits = session.logits();
         let chosen = argmax(logits);
@@ -181,11 +182,32 @@ fn check(name: &str) {
         // Continue along the reference's path, so one tie does not turn
         // every later step into a comparison of different texts.
         session.eval(&[expected]).unwrap();
+        alone.push(digest(session.logits()));
     }
     assert!(
         ties <= MAX_TIES,
         "{ties} steps differed from the reference within the tie margin"
     );
+
+    // Guesses are evaluated many at a time, and get what they got alone. A
+    // model whose state cannot go back takes no guesses.
+    let mut session = Session::new(model, config).unwrap();
+    session.eval(&context).unwrap();
+    let rows = session.max_rows();
+    let steps = golden.greedy.chunks(rows).zip(alone.chunks(rows));
+    for (tokens, alone) in steps.filter(|_| rows > 1) {
+        session.eval_rows(&tokens[..alone.len()]).unwrap();
+        for (row, &alone) in alone.iter().enumerate() {
+            assert_eq!(digest(session.row_logits(row)), alone, "row {row}");
+        }
+    }
+}
+
+/// A number that changes with any bit of `logits`.
+fn digest(logits: &[f32]) -> u64 {
+    logits.iter().fold(0xcbf2_9ce4_8422_2325, |hash, logit| {
+        (hash ^ u64::from(logit.to_bits())).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 #[test]

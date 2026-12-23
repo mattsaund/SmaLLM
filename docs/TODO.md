@@ -419,6 +419,8 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr and Gemma 4's assistant as draft models (`--model-draft`). All are
       checked against llama.cpp on small random models. Real files were tried of DFlash 2 (Muse Glimmer 1.5) and DSpark
       (LFM2.5 1.2B, LFM3 1.7B, MiniCPM5 2B). No small one of LiLiCorr was found.
+- [x] Up to 15 guesses at a time, and 16 conversations in a batch. Both were bound to 7 rows, since more took the
+      prompts' kernels, which round in another way.
 - [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take
       12 to 17 percent less time than with a fixed threshold, reckoned from the times of single steps.
 - [ ] Multi-token prediction heads as drafters.
@@ -543,7 +545,7 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Endpoints for embeddings and reranking.
 - [x] Several requests at once, each in a context of its own, with their tokens in one batch. Four clients of Llama
       3.2 1B get 183 tokens per second together where one gets 53, against llama-server's 169 and 49 (i7-14700K, 8
-      threads). An answer does not depend on what else runs.
+      threads), and 16 of LFM2.5 1.2B get 396. An answer does not depend on what else runs.
 - [ ] Batches of several conversations for RWKV and Inkling, whose steps take turns today.
 - [x] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each, and
       its memory too. Four chats at once that begin with 1,200 tokens of instructions take 1.7 seconds instead of 6.7

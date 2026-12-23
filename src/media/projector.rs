@@ -321,6 +321,7 @@ impl Projector {
             map,
             adapters: &self.adapters,
             scales: &[],
+            tiles: true,
         };
         let mut targets: Vec<Target<'_>> = floats
             .iter_mut()

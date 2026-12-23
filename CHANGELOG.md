@@ -173,6 +173,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   costs more than it wins, and what stood in the context before is guessed where
   that wins more. By the same reckoning, those answers take 12 to 17 percent less
   time than with the fixed threshold of before.
+- **Up to 15 tokens are guessed at a time**, up from 6. Reckoned from the
+  times of single steps, answers that copy much of their prompt, as edits do,
+  come 14 percent faster with LFM2.5 1.2B and its draft model, and other answers
+  7 percent. `--draft-max` sets another limit. Inkling 2 guesses from its context
+  now too, which it never did.
+- **Up to 16 conversations share a batch** on the CPU, up from 7. Sixteen
+  at once get 396 tokens a second together from LFM2.5 1.2B on an i7-14700K, from
+  246 before, and 471 from Qwen3 0.6B, from 365. Their answers are still the same
+  to the last bit whatever else runs. Live transcripts take part in that.
 - **`--think max`** asks for the most effort that a model's template knows, as
   `reasoning_effort` with `xhigh` or `max` does in a request. Muse and Inkling 2
   have levels above high. `--think off` is the least for Muse Glimmer, which

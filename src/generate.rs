@@ -38,7 +38,7 @@ use rail::Rail;
 pub(crate) use stream::{Flow, TextStream};
 
 /// Tokens guessed ahead, unless [`Options::guess`] says otherwise.
-const DEFAULT_GUESS: usize = 6;
+const DEFAULT_GUESS: usize = 15;
 
 /// What generation does when the context window is full.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -839,7 +839,7 @@ fn run_loop(
     let rows = session.max_rows();
     let mut guesser = Guesser::new(options.guess.unwrap_or(DEFAULT_GUESS).min(rows - 1));
     let mut guesses: Vec<u32> = Vec::new();
-    let mut source = Source::Match3;
+    let mut source = Source::Match(0);
     let (mut guessed, mut accepted) = (0, 0);
     let finish = 'answer: loop {
         let full = options.max_tokens > 0 && counted(generated, reasoned) >= options.max_tokens;
