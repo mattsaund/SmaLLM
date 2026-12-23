@@ -322,6 +322,8 @@ pub struct Stats {
     pub prompt_time: Duration,
     /// Tokens generated.
     pub generated_tokens: usize,
+    /// How many of those are the model's reasoning.
+    pub reasoning_tokens: usize,
     /// Time spent generating.
     pub generate_time: Duration,
     /// Tokens that were guessed ahead, and how many of them were right. See
@@ -1129,6 +1131,7 @@ fn run_loop(
         reused_tokens: encoded.unwrap_or(reused),
         prompt_time,
         generated_tokens: generated,
+        reasoning_tokens: reasoned,
         generate_time: start.elapsed(),
         guessed_tokens: guessed,
         accepted_tokens: accepted,

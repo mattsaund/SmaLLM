@@ -89,7 +89,7 @@ pub fn help() -> String {
     format!(
         "Usage: smallm serve [model...] [options]\n\n\
          Serves the model over HTTP, in the API that OpenAI clients speak:\n\
-         /v1/chat/completions, /v1/completions and /v1/models. With several\n\
+         /v1/chat/completions, /v1/responses and /v1/models. With several\n\
          models, or with none for all that are downloaded, a request's\n\
          'model' says which. They are loaded when one is wanted.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\

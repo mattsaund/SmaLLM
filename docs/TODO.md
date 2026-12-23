@@ -542,9 +542,12 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       on Llama 3.2 1B, and 86 MB instead of 180 (i7-14700K, 8 threads). Models with windows or states cannot yet.
 - [x] Several answers to one request (`n`), at the same time, from one reading of the prompt. Four take 0.47 seconds
       where one takes 0.17 (Llama 3.2 1B, short answers, i7-14700K, 8 threads).
-- [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
-      held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5, LFM3, Granite 4.0, Gemma 4, gpt-oss and Inkling 2
+- [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template, and
+      where that is JSON held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5, LFM3, Granite 4.0, Gemma 4, gpt-oss and Inkling 2
       Mini, and on Gemma 3 and SmolLM2, whose templates have no tools.
+- [ ] Calls that are not JSON held to the tools' schemas too: with markers around each argument (LFM3, Qwen3-Coder,
+      GLM), as Python writes them (LFM2), and in Gemma 4's notation. LFM3 and Gemma 4 sometimes give a text where a
+      schema wants a list.
 - [ ] Tool calls tried on real Mistral and DeepSeek models. Their syntax is learned from their templates, and the tests
       cover reading it.
 - [x] Arguments of a tool call streamed as they are written, in OpenAI's, Anthropic's and the realtime API. Ollama's API
@@ -555,7 +558,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] llama.cpp's own endpoints, with its fields and answers: `/completion`, `/embedding` and the rest. Several prompts
       in one request, as texts or tokens.
 - [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
-- [ ] The OpenAI Responses API.
+- [x] The OpenAI Responses API, with tools, reasoning, images and streams, and counting tokens. Responses are not
+      stored.
 - [x] Text to speech (`/v1/audio/speech`), as WAV or 16-bit samples.
 - [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, whole or as it is written, with the models above.
       Those that learned to transcribe are asked in the words they learned.

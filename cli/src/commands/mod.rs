@@ -865,6 +865,7 @@ mod tests {
     #[test]
     fn the_stats_line_says_speed_and_context() {
         let stats = Stats {
+            reasoning_tokens: 0,
             prompt_tokens: 512,
             reused_tokens: 489,
             prompt_time: Duration::from_millis(50),

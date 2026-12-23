@@ -298,12 +298,15 @@ fn usage(answers: &[&Stats], each: usize) -> Json {
     let read: usize = firsts().map(|stats| stats.prompt_tokens).sum();
     let cached = firsts().map(|stats| stats.reused_tokens).sum();
     let generated: usize = answers.iter().map(|stats| stats.generated_tokens).sum();
+    let reasoning = answers.iter().map(|stats| stats.reasoning_tokens).sum();
     let details = Json::object([("cached_tokens", count(cached))]);
+    let written = Json::object([("reasoning_tokens", count(reasoning))]);
     Json::object([
         ("prompt_tokens", count(read)),
         ("completion_tokens", count(generated)),
         ("total_tokens", count(read + generated)),
         ("prompt_tokens_details", details),
+        ("completion_tokens_details", written),
     ])
 }
 
@@ -397,7 +400,7 @@ pub fn to_base64(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use smallm::request::SentCalls;
 
     use super::*;
@@ -421,7 +424,7 @@ mod tests {
     use std::time::Duration;
 
     /// A tokenizer of four tokens: the three that are special, and "ab".
-    fn tokenizer() -> Tokenizer {
+    pub fn tokenizer() -> Tokenizer {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
         bytes.extend(0u64.to_le_bytes());
@@ -458,6 +461,7 @@ mod tests {
             reused_tokens: 0,
             prompt_time: Duration::ZERO,
             generated_tokens: 3,
+            reasoning_tokens: 2,
             generate_time: Duration::ZERO,
             guessed_tokens: 0,
             accepted_tokens: 0,

@@ -5,6 +5,7 @@
 //! | `http.rs`     | Reads requests and writes responses.              |
 //! | `hub.rs`      | The models, loaded when a request wants them.     |
 //! | `api.rs`      | The OpenAI-compatible endpoints of a model.       |
+//! | `responses.rs` | OpenAI's Responses API.                          |
 //! | `native.rs`   | llama.cpp's own API: completions, infill.         |
 //! | `anthropic.rs` | Anthropic's Messages API.                        |
 //! | `ollama.rs`   | Ollama's API.                                     |
@@ -30,6 +31,7 @@ mod ollama;
 pub mod pool;
 pub mod realtime;
 mod response;
+mod responses;
 mod slots;
 pub mod speech;
 #[cfg(test)]

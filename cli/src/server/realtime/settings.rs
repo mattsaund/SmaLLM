@@ -4,7 +4,7 @@
 use smallm::chat::Message;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
-use smallm::request::{Input, Job, Kind};
+use smallm::request::{Input, Job, Kind, function_tool};
 use smallm::speech::Form;
 
 use super::super::api::Server;
@@ -278,7 +278,7 @@ impl Settings {
     /// model does not think first, since someone waits for it to speak.
     pub fn job(&self, messages: Vec<Message>, server: &Server) -> Result<Job, String> {
         let question = Json::object([("role", Json::string("user"))]);
-        let tools = self.tools.iter().map(nested).collect();
+        let tools = self.tools.iter().map(function_tool).collect();
         let body = Json::object([
             ("messages", Json::Array(vec![question])),
             ("tools", Json::Array(tools)),
@@ -297,7 +297,7 @@ impl Settings {
 /// the schema of its arguments makes a grammar.
 fn check_tools(tools: &[Json]) -> Result<(), String> {
     for tool in tools {
-        let tool = nested(tool);
+        let tool = function_tool(tool);
         let function = tool.get("function").ok_or("a tool is no function")?;
         let name = function.get("name").and_then(Json::as_str);
         let name = name.ok_or("a tool has no name")?;
@@ -306,21 +306,6 @@ fn check_tools(tools: &[Json]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// A tool as chats have it, with what describes it under `function`. The
-/// realtime API has that next to the tool's type.
-fn nested(tool: &Json) -> Json {
-    match tool {
-        Json::Object(members) if tool.get("function").is_none() => {
-            let function = members.iter().filter(|(name, _)| name != "type");
-            Json::object([
-                ("type", Json::string("function")),
-                ("function", Json::Object(function.cloned().collect())),
-            ])
-        }
-        other => other.clone(),
-    }
 }
 
 #[cfg(test)]
@@ -410,7 +395,7 @@ mod tests {
         let chats =
             r#"{"type":"function","function":{"name":"f","description":"d","parameters":{}}}"#;
         let (flat, chats) = (Json::parse(flat).unwrap(), Json::parse(chats).unwrap());
-        assert_eq!(nested(&flat).to_text(), chats.to_text());
-        assert_eq!(nested(&chats).to_text(), chats.to_text());
+        assert_eq!(function_tool(&flat).to_text(), chats.to_text());
+        assert_eq!(function_tool(&chats).to_text(), chats.to_text());
     }
 }

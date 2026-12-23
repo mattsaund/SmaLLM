@@ -397,6 +397,7 @@ SmaLLM/
 │       │   ├── hub.rs       the models, loaded when a request wants them
 │       │   ├── api.rs       the endpoints of a model
 │       │   ├── response.rs  the responses in OpenAI's form
+│       │   ├── responses.rs OpenAI's Responses API
 │       │   ├── native.rs    llama.cpp's own API: completions, infill, embeddings
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API

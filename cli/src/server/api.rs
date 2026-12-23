@@ -4,6 +4,7 @@
 //! |--------|------------------------|-----------------------------------|
 //! | POST   | `/v1/chat/completions` | Answers a conversation.           |
 //! | POST   | `/v1/completions`      | Completes plain text prompts.     |
+//! | POST   | `/v1/responses`        | Does so in items, see `responses.rs`. |
 //! | POST   | `/completion`, `/infill` ... | llama.cpp's own API, see `native.rs`. |
 //! | POST   | `/v1/messages`         | Anthropic's API, see `anthropic.rs`. |
 //! | POST   | `/api/...`             | Ollama's API, see `ollama.rs`.    |
@@ -142,6 +143,8 @@ impl Server {
                 | "/completion"
                 | "/completions"
                 | "/infill"
+                | "/v1/responses"
+                | "/responses"
                 | "/v1/messages"
                 | "/api/chat"
                 | "/api/generate"
@@ -158,6 +161,10 @@ impl Server {
             ("POST", "/infill") => self.completion(request, out, true),
             ("POST", "/v1/chat/completions/input_tokens" | "/chat/completions/input_tokens") => {
                 self.chat_tokens(request, out)
+            }
+            ("POST", "/v1/responses" | "/responses") => self.responses(request, out),
+            ("POST", "/v1/responses/input_tokens" | "/responses/input_tokens") => {
+                self.response_tokens(request, out)
             }
             ("POST", "/v1/messages") => self.messages(request, out),
             ("POST", "/v1/messages/count_tokens") => self.count_tokens(request, out),
@@ -197,6 +204,10 @@ impl Server {
                 | "/completion"
                 | "/completions"
                 | "/infill"
+                | "/v1/responses"
+                | "/responses"
+                | "/v1/responses/input_tokens"
+                | "/responses/input_tokens"
                 | "/v1/messages"
                 | "/v1/messages/count_tokens"
                 | "/api/chat"
@@ -816,12 +827,9 @@ impl Server {
             Kind::Text => "cmpl",
         };
         let id = format!("{prefix}-{}", self.unique_id());
-        let created = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs());
         let envelope = Envelope {
             id: &id,
-            created,
+            created: unix_time(),
             model: &self.model_id,
             kind,
             tokenizer: self.model.tokenizer(),
@@ -1133,6 +1141,12 @@ fn others<'p>(
         }
     }
     Ok(others)
+}
+
+/// The time in seconds since 1970, as OpenAI's APIs give it.
+pub(super) fn unix_time() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.map_or(0, |time| time.as_secs())
 }
 
 /// The body of a request as JSON.

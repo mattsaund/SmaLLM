@@ -121,6 +121,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   on, and `preserved_tokens` are shown, as in llama.cpp's server.
 - Models in 8-bit floats (F8_E4M3) run, as `convert_hf_to_gguf.py` writes them
   from checkpoints in FP8.
+- **OpenAI's Responses API**, at `/v1/responses`, for coding agents and other
+  clients that speak that one: conversations as items, tools, images, reasoning
+  that can go back with the next request, JSON schemas, and streams with an event
+  for each step. `/v1/responses/input_tokens` counts a request's tokens.
+- `usage` in OpenAI's chats says how many tokens were reasoning, and
+  `reasoning_effort` takes `xhigh` and `max`. Whether a tool's schema is `strict`
+  is not shown to the model any more, which never learned what that means.
 - **System messages may stand anywhere in a chat**, as programs that work with
   tools send them. 18 of the 77 chat templates in llama.cpp's repository refused
   a second one or left one out without a word, among them those of Qwen3.5,

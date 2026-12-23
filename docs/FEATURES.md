@@ -98,8 +98,8 @@ RWKV World and Inkling. System messages may stand anywhere in a chat. Where a
 template takes one at the start alone, the others are put another way.
 
 **Tool calls.** The server takes OpenAI's `tools` and answers with
-`tool_calls`. How a model writes calls is learned from its template, and they
-are held to the tools' schemas. Models whose template has no tools are told
+`tool_calls`. How a model writes calls is learned from its template, and those
+in JSON are held to the tools' schemas. Models whose template has no tools are told
 about them in words. A stream sends a call while the model writes it.
 
 ## Running models
@@ -415,3 +415,14 @@ comes at 41 (i7-14700K, 8 threads). What conversations begin with, such as the
 same instructions, is read once and is in memory once.
 `smallm serve a.gguf b.gguf` serves both models, loaded when a request wants
 them. Clients made for Anthropic's and Ollama's APIs work too.
+
+**OpenAI's Responses API.** `/v1/responses` takes a conversation as a list of
+items: messages, reasoning, calls of tools and what those gave. Coding agents and
+other clients that speak only this API run on local models with it. An answer
+comes whole or as a stream of events. What the model thought is an item too, which
+can go back with the next request, and then the context goes on from there.
+`text.format` holds an answer to a JSON schema, `reasoning.effort` says how much to
+think, and `/v1/responses/input_tokens` counts the tokens of a request. Nothing is
+stored, so a request has to bring the whole conversation, and
+`previous_response_id` and stored files are refused with a message. Tools that run
+on OpenAI's own servers are left out.

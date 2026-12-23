@@ -460,6 +460,7 @@ impl Job {
                 for item in list {
                     messages.push(message(item, &mut media)?);
                 }
+                name_results(&mut messages);
                 if messages.is_empty() {
                     return Err("'messages' is empty".to_string());
                 }
@@ -862,10 +863,12 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
         Some("none") => Some(Thinking::Off),
         Some("minimal" | "low") => Some(Thinking::Low),
         Some("medium") => Some(Thinking::Medium),
-        Some("high") => Some(Thinking::High),
+        // No model here knows of more.
+        Some("high" | "xhigh" | "max") => Some(Thinking::High),
         Some(other) => {
             return Err(format!(
-                "'reasoning_effort' is none, minimal, low, medium or high, not '{other}'"
+                "'reasoning_effort' is none, minimal, low, medium, high, xhigh or max, not \
+                 '{other}'"
             ));
         }
     };
@@ -1135,6 +1138,36 @@ fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
     Ok(message)
 }
 
+/// Names the tool of each result that only says which call it answers, for
+/// templates that show it.
+fn name_results(messages: &mut [Message]) {
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for message in messages {
+        let called = message.tool_calls.iter();
+        calls.extend(called.map(|call| (call.id.clone(), call.name.clone())));
+        let id = &message.tool_call_id;
+        if message.role == Role::Tool && message.name.is_empty() && !id.is_empty() {
+            let call = calls.iter().rev().find(|(other, _)| other == id);
+            message.name = call.map(|(_, name)| name.clone()).unwrap_or_default();
+        }
+    }
+}
+
+/// A tool as chats have it, with what describes it under `function`. OpenAI's
+/// realtime and Responses APIs have that next to the tool's type.
+pub fn function_tool(tool: &Json) -> Json {
+    match tool {
+        Json::Object(members) if tool.get("function").is_none() => {
+            let function = members.iter().filter(|(name, _)| name != "type");
+            Json::object([
+                ("type", Json::string("function")),
+                ("function", Json::Object(function.cloned().collect())),
+            ])
+        }
+        other => other.clone(),
+    }
+}
+
 /// Whether the model has to call a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolChoice {
@@ -1145,7 +1178,9 @@ pub enum ToolChoice {
     Named(String),
 }
 
-/// Reads the tools of a request. Only functions can be called.
+/// Reads the tools of a request. Only functions can be called. Whether their
+/// schemas are `strict` is between the client and the server, which always
+/// holds calls to them. No model learned to read that.
 fn tools(body: &Json) -> Result<Vec<Json>, String> {
     let given = match body.get("tools") {
         None | Some(Json::Null) => return Ok(Vec::new()),
@@ -1158,7 +1193,24 @@ fn tools(body: &Json) -> Result<Vec<Json>, String> {
             return Err("a tool has no name".to_string());
         }
     }
-    Ok(given.clone())
+    let without = |tool: &Json, name: &str| match tool {
+        Json::Object(members) => {
+            let others = members.iter().filter(|(other, _)| other != name);
+            Json::Object(others.cloned().collect())
+        }
+        other => other.clone(),
+    };
+    let tools = given.iter().map(|tool| {
+        let mut tool = without(tool, "strict");
+        if let Json::Object(members) = &mut tool {
+            let function = members.iter_mut().find(|(name, _)| name == "function");
+            function
+                .into_iter()
+                .for_each(|(_, function)| *function = without(function, "strict"));
+        }
+        tool
+    });
+    Ok(tools.collect())
 }
 
 fn tool_choice(body: &Json) -> Result<ToolChoice, String> {
@@ -1194,6 +1246,38 @@ mod tests {
     }
 
     #[test]
+    fn tools_reach_the_model_as_it_learned_them() {
+        let function = r#""name":"f","description":"d","parameters":{"type":"object"}"#;
+        let nested = format!(r#"{{"type":"function","function":{{{function}}}}}"#);
+        let flat = format!(r#"{{"type":"function",{function}}}"#);
+        for tool in [&nested, &flat] {
+            let tool = function_tool(&Json::parse(tool).unwrap());
+            assert_eq!(tool.to_text(), nested);
+        }
+        // Whether a schema is strict is no business of the model.
+        let strict = format!(r#"{{"type":"function","function":{{{function},"strict":true}}}}"#);
+        let body = format!(
+            r#"{{"messages": [
+                {{"role": "user", "content": "Go"}},
+                {{"role": "assistant", "tool_calls": [
+                    {{"id": "a", "function": {{"name": "f", "arguments": "{{}}"}}}},
+                    {{"id": "b", "function": {{"name": "g", "arguments": "{{}}"}}}}]}},
+                {{"role": "tool", "tool_call_id": "b", "content": "1"}},
+                {{"role": "tool", "tool_call_id": "a", "name": "own", "content": "2"}},
+                {{"role": "tool", "tool_call_id": "c", "content": "3"}}],
+            "tools": [{strict}]}}"#
+        );
+        let job = job(&body, Kind::Chat).unwrap();
+        assert_eq!(job.tools[0].to_text(), nested);
+        // A result says which tool it is from, where the calls tell.
+        let Input::Chat(messages) = &job.input else {
+            panic!("a chat");
+        };
+        let names: Vec<&str> = messages[2..].iter().map(|m| &m.name[..]).collect();
+        assert_eq!(names, ["g", "own", ""]);
+    }
+
+    #[test]
     fn thinking_is_switched_per_request() {
         let thinking = |body: &str| job(body, Kind::Chat).map(|job| job.thinking);
         let chat = r#""messages": [{"role": "user", "content": "Hi"}]"#;
@@ -1215,7 +1299,10 @@ mod tests {
             thinking_choice(Some(false), Some("high")),
             Ok(Some(Thinking::Off))
         );
-        assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "max"}}"#)).is_err());
+        for most in ["xhigh", "max"] {
+            assert_eq!(thinking_choice(None, Some(most)), Ok(Some(Thinking::High)));
+        }
+        assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "loud"}}"#)).is_err());
     }
 
     #[test]
