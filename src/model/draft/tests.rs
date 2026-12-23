@@ -1485,28 +1485,35 @@ fn sessions_that_guess_at_once_write_what_they_write_alone() {
         first.guess_freely();
         let mut alone = |at| answer(&mut first, &prompt(at), 0, &options).0;
         let alone: Vec<Vec<u32>> = (0..2 * SESSIONS).map(&mut alone).collect();
-        let sessions: Vec<Session> = (0..SESSIONS).map(|_| first.sibling()).collect();
-        let shared = std::thread::scope(|scope| {
-            let write = |(at, mut session): (usize, Session)| {
-                let (alone, prompt, options) = (&alone, &prompt, &options);
-                scope.spawn(move || {
-                    let mut shared = 0;
-                    // Two conversations, one after the other.
-                    for at in [at, at + SESSIONS] {
-                        session.clear();
-                        let (tokens, _, stats) = answer(&mut session, &prompt(at), 5, options);
-                        assert_eq!(tokens, alone[at], "{kind} {at}");
-                        assert!(stats.guessed_tokens > 0, "{kind} {at}");
-                        shared += session.last_batch().map_or(0, |batch| batch.sessions - 1);
-                    }
-                    shared
-                })
-            };
-            let threads: Vec<_> = sessions.into_iter().enumerate().map(write).collect();
-            let shared = threads.into_iter().map(|thread| thread.join().unwrap());
-            shared.sum::<usize>()
-        });
-        assert!(shared > 0, "{kind}");
+        let mut sessions: Vec<Session> = (0..SESSIONS).map(|_| first.sibling()).collect();
+        // What a session writes, and how often others were in its last batch.
+        let write = |at: usize, session: &mut Session| {
+            let mut shared = 0;
+            // Two conversations, one after the other.
+            for at in [at, at + SESSIONS] {
+                session.clear();
+                let (tokens, _, stats) = answer(session, &prompt(at), 5, &options);
+                assert_eq!(tokens, alone[at], "{kind} {at}");
+                assert!(stats.guessed_tokens > 0, "{kind} {at}");
+                shared += session.last_batch().map_or(0, |batch| batch.sessions - 1);
+            }
+            shared
+        };
+        let mut round = || {
+            std::thread::scope(|scope| {
+                let write = &write;
+                let threads: Vec<_> = sessions
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(at, session)| scope.spawn(move || write(at, session)))
+                    .collect();
+                let shared = threads.into_iter().map(|thread| thread.join().unwrap());
+                shared.sum::<usize>()
+            })
+        };
+        // Only the last batch of an answer is looked at, and on a machine
+        // that does much else the sessions may miss each other there.
+        assert!((0..20).any(|_| round() > 0), "{kind}");
     }
 }
 
