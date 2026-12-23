@@ -333,7 +333,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Convert and quantize | No | Yes, with importance matrices | Quantize on create |
-| Perplexity and evaluation | Perplexity | Perplexity, HellaSwag and more | No |
+| Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
 | C API | Yes | Yes | No, HTTP only |
 | Bindings | Python | Many, mostly community | HTTP clients |

@@ -345,6 +345,10 @@ SmaLLM/
 │   ├── request.rs           requests as JSON, for the server and the C API
 │   ├── decide.rs            decision models: questions answered without text
 │   ├── decide/tests.rs      its tests
+│   ├── evaluate.rs          measures of a model: how well it predicts a text
+│   ├── evaluate/            the other measures
+│   │   ├── saved.rs         probabilities in a file, and how far others are from them
+│   │   └── questions.rs     HellaSwag, WinoGrande and multiple choice
 │   ├── diffuse.rs           diffusion models, which fill in a whole answer
 │   ├── diffuse/tests.rs     its tests
 │   ├── generate.rs          the generation loop

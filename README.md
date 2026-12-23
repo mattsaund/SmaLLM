@@ -96,7 +96,7 @@ name is enough when it singles one out.
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
 | `devices` | Lists the GPUs that models can run on |
-| `perplexity <model> -f <file>` | Measures how well a model predicts a text |
+| `perplexity <model> -f <file>` | Measures how well a model predicts a text, or how many questions it answers right |
 | `tokenize <model> <text>` | Shows how a model reads a text |
 | `config` | Shows the settings and where they are kept. `--reset` restores the defaults |
 | `uninstall` | Removes the program, its downloaded models and its settings |

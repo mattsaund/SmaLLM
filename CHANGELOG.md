@@ -147,6 +147,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a second one or left one out without a word, among them those of Qwen3.5,
   Mistral, DeepSeek R1 and gpt-oss.
 - Chats with K2 Horizon go on after the first answer, which its template refused.
+- **`smallm perplexity` asks questions**: HellaSwag's, WinoGrande's, and those of
+  MMLU, ARC and TruthfulQA, or one's own as lines of JSON. It also measures the KL
+  divergence, which says what quantizing cost a model (`--save-logits`,
+  `--kl-divergence`). The files are llama.cpp's, and so are the results.
   What it thinks is told from what it answers, and its calls of tools are read.
 - An argument that is not valid UTF-8 is refused with a message. It used to
   crash the program.

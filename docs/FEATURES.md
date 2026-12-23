@@ -376,6 +376,21 @@ to 8 bits and loses some rows of most encoders that way. A server
 that only finds a model's encoders, without `--mmproj`, keeps the model on
 its GPU and leaves them unused there.
 
+**Measuring a model.** `smallm perplexity <model> -f text.txt` says how well a
+model predicts a text. What quantizing cost it shows in the KL divergence, for
+which the unquantized model leaves its probabilities in a file:
+
+```sh
+smallm perplexity model-f16.gguf -f text.txt --chunks 20 --save-logits model.logits
+smallm perplexity model-q4_k_m.gguf --kl-divergence model.logits
+```
+
+`--hellaswag`, `--winogrande` and `--multiple-choice` take a file of questions
+instead and say how many a model gets right. Those files, the questions picked
+with `--tasks 100` and the files of probabilities are the same as llama.cpp's.
+Questions of one's own are lines of JSON:
+`{"question": "Which is blue?", "choices": ["Snow", "The sky"], "answer": 1}`.
+
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
 where the file is, and writes it with the defaults the first time.

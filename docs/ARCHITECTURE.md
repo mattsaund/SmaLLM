@@ -37,6 +37,7 @@ Each module depends only on the ones below it in this list:
 | `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
+| `evaluate` | Perplexity, KL divergence, and tests with questions. |
 | `speech` | Text to speech: OuteTTS's codes and their wave, and models that speak through synthesizers. |
 
 The program in `cli` and the C API in `capi` are two users of

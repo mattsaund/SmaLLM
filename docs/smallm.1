@@ -547,9 +547,13 @@ A control vector for the model, a GGUF file, or file:scale
 .PP
 Lists the GPUs that models can run on, by the numbers that \-\-device takes.
 .SS smallm perplexity
-.B smallm perplexity <model> \-f <text file> [options]
+.B smallm perplexity <model> \-f <file> [options]
 .PP
 Measures how well a model predicts a text: the perplexity, lower is better. The text is read in chunks of \-\-ctx tokens (default: 512), and the second half of each is scored, as llama.cpp's llama\-perplexity does.
+.PP
+With \-\-hellaswag, \-\-winogrande or \-\-multiple\-choice the file has questions with several answers, and it says how many the model gets right.
+.PP
+\-\-save\-logits and \-\-kl\-divergence tell what quantizing costs: run the first on the unquantized model, and the second on the others.
 .TP
 \fB\-f\fR, \fB\-\-file\fR \fIvalue\fR
 The text, or '\-' for standard input
@@ -559,6 +563,24 @@ The text itself
 .TP
 \fB\-\-chunks\fR \fIvalue\fR
 Stop after this many chunks (default: all of the text)
+.TP
+\fB\-\-save\-logits\fR \fIvalue\fR
+Keep the model's probabilities in this file, to measure other formats of it by
+.TP
+\fB\-\-kl\-divergence\fR \fIvalue\fR
+Measure how far the model is from the probabilities in this file, on the text they are of
+.TP
+\fB\-\-hellaswag\fR
+Ask HellaSwag's questions, a text with six lines for each
+.TP
+\fB\-\-winogrande\fR
+Ask WinoGrande's questions, a CSV file
+.TP
+\fB\-\-multiple\-choice\fR
+Ask questions from llama.cpp's binary files, or from lines of JSON
+.TP
+\fB\-\-tasks\fR \fIvalue\fR
+How many questions to ask (default: 400 of HellaSwag's, or all)
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to generate with (default: one per performance core)

@@ -112,7 +112,7 @@ pub use pocket::{PocketState, PocketStep, PocketTts};
 pub(crate) use predictor::sample;
 pub use predictor::{CodeFrame, CodeSampling, Nucleus};
 pub use qwen3tts::Qwen3Tts;
-pub use random::{DEFAULT_SEED, Mt19937, Normal, shuffle, uniform_f32, uniform_f64};
+pub use random::{DEFAULT_SEED, Mt19937, Normal, below, shuffle, uniform_f32, uniform_f64};
 pub use soprano::Vocos;
 pub use tinyvoca::TinyVoca;
 pub use voxcpm2::VoxCpm2;

@@ -579,6 +579,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] Converting and quantizing models, with importance matrices. Today the GGUF file comes from elsewhere.
 - [x] `smallm perplexity`, which scores a text as `llama-perplexity` does. On eight models the two agree within
       0.2 percent, and within 2 percent on LFM2.5 350M, whose rounding noise is that large in both engines.
-- [ ] The other evaluation tools (HellaSwag, WinoGrande, multiple choice, KL divergence).
+- [x] The other evaluation tools: HellaSwag, WinoGrande, multiple choice (MMLU, ARC, TruthfulQA) and the KL divergence,
+      from llama.cpp's files. With Qwen3 0.6B in floats, 100 questions of HellaSwag get llama.cpp's answers one by one.
+      With the Q4_K_M file they take 22 seconds instead of 30 (i7-14700K, 8 threads, best of two).
 - [ ] Bindings beyond Python, starting with Node.js and Go.
 - [ ] A `no_std` core, for boards without an operating system.

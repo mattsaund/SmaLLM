@@ -356,6 +356,11 @@ processor's separators between them. llama.cpp cuts them as LLaVA 1.6's and
 writes none. An image of 336 by 336 pixels is one tile for both, so its rows
 can be compared.
 
+`llama-perplexity --winogrande` takes the wrong logits for the second word
+of a gap when little of the sentence is left after it, as a note in its source
+says. That is 4 of the 200 questions it picks. SmaLLM takes the right ones, and
+the other 196 agree to 0.002 on a model in floats.
+
 LFM3-Audio's live transcripts depart on purpose. llama.cpp clears the
 context every 30 seconds, or at a pause after 15. Words are lost there, and
 the text goes on in another language at times. SmaLLM lets the oldest chunks
