@@ -103,7 +103,11 @@ impl Server {
             if !text.is_empty() {
                 content.push(block(false, &text));
             }
-            content.extend(calls.iter().map(|call| call_block(call, arguments(call))));
+            // One that the answer broke off in cannot be said as an object.
+            content.extend(calls.iter().filter_map(|call| {
+                let input = Json::parse(&call.arguments).ok()?;
+                Some(call_block(call, input))
+            }));
             let mut answer = message(content, stop_reason(&stats), used(&stats));
             if let Json::Object(members) = &mut answer {
                 for (name, value) in members {
@@ -200,11 +204,6 @@ fn block(reasoning: bool, text: &str) -> Json {
         ]),
         false => Json::object([("type", Json::string("text")), ("text", Json::string(text))]),
     }
-}
-
-/// The arguments of a call as an object.
-fn arguments(call: &ToolCall) -> Json {
-    Json::parse(&call.arguments).unwrap_or(Json::Object(Vec::new()))
 }
 
 fn call_block(call: &ToolCall, input: Json) -> Json {

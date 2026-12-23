@@ -708,23 +708,10 @@ fn translate(body: &Json) -> Result<Json, String> {
     let tools = given(body, "tools").map(|tools| tools.as_array().ok_or("'tools' must be a list"));
     let is_function = |tool: &&Json| tool.get("type").and_then(Json::as_str) == Some("function");
     let tools = tools.transpose()?.unwrap_or_default().iter();
-    let mut tools: Vec<Json> = tools.filter(is_function).map(function_tool).collect();
+    let tools: Vec<Json> = tools.filter(is_function).map(function_tool).collect();
     if let Some(choice) = given(body, "tool_choice") {
         match choice.get("type").and_then(Json::as_str) {
-            // Some of the tools, of which it may or has to call one.
-            Some("allowed_tools") => {
-                let allowed = choice.get("tools").and_then(Json::as_array);
-                let allowed = allowed.unwrap_or_default();
-                tools.retain(|tool| {
-                    let name = tool
-                        .get("function")
-                        .and_then(|function| function.get("name"));
-                    allowed.iter().any(|other| other.get("name") == name)
-                });
-                let mode = choice.get("mode").cloned();
-                set("tool_choice", mode.unwrap_or(Json::string("auto")));
-            }
-            None | Some("function") => set("tool_choice", choice.clone()),
+            None | Some("function" | "allowed_tools") => set("tool_choice", choice.clone()),
             Some(other) => return Err(format!("unsupported 'tool_choice' '{other}'")),
         }
     }
@@ -839,9 +826,12 @@ mod tests {
         for (name, value) in [
             (
                 "tools",
-                r#"[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"},"strict":true}}]"#,
+                r#"[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"},"strict":true}},{"type":"function","function":{"name":"g","parameters":{"type":"object"}}}]"#,
             ),
-            ("tool_choice", r#""required""#),
+            (
+                "tool_choice",
+                r#"{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"f"}]}"#,
+            ),
             ("max_tokens", "9"),
             ("reasoning_effort", r#""xhigh""#),
             (

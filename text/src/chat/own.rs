@@ -193,7 +193,13 @@ impl OwnTemplate {
             if let (Ok(one), Ok(plain)) = (one, plain) {
                 let two = two.unwrap_or_default();
                 match Syntax::learn(&one, &two, &plain) {
-                    Some(syntax) => self.syntax = syntax,
+                    Some(syntax) => {
+                        self.syntax = syntax;
+                        let mut values = talk(1)[..2].to_vec();
+                        values[1].tool_calls = vec![tools::probe_values()];
+                        let written = self.probe(&values, tools);
+                        self.syntax.learn_values(&written.unwrap_or_default());
+                    }
                     // Calls that cannot be read back are no use.
                     None => self.abilities.tools = false,
                 }
@@ -905,5 +911,119 @@ mod tests {
                 Err(error) => panic!("{name}: {error}"),
             }
         }
+    }
+
+    /// Calls with every kind of value, as real templates write them, fit the
+    /// grammars that hold a model's own, and are read as they were:
+    /// `cargo test --release -p smallm-text real_calls -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a folder of templates"]
+    fn real_calls() {
+        let Some(folder) = std::env::var_os("SMALLM_TEST_TEMPLATES") else {
+            return;
+        };
+        let tool = |name: &str, parameters: &str| {
+            let text = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"description\":\"d\",\"parameters\":{parameters}}}}}"
+            );
+            // Command R's template fails without a word on each parameter.
+            let text = ["type", "anyOf"].into_iter().fold(text, |text, key| {
+                let described = format!("{{\"description\":\"d\",\"{key}\":");
+                text.replace(&format!("{{\"{key}\":"), &described)
+            });
+            Json::parse(&text).unwrap()
+        };
+        let tools = [
+            tool(
+                "write_file",
+                r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"},"mode":{"type":"integer"}},"required":["path","content"]}"#,
+            ),
+            tool(
+                "run",
+                r#"{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"env":{"type":"object","additionalProperties":{"type":"string"}},"seconds":{"type":"number"},"folder":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["command"]}"#,
+            ),
+            tool("now", r#"{"type":"object","properties":{}}"#),
+        ];
+        let call = |index: usize, name: &str, arguments: &str| ToolCall {
+            id: format!("call0000{index}"),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        };
+        let write = r#"{"path":"a b.txt","content":"fn main() {\n    say(\"it's\", <b>);\n}","append":true,"mode":-3}"#;
+        let command = r#"{"command":["ls","-la"],"env":{"A":"b"},"seconds":2.5,"folder":null}"#;
+        let talks = [
+            vec![call(0, "write_file", write)],
+            vec![call(0, "run", command), call(1, "write_file", write)],
+            vec![call(0, "now", "{}")],
+            vec![call(0, "now", "{}"), call(1, "run", r#"{"command":[]}"#)],
+        ];
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        let (mut good, mut bad) = (0, 0);
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            let Ok(own) = OwnTemplate::new(&source, &Words) else {
+                continue;
+            };
+            let syntax = &own.syntax;
+            if !own.abilities.calls {
+                println!("{name}: no calls");
+                continue;
+            }
+            for calls in &talks {
+                let mut calls = calls.clone();
+                if matches!(syntax, tools::Syntax::Python { .. }) {
+                    // Quotes around a text as it is: one before a comma ends it.
+                    for call in &mut calls {
+                        call.arguments = call.arguments.replace("s\\\", <b>", "s\\\" <b>");
+                    }
+                }
+                let mut answer = Message::new(Role::Assistant, String::new());
+                answer.tool_calls.clone_from(&calls);
+                let talk = [Message::new(Role::User, "Do it."), answer];
+                let parts = own.render(&talk, false, Thinking::Default, &tools, &[]);
+                let text = match parts {
+                    Ok(parts) => parts.into_iter().map(|part| part.text).collect::<String>(),
+                    Err(error) => {
+                        println!("{name}: {} calls: {error}", calls.len());
+                        continue;
+                    }
+                };
+                let text = &text[text.rfind("Do it.").unwrap()..];
+                // Some templates write the first or the last call alone.
+                let written = |call: &&ToolCall| text.contains(&call.name);
+                let calls: Vec<ToolCall> = calls.iter().filter(written).cloned().collect();
+                match tools::followed(syntax, text, &tools) {
+                    Ok(read) if same(&read, &calls) => good += 1,
+                    Ok(read) => {
+                        bad += 1;
+                        println!("{name}: read {read:?} in {text}");
+                    }
+                    Err(error) => {
+                        bad += 1;
+                        println!("{name}: {error} in {text}");
+                    }
+                }
+            }
+        }
+        println!("{good} good, {bad} bad");
+        assert_eq!(bad, 0);
+    }
+
+    /// Whether two lists of calls say the same.
+    fn same(a: &[ToolCall], b: &[ToolCall]) -> bool {
+        // Some templates sort the arguments.
+        let sorted = |call: &ToolCall| {
+            let mut arguments = Json::parse(&call.arguments).unwrap();
+            if let Json::Object(members) = &mut arguments {
+                members.sort_by(|(a, _), (b, _)| a.cmp(b));
+            }
+            (call.name.clone(), arguments)
+        };
+        a.iter().map(sorted).eq(b.iter().map(sorted))
     }
 }

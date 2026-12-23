@@ -1204,3 +1204,127 @@ pub(super) fn send_json(out: &mut impl Client, status: u16, body: &Json) -> std:
 pub(super) fn send_error(out: &mut impl Client, status: u16, message: &str) -> std::io::Result<()> {
     send_json(out, status, &error_json(message))
 }
+
+#[cfg(test)]
+mod tests {
+    //! These run real models from the folder in `SMALLM_TEST_MODELS`, and are
+    //! skipped without them.
+
+    use super::super::testing::{ask, server, test_model};
+    use super::*;
+
+    /// The calls in a chat's answer, each with its name and arguments, and
+    /// whether the answer ended with them.
+    fn calls(server: &Server, body: &str) -> (Vec<(String, String)>, bool) {
+        let (status, _, answer) = ask(
+            server,
+            "/v1/chat/completions",
+            "application/json",
+            body.as_bytes(),
+        );
+        let answer = String::from_utf8(answer).unwrap();
+        assert_eq!(status, 200, "{answer}");
+        // A stream sends the name of a call first, and then its arguments in
+        // pieces.
+        let lines = answer
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        let mut parts: Vec<Json> = lines.filter_map(|line| Json::parse(line).ok()).collect();
+        if parts.is_empty() {
+            parts.push(Json::parse(&answer).unwrap());
+        }
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let mut ended = false;
+        for part in &parts {
+            let Some([choice, ..]) = part.get("choices").and_then(Json::as_array) else {
+                continue;
+            };
+            let reason = choice.get("finish_reason").and_then(Json::as_str);
+            ended |= reason == Some("tool_calls");
+            let message = choice.get("message").or(choice.get("delta"));
+            let news = message.and_then(|message| message.get("tool_calls"));
+            for (at, call) in news
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                let index = call.get("index").and_then(Json::as_usize).unwrap_or(at);
+                calls.resize(calls.len().max(index + 1), Default::default());
+                let function = call.get("function").unwrap();
+                let text = |key: &str| function.get(key).and_then(Json::as_str).unwrap_or("");
+                calls[index].0.push_str(text("name"));
+                calls[index].1.push_str(text("arguments"));
+            }
+        }
+        (calls, ended)
+    }
+
+    /// Whatever notation a model has, its calls are of the tools there are, with
+    /// what those take.
+    #[test]
+    fn calls_fit_their_tools_in_every_notation() {
+        let tools = r#"[
+            {"type": "function", "function": {"name": "run", "description": "Runs a command",
+             "parameters": {"type": "object", "properties": {
+                "command": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 60}},
+                "required": ["command", "seconds"]}}},
+            {"type": "function", "function": {"name": "run_later", "description": "Runs a command at a time",
+             "parameters": {"type": "object", "properties": {"command": {"type": "string"},
+                "at": {"enum": ["noon", "midnight"]}}, "required": ["at", "command"]}}}]"#;
+        // Calls in JSON, between tags, as Python writes them, and Gemma's own.
+        for file in [
+            "Qwen3-0.6B-Q4_K_M.gguf",
+            "Qwen3.5-0.8B-Q4_K_M.gguf",
+            "LFM2.5-350M-Q4_K_M.gguf",
+            "gemma-4-E2B-it-Q4_0.gguf",
+        ] {
+            let Some(model) = test_model(file) else {
+                continue;
+            };
+            let server = server(&model, 2048);
+            let ask = |choice: &str, more: &str| {
+                let body = format!(
+                    r#"{{"messages": [{{"role": "user", "content": "Run the command ls -la now. Stop it after 10 seconds."}}],
+                        "tools": {tools}, "tool_choice": {choice}, "temperature": 0,
+                        "cache_prompt": false, "max_tokens": 400,
+                        "chat_template_kwargs": {{"enable_thinking": false}}{more}}}"#
+                );
+                calls(&server, &body)
+            };
+            let named =
+                |name: &str| format!(r#"{{"type": "function", "function": {{"name": "{name}"}}}}"#);
+            for (choice, name) in [
+                ("\"required\"".to_string(), None),
+                (named("run"), Some("run")),
+                (named("run_later"), Some("run_later")),
+            ] {
+                let one = r#", "parallel_tool_calls": false"#;
+                let (whole, ended) = ask(&choice, one);
+                assert!(ended && whole.len() == 1, "{file}: {whole:?}");
+                let (called, arguments) = &whole[0];
+                assert!(name.is_none_or(|name| called == name), "{file}: {whole:?}");
+                let arguments = Json::parse(arguments).unwrap();
+                let command = arguments.get("command").unwrap();
+                if called == "run" {
+                    let words = command.as_array().unwrap();
+                    assert!(!words.is_empty(), "{file}: {whole:?}");
+                    assert!(
+                        words.iter().all(|word| word.as_str().is_some()),
+                        "{file}: {whole:?}"
+                    );
+                    let seconds = arguments.get("seconds").and_then(Json::as_f64).unwrap();
+                    assert!((1.0..=60.0).contains(&seconds) && seconds.fract() == 0.0);
+                } else {
+                    assert_eq!(called, "run_later", "{file}");
+                    let at = arguments.get("at").and_then(Json::as_str).unwrap();
+                    assert!(command.as_str().is_some() && ["noon", "midnight"].contains(&at));
+                }
+                // The same in pieces.
+                let streamed = ask(&choice, &format!(r#"{one}, "stream": true"#));
+                assert_eq!(streamed, (whole, true), "{file}");
+            }
+        }
+    }
+}

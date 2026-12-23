@@ -13,8 +13,8 @@ use crate::tokenizer::Tokenizer;
 pub(super) struct Rail {
     constraint: Constraint,
     tokens: Arc<TokenBytes>,
-    /// Whether the grammar is that of a part of the answer, the arguments of
-    /// a tool call, rather than all of it.
+    /// Whether the grammar is that of a part of the output, a tool call,
+    /// rather than all of the answer.
     part: bool,
     /// Whether any of the answer was written.
     started: bool,
@@ -95,10 +95,10 @@ impl Rail {
 
     /// Whether the next token is the grammar's concern.
     pub fn holds(&self, channels: &Channels) -> bool {
-        self.whole || channels.answering()
+        self.whole || self.part || channels.answering()
     }
 
-    /// Keeps a part of the answer to a grammar, of which `begun` is written.
+    /// Keeps a part of the output to a grammar, of which `begun` is written.
     /// Nothing, if that does not fit.
     pub fn within(grammar: Grammar, tokens: Arc<TokenBytes>, begun: &str) -> Option<Rail> {
         let mut rail = Rail::new(Arc::new(grammar), tokens);
@@ -107,7 +107,7 @@ impl Rail {
         rail.constraint.accept_text(begun).then_some(rail)
     }
 
-    /// Whether the grammar is that of a part of the answer.
+    /// Whether the grammar is that of a part of the output.
     pub fn is_part(&self) -> bool {
         self.part
     }

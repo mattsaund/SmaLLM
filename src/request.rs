@@ -218,12 +218,15 @@ impl Job {
         matches!(self.input, Input::Chat(_))
     }
 
-    /// The calls of an answer that the request allows.
+    /// The calls of an answer that the request allows: one where it wants no
+    /// more, and those up to another tool where it names one.
     pub fn allowed_calls<'c>(&self, calls: &'c [ToolCall]) -> &'c [ToolCall] {
-        match self.parallel_calls {
-            true => calls,
-            false => &calls[..calls.len().min(1)],
-        }
+        let most = if self.parallel_calls { calls.len() } else { 1 };
+        let other = calls.iter().position(|call| match &self.tool_choice {
+            ToolChoice::Named(name) => call.name != *name,
+            _ => false,
+        });
+        &calls[..other.unwrap_or(calls.len()).min(most)]
     }
 
     /// The chat format for the request: `format` with the request's choices.
@@ -237,16 +240,23 @@ impl Job {
             format.tools = Arc::clone(&self.tools);
             let syntax = format.tool_syntax();
             // A model that has to call a tool finds its call begun.
+            let mut tools = Arc::clone(&self.tools);
             let begun = match &self.tool_choice {
                 ToolChoice::Required => syntax.prefill(None),
-                ToolChoice::Named(name) => syntax.prefill(Some(name)),
-                ToolChoice::Auto | ToolChoice::None => None,
+                ToolChoice::Named(name) => {
+                    // The only one it may call, though it sees the others.
+                    let named = tools.iter().filter(|tool| name_of(tool) == Some(name));
+                    tools = Arc::new(named.cloned().collect());
+                    syntax.prefill(Some(name))
+                }
+                ToolChoice::Auto | ToolChoice::None => String::new(),
             };
             self.options.tools = Some(Arc::new(ToolUse {
                 syntax,
-                tools: Arc::clone(&self.tools),
-                begun: begun.unwrap_or_default(),
+                tools,
+                begun,
                 live: self.live_calls,
+                one: !self.parallel_calls,
             }));
         }
         format
@@ -391,7 +401,12 @@ impl Job {
             self.options.keep = Some(opening);
         }
         if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
-            prompt.push_tokens(&tokenizer.encode_parts(&[(&tools.begun, true)], false));
+            let begun = tokenizer.encode_parts(&[(&tools.begun, true)], false);
+            // Inkling's prompts can end with the marker that a call begins
+            // with.
+            let again = begun.first().filter(|&&first| tokenizer.is_control(first));
+            let again = again.is_some_and(|first| prompt.tokens().last() == Some(first));
+            prompt.push_tokens(&begun[usize::from(again)..]);
         }
         Ok((prompt, dropped))
     }
@@ -408,7 +423,9 @@ impl Job {
         let parts = format.render(messages, true, &eos)?;
         let mut prompt: String = parts.into_iter().map(|part| part.text).collect();
         if let Some(tools) = &self.options.tools {
-            prompt.push_str(&tools.begun);
+            let marker = "<|message_model|>";
+            let again = tools.begun.starts_with(marker) && prompt.ends_with(marker);
+            prompt.push_str(&tools.begun[if again { marker.len() } else { 0 }..]);
         }
         Ok(prompt)
     }
@@ -664,6 +681,8 @@ impl Job {
             }
             count => count.unwrap_or(1).max(1),
         };
+        let mut tools = tools(body)?;
+        let tool_choice = tool_choice(body, &mut tools)?;
         Ok(Job {
             input,
             options,
@@ -681,8 +700,8 @@ impl Job {
                 Some(Json::Object(variables)) => variables.clone(),
                 _ => Vec::new(),
             },
-            tools: Arc::new(tools(body)?),
-            tool_choice: tool_choice(body)?,
+            tools: Arc::new(tools),
+            tool_choice,
             parallel_calls: body.get("parallel_tool_calls") != Some(&Json::Bool(false)),
             live_calls: false,
             stream: flag("stream"),
@@ -1213,22 +1232,46 @@ fn tools(body: &Json) -> Result<Vec<Json>, String> {
     Ok(tools.collect())
 }
 
-fn tool_choice(body: &Json) -> Result<ToolChoice, String> {
-    match body.get("tool_choice") {
-        None | Some(Json::Null) => Ok(ToolChoice::Auto),
-        Some(Json::String(choice)) => match choice.as_str() {
+/// The name of a tool, with or without a `function` around it.
+fn name_of(tool: &Json) -> Option<&str> {
+    let function = tool.get("function").unwrap_or(tool);
+    function.get("name").and_then(Json::as_str)
+}
+
+/// Reads whether one of `tools` has to be called. A request may allow some of
+/// them only, and then the model does not hear of the others.
+fn tool_choice(body: &Json, tools: &mut Vec<Json>) -> Result<ToolChoice, String> {
+    let choice = body.get("tool_choice").unwrap_or(&Json::Null);
+    let kind = choice.get("type").and_then(Json::as_str);
+    if kind == Some("allowed_tools") {
+        // The Responses API has these next to the type.
+        let allowed = choice.get("allowed_tools").unwrap_or(choice);
+        let some = allowed.get("tools").and_then(Json::as_array);
+        let some = some.ok_or("'tool_choice' has no list of 'tools'")?;
+        tools.retain(|tool| some.iter().any(|other| name_of(other) == name_of(tool)));
+        return match allowed.get("mode").and_then(Json::as_str) {
+            Some("required") => Ok(ToolChoice::Required),
+            Some("auto") | None => Ok(ToolChoice::Auto),
+            Some(other) => Err(format!("unknown 'mode' '{other}' in 'tool_choice'")),
+        };
+    }
+    match choice {
+        Json::Null => Ok(ToolChoice::Auto),
+        Json::String(choice) => match choice.as_str() {
             "auto" => Ok(ToolChoice::Auto),
             "none" => Ok(ToolChoice::None),
             "required" | "any" => Ok(ToolChoice::Required),
             other => Err(format!("unknown 'tool_choice' '{other}'")),
         },
-        Some(choice) => {
-            let function = choice.get("function").unwrap_or(choice);
-            match function.get("name").and_then(Json::as_str) {
-                Some(name) => Ok(ToolChoice::Named(name.to_string())),
-                None => Err("'tool_choice' names no function".to_string()),
+        choice => match name_of(choice) {
+            Some(name) if tools.iter().any(|tool| name_of(tool) == Some(name)) => {
+                Ok(ToolChoice::Named(name.to_string()))
             }
-        }
+            Some(name) => Err(format!(
+                "'tool_choice' names '{name}', which is no tool here"
+            )),
+            None => Err("'tool_choice' names no function".to_string()),
+        },
     }
 }
 
@@ -1453,6 +1496,41 @@ mod tests {
             assert_eq!(with(choice).unwrap().tool_choice, expected);
         }
         assert!(with("\"maybe\"").is_err());
+        assert!(with(r#"{"type": "function", "function": {"name": "g"}}"#).is_err());
+        let call = |name: &str| ToolCall {
+            id: String::new(),
+            name: name.to_string(),
+            arguments: "{}".to_string(),
+        };
+        let calls = ["f", "f", "g"].map(call);
+        let mut named = with(r#"{"type": "function", "name": "f"}"#).unwrap();
+        assert_eq!(named.allowed_calls(&calls).len(), 1);
+        named.parallel_calls = true;
+        assert_eq!(named.allowed_calls(&calls).len(), 2);
+        named.tool_choice = ToolChoice::Auto;
+        assert_eq!(named.allowed_calls(&calls).len(), 3);
+        assert_eq!(named.allowed_calls(&[]).len(), 0);
+        // Some of the tools, as both of OpenAI's APIs say it.
+        for (name, count) in [("f", 1), ("g", 0)] {
+            let tool = format!(r#""tools": [{{"type": "function", "name": "{name}"}}]"#);
+            let flat = format!(r#"{{"type": "allowed_tools", "mode": "required", {tool}}}"#);
+            let nested = format!(
+                r#"{{"type": "allowed_tools", "allowed_tools": {{"mode": "auto", {}}}}}"#,
+                tool.replace("\"name\"", "\"function\": {\"name\"")
+                    .replace("}]", "}}]")
+            );
+            let read = with(&flat).unwrap();
+            assert_eq!(
+                (read.tools.len(), read.tool_choice),
+                (count, ToolChoice::Required)
+            );
+            let read = with(&nested).unwrap();
+            assert_eq!(
+                (read.tools.len(), read.tool_choice),
+                (count, ToolChoice::Auto)
+            );
+        }
+        assert!(with(r#"{"type": "allowed_tools"}"#).is_err());
         let bad = r#"{"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "x"}]}"#;
         assert!(job(bad, Kind::Chat).is_err());
     }

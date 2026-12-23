@@ -309,7 +309,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Chat formats | Jinja engine that runs the model's template, and 16 built in | Jinja engine, and 54 built in | Go templates per model |
 | Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, DRY, adaptive-p, penalties, logit bias, in any order | The same | Most of llama.cpp's |
 | Grammar and JSON schema | GBNF, also from a trigger on (a token or a word), and JSON schema | GBNF, also from a trigger on (a pattern as well), and JSON schema | JSON schema |
-| Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
+| Tool calls | Yes, syntax learned from the model's template, and held to the tools' schemas | Yes, held to the schemas in most syntaxes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
 | Speculative decoding | Lookup (on by default), grammar, draft model, EAGLE-3, DFlash, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction, five kinds of lookup | Draft models |
 | LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | LoRA |

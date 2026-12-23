@@ -5,11 +5,12 @@
 //! call on, nothing is answer any more, and the whole text is read when the
 //! answer ends. If it cannot be read as calls, it was answer after all.
 //!
-//! A tool's arguments have a schema. Once the model writes them, they are
-//! kept to it, as an answer is kept to a grammar.
+//! Once a call begins, it is kept to the tools there are and to what those
+//! take, as an answer is kept to a grammar.
 
 use std::sync::Arc;
 
+use super::channels::Channels;
 use crate::chat::ToolCall;
 use crate::chat::tools::{self, Live, Syntax};
 use crate::grammar::Grammar;
@@ -27,6 +28,8 @@ pub struct ToolUse {
     /// Report calls while they are written, see
     /// [`Piece::begun`](super::Piece::begun).
     pub live: bool,
+    /// End the answer after the first call.
+    pub one: bool,
 }
 
 /// Follows one answer.
@@ -36,10 +39,20 @@ pub(super) struct Watcher {
     held: Vec<u8>,
     /// The text of the calls, once there is one.
     written: Option<Vec<u8>>,
+    /// What a call begins with, and what is missing before that.
+    marks: Vec<(String, String)>,
     /// The answer began with something else than a bare call.
     plain: bool,
-    /// How much of the calls' text was looked at for arguments.
+    /// Whether a call is held to its grammar now.
+    guided: bool,
+    /// How many calls were found in the text, and where the next one is looked
+    /// for.
+    begun: usize,
     seen: usize,
+    /// The calls in headers that were looked at, by their names and by their
+    /// arguments.
+    named: usize,
+    opened: usize,
     /// Calls that a header announced: their names, and their texts.
     announced: Vec<(String, Vec<u8>)>,
     /// The calls as far as they are written, for who wants to know.
@@ -48,12 +61,19 @@ pub(super) struct Watcher {
 
 impl Watcher {
     pub fn new(tools: Arc<ToolUse>) -> Watcher {
-        let begun = tools.begun.as_bytes().to_vec();
+        // What a header announces is not in the text.
+        let begun = Some(tools.begun.as_bytes().to_vec());
+        let begun = begun.filter(|begun| !begun.is_empty() && !tools.syntax.is_announced());
         Watcher {
             held: Vec::new(),
-            written: (!begun.is_empty()).then_some(begun),
+            written: begun,
+            marks: tools.syntax.marks(&tools.tools),
             plain: false,
+            guided: false,
+            begun: 0,
             seen: 0,
+            named: 0,
+            opened: 0,
             announced: Vec::new(),
             live: tools
                 .live
@@ -78,29 +98,35 @@ impl Watcher {
             return piece.to_vec();
         }
         self.held.extend_from_slice(piece);
-        let open = self.tools.syntax.open().as_bytes();
-        if open.is_empty() {
+        if self.marks.is_empty() {
             return self.push_bare();
         }
-        // A marker may have a line end in it where the model writes none.
-        let first = open.split(|&byte| byte == b'\n').next().unwrap_or(open);
-        let found = self.held.windows(first.len()).position(|w| w == first);
-        if let Some(at) = found {
-            self.written = Some(self.held.split_off(at));
+        let held = &self.held;
+        let found = self.marks.iter().filter_map(|(mark, missing)| {
+            let mut places = held.windows(mark.len());
+            let at = places.position(|text| text == mark.as_bytes())?;
+            Some((at, missing))
+        });
+        if let Some((at, missing)) = found.min_by_key(|&(at, _)| at) {
+            let mut written = missing.clone().into_bytes();
+            written.extend(self.held.split_off(at));
+            self.written = Some(written);
             return std::mem::take(&mut self.held);
         }
-        // The longest tail that could still become the marker stays.
-        let longest = (1..first.len().min(self.held.len() + 1))
-            .rev()
-            .find(|&length| self.held.ends_with(&first[..length]));
-        let keep = longest.unwrap_or(0);
-        let clear = self.held.len() - keep;
+        // The longest tail that could still become a marker stays.
+        let tail = |mark: &str| {
+            let lengths = 1..mark.len().min(held.len() + 1);
+            let is_tail = |&length: &usize| held.ends_with(&mark.as_bytes()[..length]);
+            lengths.rev().find(is_tail).unwrap_or(0)
+        };
+        let keep = self.marks.iter().map(|(mark, _)| tail(mark)).max();
+        let clear = held.len() - keep.unwrap_or(0);
         self.held.drain(..clear).collect()
     }
 
     /// A call without a marker is the whole answer, and starts like JSON.
     fn push_bare(&mut self) -> Vec<u8> {
-        if self.tools.syntax == Syntax::Header {
+        if self.tools.syntax.is_announced() {
             return std::mem::take(&mut self.held);
         }
         const CODE: &[u8] = b"<|python_tag|>";
@@ -126,71 +152,59 @@ impl Watcher {
         }
     }
 
-    /// The grammar of what the model began to write, a call or the arguments
-    /// of one, and what it wrote of it. Once for each call.
-    pub fn guide(&mut self) -> Option<(Grammar, String)> {
-        let written = self.written.as_ref()?;
-        let text = std::str::from_utf8(written).ok()?;
-        let text = text.get(self.seen..)?;
-        let (name, at) = match &self.tools.syntax {
-            Syntax::Json {
-                open,
-                list,
-                exact: true,
-                ..
-            } => {
-                // A whole call, from its first bracket on.
-                let after = match text.find(open.as_str()) {
-                    Some(at) => &text[at + open.len()..],
-                    None if self.seen == 0 && !self.tools.begun.is_empty() => text,
-                    None => return None,
-                };
-                let call = after.trim_start();
-                if !call.starts_with(if *list { '[' } else { '{' }) {
-                    return None;
-                }
-                let call = call.to_string();
-                self.seen += text.len() - call.len() + 1;
-                if open.is_empty() {
-                    // A bare call is the only one.
-                    self.seen = usize::MAX;
-                }
-                let grammar = tools::calls_grammar(&self.tools.syntax, &self.tools.tools)?;
-                return Some((grammar, call));
+    /// The grammar of a call that the model has begun, and what it wrote of
+    /// it. Once for each call. `channels` knows what headers announce.
+    pub fn guide(&mut self, channels: &Channels) -> Option<(Grammar, String)> {
+        if self.guided {
+            return None;
+        }
+        let ToolUse {
+            syntax,
+            tools,
+            begun,
+            one,
+            ..
+        } = &*self.tools;
+        let found = if !syntax.is_announced() {
+            let text = std::str::from_utf8(self.written.as_ref()?).ok()?;
+            let text = text.get(self.seen..)?;
+            let begun = syntax.begun(text, tools, self.begun == 0, *one)?;
+            self.begun += 1;
+            self.seen += begun.at;
+            (begun.grammar?, text[begun.at..].to_string())
+        } else if let Some(name) = channels.calling(channels.calls == 0 && !begun.is_empty()) {
+            // The rest of a header follows the name, and then the arguments.
+            let number = channels.calls + 1;
+            if self.named == number {
+                return None;
             }
-            Syntax::Json {
-                name, arguments, ..
-            } => {
-                // The key, its colon, and the brace that opens the object.
-                let quoted = format!("\"{arguments}\"");
-                let key = text.find(&quoted)?;
-                let after = text[key + quoted.len()..].trim_start();
-                let value = after.strip_prefix(':')?;
-                let quoted = format!("\"{name}\"");
-                let named = &text[..key];
-                let named = &named[named.rfind(&quoted)? + quoted.len()..];
-                let named = named.trim_start().strip_prefix(':')?.trim_start();
-                let named = named.strip_prefix('"')?;
-                (&named[..named.find('"')?], text.len() - value.len())
+            self.named = number;
+            (syntax.announced(tools)?, name.to_string())
+        } else {
+            // One whose header is behind it, and was not held.
+            if self.opened == channels.calls {
+                return None;
             }
-            Syntax::Named { open, between, .. } => {
-                let key = text.find(between.as_str())?;
-                let value = &text[key + between.len()..];
-                let named = text[..key].rsplit(['>', ']', '\n']);
-                // Without its own brackets, the marker before it remains.
-                let named = named.map(str::trim).find(|part| !part.is_empty())?;
-                let named = named.strip_prefix(open.as_str()).unwrap_or(named);
-                (
-                    named.split(['[', '<', ':']).next()?.rsplit('.').next()?,
-                    text.len() - value.len(),
-                )
-            }
-            _ => return None,
+            self.opened = channels.calls;
+            (syntax.arguments(tools, &channels.called)?, String::new())
         };
-        let begun = &text[at..];
-        self.seen += at;
-        let grammar = tools::arguments_grammar(&self.tools.tools, name)?;
-        Some((grammar, begun.to_string()))
+        self.guided = true;
+        Some(found)
+    }
+
+    /// Lets go of a call that was held to a grammar. Either it is whole, or
+    /// what there is of it does not fit.
+    pub fn release(&mut self, channels: &Channels, whole: bool) {
+        self.guided = false;
+        self.seen = self.written.as_ref().map_or(0, Vec::len);
+        if whole {
+            self.opened = channels.calls;
+        }
+    }
+
+    /// Whether the answer ends with the first call.
+    pub fn wants_one(&self) -> bool {
+        self.tools.one
     }
 
     /// The calls as far as they are written, if there is more of them than
@@ -223,9 +237,15 @@ impl Watcher {
         }
     }
 
-    /// Ends the answer. Returns the rest of its text, the calls, and whether
-    /// those are whole.
-    pub fn finish(mut self) -> (Vec<u8>, Vec<ToolCall>, bool) {
+    /// Ends the answer, which was `cut` if it reached a limit. Returns the
+    /// rest of its text, the calls, and whether those are whole.
+    pub fn finish(mut self, cut: bool) -> (Vec<u8>, Vec<ToolCall>, bool) {
+        if cut && self.live.is_none() {
+            // The call it broke off in is told as far as it goes.
+            let ToolUse { syntax, tools, .. } = &*self.tools;
+            self.live = Some(Live::new(syntax.clone(), Arc::clone(tools)));
+            self.news();
+        }
         let live = self.live.take().filter(|live| !live.calls().is_empty());
         let mut calls = Vec::new();
         for (name, text) in std::mem::take(&mut self.announced) {
@@ -269,7 +289,9 @@ fn whole_characters(bytes: &[u8]) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::channels::tests::channels;
     use super::*;
+    use crate::grammar::Tags;
 
     fn tools() -> Arc<Vec<Json>> {
         let tool = r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}"#;
@@ -282,6 +304,7 @@ mod tests {
             tools: tools(),
             begun: begun.to_string(),
             live: false,
+            one: false,
         }))
     }
 
@@ -292,7 +315,7 @@ mod tests {
         for piece in text.as_bytes().chunks(size) {
             answer.extend(watcher.push(piece));
         }
-        let (rest, calls, _) = watcher.finish();
+        let (rest, calls, _) = watcher.finish(false);
         answer.extend(rest);
         let calls = calls.into_iter().map(|call| (call.name, call.arguments));
         (String::from_utf8(answer).unwrap(), calls.collect())
@@ -311,7 +334,7 @@ mod tests {
             name: "name".to_string(),
             arguments: "parameters".to_string(),
             list: false,
-            exact: true,
+            more: false,
         };
         let python = Syntax::Python {
             open: "<|tool_call_start|>".to_string(),
@@ -380,49 +403,131 @@ mod tests {
         state.complete()
     }
 
-    #[test]
-    fn calls_are_guided_as_they_begin() {
-        // A whole call, where that is JSON.
-        let mut whole = watcher(Syntax::generic(), "");
-        for piece in ["Well. <tool", "_call>", "\n"] {
-            whole.push(piece.as_bytes());
-            assert!(whole.guide().is_none(), "{piece}");
-        }
-        whole.push(b"{\"na");
-        let (grammar, begun) = whole.guide().unwrap();
-        assert_eq!(begun, "{\"na");
-        let good = "me\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"days\": 3}}";
-        assert!(takes(&grammar, &begun, good));
-        assert!(!takes(
-            &grammar,
-            &begun,
-            &good.replace("get_weather", "other")
-        ));
-        assert!(!takes(&grammar, &begun, &good.replace("days", "weeks")));
-        // Once for each call.
-        whole.push(b"me\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n");
-        assert!(whole.guide().is_none());
-        whole.push(b"</tool_call>\n<tool_call>\n{");
-        assert!(whole.guide().is_some());
-
-        // The arguments, where the name comes before them.
-        let named = Syntax::Named {
+    fn mistral() -> Syntax {
+        Syntax::Named {
             open: "[TOOL_CALLS]".to_string(),
             between: "[ARGS]".to_string(),
             again: "[TOOL_CALLS]".to_string(),
+        }
+    }
+
+    #[test]
+    fn calls_are_held_from_their_marker_on() {
+        let plain = channels(None, None);
+        let mut whole = watcher(Syntax::generic(), "");
+        for piece in ["Well. <tool", "_call"] {
+            whole.push(piece.as_bytes());
+            assert!(whole.guide(&plain).is_none(), "{piece}");
+        }
+        whole.push(b">\n{\"na");
+        let (grammar, begun) = whole.guide(&plain).unwrap();
+        assert_eq!(begun, "\n{\"na");
+        let good = "me\": \"get_weather\", \"arguments\": {\"days\": 3, \"city\": \"Oslo\"}}";
+        assert!(takes(&grammar, &begun, good));
+        for (part, other) in [("get_weather", "other"), ("days", "weeks"), ("3", "\"3\"")] {
+            assert!(
+                !takes(&grammar, &begun, &good.replace(part, other)),
+                "{other}"
+            );
+        }
+        // A marker in an argument begins nothing.
+        whole.push(b"me\": \"get_weather\", \"arguments\": {\"city\": \"<tool_call>{\"}}");
+        assert!(whole.guide(&plain).is_none());
+        whole.release(&plain, true);
+        assert!(whole.guide(&plain).is_none());
+        whole.push(b"\n</tool_call>\n<tool_call>");
+        assert!(whole.guide(&plain).is_some());
+
+        // The name is held as well.
+        let mut named = watcher(mistral(), "");
+        named.push(b"[TOOL_CALLS]");
+        let (grammar, begun) = named.guide(&plain).unwrap();
+        assert!(takes(
+            &grammar,
+            &begun,
+            "get_weather[ARGS]{\"city\": \"Oslo\"}"
+        ));
+        assert!(!takes(&grammar, &begun, "get_weather[ARGS]{\"days\": 3}"));
+        assert!(!takes(&grammar, &begun, "other[ARGS]{\"city\": \"Oslo\"}"));
+        // What does not fit is let go, and the next call is held again.
+        named.release(&plain, false);
+        named.push(b"other[ARGS]{}");
+        assert!(named.guide(&plain).is_none());
+        named.push(b"[TOOL_CALLS]");
+        assert!(named.guide(&plain).is_some());
+    }
+
+    #[test]
+    fn a_call_may_begin_without_its_first_line() {
+        let marks = |text: &str| text.to_string();
+        let tags = Tags {
+            key: marks("<parameter="),
+            keyed: [marks(">"), marks(">")],
+            value: marks("</parameter>"),
+            close: marks("</function>\n</tool_call>"),
+            python: false,
+            cdata: false,
         };
-        let mut arguments = watcher(named.clone(), "");
-        arguments.push(b"[TOOL_CALLS]get_weather");
-        assert!(arguments.guide().is_none());
-        arguments.push(b"[ARGS]");
-        let (grammar, begun) = arguments.guide().unwrap();
-        assert!(takes(&grammar, &begun, " {\"city\": \"Oslo\"}"));
-        assert!(!takes(&grammar, &begun, "{\"days\": 3}"));
-        assert!(arguments.guide().is_none());
-        // A tool that is not there has no schema.
-        let mut other = watcher(named, "");
-        other.push(b"[TOOL_CALLS]other[ARGS]{");
-        assert!(other.guide().is_none());
+        let syntax = Syntax::Tagged {
+            open: marks("<tool_call>\n<function="),
+            named: marks(">"),
+            tags,
+            again: marks("<tool_call>\n<function="),
+        };
+        let call = "<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+        let read = vec![("get_weather".to_string(), "{\"city\":\"Oslo\"}".to_string())];
+        for size in [1, 5, 1000] {
+            for begun in ["", "<tool_call>\n", "<tool_call>"] {
+                let text = format!("Sure.\n{begun}{call}");
+                let got = follow(syntax.clone(), &text, size);
+                assert_eq!(got, ("Sure.\n".to_string(), read.clone()), "{text}");
+            }
+            // With a tool that there is.
+            let text = call.replace("get_weather", "get_time");
+            assert_eq!(follow(syntax.clone(), &text, size), (text, Vec::new()));
+        }
+        let plain = channels(None, None);
+        let mut watcher = watcher(syntax, "");
+        watcher.push(b"<function=get_weather");
+        let (grammar, begun) = watcher.guide(&plain).unwrap();
+        assert!(takes(
+            &grammar,
+            &begun,
+            &call["<function=get_weather".len()..]
+        ));
+    }
+
+    #[test]
+    fn calls_in_headers_are_held_from_their_name_on() {
+        let (channel, message) = (2, 3);
+        let mut router = channels(None, Some([1, channel, message, 4]));
+        let mut watcher = watcher(Syntax::Harmony, "");
+        let mut route = |watcher: &mut Watcher, tokens: &[(u32, &str)]| {
+            for &(token, text) in tokens {
+                assert!(watcher.guide(&router).is_none(), "{text}");
+                router.route(token, text.as_bytes());
+            }
+            watcher.guide(&router)
+        };
+        let header = [
+            (1, ""),
+            (20, "assistant"),
+            (channel, ""),
+            (21, "commentary to"),
+        ];
+        assert!(route(&mut watcher, &header).is_none());
+        let (grammar, begun) = route(&mut watcher, &[(22, "=functions")]).unwrap();
+        assert_eq!(begun, "");
+        let rest = " <|constrain|>json<|message|>{\"city\": \"Oslo\"}";
+        assert!(takes(&grammar, ".get_weather", rest));
+        assert!(!takes(&grammar, ".get_time", rest));
+        // Where that did not work out, the arguments are held alone.
+        let plain = channels(None, None);
+        watcher.release(&plain, false);
+        assert!(route(&mut watcher, &[(23, ".get_weather now")]).is_none());
+        let (grammar, begun) = route(&mut watcher, &[(message, "")]).unwrap();
+        assert!(takes(&grammar, &begun, "{\"city\": \"Oslo\"}"));
+        assert!(!takes(&grammar, &begun, "{}"));
     }
 
     #[test]
@@ -432,26 +537,30 @@ mod tests {
             name: "name".to_string(),
             arguments: "parameters".to_string(),
             list: false,
-            exact: true,
+            more: false,
         };
+        let plain = channels(None, None);
         let mut watcher = watcher(bare, "");
         watcher.push(b"{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Oslo\"}");
-        assert!(watcher.guide().is_some());
-        assert!(watcher.guide().is_none());
+        assert!(watcher.guide(&plain).is_some());
+        assert!(watcher.guide(&plain).is_none());
         assert!(!watcher.complete());
         watcher.push(b"}");
         assert!(watcher.complete());
+        watcher.release(&plain, true);
+        assert!(watcher.guide(&plain).is_none());
     }
 
     #[test]
     fn a_call_the_prompt_began_goes_on() {
         let begun = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": ";
+        let plain = channels(None, None);
         let mut watcher = watcher(Syntax::generic(), begun);
-        // What is begun is guided from the start.
-        assert_eq!(watcher.guide().unwrap().1, &begun[12..]);
+        // What is begun is held from the start.
+        assert_eq!(watcher.guide(&plain).unwrap().1, &begun[11..]);
         assert!(watcher.push(b"{\"city\": \"Oslo\"}}").is_empty());
-        assert!(watcher.guide().is_none());
-        let (rest, calls, _) = watcher.finish();
+        assert!(watcher.guide(&plain).is_none());
+        let (rest, calls, _) = watcher.finish(false);
         assert!(rest.is_empty());
         assert_eq!(calls[0].arguments, "{\"city\":\"Oslo\"}");
         assert_eq!(calls[0].id.len(), 9);
@@ -466,6 +575,7 @@ mod tests {
                 tools: tools(),
                 begun: String::new(),
                 live: true,
+                one: false,
             }))
         };
         let mut watcher = live(Syntax::generic());
@@ -481,7 +591,7 @@ mod tests {
         let begun = watcher.news().unwrap();
         assert_eq!(begun[0].arguments, "{\"city\":\"Troms\u{f8}\"");
         watcher.push(b"}}</tool_call>");
-        let (rest, calls, whole) = watcher.finish();
+        let (rest, calls, whole) = watcher.finish(false);
         assert!(rest.is_empty() && whole);
         assert_eq!(calls[0].arguments, "{\"city\":\"Troms\u{f8}\"}");
         assert_eq!((calls.len(), &calls[0].id), (1, &id));
@@ -490,27 +600,62 @@ mod tests {
         let mut watcher = live(Syntax::generic());
         watcher.push(b"<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"ci");
         assert!(watcher.news().is_some());
-        let (rest, calls, whole) = watcher.finish();
+        let (rest, calls, whole) = watcher.finish(true);
         assert!(rest.is_empty() && !whole);
         assert_eq!(calls[0].arguments, "{\"ci");
 
-        let mut watcher = live(Syntax::Header);
+        let mut watcher = live(Syntax::Harmony);
         watcher.push_announced(1, "get_weather", b"{\"city\": ");
         assert_eq!(watcher.news().unwrap()[0].arguments, "{\"city\":");
         watcher.push_announced(1, "get_weather", b"\"Oslo\"}");
         watcher.push_announced(2, "get_weather", b"{}");
         assert_eq!(watcher.news().unwrap().len(), 2);
-        assert!(watcher.finish().2);
+        assert!(watcher.finish(false).2);
+    }
+
+    /// A limit can end an answer in the middle of a call.
+    #[test]
+    fn a_call_that_was_cut_is_told_as_far_as_it_goes() {
+        let cut = |syntax: Syntax, text: &str| {
+            let mut watcher = watcher(syntax, "");
+            let answer = watcher.push(text.as_bytes());
+            assert!(answer.is_empty());
+            let (rest, calls, whole) = watcher.finish(true);
+            let calls = calls.into_iter().map(|call| call.arguments);
+            (
+                String::from_utf8(rest).unwrap(),
+                calls.collect::<Vec<_>>(),
+                whole,
+            )
+        };
+        let begun = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Os";
+        let (rest, calls, whole) = cut(Syntax::generic(), begun);
+        assert_eq!(
+            (&rest[..], &calls[..], whole),
+            ("", &["{\"city\":\"Os".to_string()][..], false)
+        );
+        // At its last character it is a call like any other.
+        let (rest, calls, whole) = cut(Syntax::generic(), &format!("{begun}lo\"}}}}"));
+        assert_eq!(rest, "");
+        assert_eq!((&calls[0][..], whole), ("{\"city\":\"Oslo\"}", true));
+        // Without a name there is no telling what it was.
+        let (rest, calls, _) = cut(Syntax::generic(), "<tool_call> and");
+        assert_eq!((&rest[..], calls.len()), ("<tool_call> and", 0));
+
+        let mut announced = watcher(Syntax::Harmony, "");
+        announced.push_announced(1, "get_weather", b"{\"city\": \"Os");
+        let (_, calls, whole) = announced.finish(true);
+        assert_eq!((&calls[0].arguments[..], whole), ("{\"city\":\"Os", false));
     }
 
     #[test]
     fn announced_calls_are_read() {
-        let mut watcher = watcher(Syntax::Header, "");
+        let mut watcher = watcher(Syntax::Harmony, "");
         assert_eq!(watcher.push(b"Hm."), b"Hm.");
         watcher.push_announced(1, "get_weather", b"{\"city\": ");
         watcher.push_announced(1, "get_weather", b"\"Oslo\"}");
         watcher.push_announced(2, "get_weather", b"{\"name\":\"get_weather\",\"args\":{}}");
-        let (rest, calls, _) = watcher.finish();
+        let (rest, calls, _) = watcher.finish(false);
         assert!(rest.is_empty());
         let calls: Vec<&str> = calls.iter().map(|call| call.arguments.as_str()).collect();
         assert_eq!(calls, ["{\"city\":\"Oslo\"}", "{}"]);

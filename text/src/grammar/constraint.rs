@@ -378,11 +378,19 @@ impl Constraint {
         }
         let mut rest = &text[..];
         for _ in 0..limit {
-            let Some(token) = self.tokens.longest(rest) else {
+            let tokens = &self.tokens;
+            let control = tokens.control.iter();
+            let mut control = control.filter(|_| rest.first() == Some(&b'<'));
+            if let Some((token, name)) = control.find(|(_, name)| rest.starts_with(name)) {
+                out.push(*token);
+                rest = &rest[name.len()..];
+                continue;
+            }
+            let Some(token) = tokens.longest(rest) else {
                 break;
             };
             out.push(token);
-            rest = &rest[self.tokens.token(token).len()..];
+            rest = &rest[tokens.token(token).len()..];
         }
     }
 

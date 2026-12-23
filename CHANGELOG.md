@@ -108,6 +108,20 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Anthropic's APIs and in realtime sessions: the name at once, and then the
   arguments piece by piece, whatever notation the model has. They came in one
   piece at the end, which on a small board can be minutes after the start.
+- **Calls of tools fit the tools, whatever notation the model has.** From its
+  first word on, a call is held to the names of the tools, to the arguments that
+  are required and to the type of each value. That was so for calls in JSON. Now
+  it is for LFM3, Qwen3-Coder, GLM, LFM2, Gemma 4, gpt-oss, Inkling and the
+  others as well. LFM3 and Gemma 4 used to give a text where a tool wants a list.
+- `tool_choice` makes gpt-oss and Inkling call a tool too. One that names a tool
+  allows calls of that tool alone, and OpenAI's `allowed_tools` works in chats as
+  well. With `parallel_tool_calls` off, an answer ends after its first call.
+- A call that the token limit cuts off comes as far as it was written, as in a
+  stream. It came as text, with the model's markers in it.
+- With 13 of the 77 chat templates in llama.cpp's repository, some calls were
+  misread or missed: every call of Solar Open and GigaChat 3, a second one after
+  one without arguments (DeepSeek V3.2 and V4, MiniMax M2, K2 Horizon), and lists
+  or booleans (Kimi K3, Seed-OSS, MiniCPM5). All of them are read now.
 - **A chat keeps what the model thought**, and the model sees it again where
   its template asks for that. LFM3, GLM-4.7 and others have a switch for it,
   which is on now, as in llama.cpp. Such a chat goes on without reading the last

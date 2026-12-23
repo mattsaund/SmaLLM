@@ -8,8 +8,12 @@
 
 use std::sync::Arc;
 
-use super::{Literals, Style, Syntax, new_call, parameters, skip, skip_anywhere, split, value_of};
+use super::{
+    CDATA, Literals, Style, Syntax, Tagged, begins, called, clear_of, new_call, parameters, plain,
+    quoted, skip, skip_anywhere, split, value_of,
+};
 use crate::chat::ToolCall;
+use crate::grammar::Tags;
 use crate::json::Json;
 
 /// The calls of an answer, as far as they are written.
@@ -66,7 +70,7 @@ impl Live {
                 Syntax::Named { .. } => self.named(rest),
                 Syntax::Tagged { .. } => self.tagged(rest),
                 Syntax::Python { .. } | Syntax::Gemma => self.literals(rest),
-                Syntax::Header => Found::Nothing,
+                Syntax::Harmony | Syntax::Inkling => Found::Nothing,
             };
             let Some((fresh, end)) = self.take(found) else {
                 break;
@@ -258,132 +262,89 @@ impl Live {
         let Some((name, value)) = after.and_then(|after| split(after, between)) else {
             return Found::Nothing;
         };
-        let name = name.trim().split(['[', '<', ':', '\n']).next();
         let value = value.trim_start();
-        match (name, value.starts_with('{')) {
-            (Some(name), true) => {
-                let (arguments, length) = compact(value);
-                let end = length.map(|length| text.len() - value.len() + length);
-                Found::Call(name.to_string(), arguments, end)
-            }
-            _ if value.is_empty() => Found::Nothing,
-            _ => Found::Strange,
+        if value.is_empty() {
+            return Found::Nothing;
         }
+        if !value.starts_with('{') {
+            return Found::Strange;
+        }
+        let (arguments, length) = compact(value);
+        let end = length.map(|length| text.len() - value.len() + length);
+        Found::Call(called(name, &self.tools).to_string(), arguments, end)
     }
 
     /// Markers before the name and each argument.
     fn tagged(&self, text: &str) -> Found {
         let Syntax::Tagged {
             open,
-            after_name,
-            after_key,
-            between,
+            named,
+            tags,
             again,
-            close,
         } = &self.syntax
         else {
             return Found::Strange;
         };
-        let start = match self.whole {
-            0 => skip(text, open),
-            // Where the end of the call before is also the marker of this one,
-            // `text` starts with it.
-            _ => skip(text, again).or_else(|| skip_anywhere(text, open)),
-        };
-        let Some(rest) = start else {
+        // `text` starts where the call before has ended.
+        let next = Some(again).filter(|again| self.whole > 0 && !again.is_empty());
+        let next = next.and_then(|again| skip(text, again));
+        let Some(rest) = next.or_else(|| skip_anywhere(text, open)) else {
             return Found::Nothing;
         };
-        let place = |rest: &str| text.len() - rest.len();
-        let Some(end) = rest.find(['>', '"', '\n', '<', '(']) else {
+        let Some(call) = Tagged::read(rest, named, tags) else {
             return Found::Nothing;
         };
-        let name = rest[..end].trim().to_string();
-        let named = split(rest, after_name).filter(|(before, _)| before.trim() == name);
-        let Some((_, mut after)) = named else {
-            return match begins(&rest[end..], after_name) {
-                true => Found::Nothing,
-                false => Found::Call(name, "{}".to_string(), Some(place(&rest[end..]))),
-            };
-        };
+        let name = call.name.to_string();
         let mut given = "{".to_string();
-        loop {
-            let as_text = split(after, &after_key[0]);
-            let as_other = split(after, &after_key[1]);
-            let first = match (as_text, as_other) {
-                (Some(a), Some(b)) => Some(if a.0.len() <= b.0.len() { a } else { b }),
-                (a, b) => a.or(b),
-            };
-            let Some((key, value)) = first else {
-                return Found::Call(name, given, None);
-            };
-            let key = key.trim();
+        for &(key, value, whole) in &call.arguments {
             if given.len() > 1 {
                 given.push(',');
             }
             given.push_str(&format!("{}:", Json::string(key).to_text()));
-            let ends = [between, again, close].map(|marker| {
-                let marker = Some(marker).filter(|marker| !marker.is_empty());
-                marker.and_then(|marker| split(value, marker))
-            });
-            let first = ends.iter().enumerate();
-            let first =
-                first.filter_map(|(kind, end)| end.map(|(given, after)| (given, after, kind)));
-            let first = first.min_by_key(|(given, after, _)| (given.len(), after.len()));
-            let Some((written, rest_of_it, kind)) = first else {
-                // A text is sent as it comes. What may be a marker, or the
-                // line end before one, is not text yet.
-                let schema = parameters(&self.tools, &name);
-                let schema = schema.and_then(|schema| schema.get("properties")?.get(key));
-                let kind = schema.and_then(|schema| schema.get("type"));
-                if kind.and_then(Json::as_str) == Some("string") {
-                    let markers = [between, again, close].into_iter();
-                    let clear = markers.map(|marker| clear_of(value, marker)).min();
-                    let clear = &value[..clear.unwrap_or(value.len())];
-                    let clear = clear.strip_suffix('\n').unwrap_or(clear);
-                    given.push_str(&unfinished(clear.strip_prefix('\n').unwrap_or(clear)));
-                }
-                return Found::Call(name, given, None);
-            };
-            let line = written.strip_prefix('\n').unwrap_or(written);
-            let line = line.strip_suffix('\n').unwrap_or(line);
-            given.push_str(&value_of(&self.tools, &name, key, line).to_text());
-            if kind == 0 {
-                after = rest_of_it;
+            if whole {
+                let value = value_of(&self.tools, &name, key, plain(value, tags));
+                given.push_str(&value.to_text());
                 continue;
             }
-            // The marker of another argument may still come of this.
-            if begins(&value[written.len()..], between) {
-                return Found::Call(name, given, None);
+            // A text is sent as it comes, but for the line end that may be one
+            // before a marker.
+            let schema = parameters(&self.tools, &name);
+            let schema = schema.and_then(|schema| schema.get("properties")?.get(key));
+            let kind = schema.and_then(|schema| schema.get("type"));
+            if kind.and_then(Json::as_str) == Some("string") {
+                given.push_str(&unfinished(so_far(value, tags)));
             }
-            given.push('}');
-            // The next call is looked for from the end of this one on.
-            return Found::Call(name, given, Some(place(&value[written.len()..])));
+        }
+        // Without a marker for the end of a call, another argument may come.
+        let more = |rest: &&str| tags.close.is_empty() && begins(rest, &tags.key);
+        match call.rest.filter(|rest| !more(rest)) {
+            Some(rest) => {
+                given.push('}');
+                Found::Call(name, given, Some(text.len() - rest.len()))
+            }
+            None => Found::Call(name, given, None),
         }
     }
 
     /// Python's `name(key=value)`, or Gemma's `call:name{key:value}`.
     fn literals(&self, text: &str) -> Found {
-        let (rest, style, [open, equals, close]) = match &self.syntax {
+        let (rest, style, open, equals, close) = match &self.syntax {
             Syntax::Python { open, .. } => {
-                let rest = match self.whole {
-                    0 => skip(text, open).and_then(|rest| rest.trim_start().strip_prefix('[')),
-                    _ => text.trim_start().strip_prefix(','),
-                };
-                (rest, Style::Python, ["(", "=", ")"])
+                let next = text.trim_start().strip_prefix(',');
+                let next = next.filter(|_| self.whole > 0);
+                let rest = next.or_else(|| skip_anywhere(text, &format!("{open}[")));
+                (rest, Style::Python, '(', '=', ")")
             }
-            _ => (skip_anywhere(text, "call:"), Style::Gemma, ["{", ":", "}"]),
+            _ => (skip_anywhere(text, "call:"), Style::Gemma, '{', ':', "}"),
         };
         let Some(rest) = rest else {
             return Found::Nothing;
         };
         let mut reader = Literals::new(rest, style);
-        let name = reader.word();
-        if !reader.take(open) {
-            return match reader.rest().is_empty() {
-                true => Found::Nothing,
-                false => Found::Strange,
-            };
-        }
+        let Some(name) = reader.name(open) else {
+            return Found::Nothing;
+        };
+        let name = name.to_string();
         let mut given = "{".to_string();
         loop {
             if reader.take(close) {
@@ -391,19 +352,13 @@ impl Live {
                 let end = text.len() - reader.rest().len();
                 return Found::Call(name, given, Some(end));
             }
-            let key = match reader.rest().trim_start().starts_with("<|\"|>") {
-                true => match reader.value(0) {
-                    Some(Json::String(key)) => key,
-                    _ => return Found::Call(name, given, None),
-                },
-                false => reader.word(),
+            let key = match equals {
+                ':' => reader.key(),
+                equals => reader.name(equals).map(str::to_string),
             };
-            if !reader.take(equals) {
-                return match reader.rest().is_empty() {
-                    true => Found::Call(name, given, None),
-                    false => Found::Strange,
-                };
-            }
+            let Some(key) = key else {
+                return Found::Call(name, given, None);
+            };
             if given.len() > 1 {
                 given.push(',');
             }
@@ -411,8 +366,9 @@ impl Live {
             reader.space();
             let written = reader.rest();
             let value = reader.value(0);
-            // Only what follows a word or number tells that it is whole.
-            let ends = written.starts_with(['"', '\'', '[', '{', '<']);
+            // Only what follows a word, a number or a quote tells that it is
+            // whole.
+            let ends = written.starts_with(['[', '{', '<']);
             match value.filter(|_| ends || !reader.rest().trim_start().is_empty()) {
                 Some(value) => given.push_str(&value.to_text()),
                 None => {
@@ -486,28 +442,22 @@ fn inner<'t>(text: &'t str, name: &str) -> Option<&'t str> {
     }
 }
 
-/// Whether `text` could still become `marker`, white space aside.
-fn begins(text: &str, marker: &str) -> bool {
-    let mut marker = marker.chars().filter(|c| !c.is_whitespace());
-    let mut text = text.chars().filter(|c| !c.is_whitespace());
-    loop {
-        match (text.next(), marker.next()) {
-            (None, Some(_)) => return true,
-            (Some(a), Some(b)) if a == b => {}
-            _ => return false,
-        }
+/// A value that may go on, without what stands around it or may be the
+/// beginning of that.
+fn so_far<'t>(value: &'t str, tags: &Tags) -> &'t str {
+    let start = value.trim_start();
+    if tags.cdata && begins(start, CDATA[0]) {
+        return "";
     }
-}
-
-/// How much of `text` is no beginning of `marker`.
-fn clear_of(text: &str, marker: &str) -> usize {
-    let Some(first) = marker.chars().find(|c| !c.is_whitespace()) else {
-        return text.len();
+    let Some(text) = start.strip_prefix(CDATA[0]).filter(|_| tags.cdata) else {
+        return plain(value, tags);
     };
-    let mut places = text.match_indices(first).map(|(at, _)| at);
-    places
-        .find(|&at| begins(&text[at..], marker))
-        .unwrap_or(text.len())
+    // Its end has no white space in it, unlike `a[b[i]] > 0`.
+    let end = CDATA[1];
+    let tail = (1..end.len()).rev();
+    let mut tail = tail.filter(|&length| text.ends_with(&end[..length]));
+    let clear = text.find(end);
+    &text[..clear.unwrap_or_else(|| text.len() - tail.next().unwrap_or(0))]
 }
 
 /// A JSON text without its end.
@@ -524,28 +474,14 @@ fn begun_text(written: &str, style: Style) -> String {
     if let Some(text) = written.strip_prefix(MARK).filter(|_| style == Style::Gemma) {
         return unfinished(&text[..clear_of(text, MARK)]);
     }
-    let mut chars = written.chars();
-    if !matches!(chars.next(), Some('"' | '\'')) {
-        return String::new();
+    match written.starts_with(['"', '\'']) {
+        true => unfinished(&quoted(written, style).0),
+        false => String::new(),
     }
-    let mut text = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('n') => text.push('\n'),
-                Some('t') => text.push('\t'),
-                Some('r') => text.push('\r'),
-                Some(other) => text.push(other),
-                None => break,
-            },
-            _ => text.push(c),
-        }
-    }
-    unfinished(&text)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn tools() -> Arc<Vec<Json>> {
@@ -564,7 +500,15 @@ mod tests {
     /// and in the end it is what reading the whole text gives. Returns each
     /// state there was of the last call's arguments.
     fn follow(syntax: &Syntax, text: &str) -> Vec<String> {
-        let mut live = Live::new(syntax.clone(), tools());
+        follow_with(syntax, text, &tools())
+    }
+
+    pub(in crate::chat::tools) fn follow_with(
+        syntax: &Syntax,
+        text: &str,
+        tools: &Arc<Vec<Json>>,
+    ) -> Vec<String> {
+        let mut live = Live::new(syntax.clone(), Arc::clone(tools));
         let mut before: Vec<ToolCall> = Vec::new();
         let mut states = Vec::new();
         let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
@@ -581,7 +525,7 @@ mod tests {
             before = calls.to_vec();
             states.extend(calls.last().map(|call| call.arguments.clone()));
         }
-        let read = syntax.read(text, &tools()).unwrap();
+        let read = syntax.read(text, tools).unwrap();
         let (settled, whole) = live.settle(read.clone());
         assert!(whole, "{text}");
         assert_eq!(settled.len(), read.len());
@@ -601,8 +545,44 @@ mod tests {
             name: "name".to_string(),
             arguments: arguments.to_string(),
             list,
-            exact: true,
+            more: false,
         }
+    }
+
+    #[test]
+    fn texts_in_cdata_sections_grow() {
+        let syntax = Syntax::Tagged {
+            open: "<function name=\"".to_string(),
+            named: "\">".to_string(),
+            tags: Tags {
+                key: "<param name=\"".to_string(),
+                keyed: ["\">".to_string(), "\">".to_string()],
+                value: "</param>".to_string(),
+                close: "</function>".to_string(),
+                python: true,
+                cdata: true,
+            },
+            again: "<function name=\"".to_string(),
+        };
+        let text = "a[b[i]] > 0 && c < 1\n";
+        let states = follow(
+            &syntax,
+            &format!(
+                "<function name=\"weather\"><param name=\"city\"><![CDATA[{text}]]></param>\
+                 <param name=\"list\">['a', \"b\"]</param></function>"
+            ),
+        );
+        // The marks around the text are never part of it.
+        assert!(states.iter().all(|state| !state.contains("CDATA")));
+        let city = Json::string(text).to_text();
+        assert_eq!(
+            *states.last().unwrap(),
+            format!("{{\"city\":{city},\"list\":[\"a\",\"b\"]}}")
+        );
+        assert!(
+            states.contains(&"{\"city\":\"a[b[i".to_string()),
+            "{states:?}"
+        );
     }
 
     #[test]
@@ -680,11 +660,16 @@ mod tests {
     fn calls_in_tags_grow() {
         let qwen = Syntax::Tagged {
             open: "<tool_call>\n<function=".to_string(),
-            after_name: ">\n<parameter=".to_string(),
-            after_key: [">\n".to_string(), ">\n".to_string()],
-            between: "\n</parameter>\n<parameter=".to_string(),
-            again: "\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=".to_string(),
-            close: "\n</parameter>\n</function>\n</tool_call>".to_string(),
+            named: ">".to_string(),
+            tags: Tags {
+                key: "<parameter=".to_string(),
+                keyed: [">".to_string(), ">".to_string()],
+                value: "</parameter>".to_string(),
+                close: "</function>\n</tool_call>".to_string(),
+                python: false,
+                cdata: false,
+            },
+            again: "<tool_call>\n<function=".to_string(),
         };
         let states = follow(
             &qwen,
@@ -705,16 +690,19 @@ mod tests {
             &qwen,
             "<tool_call>\n<function=now>\n</function>\n</tool_call>\n<tool_call>\n<function=weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>",
         );
+        // Without a marker of its own for the end of a call.
         let glm = Syntax::Tagged {
             open: "<tool_call>".to_string(),
-            after_name: "<arg_key>".to_string(),
-            after_key: [
-                "</arg_key><arg_value>".to_string(),
-                "</arg_key><arg_value>".to_string(),
-            ],
-            between: "</arg_value><arg_key>".to_string(),
-            again: "</arg_value></tool_call><tool_call>".to_string(),
-            close: "</arg_value>".to_string(),
+            named: String::new(),
+            tags: Tags {
+                key: "<arg_key>".to_string(),
+                keyed: ["</arg_key><arg_value>", "</arg_key><arg_value>"].map(str::to_string),
+                value: "</arg_value>".to_string(),
+                close: String::new(),
+                python: false,
+                cdata: false,
+            },
+            again: "</tool_call><tool_call>".to_string(),
         };
         follow(
             &glm,
@@ -750,7 +738,7 @@ mod tests {
     /// Calls in the headers of messages, and what Inkling writes in them.
     #[test]
     fn announced_calls_grow() {
-        let mut live = Live::new(Syntax::Header, tools());
+        let mut live = Live::new(Syntax::Harmony, tools());
         for (number, name, text, wanted) in [
             (
                 1,

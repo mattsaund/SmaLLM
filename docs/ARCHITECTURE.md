@@ -651,6 +651,12 @@ grammar with the tokens around the reasoning holds the reasoning as well, and
 any other the answer alone. One may also wait for a trigger: the answer is free
 until that is written, and then the grammar follows what was written since.
 
+The members of a JSON document come in the order of its schema. The arguments of
+a tool call may come in any order, each at most once, and none that is required
+may be missing at the end. Rules for every order would be too many, so there is a
+step of its own for that. While it is on a stack, the entries under it say which
+members came.
+
 The sampler picks a token freely first, and the grammar checks it, which
 takes about a microsecond. Only if it does not fit is the whole vocabulary
 masked and a second token picked. Drawing by probability, the two steps
@@ -764,11 +770,17 @@ Writing two calls shows what comes between them. gpt-oss, Inkling and Gemma 4
 have notations of their own.
 
 While an answer is written, `generate/calls.rs` holds back text that could be
-the beginning of a call. From a call on, nothing is answer any more. A call,
-or its arguments where the name is outside of the JSON, is held to a grammar
-made of the tools' schemas, so it always names a tool there is, with
-arguments that tool takes. A model that has to call a tool finds its call
-begun at the end of the prompt.
+the beginning of a call. From a call on, nothing is answer any more. The call is
+held to a grammar, which `chat/tools/held.rs` makes of the tools and the notation,
+so it always names a tool there is, with arguments that tool takes. gpt-oss and
+Inkling name the tool in the header of a message, and are held from there on. A
+model that has to call a tool finds its call begun at the end of the prompt.
+
+`grammar/schema.rs` writes the values of a schema in each notation: JSON,
+Python's literals, Gemma 4's, and values between markers. A text between markers
+stands as it is, so it may have the marker of its own end in it. It ends where
+another argument or the end of the call follows that marker (`until.rs`). What a
+tool's schema says that cannot be followed is left open, and the rest of it holds.
 
 A stream sends calls while they are written, which `chat/tools/live.rs` reads
 from the text so far. It turns every notation into JSON arguments that only

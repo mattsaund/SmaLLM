@@ -127,16 +127,17 @@ impl Server {
                     ("content".to_string(), Json::string(text)),
                 ];
                 message.extend(thoughts);
+                // One that the answer broke off in cannot be said as an object.
+                let calls = calls.iter().filter_map(|call| {
+                    let function = Json::object([
+                        ("name", Json::string(&call.name)),
+                        ("arguments", Json::parse(&call.arguments).ok()?),
+                    ]);
+                    Some(Json::object([("function", function)]))
+                });
+                let calls: Vec<Json> = calls.collect();
                 if !calls.is_empty() {
-                    let calls = calls.iter().map(|call| {
-                        let arguments = Json::parse(&call.arguments);
-                        let function = Json::object([
-                            ("name", Json::string(&call.name)),
-                            ("arguments", arguments.unwrap_or(Json::Object(Vec::new()))),
-                        ]);
-                        Json::object([("function", function)])
-                    });
-                    message.push(("tool_calls".to_string(), Json::Array(calls.collect())));
+                    message.push(("tool_calls".to_string(), Json::Array(calls)));
                 }
                 members.push(("message".to_string(), Json::Object(message)));
             }

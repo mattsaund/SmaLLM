@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::*;
 
 /// Whether `grammar` matches all of `text`.
-fn matches(grammar: &Grammar, text: &str) -> bool {
+pub(crate) fn matches(grammar: &Grammar, text: &str) -> bool {
     let mut state = grammar.start();
     for byte in text.bytes() {
         state = grammar.advance(&state, byte);
@@ -98,6 +98,219 @@ fn rests<'t>(node: &Node, rules: &Rules, text: &'t str, depth: usize) -> Vec<&'t
                 }
             }
             all
+        }
+        Node::Members(members) => {
+            let mut all = Vec::new();
+            if !members.named.iter().any(|member| member.required) {
+                all.push(text);
+            }
+            chosen(members, rules, text, &mut Vec::new(), depth, &mut all);
+            all
+        }
+    }
+}
+
+/// The part of `rests` for a member that has to come, after those in `came`.
+fn chosen<'t>(
+    members: &Members,
+    rules: &Rules,
+    text: &'t str,
+    came: &mut Vec<usize>,
+    depth: usize,
+    all: &mut Vec<&'t str>,
+) {
+    let count = members.named.len();
+    for (index, member) in members.named.iter().chain(&members.others).enumerate() {
+        let missing = |came: &[usize], before: usize| {
+            let named = members.named.iter().take(before).enumerate();
+            named
+                .filter(|(_, member)| member.required)
+                .any(|(index, _)| !came.contains(&index))
+        };
+        if came.contains(&index) && index != count {
+            continue;
+        }
+        if members.ordered && (came.iter().any(|&other| other > index) || missing(came, index)) {
+            continue;
+        }
+        came.push(index);
+        let whole = !missing(came, count);
+        let node = match &member.early {
+            Some(early) if !whole => early,
+            _ => &member.node,
+        };
+        for rest in rests(node, rules, text, depth + 1) {
+            if whole {
+                all.extend(rests(&members.after, rules, rest, depth + 1));
+            }
+            for rest in rests(&members.between, rules, rest, depth + 1) {
+                chosen(members, rules, rest, came, depth, all);
+            }
+        }
+        came.pop();
+    }
+}
+
+#[test]
+fn members_come_once_and_in_any_order() {
+    let candidates = texts("abB,.x", 6);
+    // Which have to come, whether others may, and whether they have an order.
+    for choice in 0..16 {
+        let bit = |at: usize| choice >> at & 1 == 1;
+        let literal = |text: &str| Node::Literal(text.to_string());
+        let rules = || -> Rules {
+            let member = |text: &str, required: bool| Member {
+                node: literal(text),
+                // One is spelled in another way while something is missing.
+                early: (text == "b").then(|| literal("B")),
+                required,
+            };
+            let members = Members {
+                named: vec![member("a", bit(0)), member("b", bit(1))],
+                others: bit(2).then(|| member("x", false)),
+                ordered: bit(3),
+                between: literal(","),
+                after: literal("."),
+            };
+            vec![("root".to_string(), Node::Members(Box::new(members)))]
+        };
+        let grammar = compile(rules()).unwrap();
+        let mut taken = 0;
+        for candidate in &candidates {
+            let slow = rests(&rules()[0].1, &rules(), candidate, 0);
+            let slow = slow.iter().any(|rest| rest.is_empty());
+            assert_eq!(matches(&grammar, candidate), slow, "{choice}: {candidate}");
+            taken += usize::from(slow);
+        }
+        assert!(taken > 0, "{choice}");
+    }
+    // More of them than a word of the stack has bits.
+    let member = |index: usize| Member {
+        node: Node::Literal(format!("<{index}>")),
+        early: None,
+        required: index % 2 == 0,
+    };
+    let members = Members {
+        named: (0..70).map(member).collect(),
+        others: None,
+        ordered: false,
+        between: Node::Sequence(Vec::new()),
+        after: Node::Sequence(Vec::new()),
+    };
+    let root = Node::Members(Box::new(members));
+    let grammar = compile(vec![("root".to_string(), root)]).unwrap();
+    let text = |indices: &mut dyn Iterator<Item = usize>| -> String {
+        indices.map(|index| format!("<{index}>")).collect()
+    };
+    let even = || (0..70).rev().filter(|index| index % 2 == 0);
+    assert!(matches(&grammar, &text(&mut even())));
+    assert!(matches(&grammar, &text(&mut (0..70))));
+    assert!(matches(&grammar, &text(&mut even().chain([69, 1, 33]))));
+    assert!(!matches(&grammar, &text(&mut even().skip(1))));
+    assert!(!matches(&grammar, &text(&mut even().chain([64]))));
+    assert!(!matches(&grammar, &text(&mut even().chain([33, 33]))));
+}
+
+#[test]
+fn ways_that_lead_nowhere_are_left_out() {
+    let literal = |text: &str| Node::Literal(text.to_string());
+    let rule = |name: &str| Node::Rule(name.to_string());
+    let stuck = |text: &str| Node::Sequence(vec![literal(text), rule("deep")]);
+    let member = |text: &str, node: Node| Member {
+        node: Node::Sequence(vec![literal(text), node]),
+        early: None,
+        required: false,
+    };
+    let members = Members {
+        named: vec![member("x", rule("deep")), member("y", literal("!"))],
+        others: Some(member("z", rule("never"))),
+        ordered: false,
+        between: literal(","),
+        after: literal("."),
+    };
+    let mut rules = vec![
+        ("never".to_string(), Node::Choice(Vec::new())),
+        ("deep".to_string(), stuck("a")),
+        (
+            "root".to_string(),
+            Node::Sequence(vec![
+                Node::Choice(vec![stuck("a"), literal("ab"), literal("c")]),
+                Node::Repeat(Box::new(stuck("d")), 0, None),
+                Node::Members(Box::new(members)),
+            ]),
+        ),
+    ];
+    rules[1].1 = Node::Sequence(vec![literal("e"), rule("never")]);
+    prune::prune(&mut rules);
+    let grammar = compile(rules).unwrap();
+    for text in texts("abcdexyz!.,", 4) {
+        // Every beginning that is let through can be made whole.
+        let mut state = grammar.start();
+        for byte in text.bytes() {
+            state = grammar.advance(&state, byte);
+        }
+        let whole = ["ab", "c", "aby!.", "cy!."];
+        let begins = whole.iter().any(|whole| whole.starts_with(&text));
+        assert_eq!(!state.dead(), begins, "{text}");
+        assert_eq!(matches(&grammar, &text), whole.contains(&text.as_str()));
+    }
+}
+
+/// Whether the rule of a text up to `end` should take `text`, read directly:
+/// it ends with the marker, and never holds one that says what follows.
+fn ends_there(text: &str, end: &str, follows: &[(&str, bool)], spaced: bool) -> bool {
+    let squeezed: String = match spaced {
+        true => text.chars().filter(|c| *c != ' ').collect(),
+        false => text.to_string(),
+    };
+    if !squeezed.ends_with(end) || (spaced && text.ends_with(' ')) {
+        return false;
+    }
+    if follows.is_empty() || follows.iter().any(|&(text, _)| text == end) {
+        return squeezed.find(end) == Some(squeezed.len() - end.len());
+    }
+    let allowed = |start: &str| {
+        follows
+            .iter()
+            .any(|(text, may)| *may && text.starts_with(start))
+    };
+    follows.iter().all(|&(marker, may)| {
+        // One that may not come may not even begin.
+        let shortest = (end.len() + 1..=marker.len())
+            .find(|&length| !may && !allowed(&marker[..length]))
+            .unwrap_or(marker.len());
+        !squeezed.contains(&marker[..shortest])
+    })
+}
+
+#[test]
+fn texts_end_where_something_follows_their_marker() {
+    let candidates = texts("abc ", 7);
+    for (end, follows) in [
+        ("ab", &[][..]),
+        ("aa", &[]),
+        ("ab", &[("ab", true), ("aba", true)]),
+        ("ab", &[("abc", true), ("abba", true)]),
+        ("ab", &[("abc", true), ("abba", false)]),
+        ("ab", &[("abca", true), ("abcb", false)]),
+        ("aba", &[("abac", true), ("ababb", false)]),
+        ("a", &[("aaa", true), ("ab", true)]),
+        ("a", &[("aba", true), ("acab", false)]),
+    ] {
+        for spaced in [false, true] {
+            let follows_of = |&(text, allowed)| until::Follows { text, allowed };
+            let given: Vec<until::Follows<'_>> = follows.iter().map(follows_of).collect();
+            let mut rules = Vec::new();
+            until::add(&mut rules, "root", end, &given, spaced);
+            let grammar = compile(rules).unwrap();
+            for text in &candidates {
+                let wanted = ends_there(text, end, follows, spaced);
+                assert_eq!(
+                    matches(&grammar, text),
+                    wanted,
+                    "{end} {follows:?} {spaced}: {text:?}"
+                );
+            }
         }
     }
 }
@@ -909,14 +1122,46 @@ fn schemas_with_references() {
     assert!(error("{\"enum\":[]}").contains("no values"));
 }
 
-/// A text of `grammar`, taken at random, or nothing if it got too long.
-fn random_text(grammar: &Grammar, next: &mut impl FnMut() -> u64) -> Option<Vec<u8>> {
+/// Numbers that look random, the same each time.
+pub(crate) fn numbers(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    }
+}
+
+/// What follows `begun` in a text of `grammar`, taken at random, or nothing if
+/// it got too long.
+pub(crate) fn random_text(
+    grammar: &Grammar,
+    begun: &str,
+    next: &mut impl FnMut() -> u64,
+) -> Option<Vec<u8>> {
     let mut state = grammar.start();
+    for byte in begun.bytes() {
+        state = grammar.advance(&state, byte);
+        assert!(!state.dead(), "{begun:?} does not fit");
+    }
     let mut text = Vec::new();
     loop {
-        // Ending is one of the choices where it is possible.
-        let pick = next() as usize % state.stacks.len();
-        let Some(&top) = state.stacks[pick].last() else {
+        // Ending is one of the choices where it is possible. Characters that
+        // are the only one of their kind are preferred, since markers are made
+        // of them, and texts would hardly ever end without.
+        let exact = |stack: &&Vec<u32>| match stack.last() {
+            Some(&top) => {
+                let element = grammar.elements[top as usize];
+                matches!(element, Element::Byte(low, high) if low == high && low < 0x80)
+            }
+            None => true,
+        };
+        let few: Vec<&Vec<u32>> = state.stacks.iter().filter(exact).collect();
+        let some = match next() % 4 != 0 && !few.is_empty() {
+            true => few,
+            false => state.stacks.iter().collect(),
+        };
+        let Some(&top) = some[next() as usize % some.len()].last() else {
             return Some(text);
         };
         let Element::Byte(low, high) = grammar.elements[top as usize] else {
@@ -933,8 +1178,8 @@ fn random_text(grammar: &Grammar, next: &mut impl FnMut() -> u64) -> Option<Vec<
 }
 
 /// Whether `value` is what `schema` describes, read directly from the
-/// schema. Only what the test below uses.
-fn describes(schema: &Json, value: &Json) -> bool {
+/// schema. Only what the tests use.
+pub(crate) fn describes(schema: &Json, value: &Json) -> bool {
     if schema.get("nullable").is_some() && *value == Json::Null {
         return true;
     }
@@ -1009,13 +1254,7 @@ fn describes(schema: &Json, value: &Json) -> bool {
 
 #[test]
 fn what_a_schemas_grammar_writes_is_what_the_schema_describes() {
-    let mut seed = 99u64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut next = numbers(99);
     let mut written = 0;
     for text in [
         "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":5},\"age\":{\"type\":\"integer\",\"minimum\":-40,\"maximum\":130},\"ok\":{\"type\":\"boolean\"}},\"required\":[\"age\"]}",
@@ -1028,7 +1267,7 @@ fn what_a_schemas_grammar_writes_is_what_the_schema_describes() {
         let json = Json::parse(text).unwrap();
         let grammar = Grammar::from_schema(&json).unwrap();
         for _ in 0..300 {
-            let Some(bytes) = random_text(&grammar, &mut next) else {
+            let Some(bytes) = random_text(&grammar, "", &mut next) else {
                 continue;
             };
             let document = String::from_utf8(bytes).unwrap();

@@ -96,18 +96,12 @@ impl Channels {
             }
             _ => None,
         };
-        // A prompt that ends inside a header leaves the model to finish it.
-        let in_header = |start: u32, end: u32| {
-            let last = |id: u32| prompt.iter().rposition(|&token| token == id);
-            last(start).is_some_and(|start| last(end).is_none_or(|end| end < start))
-        };
-        let in_header = harmony.is_some_and(|[start, _, message, _]| in_header(start, message));
         let opened = opens_thought(&think, prompt);
         let to = match opened {
             Some(_) => To::Reasoning,
             None => To::Answer,
         };
-        Channels {
+        let mut channels = Channels {
             think,
             pair: opened.unwrap_or(0),
             cut: find("<ifm|tool_calls>"),
@@ -118,11 +112,23 @@ impl Channels {
             invoke: find("<|content_invoke_tool_json|>"),
             constrain: find("<|constrain|>"),
             to,
-            header: in_header.then(Vec::new),
+            header: None,
             calls: 0,
             called: String::new(),
             fresh: false,
+        };
+        // A prompt may end inside a message, or in the header of one.
+        let framed = harmony.or(inkling).map(|[start, .., end]| (start, end));
+        let begun = framed.and_then(|(start, end)| {
+            let at = prompt.iter().rposition(|&token| token == start)?;
+            Some(&prompt[at..]).filter(|message| !message.contains(&end))
+        });
+        for &token in begun.unwrap_or_default() {
+            let mut piece = Vec::new();
+            tokenizer.append_piece(token, false, &mut piece);
+            channels.route(token, &piece);
         }
+        channels
     }
 
     /// Whether the next token is part of the answer, rather than reasoning
@@ -134,6 +140,18 @@ impl Channels {
     /// Whether the next token is part of the reasoning itself.
     pub fn reasoning(&self) -> bool {
         self.to == To::Reasoning && self.header.is_none() && !self.naming
+    }
+
+    /// What there is of a tool's name in the header being read, once that is
+    /// the header of a call. In Harmony with the dot before it. `must` says
+    /// that it can be no other header.
+    pub fn calling(&self, must: bool) -> Option<&str> {
+        let header = std::str::from_utf8(self.header.as_ref()?).ok()?;
+        match self.harmony {
+            Some(_) => header.split_once("to=functions").map(|(_, name)| name),
+            // Nothing else stands in Inkling's as text.
+            None => Some(header).filter(|name| must || !name.trim().is_empty()),
+        }
     }
 
     /// The tokens that end the reasoning and begin the answer.
@@ -310,7 +328,7 @@ fn opens_thought(think: &[(u32, u32)], prompt: &[u32]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Routes `(token, text)` pairs and joins what comes out, as
@@ -330,7 +348,10 @@ mod tests {
         (answer, reasoning)
     }
 
-    fn channels(think: Option<(u32, u32)>, harmony: Option<[u32; 4]>) -> Channels {
+    pub(in crate::generate) fn channels(
+        think: Option<(u32, u32)>,
+        harmony: Option<[u32; 4]>,
+    ) -> Channels {
         Channels {
             think: think.into_iter().collect(),
             pair: 0,
@@ -534,6 +555,16 @@ mod tests {
             .strings("tokenizer.ggml.merges", &[])
             .i32s("tokenizer.ggml.token_type", &[1, 3, 3, 3, 3]);
         let tokenizer = Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap();
+        // The parts of a message that a prompt ends in count as well.
+        let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, true);
+        assert!(after(&[1, 2, 0]).reasoning() && after(&[1, 3, 0]).answering());
+        assert!(after(&[1, 2, 0, 4]).answering() && !after(&[1, 2, 0, 4, 1]).answering());
+        assert_eq!(after(&[1, 3, 4, 1, 0]).calling(false), Some("a"));
+        // An empty header may become any, but for a model that has to call.
+        assert_eq!(after(&[1]).calling(false), None);
+        assert_eq!(after(&[1]).calling(true), Some(""));
+        assert_eq!(after(&[1, 3, 0]).calling(true), None);
+
         let router = Channels::new(&tokenizer, &[], true);
         assert_eq!(router.inkling, Some([1, 2, 3, 4]));
         assert!(router.think.is_empty() && router.gemma.is_none() && router.harmony.is_none());

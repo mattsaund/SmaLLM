@@ -168,7 +168,9 @@ pub struct Piece<'a> {
     /// characters are whole and it is clear of a stop string, so they may
     /// end a little behind or ahead of the text. Reasoning has none.
     pub tokens: &'a [Choice],
-    /// The tools the model calls, in the last piece of an answer that does.
+    /// The tools the model calls, in the last piece of an answer that does. If
+    /// the answer broke off in one, its arguments do so too, and the end is not
+    /// [`Finish::Calls`].
     pub calls: &'a [ToolCall],
     /// Where [`ToolUse::live`] asks for it, the calls so far each time there is
     /// more of them. The arguments of the last are the beginning of a JSON
@@ -548,6 +550,24 @@ pub fn opening_places(
     }
 }
 
+/// Holds a call to its grammar, if the model has begun one. `rail` is what
+/// holds the output now. A grammar of the answer waits in `answers`.
+fn hold(
+    watcher: &mut Watcher,
+    channels: &Channels,
+    model: &crate::Model,
+    rail: &mut Option<Rail>,
+    answers: &mut Option<Rail>,
+) {
+    let Some((grammar, begun)) = watcher.guide(channels) else {
+        return;
+    };
+    match Rail::within(grammar, model.token_bytes(), &begun) {
+        Some(part) => *answers = rail.replace(part),
+        None => watcher.release(channels, false),
+    }
+}
+
 /// Delivers the text that streams still hold, each with whether it is
 /// reasoning, and with it the tokens and ids that wait for a piece.
 fn deliver_held(
@@ -790,9 +810,11 @@ fn run_loop(
         .tools
         .as_ref()
         .map(|tools| Watcher::new(Arc::clone(tools)));
-    // A call the prompt began is held to its grammar from the start.
-    if let Some((grammar, begun)) = watcher.as_mut().and_then(Watcher::guide) {
-        rail = Rail::within(grammar, model.token_bytes(), &begun).or(rail);
+    // The grammar of the answer, while a call is held to its own.
+    let mut answers = None;
+    // A call that the prompt began is held from the start.
+    if let Some(watcher) = &mut watcher {
+        hold(watcher, &channels, &model, &mut rail, &mut answers);
     }
     let mut generated = 0;
     // Tokens of reasoning, and what is still to be written to end it.
@@ -866,7 +888,10 @@ fn run_loop(
                 // Guesses that would crowd out other sessions cost more than
                 // they bring.
                 let room = guesser.room(room.min(left)).min(session.free_rows() - 1);
-                if let (Some(rail), true) = (&mut rail, room > 0 && channels.answering()) {
+                let certain = rail
+                    .as_mut()
+                    .filter(|rail| rail.is_part() || channels.answering());
+                if let Some(rail) = certain.filter(|_| room > 0) {
                     rail.forced(room, &mut guesses);
                     source = Source::Forced;
                 }
@@ -916,16 +941,22 @@ fn run_loop(
                 _ => session.row_logits(right),
             };
             let history = &session.tokens()[..base + right];
-            let held = match &mut rail {
-                Some(rail) if closing.is_empty() && rail.holds(&channels) => {
-                    let around = (&channels, tokenizer);
-                    match rail.sample(&mut sampler, logits, history, around)? {
-                        None if !rail.is_part() => break Some(Finish::End),
-                        picked => picked,
-                    }
+            let mut held = None;
+            let holding = rail.as_mut().filter(|rail| rail.holds(&channels));
+            if let Some(holding) = holding.filter(|_| closing.is_empty()) {
+                let around = (&channels, tokenizer);
+                held = holding.sample(&mut sampler, logits, history, around)?;
+                if held.is_none() && !holding.is_part() {
+                    break Some(Finish::End);
                 }
-                _ => None,
-            };
+            }
+            if let (None, Some(watcher), true) =
+                (held, &mut watcher, rail.as_ref().is_some_and(Rail::is_part))
+            {
+                // No token fits this call, which goes on freely.
+                watcher.release(&channels, false);
+                rail = answers.take();
+            }
             let token = match closing.pop_front() {
                 Some(token) => {
                     if let Some(rail) = &mut rail {
@@ -981,9 +1012,6 @@ fn run_loop(
             let routed = match (routed, &mut watcher) {
                 (Some((text, To::Answer)), Some(watcher)) => {
                     cleared = watcher.push(text);
-                    if let Some((grammar, begun)) = watcher.guide() {
-                        rail = Rail::within(grammar, model.token_bytes(), &begun).or(rail);
-                    }
                     Some((&cleared[..], To::Answer))
                 }
                 (Some((text, To::Call)), Some(watcher)) => {
@@ -1059,15 +1087,25 @@ fn run_loop(
             {
                 break Some(Finish::Length);
             }
-            // An answer nothing can follow ends. The arguments of a call do
-            // not end the answer.
-            match &rail {
-                Some(done) if done.finished() && done.is_part() => rail = None,
-                Some(done) if done.finished() => break Some(Finish::End),
-                _ => {}
+            // An answer nothing can follow ends. A call does not end it, unless
+            // there may be one alone.
+            let done = rail.as_ref().filter(|rail| rail.finished());
+            match (done.map(Rail::is_part), &mut watcher) {
+                (Some(true), Some(watcher)) => {
+                    watcher.release(&channels, true);
+                    rail = answers.take();
+                    if watcher.wants_one() {
+                        break Some(Finish::End);
+                    }
+                }
+                (Some(_), _) => break Some(Finish::End),
+                (None, _) => {}
             }
             if watcher.as_ref().is_some_and(Watcher::complete) {
                 break Some(Finish::End);
+            }
+            if let Some(watcher) = &mut watcher {
+                hold(watcher, &channels, &model, &mut rail, &mut answers);
             }
             // A right guess has its logits already.
             if guesses.get(right) != Some(&token) {
@@ -1094,7 +1132,9 @@ fn run_loop(
         }
     }
     // What was held back for a call is answer, if it turned out to be none.
-    let (rest, calls, whole) = watcher.map(Watcher::finish).unwrap_or_default();
+    let cut = matches!(finish, Finish::Length | Finish::Context);
+    let watched = watcher.map(|watcher| watcher.finish(cut));
+    let (rest, calls, whole) = watched.unwrap_or_default();
     let mut finish = finish;
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
         answer.push(&rest, &mut |text: &str| on_piece(Piece::text(text, false)));

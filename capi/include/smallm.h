@@ -131,7 +131,9 @@ typedef bool (*smallm_text_callback)(const char *text, size_t len, void *user);
 typedef enum smallm_piece {
     SMALLM_PIECE_TEXT = 0,
     SMALLM_PIECE_REASONING = 1, /* What the model thinks before it answers. */
-    SMALLM_PIECE_TOOL_CALLS = 2 /* Calls, as OpenAI's tool_calls in JSON. */
+    /* Calls, as OpenAI's tool_calls in JSON. Where the token limit ended the
+       answer in one, its arguments end there too. */
+    SMALLM_PIECE_TOOL_CALLS = 2
 } smallm_piece;
 
 /*
