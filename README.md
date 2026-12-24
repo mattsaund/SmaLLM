@@ -111,16 +111,16 @@ grammars, LoRA adapters, the context window, and the full list of models.
 
 ## What it runs
 
-- **Models:** 182 of the 183 architectures that llama.cpp b12870 names, GPT-J
+- **Models:** 188 of the 191 architectures that llama.cpp b13642 names, GPT-J
   among them. Transformers, mixtures of experts, hybrids, Mamba, RWKV,
   diffusion, draft, embedding and reranking models.
-- **Images and sounds:** 78 kinds of encoders, all that llama.cpp's `mmproj`
-  files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
+- **Images and sounds:** 79 of the 81 kinds of encoders that llama.cpp's
+  `mmproj` files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
   are read without a library.
 - **Speech:** Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3,
   Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano and OuteTTS. YuE2
   and MiniMax Music 3 sing, and Hibiki says in English what it hears in French.
-- **Weights:** 29 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
+- **Weights:** 31 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
   read in place from the mapped file.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
@@ -191,7 +191,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.8.3. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.4. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

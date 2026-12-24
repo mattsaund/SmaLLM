@@ -5,7 +5,7 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.8.3 (2026-12-22), against llama.cpp b12870 and Ollama
+State as of SmaLLM 0.8.4 (2026-12-23), against llama.cpp b12870 and Ollama
 0.40.18. The tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
 machine, but for the rows of files that were not kept (Llama 3.2 1B in the
 low-bit formats, and LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's
@@ -34,7 +34,7 @@ llama.cpp with `OMP_WAIT_POLICY=active`, `OMP_PROC_BIND=true` and
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.55 times as fast on average, 1.53 times tuned | SmaLLM is 1.60 times as fast |
 | Generation speed | Ahead of llama.cpp on 28, of llama.cpp tuned on 21, of Ollama on 21 and level on 1 | SmaLLM is 1.18 times as fast on average, 1.04 times tuned | SmaLLM is 1.05 times as fast |
 | Four clients at once, Llama 3.2 1B | 174 tokens per second together | 169, 169 tuned | 155 |
-| Reading a photo or a sound, 16 encoders | [Ahead on all 16](BENCHMARKS.md#speed) (after 0.8.3) | SmaLLM is 1.46 times as fast on average | Not measured |
+| Reading a photo or a sound, 16 encoders | [Ahead on all 16](BENCHMARKS.md#speed) (0.8.4) | SmaLLM is 1.46 times as fast on average | Not measured |
 
 Tokens per second, the fastest in bold:
 

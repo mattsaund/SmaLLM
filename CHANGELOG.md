@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## Unreleased
+## 0.8.4 - 2026-12-23
 
 - **Files made with the newest llama.cpp load.** Since December 15, 2026, its
   programs write four dimensions for every tensor, with ones at the end. SmaLLM

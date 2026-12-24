@@ -296,7 +296,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
 - [x] FreeBSD, OpenBSD, NetBSD, DragonFly BSD, illumos, Solaris and Haiku: `install.sh` installs it there, and CI runs
       the tests in virtual machines
-- [x] Tagged releases, the latest 0.8.3
+- [x] Tagged releases, the latest 0.8.4
 
 ## Fixes from board testing
 

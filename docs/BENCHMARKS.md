@@ -70,7 +70,7 @@ is heard):
 | Fish S2 Pro (Q3_K_M) | **5.03** | 5.45 |
 | YuE2 3B (Q8_0), a song without a score | **6.8** | 8.9 |
 
-SmaLLM after 0.8.3 and llama.cpp b12870, on the 8 performance cores of the
+SmaLLM 0.8.4 and llama.cpp b12870, on the 8 performance cores of the
 i7-14700K, a sentence of four to six seconds, without the time to load, the
 best of three or four runs, the engines taking turns. tiny-voca said 76
 seconds, since a sentence takes it 0.03, and YuE2 sang ten.
@@ -96,7 +96,7 @@ Images and sounds, in milliseconds until the encoder has read one:
 | dots.ocr (Q8_0) | photo | **4,349** | 5,864 |
 | MiniCPM-V 4 (F16) | photo | **5,651** | 6,158 |
 
-SmaLLM after 0.8.3 and llama.cpp b12870, on the same 8 cores, with a photo of
+SmaLLM 0.8.4 and llama.cpp b12870, on the same 8 cores, with a photo of
 640 by 488 pixels or 11 seconds of speech, the best of four runs, the engines
 taking turns. llama.cpp rounds what an encoder's 8-bit weights meet to 8 bits,
 and SmaLLM keeps it in floats ([why](ARCHITECTURE.md#seeing)).

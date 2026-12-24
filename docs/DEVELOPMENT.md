@@ -43,7 +43,7 @@ board:
 - `--cache-type q8` and `q4` at contexts of several thousand tokens. At 1,500
   `q8` costs nothing on the A733. `cargo test --release --lib cached_rows_speed
   -- --ignored --nocapture` times what each type takes to be written and read.
-- Long prompts, whose tokens go through the cache together since 0.8.3
+- Long prompts, whose tokens go through the cache together since 0.8.4
   (`src/model/forward/attend.rs`). `cargo test --release --lib attention_speed --
   --ignored --nocapture` times that against one token at a time. The desktop
   gains 1.5 to 2.5 times. 8 or more tokens take the new way on every processor,
