@@ -704,6 +704,19 @@ impl KvCache {
         cache.with_windows(vec![0; shapes.len()])
     }
 
+    /// Gives every layer memory of its own, as [`new`](Self::new) does, in a
+    /// cache [for one batch](Self::for_one_batch) that holds nothing yet: what
+    /// it holds then stays for the batches after.
+    pub fn stay(&mut self) {
+        assert_eq!(self.len, 0, "layers that share memory hold nothing to keep");
+        let mut first = 0;
+        for layer in &mut self.layers {
+            layer.first = first;
+            first += layer.n_heads;
+        }
+        self.heads = (0..first).map(|_| HeadCache::default()).collect();
+    }
+
     /// Limits how far back each layer's attention reaches: `windows[i]`
     /// positions, the current one included, or all of them when zero. The
     /// keys and values a layer with a window no longer needs can then be

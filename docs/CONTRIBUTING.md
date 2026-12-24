@@ -305,7 +305,8 @@ SmaLLM/
 │   │       │                and its encoder of voices
 │   │       ├── moshi.rs     Moshi's ear, Mimi's codes of what it hears, and its voice, the
 │   │       │                depformer that speaks
-│   │       ├── oobleck.rs   latents to a wave in pieces: the decoder of YuE2 and MiniMax Music 3
+│   │       ├── oobleck.rs   latents to a wave in pieces: the decoder of YuE2, MiniMax Music 3
+│   │       │                and Reverb
 │   │       ├── yue2.rs      YuE2: from noise to latents, with a transformer that reads the
 │   │       │                language model's cache
 │   │       ├── music3.rs    MiniMax Music 3: the codes of a frame, and its flow of windows
@@ -316,6 +317,8 @@ SmaLLM/
 │   │       ├── ecapa.rs     Qwen3-TTS's encoder of speakers, an ECAPA-TDNN
 │   │       ├── fish.rs      Fish Audio S2 Pro: its fast AR and the Fish DAC
 │   │       ├── drama3.rs    Fish Audio Drama 3: its codebook tower, which runs on every row
+│   │       ├── reverb.rs    Reverb's rows and scores of codes, its voices, and its codec
+│   │       ├── higgs.rs     its encoder of sound to codes, Higgs Audio's, to clone a voice with
 │   │       ├── zonos3.rs    ZONOS3's heads of codes, its voices, and its codec
 │   │       ├── zac.rs       ZONOS3's codec decoder: codes to spectra, a piece at a time
 │   │       ├── zacwave.rs   ZONOS3's two spectra to one wave at 44.1 kHz
@@ -387,6 +390,8 @@ SmaLLM/
 │   │   ├── turns.rs         the parts that Fish Audio's models say a text in, by its speakers
 │   │   ├── fish.rs          Fish S2 Pro's loop: semantic codes, and the fast AR's frames
 │   │   ├── drama3.rs        Drama 3's: main codes, and the codebook tower's frames
+│   │   ├── reverb.rs        Reverb's: the codes of a whole text, decided in passes over all of it
+│   │   ├── reverbtext.rs    its texts: their marks, how long they last, where a long one is cut
 │   │   ├── yue2.rs          YuE2's: a score, the codes of a song, and its sound in one go
 │   │   ├── music3.rs        MiniMax Music 3's: a song's frames, and its sound window by window
 │   │   ├── chatterbox.rs    Chatterbox Turbo's loop: a voice's rows, the text, speech tokens

@@ -5,6 +5,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Reverb speaks** German, English, Spanish, French, Italian, Polish and
+  Portuguese, in 16 voices of its file or in that of a recording:
+  `smallm speak Reverb-TTS "Hello there." --voice me.wav --voice-text "What I say
+  in the recording."` It decides the sound of a whole text in ten passes, and
+  `--steps` sets how many. On four efficiency cores of an i7-14700K 4.5 seconds
+  of speech take 3.8, and 9.7 in llama.cpp. The last two passes pay more attention
+  to the voice, as in Reverb's own code, which llama.cpp leaves out. So all 104
+  kinds of llama.cpp's `mmproj` files run.
 - **Cohere Transcribe 2 writes down what it hears** in 14 languages:
   `smallm run cohere-transcribe-2.0-nano --audio talk.wav`. Its decoder attends to
   the sound instead of reading it in its prompt. A long sound is cut where it is
@@ -40,6 +48,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   for Pixtral's encoder, and for LFM3's the filter that the file names and D1's
   limit on the pixels of an image. A very thin image no longer takes more tokens
   than its model allows.
+- A recording at an odd rate, such as 44,099 samples a second, no longer takes
+  gigabytes of memory where Fish S2 Pro or Drama 3 clones its voice.
 - A call without arguments stays in a conversation with Apertus 1.5, whose
   template refused it.
 

@@ -365,7 +365,10 @@ impl Model {
     /// True for the text side of a speech model. It runs like any other,
     /// though what comes out is not text.
     pub fn is_speech(&self) -> bool {
-        SPEECH.contains(&self.config.arch.as_str())
+        // Reverb's is a Qwen3 that reads both ways, as some models of
+        // embeddings are. The token that its prompts begin with tells it apart.
+        let reverb = || !self.config.causal && self.tokenizer.find(b"<|denoise|>").is_some();
+        SPEECH.contains(&self.config.arch.as_str()) || reverb()
     }
 
     /// Whether rows of floats can take the place of token embeddings (see

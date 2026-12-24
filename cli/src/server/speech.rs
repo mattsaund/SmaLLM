@@ -12,8 +12,8 @@
 //! A model speaks through the synthesizer of its mmproj file, which
 //! `--mmproj` names or which is found beside it, and OuteTTS through its
 //! vocoder (`--vocoder`). Requests speak at the same time, each in a context
-//! of the pool. Kokoro and tiny-voca need no context, and take turns at their
-//! encoder.
+//! of the pool. Kokoro, tiny-voca and Reverb need none of those, and take turns
+//! at their model.
 //!
 //! A request may name a voice of the file, or send a recording of one to
 //! clone, and choose the language, the pace and more. It speaks with a copy
@@ -708,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_is_named_or_cloned() {
+    fn a_voice_is_named() {
         let Some(server) = speaker("Kokoro-82M-F32.gguf", "mmproj-Kokoro-82M-F16.gguf") else {
             return;
         };
@@ -734,15 +734,67 @@ mod tests {
         // It needs no context, and it has no words to answer with.
         let chat = br#"{"messages": [{"role": "user", "content": "Hi."}]}"#;
         assert_eq!(ask(&server, "/v1/chat/completions", JSON, chat).0, 501);
+    }
 
+    /// A recording of someone who says "And so, my fellow Americans, ask not
+    /// what your country can do for you, ask what you can do for your country."
+    fn recording() -> Vec<u8> {
+        let jfk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden/hear/jfk.wav");
+        std::fs::read(jfk).unwrap()
+    }
+
+    #[test]
+    fn a_text_is_decided_in_passes() {
+        let files = ("Reverb-TTS-Q8_0.gguf", "mmproj-Reverb-TTS-F16.gguf");
+        let Some(server) = speaker(files.0, files.1) else {
+            return;
+        };
+        let seeded = |seed: u32, more: &str| {
+            let body =
+                format!(r#"{{"input": "Hello there.", "seed": {seed}, "flow_steps": 2{more}}}"#);
+            ask(&server, "/v1/audio/speech", JSON, body.as_bytes())
+        };
+        let say = |more: &str| seeded(1, more);
+        let own = say("");
+        assert_eq!(own.0, 200);
+        assert!(samples(&own.2).iter().any(|&s| s.abs() > 0.05));
+        assert_eq!(say("").2, own.2);
+        assert_ne!(seeded(2, "").2, own.2);
+        for more in [
+            r#", "voice": "fr_male_standard""#,
+            r#", "lang": "de""#,
+            r#", "speed": 1.5"#,
+        ] {
+            let (status, _, changed) = say(more);
+            assert!(status == 200 && changed != own.2, "{more}");
+        }
+        // It clones a voice whose words it is told.
+        let recording = format!(r#", "speaker_ref_b64": "{}""#, to_base64(&recording()));
+        let words = r#", "speaker_ref_text": "And so, my fellow Americans, ask not what your
+            country can do for you, ask what you can do for your country.""#;
+        let words = words.replace('\n', " ");
+        let (status, _, cloned) = say(&format!("{recording}{words}"));
+        assert!(status == 200 && cloned != own.2);
+        for (more, message) in [
+            (&recording[..], "the words of the recording"),
+            (r#", "lang": "tlh""#, "de, en, es"),
+            (r#", "cfg_scale": 2"#, "guidance"),
+        ] {
+            let (status, _, answer) = say(more);
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            assert!(status == 400 && answer.contains(message), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_recording_is_cloned_once() {
         let Some(server) = speaker(
             "pocket-tts-multilingual-q8_0.gguf",
             "mmproj-pocket-tts-multilingual-f32.gguf",
         ) else {
             return;
         };
-        let jfk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/golden/hear/jfk.wav");
-        let jfk = std::fs::read(jfk).unwrap();
+        let jfk = recording();
         let say = |recording: &str| {
             let body = format!(
                 r#"{{"input": "Hello.", "seed": 1, "n_predict": 8,

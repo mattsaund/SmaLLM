@@ -43,6 +43,8 @@ mod pocket;
 mod prompt;
 mod qwen3tts;
 mod reply;
+mod reverb;
+mod reverbtext;
 mod soprano;
 mod speaker;
 mod text;
@@ -97,13 +99,14 @@ pub struct Options {
     /// Start each word with the first token of the word it should be, so
     /// that none is left out or made up. llama.cpp's guide tokens.
     pub guide: bool,
-    /// The steps in which a synthesizer turns noise into sound, zero for as
-    /// many as the model's own code takes. Fewer are faster, and the sound is
-    /// less accurate. YuE2, MiniMax Music 3 and VoxCPM2 have a choice.
+    /// The steps in which a synthesizer turns noise into sound, or the main
+    /// passes in which Reverb decides its codes, zero for as many as the
+    /// model's own code takes. Fewer are faster, and the sound is less
+    /// accurate. YuE2, MiniMax Music 3, VoxCPM2 and Reverb have a choice.
     pub steps: usize,
-    /// How far those three are steered away from what they make of a text
-    /// that says nothing: 1 for not at all, and zero for as far as their own
-    /// code has it.
+    /// How far the first three of those are steered away from what they make
+    /// of a text that says nothing: 1 for not at all, and zero for as far as
+    /// their own code has it.
     pub guidance: f32,
     /// Make the sound while the rest is still written, so that it can be
     /// heard early ([`Progress`]). That takes a little more work than making

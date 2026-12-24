@@ -318,10 +318,17 @@ exact GELU of Microsoft's code, where llama.cpp has the tanh form.
   zero before its inverse transform, as Soprano's own code does
   (`spectral_ops.py`). llama.cpp keeps them.
 
-Since 0.8.4, Phonon's language model and codec have the exact GELU, which its
-settings name. llama.cpp gives it the tanh form, as it does Pocket TTS, whose
-own code has that one. The first state after the prompt differs by one part in
-80, and the speech that comes of it soon by much more.
+Since 0.8.4, for two more speech models:
+
+- Phonon's language model and codec have the exact GELU, which its settings
+  name. llama.cpp gives it the tanh form, as it does Pocket TTS, whose own code
+  has that one. The first state after the prompt differs by one part in 80, and
+  the speech that comes of it soon by much more.
+- Reverb's last two passes add 1 to the attention scores of the voice's frames,
+  as its own `sampler.py` does. llama.cpp's loop has a note to add it.
+  `llama_set_attn_lean` is the patch's name for it. Without it 6 in 10 of the
+  codes of the third and fourth codebook are SmaLLM's, and a quarter of those
+  after them. With it all are, but for a near tie now and then.
 
 The patch also makes ggml's CPU backend compute the tanh GELU in single
 precision, where it reads it from a table of half floats. That moves no row
@@ -470,10 +477,16 @@ and the voices would differ. `ref` writes the rows that the encoder of
 speakers makes of it. `REF_SPEED` sets the pace, `REF_PENALTY` a penalty on
 repeats, which Chatterbox needs, and `REF_TEMP` the temperature of the codes
 that the helper draws itself (0, the most likely, by default). Qwen3-TTS's
-helper draws at random whatever it says, until `REF_TOP_K=1`. `REF_FLASH=0`
+helper draws at random whatever it says, until `REF_TOP_K=1`. Reverb's loop
+takes English until `REF_LANG` names another language, and `REF_STEPS` main
+passes. `REF_FLASH=0`
 turns off flash attention, as for `media.c`. With it and with both files in
 floats (`to_f32.py`), the two engines compute the same arithmetic, and their
 codes can be held to each other to the last one.
+
+Reverb's texts get other marks from the two engines. SmaLLM writes quotes and
+dashes in one form each, as Reverb's own code does before it reads a text, so
+compare texts whose marks are plain already.
 
 LFM3's loop reads a prompt that `llama-tts` renders with the model's "tts"
 chat template. A C program cannot run the template, so `speak` writes it as
@@ -509,6 +522,7 @@ drawn from them as well. Given codes, it compares a codec alone, and given
 a state, one `GEN_CODE` step. Given the text, it compares the tokens and
 then the waves of the whole loop. Some models write no tokens. There it
 compares the frames by their sound (LFM3), their number (Pocket TTS,
-VoxCPM2), the rows of codes (ZONOS3), or the length of the wave (Kokoro). It
+VoxCPM2), the rows of codes (ZONOS3), the codes of all frames (Reverb), or the
+length of the wave (Kokoro). It
 also compares the rows of a speaker's clip, what Moshi answers to a
 recording, and what LFM3-Omni answers in a conversation.

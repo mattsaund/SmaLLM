@@ -1016,3 +1016,97 @@
          cur = ggml_mul(ctx0, cur, layer.ls_2_w);
          cur = ggml_add(ctx0, cur, inp);
      }
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1146,6 +1146,10 @@
+     // If set to true, the model will only attend to the past tokens
+     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+ 
++    // Adds a bias to the attention scores of the positions [begin, end), for all contexts.
++    // Reverb's polish passes lean on the frames of the reference.
++    LLAMA_API void llama_set_attn_lean(llama_pos begin, llama_pos end, float bias);
++
+     // Returns whether the context is currently using causal attention
+     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+ 
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1848,6 +1848,17 @@
+     bool block_uniform;
+ };
+ 
++// see llama_set_attn_lean()
++static llama_pos g_lean_begin = 0;
++static llama_pos g_lean_end   = 0;
++static float     g_lean_bias  = 0.0f;
++
++void llama_set_attn_lean(llama_pos begin, llama_pos end, float bias) {
++    g_lean_begin = begin;
++    g_lean_end   = end;
++    g_lean_bias  = bias;
++}
++
+ template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
+ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
+   //const auto & hparams = args.hparams;
+@@ -2004,7 +2015,7 @@
+                 if (alibi) {
+                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                 } else {
+-                    data[idst + c] = mask_keep;
++                    data[idst + c] = p0 >= g_lean_begin && p0 < g_lean_end ? llama_cast<T>(g_lean_bias) : mask_keep;
+                 }
+ 
+                 continue;
+--- a/tools/mtmd/mtmd-helper-gen.cpp
++++ b/tools/mtmd/mtmd-helper-gen.cpp
+@@ -5619,7 +5619,7 @@
+ // non-causal backbone: the prompt (text, reference frames) is decoded once,
+ // then each pass decodes the target frames after it and drops their kv
+ // main passes commit codebooks 0-1, two polish passes decide codebooks 2-7
+-// TODO: add the polish attention bias (+1) towards the reference frames
++// the polish passes add 1 to the attention scores of the reference frames
+ class reverb_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
+ public:
+     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
+@@ -5805,7 +5805,7 @@
+             ok = main_pass(p, i_pass - 1);
+         } else if (i_pass == n_steps + 1) {
+             // codebooks 2-3, keep the log-probs of 4-7 for the guidance
+-            ok = run_pass(p, polish_first);
++            ok = run_pass(p, polish_first, true);
+             for (int f = 0; ok && f < p.n_frames; f++) {
+                 for (int c = 2; c < 4; c++) {
+                     tokens[(size_t) f * n_cb + c] = argmax(&polish_first[((size_t) f * n_cb + c) * n_code], n_code);
+@@ -5814,7 +5814,7 @@
+         } else {
+             // codebooks 4-7: second + guidance * (second - first)
+             std::vector<float> second;
+-            ok = run_pass(p, second);
++            ok = run_pass(p, second, true);
+             std::vector<float> x(n_code);
+             for (int f = 0; ok && f < p.n_frames; f++) {
+                 for (int c = 4; c < n_cb; c++) {
+@@ -6137,7 +6137,7 @@
+     }
+ 
+     // one pass over the target, log-probs [n_frames, n_cb, n_code]
+-    bool run_pass(const piece & p, std::vector<float> & lp) {
++    bool run_pass(const piece & p, std::vector<float> & lp, bool polish = false) {
+         const int n = p.n_frames;
+         mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+         inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
+@@ -6161,7 +6161,12 @@
+             llama_batch_ext_set_pos(batch.get(), idx, &pos);
+             llama_batch_ext_set_output_embd(batch.get(), idx, true);
+         }
+-        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++        if (polish) {
++            llama_set_attn_lean(pos0 - n_ref, pos0, 1.0f);
++        }
++        const int32_t failed = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        llama_set_attn_lean(0, 0, 0.0f);
++        if (failed != 0) {
+             LOG_ERR("mtmd_helper_gen_audio: reverb pass decode failed\n");
+             return false;
+         }

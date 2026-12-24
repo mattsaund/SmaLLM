@@ -707,6 +707,8 @@ fn voices_stream_what_they_say_at_once() {
         ("Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M", WITH_ENCODER, 20, true),
         ("VoxCPM2-Q8_0", "mmproj-VoxCPM2-BF16", 7, true),
         ("s2-pro.Q3_K_M", "s2-pro.mmproj-bf16", 20, true),
+        // Reverb says as much at once as lasts half a minute.
+        ("Reverb-TTS-Q8_0", "mmproj-Reverb-TTS-F16", 0, false),
     ];
     let recording = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
     let recording = wav::read(&recording).unwrap();

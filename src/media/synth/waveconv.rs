@@ -74,8 +74,12 @@ impl Snake {
 /// How the weights of a convolution meet the rows.
 enum Weights {
     /// Every output channel of every input channel: a map of the taps of
-    /// all inputs, each input's taps together, as the file keeps them.
-    Dense(Linear),
+    /// all inputs, each input's taps together, as the file keeps them, or in
+    /// memory of its own where the file keeps them in another order.
+    Dense(Linear, Option<Mapping>),
+    /// The same, but a map of the inputs for each tap, as some files keep
+    /// them. The first map has the bias.
+    ByTap(Vec<Linear>),
     /// Each channel of itself alone: a tap's weights for every channel, one
     /// tap after another, and a bias for each channel.
     Depthwise { taps: Vec<f32>, bias: Vec<f32> },
@@ -165,18 +169,117 @@ impl Conv {
             None => None,
         };
         Conv::checked(Conv {
-            weights: Weights::Dense(Linear {
-                matrix,
-                first_row: 0,
-                rows: outputs,
-                bias,
-            }),
+            weights: Weights::Dense(
+                Linear {
+                    matrix,
+                    first_row: 0,
+                    rows: outputs,
+                    bias,
+                },
+                None,
+            ),
             inputs,
             outputs,
             taps,
             dilation,
             stride,
         })
+    }
+
+    /// Binds the convolution `{name}.weight` of a file that keeps a map of
+    /// the `inputs` for each tap, `[inputs, outputs, taps]` innermost first,
+    /// and its bias where it has one.
+    pub fn by_tap(
+        projector: &Projector,
+        name: &str,
+        inputs: usize,
+        dilation: usize,
+        stride: usize,
+    ) -> Result<Conv> {
+        let weight = format!("{name}.weight");
+        let [reads, outputs, taps] = projector.shape(&weight)?;
+        if reads != inputs || outputs == 0 || taps == 0 {
+            return Err(Error::format(format!(
+                "{weight} is not a convolution of {inputs} channels"
+            )));
+        }
+        let bias = format!("{name}.bias");
+        let bias = match projector.gguf().tensor(&bias) {
+            Some(_) => Some(projector.vector(&bias, outputs)?),
+            None => None,
+        };
+        let weights = match inputs {
+            // A map of one number for each tap is little work for what it
+            // costs. The weights of a wave are few, so they are laid out as
+            // one map of all the taps instead.
+            1 => {
+                let stored = projector.vector(&weight, outputs * taps)?;
+                let bytes = (0..outputs)
+                    .flat_map(|output| stored[output..].iter().step_by(outputs))
+                    .flat_map(|value| value.to_le_bytes());
+                let matrix = Matrix {
+                    ty: TensorType::F32,
+                    rows: outputs,
+                    cols: taps,
+                    offset: 0,
+                    row_bytes: taps * 4,
+                    scales: None,
+                    fold: None,
+                };
+                let map = Mapping::from_vec(bytes.collect());
+                let linear = Linear {
+                    matrix,
+                    first_row: 0,
+                    rows: outputs,
+                    bias,
+                };
+                Weights::Dense(linear, Some(map))
+            }
+            _ => {
+                let all = vit::matrix_of(projector, &weight, outputs * taps)?;
+                let maps = (0..taps).map(|tap| all.part(tap * outputs, outputs));
+                let mut maps: Vec<Linear> = maps.collect();
+                maps[0].bias = bias;
+                Weights::ByTap(maps)
+            }
+        };
+        Conv::checked(Conv {
+            weights,
+            inputs,
+            outputs,
+            taps,
+            dilation,
+            stride,
+        })
+    }
+
+    /// Binds the convolution `{name}.weight` of `channels` in groups, each of
+    /// which sees no other: `[inputs, outputs, groups, taps]` innermost first,
+    /// of a group's channels, and its bias. A convolution for each group.
+    pub fn in_groups(projector: &Projector, name: &str, channels: usize) -> Result<Vec<Conv>> {
+        let weight = format!("{name}.weight");
+        let [inputs, outputs, groups, taps] = projector.shape(&weight)?;
+        if inputs * groups != channels || outputs != inputs || channels == 0 || taps == 0 {
+            return Err(Error::format(format!(
+                "{weight} is not a convolution of {channels} channels in groups"
+            )));
+        }
+        let all = vit::matrix_of(projector, &weight, outputs * groups * taps)?;
+        let bias = projector.vector(&format!("{name}.bias"), channels)?;
+        let group = |(group, bias): (usize, &[f32])| {
+            let maps = (0..taps).map(|tap| all.part((tap * groups + group) * outputs, outputs));
+            let mut maps: Vec<Linear> = maps.collect();
+            maps[0].bias = Some(bias.to_vec());
+            Conv::checked(Conv {
+                weights: Weights::ByTap(maps),
+                inputs,
+                outputs,
+                taps,
+                dilation: 1,
+                stride: 1,
+            })
+        };
+        bias.chunks_exact(outputs).enumerate().map(group).collect()
     }
 
     /// Binds the depthwise convolution `{name}.weight` of `channels`, each
@@ -282,17 +385,49 @@ impl Conv {
     ) -> Vec<f32> {
         debug_assert!(self.is_centered());
         let half = self.context() / 2;
-        let held = held.get_or_insert_with(|| vec![0.0; half * self.inputs]);
+        self.padded(projector, piece, held, (half, half), last)
+    }
+
+    /// The convolution of a signal that comes in pieces, with so many rows of
+    /// zeros `before` it and `after` it, as [`centered`](Self::centered) has
+    /// it for as many on both sides. A row out waits for all the rows it reads.
+    pub fn padded(
+        &self,
+        projector: &Projector,
+        piece: &[f32],
+        held: &mut Option<Vec<f32>>,
+        (before, after): (usize, usize),
+        last: bool,
+    ) -> Vec<f32> {
+        let held = held.get_or_insert_with(|| vec![0.0; before * self.inputs]);
         let rows = Rows {
             zeros_before: 0,
             carried: held,
             piece,
-            zeros_after: if last { half } else { 0 },
+            zeros_after: if last { after } else { 0 },
             width: self.inputs,
         };
         let out = self.run(projector, &rows);
-        carry(held, piece, self.context() * self.inputs);
+        // The next row out begins with the rows from here on.
+        let used = out.len() / self.outputs * self.stride * self.inputs;
+        let kept = (held.len() + piece.len()).saturating_sub(used);
+        carry(held, piece, kept);
         out
+    }
+
+    /// The channels out.
+    pub fn outputs(&self) -> usize {
+        self.outputs
+    }
+
+    /// How many taps it has.
+    pub fn taps(&self) -> usize {
+        self.taps
+    }
+
+    /// The rows in for each row out.
+    pub fn stride(&self) -> usize {
+        self.stride
     }
 
     /// The rows out of all of `rows`.
@@ -301,7 +436,10 @@ impl Conv {
         let count = (rows.len() + self.stride).saturating_sub(span) / self.stride;
         let mut out = vec![0.0; count * self.outputs];
         match &self.weights {
-            Weights::Dense(linear) => self.dense_rows(projector, linear, rows, &mut out),
+            Weights::Dense(linear, own) => {
+                self.dense_rows(projector, linear, own.as_ref(), rows, &mut out)
+            }
+            Weights::ByTap(maps) => self.tap_rows(projector, maps, rows, &mut out),
             Weights::Depthwise { taps, bias } => {
                 self.depthwise_rows(projector, taps, bias, rows, &mut out)
             }
@@ -310,13 +448,25 @@ impl Conv {
     }
 
     /// A dense convolution's rows out: the taps of every input gathered for
-    /// a few rows at a time, times the map.
-    fn dense_rows(&self, projector: &Projector, linear: &Linear, rows: &Rows<'_>, out: &mut [f32]) {
+    /// a few rows at a time, times the map, which is in the file or in memory
+    /// of its `own`.
+    fn dense_rows(
+        &self,
+        projector: &Projector,
+        linear: &Linear,
+        own: Option<&Mapping>,
+        rows: &Rows<'_>,
+        out: &mut [f32],
+    ) {
         let (taps, inputs) = (self.taps, self.inputs);
         let cols = taps * inputs;
+        let multiply = |x: &[f32], out: &mut [f32]| match own {
+            Some(map) => multiply_in(projector, map, x, cols, linear, out),
+            None => vit::multiply(projector, x, cols, &mut [(linear, out)]),
+        };
         // A map of one tap and stride one reads the piece as it is.
         if taps == 1 && self.stride == 1 && rows.zeros_before == 0 && rows.carried.is_empty() {
-            return vit::multiply(projector, rows.piece, cols, &mut [(linear, out)]);
+            return multiply(rows.piece, out);
         }
         let count = out.len() / self.outputs;
         let piece = (GATHERED / cols).clamp(1, count.max(1));
@@ -340,7 +490,45 @@ impl Conv {
                     }
                 }
             });
-            vit::multiply(projector, gathered, cols, &mut [(linear, out)]);
+            multiply(gathered, out);
+        }
+    }
+
+    /// A dense convolution's rows out, where each tap has a map of its own:
+    /// the sum over the taps of the rows that each meets, times its map.
+    fn tap_rows(&self, projector: &Projector, maps: &[Linear], rows: &Rows<'_>, out: &mut [f32]) {
+        let inputs = self.inputs;
+        let count = out.len() / self.outputs;
+        if count == 0 {
+            return;
+        }
+        let mut joined = vec![0.0f32; rows.len() * inputs];
+        let from = rows.zeros_before * inputs;
+        let (carried, piece) = joined[from..].split_at_mut(rows.carried.len());
+        carried.copy_from_slice(rows.carried);
+        piece[..rows.piece.len()].copy_from_slice(rows.piece);
+        let mut picked = vec![0.0f32; if self.stride > 1 { count * inputs } else { 0 }];
+        let mut part = vec![0.0f32; if maps.len() > 1 { out.len() } else { 0 }];
+        for (tap, map) in maps.iter().enumerate() {
+            let met = &joined[tap * self.dilation * inputs..];
+            // The rows of a stride are brought together.
+            let met = match self.stride {
+                1 => &met[..count * inputs],
+                stride => {
+                    let steps = met.chunks(stride * inputs);
+                    for (row, step) in picked.chunks_exact_mut(inputs).zip(steps) {
+                        row.copy_from_slice(&step[..inputs]);
+                    }
+                    &picked[..]
+                }
+            };
+            match tap {
+                0 => vit::multiply(projector, met, inputs, &mut [(map, &mut *out)]),
+                _ => {
+                    vit::multiply(projector, met, inputs, &mut [(map, &mut part)]);
+                    vit::add_all(projector, out, &part);
+                }
+            }
         }
     }
 
@@ -407,6 +595,9 @@ pub(super) struct UpConv {
     inputs: usize,
     outputs: usize,
     stride: usize,
+    /// Whether a centered signal keeps its length where the stride is odd
+    /// ([`whole`](Self::whole)).
+    whole: bool,
 }
 
 impl UpConv {
@@ -470,7 +661,24 @@ impl UpConv {
             inputs,
             outputs,
             stride,
+            whole: false,
         })
+    }
+
+    /// The same, but [`centered`](Self::centered) gives `stride` rows out for
+    /// each row in whatever the stride. PyTorch's `output_padding` of one
+    /// does that where the stride is odd.
+    pub fn whole(self) -> UpConv {
+        UpConv {
+            whole: true,
+            ..self
+        }
+    }
+
+    /// Whether it keeps a centered signal [`whole`](Self::whole).
+    #[cfg(test)]
+    pub fn is_whole(&self) -> bool {
+        self.whole
     }
 
     /// The rows out of each row in.
@@ -495,9 +703,10 @@ impl UpConv {
     /// what all of its rows add up to, less half the stride at each end,
     /// rounded up, which is PyTorch's `padding` in the decoders that center.
     /// That is `stride` rows out for each row in, or one less over the whole
-    /// signal where the stride is odd. `last` holds the row before the piece,
-    /// `None` before the first piece, and the piece that is the `end` gives
-    /// the rows that the signal's last row still adds to.
+    /// signal where the stride is odd, unless it keeps the signal
+    /// [`whole`](Self::whole). `last` holds the row before the piece, `None`
+    /// before the first piece, and the piece that is the `end` gives the rows
+    /// that the signal's last row still adds to.
     pub fn centered(
         &self,
         projector: &Projector,
@@ -513,6 +722,10 @@ impl UpConv {
         let last = last.get_or_insert_with(|| vec![0.0; self.inputs]);
         let mut out = self.run(projector, piece, last, end);
         if end {
+            let cut = match self.whole {
+                true => self.stride / 2 * self.outputs,
+                false => cut,
+            };
             out.truncate(out.len().saturating_sub(cut));
         }
         if starts {
@@ -581,7 +794,9 @@ mod tests {
 
     /// A file of a dense convolution `dense` of 5 channels to 3 over 4 taps,
     /// a depthwise one `dw` of 5 channels over 3 taps, a transposed one `up`
-    /// of 5 channels to 2 over 6 taps, and a Snake `act` of 5 channels.
+    /// of 5 channels to 2 over 6 taps, and a Snake `act` of 5 channels. Then
+    /// three over 4 taps with a map for each tap: `tap` of 5 channels to 3,
+    /// `wave` of one to 3, and `groups` of 6 in groups of 2.
     fn file() -> Projector {
         let mut rng = Rng(41);
         let mut builder = Builder::new();
@@ -600,6 +815,11 @@ mod tests {
         floats("up.bias", &[2]);
         floats("act.alpha", &[5]);
         floats("act.beta", &[5]);
+        floats("tap.weight", &[5, 3, 4]);
+        floats("tap.bias", &[3]);
+        floats("wave.weight", &[1, 3, 4]);
+        floats("groups.weight", &[2, 2, 3, 4]);
+        floats("groups.bias", &[6]);
         let file = Gguf::from_bytes(builder.build()).unwrap();
         Projector::from_gguf(file, 3).unwrap()
     }
@@ -812,6 +1032,74 @@ mod tests {
             four(2).centered(&projector, piece, &mut held, last)
         });
         close(&got, &want, "short");
+    }
+
+    #[test]
+    fn convolutions_by_tap_follow_their_definition_in_any_pieces() {
+        let projector = file();
+        // Weights by output, input and tap, of those by tap, output and input.
+        let turned = |stored: &[f64], inputs: usize| {
+            let (block, taps) = (stored.len() / 4, 4);
+            let mut weights = vec![0.0; stored.len()];
+            for (index, value) in stored.iter().enumerate() {
+                weights[index % block * taps + index / block] = *value;
+            }
+            assert_eq!(block % inputs, 0);
+            weights
+        };
+        // Through `conv` in pieces of so many rows.
+        let run = |conv: &Conv, x: &[f32], piece: usize, ends: (usize, usize)| {
+            let (mut held, mut out) = (None, Vec::new());
+            let pieces = x.chunks(piece * conv.inputs);
+            let last = pieces.len() - 1;
+            for (index, piece) in pieces.enumerate() {
+                out.extend(conv.padded(&projector, piece, &mut held, ends, index == last));
+            }
+            out
+        };
+        let floats = Rng(9).floats(40 * 6, -1.0, 1.0);
+        let wide = |x: &[f32]| -> Vec<f64> { x.iter().map(|&x| f64::from(x)).collect() };
+        for (name, inputs) in [("tap", 5), ("wave", 1)] {
+            let weights = turned(&doubles(&projector, &format!("{name}.weight")), inputs);
+            let bias = match name {
+                "tap" => doubles(&projector, "tap.bias"),
+                _ => vec![0.0; 3],
+            };
+            let x = &floats[..40 * inputs];
+            for (dilation, stride) in [(1, 1), (1, 2), (1, 4), (3, 1), (3, 5)] {
+                let conv = Conv::by_tap(&projector, name, inputs, dilation, stride).unwrap();
+                let shape = (inputs, 3, 4);
+                assert_eq!((conv.outputs(), conv.taps(), conv.stride()), (3, 4, stride));
+                for ends in [(0, 0), (2, 1), (5, 4)] {
+                    let steps = (dilation, stride);
+                    let want = plain(&weights, &bias, &wide(x), shape, steps, ends, false);
+                    for piece in [1, 3, 7, 40] {
+                        let got = run(&conv, x, piece, ends);
+                        let what = format!("{name}, {steps:?} {ends:?} by {piece}");
+                        close(&got, &want, &what);
+                    }
+                }
+            }
+        }
+        let groups = Conv::in_groups(&projector, "groups", 6).unwrap();
+        assert_eq!(groups.len(), 3);
+        let (stored, bias) = (
+            doubles(&projector, "groups.weight"),
+            doubles(&projector, "groups.bias"),
+        );
+        for (group, conv) in groups.iter().enumerate() {
+            // The weights of this group for each tap.
+            let of_group = |tap: usize| stored[(tap * 3 + group) * 4..][..4].to_vec();
+            let weights = turned(&(0..4).flat_map(of_group).collect::<Vec<_>>(), 2);
+            let x = &floats[..80];
+            let bias = &bias[group * 2..][..2];
+            let want = plain(&weights, bias, &wide(x), (2, 2, 4), (1, 1), (2, 1), false);
+            assert_eq!(want.len(), 80, "an even number of taps keeps the length");
+            close(&run(conv, x, 40, (2, 1)), &want, "a group");
+        }
+        assert!(Conv::by_tap(&projector, "tap", 4, 1, 1).is_err());
+        assert!(Conv::by_tap(&projector, "tap", 5, 1, 5).is_err());
+        assert!(Conv::in_groups(&projector, "groups", 5).is_err());
     }
 
     #[test]

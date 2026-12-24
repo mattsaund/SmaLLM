@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::Model;
 use super::adapter::{Applied, Scales};
 use super::config::{LayerSpec, Mixer};
-use super::context::Context;
+use super::context::{Context, Lean};
 use super::cost::Cost;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
@@ -274,6 +274,25 @@ impl Session {
         Ok(Session::with(model, config, n_ctx, &shared))
     }
 
+    /// Starts a session, also for a model that reads its whole input at once,
+    /// that keeps what it reads. Rows that are read later see it, and each
+    /// other, as in [`eval_together`](Self::eval_together): Reverb reads its
+    /// prompt once, and the sound that it makes again and again. A model that
+    /// reads its input at once keeps nothing in [`unchecked`](Self::unchecked)
+    /// sessions, nor in siblings of this one. It computes on the CPU.
+    pub(crate) fn that_keeps(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
+        let config = SessionConfig {
+            device: DeviceChoice::Cpu,
+            gpu_layers: None,
+            ..config
+        };
+        let mut session = Session::unchecked(model, config)?;
+        if !session.model.config().causal {
+            session.context_mut().kv.stay();
+        }
+        Ok(session)
+    }
+
     /// An empty conversation that `shared` runs.
     fn with(
         model: Arc<Model>,
@@ -400,9 +419,33 @@ impl Session {
         rows: &[f32],
         mut each: impl FnMut(usize, &[f32]),
     ) -> Result<()> {
+        let held = self.tokens().len();
+        self.run_together(rows, Goal::Hidden(&mut each))?;
+        self.truncate(held);
+        Ok(())
+    }
+
+    /// Evaluates `rows` as [`eval_together`](Self::eval_together) does, and
+    /// holds them from then on.
+    pub(crate) fn read_together(&mut self, rows: &[f32]) -> Result<()> {
+        self.run_together(rows, Goal::State)
+    }
+
+    /// Has the rows that are read from now on pay more attention to these
+    /// positions than the model does by itself: `bias` is added to their
+    /// scores. An empty range is for none. Only the CPU knows it, and only
+    /// attention over all of the context.
+    pub(crate) fn lean_on(&mut self, positions: Range<usize>, bias: f32) {
+        debug_assert!(self.is_on_cpu());
+        let lean = Lean { positions, bias };
+        self.context_mut().lean = Some(lean).filter(|lean| !lean.positions.is_empty());
+    }
+
+    /// Evaluates `rows`, which attend to each other and to all before them, as
+    /// one batch.
+    fn run_together(&mut self, rows: &[f32], goal: Goal<'_>) -> Result<()> {
         let count = Input::Embeddings(rows).positions(self.model.config().n_embd)?;
         self.check_room(count)?;
-        let held = self.tokens().len();
         let fits = self.shared.alone(self.number, |worker| worker.fit(count));
         if !fits {
             return Err(Error::unsupported(
@@ -415,8 +458,7 @@ impl Session {
             experts: false,
         };
         let tokens = vec![NO_TOKEN; count];
-        self.run_placed(&tokens, rows, Goal::Hidden(&mut each), false, place);
-        self.truncate(held);
+        self.run_placed(&tokens, rows, goal, false, place);
         Ok(())
     }
 

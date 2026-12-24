@@ -68,7 +68,7 @@ const SPECS: [Spec; 20] = [
     value(
         "speed",
         None,
-        "How fast to speak, 1 for the voice's own pace, for Kokoro, tiny-voca and ZONOS3 \
+        "How fast to speak, 1 for the voice's own pace, for Kokoro, tiny-voca, ZONOS3 and Reverb \
          (default: 1)",
     ),
     value(
@@ -79,14 +79,15 @@ const SPECS: [Spec; 20] = [
     value(
         "steps",
         None,
-        "The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2. Fewer are \
-         faster and less accurate (default: the model's own: 32, 30 and 10)",
+        "The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2, or the \
+         passes that decide the codes of Reverb's. Fewer are faster and less accurate (default: \
+         the model's own: 32, 30, 10 and 8)",
     ),
     value(
         "guidance",
         None,
-        "How far to steer those three toward the text, 1 for not at all (default: the model's \
-         own)",
+        "How far to steer the first three of these toward the text, 1 for not at all (default: \
+         the model's own)",
     ),
     value(
         "max-tokens",
@@ -133,14 +134,15 @@ pub const VOICE: Spec = value(
 pub const VOICE_TEXT: Spec = value(
     "voice-text",
     None,
-    "The words that the recording of --voice says, for Drama 3, Fish S2 Pro and Qwen3-TTS, \
-     which clone a voice better when they know them",
+    "The words that the recording of --voice says, for Reverb, which needs them, and for Drama \
+     3, Fish S2 Pro and Qwen3-TTS, which clone a voice better when they know them",
 );
 pub const LANG: Spec = value(
     "lang",
     None,
     "The language of the text, by a code such as en, en-gb or de, for Kokoro, Qwen3-TTS, \
-     ZONOS3 and LFM3-Omni (default: the model's own, mostly English)",
+     ZONOS3, LFM3-Omni and Reverb (default: the model's own, mostly English, or that of Reverb's \
+     voice)",
 );
 
 /// Shared with `smallm serve`.
@@ -168,7 +170,7 @@ fn specs() -> Vec<Spec> {
 
 /// The families that speak through the synthesizer in their mmproj file, and
 /// what each speaks.
-const FAMILIES: [(&str, &str); 15] = [
+const FAMILIES: [(&str, &str); 16] = [
     (
         "Kokoro",
         "English, in the voices of its file, at any --speed",
@@ -202,6 +204,10 @@ const FAMILIES: [(&str, &str); 15] = [
     (
         "Drama 3",
         "many languages, up to 16 speakers in a text, or a cloned voice",
+    ),
+    (
+        "Reverb",
+        "seven languages, in the voices of its file or a cloned one",
     ),
     ("LFM3-Omni", "18 languages, in a female or a male voice"),
     ("Soprano", "English, in a voice of its own"),

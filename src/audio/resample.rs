@@ -1,5 +1,5 @@
 //! Sound at another rate: each new sample is read off the old ones through
-//! a low-pass filter, a sinc under a Hann window.
+//! a low-pass filter, a sinc under a window.
 //!
 //! The filter lets through what both rates can hold, and cuts what lies
 //! above the lower rate's highest frequency, which would otherwise come back
@@ -8,27 +8,80 @@
 //! take the nearest of 4,096 offsets, a 4,096th of a sample from the exact
 //! one at most, so that no rate makes the work grow.
 //!
-//! [`torchaudio`] is the shorter filter that PyTorch's own library uses, for
-//! the encoders whose own code hears sound through it.
+//! [`torchaudio`] is the shorter filter that PyTorch's own library uses, and
+//! [`kaiser_best`] a long one of librosa's, for the encoders whose own code
+//! hears sound through them.
 
 use std::f64::consts::PI;
 
-/// The cutoff, as a share of the lower of the two highest frequencies. The
-/// rest of the way is where the filter falls.
-const CUTOFF: f64 = 0.94;
+/// How the old samples around a new one are weighed: by a sinc under a window.
+struct Filter {
+    /// The cutoff, as a share of the lower of the two highest frequencies.
+    /// The rest of the way is where the filter falls.
+    cutoff: f64,
+    /// Zero crossings of the sinc on each side of its center, up to where the
+    /// window ends.
+    crossings: f64,
+    /// The window at a share of the way from the center, 0, to its end, 1.
+    window: fn(f64) -> f64,
+    /// Whether the window ends at a whole number of old samples and the
+    /// weights are made to add up to one. PyTorch's do neither.
+    even: bool,
+}
 
-/// Zero crossings of the sinc on each side of its center.
-const CROSSINGS: f64 = 16.0;
+/// The filter of [`resample`].
+const OWN: Filter = Filter {
+    cutoff: 0.94,
+    crossings: 16.0,
+    window: hann,
+    even: true,
+};
+
+/// The filter of torchaudio's `Resample` as it is by default.
+const TORCHAUDIO: Filter = Filter {
+    cutoff: 0.99,
+    crossings: 6.0,
+    window: hann,
+    even: false,
+};
+
+/// The filter that librosa calls `kaiser_best`, as torchaudio computes it.
+const KAISER_BEST: Filter = Filter {
+    cutoff: 0.9475937167399596,
+    crossings: 64.0,
+    window: kaiser,
+    even: false,
+};
 
 /// The most offsets for which the filter is kept in a table.
 const TABLED: u64 = 4096;
 
 /// `samples` at `from` samples a second, as `to` samples a second.
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    through(&OWN, samples, from, to)
+}
+
+/// `samples` at `from` samples a second, as `to`, as torchaudio's `Resample`
+/// makes them by default. Its filter falls slowly: more of the highest
+/// frequencies goes than with [`resample`], and a little of what is too high
+/// comes back. An encoder whose top bands lie there tells the two apart.
+pub fn torchaudio(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    through(&TORCHAUDIO, samples, from, to)
+}
+
+/// `samples` at `from` samples a second, as `to`, through librosa's filter
+/// `kaiser_best`, which keeps nearly all that both rates can hold and lets
+/// nothing back in. The recordings that Reverb was trained on went through it.
+pub fn kaiser_best(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    through(&KAISER_BEST, samples, from, to)
+}
+
+/// `samples` at `from` samples a second, as `to`, through `filter`.
+fn through(filter: &Filter, samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || from == 0 || to == 0 || samples.is_empty() {
         return samples.to_vec();
     }
-    let mut resampler = Resampler::new(from, to);
+    let mut resampler = Resampler::with(filter, from, to);
     let mut out = resampler.push(samples);
     out.extend(resampler.finish());
     out
@@ -59,6 +112,11 @@ pub struct Resampler {
 impl Resampler {
     /// Makes `to` samples a second of `from`.
     pub fn new(from: u32, to: u32) -> Resampler {
+        Resampler::with(&OWN, from, to)
+    }
+
+    /// Makes `to` samples a second of `from`, through `filter`.
+    fn with(filter: &Filter, from: u32, to: u32) -> Resampler {
         let same = from == to || from == 0 || to == 0;
         let common = gcd(from, to).max(1);
         let (up, down) = match same {
@@ -66,10 +124,12 @@ impl Resampler {
             false => ((to / common) as u64, (from / common) as u64),
         };
         // In cycles per old sample, where half a cycle is the highest there is.
-        let cutoff = CUTOFF * (up as f64 / down as f64).min(1.0);
-        let half = (CROSSINGS / cutoff).ceil() as usize;
+        let cutoff = filter.cutoff * (up as f64 / down as f64).min(1.0);
+        let reach = filter.crossings / cutoff;
+        let half = reach.ceil() as usize;
+        let reach = if filter.even { half as f64 } else { reach };
         // The weights of the old samples around a new one, at `offset` of the
-        // way from one old sample to the next, made to add up to one.
+        // way from one old sample to the next.
         let weights = |offset: f64, out: &mut [f32]| {
             let mut sum = 0.0;
             for (tap, weight) in out.iter_mut().enumerate() {
@@ -80,13 +140,15 @@ impl Resampler {
                 } else {
                     (PI * x).sin() / (PI * x)
                 };
-                let window = 0.5 * (1.0 + (PI * distance / half as f64).cos());
+                let window = (filter.window)((distance / reach).clamp(-1.0, 1.0));
                 let value = cutoff * sinc * window;
                 *weight = value as f32;
                 sum += value;
             }
-            out.iter_mut()
-                .for_each(|weight| *weight = (*weight as f64 / sum) as f32);
+            if filter.even {
+                out.iter_mut()
+                    .for_each(|weight| *weight = (*weight as f64 / sum) as f32);
+            }
         };
         let phases = up.min(TABLED);
         let mut table = Vec::new();
@@ -172,52 +234,26 @@ impl Resampler {
     }
 }
 
-/// `samples` at `from` samples a second, as `to`, as torchaudio's `Resample`
-/// makes them by default: a sinc of six zero crossings a side under a Hann
-/// window, cut at 0.99 of what both rates can hold. It falls slowly there:
-/// more of the highest frequencies goes than with [`resample`], and a little
-/// of what is too high comes back. An encoder whose top bands lie there
-/// tells the two apart.
-pub fn torchaudio(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
-    const CROSSINGS: f64 = 6.0;
-    const ROLLOFF: f64 = 0.99;
-    if from == to || from == 0 || to == 0 || samples.is_empty() {
-        return samples.to_vec();
+/// The Hann window.
+fn hann(way: f64) -> f64 {
+    0.5 * (1.0 + (PI * way).cos())
+}
+
+/// The Kaiser window of [`KAISER_BEST`].
+fn kaiser(way: f64) -> f64 {
+    const BETA: f64 = 14.769656459379392;
+    bessel_i0(BETA * (1.0 - way * way).sqrt()) / bessel_i0(BETA)
+}
+
+/// The modified Bessel function of the first kind and order zero, by its
+/// series: the arguments of a window need a few dozen terms.
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term) = (1.0, 1.0);
+    for k in 1..60 {
+        term *= (x / 2.0 / f64::from(k)).powi(2);
+        sum += term;
     }
-    let common = gcd(from, to);
-    let (up, down) = ((to / common) as usize, (from / common) as usize);
-    let cutoff = up.min(down) as f64 * ROLLOFF;
-    let width = (CROSSINGS * down as f64 / cutoff).ceil() as usize;
-    let taps = 2 * width + down;
-    // The weights of the old samples around each of the `up` new ones that
-    // `down` old ones make, the first `width` before them.
-    let mut table = vec![0.0f32; up * taps];
-    for (phase, row) in table.chunks_exact_mut(taps).enumerate() {
-        for (tap, weight) in row.iter_mut().enumerate() {
-            let old = (tap as f64 - width as f64) / down as f64;
-            let t = (old - phase as f64 / up as f64) * cutoff;
-            let t = t.clamp(-CROSSINGS, CROSSINGS);
-            let window = (t * PI / CROSSINGS / 2.0).cos().powi(2);
-            let sinc = if t == 0.0 {
-                1.0
-            } else {
-                (t * PI).sin() / (t * PI)
-            };
-            *weight = (sinc * window * cutoff / down as f64) as f32;
-        }
-    }
-    let count = (samples.len() * up).div_ceil(down);
-    (0..count)
-        .map(|index| {
-            let first = index / up * down;
-            let row = &table[index % up * taps..][..taps];
-            // The old samples from `first - width` on, as far as there are.
-            let skip = width.saturating_sub(first);
-            let start = first + skip - width;
-            let near = samples.get(start..).unwrap_or_default();
-            near.iter().zip(&row[skip..]).map(|(s, w)| s * w).sum()
-        })
-        .collect()
+    sum
 }
 
 /// The greatest common divisor.
@@ -317,45 +353,72 @@ mod tests {
         assert!(loudest > 0.45, "{loudest}");
     }
 
+    /// A filter by its name, for the tests' messages.
+    type Named = (&'static str, fn(&[f32], u32, u32) -> Vec<f32>);
+    /// A window by its definition.
+    type Window<'a> = &'a dyn Fn(f64) -> f64;
+
     #[test]
-    fn torchaudios_filter_keeps_tones_and_lengths() {
-        for (from, to) in [(24_000, 16_000), (16_000, 24_000), (44_100, 16_000)] {
-            let got = torchaudio(&tone(from, 440.0, 0.5), from, to);
-            assert_eq!(
-                got.len(),
-                (from as usize / 2 * to as usize).div_ceil(from as usize)
-            );
-            let e = error(&got, &tone(to, 440.0, 0.5));
-            assert!(e < 2e-3, "{from} to {to}: {e}");
-        }
-        // Every new sample by the definition, from all the old ones.
+    fn torchaudios_filters_keep_tones_and_lengths() {
+        // The window of each by its definition, over the crossings.
+        let hann = |t: f64| (PI * t / 6.0 / 2.0).cos().powi(2);
+        // I0(z) is the mean of e^(z cos a) over a turn.
+        let i0 = |z: f64| {
+            let steps = 1000;
+            let at = |i: i32| (z * (PI * (f64::from(i) + 0.5) / f64::from(steps)).cos()).exp();
+            (0..steps).map(at).sum::<f64>() / f64::from(steps)
+        };
+        let beta = 14.769656459379392;
+        let kaiser = |t: f64| i0(beta * (1.0 - (t / 64.0).powi(2)).sqrt()) / i0(beta);
+        let filters: [(Named, f64, f64, Window); 2] = [
+            (("torchaudio", torchaudio), 6.0, 0.99, &hann),
+            (
+                ("kaiser_best", kaiser_best),
+                64.0,
+                0.9475937167399596,
+                &kaiser,
+            ),
+        ];
         let old: Vec<f32> = (0..50).map(|i| ((i * i) as f32 * 0.7).sin()).collect();
-        for (from, to, down, up) in [(24_000, 16_000, 3.0, 2.0), (16_000, 24_000, 2.0, 3.0)] {
-            let cutoff = f64::min(up, down) * 0.99;
-            for (i, got) in torchaudio(&old, from, to).into_iter().enumerate() {
-                let weigh = |(k, &value): (usize, &f32)| {
-                    let t = (k as f64 / down - i as f64 / up) * cutoff;
-                    let sinc = if t == 0.0 {
-                        1.0
-                    } else {
-                        (PI * t).sin() / (PI * t)
-                    };
-                    let window = if t.abs() < 6.0 {
-                        (PI * t / 12.0).cos().powi(2)
-                    } else {
-                        0.0
-                    };
-                    f64::from(value) * sinc * window * cutoff / down
-                };
-                let want: f64 = old.iter().enumerate().map(weigh).sum();
-                assert!(
-                    (f64::from(got) - want).abs() < 1e-5,
-                    "{i}: {got}, not {want}"
-                );
+        for ((name, filter), crossings, rolloff, window) in filters {
+            // 44,099 and 24,000 have no common divisor: such rates must not
+            // make a table of every place that a new sample can have.
+            for (from, to) in [
+                (24_000, 16_000),
+                (16_000, 24_000),
+                (44_100, 16_000),
+                (44_099, 24_000),
+            ] {
+                let got = filter(&tone(from, 440.0, 0.5), from, to);
+                let count = (from as usize / 2 * to as usize).div_ceil(from as usize);
+                assert_eq!(got.len(), count, "{name}");
+                let e = error(&got, &tone(to, 440.0, 0.5));
+                assert!(e < 2e-3, "{name}, {from} to {to}: {e}");
             }
+            // Every new sample by the definition, from all the old ones.
+            for (from, to, down, up) in [(24_000, 16_000, 3.0, 2.0), (16_000, 24_000, 2.0, 3.0)] {
+                let cutoff = f64::min(up, down) * rolloff;
+                for (i, got) in filter(&old, from, to).into_iter().enumerate() {
+                    let weigh = |(k, &value): (usize, &f32)| {
+                        let t = (k as f64 / down - i as f64 / up) * cutoff;
+                        let sinc = if t == 0.0 {
+                            1.0
+                        } else {
+                            (PI * t).sin() / (PI * t)
+                        };
+                        let window = if t.abs() < crossings { window(t) } else { 0.0 };
+                        f64::from(value) * sinc * window * cutoff / down
+                    };
+                    let want: f64 = old.iter().enumerate().map(weigh).sum();
+                    assert!(
+                        (f64::from(got) - want).abs() < 1e-5,
+                        "{name}, {i}: {got}, not {want}"
+                    );
+                }
+            }
+            assert_eq!(filter(&[0.5], 16_000, 16_000), [0.5]);
+            assert!(filter(&[], 24_000, 16_000).is_empty());
         }
-        assert_eq!(torchaudio(&[0.5], 16_000, 16_000), [0.5]);
-        assert!(torchaudio(&[], 24_000, 16_000).is_empty());
     }
 
     #[test]

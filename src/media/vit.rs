@@ -260,9 +260,21 @@ pub(crate) struct Vit {
     /// multiplies, either way, where there is one (GLM-5.3-Flash's
     /// `swiglu_limit`, ggml's `swiglu_clamp`).
     pub swiglu_clamp: Option<f32>,
-    /// Whether a block's two norms are of what attention and the network
-    /// put out, rather than of what they read (CogVLM's EVA2-CLIP).
-    pub norm_after: bool,
+    /// Where a block's two norms are.
+    pub norms: Norms,
+}
+
+/// What the two norms of a block are of: one for attention, and one for the
+/// network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Norms {
+    /// What they read.
+    Inputs,
+    /// What they put out, before it is added to the rows (CogVLM's EVA2-CLIP).
+    Outputs,
+    /// The rows with what they put out added (HuBERT), as the first
+    /// transformers had them.
+    Sums,
 }
 
 /// What a forward pass is given besides the rows.
@@ -518,7 +530,7 @@ impl Vit {
             score_scale: None,
             value_norm: false,
             swiglu_clamp: None,
-            norm_after: false,
+            norms: Norms::Inputs,
         })
     }
 
@@ -560,9 +572,9 @@ impl Vit {
             .take(range.len())
         {
             let extras = &block.extras;
-            match self.norm_after {
-                false => self.norm(projector, x, &block.norm1, &mut h),
-                true => h.copy_from_slice(x),
+            match self.norms {
+                Norms::Inputs => self.norm(projector, x, &block.norm1, &mut h),
+                _ => h.copy_from_slice(x),
             }
             if [Q, K, V].iter().all(|&at| extras.clamps[at].is_none()) {
                 multiply(
@@ -677,17 +689,21 @@ impl Vit {
                 let input = h.clone();
                 self.norm(projector, &input, norm, &mut h);
             }
-            if self.norm_after {
+            if self.norms == Norms::Outputs {
                 let input = h.clone();
                 self.norm(projector, &input, &block.norm1, &mut h);
             }
             add_all(projector, x, &h);
-            match self.norm_after {
-                false => self.norm(projector, x, &block.norm2, &mut h),
-                true => h.copy_from_slice(x),
+            if self.norms == Norms::Sums {
+                h.copy_from_slice(x);
+                self.norm(projector, &h, &block.norm1, x);
+            }
+            match self.norms {
+                Norms::Inputs => self.norm(projector, x, &block.norm2, &mut h),
+                _ => h.copy_from_slice(x),
             }
             self.network(projector, block, &mut h, &mut wide);
-            if self.norm_after {
+            if self.norms == Norms::Outputs {
                 let input = h.clone();
                 self.norm(projector, &input, &block.norm2, &mut h);
             }
@@ -699,6 +715,10 @@ impl Vit {
                 scale_rows(projector, &mut h, scales);
             }
             add_all(projector, x, &h);
+            if self.norms == Norms::Sums {
+                h.copy_from_slice(x);
+                self.norm(projector, &h, &block.norm2, x);
+            }
             if let Some(scales) = &extras.ls_out {
                 scale_rows(projector, x, scales);
             }

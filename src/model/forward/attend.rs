@@ -126,16 +126,17 @@ impl Query<'_> {
     }
 
     /// What the model does to a head's scores before the softmax. They are
-    /// those of token `token` of the queries, at `position`, for the
+    /// those of token `token` of the queries, a row of `part`, for the
     /// positions from `first` on.
     fn adjust(
         &self,
+        part: &Part<'_>,
         spec: &LayerSpec,
         (token, head): (usize, usize),
-        position: usize,
         first: usize,
         scores: &mut [f32],
     ) {
+        let position = part.position(self.first_row + token);
         if let Some(bias) = &self.bias {
             let len = bias.len;
             let extent = bias.table.len() / len;
@@ -164,6 +165,9 @@ impl Query<'_> {
         }
         if let Some(&slope) = self.slopes.get(head) {
             take_slope(scores, first, position, slope);
+        }
+        if let Some(lean) = &part.context.lean {
+            lean.add(first, scores);
         }
     }
 }
@@ -226,7 +230,6 @@ fn token_by_token(
         let group_dim = heads.len() * head_dim;
         let row = query.first_row + token;
         let part = part_of(parts, row);
-        let position = part.position(row);
         let (kv, all) = query.seen(part, row);
         let first = all.start;
         let all = all.start as u32..all.end as u32;
@@ -263,7 +266,7 @@ fn token_by_token(
         for (head, head_scores) in scores.chunks_exact_mut(stride).enumerate() {
             let head = first_head + head;
             let scores = &mut head_scores[..visible];
-            query.adjust(spec, (token, head), position, first, scores);
+            query.adjust(part, spec, (token, head), first, scores);
             // A sink joins the softmax as one more score. Its weight is
             // never used, so the others add up to less than one.
             if let Some(sinks) = query.sinks {
@@ -465,8 +468,7 @@ fn through_blocks(
                     continue;
                 }
                 let scores = &mut scores[at];
-                let position = part.position(query.first_row + token);
-                query.adjust(spec, (token, head), position, own.start, scores);
+                query.adjust(part, spec, (token, head), own.start, scores);
                 let (top, sum) = kernels.softmax_part(scores, stats[0]);
                 if top > stats[0] {
                     let fade = softmax_power(stats[0] - top);

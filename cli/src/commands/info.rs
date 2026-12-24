@@ -408,7 +408,12 @@ fn describe_encoders(path: &std::path::Path, file: &Gguf) {
     .filter(|(kind, _)| projector.reads(*kind))
     .map(|(_, label)| label)
     .collect();
-    if !kinds.is_empty() {
+    // llama.cpp names the encoders that read a voice to clone by their ends.
+    let sounds = projector.settings(smallm::media::Kind::Sound);
+    if sounds.is_some_and(|sounds| sounds.projector.ends_with("_spkenc")) {
+        let read = "a recording of a voice to speak in, which smallm speak takes with --voice";
+        row("read", read.to_string());
+    } else if !kinds.is_empty() {
         let mut read = format!(
             "{}, with --mmproj beside the model they were made for",
             kinds.join(" and ")

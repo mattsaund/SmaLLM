@@ -310,10 +310,10 @@ The encoders that read images and sounds for the model, an mmproj file (default:
 Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
 .TP
 \fB\-\-voice\-text\fR \fIvalue\fR
-The words that the recording of \-\-voice says, for Drama 3, Fish S2 Pro and Qwen3\-TTS, which clone a voice better when they know them
+The words that the recording of \-\-voice says, for Reverb, which needs them, and for Drama 3, Fish S2 Pro and Qwen3\-TTS, which clone a voice better when they know them
 .TP
 \fB\-\-lang\fR \fIvalue\fR
-The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3 and LFM3\-Omni (default: the model's own, mostly English)
+The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3, LFM3\-Omni and Reverb (default: the model's own, mostly English, or that of Reverb's voice)
 .TP
 \fB\-\-vocoder\fR \fIvalue\fR
 The vocoder that makes waves of a speech model's codes, a WavTokenizer file (default: one beside the model with wavtokenizer in its name)
@@ -698,6 +698,9 @@ many languages, several speakers in a text, or a cloned voice
 \fBDrama 3\fR
 many languages, up to 16 speakers in a text, or a cloned voice
 .TP
+\fBReverb\fR
+seven languages, in the voices of its file or a cloned one
+.TP
 \fBLFM3\-Omni\fR
 18 languages, in a female or a male voice
 .TP
@@ -736,25 +739,25 @@ How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
 .TP
 \fB\-\-voice\-text\fR \fIvalue\fR
-The words that the recording of \-\-voice says, for Drama 3, Fish S2 Pro and Qwen3\-TTS, which clone a voice better when they know them
+The words that the recording of \-\-voice says, for Reverb, which needs them, and for Drama 3, Fish S2 Pro and Qwen3\-TTS, which clone a voice better when they know them
 .TP
 \fB\-\-score\fR \fIvalue\fR
 Write the score of YuE2's song to this file, in ABC notation
 .TP
 \fB\-\-lang\fR \fIvalue\fR
-The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3 and LFM3\-Omni (default: the model's own, mostly English)
+The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3, LFM3\-Omni and Reverb (default: the model's own, mostly English, or that of Reverb's voice)
 .TP
 \fB\-\-speed\fR \fIvalue\fR
-How fast to speak, 1 for the voice's own pace, for Kokoro, tiny\-voca and ZONOS3 (default: 1)
+How fast to speak, 1 for the voice's own pace, for Kokoro, tiny\-voca, ZONOS3 and Reverb (default: 1)
 .TP
 \fB\-\-loudness\fR \fIvalue\fR
 How loud to speak, in LUFS such as \-23, for ZONOS3 (default: the model's own)
 .TP
 \fB\-\-steps\fR \fIvalue\fR
-The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2. Fewer are faster and less accurate (default: the model's own: 32, 30 and 10)
+The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2, or the passes that decide the codes of Reverb's. Fewer are faster and less accurate (default: the model's own: 32, 30, 10 and 8)
 .TP
 \fB\-\-guidance\fR \fIvalue\fR
-How far to steer those three toward the text, 1 for not at all (default: the model's own)
+How far to steer the first three of these toward the text, 1 for not at all (default: the model's own)
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, about 75 for every second of OuteTTS's speech (default: 4096, or the model's own)

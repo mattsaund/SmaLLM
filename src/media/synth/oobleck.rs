@@ -1,5 +1,6 @@
 //! Oobleck, the decoder of Stable Audio's VAE, which makes sound of rows of
-//! latents. YuE2's songs come out of one, and MiniMax Music 3's.
+//! latents. YuE2's songs come out of one, and MiniMax Music 3's. The decoder
+//! of Higgs Audio V2's codec is one too, through which Reverb speaks.
 //!
 //! ```text
 //! x = conv7(latents)                  after conv1 in MiniMax Music 3
@@ -22,20 +23,22 @@
 //!
 //! This follows `OobleckDecoder` in YuE2's `modeling_vae.py`, as llama.cpp's
 //! `snake-vae.cpp` does. MiniMax Music 3's vocoder is the same decoder with a
-//! layer before it.
+//! layer before it. The upsamplers of Higgs Audio V2's keep a signal whole,
+//! those of an odd stride too ([`Oobleck::whole`]).
 
 use super::super::Projector;
 use super::waveconv::{Conv, Snake, UpConv};
 use crate::error::{Error, Result};
 
 /// The dilations of the three residual units of each block.
-const DILATIONS: [usize; 3] = [1, 3, 9];
+pub(super) const DILATIONS: [usize; 3] = [1, 3, 9];
 
 /// The tensors of the decoder.
 const NAME: &str = "a.gen.vae";
 
-/// A residual unit: `x += conv1(snake(conv7_d(snake(x))))`.
-struct Unit {
+/// A residual unit: `x += conv1(snake(conv7_d(snake(x))))`. The encoder of
+/// Higgs Audio V2's codec has them too (`higgs.rs`).
+pub(super) struct Unit {
     snake1: Snake,
     around: Conv,
     snake2: Snake,
@@ -45,7 +48,7 @@ struct Unit {
 /// What a residual unit keeps between two pieces: the rows its convolution
 /// still reads, and the rows it has read but not added to yet.
 #[derive(Default)]
-struct UnitState {
+pub(super) struct UnitState {
     around: Option<Vec<f32>>,
     waiting: Vec<f32>,
 }
@@ -54,21 +57,43 @@ impl Unit {
     /// Binds the unit `{name}` of `channels`, whose taps are `dilation` rows
     /// apart.
     fn bind(projector: &Projector, name: &str, channels: usize, dilation: usize) -> Result<Unit> {
+        Unit::bind_by(projector, name, channels, dilation, &|name, dilation| {
+            Conv::dense(projector, name, channels, channels, dilation, 1)
+        })
+    }
+
+    /// [`bind`](Self::bind), where `conv` binds a convolution by its name and
+    /// its dilation, for files that keep them in another order.
+    pub(super) fn bind_by(
+        projector: &Projector,
+        name: &str,
+        channels: usize,
+        dilation: usize,
+        conv: &dyn Fn(&str, usize) -> Result<Conv>,
+    ) -> Result<Unit> {
         let conv = |part: &str, dilation: usize| {
             let name = format!("{name}.{part}");
-            centered(projector, &name, channels, channels, dilation)
+            let bound = conv(&name, dilation)?;
+            match bound.is_centered() && bound.outputs() == channels {
+                true => Ok(bound),
+                false => Err(Error::format(format!("{name} does not fit its unit"))),
+            }
         };
+        let mix = conv("conv2", 1)?;
+        if mix.taps() != 1 {
+            return Err(Error::format(format!("{name}.conv2 has several taps")));
+        }
         Ok(Unit {
             snake1: Snake::bind(projector, &format!("{name}.snake1"), channels)?,
             around: conv("conv1", dilation)?,
             snake2: Snake::bind(projector, &format!("{name}.snake2"), channels)?,
-            mix: conv("conv2", 1)?,
+            mix,
         })
     }
 
     /// The rows out that `piece` completes: those that waited and those of
     /// `piece`, each with the unit's output added, as far as it goes.
-    fn run(
+    pub(super) fn run(
         &self,
         projector: &Projector,
         piece: Vec<f32>,
@@ -195,6 +220,18 @@ impl Oobleck {
         })
     }
 
+    /// The same decoder with upsamplers that keep a signal whole
+    /// ([`UpConv::whole`]): a signal has all the samples of
+    /// [`samples_per_latent`](Self::samples_per_latent) then.
+    pub fn whole(mut self) -> Oobleck {
+        let blocks = self.blocks.into_iter().map(|block| Block {
+            up: block.up.whole(),
+            ..block
+        });
+        self.blocks = blocks.collect();
+        self
+    }
+
     /// The width of a row of latents.
     pub fn latent(&self) -> usize {
         self.latent
@@ -206,9 +243,10 @@ impl Oobleck {
     }
 
     /// The samples a row of latents makes, in each channel: the product of
-    /// the strides. A whole signal has a few less: an upsampler of an odd
-    /// stride makes one row less than that for all it reads, and the ones
-    /// after it make several samples of a row.
+    /// the strides. A signal as a whole has a few less: an upsampler of an odd
+    /// stride makes one row less than that for all it reads, unless it is
+    /// [`whole`](Self::whole), and the ones after it make several samples of a
+    /// row.
     pub fn samples_per_latent(&self) -> usize {
         self.blocks.iter().map(|block| block.up.stride()).product()
     }
@@ -218,7 +256,8 @@ impl Oobleck {
     pub fn samples_of(&self, rows: usize) -> usize {
         self.blocks.iter().fold(rows, |rows, block| {
             let stride = block.up.stride();
-            (rows * stride).saturating_sub(stride % 2)
+            let lost = if block.up.is_whole() { 0 } else { stride % 2 };
+            (rows * stride).saturating_sub(lost)
         })
     }
 
@@ -369,9 +408,10 @@ pub(crate) mod tests {
         Projector::from_gguf(Gguf::from_bytes(file.build()).unwrap(), 3).unwrap()
     }
 
-    /// The decoder in doubles, from its definition, over a whole signal of
-    /// channels, each a list of its rows.
-    struct Oracle<'a>(&'a Projector);
+    /// The decoder in doubles, from its definition, over all of a signal of
+    /// channels, each a list of its rows. The flag says whether its upsamplers
+    /// keep a signal whole.
+    struct Oracle<'a>(&'a Projector, bool);
 
     impl Oracle<'_> {
         fn tensor(&self, name: &str) -> Option<([usize; 3], Vec<f64>)> {
@@ -412,7 +452,8 @@ pub(crate) mod tests {
         }
 
         /// PyTorch's `ConvTranspose1d` of twice as many taps as its stride
-        /// and a padding of half the stride, rounded up.
+        /// and a padding of half the stride, rounded up. To keep the signal
+        /// whole it has an output padding of one where the stride is odd.
         fn up(&self, name: &str, x: &[Vec<f64>]) -> Vec<Vec<f64>> {
             let (dims, weights) = self.tensor(&format!("{name}.weight")).unwrap();
             let [taps, outputs, _] = dims[..] else {
@@ -430,7 +471,8 @@ pub(crate) mod tests {
                         }
                     }
                 }
-                full[cut..full.len() - cut].to_vec()
+                let padding = if self.1 { stride % 2 } else { 0 };
+                full[cut..full.len() - cut + padding].to_vec()
             };
             (0..outputs).map(channel).collect()
         }
@@ -473,9 +515,16 @@ pub(crate) mod tests {
 
     #[test]
     fn sound_follows_its_definition_however_the_latents_are_cut() {
-        for (latent, channels, mapped) in [(3, 2, false), (4, 1, true)] {
+        for (latent, channels, mapped, whole) in [
+            (3, 2, false, false),
+            (4, 1, true, false),
+            (4, 1, false, true),
+        ] {
             let projector = tiny(latent, channels, mapped);
-            let decoder = Oobleck::bind(&projector).unwrap();
+            let mut decoder = Oobleck::bind(&projector).unwrap();
+            if whole {
+                decoder = decoder.whole();
+            }
             assert_eq!((decoder.latent(), decoder.channels()), (latent, channels));
             assert_eq!(decoder.samples_per_latent(), 6);
             for rows in [1, 2, 30] {
@@ -486,9 +535,9 @@ pub(crate) mod tests {
                         channel.map(|&v| f64::from(v)).collect()
                     })
                     .collect();
-                let want = Oracle(&projector).decode(&wide);
+                let want = Oracle(&projector, whole).decode(&wide);
                 assert_eq!(want[0].len(), decoder.samples_of(rows));
-                assert_eq!(want[0].len(), rows * 6 - 2);
+                assert_eq!(want[0].len(), rows * 6 - if whole { 0 } else { 2 });
                 for piece in [1, 4, 7, 30] {
                     let mut state = OobleckState::default();
                     let mut sound = Vec::new();

@@ -68,6 +68,11 @@ impl Category {
     }
 }
 
+/// The major class of `c`: `'L'` for letters, `'N'` for numbers, and so on.
+pub(crate) fn major_class(c: char) -> char {
+    category(c).major()
+}
+
 /// Unicode general category L.
 pub(crate) fn is_letter(c: char) -> bool {
     if c.is_ascii() {

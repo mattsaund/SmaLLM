@@ -1173,7 +1173,7 @@ fn transposed(
 
 /// The ELU of every value, `x` or `e^x - 1` below zero, as Mimi's
 /// activations are, on the projector's threads for long rows.
-fn elu(projector: &Projector, x: &mut [f32]) {
+pub(super) fn elu(projector: &Projector, x: &mut [f32]) {
     let each = |piece: &mut [f32]| piece.iter_mut().for_each(|value| *value = elu_of(*value));
     if x.len() < 1 << 16 {
         return each(x);

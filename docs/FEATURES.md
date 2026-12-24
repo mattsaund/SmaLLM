@@ -6,9 +6,9 @@ short version, and `man smallm` has every command, option and chat command.
 ## What it runs
 
 **Models.** 190 of the 191 architectures that llama.cpp b13642 names, GPT-J
-included, which llama.cpp names but cannot run. One more is `clip`, the encoders
-and synthesizers in `mmproj` files. 102 of its 104 kinds run: all 81 encoders of
-images and sounds, and 21 that speech models need.
+included, which llama.cpp names but cannot run. The last one is `clip`, the
+encoders and synthesizers in `mmproj` files. All 104 of its kinds run: 81
+encoders of images and sounds, and 23 that speech models need.
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
@@ -37,8 +37,8 @@ images and sounds, and 21 that speech models need.
   models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Phonon,
-  Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni
-  and Soprano speak through the synthesizers of their mmproj files, as
+  Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, Reverb,
+  LFM3-Omni and Soprano speak through the synthesizers of their mmproj files, as
   `llama-tts` has them.
   YuE2 and MiniMax Music 3 sing with theirs. Hibiki, made like Moshi, says in
   English what it hears in French.
@@ -187,6 +187,7 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Chatterbox Turbo | English | The one of its file, or cloned |
 | Fish S2 Pro | Many | Cloned, or as many as speak in the text |
 | Drama 3 | Many | Cloned, or up to 16 it makes up |
+| Reverb | 7, with `--lang` | Those of its file, or cloned, at any `--speed` |
 | LFM3-Omni | 18, with `--lang` | `female` or `male` |
 | Soprano | English | Its own |
 | YuE2, MiniMax Music 3 | Songs in many | What they make of the style |
@@ -196,15 +197,23 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 those it has. It also takes a WAV file of someone speaking, for the models
 that clone a voice: ten seconds are plenty. Fish S2 Pro, Drama 3 and Qwen3-TTS
 clone it better when `--voice-text` gives the words of the recording, which
-Qwen3-TTS takes with a file that has the encoder for them. Clone your own
-voice, or that of someone who agreed to it. Kokoro, tiny-voca and ZONOS3 write
-numbers, money, times and dates out as words. Give the others words.
+Qwen3-TTS takes with a file that has the encoder for them. Reverb cannot do
+without them. Clone your own voice, or that of someone who agreed to it. Kokoro,
+tiny-voca and ZONOS3 write numbers, money, times and dates out as words. Give the
+others words.
 
 Drama 3 and Fish S2 Pro have several people speak in one text, and take
 directions in brackets: `"<|speaker:0|> Did you hear? <|speaker:1|> [laughs]
 No."` They speak a long text in parts of about 300 bytes, each with earlier
 ones in mind, so that it can be as long as it needs to be. Chatterbox Turbo
 says a long text in such parts too, each on its own.
+
+Reverb does not speak from beginning to end. It decides the sound of a whole text
+in ten passes, the surest parts first, and `--steps 4` leaves six of them. It
+speaks German, English, Spanish, French, Italian, Polish and Portuguese, and
+takes the one that its voice's name begins with unless `--lang` says otherwise:
+`smallm speak Reverb-TTS "Guten Morgen." --voice de_male_standard`. A text of
+more than half a minute is spoken in parts of a quarter.
 
 YuE2 and MiniMax Music 3 write songs of up to six minutes, in stereo. Their text
 has the style and the words under headings of their own:
@@ -260,8 +269,9 @@ made, so that a player at the other end of a pipe starts early:
 `smallm speak ZONOS3-Mini "Hello there." -o - --stream | mpv -`. Fish S2 Pro,
 Drama 3, Qwen3-TTS, Pocket TTS, Phonon, VoxCPM2, ZONOS3 and LFM3-Omni come a
 third to half a second at a time, Kokoro, Soprano and Chatterbox Turbo a
-sentence or so, and MiniMax Music 3 a window of the song. YuE2 needs all of a
-song for its sound, which comes in pieces close to the end.
+sentence or so, Reverb a part of a long text, and MiniMax Music 3 a window of the
+song. YuE2 needs all of a song for its sound, which comes in pieces close to the
+end.
 
 **A server that speaks.** `smallm serve ZONOS3-Mini` says texts at
 `/v1/audio/speech` in OpenAI's shape and at `/tts` in llama.cpp's, a WAV file

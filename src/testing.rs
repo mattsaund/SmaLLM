@@ -398,9 +398,11 @@ pub(crate) struct TinyModel {
     pub seed: u64,
     /// Texts of some control tokens, instead of plain words.
     pub controls: Vec<(usize, &'static str)>,
-    /// More settings of the file, texts and numbers, by their whole names.
+    /// More settings of the file, texts, numbers and flags, by their whole
+    /// names.
     pub texts: Vec<(&'static str, &'static str)>,
     pub numbers: Vec<(&'static str, u32)>,
+    pub flags: Vec<(&'static str, bool)>,
     /// Leaves out the output matrix, so that the token embeddings serve as
     /// that (Gemma, Llama 3.2).
     pub tied: bool,
@@ -545,6 +547,7 @@ impl TinyModel {
             controls: Vec::new(),
             texts: Vec::new(),
             numbers: Vec::new(),
+            flags: Vec::new(),
             tied: false,
             folded: (0, false),
         };
@@ -956,6 +959,9 @@ impl TinyModel {
         }
         for (key, number) in &self.numbers {
             builder.u32(key, *number);
+        }
+        for (key, flag) in &self.flags {
+            builder.bool(key, *flag);
         }
         builder
             .string("general.architecture", arch)

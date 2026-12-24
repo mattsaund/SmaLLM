@@ -21,6 +21,7 @@ use super::weights::MixerWeights;
 use crate::error::Result;
 use crate::kernels::Kernels;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 /// One conversation's state.
@@ -42,12 +43,33 @@ pub(super) struct Context {
     /// The scales that the model's adapters have at each place, those in the
     /// context and those to come.
     pub applied: Applied,
+    /// Positions that get more attention than the model gives them by itself.
+    pub lean: Option<Lean>,
     /// Where the context may be cut back to without reading tokens again,
     /// for models that free parts of their cache: positions from here on.
     /// Absent until an answer is started, and then nothing is freed.
     anchor: Option<usize>,
     /// Set while a prompt is read, when its positions are not yet an anchor.
     prompting: bool,
+}
+
+/// Positions of a context, and what is added to each score that attention
+/// gives one of them, once it is scaled. Reverb leans on the voice it speaks
+/// in this way.
+#[derive(Clone, Debug)]
+pub(super) struct Lean {
+    pub positions: Range<usize>,
+    pub bias: f32,
+}
+
+impl Lean {
+    /// Adds to `scores`, which are those of the positions from `first` on.
+    pub fn add(&self, first: usize, scores: &mut [f32]) {
+        let at = |position: usize| position.clamp(first, first + scores.len()) - first;
+        let (start, end) = (at(self.positions.start), at(self.positions.end));
+        let leaned = scores.get_mut(start..end).into_iter().flatten();
+        leaned.for_each(|score| *score += self.bias);
+    }
 }
 
 /// How far back each layer of the key/value cache reaches, one entry per
@@ -180,6 +202,7 @@ impl Context {
             tokens: Vec::new(),
             media: Vec::new(),
             applied,
+            lean: None,
             anchor: None,
             prompting: false,
         }
@@ -208,7 +231,7 @@ impl Context {
 
     /// Places `range` of the context as a prompt, to be read again: the
     /// tokens and the media among them, which `range` must not cut.
-    pub fn prompt_of(&self, range: std::ops::Range<usize>) -> Prompt {
+    pub fn prompt_of(&self, range: Range<usize>) -> Prompt {
         let mut prompt = Prompt::default();
         let mut at = range.start;
         for span in &self.media {

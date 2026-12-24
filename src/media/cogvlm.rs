@@ -74,7 +74,7 @@ impl CogVlm {
             settings.eps,
             Activation::GeluErf,
         )?;
-        vit.norm_after = true;
+        vit.norms = vit::Norms::Outputs;
         let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
         let side = common.image_size / common.patch_size;
         let positions = vit::matrix_of(projector, "v.position_embd.weight", side * side + 1)?;

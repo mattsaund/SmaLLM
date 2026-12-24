@@ -256,8 +256,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       sounds of any length, whole or while they are recorded.
 - [x] Fish Realtime's encoder of sounds, `fish_rt_a`.
 - [ ] Rows of Fish Realtime's encoder while someone speaks, a second at a time, as llama.cpp's streams make them.
-- [ ] Reverb: the encoder of its speakers, `reverb_spkenc`, and its voices.
-- [ ] Numbers, amounts and dates as words before Phonon and Pocket TTS read them, as Phonon's own runtime does.
+- [x] Reverb: its voices, and the encoder of its speakers, `reverb_spkenc`.
+- [ ] Numbers, amounts and dates as words before Phonon, Pocket TTS and Reverb read them, as Phonon's own runtime
+      does and Verbalis for Reverb.
 - [ ] The other 15 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
       to read the options and a calibration of its own. SmaLLM has Clef, Clef Omni and vLLM's Decision 2.
 - [x] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's

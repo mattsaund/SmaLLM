@@ -282,6 +282,58 @@ fn blocks_beside_a_model_go_on_from_what_it_keeps() {
 }
 
 #[test]
+fn passes_after_a_prompt_that_was_read_at_once() {
+    // The oracle reads both as a model whose rows see each other in two
+    // ranges, the prompt's and those of a pass. A long prompt goes through
+    // the cache in blocks.
+    let long: Vec<u32> = (0..150).map(|i| (i * 7 + 3) % 32).collect();
+    for prompt in [&HEAD[..], &long[..]] {
+        let model = load(&spec("qwen3"));
+        let d = model.config().n_embd;
+        let mut config = model.config().clone();
+        config.causal = false;
+        let file = Gguf::from_bytes(spec("qwen3").build()).unwrap();
+        let both_ways = Arc::new(Model::of_blocks(file, config).unwrap());
+        let settings = SessionConfig {
+            threads: 2,
+            batch: 4,
+            cache: CacheType::F32,
+            ..Default::default()
+        };
+        assert!(Session::new(Arc::clone(&both_ways), settings.clone()).is_err());
+        let mut session = Session::that_keeps(Arc::clone(&both_ways), settings).unwrap();
+        session
+            .read_together(&embeddings(&model, prompt))
+            .expect("the prompt is read");
+        let target: Vec<u32> = [&MIDDLE[..], &TAIL].concat();
+        let rows = embeddings(&model, &target);
+        let len = prompt.len();
+        let end = len + target.len();
+        // Without a lean, with one, and without it again.
+        for lean in [None, Some((1..len, 1.0)), Some((0..2, -0.7)), None] {
+            let (on, bias) = lean.clone().unwrap_or((0..0, 1.0));
+            session.lean_on(on, bias);
+            let mut states = Vec::new();
+            session
+                .eval_together(&rows, |_, row| states.extend_from_slice(row))
+                .unwrap();
+            assert_eq!(session.tokens().len(), len, "a pass leaves nothing");
+            let places = Places {
+                together: vec![0..len, len..end],
+                lean: lean.map(|(on, bias)| (len..end, on, f64::from(bias))),
+                ..Places::default()
+            };
+            let tokens = [prompt, &target].concat();
+            let expected = oracle::logits_placed(&model, &tokens, places);
+            let reader = super::session(&model, 1, 4, None);
+            let last = reader.logits_of(&states[states.len() - d..]).unwrap();
+            let error = relative_error(&last, &expected);
+            assert!(error < 2e-4, "after {len} rows: error {error}");
+        }
+    }
+}
+
+#[test]
 fn a_pair_of_sessions_reads_what_each_reads_alone() {
     // Batches of four hold two rows of each session, and those of one none.
     for batch in [1, 4, 32] {

@@ -222,10 +222,12 @@ mod oracle {
     /// Where rows stand where they are not where text would, for
     /// [`logits_placed`]: the rotary position of every row, four numbers
     /// each (M-RoPE), and rows of media that attend to each other both ways.
+    /// Some rows may lean on some positions, by what is added to their scores.
     #[derive(Clone, Default)]
     pub struct Places {
         pub axes: Vec<[usize; 4]>,
         pub together: Vec<Range<usize>>,
+        pub lean: Option<(Range<usize>, Range<usize>, f64)>,
     }
 
     thread_local! {
@@ -241,6 +243,18 @@ mod oracle {
             places.as_ref()?.axes.get(position).copied()
         });
         placed.unwrap_or([position, position, position, 0])
+    }
+
+    /// What is added to the score that row `row` gives position `position`.
+    fn lean_of(row: usize, position: usize) -> f64 {
+        PLACES.with(|places| {
+            let places = places.borrow();
+            let lean = places.as_ref().and_then(|places| places.lean.as_ref());
+            match lean {
+                Some((rows, on, bias)) if rows.contains(&row) && on.contains(&position) => *bias,
+                _ => 0.0,
+            }
+        })
     }
 
     /// One past the last row that row `position` sees: the next one, or the
@@ -1391,7 +1405,7 @@ mod oracle {
                                 0.0 => score,
                                 cap => cap * (score / cap).tanh(),
                             };
-                            score - slope * position.abs_diff(j) as f64
+                            score - slope * position.abs_diff(j) as f64 + lean_of(position, j)
                         })
                         .collect();
                     // A sink counts in the softmax's total as one more

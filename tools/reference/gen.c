@@ -95,6 +95,13 @@
 // condition. `wav` reads the conditions of a window. REF_STEPS sets the steps
 // of the flow for both of these models.
 //
+// Reverb's loop writes no tokens. It decides the codes of a whole speech in a
+// number of passes, REF_STEPS and two more. A `row` line has the codes of all
+// the frames before each pass, eight for a frame, with 1024 for one that is
+// still open, and STATES.f32 the hidden states of all the frames after each.
+// The codes of the speech are those of the last `wav` lines, whose frames
+// overlap by 16 on each side of 64.
+//
 // REF_CPU_BACKEND names the CPU backend to load, as for ref.c, REF_THREADS
 // the threads (8 by default), and REF_SEED the seed of the synthesizer's
 // random numbers (42 by default). REF_TEMP sets the temperature of what the
@@ -110,7 +117,9 @@
 // files at the model's rate, since llama.cpp resamples others its own way.
 // REF_SPEAKER_TEXT has the words of the recording, for the models that read
 // them. Without either, the file's first voice speaks, as in llama-tts, if it
-// has one. REF_SPEED says how fast (1 by default).
+// has one. REF_SPEED says how fast (1 by default), and REF_LANG in which
+// language, for the models that are told: llama.cpp takes English for Reverb,
+// whatever the voice speaks.
 //
 // The greedy pick leaves out the model's suppressed tokens, as llama-tts's
 // sampler does. REF_PENALTY, above 1, divides the logits of the tokens
@@ -350,6 +359,7 @@ static const char * kind_name(enum mtmd_gen_audio_type type) {
         case MTMD_GEN_AUDIO_TYPE_KOKORO:         return "kokoro";
         case MTMD_GEN_AUDIO_TYPE_TINY_VOCA:      return "tiny_voca";
         case MTMD_GEN_AUDIO_TYPE_VOXCPM2:        return "voxcpm2";
+        case MTMD_GEN_AUDIO_TYPE_REVERB:         return "reverb";
         default:                                 return "none";
     }
 }
@@ -442,8 +452,10 @@ int32_t mtmd_gen_audio_process(mtmd_context * ctx, mtmd_gen_state * state,
     if (trace && inp->codes && inp->n_codes > 0) {
         print_codes(inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV ? "wav" : "row", inp->codes, inp->n_codes);
     }
-    if (trace && head_states && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE && !inp->codes && inp->embd) {
-        fwrite(inp->embd, sizeof(float), (size_t) traced_width, head_states);
+    if (trace && head_states && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE && !inp->codes) {
+        if (inp->embd) fwrite(inp->embd, sizeof(float), (size_t) traced_width, head_states);
+        // Reverb's heads read the states of all the frames at once.
+        else if (inp->feats) fwrite(inp->feats, sizeof(float), inp->n_feats, head_states);
     }
     const int32_t failed = process(ctx, state, inp, out);
     if (!failed && song_latents && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
@@ -804,6 +816,8 @@ int main(int argc, char ** argv) {
     const bool song = about.type == MTMD_GEN_AUDIO_TYPE_YUE2 || music3;
     cp.n_ctx = song ? (uint32_t) llama_model_n_ctx_train(model) : 4096;
     cp.n_batch = 4096;
+    // Reverb's prompt, and the frames of a pass, see each other in one batch.
+    if (about.type == MTMD_GEN_AUDIO_TYPE_REVERB) cp.n_ubatch = 2048;
     cp.embeddings = true;
     cp.no_perf = true;
     if (is_guided(model)) {
@@ -870,6 +884,7 @@ int main(int argc, char ** argv) {
     inp.seed = seed;
     inp.speaker_ref = speaker;
     inp.speaker_ref_text = getenv("REF_SPEAKER_TEXT");
+    inp.lang = getenv("REF_LANG");
     inp.flow_steps = steps;
     inp.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
     FILE * states = argc > 6 ? fopen(argv[6], "wb") : NULL;
@@ -878,7 +893,7 @@ int main(int argc, char ** argv) {
     trace = true;
     traced_width = n_embd;
     trace_tower = about.type == MTMD_GEN_AUDIO_TYPE_DRAMA3;
-    if (about.type == MTMD_GEN_AUDIO_TYPE_ZONOS3 || trace_tower) {
+    if (about.type == MTMD_GEN_AUDIO_TYPE_ZONOS3 || about.type == MTMD_GEN_AUDIO_TYPE_REVERB || trace_tower) {
         head_states = states;
         states = NULL;
     }
@@ -923,7 +938,8 @@ int main(int argc, char ** argv) {
     for (bool stop = false; !stop && (most <= 0 || frames < most);) {
         if (n_tokens < (most > 0 ? most + 1 : 65536)) tokens[n_tokens++] = sampled;
         if (penalized) penalized[sampled] = true;
-        memcpy(given, hidden, (size_t) n_embd * sizeof(float));
+        // Reverb's prompt is all it reads, and leaves no state.
+        if (hidden) memcpy(given, hidden, (size_t) n_embd * sizeof(float));
         const float * next = NULL;
         if (mtmd_helper_gen_audio_step_gen(gen, sampled, hidden, &next, &stop) != 0) {
             fprintf(stderr, "\nstep %d failed\n", frames);

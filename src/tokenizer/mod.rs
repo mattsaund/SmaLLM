@@ -43,7 +43,7 @@ mod wordpiece;
 /// does (`str.isalnum`).
 pub(crate) use compose::decompose_first as without_accent;
 pub(crate) use regex::Regex;
-pub(crate) use unicode::{is_letter, is_number};
+pub(crate) use unicode::{is_letter, is_number, major_class};
 
 use std::borrow::Cow;
 use std::ops::Range;

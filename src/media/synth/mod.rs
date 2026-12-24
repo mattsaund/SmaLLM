@@ -53,6 +53,8 @@
 //! | `yue2.rs`       | YuE2: the codes of a song to latents, by flow matching.       |
 //! | `music3.rs`     | MiniMax Music 3: codes, a flow over windows, and stereo sound. |
 //! | `oobleck.rs`    | Oobleck, which makes sound of latents, in pieces.             |
+//! | `reverb.rs`     | Reverb: the rows and scores of its codes, and their sound.    |
+//! | `higgs.rs`      | Its encoder of sound to codes, to clone a voice with.         |
 
 mod audiovae;
 mod campplus;
@@ -66,6 +68,7 @@ mod drama3;
 mod ecapa;
 mod fish;
 mod hift;
+mod higgs;
 pub mod kokoro;
 mod lettersound;
 mod lfm3codec;
@@ -79,6 +82,7 @@ mod pocket;
 mod predictor;
 mod qwen3tts;
 mod random;
+pub mod reverb;
 mod s3tokenizer;
 mod soprano;
 mod stack;
@@ -99,6 +103,7 @@ pub use dacencoder::{DAC_RATE, DacEncoder};
 pub use drama3::{Drama3, Drama3State};
 pub use ecapa::Ecapa;
 pub use fish::FishS2;
+pub use higgs::{HIGGS_RATE, HiggsEncoder};
 pub use kokoro::Kokoro;
 pub use lfm3codec::{Codec, CodecStream};
 pub use lfm3speech::{DepthDecoder, Frame, Sampling};
@@ -113,6 +118,8 @@ pub(crate) use predictor::sample;
 pub use predictor::{CodeFrame, CodeSampling, Nucleus};
 pub use qwen3tts::Qwen3Tts;
 pub use random::{DEFAULT_SEED, Mt19937, Normal, below, shuffle, uniform_f32, uniform_f64};
+pub(crate) use reverb::CODEBOOKS as REVERB_CODEBOOKS;
+pub use reverb::{Reverb, ReverbVoice};
 pub use soprano::Vocos;
 pub use tinyvoca::TinyVoca;
 pub use voxcpm2::VoxCpm2;
@@ -125,7 +132,7 @@ use crate::error::{Error, Result};
 /// The kinds of synthesizers that llama.cpp runs, by its names, with the
 /// rate of the sound each makes and its channels, from
 /// `mtmd_gen_audio_get_info` in `tools/mtmd/mtmd.cpp`.
-const KINDS: [(&str, u32, u16); 14] = [
+const KINDS: [(&str, u32, u16); 15] = [
     ("qwen3tts_gen", 24_000, 1),
     ("pockettts_gen", 24_000, 1),
     ("moshi_gen", 24_000, 1),
@@ -140,6 +147,7 @@ const KINDS: [(&str, u32, u16); 14] = [
     ("voxcpm2_gen", 48_000, 1),
     ("kokoro", 24_000, 1),
     ("tiny_voca", 24_000, 1),
+    ("reverb_gen", 24_000, 1),
 ];
 
 /// The samples a second and the channels of the sound that a synthesizer
@@ -199,6 +207,9 @@ pub enum Synth {
     /// MiniMax Music 3's decoder of codes, its flow, which makes latents of
     /// the hidden states behind them, and their decoder.
     Music3(Box<Music3>),
+    /// Reverb's rows of codes and the heads that score them, and Higgs Audio
+    /// V2's decoder of codes.
+    Reverb(Box<Reverb>),
 }
 
 impl Synth {
@@ -238,6 +249,7 @@ impl Synth {
             "chatterbox" => Ok(Synth::Chatterbox(Box::new(Chatterbox::bind(projector)?))),
             "yue2_gen" => Ok(Synth::Yue2(Box::new(Yue2::bind(projector)?))),
             "minimax_music3_gen" => Ok(Synth::Music3(Box::new(Music3::bind(projector)?))),
+            "reverb_gen" => Ok(Synth::Reverb(Box::new(Reverb::bind(projector)?))),
             _ => Err(Error::unsupported(format!(
                 "a synthesizer of the kind '{kind}', which llama.cpp does not know either"
             ))),
@@ -261,6 +273,7 @@ impl Synth {
             Synth::Chatterbox(_) => "chatterbox",
             Synth::Yue2(_) => "yue2_gen",
             Synth::Music3(_) => "minimax_music3_gen",
+            Synth::Reverb(_) => "reverb_gen",
         }
     }
 

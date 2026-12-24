@@ -872,6 +872,7 @@ fn synth_waves_match_the_reference() {
                 .expect("a wave")
         }
         Synth::Zonos3(zonos3) => zonos3.wave(&projector, &numbers(rows)).expect("a wave"),
+        Synth::Reverb(reverb) => reverb.wave(&projector, &numbers(rows)).expect("a wave"),
         Synth::VoxCpm2(voxcpm2) => voxcpm2.wave(&projector, &floats(rows)).expect("a wave"),
         // From the latents, which `gen speak` writes. llama.cpp cuts them
         // into parts that overlap, and SmaLLM decodes them as a whole.
@@ -1272,7 +1273,7 @@ fn tower_codes_match_the_reference() {
 ///
 /// Who speaks is what `gen` was told: `REF_SPEAKER` names a recording of a
 /// voice to clone, `REF_SPEAKER_TEXT` has the words of it, `REF_VOICE` names a
-/// voice of the file, and `REF_SPEED` the pace.
+/// voice of the file, `REF_SPEED` the pace, and `REF_LANG` the language.
 ///
 /// It holds the ids of the text to those `gen` printed, then prints where
 /// the tokens part, if they do, and how far apart the waves are, and their
@@ -1315,6 +1316,12 @@ fn tower_codes_match_the_reference() {
 /// [`synth_waves_match_the_reference`]. All of this goes for tiny-voca too,
 /// whose sentences share the noise of one seed.
 ///
+/// Reverb decides the codes of a speech in passes over all of its frames, with
+/// noise of the seed, and `REF_STEPS` sets how many. The codes here are held to
+/// those that `gen`'s `wav` lines decode. A code that is nearly a tie goes either
+/// way, and the passes after it see it: with both files in floats and `gen` of
+/// the patched build, most texts give the same codes.
+///
 /// `REF_PENALTY` is what `gen` had: Chatterbox's talker repeats itself
 /// without its penalty of 1.2. `SMALLM_THREADS` sets the threads, one per
 /// core by default.
@@ -1354,6 +1361,9 @@ fn speech_matches_the_reference() {
         let speed = speed.parse().expect("a speed");
         voice.set_speed(speed).expect("the speed is set");
     }
+    if let Some(language) = given("REF_LANG") {
+        voice.set_language(&language).expect("a language");
+    }
     let text = std::fs::read_to_string(text).expect("a text");
     let text = text.trim_end_matches(['\n', '\r']);
     let printed = std::fs::read_to_string(printed).expect("what gen printed");
@@ -1370,14 +1380,19 @@ fn speech_matches_the_reference() {
     }
 
     let mut options = voice.options();
-    options.sampler = match voice.kind() == "zonos3_gen" {
+    options.steps = given("REF_STEPS").map_or(0, |steps| steps.parse().expect("the steps"));
+    options.sampler = match voice.kind() {
         // Its own settings, at llama.cpp's temperature and seed.
-        true => smallm::SamplerConfig {
+        "zonos3_gen" => smallm::SamplerConfig {
             temperature: ref_temp(),
             seed,
             ..options.sampler
         },
-        false => smallm::SamplerConfig {
+        "reverb_gen" => smallm::SamplerConfig {
+            seed,
+            ..options.sampler
+        },
+        _ => smallm::SamplerConfig {
             temperature: 0.0,
             repeat_penalty: penalty,
             repeat_last_n: usize::MAX,
@@ -1492,6 +1507,64 @@ fn speech_matches_the_reference() {
         println!("{made} patches here, {theirs} in llama.cpp's");
         assert_eq!(made, theirs, "as many patches");
         assert!(spectra > 10.0, "the same patches sound different");
+        return;
+    }
+    if voice.kind() == "reverb_gen" {
+        // `gen` prints the frames of a part of the text for every pass, the
+        // main ones and two more. At the end it prints the tiles of each part
+        // that it decodes: 64 frames, with 16 more on each side where the part
+        // has them.
+        const CODEBOOKS: usize = 8;
+        let lines = |start: &'static str| {
+            let lines = printed
+                .lines()
+                .filter_map(move |line| line.strip_prefix(start));
+            lines.map(|line| {
+                let codes = line.split_whitespace();
+                codes
+                    .map(|code| code.parse().unwrap())
+                    .collect::<Vec<u32>>()
+            })
+        };
+        let passes = 2 + if options.steps == 0 { 8 } else { options.steps };
+        let (mut theirs, mut tiles) = (Vec::new(), lines("wav "));
+        for part in lines("row ").step_by(passes) {
+            for at in (0..part.len() / CODEBOOKS).step_by(64) {
+                let tile = tiles.next().expect("as many tiles as the parts have");
+                let codes = tile.iter().skip(at.min(16) * CODEBOOKS);
+                theirs.extend(codes.take(64 * CODEBOOKS));
+            }
+        }
+        assert_eq!(ours.len(), theirs.len(), "the codes of as many frames");
+        let same = |codebooks: std::ops::Range<usize>| {
+            let pairs = ours.iter().zip(&theirs).enumerate();
+            let of = pairs.filter(|(at, _)| codebooks.contains(&(at % CODEBOOKS)));
+            let (same, all) = of.fold((0, 0), |(same, all), (_, (a, b))| {
+                (same + usize::from(a == b), all + 1)
+            });
+            same as f64 / f64::from(all.max(1))
+        };
+        println!(
+            "of {} frames {:.1}% of the codes of the first two codebooks are the same, {:.1}% \
+             of the next two and {:.1}% of the last four",
+            ours.len() / CODEBOOKS,
+            100.0 * same(0..2),
+            100.0 * same(2..4),
+            100.0 * same(4..8)
+        );
+        let differs = |&at: &usize| ours[at] != theirs[at];
+        let places: Vec<usize> = (0..ours.len()).filter(differs).collect();
+        if let Some(first) = places.first() {
+            println!(
+                "{} codes differ, the first in frame {}, codebook {}",
+                places.len(),
+                first / CODEBOOKS,
+                first % CODEBOOKS
+            );
+        }
+        if *ours == theirs {
+            assert!(spectra > 30.0, "the same codes sound different");
+        }
         return;
     }
     if !voice.needs_session() {
@@ -2282,8 +2355,8 @@ fn speaker_rows_match_the_reference() {
     assert!(found.cosine > 0.999, "the rows point elsewhere");
 }
 
-/// Compares the codes that the encoder of Fish Audio's codec makes of a
-/// recording with llama.cpp's, from `tools/reference/gen.c`:
+/// Compares the codes that the encoder of Fish Audio's codec, or of Reverb's,
+/// makes of a recording with llama.cpp's, from `tools/reference/gen.c`:
 ///
 /// ```sh
 /// REF_SPEAKER=clip.f32 gen ref model.gguf mmproj.gguf rows.f32 > reference.txt
@@ -2291,15 +2364,15 @@ fn speaker_rows_match_the_reference() {
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
 ///
-/// The clip is raw samples at 44.1 kHz, so that both read the same ones.
-/// llama.cpp prints the codes, and the rows are those its backbone reads of
-/// them. A code that is a near tie may differ, and then those after it in
-/// its frame do.
+/// The clip is raw samples at 44.1 kHz, or at 24 kHz for Reverb, so that both
+/// read the same ones. llama.cpp prints the codes, and the rows are those its
+/// backbone reads of them. A code that is a near tie may differ, and then those
+/// after it in its frame do.
 #[test]
 #[ignore = "needs an mmproj file and reference files, see above"]
 fn codec_codes_match_the_reference() {
-    use smallm::media::Projector;
-    use smallm::media::synth::{DacEncoder, Synth};
+    use smallm::media::synth::{DAC_RATE, DacEncoder, HIGGS_RATE, HiggsEncoder, Synth};
+    use smallm::media::{Kind, Projector};
     let Ok(spec) = std::env::var("SMALLM_COMPARE_DAC") else {
         eprintln!("set SMALLM_COMPARE_DAC to \"mmproj clip reference rows\"");
         return;
@@ -2309,10 +2382,21 @@ fn codec_codes_match_the_reference() {
         panic!("SMALLM_COMPARE_DAC needs four paths: mmproj, clip, reference, rows");
     };
     let projector = Projector::open(projector).expect("the mmproj file loads");
-    let encoder = DacEncoder::bind(&projector).expect("an encoder");
+    let kind = projector.settings(Kind::Sound).expect("an encoder");
     let samples = floats(clip);
     let start = std::time::Instant::now();
-    let codes = encoder.encode(&projector, &samples);
+    let (codes, groups, rate) = match kind.projector.as_str() {
+        "reverb_spkenc" => {
+            let encoder = HiggsEncoder::bind(&projector).expect("an encoder");
+            let codes = encoder.encode(&projector, &samples).expect("codes");
+            (codes, encoder.groups(), HIGGS_RATE)
+        }
+        _ => {
+            let encoder = DacEncoder::bind(&projector).expect("an encoder");
+            let codes = encoder.encode(&projector, &samples);
+            (codes, encoder.groups(), DAC_RATE)
+        }
+    };
     let took = start.elapsed().as_secs_f64();
     let printed = std::fs::read_to_string(reference).expect("the printed codes");
     let line = printed.lines().find_map(|line| line.strip_prefix("codes "));
@@ -2322,23 +2406,26 @@ fn codec_codes_match_the_reference() {
         .map(|code| code.parse().expect("a code"))
         .collect();
     assert_eq!(codes.len(), theirs.len(), "as many frames");
-    let groups = encoder.groups();
     let same = codes.iter().zip(&theirs).filter(|(a, b)| a == b).count();
     let frames = codes.chunks(groups).zip(theirs.chunks(groups));
     let whole = frames.clone().filter(|(a, b)| a == b).count();
     println!(
         "{:.1} s in {took:.2} s: {same} of {} codes are the same, {whole} of {} frames",
-        samples.len() as f64 / 44_100.0,
+        samples.len() as f64 / f64::from(rate),
         codes.len(),
         codes.len() / groups
     );
     for (frame, (a, b)) in frames.enumerate().filter(|(_, (a, b))| a != b).take(8) {
         println!("frame {frame}: {a:?}, not {b:?}");
     }
-    if let Ok(Synth::FishS2(synth)) = Synth::bind(&projector) {
+    let row = match Synth::bind(&projector) {
+        Ok(Synth::FishS2(synth)) => Some(synth.row(&projector, &theirs[..groups])),
+        Ok(Synth::Reverb(synth)) => Some(synth.rows(&projector, &theirs[..groups])),
+        _ => None,
+    };
+    if let Some(row) = row {
         let reference = floats(rows);
-        let row = synth.row(&projector, &theirs[..groups]);
-        let found = agreement(&row, &reference[..synth.width()]);
+        let found = agreement(&row, &reference[..row.len()]);
         println!(
             "the backbone's row of the first frame: cosine {:.7}",
             found.cosine

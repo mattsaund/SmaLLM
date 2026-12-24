@@ -1260,6 +1260,21 @@ drops the parts between the first and the latest when the context is full.
 Drama 3 always reads those two again before the next, as its makers' servers
 do.
 
+Reverb writes nothing in order. Its language model is a Qwen3 that reads both
+ways, and decides the codes of a whole speech in passes over all of its frames,
+each of eight codes. The prompt, the words and the frames of the voice, does not
+see the speech. So it is read once, and its keys and values stay in the cache
+(`Session::that_keeps`). Each pass reads the frames after it, which see each
+other, and leaves nothing behind (`eval_together`). Eight main passes decide the
+first two codes of each frame, the surest ones first, and open some again that
+the model has come to doubt. Two more passes fill in the other six, and in those
+the speech pays more attention to the voice: `Session::lean_on` adds a bias to
+the scores of its places before the softmax. How long a speech is follows from
+the letters of the text and the pace of the voice (`speech/reverbtext.rs`). The
+sound is made by the decoder of Higgs Audio's codec, an Oobleck. With both
+engines in floats, and llama.cpp given the bias that it lacks, a text gets the
+same codes to the last one.
+
 VoxCPM2 and Chatterbox Turbo match flows: noise becomes latents, or a mel
 spectrogram, in a few steps of a small transformer. VoxCPM2 does that for
 each hidden state of its language model, 0.16 seconds at a time, and its
@@ -1305,7 +1320,11 @@ Drama 3 read the recording as codes of their own codec (`dacencoder.rs`), as if
 they had said it themselves. Qwen3-TTS does so too where the words of the
 recording are given, with an encoder and a quantizer built like Mimi's. Its
 decoder goes on from the recording as well, so that the new speech follows the
-old without a seam. Chatterbox Turbo needs three encoders: one tells the talker
+old without a seam. Reverb's encoder (`higgs.rs`) hears a recording twice, as a
+wave for how it sounds and through a HuBERT for what it says, and eight codebooks
+write both down, each what the ones before it left. It reads the first layers a
+second at a time, which gives the same codes and keeps their memory small.
+Chatterbox Turbo needs three encoders: one tells the talker
 who speaks (`voiceencoder.rs`), one writes the recording as speech tokens
 (`s3tokenizer.rs`), and one tells the flow whose voice to make (`campplus.rs`).
 

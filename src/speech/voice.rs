@@ -25,6 +25,7 @@ use super::music3::Music3;
 use super::pocket::Pocket;
 use super::qwen3tts::Qwen3Tts;
 use super::reply::{Form, Reply};
+use super::reverb::Reverb;
 use super::soprano::Soprano;
 use super::tinyvoca::TinyVoca;
 use super::voxcpm2::VoxCpm2;
@@ -58,6 +59,7 @@ enum Family {
     Chatterbox(Box<Chatterbox>),
     Yue2(Box<Yue2>),
     Music3(Box<Music3>),
+    Reverb(Box<Reverb>),
 }
 
 /// A language model and the synthesizer it speaks through. A clone shares
@@ -102,6 +104,9 @@ impl Voice {
             }
             Synth::Yue2(synth) => Family::Yue2(Box::new(Yue2::new(&model, &projector, synth)?)),
             Synth::Music3(synth) => Family::Music3(Box::new(Music3::new(&model, synth)?)),
+            Synth::Reverb(synth) => {
+                Family::Reverb(Box::new(Reverb::new(&model, &projector, *synth)?))
+            }
             Synth::Moshi(_) => {
                 return Err(Error::unsupported(
                     "speech from a text with Moshi's synthesizer: Moshi answers a stream of \
@@ -150,6 +155,7 @@ impl Voice {
             Family::Chatterbox(_) => Chatterbox::options(),
             Family::Yue2(_) => Yue2::options(),
             Family::Music3(_) => Music3::options(),
+            Family::Reverb(_) => Reverb::options(),
         }
     }
 
@@ -179,6 +185,7 @@ impl Voice {
             Family::Chatterbox(chatterbox) => chatterbox.samples_per_token(),
             Family::Yue2(yue2) => yue2.samples_per_token(),
             Family::Music3(music3) => music3.samples_per_token(),
+            Family::Reverb(reverb) => reverb.samples_per_token(),
         };
         samples as f64 / f64::from(self.rate.max(1))
     }
@@ -193,6 +200,7 @@ impl Voice {
             Family::TinyVoca(voca) => voca.voices(),
             Family::Chatterbox(chatterbox) => chatterbox.voices(),
             Family::Yue2(yue2) => yue2.voices(),
+            Family::Reverb(reverb) => reverb.voices(),
             _ => Vec::new(),
         }
     }
@@ -209,6 +217,7 @@ impl Voice {
             Family::Chatterbox(chatterbox) => chatterbox.set_voice(name),
             Family::Yue2(yue2) => yue2.set_voice(name),
             Family::Lfm3(lfm3) => lfm3.set_voice(name),
+            Family::Reverb(reverb) => reverb.set_voice(&self.projector, name),
             Family::Qwen3Tts(_) | Family::VoxCpm2(_) => {
                 Err(self.refuse("a voice by its name: give it a recording of the voice instead"))
             }
@@ -224,15 +233,15 @@ impl Voice {
 
     /// [`clone_voice`](Self::clone_voice) of someone who says the words
     /// `said`, which Fish S2 Pro, Drama 3 and Qwen3-TTS read beside the sound.
-    /// They speak closer to the voice when they know them. The others are for
-    /// the sound alone, and refuse words.
+    /// They speak closer to the voice when they know them, and Reverb does not
+    /// speak without. The others are for the sound alone, and refuse words.
     pub fn clone_voice_saying(&mut self, sound: &Sound, said: &str) -> Result<()> {
         if sound.samples.is_empty() {
             return Err(Error::invalid("the recording of the voice has no sound"));
         }
         let reads_words = matches!(
             self.family,
-            Family::Fish(_) | Family::Drama3(_) | Family::Qwen3Tts(_)
+            Family::Fish(_) | Family::Drama3(_) | Family::Qwen3Tts(_) | Family::Reverb(_)
         );
         if !said.trim().is_empty() && !reads_words {
             return Err(self.refuse("the words of a recording"));
@@ -245,6 +254,7 @@ impl Voice {
             Family::Chatterbox(chatterbox) => chatterbox.clone_voice(&self.projector, sound),
             Family::Fish(fish) => fish.clone_voice(&self.model, &self.projector, sound, said),
             Family::Drama3(drama3) => drama3.clone_voice(&self.projector, sound, said),
+            Family::Reverb(reverb) => reverb.clone_voice(&self.projector, sound, said),
             _ => Err(self.refuse("the voice of a recording")),
         }
     }
@@ -258,6 +268,7 @@ impl Voice {
             Family::Kokoro(kokoro) => kokoro.set_language(language),
             Family::Qwen3Tts(qwen) => return qwen.set_language(&self.model, language),
             Family::Lfm3(lfm3) => return lfm3.set_language(language),
+            Family::Reverb(reverb) => return reverb.set_language(language),
             _ => return Err(self.refuse("a choice of language")),
         }
         Ok(())
@@ -272,6 +283,7 @@ impl Voice {
             Family::Kokoro(kokoro) => kokoro.set_speed(speed),
             Family::TinyVoca(voca) => return voca.set_speed(speed),
             Family::Zonos3(zonos3) => return zonos3.set_speed(&self.model, speed),
+            Family::Reverb(reverb) => reverb.set_speed(speed),
             _ if speed == 1.0 => {}
             _ => return Err(self.refuse("another speed than its own")),
         }
@@ -297,11 +309,12 @@ impl Voice {
     /// Refuses options that this voice has no use for, or that are out of
     /// range.
     fn check(&self, options: &Options) -> Result<()> {
-        let flows = matches!(
-            self.family,
-            Family::Yue2(_) | Family::Music3(_) | Family::VoxCpm2(_)
-        );
-        match check(options, flows)? {
+        let takes = match self.family {
+            Family::Yue2(_) | Family::Music3(_) | Family::VoxCpm2(_) => Takes::Both,
+            Family::Reverb(_) => Takes::Steps,
+            _ => Takes::Neither,
+        };
+        match check(options, takes)? {
             None => Ok(()),
             Some(what) => Err(self.refuse(what)),
         }
@@ -323,10 +336,13 @@ impl Voice {
     }
 
     /// Whether it speaks in a [`Session`] of its model. The models of Kokoro
-    /// and tiny-voca are encoders that read a text at once, and they take
-    /// none: [`say`](Self::say).
+    /// and tiny-voca are encoders that read a text at once, and Reverb's reads
+    /// both ways. They take none: [`say`](Self::say).
     pub fn needs_session(&self) -> bool {
-        !matches!(self.family, Family::Kokoro(_) | Family::TinyVoca(_))
+        !matches!(
+            self.family,
+            Family::Kokoro(_) | Family::TinyVoca(_) | Family::Reverb(_)
+        )
     }
 
     /// Speaks `text` in `session`, which must run this voice's model. It goes
@@ -361,7 +377,9 @@ impl Voice {
             Family::Chatterbox(it) => it.speak(session, file, text, options, &mut report),
             Family::Yue2(it) => it.speak(session, file, text, options, &mut report),
             Family::Music3(it) => it.speak(session, file, text, options, &mut report),
-            Family::Kokoro(_) | Family::TinyVoca(_) => unreachable!("they need no session"),
+            Family::Kokoro(_) | Family::TinyVoca(_) | Family::Reverb(_) => {
+                unreachable!("they need no session")
+            }
         }?;
         report.end(&spoken.samples);
         Ok(spoken)
@@ -427,6 +445,7 @@ impl Voice {
         let spoken = match &self.family {
             Family::Kokoro(it) => it.say(&self.projector, text, options, &mut report),
             Family::TinyVoca(it) => it.say(&self.projector, text, options, &mut report),
+            Family::Reverb(it) => it.say(&self.projector, text, options, &mut report),
             _ => Err(Error::invalid(format!(
                 "the synthesizer '{}' speaks in a session of its model",
                 self.kind
@@ -437,10 +456,21 @@ impl Voice {
     }
 }
 
-/// Checks the settings of a flow in `options`, for a synthesizer that has one
-/// or not (`flows`). What it gives is the one that a synthesizer without a
-/// flow cannot change.
-fn check(options: &Options, flows: bool) -> Result<Option<&'static str>> {
+/// Which of the settings [`steps`](Options::steps) and
+/// [`guidance`](Options::guidance) a family takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    /// A flow takes both.
+    Both,
+    /// Reverb decides its codes in steps.
+    Steps,
+    Neither,
+}
+
+/// Checks the steps and the guidance in `options`, for a synthesizer that
+/// `takes` them or not. What it gives is the one that this synthesizer cannot
+/// change.
+fn check(options: &Options, takes: Takes) -> Result<Option<&'static str>> {
     if options.steps > MOST_STEPS {
         return Err(Error::invalid(format!(
             "a synthesizer takes up to {MOST_STEPS} steps"
@@ -449,9 +479,11 @@ fn check(options: &Options, flows: bool) -> Result<Option<&'static str>> {
     if !options.guidance.is_finite() || options.guidance < 0.0 {
         return Err(Error::invalid("the guidance must be above zero"));
     }
-    Ok(match flows {
-        false if options.steps > 0 => Some("another number of steps than its own"),
-        false if options.guidance != 0.0 => Some("another guidance than its own"),
+    Ok(match takes {
+        Takes::Neither if options.steps > 0 => Some("another number of steps than its own"),
+        Takes::Neither | Takes::Steps if options.guidance != 0.0 => {
+            Some("another guidance than its own")
+        }
         _ => None,
     })
 }
@@ -461,27 +493,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_flows_take_steps_and_guidance() {
+    fn only_some_take_steps_and_guidance() {
         let of = |steps: usize, guidance: f32| Options {
             steps,
             guidance,
             ..Soprano::options()
         };
         // Zeros stand for the synthesizer's own.
-        assert_eq!(check(&of(0, 0.0), false).unwrap(), None);
+        assert_eq!(check(&of(0, 0.0), Takes::Neither).unwrap(), None);
         for options in [of(0, 0.0), of(1, 0.0), of(MOST_STEPS, 1.0), of(30, 1.7)] {
-            assert_eq!(check(&options, true).unwrap(), None);
+            assert_eq!(check(&options, Takes::Both).unwrap(), None);
         }
         for options in [of(8, 0.0), of(0, 1.0)] {
-            assert!(check(&options, false).unwrap().is_some());
+            assert!(check(&options, Takes::Neither).unwrap().is_some());
         }
+        assert_eq!(check(&of(12, 0.0), Takes::Steps).unwrap(), None);
+        assert!(check(&of(12, 1.5), Takes::Steps).unwrap().is_some());
         for options in [
             of(MOST_STEPS + 1, 0.0),
             of(0, -1.0),
             of(0, f32::NAN),
             of(0, f32::INFINITY),
         ] {
-            assert!(check(&options, true).is_err());
+            assert!(check(&options, Takes::Both).is_err());
         }
     }
 }
