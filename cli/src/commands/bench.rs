@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use smallm::Session;
-use smallm::model::Phase;
+use smallm::model::{Layout, Media, Phase};
 use smallm::sampler::argmax;
 
 use super::{SESSION_SPECS, describe, load_model, session_config};
@@ -236,9 +236,18 @@ fn print_profile(what: &str, profile: &smallm::model::Profile, tokens: usize) {
     );
 }
 
-/// Reads a prompt, with the encoder of a model that has one.
+/// Reads a prompt, with the encoder of a model that has one. A model that
+/// attends to a sound gets as many rows in its place.
 fn read(session: &mut Session, prompt: &[u32]) -> Result<(), String> {
-    let read = match session.model().decoder_start() {
+    let model = session.model();
+    let read = match model.decoder_start() {
+        Some(start) if model.attends_to_media() => {
+            let width = model.config().n_embd;
+            let rows = vec![0.01; prompt.len() * width];
+            Media::new(rows, width, Layout::Line, 0)
+                .and_then(|media| session.encode_media(&media))
+                .and_then(|()| session.eval(&[start]))
+        }
         Some(start) => session.encode(prompt).and_then(|()| session.eval(&[start])),
         None => session.eval(prompt),
     };

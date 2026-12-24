@@ -264,7 +264,10 @@ Draw the answer while it is filled in
 The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
 .TP
 \fB\-\-audio\fR \fIvalue\fR
-A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes. \- reads a WAV file from standard input, which Voxtral Realtime and LFM3\-Audio write down while it is recorded
+A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes. \- reads a WAV file from standard input, which Voxtral Realtime, LFM3\-Audio and Cohere Transcribe write down while it is recorded
+.TP
+\fB\-\-language\fR \fIvalue\fR
+The language of the sounds that the model writes down, by a code such as de or by its name (default: the model finds it out)
 .TP
 \fB\-\-image\fR \fIvalue\fR
 An image for the model to see, a PNG or JPEG file. May be repeated. Each <__media__> in the prompt says where the next one goes, and the others go first

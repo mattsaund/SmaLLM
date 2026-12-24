@@ -7,9 +7,9 @@
 
 use super::meta::{Meta, latent};
 use super::{
-    Activation, Beside, Chunks, Config, Decay, Decision, DeltaNet, Diffusion, Draft, Gating, Hyper,
-    Indexer, LayerSpec, Lightning, MAX_TAPS, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
-    Rwkv, Scored, Ssm, T5, Temperature,
+    Activation, Beside, Chunks, Config, Cross, CrossSource, Decay, Decision, DeltaNet, Diffusion,
+    Draft, Gating, Hyper, Indexer, LayerSpec, Lightning, MAX_TAPS, Merge, Mixer, Mixing, Mla,
+    Passes, QkNorms, Rope, Rwkv, Scored, Ssm, Temperature,
 };
 use crate::error::{Error, Result};
 
@@ -19,7 +19,7 @@ pub const MAX_RUNS: usize = 512;
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 180] = [
+pub const ARCHITECTURES: [&str; 181] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -48,7 +48,7 @@ pub const ARCHITECTURES: [&str; 180] = [
     "grovemoe", "kolibri1", "bienenelfe1", "laguna", "maion-coder", "maple",
     "mimo2", "muse-spark", "smallthinker", "step35", "aion", "ergo",
     "quark",
-    "t5", "gemma-embedding2", "dream", "llada", "llada-moe", "rnd1", "clef",
+    "t5", "cohere_asr_v2", "gemma-embedding2", "dream", "llada", "llada-moe", "rnd1", "clef",
     "clef-omni", "clef2", "vllm-decision2", "qwen3tts", "moshi", "pockettts",
     "zonos3", "eagle3", "dflash", "gemma4-assistant",
 ];
@@ -297,6 +297,22 @@ fn use_layer_norm(config: &mut Config, meta: &Meta) {
 fn scale_tokens(config: &mut Config) {
     config.embedding_scale = (config.n_embd as f32).sqrt();
     config.scales_tokens = true;
+}
+
+/// Has the decoder of a model with two stacks attend to `source`. It starts
+/// with the token that the file has for that, or else with the one that its
+/// texts begin with.
+fn attend_across(meta: &Meta, config: &mut Config, source: CrossSource) -> Result<()> {
+    let start = meta
+        .usize("decoder_start_token_id")
+        .or_else(|| meta.file.get_usize("tokenizer.ggml.bos_token_id"))
+        .filter(|&token| token < config.n_vocab)
+        .ok_or_else(|| Error::format("a decoder without a token to start with"))?;
+    config.cross = Some(Cross {
+        start: start as u32,
+        source,
+    });
+    Ok(())
 }
 
 /// A feed-forward network without a gate.
@@ -1424,16 +1440,13 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 Some(_) => config.activation = Activation::Gelu,
                 None => use_ungated(config, Activation::Relu),
             }
-            let start = meta
-                .usize("decoder_start_token_id")
-                .or_else(|| meta.file.get_usize("tokenizer.ggml.bos_token_id"))
-                .filter(|&token| token < config.n_vocab)
-                .ok_or_else(|| Error::format("T5 without a token to start with"))?;
-            config.t5 = Some(T5 {
-                buckets: meta.required("attention.relative_buckets_count")?,
-                start: start as u32,
-            });
+            let buckets = meta.required("attention.relative_buckets_count")?;
+            attend_across(meta, config, CrossSource::Prompt { buckets })?;
         }
+        // Cohere Transcribe 2: the decoder of a speech recognizer, a Llama with
+        // norms of queries and keys that rotates halves. The encoder of sounds
+        // is in a file of its own.
+        "cohere_asr_v2" => attend_across(meta, config, CrossSource::Media)?,
         // Diffusion models, which fill in a whole answer at once. They are a
         // Qwen2, a Llama, an OLMoE and a Qwen3 with experts that attend both
         // ways.

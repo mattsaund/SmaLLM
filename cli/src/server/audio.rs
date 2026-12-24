@@ -26,8 +26,8 @@ use crate::commands::sound::{self, Recording, Transcript};
 
 /// How a model writes a sound down.
 enum Way<'a> {
-    /// While it hears it.
-    Live(&'a Projector, Sound),
+    /// While it hears it, told the language where it can be.
+    Live(&'a Projector, Sound, String),
     /// Asked for that, with the sound in the question.
     Asked(&'a Format, Recording),
 }
@@ -131,8 +131,8 @@ impl Server {
         };
         let name = format!("transcription-{}", self.unique_id());
         let written = match &way {
-            Way::Live(projector, sound) => {
-                self.write_live(&name, (pool, projector), sound, on_text)
+            Way::Live(projector, sound, language) => {
+                self.write_live(&name, (pool, projector), (sound, language), on_text)
             }
             Way::Asked(format, recording) => {
                 let written = self.write_down((pool, format), recording, &options, on_text);
@@ -198,7 +198,7 @@ impl Server {
             let sounds = std::slice::from_ref(&sound);
             let fits = || sound::fits(projector, sounds, pool.n_ctx()).is_ok();
             if self.only_writes_down() || !fits() {
-                return Ok(Way::Live(projector, sound));
+                return Ok(Way::Live(projector, sound, language));
             }
         }
         let format = self.template.as_ref();
@@ -212,17 +212,19 @@ impl Server {
         Ok(Way::Asked(format, recording))
     }
 
-    /// Has the model write down `sound` while it hears it, in a context of
-    /// `pool`. `on_text` gets the transcript as it is written, and says whether
-    /// to go on. Returns all of it and what it took. `name` is for the terminal.
+    /// Has the model write down `sound`, in `language`, while it hears it, in a
+    /// context of `pool`. `on_text` gets the transcript as it is written, and
+    /// says whether to go on. Returns all of it and what it took. `name` is for
+    /// the terminal.
     fn write_live(
         &self,
         name: &str,
         (pool, projector): (&Pool, &Projector),
-        sound: &Sound,
+        (sound, language): (&Sound, &str),
         mut on_text: impl FnMut(&str) -> bool,
     ) -> smallm::Result<(String, Json)> {
         let mut scribe = Scribe::new(&self.model, projector)?;
+        scribe.set_language(sound::language_code(language))?;
         let mut session = pool.take(&[], None);
         session.clear();
         let begun = Instant::now();
@@ -272,13 +274,7 @@ impl Server {
     ) -> smallm::Result<(String, Stats)> {
         let own = sound::dictation_prompt(&self.model, format, recording);
         let prompt = own.unwrap_or_else(|| {
-            let mut question = match &recording.hint[..] {
-                "" => sound::TRANSCRIBE.to_string(),
-                hint => hint.to_string(),
-            };
-            if !recording.language.is_empty() {
-                question.push_str(&format!(" (language: {})", recording.language));
-            }
+            let mut question = sound::plain_question(&recording.hint, &recording.language);
             question.push_str(recording.attachment.marker());
             let messages = [Message::new(Role::User, question)];
             let format = format.clone().with_thinking(Thinking::Off);

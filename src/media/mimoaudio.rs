@@ -315,7 +315,7 @@ impl MimoAudio {
         vit::activate(projector, Activation::GeluErf, &mut x);
         let n = x.len() / d;
         let head_dim = self.vit.head_dim;
-        let rope = line_angles(n, head_dim, ROPE_BASE);
+        let rope = vit::line_angles(n, head_dim, ROPE_BASE);
         // Each block alone, with its own mask: causal, and in the windowed
         // ones, no further back than the window.
         let mut skipped = Vec::new();
@@ -428,7 +428,7 @@ impl MimoAudio {
         let n = x.len() / d;
         let heads = self.local_heads;
         let head_dim = d / heads;
-        let rope = line_angles(self.group, head_dim, LOCAL_ROPE_BASE);
+        let rope = vit::line_angles(self.group, head_dim, LOCAL_ROPE_BASE);
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut h = vec![0.0f32; x.len()];
         let (mut q, mut k, mut v) = (
@@ -472,40 +472,5 @@ impl MimoAudio {
             vit::add(x, &h);
         }
         vit::rms_norm_rows(projector, x, d, Some(&self.local_norm), LOCAL_EPS);
-    }
-}
-
-/// The `(cos, sin)` of each pair of a head of `head_dim` for places `0..n`
-/// of a line, rows of `head_dim` floats, at `base`: pair `i` turns by the
-/// place times `base^(-2i / head_dim)`.
-fn line_angles(n: usize, head_dim: usize, base: f64) -> Vec<f32> {
-    let pairs = head_dim / 2;
-    let mut out = Vec::with_capacity(n * head_dim);
-    for place in 0..n {
-        for pair in 0..pairs {
-            let angle = place as f64 * base.powf(-2.0 * pair as f64 / head_dim as f64);
-            let (sin, cos) = angle.sin_cos();
-            out.push(cos as f32);
-            out.push(sin as f32);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_turn_by_place_zero_keeps_a_head() {
-        let angles = line_angles(3, 4, 10_000.0);
-        let projector = super::super::projector::tests::tiny();
-        let mut head = [1.0f32, 2.0, 3.0, 4.0];
-        vit::rotate(&projector, &mut head, 4, &angles[..4], 4);
-        assert_eq!(head, [1.0, 2.0, 3.0, 4.0]);
-        // Place 1: the first pair turns by one radian.
-        let mut head = [1.0f32, 0.0, 0.0, 0.0];
-        vit::rotate(&projector, &mut head, 4, &angles[4..8], 4);
-        assert!((head[0] - 1f32.cos()).abs() < 1e-6 && (head[2] - 1f32.sin()).abs() < 1e-6);
     }
 }

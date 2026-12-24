@@ -1,23 +1,25 @@
 //! What a decoder with an encoder does besides: reading a prompt with the
-//! encoder, and attending to what that made of it (T5, see `t5.rs`).
+//! encoder, or taking the rows that another file's made, and attending to
+//! those (see `model/cross.rs`).
 
 use super::*;
+use crate::model::cross::CrossWeights;
 use crate::model::encoder;
 use crate::model::session::Input;
-use crate::model::t5::CrossWeights;
 
-/// Why a T5's context must have room for what the encoder reads.
+/// Why such a context must have room for what the encoder makes.
 const ROOM: &str = "the context of a model with an encoder has room for it";
 
 impl Worker {
-    /// Reads `tokens`, which the encoder was checked to take, and keeps in
-    /// `context` what each block of the decoder attends to.
-    pub fn encode(&mut self, context: &mut Context, tokens: &[u32]) {
+    /// Keeps in `context` what each block of the decoder attends to: what the
+    /// model's encoder makes of `tokens`, which it was checked to take, or
+    /// `rows` of media, which `tokens` stand for.
+    pub fn encode(&mut self, context: &mut Context, tokens: &[u32], rows: Option<&[f32]>) {
         let model: &Model = &self.model;
-        let t5 = model
+        let cross = model
             .weights()
             .extras
-            .t5
+            .cross
             .as_ref()
             .expect("a model with one");
         let config = model.config();
@@ -31,18 +33,31 @@ impl Worker {
             tiles: true,
         };
         let acts = &mut self.scratch.acts;
-        let input = Input::Tokens(tokens);
-        let read = encoder::read(&engine, acts, config, &t5.encoder, input);
+        let made;
+        let rows = match (rows, &cross.encoder) {
+            (Some(rows), _) => rows,
+            (None, Some(own)) => {
+                made = encoder::read(&engine, acts, config, own, Input::Tokens(tokens));
+                &made[..]
+            }
+            (None, None) => unreachable!("a model without an encoder gets rows"),
+        };
         let encoded = context.encoded.as_mut().expect(ROOM);
         encoded.clear();
         encoded.scales = Arc::clone(&scales);
         encoded.kv.reserve(tokens.len());
-        let kv_dim = config.max_kv_dim();
+        // Every block has as many heads, of the same width.
+        let kv_dim = cross.blocks.first().map_or(0, |w| w.spec.kv_dim());
         let mut keys = vec![0.0; tokens.len() * kv_dim];
         let mut values = vec![0.0; tokens.len() * kv_dim];
-        for (layer, w) in t5.cross.iter().enumerate() {
+        for (layer, w) in cross.blocks.iter().enumerate() {
             let mut targets = [Target::new(&w.k, &mut keys), Target::new(&w.v, &mut values)];
-            engine.multiply(acts, &read, config.n_embd, &mut targets);
+            engine.multiply(acts, rows, config.n_embd, &mut targets);
+            if let Some(norm) = &w.k_norm {
+                for key in keys.chunks_exact_mut(kv_dim) {
+                    norm.apply(self.kernels, key, config.norm_eps);
+                }
+            }
             let rows = keys.chunks_exact(kv_dim).zip(values.chunks_exact(kv_dim));
             for (position, (key, value)) in rows.enumerate() {
                 encoded.kv.write(layer, position, key, value);
@@ -54,7 +69,7 @@ impl Worker {
 }
 
 impl Pass<'_, '_> {
-    /// Attends to what the encoder read. Adds the result to the active rows
+    /// Attends to what the encoder made. Adds the result to the active rows
     /// `x`. `h` is scratch of the same size.
     pub(super) fn cross_attention(
         &mut self,
@@ -64,7 +79,7 @@ impl Pass<'_, '_> {
         h: &mut [f32],
         s: &mut AttentionScratch,
     ) {
-        let (config, spec) = (self.config, run.spec);
+        let (config, spec) = (self.config, &w.spec);
         let (kernels, pool) = (self.engine.kernels, self.engine.pool);
         let (d, q_dim) = (config.n_embd, spec.q_dim());
         let rows = x.len() / d;
@@ -73,6 +88,11 @@ impl Pass<'_, '_> {
         let q = &mut s.q[..rows * q_dim];
         self.multiply(h, d, &mut [Target::new(&w.q, &mut *q)]);
         self.lap(Phase::Project);
+        if let Some(norm) = &w.q_norm {
+            for query in q.chunks_exact_mut(q_dim) {
+                norm.apply(kernels, query, config.norm_eps);
+            }
+        }
         let out = &mut s.attended[..rows * q_dim];
         let query = Query {
             encoded: true,

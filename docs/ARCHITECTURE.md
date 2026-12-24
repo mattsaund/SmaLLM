@@ -1375,6 +1375,17 @@ begin at once, and it often began French and German in English.
 The token is always the likeliest one. The golden tests hold both models to
 llama.cpp's streams, with `tools/reference/live.c`.
 
+**Cohere Transcribe** is another kind of model. The rows of the sound are not in
+its prompt. Each block of its decoder attends to them with weights of their own,
+as T5's decoder does to a text (`model/cross.rs`). The keys and values of the rows
+are computed once, by `Session::encode_media`, and only the text takes places in
+the context. The encoder sees all rows at once, 35 seconds of them at most, so
+such a model writes only after it heard a piece. A long sound is cut at the
+quietest tenth of a second of the last five that a piece may have, which is
+Cohere's own rule (`media/cohereasr.rs`). The scribe needs no more of the sound
+than that to know where a piece ends, so a recording gives the same text while it
+is made as afterwards.
+
 ## Conversations in real time
 
 `/v1/realtime` is a WebSocket on which both sides send events
@@ -1396,8 +1407,8 @@ that never asks for an answer fills no memory.
 
 Hibiki and Moshi run in a loop of their own (`duplex.rs`). What they heard is in
 the context and nowhere else, so a response of theirs keeps it until it ends.
-Transcripts of Voxtral Realtime and LFM3-Audio do the same from the first sound
-to the end of the session (`live.rs`). Sound that waits is read in one piece, so
+Live transcripts do the same from the first sound to the end of the session
+(`live.rs`). Sound that waits is read in one piece, so
 a machine that falls behind catches up when it can.
 
 Browsers let any page connect to this machine, and say in the `Origin` header

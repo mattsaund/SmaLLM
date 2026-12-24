@@ -13,7 +13,11 @@
 //                                              REF_NO_FLASH is set. A model
 //                                              with an encoder reads them with
 //                                              it, and decodes its start token
-//                                              and the same ids again
+//                                              and the same ids again. One whose
+//                                              encoder is in a file of its own
+//                                              gets as many rows as there are
+//                                              ids, each float the cosine of
+//                                              its place
 //   ref embed  MODEL TEXTFILE OUTFILE [POOLING] [LORA SCALE]
 //                                              the pooled output of a text as
 //                                              raw f32. POOLING is mean, cls,
@@ -503,7 +507,16 @@ int main(int argc, char ** argv) {
         if (!ctx) { fprintf(stderr, "cannot make context\n"); return 1; }
         if (argc > 6 && !use_adapter(model, ctx, argv[5], argv[6])) return 1;
         if (llama_model_has_encoder(model)) {
-            if (llama_encode(ctx, llama_batch_get_one(toks, n))) { fprintf(stderr, "encode failed\n"); return 1; }
+            struct llama_batch batch = llama_batch_get_one(toks, n);
+            char arch[64] = "";
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+            if (strcmp(arch, "cohere_asr_v2") == 0) {
+                size_t floats = (size_t) n * llama_model_n_embd(model);
+                batch.embd = malloc(sizeof(float) * floats);
+                for (size_t i = 0; i < floats; i++) batch.embd[i] = (float) cos((double) i);
+                batch.token = NULL;
+            }
+            if (llama_encode(ctx, batch)) { fprintf(stderr, "encode failed\n"); return 1; }
             memmove(toks + 1, toks, n * sizeof(llama_token));
             toks[0] = llama_model_decoder_start_token(model);
             n++;

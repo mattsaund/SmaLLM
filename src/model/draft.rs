@@ -55,10 +55,10 @@ use listed::{Listed, RUN};
 
 use super::config::{Config, Draft, DraftKind, Head, LayerSpec, Reach};
 use super::context::Context;
+use super::cross::Encoded;
 use super::forward::{Rotary, Start, Want, Worker, normalize, read_row, rms_norm_in_place};
 use super::given::Given;
 use super::media::{Span, axes, is_media};
-use super::t5::Encoded;
 use super::weights::{Linear, Matrix, Norm, matrix, norm, optional_vector, vector, whole};
 use super::{Model, Session};
 use crate::error::{Error, Result};

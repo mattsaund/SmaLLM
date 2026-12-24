@@ -1126,6 +1126,23 @@ fn rotate_rows(rows: &mut [f32], rope: &[f32], head_dim: usize, span: Range<usiz
     }
 }
 
+/// The `(cos, sin)` of each pair of a head of `head_dim` for places `0..n`
+/// of a line, rows of `head_dim` floats, at `base`: pair `i` turns by the
+/// place times `base^(-2i / head_dim)`. In double precision, then rounded.
+pub(crate) fn line_angles(n: usize, head_dim: usize, base: f64) -> Vec<f32> {
+    let pairs = head_dim / 2;
+    let mut out = Vec::with_capacity(n * head_dim);
+    for place in 0..n {
+        for pair in 0..pairs {
+            let angle = place as f64 * base.powf(-2.0 * pair as f64 / head_dim as f64);
+            let (sin, cos) = angle.sin_cos();
+            out.push(cos as f32);
+            out.push(sin as f32);
+        }
+    }
+    out
+}
+
 /// Turns every head of the rows of `rows`, `width` wide, by the angles of
 /// their row in `rope`, a cosine and a sine for each pair, in NEOX's layout:
 /// the first half of a head pairs with its second. Where the rope has fewer
@@ -1681,6 +1698,19 @@ mod tests {
     use super::super::projector::tests::tiny_on;
     use super::*;
     use crate::testing::Rng;
+
+    #[test]
+    fn a_turn_by_place_zero_keeps_a_head() {
+        let angles = line_angles(3, 4, 10_000.0);
+        let projector = tiny_on(1);
+        let mut head = [1.0f32, 2.0, 3.0, 4.0];
+        rotate(&projector, &mut head, 4, &angles[..4], 4);
+        assert_eq!(head, [1.0, 2.0, 3.0, 4.0]);
+        // Place 1: the first pair turns by one radian.
+        let mut head = [1.0f32, 0.0, 0.0, 0.0];
+        rotate(&projector, &mut head, 4, &angles[4..8], 4);
+        assert!((head[0] - 1f32.cos()).abs() < 1e-6 && (head[2] - 1f32.sin()).abs() < 1e-6);
+    }
 
     /// Attention a number at a time, in double precision: of `rows` queries,
     /// each to the keys that `seen` gives it, with `more` added to the

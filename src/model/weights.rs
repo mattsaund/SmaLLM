@@ -22,6 +22,7 @@ use super::config::{
     Beside, Config, Decay, DeltaKind, DeltaNet, Indexer, LayerSpec, Mixer, Passes, Routing, Rwkv,
     Scored, Ssm, Switch,
 };
+use super::cross::CrossStack;
 use super::decide::DecisionHead;
 use super::draft::{self, DraftWeights};
 use super::engram::EngramWeights;
@@ -30,7 +31,6 @@ use super::head_norm::HeadNorm;
 use super::hyper::HyperWeights;
 use super::inkling::InklingWeights;
 use super::metis::{self, MetisWeights};
-use super::t5::T5Weights;
 
 /// A weight matrix stored in the model file, one row after another.
 #[derive(Clone, Copy, Debug)]
@@ -1244,9 +1244,9 @@ pub struct Extras {
     pub engram: Option<EngramWeights>,
     /// What weighs the streams that blocks read (Kimi K3).
     pub residuals: Option<ResidualQueries>,
-    /// T5's encoder, and what its decoder attends to it with. `layers` are
-    /// the decoder's.
-    pub t5: Option<T5Weights>,
+    /// What a decoder attends to an encoder's rows with, and T5's encoder.
+    /// `layers` are the decoder's.
+    pub cross: Option<CrossStack>,
     /// The head of a decision model.
     pub decision: Option<DecisionHead>,
     /// What a draft model has beside its blocks.
@@ -1326,8 +1326,8 @@ impl Extras {
                 0 => None,
                 _ => Some(ResidualQueries::bind(file, config)?),
             },
-            t5: match config.t5 {
-                Some(_) => Some(T5Weights::bind(file, config, token_embd)?),
+            cross: match config.cross {
+                Some(_) => Some(CrossStack::bind(file, config, token_embd)?),
                 None => None,
             },
             decision: match &config.decision {
@@ -1367,7 +1367,7 @@ impl Weights {
         // LFM2 files name the final norm after the embeddings, NeoBERT's
         // after the encoder and T5's after the decoder.
         let output_norm = match file.tensor("output_norm.weight") {
-            None if config.t5.is_some() => norm(file, "dec.output_norm", d)?,
+            None if config.cross.is_some() => norm(file, "dec.output_norm", d)?,
             None if file.tensor("enc.output_norm.weight").is_some() => {
                 norm(file, "enc.output_norm", d)?
             }

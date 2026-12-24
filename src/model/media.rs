@@ -577,6 +577,23 @@ impl Prompt {
         out
     }
 
+    /// The one piece of media in it, and the text around that: for a model
+    /// whose decoder attends to media instead of reading it in its place.
+    pub(crate) fn apart(&self) -> Result<(&Arc<Media>, Prompt)> {
+        let [placed] = &self.media[..] else {
+            return Err(Error::invalid(match self.media.len() {
+                0 => "this model writes about a sound, and the prompt has none".to_string(),
+                count => format!(
+                    "this model attends to one piece of sound at a time, and the prompt has \
+                     {count}. Its transcripts take sounds of any length"
+                ),
+            }));
+        };
+        let mut text = self.slice(0..placed.start);
+        text.append(&self.slice(placed.end()..self.len()));
+        Ok((&placed.media, text))
+    }
+
     /// Whether every number in it that stands for media is a row of a piece
     /// of media it holds, in its place.
     pub fn is_whole(&self) -> bool {

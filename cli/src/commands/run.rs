@@ -225,7 +225,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
                 return Ok(());
             }
         }
-        let text = text.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
+        // A model that only writes down sounds reads no question.
+        let text = text.unwrap_or_else(|| match sound::only_writes_down(model) {
+            true => String::new(),
+            false => sound::plain_question("", args.get("language").unwrap_or_default()),
+        });
         let system = talk.system.as_deref();
         // Images go before the sounds.
         let sounds = sounds.into_iter().map(|sound| sound.attachment);

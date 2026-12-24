@@ -1,0 +1,6 @@
+model speech/cohere-transcribe-2.0-nano-Q8_0.gguf
+mmproj speech/mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf
+sound jfk.wav
+media 55
+text 13764 7 4 5 221 21
+greedy 714 650 13784 784 8444 13650 13784 1881 676 13785 3

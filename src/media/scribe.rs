@@ -8,11 +8,14 @@
 //! keep of the sound before, so nothing is encoded twice, and neither the
 //! memory nor the work of a second grows with the length of the sound.
 //!
+//! Cohere Transcribe writes down up to 35 seconds after it heard them
+//! (`cohereasr.rs`). It does not lag behind either if the sound has pauses.
+//!
 //! A [`Scribe`] takes the sound in pieces of any size and gives the text as it
 //! comes. What the pieces were makes no difference to the text. The choice is
 //! always the likeliest token.
 
-use super::{Projector, lfm3a, voxtralrt};
+use super::{Projector, cohereasr, lfm3a, voxtralrt};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::{Flow, TextStream};
@@ -35,6 +38,12 @@ pub(crate) trait Hand {
     /// Hears `samples` at 16 kHz and writes what they say, as far as `until`
     /// allows. False once the reader has had enough.
     fn go_on(&mut self, desk: &mut Desk<'_>, samples: &[f32], until: Until) -> Result<bool>;
+
+    /// Tells the model which language comes, by its code, or that nobody knows
+    /// if that is empty. False for one that cannot be told.
+    fn set_language(&mut self, _model: &Model, _language: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// What a hand writes with, and who reads it.
@@ -63,14 +72,18 @@ impl Desk<'_> {
     /// Writes the text of `token`, if it has any. False once the reader has
     /// had enough.
     pub fn write(&mut self, token: u32) -> bool {
-        self.paper.tokens += 1;
-        let tokenizer = self.model.tokenizer();
-        if tokenizer.is_control(token) {
-            return true;
-        }
         let mut bytes = Vec::new();
-        tokenizer.append_piece(token, false, &mut bytes);
-        self.paper.text.push(&bytes, self.reader) != Flow::Cancel
+        self.model
+            .tokenizer()
+            .append_piece(token, false, &mut bytes);
+        self.say(&bytes)
+    }
+
+    /// Writes `text`, which is what a token brought. False once the reader has
+    /// had enough.
+    pub fn say(&mut self, text: &[u8]) -> bool {
+        self.paper.tokens += 1;
+        text.is_empty() || self.paper.text.push(text, self.reader) != Flow::Cancel
     }
 
     /// Makes room for `count` more places in a full context. The first `keep`
@@ -104,6 +117,7 @@ impl<'a> Scribe<'a> {
         match projector.sound_projector() {
             Some("voxtral_rt") => model.config().realtime_delay.is_some(),
             Some("lfm3a") => lfm3a::Hand::knows(model),
+            Some("cohere_asr_v2") => model.attends_to_media(),
             _ => false,
         }
     }
@@ -113,6 +127,7 @@ impl<'a> Scribe<'a> {
         let hand: Box<dyn Hand + Send> = match projector.sound_projector() {
             Some("voxtral_rt") => Box::new(voxtralrt::Hand::new(projector, model)?),
             Some("lfm3a") => Box::new(lfm3a::Hand::new(projector, model)?),
+            Some("cohere_asr_v2") => Box::new(cohereasr::Hand::new(projector, model)?),
             _ => {
                 let message = "this encoder's model does not write while it listens";
                 return Err(Error::invalid(message));
@@ -132,12 +147,20 @@ impl<'a> Scribe<'a> {
         })
     }
 
+    /// Tells the model the language of what comes, by its code such as `de`,
+    /// or that nobody knows if that is empty. False for models that always find
+    /// it out by themselves, which go on doing so. An error if the model did not
+    /// learn this language.
+    pub fn set_language(&mut self, language: &str) -> Result<bool> {
+        self.hand.set_language(self.model, language)
+    }
+
     /// Hears `samples`, at [`RATE`](Self::RATE), and gives `reader` the text
     /// they bring, whole characters of it. The text lags behind the sound by up
-    /// to a second, unless `until` says that no more comes for now. `session`
-    /// holds nothing the first time, and nobody else uses it until the end.
-    /// False once it is over: at the end of the sound, or when `reader` has
-    /// returned false.
+    /// to a second, or by up to 35 with Cohere Transcribe, unless `until` says
+    /// that no more comes for now. `session` holds nothing the first time, and
+    /// nobody else uses it until the end. False once it is over: at the end of
+    /// the sound, or when `reader` has returned false.
     pub fn hear(
         &mut self,
         session: &mut Session,

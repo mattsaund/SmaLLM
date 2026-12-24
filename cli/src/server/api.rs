@@ -582,7 +582,13 @@ impl Server {
     /// The prompt of a request as tokens, and the contexts to read it with.
     /// The request takes the server's choices where it has none of its own.
     pub(super) fn prepare(&self, job: &mut Job) -> Result<(&Pool, Vec<u32>), String> {
-        let writes = self.pool.as_ref().filter(|_| !self.only_writes_down());
+        // Cohere Transcribe takes a sound in a chat too, whose system message
+        // says how to write it down.
+        let hears = self.model.attends_to_media() && !(job.sounds.is_empty());
+        let writes = self
+            .pool
+            .as_ref()
+            .filter(|_| hears || !self.only_writes_down());
         let pool = writes.ok_or_else(|| self.other_use())?;
         let format = self.template.as_ref();
         if job.is_chat() && format.is_none() {
@@ -602,6 +608,13 @@ impl Server {
             // The rows of sounds and images come from the model's encoders.
             false => {
                 let prompt = self.prompt_with_media(job, format, pool.n_ctx())?;
+                if hears && prompt.media().len() > 1 {
+                    return Err(
+                        "this model hears up to 35 seconds of one sound in a chat. Use \
+                                /v1/audio/transcriptions for longer ones"
+                            .to_string(),
+                    );
+                }
                 let tokens = prompt.tokens().to_vec();
                 job.media = Some(prompt);
                 tokens

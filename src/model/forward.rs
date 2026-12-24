@@ -1446,9 +1446,9 @@ impl Worker {
                     ),
                 }
             }
-            // A decoder with an encoder attends to what that read.
-            if let Some(t5) = &weights.extras.t5 {
-                pass.cross_attention(&run, &t5.cross[index], x_active, h_active, attention);
+            // A decoder with an encoder attends to what that made.
+            if let Some(cross) = &weights.extras.cross {
+                pass.cross_attention(&run, &cross.blocks[index], x_active, h_active, attention);
             }
             // Mamba blocks are their mixer alone. A block that is nothing at
             // all (DeciLM) is not steered either, as in llama.cpp.
@@ -2063,8 +2063,8 @@ impl Pass<'_, '_> {
             bias: None,
             slopes: &s.slopes,
             selection: s.index.selection_of(spec),
-            distances: match &self.weights.extras.t5 {
-                Some(t5) => t5.distances(run.index),
+            distances: match &self.weights.extras.cross {
+                Some(cross) => cross.distances(run.index),
                 None => None,
             },
             encoded: config.borrows_cache(),

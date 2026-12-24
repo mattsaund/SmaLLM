@@ -706,14 +706,25 @@ fn run_loop(
     let mut keep = options.keep.unwrap_or(prompt.len());
     let mut dropped = 0;
 
+    // A decoder that attends to a sound reads the text around it alone.
+    let decoder_start = model.decoder_start();
+    let text;
+    let (heard, prompt) = match model.attends_to_media() {
+        true => {
+            let (media, rest) = prompt.apart()?;
+            text = rest;
+            (Some(media), &text)
+        }
+        false => (None, prompt),
+    };
+
     // A prompt too long for the window loses its oldest tokens after the
     // kept start, leaving a quarter of the window for the answer. One that an
     // encoder reads does not share the window with the answer.
     let n_ctx = session.n_ctx();
-    let decoder_start = model.decoder_start();
     let reserve = match decoder_start {
-        Some(_) => 0,
-        None => n_ctx / 4,
+        Some(_) if heard.is_none() => 0,
+        _ => n_ctx / 4,
     };
     let cut: Prompt;
     let prompt = if prompt.len() + reserve > n_ctx && options.overflow != Overflow::Stop {
@@ -735,9 +746,10 @@ fn run_loop(
     let start = Instant::now();
     let applied = model.adapters().over(prompt.tokens(), session.adapters());
 
-    // An encoder reads the prompt, unless it was the last one it read. The
-    // answer starts from a token that stands for none of it.
-    let prompt_tokens = prompt.len();
+    // The decoder of a model with an encoder attends to what that made of the
+    // prompt or of a sound, unless it was given the same one last. The answer
+    // starts from a token that stands for none of it.
+    let prompt_tokens = prompt.len() + heard.map_or(0, |media| media.len());
     let mut encoded = None;
     let first;
     let prompt = match decoder_start {
@@ -748,16 +760,31 @@ fn run_loop(
                     "media in the prompt of a model whose encoder reads it",
                 ));
             }
-            let same = session.encoded() == prompt.tokens()
-                && session.held(prompt.tokens(), &applied) == prompt.len();
+            let rows: Vec<u32>;
+            let source = match heard {
+                Some(media) => {
+                    rows = media.tokens().collect();
+                    &rows[..]
+                }
+                None => prompt.tokens(),
+            };
+            let held = session.held(source, &applied);
+            let same = session.encoded() == source && held == source.len();
             if !same {
                 session.clear();
                 session.adapt(applied.clone());
-                session.encode(prompt.tokens())?;
+                match heard {
+                    Some(media) => session.encode_media(media)?,
+                    None => session.encode(source)?,
+                }
             }
-            encoded = Some(if same { prompt.len() } else { 0 });
-            keep = options.keep.unwrap_or(1);
-            first = Prompt::from_tokens(vec![token]);
+            encoded = Some(if same { source.len() } else { 0 });
+            let mut begin = Prompt::from_tokens(vec![token]);
+            if heard.is_some() {
+                begin.append(prompt);
+            }
+            keep = options.keep.unwrap_or(begin.len());
+            first = begin;
             &first
         }
     };
@@ -1163,7 +1190,11 @@ fn run_loop(
 
     Ok(Stats {
         prompt_tokens,
-        reused_tokens: encoded.unwrap_or(reused),
+        // The token that a decoder starts from is no part of the prompt.
+        reused_tokens: match encoded {
+            Some(rows) => rows + reused.saturating_sub(1),
+            None => reused,
+        },
         prompt_time,
         generated_tokens: generated,
         reasoning_tokens: reasoned,

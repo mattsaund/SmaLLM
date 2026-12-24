@@ -4,7 +4,7 @@
 //! An encoder reads its whole input at once, every token seeing every other
 //! one. An embedding model makes one vector of what comes out, which places
 //! texts of similar meaning near each other. A reranker makes a score of how
-//! well a document answers a query. T5's decoder attends to it (`t5.rs`).
+//! well a document answers a query. T5's decoder attends to it (`cross.rs`).
 //! There is no cache and no generation, so this is a pass of its own, built
 //! from the same matrix engine and kernels as the decoder's.
 //!

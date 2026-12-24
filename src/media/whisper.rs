@@ -40,6 +40,7 @@
 
 use std::sync::Arc;
 
+use super::cohereasr::{self, CohereAsr};
 use super::conformer::{self, Conformer};
 use super::dots3a::{self, Dots3Audio};
 use super::gemma4a::{self, Gemma4Audio};
@@ -206,6 +207,10 @@ impl Projector {
         } else if self.sound_projector() == Some("lfm3a") {
             let encoder = Lfm3Audio::bind(self)?;
             pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
+        } else if self.sound_projector() == Some("cohere_asr_v2") {
+            let encoder = CohereAsr::bind(self)?;
+            let media = encoder.encode(self, samples, id)?;
+            pieces.extend(media.into_iter().map(Piece::Media));
         } else {
             let encoder = Encoder::bind(self)?;
             let mel = LogMel::new(encoder.bands);
@@ -290,6 +295,10 @@ impl Projector {
         }
         if self.sound_projector() == Some("lfm3a") {
             return Ok(lfm3a::rows_for(samples));
+        }
+        // The decoder attends to one piece at a time.
+        if self.sound_projector() == Some("cohere_asr_v2") {
+            return Ok(cohereasr::rows_for(samples));
         }
         if self.is_qwen3_audio() {
             // A frame every 160 samples, the windows of 800 of them apart.

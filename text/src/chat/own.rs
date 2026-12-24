@@ -49,6 +49,9 @@ struct Abilities {
     empty_arguments: bool,
     /// Content as a list of parts, rather than as text.
     parts: bool,
+    /// System messages made of the model's own marks, which say how to write a
+    /// sound down: `<|clean|><|de|>` (Cohere Transcribe).
+    marks: bool,
 }
 
 /// The variables a template reads to decide how much to think.
@@ -97,6 +100,7 @@ impl OwnTemplate {
                 object_arguments: true,
                 empty_arguments: true,
                 parts: false,
+                marks: has("<|startofcontext|><|startoftranscript|>"),
             },
             syntax: Syntax::generic(),
             switches: Switches {
@@ -427,6 +431,9 @@ impl OwnTemplate {
                     text = text.and(&jinja::Text::like(piece, !markup));
                 }
                 Value::Str(text)
+            }
+            false if self.abilities.marks && message.role == Role::System => {
+                Value::own(message.content.as_str())
             }
             false => Value::outside(message.content.as_str()),
         };
@@ -877,6 +884,31 @@ mod tests {
             pieces,
             expected.map(|(text, markup)| (text.to_string(), markup))
         );
+
+        // The task of Cohere Transcribe is in marks.
+        let task = own(
+            "{% set ns = namespace(task='<|verbatim|>') %}{% for m in messages %}\
+                        {% if m.role == 'system' %}{% set ns.task = m.content %}{% else %}\
+                        {{ m.content }}{% endif %}{% endfor %}\
+                        {{ '<|startofcontext|><|startoftranscript|>' ~ ns.task }}",
+        );
+        let ask = |messages: &[Message]| {
+            let parts = task.render(messages, true, Thinking::Default, &[], &[]);
+            let parts = parts.unwrap().into_iter();
+            parts
+                .map(|part| (part.text, part.markup))
+                .collect::<Vec<_>>()
+        };
+        let sound = Message::new(Role::User, "<|sound|>");
+        let clean = Message::new(Role::System, "<|clean|><|de|>");
+        let begin = "<|startofcontext|><|startoftranscript|>";
+        for (messages, marks) in [
+            (vec![clean, sound.clone()], "<|clean|><|de|>"),
+            (vec![sound], "<|verbatim|>"),
+        ] {
+            let expected = [("<|sound|>", false), (&format!("{begin}{marks}"), true)];
+            assert_eq!(ask(&messages), expected.map(|(t, m)| (t.to_string(), m)));
+        }
 
         // A template that cannot write a question is an error.
         assert!(OwnTemplate::new("nothing", &Words).is_err());

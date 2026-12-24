@@ -142,7 +142,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         passes,
         switch,
         cca,
-        t5,
+        cross,
     } = config;
     let Weights {
         token_embd: _,
@@ -168,7 +168,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         metis: _,
         hyper: _,
         engram: _,
-        t5: _,
+        cross: _,
         decision: _,
         residuals: _,
         draft: _,
@@ -210,7 +210,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         (passes.is_some(), "blocks that run several times"),
         (switch.is_some(), "adapters that are part of the model"),
         (*cca, "convolved keys"),
-        (t5.is_some(), "encoders"),
+        (cross.is_some(), "encoders"),
         (layers.is_empty(), "its kind of blocks"),
     ])
 }

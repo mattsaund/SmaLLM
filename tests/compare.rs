@@ -20,7 +20,8 @@ use std::sync::Arc;
 use smallm::decide::Decider;
 use smallm::diffuse::Diffuser;
 use smallm::model::{
-    Asked, CacheType, DraftKind, Embedder, Input, Next, Pooling, QuestionKind, Vocoder,
+    Asked, CacheType, DraftKind, Embedder, Input, Layout, Media, Next, Pooling, QuestionKind,
+    Vocoder,
 };
 use smallm::{Model, Session, SessionConfig};
 
@@ -102,8 +103,16 @@ fn logits(model: &Arc<Model>, ids: &[u32], batch: usize, exact: bool) -> Vec<f32
     }
     let mut session = Session::new(Arc::clone(model), config).expect("session");
     // A model with an encoder reads the ids with that, and writes them again.
+    // One that attends to a sound gets rows that the harness makes up too.
     if let Some(start) = model.decoder_start() {
-        session.encode(ids).expect("encoding");
+        if model.attends_to_media() {
+            let width = model.config().n_embd;
+            let rows = (0..ids.len() * width).map(|place| (place as f64).cos() as f32);
+            let media = Media::new(rows.collect(), width, Layout::Line, 1).expect("rows");
+            session.encode_media(&media).expect("encoding");
+        } else {
+            session.encode(ids).expect("encoding");
+        }
         session.eval(&[start]).expect("evaluation");
     }
     session.eval(ids).expect("evaluation");

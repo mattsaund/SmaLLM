@@ -1230,6 +1230,12 @@ fn gemma_4_e2b_hears() {
     check_hearing("gemma-4-E2B-it");
 }
 
+/// Cohere Transcribe's Conformer, whose rows the decoder attends to.
+#[test]
+fn cohere_transcribe_2_nano_hears() {
+    check_hearing("cohere-transcribe-2.0-nano");
+}
+
 /// What models write while they listen, always with the likeliest token. The
 /// files in `golden/live` come from `tools/reference/live.c`, and the sound is
 /// the one of `golden/hear`.
@@ -1241,6 +1247,13 @@ fn voxtral_mini_4b_realtime_writes_as_it_listens() {
 #[test]
 fn lfm3_audio_2b_writes_as_it_listens() {
     check_live("LFM3-Audio-2B");
+}
+
+/// This one writes only after it heard a piece, in the same words as when the
+/// sound is in a prompt.
+#[test]
+fn cohere_transcribe_2_nano_writes_after_it_listened() {
+    check_live("cohere-transcribe-2.0-nano");
 }
 
 /// Speech is heard after a long silence, and a silence has no words. llama.cpp
@@ -1522,11 +1535,19 @@ fn check_media(kind: &str, name: &str) {
     let prompt = prompt.replace("<__media__>", attachment.marker());
     let prompt = smallm::generate::text_prompt(model.tokenizer(), &prompt, &[attachment]);
 
+    // A decoder that attends to a sound reads the text after it alone, from a
+    // token that it always starts with.
+    let mut read = prompt.tokens().to_vec();
+    let apart = model.attends_to_media().then(|| prompt.media()[0].end());
+    if let Some(rows) = apart {
+        read.insert(rows, model.decoder_start().unwrap());
+    }
+
     // The pieces of the prompt: runs of text, and the rows of each piece of
     // media, which may follow each other (InternVL's tiles).
     let starts: Vec<usize> = prompt.media().iter().map(|placed| placed.start).collect();
     let mut pieces: Vec<String> = Vec::new();
-    for (place, &token) in prompt.tokens().iter().enumerate() {
+    for (place, &token) in read.iter().enumerate() {
         let media = is_media(token);
         let last = pieces.last_mut();
         let joins = |piece: &&mut String| {
@@ -1556,7 +1577,13 @@ fn check_media(kind: &str, name: &str) {
         ..Default::default()
     };
     let mut session = Session::new(Arc::clone(&model), config).unwrap();
-    session.eval_prompt(&prompt, 0).unwrap();
+    match apart {
+        Some(rows) => {
+            session.encode_media(&prompt.media()[0].media).unwrap();
+            session.eval(&read[rows..]).unwrap();
+        }
+        None => session.eval_prompt(&prompt, 0).unwrap(),
+    }
     let mut ties = 0;
     for (step, &expected) in greedy.iter().enumerate() {
         let logits = session.logits();

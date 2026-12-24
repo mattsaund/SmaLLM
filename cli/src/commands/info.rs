@@ -56,9 +56,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     row("file size", human_bytes(model.file_size() as u64));
     row("weights", main_weight_type(model).to_string());
     row("layers", config.n_layer.to_string());
-    if let Some(t5) = &model.weights().extras.t5 {
-        let layers = t5.encoder.n_layer();
-        row("encoder", format!("{layers} layers that read the prompt"));
+    if let Some(cross) = &model.weights().extras.cross {
+        let encoder = match &cross.encoder {
+            Some(encoder) => format!("{} layers that read the prompt", encoder.n_layer()),
+            None => "in a file of its own (--mmproj), which hears".to_string(),
+        };
+        row("encoder", encoder);
     }
     if model.is_decision() {
         row("head", "scores the options of questions".to_string());

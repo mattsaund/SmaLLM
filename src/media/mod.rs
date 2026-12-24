@@ -54,6 +54,7 @@
 //! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
+//! | `cohereasr.rs` | Cohere Transcribe's encoder, and how it transcribes. |
 //! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
 //! | `spark.rs`     | Muse Spark's encoder of sounds, from the waveform.   |
 //! | `vibevoice.rs` | VibeVoice-ASR's two causal ConvNeXt towers.          |
@@ -66,6 +67,7 @@
 
 mod cogvlm;
 mod cohere;
+mod cohereasr;
 mod conformer;
 mod convolve;
 mod deepseekocr;

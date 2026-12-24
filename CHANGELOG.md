@@ -5,6 +5,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Cohere Transcribe 2 writes down what it hears** in 14 languages:
+  `smallm run cohere-transcribe-2.0-nano --audio talk.wav`. Its decoder attends to
+  the sound instead of reading it in its prompt. A long sound is cut where it is
+  quietest, as in Cohere's code, so it may be of any length, where llama.cpp's
+  server takes 35 seconds. The nano model writes down 44 seconds in 3.5, on four
+  efficiency cores of an i7-14700K. Of the 28 transcripts that Cohere published
+  for each of the two sizes, SmaLLM's are the same but for 6 of about 5,100
+  characters, with 8-bit weights.
+- **`--language` names the language of a sound** that `smallm run` writes down, by
+  its name or its code. Live sessions pass it on to models that can be told.
 - **Mistral's NemoChonk runs,** Nano and Flash. Most of its blocks keep a state
   of their own, which a token corrects three times (gated delta products). The
   others attend to the 2,048 tokens that an indexer chooses. Its block for

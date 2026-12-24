@@ -452,6 +452,7 @@ impl TinyModel {
                     | "minimax-m3"
                     | "llada-moe"
                     | "rnd1"
+                    | "cohere_asr_v2"
             ),
             post_norm: matches!(
                 arch,
@@ -2023,6 +2024,11 @@ impl TinyModel {
             "jais" | "mpt" => {
                 builder.f32(&key("attention.max_alibi_bias"), 8.0);
             }
+            "cohere_asr_v2" => {
+                builder
+                    .u32(&key("decoder_start_token_id"), 2)
+                    .strings("general.languages", &[b"de", b"en", b"ja"]);
+            }
             "muse-glimmer" => {
                 builder
                     .f32(&key("logit_scale"), 0.5)
@@ -2098,6 +2104,17 @@ impl TinyModel {
                         add(&format!("{part}.weight"), &[head_dim, heads], 0.5, 1.5);
                         add(&format!("{part}.bias"), &[head_dim, heads], -0.2, 0.2);
                     }
+                }
+                // Each block attends to rows of a sound as well.
+                "cohere_asr_v2" => {
+                    let cross = |part: &str| format!("dec.blk.{layer}.cross_attn_{part}.weight");
+                    add(&cross("norm"), &[d], 0.5, 1.5);
+                    for part in ["q", "k", "v"] {
+                        add(&cross(part), &[d, head_dim * self.n_head], -0.3, 0.3);
+                    }
+                    add(&cross("o"), &[head_dim * self.n_head, d], -0.3, 0.3);
+                    add(&cross("q_norm"), &[head_dim], 0.5, 1.5);
+                    add(&cross("k_norm"), &[head_dim], 0.5, 1.5);
                 }
                 "mpt" => {
                     for (part, heads) in both {

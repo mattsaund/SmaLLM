@@ -1,10 +1,11 @@
 //! A session with a model that writes down what is said while it is said:
-//! Voxtral Realtime, which does nothing else, and LFM3-Audio for a client that
-//! opens its session with `?intent=transcription`.
+//! Voxtral Realtime and Cohere Transcribe, which do nothing else, and
+//! LFM3-Audio for a client that opens its session with `?intent=transcription`.
 //!
 //! The sound goes to the model as it comes, and its text comes back within a
-//! second. A commit completes an item of the transcript: the model writes what
-//! it still holds back, as if silence followed. One with `"final": true` is the
+//! second. Cohere Transcribe's comes with a commit, or after 35 seconds without
+//! one. A commit completes an item of the transcript: the model writes what it
+//! still holds back, as if silence followed. One with `"final": true` is the
 //! last, and ends the session. The model goes on from what it heard, so the
 //! session keeps a context of the server's from its first sound to its end.
 
@@ -19,7 +20,7 @@ use super::super::api::Server;
 use super::super::pool::{Pool, Taken};
 use super::events::{Event, Fault, Mail, Outbox};
 use super::settings::{Purpose, Settings};
-use crate::commands::sound::Transcript;
+use crate::commands::sound::{Transcript, language_code};
 
 /// A session with such a model.
 pub struct Live<'a, W> {
@@ -157,16 +158,30 @@ impl<'a, W: Write> Live<'a, W> {
         result.map_err(|fault| Fault::new(fault.kind, format!("{kind}: {}", fault.message)))
     }
 
-    /// Takes new settings, of which only the rate of the sound counts. These
-    /// models find out the language by themselves, and were told of no names
-    /// that come up.
+    /// Takes new settings, of which only the rate of the sound counts, and the
+    /// language for a model that can be told. The others find it out by
+    /// themselves. None was told of names that come up.
     fn update(&mut self, body: &Json) -> Result<(), Fault> {
         let change = body.get("session").ok_or("session must be an object")?;
         let mut settings = self.settings.clone();
         settings.update(change, false)?;
-        let rate = settings.rate;
+        let (rate, spoken) = (settings.rate, settings.spoken);
+        if spoken != self.settings.spoken {
+            // A scribe that is not at work yet is told when it begins.
+            let mut idle;
+            let scribe = match &mut self.desk {
+                Some(desk) => &mut desk.scribe,
+                None => {
+                    idle = Scribe::new(&self.server.model, self.projector)?;
+                    &mut idle
+                }
+            };
+            if scribe.set_language(language_code(&spoken))? {
+                self.settings.spoken = spoken;
+            }
+        }
         if rate != self.settings.rate {
-            self.settings = Settings::new(Purpose::Dictation, rate);
+            self.settings.rate = rate;
             if let Some(desk) = &mut self.desk {
                 let rest = desk.ear.finish();
                 desk.ear = Resampler::new(rate, Scribe::RATE);
@@ -188,8 +203,10 @@ impl<'a, W: Write> Live<'a, W> {
             none => {
                 let mut session = self.pool.take(&[], None);
                 session.clear();
+                let mut scribe = Scribe::new(&self.server.model, self.projector)?;
+                scribe.set_language(language_code(&self.settings.spoken))?;
                 none.insert(Desk {
-                    scribe: Scribe::new(&self.server.model, self.projector)?,
+                    scribe,
                     session,
                     ear: Resampler::new(self.settings.rate, Scribe::RATE),
                     heard: 0,
@@ -264,9 +281,11 @@ mod tests {
     use std::sync::Arc;
 
     use smallm::audio::wav;
+    use smallm::json::Json;
     use smallm::media::Projector;
 
     use super::super::super::api::Server;
+    use super::super::super::response::to_base64;
     use super::super::super::testing::{Line, ask, listen, server, test_model};
     use super::super::tests::{append, deltas, kinds, text};
 
@@ -301,6 +320,16 @@ mod tests {
         ],
     ];
 
+    /// Cohere Transcribe, which writes a piece of a sound down once it heard
+    /// all of that.
+    const AFTER: [&str; 3] = [
+        "speech/cohere-transcribe-2.0-nano-Q8_0.gguf",
+        "speech/mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf",
+        "/v1/realtime",
+    ];
+    const SPEECH: &[u8] = include_bytes!("../../../../tests/golden/hear/jfk.wav");
+    const SPOKEN: &str = "And so, my fellow Americans, ask not.";
+
     /// A server of a model with its ears and one context.
     fn listener([model, projector, _]: [&str; 3], n_ctx: usize) -> Option<Server> {
         let (model, projector) = (test_model(model)?, test_model(projector)?);
@@ -319,7 +348,7 @@ mod tests {
 
     /// The transcript of the last of `events`, which has to be all of its
     /// deltas.
-    fn transcript(events: &[smallm::json::Json]) -> String {
+    fn transcript(events: &[Json]) -> String {
         let done = events.last().unwrap();
         let written = text(done, "transcript");
         assert_eq!(written, deltas(events, DELTA));
@@ -328,8 +357,7 @@ mod tests {
 
     #[test]
     fn a_sound_is_written_down_while_it_comes() {
-        let speech = include_bytes!("../../../../tests/golden/hear/jfk.wav");
-        let speech = wav::read(speech).unwrap().samples;
+        let speech = wav::read(SPEECH).unwrap().samples;
         for model in REAL {
             let Some(server) = listener(model, 1024) else {
                 continue;
@@ -449,6 +477,118 @@ mod tests {
         assert_ne!(hear(880.0, 32_000), whole);
     }
 
+    /// The answer to a form with a sound and more `fields`.
+    fn written(server: &Server, sound: &[u8], fields: &[(&str, &str)]) -> (u16, String) {
+        let part = "--b\r\nContent-Disposition: form-data; name=";
+        let mut form = String::new();
+        for (name, value) in fields {
+            form += &format!("{part}\"{name}\"\r\n\r\n{value}\r\n");
+        }
+        form += &format!("{part}\"file\"; filename=\"a.wav\"\r\n\r\n");
+        let form = [form.as_bytes(), sound, b"\r\n--b--\r\n"].concat();
+        let kind = "multipart/form-data; boundary=b";
+        let (status, _, body) = ask(server, "/v1/audio/transcriptions", kind, &form);
+        (status, String::from_utf8(body).unwrap())
+    }
+
+    #[test]
+    fn a_piece_is_written_down_once_it_was_heard() {
+        let Some(server) = listener(AFTER, 512) else {
+            return;
+        };
+        let speech = wav::read(SPEECH).unwrap().samples;
+        let line = &mut Line::open(listen(server, None), AFTER[2], &[]);
+        line.until("session.created");
+        let speak = |language: &str| {
+            let spoken = format!(r#"{{"transcription":{{"language":"{language}"}}}}"#);
+            format!(r#""session":{{"audio":{{"input":{spoken}}}}}"#)
+        };
+        line.send("session.update", &speak("en"));
+        let session = line.until("session.updated").pop().unwrap();
+        let told = "session.audio.input.transcription.language";
+        assert_eq!(text(&session, told), "en");
+        // It learned no Klingon, and goes on with what it was told before.
+        line.send("session.update", &speak("tlh"));
+        let error = line.until("error").pop().unwrap();
+        let message = text(&error, "error.message");
+        assert!(message.contains("did not learn"), "{message}");
+        append(line, &speech);
+        line.send("input_audio_buffer.commit", "");
+        assert_eq!(transcript(&line.until(COMPLETED)), SPOKEN);
+        append(line, &speech);
+        line.send("input_audio_buffer.commit", r#""final":true"#);
+        assert_eq!(transcript(&line.until(COMPLETED)), SPOKEN);
+        assert!(line.next().is_none());
+    }
+
+    #[test]
+    fn a_model_that_attends_to_a_sound_writes_about_one_at_a_time() {
+        let Some(server) = listener(AFTER, 512) else {
+            return;
+        };
+        for language in ["", "en", "English", "en-US"] {
+            let (status, body) = written(&server, SPEECH, &[("language", language)]);
+            assert_eq!(status, 200, "{body}");
+            let body = Json::parse(&body).unwrap();
+            assert_eq!(text(&body, "text"), SPOKEN, "{language}");
+            assert_eq!(text(&body, "usage.input_tokens"), "55");
+        }
+        let (status, body) = written(&server, SPEECH, &[("language", "tlh")]);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("did not learn"), "{body}");
+        // Forty-four seconds are read in two pieces.
+        let long = wav::read(SPEECH).unwrap().samples.repeat(10);
+        let long = wav::write(&long, 16_000);
+        let (status, body) = written(&server, &long, &[("language", "en")]);
+        assert_eq!(status, 200, "{body}");
+        let body = Json::parse(&body).unwrap();
+        let words = text(&body, "text").to_lowercase();
+        assert!(words.matches("fellow americans").count() >= 9, "{words}");
+
+        // A chat has the marks of its template, or those of a system message.
+        let chat = |system: Option<&str>, sounds: &[&[u8]]| {
+            let part = |kind: &str, value: Json| {
+                Json::object([("type", Json::string(kind)), (kind, value)])
+            };
+            let sounds = sounds.iter().map(|sound| {
+                let sound = [
+                    ("data", Json::string(to_base64(sound))),
+                    ("format", Json::string("wav")),
+                ];
+                part("input_audio", Json::object(sound))
+            });
+            let message = |role: &str, content: Json| {
+                Json::object([("role", Json::string(role)), ("content", content)])
+            };
+            let system = system.map(|system| message("system", Json::string(system)));
+            let user = message("user", Json::Array(sounds.collect()));
+            let messages = Json::Array(system.into_iter().chain([user]).collect());
+            let body = Json::object([("messages", messages), ("temperature", Json::Number(0.0))]);
+            let kind = "application/json";
+            let body = body.to_text();
+            let (status, _, body) = ask(&server, "/v1/chat/completions", kind, body.as_bytes());
+            let body = String::from_utf8(body).unwrap();
+            (status, Json::parse(&body).unwrap())
+        };
+        for system in [None, Some("<|verbatim|><|en|>"), Some("<|clean|><|en|>")] {
+            let (status, body) = chat(system, &[SPEECH]);
+            assert_eq!(status, 200, "{}", body.to_text());
+            // A chat has the model's own words, which begin with a space.
+            let words = text(&body, "choices.0.message.content");
+            assert_eq!(words.trim_start(), SPOKEN);
+        }
+        for sounds in [&[&long[..]][..], &[SPEECH, SPEECH]] {
+            let (status, body) = chat(None, sounds);
+            let message = text(&body, "error.message");
+            assert_eq!(status, 400, "{message}");
+            assert!(message.contains("/v1/audio/transcriptions"), "{message}");
+        }
+        let (status, body) = chat(None, &[]);
+        let message = text(&body, "error.message");
+        assert_eq!(status, 400, "{message}");
+        assert!(message.contains("only writes down"), "{message}");
+    }
+
     #[test]
     fn a_recording_longer_than_the_context_is_written_down() {
         for model in TINY {
@@ -457,16 +597,9 @@ mod tests {
             };
             // Forty seconds make 500 rows.
             let sound = wav::write(&tone(440.0).repeat(20), 16_000);
-            let mut form = b"--b\r\nContent-Disposition: form-data; name=\"file\"; \
-                filename=\"a.wav\"\r\n\r\n"
-                .to_vec();
-            form.extend_from_slice(&sound);
-            form.extend_from_slice(b"\r\n--b--\r\n");
-            let kind = "multipart/form-data; boundary=b";
-            let (status, _, body) = ask(&server, "/v1/audio/transcriptions", kind, &form);
-            let body = String::from_utf8(body).unwrap();
+            let (status, body) = written(&server, &sound, &[]);
             assert_eq!(status, 200, "{body}");
-            let body = smallm::json::Json::parse(&body).unwrap();
+            let body = Json::parse(&body).unwrap();
             let read: usize = text(&body, "usage.input_tokens").parse().unwrap();
             assert!((500..600).contains(&read), "{read}");
         }

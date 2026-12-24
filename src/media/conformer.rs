@@ -195,6 +195,32 @@ pub(crate) fn nemo_logs(mel: &MagnitudeMel, samples: &[f32]) -> (Vec<f32>, usize
     (mel.frames(&padded, frames), frames)
 }
 
+/// Brings each band of `mel`, `frames` frames in a row, to a mean of nothing
+/// and a deviation of one over its first `kept` frames.
+pub(crate) fn even_bands(mel: &mut [f32], frames: usize, kept: usize) {
+    for band in mel.chunks_mut(frames) {
+        let values = || band[..kept].iter().map(|&value| f64::from(value));
+        let mean = values().sum::<f64>() / kept as f64;
+        let var = values().map(|v| (v - mean).powi(2)).sum::<f64>() / (kept - 1) as f64;
+        let deviation = var.sqrt() + 1e-5;
+        for value in band {
+            *value = ((f64::from(*value) - mean) / deviation) as f32;
+        }
+    }
+}
+
+/// The first `kept` frames of `mel`, `frames` frames of each band in a row, as
+/// lines of bands.
+pub(crate) fn lines_of_bands(mel: &[f32], frames: usize, kept: usize) -> Vec<f32> {
+    let bands = mel.len() / frames;
+    let mut lines = vec![0.0f32; kept * bands];
+    for (band, logs) in mel.chunks(frames).enumerate() {
+        let places = lines[band..].iter_mut().step_by(bands);
+        places.zip(logs).for_each(|(to, &value)| *to = value);
+    }
+    lines
+}
+
 /// The FastConformer of a file.
 pub(crate) struct Conformer {
     mel: MagnitudeMel,
@@ -216,7 +242,7 @@ const D1_MOST: usize = 30 * 16_000;
 const D1_LEAST: usize = 16_000 / 2;
 
 /// The rows a spectrogram of `frames` frames makes: three halvings.
-fn rows_of(frames: usize) -> usize {
+pub(crate) fn rows_of(frames: usize) -> usize {
     frames.div_ceil(2).div_ceil(2).div_ceil(2)
 }
 
@@ -392,52 +418,31 @@ impl Conformer {
             return Err(Error::invalid("the sound is too short to hear"));
         }
         let (mut mel, frames) = nemo_logs(&self.mel, samples);
-        // Each band to a mean of nothing and a deviation of one over the
-        // frames of the sound, and nothing after them, where Parakeet keeps
-        // the frames after them as they come out.
-        for band in mel.chunks_mut(frames) {
-            let mean = band[..kept].iter().map(|&v| f64::from(v)).sum::<f64>() / kept as f64;
-            let var = band[..kept]
-                .iter()
-                .map(|&v| (f64::from(v) - mean).powi(2))
-                .sum::<f64>()
-                / (kept - 1) as f64;
-            let deviation = var.sqrt() + 1e-5;
-            for (index, value) in band.iter_mut().enumerate() {
-                *value = match index < kept || self.flavor == Flavor::Parakeet {
-                    true => ((f64::from(*value) - mean) / deviation) as f32,
-                    false => 0.0,
-                };
-            }
+        // There is nothing after the frames of the sound, where Parakeet keeps
+        // the ones after them as they come out.
+        even_bands(&mut mel, frames, kept);
+        if self.flavor != Flavor::Parakeet {
+            let bands = mel.chunks_mut(frames);
+            bands.for_each(|band| band[kept..].fill(0.0));
         }
         // D1-Omni reads a frame for each hop, without the last one of the
         // centered padding (NeMo's sequence length).
-        let (mel, frames) = match self.residual.is_some() && frames > kept {
-            true => {
-                let trimmed: Vec<f32> = mel
-                    .chunks(frames)
-                    .flat_map(|band| band[..kept].iter().copied())
-                    .collect();
-                (trimmed, kept)
-            }
-            false => (mel, frames),
+        let read = if self.residual.is_some() {
+            kept
+        } else {
+            frames
         };
-        let rows = self.rows(projector, &mel, frames);
+        let lines = lines_of_bands(&mel, frames, read);
+        let rows = self.rows(projector, &lines, read);
         Ok(Arc::new(Media::new(rows, self.output(), Layout::Line, id)?))
     }
 
-    /// The rows of a spectrogram of `frames` frames, band after band.
-    fn rows(&self, projector: &Projector, mel: &[f32], frames: usize) -> Vec<f32> {
-        // Frames as lines of bands.
-        let mut x = vec![0.0f32; frames * self.bands];
-        for (band, logs) in mel.chunks(frames).enumerate() {
-            let places = x[band..].iter_mut().step_by(self.bands);
-            places.zip(logs).for_each(|(to, &value)| *to = value);
-        }
+    /// The rows of a spectrogram of `frames` frames, each a line of bands.
+    fn rows(&self, projector: &Projector, lines: &[f32], frames: usize) -> Vec<f32> {
         let sides = (self.bands, frames);
         let (x, (freq, n)) = self
             .subsampling
-            .apply(projector, &x, sides, Activation::Relu);
+            .apply(projector, lines, sides, Activation::Relu);
         let c = self.subsampling.channels();
         let flat = rows_of_bands(projector, &x, (n, freq), c, |t, band| t * freq + band);
         let d = self.width;

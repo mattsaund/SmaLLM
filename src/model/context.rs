@@ -8,6 +8,7 @@ use super::Model;
 use super::adapter::Applied;
 use super::config::{Config, LayerSpec, Mixer};
 use super::conv::ConvState;
+use super::cross::Encoded;
 use super::device::Devices;
 use super::forward::{CCA_ROWS, cca_kept};
 use super::given::Given;
@@ -16,7 +17,6 @@ use super::media::{Prompt, Span, axes};
 use super::recurrent::{self, RecurrentState};
 use super::rope::{RopeTables, rotate};
 use super::state::{Reader, Writer};
-use super::t5::Encoded;
 use super::weights::MixerWeights;
 use crate::error::Result;
 use crate::kernels::Kernels;
@@ -29,7 +29,7 @@ pub(super) struct Context {
     pub conv: ConvState,
     /// The states of recurrent blocks (Mamba, RWKV).
     pub recurrent: RecurrentState,
-    /// What the encoder read, in a model that has one (T5).
+    /// What the encoder made, in a model whose decoder attends to that (T5).
     pub encoded: Option<Box<Encoded>>,
     /// What it gives to a draft model that reads hidden states.
     pub given: Option<Box<Given>>,
@@ -169,10 +169,10 @@ impl Context {
             kv,
             conv,
             recurrent: RecurrentState::new(&recurrent::state_sizes(config), here),
-            encoded: config.t5.map(|_| {
+            encoded: model.weights().extras.cross.as_ref().map(|cross| {
                 Box::new(Encoded {
                     tokens: Vec::new(),
-                    kv: KvCache::new(&shapes, cache, kernels),
+                    kv: KvCache::new(&cross.shapes(), cache, kernels),
                     scales: Arc::clone(applied.at(0)),
                 })
             }),
@@ -260,7 +260,7 @@ impl Context {
                 && layer.beside.is_none()
         };
         if config.inkling.is_some()
-            || config.t5.is_some()
+            || config.cross.is_some()
             || config.cca
             || !config.layers.iter().all(attends)
             || !self.recurrent.is_empty()

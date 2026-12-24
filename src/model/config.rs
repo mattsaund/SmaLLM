@@ -711,14 +711,27 @@ impl Passes {
     }
 }
 
-/// What sets T5 apart. An encoder reads the prompt, and a decoder attends to
-/// what that makes of it. See `t5.rs`.
+/// What sets a decoder apart that attends to what an encoder made, beside
+/// what it wrote itself. See `cross.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct T5 {
-    /// Ranges of distances that have a bias of their own.
-    pub buckets: usize,
+pub struct Cross {
     /// The token that the decoder starts with.
     pub start: u32,
+    /// Whose rows it attends to.
+    pub source: CrossSource,
+}
+
+/// What the decoder of a model with two stacks attends to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossSource {
+    /// What the encoder in the model's file makes of the prompt (T5).
+    Prompt {
+        /// Ranges of distances that have a bias of their own.
+        buckets: usize,
+    },
+    /// The rows that the encoder in a file of its own makes of a sound
+    /// (Cohere Transcribe).
+    Media,
 }
 
 /// How a diffusion model fills in an answer. See `diffuse.rs`.
@@ -1177,8 +1190,9 @@ pub struct Config {
     /// Queries and keys are convolved over the last positions, and values
     /// come from two of them (ZAYA1). See `forward/cca.rs`.
     pub cca: bool,
-    /// T5's settings. The layers are then those of its decoder.
-    pub t5: Option<T5>,
+    /// What a decoder with an encoder attends to. The layers are then those
+    /// of the decoder.
+    pub cross: Option<Cross>,
     /// The settings of a diffusion model.
     pub diffusion: Option<Diffusion>,
     /// The settings of a decision model's head.
@@ -1293,7 +1307,7 @@ impl Config {
             passes: None,
             switch: None,
             cca: false,
-            t5: None,
+            cross: None,
             diffusion: None,
             decision: None,
             draft: None,

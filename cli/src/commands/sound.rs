@@ -37,7 +37,7 @@ pub const MMPROJ: Spec = value(
 );
 
 /// Options of `smallm run` that give a model sounds to hear.
-pub const SOUND_SPECS: [Spec; 2] = [
+pub const SOUND_SPECS: [Spec; 3] = [
     MMPROJ,
     value(
         "audio",
@@ -45,7 +45,13 @@ pub const SOUND_SPECS: [Spec; 2] = [
         "A sound for the model to hear: a WAV file, or samples at 24 kHz, \
          16-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the \
          prompt says where each goes. - reads a WAV file from standard input, which \
-         Voxtral Realtime and LFM3-Audio write down while it is recorded",
+         Voxtral Realtime, LFM3-Audio and Cohere Transcribe write down while it is recorded",
+    ),
+    value(
+        "language",
+        None,
+        "The language of the sounds that the model writes down, by a code such as de or by \
+         its name (default: the model finds it out)",
     ),
 ];
 
@@ -105,6 +111,22 @@ fn known_language(language: &str) -> Option<usize> {
     LANGUAGES.iter().position(|(known, name)| {
         known.eq_ignore_ascii_case(code) || name.eq_ignore_ascii_case(language)
     })
+}
+
+/// The code of `language` where that is a name, or a code with a country. What
+/// nobody knows stays as it is.
+pub fn language_code(language: &str) -> &str {
+    known_language(language).map_or(language, |known| LANGUAGES[known].0)
+}
+
+/// The question that has a model write down a sound in plain words, as
+/// llama.cpp's server asks it: `hint`, if there is one, and the `language`.
+pub fn plain_question(hint: &str, language: &str) -> String {
+    let question = if hint.is_empty() { TRANSCRIBE } else { hint };
+    match language {
+        "" => question.to_string(),
+        language => format!("{question} (language: {language})"),
+    }
 }
 
 /// What has a model write a sound down.
@@ -285,7 +307,7 @@ pub fn hearing_config(args: &Args) -> Result<SessionConfig, String> {
 
 /// What a model is asked about a sound it is given without a question, as
 /// llama.cpp's server asks it for a transcription.
-pub const TRANSCRIBE: &str = "Transcribe audio to text";
+const TRANSCRIBE: &str = "Transcribe audio to text";
 
 /// Opens the encoders of `--mmproj`, to run on `threads` threads, zero for
 /// every core. They must read sounds.
@@ -334,10 +356,10 @@ pub fn attach(projector: &Projector, sound: &Sound, model: &Model) -> Result<Att
     Ok(Attachment::new(pieces))
 }
 
-/// Whether all that `model` does is to write down what it hears while it
-/// hears it, as Voxtral Realtime does.
+/// Whether all that `model` does is to write down what it hears, as Voxtral
+/// Realtime and Cohere Transcribe do.
 pub fn only_writes_down(model: &Model) -> bool {
-    model.config().realtime_delay.is_some()
+    model.config().realtime_delay.is_some() || model.attends_to_media()
 }
 
 /// What `--audio` calls the sound that comes through standard input.
@@ -347,6 +369,8 @@ const STDIN: &str = "-";
 pub struct Ears {
     projector: Projector,
     paths: Vec<String>,
+    /// The language of `--language`.
+    language: String,
 }
 
 impl Ears {
@@ -366,7 +390,12 @@ impl Ears {
         }
         let path = encoders::path(args, name, model, Kind::Sound, true)?.expect("needed");
         let projector = open_projector(&path.to_string_lossy(), encoders::threads(args)?)?;
-        Ok(Some(Ears { projector, paths }))
+        let language = args.get("language").unwrap_or_default().to_string();
+        Ok(Some(Ears {
+            projector,
+            paths,
+            language,
+        }))
     }
 
     /// Whether one of the sounds comes through standard input.
@@ -377,8 +406,9 @@ impl Ears {
     /// Prints what is said in the sounds while the model hears them, each on a
     /// line of its own, if that is all it does. One that can be asked about
     /// sounds too does that if they are `alone`, without a question, and come
-    /// through standard input or are too long for its context. False if it is
-    /// to be asked.
+    /// through standard input or are too long for its context. Cohere
+    /// Transcribe can be told how to write one down, by a system message. False
+    /// if the model is to be asked.
     pub fn write_live(
         &self,
         session: &mut Session,
@@ -387,6 +417,9 @@ impl Ears {
     ) -> Result<bool, String> {
         let model = std::sync::Arc::clone(session.model());
         if !Scribe::knows(&model, &self.projector) {
+            return Ok(false);
+        }
+        if model.attends_to_media() && !alone {
             return Ok(false);
         }
         let read = |path: &String| match &path[..] {
@@ -406,6 +439,8 @@ impl Ears {
             let start = Instant::now();
             let scribe = Scribe::new(&model, &self.projector);
             let mut scribe = scribe.map_err(|error| error.to_string())?;
+            let told = scribe.set_language(language_code(&self.language));
+            told.map_err(|error| error.to_string())?;
             crate::term::begin_generation();
             let seconds = match sound {
                 Some(sound) => {
@@ -457,7 +492,7 @@ impl Ears {
             Ok(Recording {
                 attachment,
                 seconds: sound.seconds(),
-                language: String::new(),
+                language: self.language.clone(),
                 hint: String::new(),
             })
         };
@@ -618,6 +653,21 @@ mod tests {
         }
         assert!(ask("{{ messages }}", "de", "").is_none());
         assert_eq!(LANGUAGES[QWEN3 - 1].1, "Romanian");
+    }
+
+    #[test]
+    fn a_language_has_a_name_and_a_code() {
+        for language in ["de", "DE", "de-AT", "de_CH", "German", "german"] {
+            assert_eq!(language_code(language), "de", "{language}");
+        }
+        // What nobody knows is left to the model, which says so.
+        for language in ["", "Klingon", "tlh"] {
+            assert_eq!(language_code(language), language);
+        }
+        assert_eq!(plain_question("", ""), TRANSCRIBE);
+        assert_eq!(plain_question("Ada and Bob", ""), "Ada and Bob");
+        let german = "Transcribe audio to text (language: de)";
+        assert_eq!(plain_question("", "de"), german);
     }
 
     #[test]

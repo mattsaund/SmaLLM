@@ -517,8 +517,8 @@ mod tests {
     use crate::kernels::{available, scalar};
     use crate::model::Model;
     use crate::model::context::Context;
+    use crate::model::cross::Encoded;
     use crate::model::kv::CacheType;
-    use crate::model::t5::Encoded;
     use crate::tensor::TensorType;
     use crate::testing::{Rng, TinyModel};
     use crate::threads::ThreadPool;

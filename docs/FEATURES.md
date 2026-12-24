@@ -5,9 +5,9 @@ short version, and `man smallm` has every command, option and chat command.
 
 ## What it runs
 
-**Models.** 189 of the 191 architectures that llama.cpp b13642 names, GPT-J
+**Models.** 190 of the 191 architectures that llama.cpp b13642 names, GPT-J
 included, which llama.cpp names but cannot run. One more is `clip`, the encoders
-and synthesizers in `mmproj` files. 100 of its 104 kinds run: 79 encoders of
+and synthesizers in `mmproj` files. 101 of its 104 kinds run: 80 encoders of
 images and sounds, and 21 that speech models need.
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
@@ -46,8 +46,8 @@ images and sounds, and 21 that speech models need.
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
   Speech, Nemotron's Parakeet, Nemotron Transcribe, VibeVoice-ASR, dots3-note,
-  MiMo-V2.5, Muse Spark and Voxtral Realtime, which transcribes as it hears,
-  through their own.
+  MiMo-V2.5, Muse Spark, Cohere Transcribe 2 and Voxtral Realtime, which
+  transcribes as it hears, through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL,
   Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL,
   Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, DeepSeek-V4 and V4.1,
@@ -321,9 +321,19 @@ are read, and raw samples at 24 kHz: 16-bit ones from a `.pcm` file and
 floats from a `.f32` one. `smallm serve` with `--mmproj` hears at
 `/v1/audio/transcriptions` and in the `input_audio` parts of chats. A model
 that learned to write sounds down is asked for it in the words it learned:
-LFM2.5-Audio, LFM3-Omni, Qwen3-ASR and VibeVoice-ASR. A request may name the
-`language` and give a `prompt` with names that come up, and with `stream` the
-text comes as it is written.
+LFM2.5-Audio, LFM3-Omni, Qwen3-ASR, VibeVoice-ASR and Cohere Transcribe. A
+request may name the `language` and give a `prompt` with names that come up, and
+with `stream` the text comes as it is written. On the command line `--language
+de` names it.
+
+**Cohere Transcribe 2** knows 14 languages and finds out which one it hears. It
+reads up to 35 seconds at once. Longer sounds are cut where they are quietest, as
+in Cohere's code, and may be of any length. It writes down all that is said, or
+leaves out "um", repetitions and false starts:
+
+```sh
+smallm run cohere-transcribe-2.0-nano --audio talk.wav --system "<|clean|><|en|>"
+```
 
 **Writing down live.** Voxtral Realtime and LFM3-Audio write while someone
 speaks, about a second behind the voice and for as long as it goes on. With
@@ -336,6 +346,8 @@ arecord -q -f S16_LE -r 16000 | smallm run LFM3-Audio-2B --audio -
 Ctrl+C ends the sound, and the rest of its text is still written. Both models
 write down recordings longer than their context in the same way. LFM3-Audio also
 answers questions about a sound that fits. Voxtral Realtime only writes down.
+Cohere Transcribe takes such a sound too, and writes a piece down after each 30
+to 35 seconds.
 On 8 cores of an i7-14700K, LFM3-Audio needs a quarter of the time that the
 sound lasts ([the numbers](BENCHMARKS.md#speed)).
 
@@ -366,8 +378,8 @@ With `?intent=transcription` every sound is written down instead. Voxtral
 Realtime and LFM3-Audio do that while it comes in, with
 `conversation.item.input_audio_transcription.delta` events. A commit completes a
 part of the transcript, and one with `"final": true` ends the session. Other
-models write a sound down after its commit. A session with Voxtral Realtime is
-of this kind without being asked.
+models write a sound down after its commit. A session with Voxtral Realtime or
+Cohere Transcribe is of this kind without being asked.
 
 Sound comes in at 16 kHz unless the client says otherwise. The server does not
 find out by itself when someone stops speaking (`turn_detection`), so the client

@@ -916,11 +916,37 @@ impl Session {
     /// [`decoder_start`](super::Model::decoder_start) on, is written about
     /// them.
     pub fn encode(&mut self, tokens: &[u32]) -> Result<()> {
-        let Some(t5) = &self.model.weights().extras.t5 else {
+        let cross = self.model.weights().extras.cross.as_ref();
+        let Some(encoder) = cross.and_then(|cross| cross.encoder.as_ref()) else {
             return Err(Error::invalid("this model has no encoder to read with"));
         };
-        t5.encoder
-            .check(self.model.config(), Input::Tokens(tokens))?;
+        encoder.check(self.model.config(), Input::Tokens(tokens))?;
+        self.attend_to(tokens, None)
+    }
+
+    /// Has the decoder of a model that
+    /// [attends to media](super::Model::attends_to_media) attend to `media`
+    /// from here on, and empties the context. What is evaluated then, from the
+    /// model's [`decoder_start`](super::Model::decoder_start) on, is written
+    /// about it. It has at most as many rows as the context has places.
+    pub fn encode_media(&mut self, media: &Media) -> Result<()> {
+        if !self.model.attends_to_media() {
+            return Err(Error::invalid("this model reads media in its prompt"));
+        }
+        let wanted = self.model.config().n_embd;
+        if media.width() != wanted {
+            return Err(Error::invalid(format!(
+                "media of rows of {} floats for a model that attends to {wanted}",
+                media.width(),
+            )));
+        }
+        let tokens: Vec<u32> = media.tokens().collect();
+        self.attend_to(&tokens, Some(media.rows()))
+    }
+
+    /// Empties the context, and keeps what an encoder makes of `tokens`, or
+    /// the `rows` that they stand for.
+    fn attend_to(&mut self, tokens: &[u32], rows: Option<&[f32]>) -> Result<()> {
         if tokens.len() > self.n_ctx {
             return Err(Error::ContextFull {
                 n_ctx: self.n_ctx,
@@ -930,11 +956,12 @@ impl Session {
         self.clear();
         let context = self.context.as_mut().expect(HERE);
         self.shared
-            .alone(self.number, |worker| worker.encode(context, tokens));
+            .alone(self.number, |worker| worker.encode(context, tokens, rows));
         Ok(())
     }
 
-    /// The tokens the encoder has read last, in a model that has one.
+    /// The tokens the encoder has read last, in a model that has one, or the
+    /// numbers that stand for the rows of media that the decoder attends to.
     pub fn encoded(&self) -> &[u32] {
         let encoded = self.context().encoded.as_ref();
         encoded.map_or(&[], |encoded| &encoded.tokens)
@@ -1049,7 +1076,7 @@ impl Session {
                 config.media_width()
             )));
         }
-        if !self.model.takes_embeddings() || config.t5.is_some() {
+        if !self.model.takes_embeddings() || config.cross.is_some() {
             return Err(Error::unsupported("media as this model's input"));
         }
         if !self.takes_rows() {
@@ -1400,10 +1427,11 @@ impl Session {
 
     /// Whether the context has room for `count` more positions.
     fn check_room(&self, count: usize) -> Result<()> {
-        if self.model.config().t5.is_some() && self.encoded().is_empty() {
-            return Err(Error::invalid(
-                "this model has an encoder, which must read something first",
-            ));
+        if self.model.config().cross.is_some() && self.encoded().is_empty() {
+            return Err(Error::invalid(match self.model.attends_to_media() {
+                true => "this model writes about a sound, which it must be given first",
+                false => "this model has an encoder, which must read something first",
+            }));
         }
         let needed = self.tokens().len() + count;
         if needed > self.n_ctx {

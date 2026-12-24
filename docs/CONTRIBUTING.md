@@ -178,8 +178,10 @@ SmaLLM/
 │   │   ├── encoder/stack.rs blocks of one that another file keeps, for tiny-voca
 │   │   ├── encoder/tests.rs its tests
 │   │   ├── distance.rs      attention scores that change with the distance
-│   │   ├── t5.rs            T5: its encoder, and what the decoder attends to it with
-│   │   ├── t5/tests.rs      its tests
+│   │   ├── cross.rs         decoders that attend to what an encoder made: T5 with its own,
+│   │   │                    and Cohere Transcribe, whose encoder hears
+│   │   ├── cross/tests.rs   T5's tests
+│   │   ├── cross/tests/     tests about rows of a sound
 │   │   ├── device.rs        the layers that run on GPUs
 │   │   ├── device/support.rs  what of a model runs there at all
 │   │   ├── device/plan.rs   which layers go to which GPU
@@ -275,6 +277,8 @@ SmaLLM/
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers, and
 │   │   │                    LFM3-Audio's writing in turns with the sound
+│   │   ├── cohereasr.rs     Cohere Transcribe's Conformer, where it cuts a long sound, and
+│   │   │                    how the pieces are written down
 │   │   ├── dots3a.rs        dots3-note's encoder of sounds: convolutions over the mel, then blocks
 │   │   ├── spark.rs         Muse Spark's encoder of sounds, from the waveform
 │   │   ├── vibevoice.rs     VibeVoice-ASR's two causal ConvNeXt towers over the waveform

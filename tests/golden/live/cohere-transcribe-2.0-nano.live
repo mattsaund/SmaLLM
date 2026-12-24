@@ -1,0 +1,5 @@
+model speech/cohere-transcribe-2.0-nano-Q8_0.gguf
+mmproj speech/mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf
+sound jfk.wav
+tokens 11
+text And so, my fellow Americans, ask not.

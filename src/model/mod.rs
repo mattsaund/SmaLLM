@@ -25,7 +25,7 @@
 //! | `metis.rs`         | What only Metis 16 has.                                  |
 //! | `encoder.rs`       | Encoder models, for embeddings and reranking.            |
 //! | `distance.rs`      | Attention scores that change with the distance.          |
-//! | `t5.rs`            | T5, whose encoder reads and whose decoder writes.        |
+//! | `cross.rs`         | Decoders that attend to an encoder: T5, Cohere's speech. |
 //! | `embed.rs`         | Embeddings, from encoders and decoders.                  |
 //! | `decide.rs`        | The heads of decision models.                            |
 //! | `vocoder.rs`       | A vocoder: spectrogram frames from codes of sound.       |
@@ -40,6 +40,7 @@ mod config;
 mod context;
 mod conv;
 mod cost;
+mod cross;
 mod decide;
 mod device;
 mod distance;
@@ -63,12 +64,11 @@ mod rwkv;
 mod session;
 mod shared;
 mod state;
-mod t5;
 mod vocoder;
 mod weights;
 
 #[cfg(test)]
-mod plain;
+pub(crate) mod plain;
 #[cfg(test)]
 mod tests;
 
@@ -84,12 +84,13 @@ use crate::tokenizer::Tokenizer;
 
 pub use adapter::{Adapter, Adapters, Applied, Scales};
 pub use config::{
-    ARCHITECTURES, Activation, BlockRows, Candidates, Chunks, Compress, Config, Decay, Decision,
-    DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram, EngramLayer, Gating, Hyper, Index,
-    Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
-    Routing, RowSlot, Rwkv, Scored, Ssm, Switch, T5, Temperature, Yarn,
+    ARCHITECTURES, Activation, BlockRows, Candidates, Chunks, Compress, Config, Cross, CrossSource,
+    Decay, Decision, DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram, EngramLayer, Gating,
+    Hyper, Index, Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer, Mixing, Mla, Passes,
+    QkNorms, Rope, Routing, RowSlot, Rwkv, Scored, Ssm, Switch, Temperature, Yarn,
 };
 pub(crate) use cost::Cost;
+pub use cross::{CrossStack, CrossWeights};
 pub use decide::{Asked, DecisionHead, QuestionKind};
 pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};
@@ -104,7 +105,6 @@ pub use media::{
 pub use profile::{Phase, Profile};
 pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
 pub(crate) use shared::Batch;
-pub use t5::{CrossWeights, T5Weights};
 pub use vocoder::Vocoder;
 pub use weights::{
     Absorb, Altup, AltupLayer, AttentionWeights, CcaWeights, ChannelMix, ConvWeights, DeltaGates,
@@ -301,7 +301,7 @@ impl Model {
             || weights.altup.is_some()
             || weights.inkling.is_some()
             || weights.extras.metis.is_some()
-            || weights.extras.t5.is_some()
+            || weights.extras.cross.is_some()
         {
             return Err(Error::unsupported("control vectors for this model"));
         }
@@ -335,10 +335,19 @@ impl Model {
         self.encoder.is_some()
     }
 
-    /// The token that writing starts from in a model whose encoder reads the
-    /// prompt (T5). `None` for the others, which go on from the prompt.
+    /// The token that writing starts from in a model whose decoder attends to
+    /// what an encoder made (T5, Cohere Transcribe). `None` for the others,
+    /// which go on from the prompt.
     pub fn decoder_start(&self) -> Option<u32> {
-        self.config.t5.map(|t5| t5.start)
+        self.config.cross.map(|cross| cross.start)
+    }
+
+    /// True for models whose decoder attends to a sound, rather than reading it
+    /// in the prompt (Cohere Transcribe). [`Session::encode_media`] gives them
+    /// one, and what is evaluated then is written about it.
+    pub fn attends_to_media(&self) -> bool {
+        let source = self.config.cross.map(|cross| cross.source);
+        source == Some(CrossSource::Media)
     }
 
     /// True for diffusion models, which fill in a whole answer at once. A

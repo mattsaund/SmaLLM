@@ -720,7 +720,7 @@ impl DeepseekOcr {
                     read_row(map, &table.matrix, index, &mut row);
                     x.extend_from_slice(&row);
                 }
-                let rope = line_angles(2 * n, vit.head_dim, QWEN2_ROPE_BASE);
+                let rope = vit::line_angles(2 * n, vit.head_dim, QWEN2_ROPE_BASE);
                 // The places see each other, and each query the places and
                 // the queries up to itself.
                 let mask = |_: usize, _: usize, row: usize, scores: &mut [f32]| {
@@ -774,22 +774,6 @@ fn clip_positions(
     table.truncate(d);
     table.extend_from_slice(&patches);
     table
-}
-
-/// The rotary angles of rows `0..count` of a line, as Qwen2 turns them
-/// (NEOX's layout, over the whole head): a `(cos, sin)` pair for each of a
-/// head's pairs, in each row. In double precision, then rounded.
-fn line_angles(count: usize, head_dim: usize, base: f64) -> Vec<f32> {
-    let half = head_dim / 2;
-    let mut out = Vec::with_capacity(count * head_dim);
-    for position in 0..count {
-        for pair in 0..half {
-            let frequency = base.powf(-((2 * pair) as f64) / head_dim as f64);
-            let angle = position as f64 * frequency;
-            out.extend([angle.cos() as f32, angle.sin() as f32]);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

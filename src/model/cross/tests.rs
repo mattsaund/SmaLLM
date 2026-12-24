@@ -1,4 +1,5 @@
 //! T5 against a plain reimplementation, and what a context of one keeps.
+//! `tests/media.rs` has the same for a decoder that attends to a sound.
 
 use std::sync::Arc;
 
@@ -9,6 +10,8 @@ use crate::error::Error;
 use crate::generate::{self, Finish, Options};
 use crate::sampler::SamplerConfig;
 use crate::tensor::TensorType;
+
+mod media;
 
 const START: u32 = 2;
 

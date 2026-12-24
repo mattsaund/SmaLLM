@@ -485,10 +485,10 @@ impl Adapters {
             Some(_) => tokens_of(&file)
                 .ok_or_else(|| Error::format("the tokens that turn the adapter on are no list"))?,
         };
-        let both_ways = ENCODERS.contains(&wanted) || wanted == "t5";
-        if !invocation.is_empty() && both_ways {
+        let encodes = ENCODERS.contains(&wanted) || matches!(wanted, "t5" | "cohere_asr_v2");
+        if !invocation.is_empty() && encodes {
             return Err(Error::unsupported(
-                "adapters that a sequence of tokens turns on, for a model that reads both ways",
+                "adapters that a sequence of tokens turns on, for a model with an encoder",
             ));
         }
         let alpha = file.get_f32("adapter.lora.alpha").unwrap_or(0.0);

@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use super::{Asked, Embedder, Model, Pooling, Prompt, QuestionKind, Session, SessionConfig};
+use super::{
+    Asked, Embedder, Layout, Media, Model, Pooling, Prompt, QuestionKind, Session, SessionConfig,
+};
 use crate::gguf::testing::Builder;
 use crate::gguf::{Gguf, TensorInfo, Value, ValueType};
 use crate::tensor::TensorType;
@@ -483,7 +485,12 @@ fn run(model: Arc<Model>) {
         let _ = session.decide(&Prompt::from_tokens(tokens.to_vec()), &[asked]);
         return;
     }
-    if model.decoder_start().is_some() {
+    if model.attends_to_media() {
+        let width = model.config().n_embd;
+        if let Ok(media) = Media::new(vec![0.1; 3 * width], width, Layout::Line, 1) {
+            let _ = session.encode_media(&media);
+        }
+    } else if model.decoder_start().is_some() {
         let _ = session.encode(&tokens);
     }
     let _ = session.eval(&tokens);

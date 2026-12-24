@@ -944,6 +944,8 @@ ENTRIES = {
     "umt5": lambda: t5("t5", biases=LAYERS),
     "t5encoder": lambda: t5("t5encoder"),
     "t5encoder-relu": lambda: t5("t5encoder", gated=False, head=24, biases=LAYERS),
+    "cohere_asr_v2": lambda: cohere_asr(),
+    "cohere_asr_v2-wide": lambda: cohere_asr(kv=HEADS, head=24, rope__freq_base=500.0),
 }
 
 
@@ -3055,6 +3057,27 @@ def t5(arch, gated=True, head=HEAD, biases=1, tied=False, decoder_layers=None, b
     return model
 
 
+def cohere_asr(kv=KV, head=HEAD, **settings):
+    """Cohere Transcribe's decoder. Each block attends to rows of a sound too, with heads that have
+    keys of their own there."""
+    model = base("cohere_asr_v2", kv=kv, head=head)
+    model.set(decoder_start_token_id=5, **settings)
+    ends(model, tied=True)
+    for i in range(LAYERS):
+        model.norm("blk.%d.attn_norm" % i, D)
+        attention(model, i, kv=kv, head=head, norm="head")
+        name = "dec.blk.%d.cross_attn_" % i
+        model.norm(name + "norm", D)
+        for matrix in "qkv":
+            model.linear(name + matrix, HEADS * head, D)
+        model.linear(name + "o", D, HEADS * head)
+        model.norm(name + "q_norm", head)
+        model.norm(name + "k_norm", head)
+        model.norm("blk.%d.ffn_norm" % i, D)
+        network(model, i)
+    return model
+
+
 def gemma4(shared=2, layers=6, window=16, heads=(HEADS, HEADS), kv=(1, 2), head=(16, 24)):
     """Windowed layers and full ones, with heads of other widths. The last ones share caches."""
     model = base("gemma4", layers=layers)
@@ -3384,6 +3407,7 @@ LORA = {
     "beam": "attn_q. attn_gate. attn_output.",
     "jina-bert-v3": "token_embd. token_types. attn_qkv. attn_output. ffn_up. ffn_down.",
     "t5": "attn_q. attn_v. attn_o. ffn_up. output.weight",
+    "cohere_asr_v2": "attn_q. attn_v. attn_k. attn_output. attn_o. ffn_up. ffn_down.",
 }
 
 
