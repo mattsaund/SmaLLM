@@ -121,7 +121,7 @@ pub enum DraftKind {
 
 /// The architectures whose blocks for multi-token prediction this engine
 /// runs.
-const PREDICTING: [&str; 2] = ["qwen35", "qwen35moe"];
+const PREDICTING: [&str; 3] = ["nemochonk", "qwen35", "qwen35moe"];
 
 /// The width of a target's hidden state, where a model that wide can be. A
 /// damaged file may name any number, and sizes are computed from it.

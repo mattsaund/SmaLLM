@@ -72,6 +72,9 @@ pub enum Activation {
     Relu,
     /// The square of the positive part.
     ReluSquared,
+    /// The same of what a soft cap leaves, `cap * tanh(x / cap)`
+    /// (NemoChonk).
+    ReluSquaredCapped(f32),
     /// Apertus's xIELU: a quadratic above zero and an integrated exponential
     /// below, with learned parameters.
     Xielu {
@@ -406,8 +409,8 @@ impl Ssm {
     }
 }
 
-/// The shape of a delta net: a gated one (Qwen3-Next, Qwen3.5), or Kimi's
-/// delta attention (Kimi Linear, Ling 3).
+/// The shape of a delta net: a gated one (Qwen3-Next, Qwen3.5), Kimi's delta
+/// attention (Kimi Linear, Ling 3), or delta products (NemoChonk).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaNet {
     /// Heads, each with a matrix of its own.
@@ -417,8 +420,10 @@ pub struct DeltaNet {
     /// Heads that share queries and keys lie next to each other
     /// (Qwen3-Next). Otherwise the key heads repeat in order.
     pub grouped: bool,
-    /// Width of a key and of a value head.
+    /// Width of a query and of a key head.
     pub width: usize,
+    /// Width of a value head. It is the same in all but NemoChonk.
+    pub value_width: usize,
     /// Positions the convolution sums, the current one included.
     pub conv_kernel: usize,
     /// The narrow side of maps that come as two (Kimi's).
@@ -440,6 +445,12 @@ pub enum DeltaKind {
     /// Kimi's delta attention. Every element of the keys decays by a factor
     /// of its own.
     Kimi { decay: Decay },
+    /// Gated delta products (NemoChonk). A token decays a head's matrix as in
+    /// [`Gated`](DeltaKind::Gated) and then corrects it `updates` times, each
+    /// with a key, a value and a beta of its own. The exponent of a decay is
+    /// at least `floor`. The gate comes before the norm of the output, which
+    /// has gains for every head.
+    Products { updates: usize, floor: f32 },
 }
 
 /// What Kimi's delta attention makes a factor of. The rate of `Softplus` is
@@ -458,14 +469,32 @@ pub enum Decay {
 impl DeltaNet {
     /// Width of all heads' values.
     pub fn value_dim(&self) -> usize {
-        self.heads * self.width
+        self.heads * self.value_width
+    }
+
+    /// How often a token corrects a head's matrix.
+    pub fn updates(&self) -> usize {
+        match self.kind {
+            DeltaKind::Products { updates, .. } => updates,
+            DeltaKind::Gated | DeltaKind::Kimi { .. } => 1,
+        }
+    }
+
+    /// Gates that a token corrects the matrices of all heads by.
+    pub fn betas(&self) -> usize {
+        self.heads * self.updates()
+    }
+
+    /// Floats of a head's matrix, which has a row for each element of a value.
+    pub fn matrix(&self) -> usize {
+        self.value_width * self.width
     }
 
     /// Factors a token decays the matrices of all heads by.
     pub fn decays(&self) -> usize {
         match self.kind {
-            DeltaKind::Gated => self.heads,
-            DeltaKind::Kimi { .. } => self.value_dim(),
+            DeltaKind::Gated | DeltaKind::Products { .. } => self.heads,
+            DeltaKind::Kimi { .. } => self.heads * self.width,
         }
     }
 
@@ -479,13 +508,14 @@ impl DeltaNet {
 
     /// Channels the convolution mixes: queries, keys and values.
     pub fn conv_channels(&self) -> usize {
-        2 * self.key_heads * self.width + self.value_dim()
+        let updates = self.updates();
+        (1 + updates) * self.key_heads * self.width + updates * self.value_dim()
     }
 
     /// Floats a block keeps between positions: the convolution's inputs at
     /// the last `conv_kernel - 1` positions, then each head's matrix.
     pub fn state_floats(&self) -> usize {
-        (self.conv_kernel - 1) * self.conv_channels() + self.heads * self.width * self.width
+        (self.conv_kernel - 1) * self.conv_channels() + self.heads * self.matrix()
     }
 }
 
@@ -1316,6 +1346,19 @@ impl Config {
         config.layers = vec![config.layers.swap_remove(block)];
         config.n_layer = 1;
         config.draft = Some(draft);
+        // Its residual stream is a single one, also where the model has more
+        // (NemoChonk).
+        config.hyper = None;
+        if let Some(indexer) = config.indexer {
+            config.slots.clear();
+            config.index_layers(indexer, 1, &[true])?;
+        }
+        // Without a norm for the row that comes into the block, its router
+        // reads what the network does.
+        if let Some(routing) = &mut config.routing {
+            let norm = format!("blk.{block}.ffn_pre_exp_norm.weight");
+            routing.early &= file.tensor(&norm).is_some();
+        }
         Ok(Some((block, config)))
     }
 

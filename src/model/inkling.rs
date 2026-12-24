@@ -145,7 +145,7 @@ pub fn bind(file: &Gguf, config: &mut Config) -> Result<InklingWeights> {
         } else {
             None
         };
-        let experts = experts(file, index, d, routing.count, false)?;
+        let experts = experts(file, index, d, &routing, false)?;
         let usual = experts.usual(routing.count);
         if !usual || experts.shared.is_some() || experts.biases.is_some() {
             return Err(Error::format("Inkling experts with unexpected tensors"));

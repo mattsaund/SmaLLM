@@ -30,6 +30,18 @@
 //! writes goes through a gate of its own, and only what it erases through
 //! beta.
 //!
+//! NemoChonk's delta products correct `S` several times for a token, each time
+//! with a key, a value and a beta of its own, so that it moves in as many
+//! directions. The decay comes before the first correction, and the query reads
+//! after the last. Values are half as wide as keys, and the gate comes before
+//! the norm, which has gains for every head:
+//!
+//! ```text
+//! S      = S * exp(max(a * softplus(h * Walpha + bias), floor))
+//! S      = S + beta_i * (v_i - S k_i) k_i^T        for i = 1, 2, 3
+//! mix    = norm((S q / sqrt(width)) * silu(h * Wg)) * Wout
+//! ```
+//!
 //! The scan is sequential over positions but independent between heads, so
 //! the threads split it by heads, and each runs every token of the batch
 //! through its heads one at a time. A head's matrix, 64 KB at a width of
@@ -84,11 +96,12 @@ impl DeltaScratch {
         let (ordered, low) = match shape.kind {
             DeltaKind::Gated => (2 * shape.heads, 0),
             DeltaKind::Kimi { .. } => (0, 2 * shape.rank),
+            DeltaKind::Products { .. } => (0, 0),
         };
         DeltaScratch {
             history: vec![0.0; (rows + batch) * channels],
             signal: vec![0.0; batch * channels],
-            gates: vec![0.0; batch * (shape.heads + shape.decays())],
+            gates: vec![0.0; batch * (shape.betas() + shape.decays())],
             ordered: vec![0.0; batch * ordered],
             writes: Vec::new(),
             low: vec![0.0; batch * low],
@@ -111,11 +124,12 @@ struct Lane {
 impl Lane {
     /// The lanes of the queries, keys and values of `count` tokens. They are
     /// side by side in a token's row when one map yields them, and otherwise
-    /// one after the other, each with rows of its own.
+    /// one after the other, each with rows of its own. Where a token has
+    /// several keys and values, all heads' of the first come first.
     fn of(shape: &DeltaNet, side_by_side: bool, count: usize) -> [Lane; 3] {
-        let key_dim = shape.key_heads * shape.width;
+        let (key_dim, updates) = (shape.key_heads * shape.width, shape.updates());
         let mut before = 0;
-        [key_dim, key_dim, shape.value_dim()].map(|width| {
+        [key_dim, updates * key_dim, updates * shape.value_dim()].map(|width| {
             let lane = match side_by_side {
                 true => Lane {
                     first: before,
@@ -158,12 +172,13 @@ impl Pass<'_, '_> {
         let (count, n_active) = (self.count, run.active.len());
         let (rows, channels, heads) = (shape.conv_kernel - 1, shape.conv_channels(), shape.heads);
         let (value_dim, decays) = (shape.value_dim(), shape.decays());
+        let corrections = shape.betas();
 
         // The queries, keys and values of every token go into the
         // convolutions' histories, after the saved inputs. The state needs
         // the gates of every token too, the output gate only active ones.
         let history = &mut s.history[..(rows + count) * channels];
-        let gates = &mut s.gates[..count * (heads + decays)];
+        let gates = &mut s.gates[..count * (corrections + decays)];
         let z = &mut s.z[..n_active * value_dim];
         let mut kept = Vec::with_capacity(6);
         let mut queried = Vec::with_capacity(1);
@@ -177,7 +192,7 @@ impl Pass<'_, '_> {
             let own = take(&mut rest, (rows + count) * width);
             kept.push(Target::new(&input.map, &mut own[rows * width..]));
         }
-        let (betas, alphas) = gates.split_at_mut(count * heads);
+        let (betas, alphas) = gates.split_at_mut(count * corrections);
         // Maps in low-rank form take a second multiply. What the first gives
         // lies in `low`: a row per token for the decays, then one per active
         // token for the output gate.
@@ -289,7 +304,8 @@ impl Pass<'_, '_> {
                 }
             }
         }
-        let (betas, alphas) = s.gates[..count * (heads + decays)].split_at_mut(count * heads);
+        let gates = &mut s.gates[..count * (corrections + decays)];
+        let (betas, alphas) = gates.split_at_mut(count * corrections);
         let y = &mut s.y[..n_active * value_dim];
         for part in self.parts.iter_mut() {
             let tokens = part.rows.clone();
@@ -304,7 +320,7 @@ impl Pass<'_, '_> {
                     first: lane.at(tokens.start),
                     ..lane
                 }),
-                betas: &betas[of(heads)],
+                betas: &betas[of(corrections)],
                 writes: w.write.as_ref().map(|_| &s.writes[of(heads)]),
                 rates: &w.rates,
                 alpha_bias: &w.alpha_bias,
@@ -322,7 +338,8 @@ impl Pass<'_, '_> {
                 stride: width,
                 width,
             };
-            let writes = |_: &Linear| kept.array(both + heads + decays, heads, block.certain);
+            let before = both + corrections + decays;
+            let writes = |_: &Linear| kept.array(before, heads, block.certain);
             let certain = Scan {
                 signal: kept.array(0, both, kept.count()),
                 // Nothing is read from the state for them, so any query does.
@@ -331,21 +348,21 @@ impl Pass<'_, '_> {
                     lane(0, keys),
                     lane(kept.count() * keys, values),
                 ],
-                betas: kept.array(both, heads, block.certain),
+                betas: kept.array(both, corrections, block.certain),
                 writes: w.write.as_ref().map(writes),
                 count: block.certain,
                 active: 0..0,
                 guesses: false,
                 ..scan
             };
-            let factors = kept.array(both + heads, decays, block.certain);
+            let factors = kept.array(both + corrections, decays, block.certain);
             let alphas = &mut alphas[of(decays)];
             let state = &mut block.state[rows * channels..];
             let y = &mut y[outputs.start * value_dim..outputs.end * value_dim];
             scan.run((&certain, factors), pool, alphas, state, y);
             if block.guesses {
                 let written = scan.writes.unwrap_or(&[]);
-                let width = both + heads + decays + written.len() / tokens.len();
+                let width = before + written.len() / tokens.len();
                 let mut room = block.kept.scan.room(tokens.len(), width);
                 for lane in &lanes[1..] {
                     let rows = take(&mut room, tokens.len() * lane.width);
@@ -359,11 +376,20 @@ impl Pass<'_, '_> {
             }
         }
 
-        // The output of each head, normalized, under its gate.
-        for head in y.chunks_exact_mut(shape.width) {
-            rms_norm_in_place(kernels, head, &w.norm, eps);
+        // The output of each head, normalized, under its gate. That of delta
+        // products is normalized after the gate.
+        let products = matches!(shape.kind, DeltaKind::Products { .. });
+        if products {
+            kernels.silu_mul(z, y);
         }
-        if shape.sigmoid {
+        let outputs = if products { &mut *z } else { &mut *y };
+        let gains = w.norm.chunks_exact(shape.value_width).cycle();
+        for (head, gain) in outputs.chunks_exact_mut(shape.value_width).zip(gains) {
+            rms_norm_in_place(kernels, head, gain, eps);
+        }
+        if products {
+            // The gate is in there.
+        } else if shape.sigmoid {
             for (gate, &value) in z.iter_mut().zip(y.iter()) {
                 *gate = value / (1.0 + exp_approx(-*gate));
             }
@@ -418,7 +444,7 @@ impl Scan<'_> {
         y: &mut [f32],
     ) {
         let (width, heads) = (self.shape.width, self.shape.heads);
-        let matrix = width * width;
+        let (matrix, value_width) = (self.shape.matrix(), self.shape.value_width);
         let alphas = SharedOutput(alphas.as_mut_ptr());
         let states = SharedOutput(state.as_mut_ptr());
         let outputs = SharedOutput(y.as_mut_ptr());
@@ -427,6 +453,7 @@ impl Scan<'_> {
         let passes = match self.shape.kind {
             DeltaKind::Gated => 2,
             DeltaKind::Kimi { .. } => 3,
+            DeltaKind::Products { updates, .. } => 2 * updates,
         };
         let count = certain.count + self.count;
         split(pool, heads, passes * count * matrix, &|range| {
@@ -438,7 +465,9 @@ impl Scan<'_> {
                 for token in 0..certain.count {
                     let at = token * heads + head;
                     match self.shape.kind {
-                        DeltaKind::Gated => certain.gated(head, token, factors[at], state, None),
+                        DeltaKind::Gated | DeltaKind::Products { .. } => {
+                            certain.gated(head, token, factors[at], state, None)
+                        }
                         DeltaKind::Kimi { .. } => {
                             let decays = &factors[at * width..][..width];
                             certain.kimi(head, token, decays, state, None);
@@ -454,13 +483,14 @@ impl Scan<'_> {
                     let out = match self.active.contains(&token) {
                         true => {
                             let row = (token - self.active.start) * heads;
+                            let at = (row + head) * value_width;
                             // SAFETY: as above.
-                            Some(unsafe { outputs.slice((row + head) * width, width) })
+                            Some(unsafe { outputs.slice(at, value_width) })
                         }
                         false => None,
                     };
                     match self.shape.kind {
-                        DeltaKind::Gated => {
+                        DeltaKind::Gated | DeltaKind::Products { .. } => {
                             // SAFETY: as above.
                             let alpha = unsafe { alphas.slice(token * heads + head, 1) };
                             self.gated(head, token, alpha[0], state, out);
@@ -479,18 +509,26 @@ impl Scan<'_> {
     }
 
     /// The query, key and value of a head for a token, and how far the token
-    /// corrects its matrix.
-    fn inputs(&self, head: usize, token: usize) -> (&[f32], &[f32], &[f32], f32) {
+    /// corrects its matrix. `update` is the number of the correction, which
+    /// has a key, a value and a beta of its own.
+    fn inputs(&self, head: usize, token: usize, update: usize) -> (&[f32], &[f32], &[f32], f32) {
         let (shape, width) = (self.shape, self.shape.width);
-        let of = |lane: usize, head: usize| {
+        let of = |lane: usize, head: usize, width: usize| {
             &self.signal[self.lanes[lane].at(token) + head * width..][..width]
         };
-        let key_head = shape.key_head(head);
-        let beta = 1.0 / (1.0 + (-self.betas[token * shape.heads + head]).exp());
-        (of(0, key_head), of(1, key_head), of(2, head), beta)
+        let (query, value) = (shape.key_head(head), update * shape.heads + head);
+        let key = update * shape.key_heads + query;
+        let beta = 1.0 / (1.0 + (-self.betas[token * shape.betas() + value]).exp());
+        (
+            of(0, query, width),
+            of(1, key, width),
+            of(2, value, shape.value_width),
+            beta,
+        )
     }
 
-    /// One token of a gated delta net through one head's matrix.
+    /// One token of a gated delta net, or of delta products, through one
+    /// head's matrix.
     fn gated(
         &self,
         head: usize,
@@ -501,15 +539,24 @@ impl Scan<'_> {
     ) {
         let width = self.shape.width;
         let scale = 1.0 / (width as f32).sqrt();
-        let (q, k, v, beta) = self.inputs(head, token);
-        let decay = (self.rates[head] * softplus(alpha + self.alpha_bias[head])).exp();
-        for (index, (row, &v)) in state.chunks_exact_mut(width).zip(v).enumerate() {
-            let known = decay * self.kernels.dot(row, k);
-            let gain = beta * (v - known);
-            let read = self.kernels.scan_row(row, k, q, decay, gain);
-            if let Some(out) = &mut out {
-                out[index] = read * scale;
+        let floor = match self.shape.kind {
+            DeltaKind::Products { floor, .. } => floor,
+            _ => f32::NEG_INFINITY,
+        };
+        let exponent = self.rates[head] * softplus(alpha + self.alpha_bias[head]);
+        let mut decay = exponent.max(floor).exp();
+        // Each correction reads as well, and the last one's stays.
+        for update in 0..self.shape.updates() {
+            let (q, k, v, beta) = self.inputs(head, token, update);
+            for (index, (row, &v)) in state.chunks_exact_mut(width).zip(v).enumerate() {
+                let known = decay * self.kernels.dot(row, k);
+                let gain = beta * (v - known);
+                let read = self.kernels.scan_row(row, k, q, decay, gain);
+                if let Some(out) = &mut out {
+                    out[index] = read * scale;
+                }
             }
+            decay = 1.0;
         }
     }
 
@@ -559,7 +606,7 @@ impl Scan<'_> {
     ) {
         let width = self.shape.width;
         let scale = 1.0 / (width as f32).sqrt();
-        let (q, k, v, beta) = self.inputs(head, token);
+        let (q, k, v, beta) = self.inputs(head, token, 0);
         let writes = self.writes(head, token);
         for (index, (row, &v)) in state.chunks_exact_mut(width).zip(v).enumerate() {
             let known = self.kernels.decay_row(row, decays, k);

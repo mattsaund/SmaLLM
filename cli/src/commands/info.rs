@@ -146,6 +146,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let kind = match shape.kind {
             DeltaKind::Gated => "gated delta net",
             DeltaKind::Kimi { .. } => "delta attention",
+            DeltaKind::Products { .. } => "gated delta product",
         };
         row(
             "blocks",
@@ -155,7 +156,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             "state",
             format!(
                 "{} heads of {} by {} floats",
-                shape.heads, shape.width, shape.width
+                shape.heads, shape.value_width, shape.width
             ),
         );
     }

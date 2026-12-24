@@ -1,6 +1,7 @@
 //! Models with more than one residual stream, and what most of them have
 //! beside these: indexers, rows that stand for blocks of positions, tables of
-//! n-grams, delta attention and delta nets, and experts that the token names.
+//! n-grams, delta attention, delta nets and delta products, and experts that
+//! the token names.
 //!
 //! The models are built here, as `tools/reference/tiny.py` builds them, and
 //! checked against an oracle of their own. It works on the metadata and the
@@ -13,7 +14,9 @@ use std::sync::Arc;
 
 use super::{logits, relative_error, saved, session};
 use crate::gguf::testing::Builder;
+use crate::model::draft::Next;
 use crate::model::{CacheType, Layout, Media, Model, Prompt, Session, SessionConfig};
+use crate::sampler::argmax;
 use crate::tensor::f16::e4m3_to_f32;
 use crate::testing::Rng;
 
@@ -38,6 +41,12 @@ const NARROW: usize = 6;
 /// A head of delta attention.
 const DELTA: usize = 6;
 
+/// The heads of delta products, how often each corrects its matrix for a
+/// token, and the width of its values. Its keys are [`DELTA`] wide.
+const PRODUCTS: usize = 2;
+const UPDATES: usize = 3;
+const SLIM: usize = 4;
+
 /// The queries of an indexer, the width of one, and how many keys it
 /// chooses.
 const INDEX_HEADS: usize = 6;
@@ -47,12 +56,16 @@ const TOP: usize = 4;
 const EXPERTS: usize = 5;
 const EPS: f64 = 1e-5;
 
+/// The epsilon of NemoChonk's LayerNorms.
+const LAYER_EPS: f64 = 1e-3;
+
 /// A value in a file's metadata.
 #[derive(Clone)]
 enum Meta {
     Number(u32),
     Float(f32),
     Flag(bool),
+    Text(&'static str),
     Numbers(Vec<i32>),
     Floats(Vec<f32>),
     Long(Vec<u64>),
@@ -293,6 +306,66 @@ impl Maker {
         self.floats(&name("ssm_dt.bias"), &[all], -1.0, 0.4);
         self.norm(&name("ssm_norm"), DELTA);
         self.matrix(&name("attn_output"), D, all);
+    }
+
+    /// The weights that half of a block reads, writes and mixes streams with,
+    /// where these are the same for every token.
+    fn constants(&mut self, name: &str, streams: usize) {
+        self.floats(&format!("{name}read.weight"), &[streams], 0.4, 0.3);
+        self.floats(&format!("{name}write.weight"), &[streams], 0.8, 0.4);
+        self.floats(&format!("{name}mix.weight"), &[streams, streams], 0.0, 0.6);
+    }
+
+    /// Delta products. Their convolutions are one tensor.
+    fn products(&mut self, layer: usize) {
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        let (keys, values) = (PRODUCTS * DELTA, PRODUCTS * SLIM);
+        self.matrix(&name("attn_q"), keys, D);
+        self.matrix(&name("attn_k"), UPDATES * keys, D);
+        self.matrix(&name("attn_v"), UPDATES * values, D);
+        self.matrix(&name("attn_gate"), values, D);
+        self.matrix(&name("attn_output"), D, values);
+        let channels = keys + UPDATES * (keys + values);
+        self.floats(&name("ssm_conv1d.weight"), &[3, channels], 0.2, 0.5);
+        self.matrix(&name("ssm_alpha"), PRODUCTS, D);
+        self.matrix(&name("ssm_beta"), UPDATES * PRODUCTS, D);
+        self.floats(&name("ssm_a.weight"), &[PRODUCTS], -1.0, 0.4);
+        self.floats(&name("ssm_dt.bias"), &[PRODUCTS], -1.0, 0.4);
+        self.norm(&name("ssm_norm"), values);
+    }
+
+    /// Attention whose heads share a key and a value, and its indexer.
+    fn shared_keys(&mut self, layer: usize) {
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        for (part, width) in [("q", D), ("k", D / HEADS), ("v", D / HEADS)] {
+            self.matrix(&name(&format!("attn_{part}")), width, D);
+        }
+        self.matrix(&name("attn_output"), D, D);
+        self.matrix(&name("indexer.attn_q_b"), INDEX_HEADS * INDEX_WIDTH, D);
+        self.matrix(&name("indexer.proj"), INDEX_HEADS, D);
+        self.norm(&name("indexer.q_norm"), D);
+        self.floats(&name("indexer.q_norm.bias"), &[D], 0.0, 0.2);
+        self.index_keys(layer, true);
+    }
+
+    /// Experts without gates in a narrower space, a norm for what goes into
+    /// it, and a shared one that reads the hidden state itself.
+    fn latent_experts(&mut self, layer: usize) {
+        let (name, latent) = (|part: &str| format!("blk.{layer}.{part}"), 20);
+        self.norms(layer, &["ffn_pre_exp_norm"]);
+        self.matrix(&name("ffn_gate_inp"), EXPERTS, D);
+        self.floats(&name("exp_probs_b.bias"), &[EXPERTS], 0.0, 0.3);
+        self.matrix(&name("ffn_latent_down"), latent, D);
+        self.matrix(&name("ffn_latent_up"), D, latent);
+        self.norm(&name("ffn_routed_norm"), latent);
+        for (part, dims) in [
+            ("up", [latent, 16, EXPERTS]),
+            ("down", [16, latent, EXPERTS]),
+        ] {
+            self.floats(&name(&format!("ffn_{part}_exps.weight")), &dims, 0.0, 0.9);
+        }
+        self.matrix(&name("ffn_up_shexp"), 16, D);
+        self.matrix(&name("ffn_down_shexp"), D, 16);
     }
 
     fn network(&mut self, layer: usize) {
@@ -803,6 +876,78 @@ fn qwen4(fused: bool) -> Tiny {
     maker.tiny
 }
 
+/// NemoChonk: delta products, and attention without positions to what an
+/// indexer chooses, between three streams whose weights are constants. A block
+/// ends with a network, with experts that read the streams as they were before
+/// it, or without either. The router's bias goes to its scores or to what they
+/// are made of (`space`), and the decays may have a `floor`.
+fn nemochonk(space: &'static str, floor: f32) -> Tiny {
+    let blocks = [(0, "network"), (1, "experts"), (0, "experts"), (1, "")];
+    let kv_heads: Vec<usize> = blocks.iter().map(|block| block.0).collect();
+    let mut maker = Maker::new("nemochonk", blocks.len(), 20);
+    maker.index_meta();
+    maker
+        .numbers("attention.head_count_kv", &kv_heads)
+        .number("ssm.conv_kernel", 3)
+        .number("ssm.group_count", PRODUCTS)
+        .number("ssm.time_step_rank", PRODUCTS)
+        .number("ssm.state_size", DELTA)
+        .number("ssm.inner_size", PRODUCTS * SLIM)
+        .number("hyper_connection.count", 3)
+        .number("expert_gating_func", 2)
+        .set("router_bias_space", Meta::Text(space))
+        .float("attention.layer_norm_epsilon", LAYER_EPS as f32);
+    if floor != 0.0 {
+        maker.float("ssm.decay_min", floor);
+    }
+    maker.floats("hc_head_read.weight", &[3], 0.4, 0.3);
+    for (layer, (kv_heads, second)) in blocks.into_iter().enumerate() {
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        maker.norms(layer, &["attn_norm"]);
+        maker.constants(&name("hc_attn_"), 3);
+        match kv_heads {
+            0 => maker.products(layer),
+            _ => maker.shared_keys(layer),
+        }
+        if second.is_empty() {
+            continue;
+        }
+        maker.norms(layer, &["ffn_norm"]);
+        maker.constants(&name("hc_ffn_"), 3);
+        if second == "network" {
+            maker.matrix(&name("ffn_up"), 24, D);
+            maker.matrix(&name("ffn_down"), D, 24);
+            continue;
+        }
+        maker.floats(&name("hc_moe_read.weight"), &[3], 0.4, 0.3);
+        maker.latent_experts(layer);
+    }
+    maker.tiny
+}
+
+/// The same with a block that predicts the token after the next one, whose
+/// residual stream is a single one. Its experts read what comes into it through
+/// a norm (`early`), or else what the network reads.
+fn predicting(early: bool) -> Tiny {
+    let tiny = nemochonk("logit", 0.0);
+    let layer = tiny.layers;
+    let mut maker = Maker { tiny, rng: Rng(21) };
+    maker
+        .number("block_count", layer + 1)
+        .number("nextn_predict_layers", 1)
+        .numbers("attention.head_count_kv", &[0, 1, 0, 1, 1]);
+    maker.norms(layer, &["attn_norm", "ffn_norm", "nextn.shared_head_norm"]);
+    maker.norms(layer, &["nextn.enorm", "nextn.hnorm"]);
+    maker.matrix(&format!("blk.{layer}.nextn.eh_proj"), D, 2 * D);
+    maker.shared_keys(layer);
+    maker.latent_experts(layer);
+    if !early {
+        let norm = format!("blk.{layer}.ffn_pre_exp_norm.weight");
+        maker.tiny.tensors.remove(&norm);
+    }
+    maker.tiny
+}
+
 /// One model of each kind, and how many tokens it takes to use all of it.
 fn kinds() -> Vec<(Tiny, usize)> {
     vec![
@@ -819,6 +964,8 @@ fn kinds() -> Vec<(Tiny, usize)> {
         (glm5(), 40),
         (qwen4(true), 40),
         (qwen4(false), 40),
+        (nemochonk("logit", 0.0), 24),
+        (nemochonk("score", -0.3), 24),
     ]
 }
 
@@ -837,6 +984,7 @@ impl Tiny {
                 Meta::Number(value) => builder.u32(key, *value),
                 Meta::Float(value) => builder.f32(key, *value),
                 Meta::Flag(value) => builder.bool(key, *value),
+                Meta::Text(value) => builder.string(key, value),
                 Meta::Numbers(values) => builder.i32s(key, values),
                 Meta::Floats(values) => builder.f32s(key, values),
                 Meta::Long(values) => builder.u64s(key, values),
@@ -891,6 +1039,10 @@ impl Tiny {
 
     fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
+    }
+
+    fn has_key(&self, key: &str) -> bool {
+        self.meta.contains_key(&format!("{}.{key}", self.arch))
     }
 
     /// The floats of a tensor.
@@ -998,15 +1150,7 @@ type Rows = Vec<Vec<f64>>;
 
 /// The logits after the last of `tokens`.
 fn oracle(m: &Tiny, tokens: &[u32]) -> Vec<f64> {
-    Oracle {
-        m,
-        tokens,
-        chosen: Vec::new(),
-        rows: Vec::new(),
-        keys: Vec::new(),
-        stretches: Vec::new(),
-    }
-    .run()
+    Oracle::new(m, tokens).run()
 }
 
 struct Oracle<'a> {
@@ -1030,7 +1174,18 @@ struct Mixes {
     mix: Option<Vec<Vec<f64>>>,
 }
 
-impl Oracle<'_> {
+impl<'a> Oracle<'a> {
+    fn new(m: &'a Tiny, tokens: &'a [u32]) -> Oracle<'a> {
+        Oracle {
+            m,
+            tokens,
+            chosen: Vec::new(),
+            rows: Vec::new(),
+            keys: Vec::new(),
+            stretches: Vec::new(),
+        }
+    }
+
     fn run(&mut self) -> Vec<f64> {
         let m = self.m;
         if m.has("output_res_score.weight") {
@@ -1038,6 +1193,10 @@ impl Oracle<'_> {
         }
         if m.has("output_hc_up.weight") {
             return self.run_channels();
+        }
+        if m.has("hc_head_read.weight") {
+            let hidden = self.run_constants();
+            return m.times("output", 0, hidden.last().expect("some tokens"));
         }
         let n = m.number("hyper_connection.count") as usize;
         let embedded = m.tensor("token_embd.weight");
@@ -1170,6 +1329,241 @@ impl Oracle<'_> {
         }
         let (hidden, _) = self.weighed("output_hc", x.last().expect("some tokens"));
         m.times("output", 0, &hidden)
+    }
+
+    /// NemoChonk, whose weights for the streams are the same for every token.
+    /// Returns the normalized hidden states that the scores are made of.
+    fn run_constants(&mut self) -> Rows {
+        let m = self.m;
+        let embedded = m.tensor("token_embd.weight");
+        let mut x: Vec<Rows> = self
+            .tokens
+            .iter()
+            .map(|&token| vec![embedded[token as usize * D..][..D].to_vec(); 3])
+            .collect();
+        let read = |x: &[Rows], weights: &str, norm: &str| -> Rows {
+            let weights = m.tensor(&format!("{weights}_read.weight"));
+            let sums = x.iter().map(|streams| gathered(streams, &weights));
+            sums.map(|sum| m.norm(norm, &sum)).collect()
+        };
+        for layer in 0..m.layers {
+            let name = |part: &str| format!("blk.{layer}.{part}");
+            // What the experts read, before the block adds anything.
+            let early = m
+                .has(&name("hc_moe_read.weight"))
+                .then(|| read(&x, &name("hc_moe"), &name("ffn_pre_exp_norm")));
+            for half in ["attn", "ffn"] {
+                let (hyper, norm) = (name(&format!("hc_{half}")), name(&format!("{half}_norm")));
+                if !m.has(&format!("{norm}.weight")) {
+                    continue;
+                }
+                let h = read(&x, &hyper, &norm);
+                let out: Rows = match (half, &early) {
+                    ("attn", _) if m.has(&name("ssm_beta.weight")) => self.products(layer, &h),
+                    ("attn", _) => self.shared(layer, &h),
+                    (_, Some(early)) => {
+                        let rows = h.iter().zip(early);
+                        rows.map(|(h, early)| self.routed(layer, h, early))
+                            .collect()
+                    }
+                    (_, None) => {
+                        let maps = [name("ffn_up"), name("ffn_down")];
+                        h.iter().map(|h| self.capped(&maps, 0, h)).collect()
+                    }
+                };
+                let mix = m.tensor(&format!("{hyper}_mix.weight"));
+                let mixes = Mixes {
+                    read: Vec::new(),
+                    write: m.tensor(&format!("{hyper}_write.weight")),
+                    mix: Some(mix.chunks_exact(3).map(<[f64]>::to_vec).collect()),
+                };
+                for (streams, out) in x.iter_mut().zip(&out) {
+                    *streams = joined(streams, &mixes, out);
+                }
+            }
+        }
+        read(&x, "hc_head", "output_norm")
+    }
+
+    /// The scores of `count` guesses that NemoChonk's prediction block makes
+    /// after `next`, each the best by the scores before. It reads the embedding
+    /// of a token beside the hidden state of the token before it.
+    fn predict(&mut self, next: u32, count: usize) -> Rows {
+        let m = self.m;
+        let layer = m.layers;
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        let embedded = m.tensor("token_embd.weight");
+        let mut hidden = self.run_constants();
+        let mut tokens = self.tokens[1..].to_vec();
+        tokens.push(next);
+        let (mut x, mut scores) = (Rows::new(), Rows::new());
+        while scores.len() < count {
+            for at in x.len()..tokens.len() {
+                let embedding = &embedded[tokens[at] as usize * D..][..D];
+                let first = m.norm(&name("nextn.enorm"), embedding);
+                let second = m.norm(&name("nextn.hnorm"), &hidden[at]);
+                x.push(m.times(&name("nextn.eh_proj"), 0, &[first, second].concat()));
+            }
+            let h: Rows = x.iter().map(|x| m.norm(&name("attn_norm"), x)).collect();
+            let last = x.len() - 1;
+            let add = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a + b).collect();
+            let mixed: Vec<f64> = add(&x[last], &self.shared(layer, &h)[last]);
+            let h = m.norm(&name("ffn_norm"), &mixed);
+            let early = match m.has(&name("ffn_pre_exp_norm.weight")) {
+                true => m.norm(&name("ffn_pre_exp_norm"), &x[last]),
+                false => h.clone(),
+            };
+            let out: Vec<f64> = add(&mixed, &self.routed(layer, &h, &early));
+            let out = m.norm(&name("nextn.shared_head_norm"), &out);
+            scores.push(m.times("output", 0, &out));
+            tokens.push(best(&scores[scores.len() - 1], 1)[0] as u32);
+            hidden.push(out);
+        }
+        scores
+    }
+
+    /// Delta products. A token corrects the matrix of every head several
+    /// times, each time by a key, a value and a gate of its own. The matrix
+    /// decays before the first of these, and the query reads what the last one
+    /// leaves.
+    fn products(&self, layer: usize, h: &Rows) -> Rows {
+        let m = self.m;
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        let maps = |h: &Vec<f64>| {
+            let maps = ["attn_q", "attn_k", "attn_v"];
+            maps.map(|map| m.times(&name(map), 0, h)).concat()
+        };
+        let maps: Rows = h.iter().map(maps).collect();
+        let kernel = m.tensor(&name("ssm_conv1d.weight"));
+        let rates = m.tensor(&name("ssm_a.weight"));
+        let bias = m.tensor(&name("ssm_dt.bias"));
+        let gains = m.tensor(&name("ssm_norm.weight"));
+        let mut states = vec![vec![vec![0.0; DELTA]; SLIM]; PRODUCTS];
+        let short = |x: &[f64]| -> Vec<f64> {
+            let size = (dot(x, x) + 1e-6).sqrt();
+            x.iter().map(|x| x / size).collect()
+        };
+        (0..h.len())
+            .map(|t| {
+                let channel = |c: usize| {
+                    let taps = (0..3).filter(|tap| t + tap >= 2);
+                    let sum: f64 = taps
+                        .map(|tap| kernel[3 * c + tap] * maps[t + tap - 2][c])
+                        .sum();
+                    sum * sigmoid(sum)
+                };
+                let mixed: Vec<f64> = (0..maps[t].len()).map(channel).collect();
+                let (queries, rest) = mixed.split_at(PRODUCTS * DELTA);
+                let (keys, values) = rest.split_at(UPDATES * PRODUCTS * DELTA);
+                let [betas, alphas, gates] =
+                    ["ssm_beta", "ssm_alpha", "attn_gate"].map(|map| m.times(&name(map), 0, &h[t]));
+                let mut out = Vec::new();
+                for (head, state) in states.iter_mut().enumerate() {
+                    let mut fade = rates[head] * (alphas[head] + bias[head]).exp().ln_1p();
+                    if m.has_key("ssm.decay_min") {
+                        fade = fade.max(m.number("ssm.decay_min"));
+                    }
+                    state.iter_mut().flatten().for_each(|x| *x *= fade.exp());
+                    for update in 0..UPDATES {
+                        let at = update * PRODUCTS + head;
+                        let key = short(&keys[at * DELTA..][..DELTA]);
+                        for (row, value) in state.iter_mut().zip(&values[at * SLIM..]) {
+                            let gain = sigmoid(betas[at]) * (value - dot(row, &key));
+                            row.iter_mut().zip(&key).for_each(|(x, k)| *x += gain * k);
+                        }
+                    }
+                    let query = short(&queries[head * DELTA..][..DELTA]);
+                    let rows = state.iter().zip(&gates[head * SLIM..]);
+                    let read = rows.map(|(row, gate)| {
+                        dot(row, &query) / (DELTA as f64).sqrt() * gate * sigmoid(*gate)
+                    });
+                    out.extend(unit(&read.collect::<Vec<f64>>(), EPS));
+                }
+                out.iter_mut().zip(&gains).for_each(|(x, gain)| *x *= gain);
+                m.times(&name("attn_output"), 0, &out)
+            })
+            .collect()
+    }
+
+    /// Attention without positions, whose heads share one key and value per
+    /// token, to the tokens that an indexer chooses.
+    fn shared(&self, layer: usize, h: &Rows) -> Rows {
+        let m = self.m;
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        let standard = |norm: &str, x: &[f64]| -> Vec<f64> {
+            let mean = x.iter().sum::<f64>() / x.len() as f64;
+            let centered: Vec<f64> = x.iter().map(|x| x - mean).collect();
+            let [gains, bias] =
+                ["weight", "bias"].map(|part| m.tensor(&name(&format!("{norm}.{part}"))));
+            let out = rms_norm(&centered, &gains, LAYER_EPS);
+            out.iter().zip(&bias).map(|(x, bias)| x + bias).collect()
+        };
+        let all = |map: &str| -> Rows { h.iter().map(|h| m.times(&name(map), 0, h)).collect() };
+        let index_queries: Rows = h.iter().map(|h| standard("indexer.q_norm", h)).collect();
+        let index_keys: Rows = all("indexer.attn_k")
+            .iter()
+            .map(|key| standard("indexer.k_norm", key))
+            .collect();
+        let scores = self.scores(layer, (h, &index_queries, &index_keys), 0.0, |t| t + 1);
+        let (queries, keys, values) = (all("attn_q"), all("attn_k"), all("attn_v"));
+        let width = D / HEADS;
+        (0..h.len())
+            .map(|t| {
+                let chosen = best(&scores[t], TOP);
+                let mut out = Vec::new();
+                for query in queries[t].chunks_exact(width) {
+                    let mut weights: Vec<f64> = chosen
+                        .iter()
+                        .map(|&p| dot(query, &keys[p]) / (width as f64).sqrt())
+                        .collect();
+                    softmax(&mut weights);
+                    out.extend((0..width).map(|c| -> f64 {
+                        let seen = chosen.iter().zip(&weights);
+                        seen.map(|(&p, weight)| weight * values[p][c]).sum()
+                    }));
+                }
+                m.times(&name("attn_output"), 0, &out)
+            })
+            .collect()
+    }
+
+    /// A network without gates, by matrix `number` of each of its two maps.
+    /// Its activation is the square of the positive part under a soft cap.
+    fn capped(&self, [up, down]: &[String; 2], number: usize, x: &[f64]) -> Vec<f64> {
+        let mut inner = self.m.times(up, number, x);
+        for x in &mut inner {
+            *x = (16.0 * (x.max(0.0) / 16.0).tanh()).powi(2);
+        }
+        self.m.times(down, number, &inner)
+    }
+
+    /// NemoChonk's experts. The router and the experts it chooses read
+    /// `early`, the one that all tokens share reads `h`.
+    fn routed(&self, layer: usize, h: &[f64], early: &[f64]) -> Vec<f64> {
+        let m = self.m;
+        let name = |part: &str| format!("blk.{layer}.ffn_{part}");
+        let scores = m.times(&name("gate_inp"), 0, early);
+        let weights: Vec<f64> = scores.iter().map(|&score| sigmoid(score)).collect();
+        let bias = m.tensor(&format!("blk.{layer}.exp_probs_b.bias"));
+        let ranks = match m.meta["nemochonk.router_bias_space"] {
+            Meta::Text("logit") => &scores,
+            _ => &weights,
+        };
+        let ranks: Vec<f64> = ranks.iter().zip(&bias).map(|(x, bias)| x + bias).collect();
+        let chosen = best(&ranks, 2);
+        let whole: f64 = chosen.iter().map(|&expert| weights[expert]).sum();
+        let input = m.times(&name("latent_down"), 0, early);
+        let mut sum = vec![0.0; input.len()];
+        for expert in chosen {
+            let out = self.capped(&[name("up_exps"), name("down_exps")], expert, &input);
+            let weight = weights[expert] / whole * m.number("expert_weights_scale");
+            sum.iter_mut()
+                .zip(out)
+                .for_each(|(x, out)| *x += weight * out);
+        }
+        let sum = m.times(&name("latent_up"), 0, &m.norm(&name("routed_norm"), &sum));
+        let own = self.capped(&[name("up_shexp"), name("down_shexp")], 0, h);
+        sum.iter().zip(own).map(|(a, b)| a + b).collect()
     }
 
     /// What is read of a token's streams by the tensors of `name`, and what
@@ -2185,6 +2579,54 @@ fn models_with_streams_match_the_oracle() {
     }
 }
 
+/// NemoChonk's prediction block reads the hidden states that the scores are
+/// made of, after the streams were gathered. It may be in the model's file or in
+/// one of its own.
+#[test]
+fn a_prediction_block_reads_what_the_scores_are_made_of() {
+    let tokens = random_tokens(&mut Rng(9), 24);
+    for early in [true, false] {
+        let tiny = predicting(early);
+        let model = tiny.load();
+        let expected = Oracle::new(&tiny, &tokens).predict(7, 4);
+        let mut alone = tiny.clone();
+        alone.tensors.retain(|name, _| {
+            name.starts_with("blk.4.") || name == "token_embd.weight" || name == "output.weight"
+        });
+        for (threads, batch, apart) in [(1, 64, false), (3, 5, false), (2, 7, true)] {
+            // Both caches are exact, or the errors of the guesses add up.
+            let config = SessionConfig {
+                n_ctx: 256,
+                threads,
+                batch,
+                cache: CacheType::F32,
+                ..Default::default()
+            };
+            let mut session = Session::new(Arc::clone(&model), config.clone()).unwrap();
+            if apart {
+                let block = Session::for_drafting(alone.load(), config);
+                session.set_drafter(block.unwrap()).unwrap();
+            } else {
+                assert!(session.use_predictor().unwrap());
+            }
+            session.eval(&tokens).unwrap();
+            let error = relative_error(session.logits(), &oracle(&tiny, &tokens));
+            assert!(error < 1e-4, "in batches of {batch}: {error}");
+            let (mut guess, mut scores) = (Vec::new(), Vec::new());
+            session.draft(7, 4, &mut guess, &mut |place| {
+                assert!(place.tokens.is_empty());
+                scores.push(place.scores.to_vec());
+                Next::Token(argmax(place.scores) as usize)
+            });
+            assert_eq!(guess.len(), 4);
+            for (place, (scores, expected)) in scores.iter().zip(&expected).enumerate() {
+                let error = relative_error(scores, expected);
+                assert!(error < 1e-5, "guess {place}, early {early}: {error}");
+            }
+        }
+    }
+}
+
 /// Qwen 4 Exp hashes a row of an image as its placeholder, and gives it that
 /// token's rows of the table. So rows that are the placeholder's embedding are
 /// worth as much as the placeholder.
@@ -2428,6 +2870,9 @@ fn files_with_wrong_settings_are_refused_or_run() {
                     changed.extend(FLOATS.map(|value| Some(Meta::Float(value))));
                 }
                 Meta::Flag(value) => changed.push(Some(Meta::Flag(!value))),
+                Meta::Text(_) => {
+                    changed.extend(["", "score", "logit"].map(|text| Some(Meta::Text(text))));
+                }
                 Meta::Numbers(values) => {
                     let other = [-1, 0, 1, 3, 4, 128, 1 << 30, i32::MAX];
                     let lists = each(values, &other).into_iter();

@@ -322,6 +322,7 @@ fn kimi_linear_mixes_delta_and_latent_attention() {
         key_heads: 4,
         grouped: false,
         width: 16,
+        value_width: 16,
         conv_kernel: 4,
         rank: 16,
         unit_eps: 1e-5,
@@ -354,6 +355,78 @@ fn kimi_linear_mixes_delta_and_latent_attention() {
     for head_dim in [0, 1 << 13] {
         assert!(config(&kimi("kimi-linear", &[0, 0, 1], head_dim)).is_err());
     }
+}
+
+#[test]
+fn nemochonk_keeps_three_streams_by_constant_weights() {
+    let with = |space: &str, kv_heads: &[i32], values: u32| {
+        let mut builder = Builder::new();
+        builder
+            .string("general.architecture", "nemochonk")
+            .string("nemochonk.router_bias_space", space)
+            .i32s("nemochonk.attention.head_count_kv", kv_heads);
+        for (key, value) in [
+            ("context_length", 2048),
+            ("embedding_length", 64),
+            ("block_count", kv_heads.len() as u32),
+            ("attention.head_count", 4),
+            ("attention.key_length", 24),
+            ("attention.indexer.head_count", 2),
+            ("attention.indexer.key_length", 8),
+            ("attention.indexer.top_k", 5),
+            ("expert_count", 8),
+            ("expert_used_count", 2),
+            ("hyper_connection.count", 3),
+            ("ssm.conv_kernel", 4),
+            ("ssm.state_size", 16),
+            ("ssm.inner_size", values),
+            ("ssm.group_count", 2),
+            ("ssm.time_step_rank", 2),
+        ] {
+            builder.u32(&format!("nemochonk.{key}"), value);
+        }
+        builder
+            .f32("nemochonk.attention.layer_norm_epsilon", 1e-6)
+            .f32("nemochonk.ssm.decay_min", -0.5)
+            .bool("nemochonk.expert_weights_norm", true);
+        config(&builder)
+    };
+    let c = with("score", &[0, 1, 0], 24).unwrap();
+    let Mixer::DeltaNet(shape) = c.layers[0].mixer else {
+        panic!("a delta net");
+    };
+    assert_eq!((shape.heads, shape.width, shape.value_width), (2, 16, 12));
+    let floor = -0.5;
+    assert_eq!(shape.kind, DeltaKind::Products { updates: 3, floor });
+    // A query, and a key and a value for each of three corrections. A matrix
+    // has a row for each value.
+    assert_eq!(shape.conv_channels(), 2 * (16 + 3 * (16 + 12)));
+    assert_eq!(shape.betas(), 6);
+    assert_eq!(
+        shape.state_floats(),
+        3 * shape.conv_channels() + 2 * 12 * 16
+    );
+    // The others attend without positions, each by an indexer of its own.
+    let attention = &c.layers[1];
+    assert_eq!((attention.n_head_kv, attention.rope_dims), (1, 0));
+    assert_eq!(attention.index.map(|index| index.source), Some(1));
+    assert!(c.layers[0].index.is_none());
+    let hyper = c.hyper.unwrap();
+    assert_eq!((hyper.streams, hyper.mixing), (3, Mixing::Fixed));
+    assert_eq!(c.activation, Activation::ReluSquaredCapped(16.0));
+    let routing = c.routing.unwrap();
+    assert!(routing.early && !routing.by_scores);
+    assert!(
+        with("logit", &[0, 1, 0], 24)
+            .unwrap()
+            .routing
+            .unwrap()
+            .by_scores
+    );
+
+    // A bias of another kind, and values that the heads cannot share.
+    assert!(with("else", &[0, 1, 0], 24).is_err());
+    assert!(with("score", &[0, 1, 0], 25).is_err());
 }
 
 #[test]

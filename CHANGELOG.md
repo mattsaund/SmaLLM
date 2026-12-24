@@ -5,6 +5,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Mistral's NemoChonk runs,** Nano and Flash. Most of its blocks keep a state
+  of their own, which a token corrects three times (gated delta products). The
+  others attend to the 2,048 tokens that an indexer chooses. Its block for
+  multi-token prediction guesses along, from the model's file or from one of its
+  own (`--model-draft mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`). It is
+  compared with llama.cpp on small random models. The settings and shapes of
+  Nano's published files are accepted, but the model itself has not been run yet.
 - **Phonon speaks.** Gradium's speech model has 31 million weights and files of
   94 MB: `smallm speak phonon-31m-en "Hello there."`. It is made like Pocket TTS.
   It computes the exact GELU that it was trained with.

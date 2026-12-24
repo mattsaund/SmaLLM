@@ -530,6 +530,7 @@ mod oracle {
             }
             Activation::Relu => gate.max(0.0) * up,
             Activation::ReluSquared => gate.max(0.0).powi(2) * up,
+            Activation::ReluSquaredCapped(_) => unreachable!("tested in tests/streams.rs"),
             Activation::Xielu {
                 alpha_n,
                 alpha_p,

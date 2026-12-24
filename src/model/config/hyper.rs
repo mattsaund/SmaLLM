@@ -42,7 +42,7 @@ impl Hyper {
         let n = self.streams;
         match self.mixing {
             Mixing::None => 2 * n,
-            Mixing::Sinkhorn { .. } => 2 * n + n * n,
+            Mixing::Fixed | Mixing::Sinkhorn { .. } => 2 * n + n * n,
             Mixing::Helmert => 2 * n + (n - 1) * (n - 1),
         }
     }
@@ -53,6 +53,9 @@ impl Hyper {
 pub enum Mixing {
     /// Each stream keeps what it has (Hy 4).
     None,
+    /// By a matrix that the file has. The weights to read and to write with
+    /// are in the file too, and nothing depends on the token (NemoChonk).
+    Fixed,
     /// By a matrix of positive weights whose rows and columns each add up to
     /// one. The map's outputs become it by a softmax, and then by dividing
     /// the rows and the columns by their sums in turn (Sinkhorn).

@@ -111,7 +111,7 @@ grammars, LoRA adapters, the context window, and the full list of models.
 
 ## What it runs
 
-- **Models:** 188 of the 191 architectures that llama.cpp b13642 names, GPT-J
+- **Models:** 189 of the 191 architectures that llama.cpp b13642 names, GPT-J
   among them. Transformers, mixtures of experts, hybrids, Mamba, RWKV,
   diffusion, draft, embedding and reranking models.
 - **Images and sounds:** 79 of the 81 kinds of encoders that llama.cpp's

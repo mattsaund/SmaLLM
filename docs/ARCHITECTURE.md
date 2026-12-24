@@ -202,7 +202,9 @@ mix    = (norm(S q) * silu(h * Wz)) * Wout
 ```
 
 It is split between threads like Mamba's scan, and the same kernel does the
-work in both: scale a row, add to it, and read it. `model/forward/delta.rs`
+work in both: scale a row, add to it, and read it. NemoChonk's delta products
+correct the matrix three times for a token, each time by another key, value and
+beta, and their values are half as wide as their keys. `model/forward/delta.rs`
 has the details.
 
 Most architectures change the block a little. Switches cover them, not

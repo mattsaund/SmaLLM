@@ -201,7 +201,7 @@ SmaLLM/
 │   │   ├── forward/altup.rs Gemma 3n's residual streams
 │   │   ├── forward/attend.rs  attention: token by token, and prompts in blocks
 │   │   ├── forward/cross.rs reading with T5's encoder, and attending to that
-│   │   ├── forward/delta.rs delta nets (Qwen3.5, Qwen3-Next, Kimi Linear)
+│   │   ├── forward/delta.rs delta nets (Qwen3.5, Qwen3-Next, Kimi Linear, NemoChonk)
 │   │   ├── forward/indexer.rs  sparse attention: choosing what a token attends to
 │   │   ├── forward/mamba.rs Mamba blocks: the convolution and the scan
 │   │   ├── forward/mla.rs   latent attention (DeepSeek V2 and V3)

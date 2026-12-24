@@ -1018,11 +1018,13 @@ fn fits(draft: &Draft, model: &Model, target: &Model) -> Result<()> {
     if draft.kind == DraftKind::Predictor && draft.layers[0] != own.n_layer {
         return other("with fewer layers");
     }
-    // These carry more than one row from block to block.
-    if weights.altup.is_some()
+    // These carry more than one row from block to block. A prediction block
+    // reads the one that the scores are made of.
+    let streams = weights.extras.hyper.is_some() && draft.kind != DraftKind::Predictor;
+    if streams
+        || weights.altup.is_some()
         || weights.inkling.is_some()
         || weights.extras.metis.is_some()
-        || weights.extras.hyper.is_some()
         || own.residual_group > 0
         || own.passes.is_some()
     {

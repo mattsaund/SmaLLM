@@ -6,7 +6,8 @@
 //! - Experts that work in a space of their own, narrower than the hidden
 //!   state (Nemotron 3 Super, Maion Coder, Muse Spark). The rows are
 //!   projected into it once, and the sum of the experts' outputs is
-//!   projected back.
+//!   projected back. In NemoChonk that starts before attention, as the router
+//!   does.
 //! - A norm of what each expert puts out (Muse Spark, Ergo).
 //! - A second mixture beside the first one (GroveMoE).
 //!
@@ -36,6 +37,30 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// The same for a router whose experts work in a space of their own. What
+    /// they read is made as well. `rows` are those of the hidden state, which
+    /// have a norm for this.
+    pub(super) fn enter_early(&mut self, w: &Experts, rows: &mut [f32], s: &mut ExpertScratch) {
+        let (Some(latent), Some(routing)) = (&w.latent, &self.config.routing) else {
+            return;
+        };
+        let (kernels, d, eps) = (
+            self.engine.kernels,
+            self.config.n_embd,
+            self.config.norm_eps,
+        );
+        let gain = latent.early_norm.iter().flat_map(|gain| gain.chunks(d));
+        for (row, gain) in rows.chunks_exact_mut(d).zip(gain.cycle()) {
+            rms_norm_in_place(kernels, row, gain, eps);
+        }
+        let routing = Routing {
+            count: w.count(),
+            ..*routing
+        };
+        self.enter_latent(w, latent, &routing, rows, s);
+        self.lap(Phase::FeedForwardUp);
+    }
+
     /// The router's scores for the rows of `h`, and what experts that work in
     /// a space of their own read. Both read the rows, so they run together.
     pub(super) fn enter_latent(
@@ -60,7 +85,7 @@ impl Pass<'_, '_> {
                 rms_norm_unit(kernels, row, config.norm_eps);
             }
             self.multiply(read, d, &mut [Target::new(&w.router, scores)]);
-        } else if !routing.early {
+        } else {
             targets.push(Target::new(&w.router, scores));
         }
         self.multiply(h, d, &mut targets);

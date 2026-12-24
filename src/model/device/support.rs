@@ -550,6 +550,7 @@ fn delta_lacks(shape: &DeltaNet, w: &DeltaWeights) -> Option<&'static str> {
         rank: _,
         unit_eps: _,
         sigmoid: _,
+        value_width: _,
         kind,
     } = shape;
     let DeltaWeights {
@@ -568,7 +569,9 @@ fn delta_lacks(shape: &DeltaNet, w: &DeltaWeights) -> Option<&'static str> {
         DeltaGates::Grouped(_) => false,
     };
     let kimi = matches!(kind, DeltaKind::Kimi { .. });
+    let products = matches!(kind, DeltaKind::Products { .. });
     first(&[
+        (products, "delta products"),
         (
             *width > MOST_WIDTH || width % 4 != 0,
             "delta nets with heads this wide",

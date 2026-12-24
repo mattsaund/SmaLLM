@@ -5,7 +5,7 @@ short version, and `man smallm` has every command, option and chat command.
 
 ## What it runs
 
-**Models.** 188 of the 191 architectures that llama.cpp b13642 names, GPT-J
+**Models.** 189 of the 191 architectures that llama.cpp b13642 names, GPT-J
 included, which llama.cpp names but cannot run. One more is `clip`, the encoders
 and synthesizers in `mmproj` files. 100 of its 104 kinds run: 79 encoders of
 images and sounds, and 21 that speech models need.
@@ -22,7 +22,8 @@ images and sounds, and 21 that speech models need.
   and hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend
   over the outputs of earlier blocks and whose middle layers run three times.
 - Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
-  (gated delta nets and attention), LFM2, LFM3 and Quark (short convolutions and
+  (gated delta nets and attention), Mistral's NemoChonk (gated delta products,
+  sparse attention and experts), LFM2, LFM3 and Quark (short convolutions and
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
   attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
   RWKV-7.
@@ -31,8 +32,9 @@ images and sounds, and 21 that speech models need.
 - Diffusion models (Dream, LLaDA), decision models (Clef, Clef 2, Clef Omni
   and vLLM's Decision 2), draft models
   (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's assistant, and the
-  blocks for multi-token prediction that Qwen3.5 to 3.8 have in their own files
-  or in one apart), and the text sides of image and speech models.
+  blocks for multi-token prediction that Qwen3.5 to 3.8 and NemoChonk have in
+  their own files or in one apart), and the text sides of image and speech
+  models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Phonon,
   Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni

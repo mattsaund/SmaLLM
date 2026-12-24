@@ -684,6 +684,7 @@ impl Meta<'_> {
             key_heads: self.required("ssm.group_count")?,
             grouped: self.arch == "qwen3next",
             width: self.required("ssm.state_size")?,
+            value_width: self.required("ssm.state_size")?,
             conv_kernel: self.required("ssm.conv_kernel")?,
             rank: 0,
             unit_eps,
@@ -716,12 +717,40 @@ impl Meta<'_> {
             key_heads: heads,
             grouped: false,
             width,
+            value_width: width,
             conv_kernel: self.required("ssm.conv_kernel")?,
             rank: width,
             unit_eps,
             sigmoid: true,
             kind: DeltaKind::Kimi { decay },
         })
+    }
+
+    /// The shape of delta products with `updates` corrections, checked as
+    /// well. The file gives the width of all values together.
+    pub(super) fn delta_products(&self, updates: usize) -> Result<DeltaNet> {
+        let heads = self.required("ssm.group_count")?;
+        let values = self.required("ssm.inner_size")?;
+        let floor = self.f32("ssm.decay_min").filter(|&floor| floor < 0.0);
+        let shape = checked_delta(DeltaNet {
+            heads,
+            key_heads: heads,
+            grouped: false,
+            width: self.required("ssm.state_size")?,
+            value_width: values / heads,
+            conv_kernel: self.required("ssm.conv_kernel")?,
+            rank: 0,
+            unit_eps: 1e-6,
+            sigmoid: false,
+            kind: DeltaKind::Products {
+                updates,
+                floor: floor.unwrap_or(f32::NEG_INFINITY),
+            },
+        })?;
+        match shape.value_dim() == values && self.required("ssm.time_step_rank")? == heads {
+            true => Ok(shape),
+            false => Err(misshapen(&shape)),
+        }
     }
 
     /// The SiTU activation.
@@ -824,7 +853,8 @@ fn checked_delta(shape: DeltaNet) -> Result<DeltaNet> {
     let fits = shape.heads > 0
         && shape.heads <= 1 << 12
         && shape.width <= 1 << 12
-        && shape.heads * shape.width <= 1 << 18
+        && (1..=1 << 12).contains(&shape.value_width)
+        && shape.heads * shape.width.max(shape.value_width) <= 1 << 18
         && shape.conv_kernel <= 64
         && shape.heads % shape.key_heads == 0;
     match fits {

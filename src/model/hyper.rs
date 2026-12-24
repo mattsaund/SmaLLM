@@ -13,8 +13,10 @@ pub struct HyperSite {
     /// Maps all streams of a token, end to end and normalized together, to
     /// what the weights are made of: one to read each stream with, one to
     /// write it with and, when the streams mix, one for each pair of them.
-    pub map: Linear,
-    /// Added to the map's outputs after they are scaled, one per output.
+    /// `None` where the weights are the same for every token.
+    pub map: Option<Linear>,
+    /// Added to the map's outputs after they are scaled, one per output. The
+    /// weights themselves where there is no map.
     pub base: Vec<f32>,
     /// What each of the kinds of outputs is scaled by.
     pub scale: Vec<f32>,
@@ -37,8 +39,11 @@ pub struct ChannelWeights {
 /// The hyper-connections of a model.
 pub struct HyperWeights {
     /// Those of each block: around attention, then around the feed-forward
-    /// network.
-    pub layers: Vec<[HyperSite; 2]>,
+    /// network if there is one.
+    pub layers: Vec<(HyperSite, Option<HyperSite>)>,
+    /// The weights that experts read the streams with as they were before the
+    /// block, in the blocks whose experts do.
+    pub early: Vec<Option<Vec<f32>>>,
     /// Where the output reads the streams, when it has weights of its own.
     /// It only reads.
     pub head: Option<HyperSite>,
@@ -50,17 +55,30 @@ impl HyperSite {
     fn bind(file: &Gguf, prefix: &str, d: usize, hyper: &Hyper, half: bool) -> Result<HyperSite> {
         let (n, rank) = (hyper.streams, hyper.rank);
         let name = |part: &str| format!("{prefix}_{part}");
+        if hyper.mixing == Mixing::Fixed {
+            let mut base = vector(file, &name("read.weight"), n)?;
+            if half {
+                base.extend(vector(file, &name("write.weight"), n)?);
+                base.extend(vector(file, &name("mix.weight"), n * n)?);
+            }
+            return Ok(HyperSite {
+                map: None,
+                base,
+                scale: Vec::new(),
+                channels: None,
+            });
+        }
         if rank == 0 {
             let (kinds, outputs) = match hyper.mixing {
                 _ if !half => (1, n),
-                Mixing::None => (2, hyper.outputs()),
+                Mixing::None | Mixing::Fixed => (2, hyper.outputs()),
                 Mixing::Sinkhorn { .. } => (3, hyper.outputs()),
                 // The last one says how far the matrix is from keeping
                 // streams.
                 Mixing::Helmert => (4, hyper.outputs()),
             };
             return Ok(HyperSite {
-                map: whole(file, &name("fn"), outputs, n * d)?,
+                map: Some(whole(file, &name("fn"), outputs, n * d)?),
                 base: vector(file, &name("base.weight"), outputs)?,
                 scale: vector(file, &name("scale.weight"), kinds)?,
                 channels: None,
@@ -79,7 +97,7 @@ impl HyperSite {
             (whole(file, &name("down"), rank, n * d)?, write)
         };
         Ok(HyperSite {
-            map,
+            map: Some(map),
             base: Vec::new(),
             scale: Vec::new(),
             channels: Some(ChannelWeights {
@@ -96,15 +114,29 @@ impl HyperWeights {
     pub(super) fn bind(file: &Gguf, config: &Config, hyper: &Hyper) -> Result<HyperWeights> {
         let site = |prefix: &str, half| HyperSite::bind(file, prefix, config.n_embd, hyper, half);
         let mut layers = Vec::with_capacity(config.n_layer);
-        for index in 0..config.n_layer {
+        let mut early = Vec::with_capacity(config.n_layer);
+        for (index, layer) in config.layers.iter().enumerate() {
             let half = |half: &str| site(&format!("blk.{index}.hc_{half}"), true);
-            layers.push([half("attn")?, half("ffn")?]);
+            let second = match layer.bare {
+                true => None,
+                false => Some(half("ffn")?),
+            };
+            layers.push((half("attn")?, second));
+            let part = |part: &str| format!("blk.{index}.{part}.weight");
+            let reads = config.routing.is_some_and(|routing| routing.early)
+                && file.tensor(&part("ffn_gate_inp")).is_some();
+            early.push(match reads {
+                true => Some(vector(file, &part("hc_moe_read"), hyper.streams)?),
+                false => None,
+            });
         }
         Ok(HyperWeights {
             layers,
-            head: match hyper.merge {
-                Merge::Learned => Some(site("output_hc", false)?),
-                Merge::Mean | Merge::Last => None,
+            early,
+            head: match (hyper.merge, hyper.mixing) {
+                (Merge::Learned, Mixing::Fixed) => Some(site("hc_head", false)?),
+                (Merge::Learned, _) => Some(site("output_hc", false)?),
+                (Merge::Mean | Merge::Last, _) => None,
             },
         })
     }

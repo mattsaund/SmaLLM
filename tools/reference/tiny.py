@@ -791,6 +791,10 @@ ENTRIES = {
     "raon1": lambda: raon1(),
     "raon1-three": lambda: raon1(streams=3, bound=None),
     "glm5-next": lambda: glm5_next(),
+    "nemochonk": lambda: nemochonk(),
+    "nemochonk-score": lambda: nemochonk("score", floor=-0.2, normalized=False),
+    "nemochonk-all": lambda: nemochonk(top=512),
+    "nemochonk-four": lambda: nemochonk(choosers=4, seed=5),
     "glm5-next-shared": lambda: glm5_next(types=[i < 3 for i in range(6)], bound=None, pool=2,
                                           nextn=0, limit=0),
     "bailingmoe3": lambda: bailingmoe3(),
@@ -1685,6 +1689,96 @@ def glm5_next(types=None, bound=-5.0, pool=3, nextn=1, limit=0.4):
         full(model, layers)
         experts(model, layers, 6, shared=48, choice_bias=True)
         predictor(model, layers)
+    return model
+
+
+def nemochonk(space="logit", floor=0.0, normalized=True, top=8, nextn=0, early=True, alone=False,
+              blocks=("M-", "ME", "*E", "M", "*-", "ME", "*"), choosers=8, seed=1):
+    """NemoChonk: delta products (M) and attention to what an indexer chooses (*), each followed by
+    a network (-), by experts in a narrower space (E) or by nothing. The weights of the three
+    residual streams are constants. A block that predicts another token has a single stream. Its
+    experts read what comes into it (`early`) or what the network does. A file may have this block
+    `alone`.
+
+    The published models have indexers of four heads (`choosers`). Every sixteenth key then scores
+    exactly zero, as none of its products is positive, and often a part of these fills the last
+    places. SmaLLM takes the earlier ones, and llama.cpp those that its heap leaves, so the seed for
+    four heads is one without such a choice."""
+    heads, updates, state, values, streams, latent = 2, 3, 128, 64, 3, 32
+    kinds = blocks + ("*E",) * nextn
+    model = base("nemochonk", layers=len(kinds), seed=seed)
+    model.set(attention__head_count_kv=[int(kind[0] == "*") for kind in kinds],
+              feed_forward_length=[FF if "-" in kind else 0 for kind in kinds],
+              expert_feed_forward_length=[48 if "E" in kind else 0 for kind in kinds],
+              expert_count=6, expert_used_count=2, expert_shared_count=1, expert_gating_func=2,
+              expert_weights_norm=normalized, expert_weights_scale=1.7, moe_latent_size=latent,
+              router_bias_space=space, attention__layer_norm_epsilon=1e-4,
+              attention__indexer__head_count=choosers, attention__indexer__key_length=64,
+              attention__indexer__top_k=top, hyper_connection__count=streams, ssm__conv_kernel=4,
+              ssm__state_size=state, ssm__inner_size=heads * values, ssm__time_step_rank=heads,
+              ssm__group_count=heads)
+    if floor:
+        model.set(ssm__decay_min=floor)
+    if nextn:
+        model.set(nextn_predict_layers=nextn)
+    ends(model)
+
+    def half(name):
+        model.add(name + "read.weight", streams, around=0.4, scale=0.3)
+        model.add(name + "write.weight", streams, around=0.8, scale=0.4)
+        model.add(name + "mix.weight", streams, streams, scale=0.5)
+
+    def sparse(i):
+        attention(model, i, kv=1)
+        indexer(model, i, heads=choosers)
+
+    def routed(name, i):
+        model.norm(name + "ffn_pre_exp_norm", D)
+        experts(model, i, 6, latent=latent, gated=False, choice_bias=True)
+        model.norm(name + "ffn_routed_norm", latent)
+        model.linear(name + "ffn_up_shexp", 48, D)
+        model.linear(name + "ffn_down_shexp", D, 48)
+
+    model.add("hc_head_read.weight", streams, around=0.4, scale=0.3)
+    for i, kind in enumerate(blocks):
+        name = "blk.%d." % i
+        model.norm(name + "attn_norm", D)
+        half(name + "hc_attn_")
+        if kind[0] == "*":
+            sparse(i)
+        else:
+            queries, wide = heads * state, heads * values
+            model.linear(name + "attn_q", queries, D)
+            model.linear(name + "attn_k", updates * queries, D)
+            model.linear(name + "attn_v", updates * wide, D)
+            model.linear(name + "attn_gate", wide, D)
+            model.linear(name + "attn_output", D, wide)
+            model.add(name + "ssm_conv1d.weight", queries + updates * (queries + wide), 4,
+                      scale=0.5)
+            model.linear(name + "ssm_alpha", heads, D)
+            model.linear(name + "ssm_beta", updates * heads, D)
+            model.add(name + "ssm_a.weight", heads, around=-0.5, scale=0.1)
+            model.add(name + "ssm_dt.bias", heads, around=-1.0)
+            model.norm(name + "ssm_norm", wide)
+        if len(kind) == 1:
+            continue
+        model.norm(name + "ffn_norm", D)
+        half(name + "hc_ffn_")
+        if kind[1] == "-":
+            network(model, i, kind="plain")
+        else:
+            model.add(name + "hc_moe_read.weight", streams, around=0.4, scale=0.3)
+            routed(name, i)
+    for i in range(len(blocks), len(kinds)):
+        name = "blk.%d." % i
+        predictor(model, i)
+        sparse(i)
+        routed(name, i)
+        if not early:
+            model.tensors = [t for t in model.tensors if t[0] != name + "ffn_pre_exp_norm.weight"]
+    if alone:
+        kept = ("blk.%d." % len(blocks), "output.", "token_embd")
+        model.tensors = [tensor for tensor in model.tensors if tensor[0].startswith(kept)]
     return model
 
 
@@ -3190,6 +3284,10 @@ DRAFTS = {
     "qwen35moe-mtp-alone": (
         lambda: delta_net("qwen35moe", moe=True),
         lambda: with_predictor(delta_net("qwen35moe", moe=True), own=True, alone=True)),
+    "nemochonk-mtp": (lambda: nemochonk(nextn=1), None),
+    "nemochonk-mtp-late": (lambda: nemochonk(nextn=1, early=False, top=512), None),
+    "nemochonk-mtp-alone": (lambda: nemochonk("score"),
+                            lambda: nemochonk("score", nextn=1, alone=True)),
     "eagle3": (lambda: decoder("llama"), lambda: eagle3()),
     "eagle3-shared": (lambda: mimo2(), lambda: eagle3(
         d=D, own=False, listed=0, first=True, residual=True, freqs=True, read=(4, 0, 2))),

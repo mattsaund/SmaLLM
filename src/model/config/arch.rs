@@ -19,7 +19,7 @@ pub const MAX_RUNS: usize = 512;
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 179] = [
+pub const ARCHITECTURES: [&str; 180] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -42,6 +42,7 @@ pub const ARCHITECTURES: [&str; 179] = [
     "nanbeige", "hrm_text", "ricursive", "k2-horizon", "limite", "graniteswitch",
     "rwkv6qwen2", "arwkv7", "plamo2", "minimax-01", "zaya1", "metis16",
     "kimi-linear", "kimi-k3", "kimi-k31", "raon1", "glm5-next", "bailingmoe3", "clover_moe",
+    "nemochonk",
     "deepseek32", "glm-dsa", "mistral-large4", "dots3note", "minimax-m3",
     "arctic", "beam", "cohere2moe", "dbrx", "exaone-moe", "flint", "grok",
     "grovemoe", "kolibri1", "bienenelfe1", "laguna", "maion-coder", "maple",
@@ -702,6 +703,42 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             let indexer = meta.block_indexer(indexer, ratio)?;
             let own = meta.flags("attention.indexer.types", n_layer);
             config.index_layers(indexer, ratio, &own)?;
+        }
+        // NemoChonk: delta products in the layers without key/value heads, and
+        // attention without positions in the others, to what an indexer
+        // chooses. The residual streams have constant weights. Experts work in
+        // a space of their own, and read the streams as they were before the
+        // block.
+        "nemochonk" => {
+            use_ungated(config, Activation::ReluSquaredCapped(16.0));
+            normalize_if_told(config, meta);
+            sigmoid_by_default(config, meta);
+            let by_scores = match meta.text("router_bias_space") {
+                Some("logit") => true,
+                Some("score") => false,
+                _ => return Err(Error::unsupported("a router bias of another kind")),
+            };
+            if let Some(routing) = &mut config.routing {
+                routing.by_scores = by_scores;
+                routing.early = true;
+            }
+            let shape = meta.delta_products(3)?;
+            for (index, layer) in config.layers.iter_mut().enumerate() {
+                match layer.n_head_kv {
+                    0 => make_delta(layer, shape),
+                    _ => unrotated(layer),
+                }
+                let norm = format!("blk.{index}.ffn_norm.weight");
+                layer.bare = meta.file.tensor(&norm).is_none();
+            }
+            config.hyper = Some(Hyper {
+                mixing: Mixing::Fixed,
+                merge: Merge::Learned,
+                ..meta.hyper()?
+            });
+            let eps = meta.number("attention.layer_norm_epsilon")?;
+            let indexer = meta.indexer(config.rope, Some(eps))?;
+            config.index_layers(indexer, 1, &vec![true; n_layer])?;
         }
         // The language models of image models. A text position is the same
         // along their first three axes and zero along the fourth, so the pairs

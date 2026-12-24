@@ -360,7 +360,7 @@ impl Encoder {
             let name = |part: &str| format!("blk.{index}.{part}");
             let network = match &routing {
                 Some(routing) if has_experts(index) => {
-                    let experts = experts(file, index, d, routing.count, true)?;
+                    let experts = experts(file, index, d, routing, true)?;
                     if !experts.usual(routing.count) {
                         return Err(Error::unsupported("such experts in an encoder"));
                     }

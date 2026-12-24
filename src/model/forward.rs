@@ -684,6 +684,7 @@ impl Scratch {
             parallel: if c.parallel
                 || c.experts_beside
                 || c.layers.iter().any(|layer| layer.beside.is_some())
+                || model.weights().enter_early()
             {
                 vec![0.0; batch * d]
             } else {
@@ -1309,7 +1310,7 @@ impl Worker {
 
             let n_active = run.active.len();
             if let Some(hyper) = hyper {
-                let (site, rows) = (&hyper.layers[index][0], run.inputs.clone());
+                let (site, rows) = (&hyper.layers[index].0, run.inputs.clone());
                 pass.engram(index, rows.clone(), hyper_scratch, engram_scratch);
                 let x = &mut x[rows.start * d..];
                 pass.hyper_read(site, rows, x, hyper_scratch);
@@ -1318,7 +1319,16 @@ impl Worker {
             // early router, and experts beside the network.
             if let Some(weights) = layer.experts() {
                 let rows = run.active.start * d..run.active.end * d;
-                pass.route_early(weights, &x[rows.clone()], experts);
+                if weights.enters_early() {
+                    let out = &mut parallel[..n_active * d];
+                    match hyper.and_then(|hyper| hyper.early[index].as_deref()) {
+                        Some(read) => pass.hyper_sum(read, run.active.clone(), out, hyper_scratch),
+                        None => out.copy_from_slice(&x[rows.clone()]),
+                    }
+                    pass.enter_early(weights, out, experts);
+                } else {
+                    pass.route_early(weights, &x[rows.clone()], experts);
+                }
                 if let Some(beside) = &layer.experts_beside {
                     let out = &mut parallel[..n_active * d];
                     normalize_rows(kernels, pool, config, &x[rows], &beside.0, out);
@@ -1443,7 +1453,7 @@ impl Worker {
             // Mamba blocks are their mixer alone. A block that is nothing at
             // all (DeciLM) is not steered either, as in llama.cpp.
             if let FeedForward::None = layer.ffn {
-                if !matches!(layer.mixer, MixerWeights::None) {
+                if !matches!(layer.mixer, MixerWeights::None) && hyper.is_none() {
                     pass.steer(index, x_active);
                 }
                 pass.lap(Phase::Norm);
@@ -1540,10 +1550,15 @@ impl Worker {
             }
             return;
         }
-        pass.give(config.n_layer, x);
         if let Some(hyper) = hyper {
-            pass.hyper_end(hyper, wanted.clone(), x, hyper_scratch);
+            // A prediction block reads every token's hidden state.
+            let rows = match pass.gives_last() {
+                true => 0..count,
+                false => wanted.clone(),
+            };
+            pass.hyper_end(hyper, rows, x, hyper_scratch);
         }
+        pass.give(config.n_layer, x);
         if let Some(w) = residuals {
             let at = wanted.start * d..wanted.end * d;
             let x = &mut x[at.clone()];
@@ -1737,6 +1752,14 @@ impl Pass<'_, '_> {
                 given.take(layer, &x[..part.rows.end * self.config.n_embd]);
             }
         }
+    }
+
+    /// Whether a draft model reads what the last block puts out for all tokens.
+    fn gives_last(&self) -> bool {
+        self.parts.iter().any(|part| {
+            let given = part.context.given.as_ref();
+            given.is_some_and(|given| given.depth() > self.config.n_layer)
+        })
     }
 
     /// Adds what a control vector has for block `layer` to its outputs.
@@ -2269,8 +2292,8 @@ impl Pass<'_, '_> {
             self.route_by_depth(w, depth, h, &mut s.depth, &mut s.chosen);
         } else {
             match &w.latent {
+                _ if routing.early => {}
                 Some(latent) => self.enter_latent(w, latent, &routing, h, s),
-                None if routing.early => {}
                 None => {
                     let scores = &mut s.scores[..rows * routing.count];
                     self.multiply(h, d, &mut [Target::new(&w.router, scores)]);
@@ -2818,6 +2841,12 @@ pub(super) fn apply_gate(
         Activation::ReluSquared => {
             for (g, &mut u) in gate.iter_mut().zip(up) {
                 let positive = g.max(0.0);
+                *g = positive * positive * u;
+            }
+        }
+        Activation::ReluSquaredCapped(cap) => {
+            for (g, &mut u) in gate.iter_mut().zip(up) {
+                let positive = cap * tanh_approx(g.max(0.0) / cap);
                 *g = positive * positive * u;
             }
         }

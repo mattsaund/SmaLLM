@@ -251,8 +251,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Gradium's Phonon, a small speech model made like Pocket TTS, with its own rules for texts.
 - [x] The settings of images that files have since: OpenCV's bicubic filter, LFM3's filter, D1's limit of pixels, and
       no more tokens than the most for a very thin image.
-- [ ] The rest of it: the architectures `cohere_asr_v2` and `nemochonk`, the encoders `cohere_asr_v2`, `fish_rt_a` and
-      `reverb_spkenc`, and the voices of Reverb.
+- [x] The architecture `nemochonk` (Mistral's NemoChonk Nano and Flash), with its block for multi-token prediction.
+- [ ] The rest of it: the architecture `cohere_asr_v2`, the encoders `cohere_asr_v2`, `fish_rt_a` and `reverb_spkenc`,
+      and the voices of Reverb.
 - [ ] Numbers, amounts and dates as words before Phonon and Pocket TTS read them, as Phonon's own runtime does.
 - [ ] The other 15 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
       to read the options and a calibration of its own. SmaLLM has Clef, Clef Omni and vLLM's Decision 2.

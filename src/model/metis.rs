@@ -266,6 +266,7 @@ fn experts(
                 down: whole(file, &name("ffn_latent_down"), latent, d)?,
                 up: whole(file, &name("ffn_latent_up"), d, latent)?,
                 norm: None,
+                early_norm: None,
                 sum_norm: None,
             }),
             ..Experts::plain(router, gate, up, down)

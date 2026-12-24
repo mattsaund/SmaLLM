@@ -42,6 +42,15 @@
 //! x_d    = x_d + write_d * h
 //! ```
 //!
+//! NemoChonk's weights are the same for every token. Its mixtures of experts
+//! read the streams as they were before the block, with weights of their own,
+//! where the expert that every token goes through reads them after attention:
+//!
+//! ```text
+//! h      = norm(sum over s of read_s * x_s)
+//! x_d    = write_d * half(h) + sum over s of mix_ds * x_s
+//! ```
+//!
 //! The usual loop of `forward.rs` runs these models too. What its blocks
 //! read from the hidden state `x` is gathered there from the streams, and
 //! their outputs go to the streams, which this file keeps. At the end the
@@ -127,15 +136,17 @@ impl Pass<'_, '_> {
         x: &mut [f32],
         s: &mut HyperScratch,
     ) {
-        if let Some(channels) = &site.channels {
-            return self.hyper_weigh(&site.map, channels, rows, x, s);
-        }
+        let map = match (&site.map, &site.channels) {
+            (None, _) => return self.hyper_sum(&site.base, rows, x, s),
+            (Some(down), Some(channels)) => return self.hyper_weigh(down, channels, rows, x, s),
+            (Some(map), None) => map,
+        };
         let (hyper, kernels, pool) = (*self.hyper(), self.engine.kernels, self.engine.pool);
         let (d, n, eps) = (self.config.n_embd, hyper.streams, hyper.eps);
-        let width = site.map.rows;
+        let width = map.rows;
         let streams = &s.streams[rows.start * n * d..rows.end * n * d];
         let weights = &mut s.weights[rows.start * width..rows.end * width];
-        self.multiply(streams, n * d, &mut [Target::new(&site.map, &mut *weights)]);
+        self.multiply(streams, n * d, &mut [Target::new(map, &mut *weights)]);
 
         let lagged = match hyper.lagged {
             true => &mut s.lagged[rows.start * n..rows.end * n],
@@ -164,6 +175,31 @@ impl Pass<'_, '_> {
             }
             out.fill(0.0);
             for (stream, &weight) in streams.chunks_exact(d).zip(&read) {
+                kernels.axpy(weight, stream, out);
+            }
+        });
+        self.lap(Phase::Norm);
+    }
+
+    /// Gathers the streams of `rows` to `x` with the same weights for every
+    /// token, the first of `read`.
+    pub(super) fn hyper_sum(
+        &mut self,
+        read: &[f32],
+        rows: Range<usize>,
+        x: &mut [f32],
+        s: &HyperScratch,
+    ) {
+        let (kernels, n) = (self.engine.kernels, self.hyper().streams);
+        let d = self.config.n_embd;
+        let streams = &s.streams[rows.start * n * d..rows.end * n * d];
+        let out = SharedOutput(x[..rows.len() * d].as_mut_ptr());
+        each_row(self.engine.pool, rows.len(), n * d, &|row| {
+            // SAFETY: `x` holds `rows.len()` rows, and each goes to one thread.
+            let out = unsafe { out.slice(row * d, d) };
+            out.fill(0.0);
+            let streams = &streams[row * n * d..(row + 1) * n * d];
+            for (stream, &weight) in streams.chunks_exact(d).zip(read) {
                 kernels.axpy(weight, stream, out);
             }
         });
@@ -271,14 +307,17 @@ impl Pass<'_, '_> {
             if let Some(gain) = post_norm {
                 rms_norm_in_place(kernels, h, gain, eps);
             }
-            let weights = &weights[row * width..(row + 1) * width];
+            let weights = match hyper.mixing {
+                Mixing::Fixed => &site.base[..],
+                _ => &weights[row * width..(row + 1) * width],
+            };
             join(&hyper, far, weights, h, streams);
         });
     }
 
     /// What comes between the halves of a block: the first one's output, in
     /// `h`, goes to the streams, and what the second reads to `x`. Both hold
-    /// the active rows.
+    /// the active rows. A block without a second half ends with this.
     pub(super) fn hyper_between(
         &mut self,
         run: &LayerRun,
@@ -287,9 +326,12 @@ impl Pass<'_, '_> {
         post_norm: Option<&[f32]>,
         s: &mut HyperScratch,
     ) {
-        let [first, second] = &w.layers[run.index];
+        let (first, second) = &w.layers[run.index];
         self.hyper_write(first, &run.active, h, post_norm, s);
-        self.hyper_read(second, run.active.clone(), x, s);
+        match second {
+            Some(second) => self.hyper_read(second, run.active.clone(), x, s),
+            None => self.hyper_steer(run, s),
+        }
     }
 
     /// What ends a block: the second half's output goes to the streams.
@@ -301,8 +343,14 @@ impl Pass<'_, '_> {
         post_norm: Option<&[f32]>,
         s: &mut HyperScratch,
     ) {
-        let site = &w.layers[run.index][1];
+        let site = w.layers[run.index].1.as_ref();
+        let site = site.expect("a block with a second half has its weights");
         self.hyper_write(site, &run.active, h, post_norm, s);
+        self.hyper_steer(run, s);
+    }
+
+    /// Adds the control vectors of a block to the streams it leaves.
+    fn hyper_steer(&mut self, run: &LayerRun, s: &mut HyperScratch) {
         let width = self.hyper().streams * self.config.n_embd;
         let streams = &mut s.streams[run.active.start * width..run.active.end * width];
         self.steer(run.index, streams);
@@ -472,6 +520,7 @@ fn join(hyper: &Hyper, far: f32, weights: &[f32], h: &[f32], streams: &mut [f32]
             }
             return;
         }
+        Mixing::Fixed => (true, &weights[2 * n..]),
         Mixing::Sinkhorn { over_sources, .. } => (over_sources, &weights[2 * n..]),
         Mixing::Helmert => {
             made = helmert(&weights[2 * n..], n, far);

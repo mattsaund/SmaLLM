@@ -628,8 +628,10 @@ fn raise(best: &mut [f32], start: usize, block: usize, first: usize, scores: &[f
 
 /// Chooses the best of the blocks with these `scores`, of which the last ends
 /// at key `visible`, and puts the rows of their keys in `list`, `span` for
-/// each. Of blocks that score the same, the earlier ones are in. `copy` is
-/// scratch.
+/// each. Of blocks that score the same, the earlier ones are in, where
+/// llama.cpp keeps those that its heap happens to leave. With few queries
+/// that is not rare: a key that none of them points to scores exactly zero.
+/// `copy` is scratch.
 fn best(
     shape: &Indexer,
     scores: &mut [f32],

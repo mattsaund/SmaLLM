@@ -847,6 +847,13 @@ impl Experts {
         }
     }
 
+    /// Whether what goes into their space is the hidden state as it was before
+    /// the block.
+    pub fn enters_early(&self) -> bool {
+        let latent = self.latent.as_ref();
+        latent.is_some_and(|latent| latent.early_norm.is_some())
+    }
+
     /// Number of experts.
     pub fn count(&self) -> usize {
         self.up.matrix.rows / self.up.stride
@@ -885,6 +892,10 @@ pub struct Latent {
     pub up: Linear,
     /// The gains of an RMS norm of what the experts read (Muse Spark).
     pub norm: Option<Vec<f32>>,
+    /// The gains of an RMS norm of what goes into the space, and what the
+    /// router reads, where that is the hidden state as it was before the block
+    /// (NemoChonk).
+    pub early_norm: Option<Vec<f32>>,
     /// The gains of an RMS norm of the sum of what they put out (Kimi K3, Hy
     /// 4 Flash).
     pub sum_norm: Option<Vec<f32>>,
@@ -1332,6 +1343,13 @@ impl Extras {
 }
 
 impl Weights {
+    /// Whether any layer's experts read the hidden state as it was before the
+    /// block, through a norm of their own.
+    pub fn enter_early(&self) -> bool {
+        let mut layers = self.layers.iter();
+        layers.any(|layer| layer.experts().is_some_and(Experts::enters_early))
+    }
+
     /// Binds every tensor the configuration calls for. Fills in each
     /// layer's `n_ff` when the metadata left it out.
     pub fn bind(file: &Gguf, config: &mut Config) -> Result<Weights> {
@@ -2384,7 +2402,7 @@ fn mixture(
     spec: &mut LayerSpec,
     ungated: bool,
 ) -> Result<Experts> {
-    let mut experts = experts(file, index, d, routing.count, ungated)?;
+    let mut experts = experts(file, index, d, routing, ungated)?;
     let (count, used) = (experts.count(), spec.experts_used);
     if used == 0 || used > count || (routing.groups > 1 && count != routing.count) {
         return Err(Error::format(format!(
@@ -2436,35 +2454,49 @@ fn chunk_experts(
 }
 
 /// Binds the space that the experts of layer `index` work in, when they have
-/// one. Files name its projections in two ways.
-fn latent(file: &Gguf, index: usize, d: usize) -> Result<Option<Latent>> {
+/// one. Files name its projections in two ways. `early` is that of the
+/// [`Routing`].
+fn latent(file: &Gguf, index: usize, d: usize, early: bool) -> Result<Option<Latent>> {
     let name = |part: &str| format!("blk.{index}.{part}");
     for space in ["ffn_latent", "ffn_routed"] {
         let Some(tensor) = file.tensor(&name(&format!("{space}_down.weight"))) else {
             continue;
         };
         let width = tensor.rows();
+        // What the norm is of depends on what they read.
+        let norm = name("ffn_pre_exp_norm.weight");
+        let (norm, early_norm) = match early {
+            true => (None, Some(vector(file, &norm, d)?)),
+            false => (optional_vector(file, &norm, width)?, None),
+        };
+        let own = name(&format!("{space}_norm.weight"));
+        let sum_norm = match file.tensor(&own) {
+            Some(_) => Some(vector(file, &own, width)?),
+            None => optional_vector(file, &name("ffn_routed_norm.weight"), width)?,
+        };
         return Ok(Some(Latent {
             down: whole(file, &name(&format!("{space}_down")), width, d)?,
             up: whole(file, &name(&format!("{space}_up")), d, width)?,
-            norm: optional_vector(file, &name("ffn_pre_exp_norm.weight"), width)?,
-            sum_norm: optional_vector(file, &name(&format!("{space}_norm.weight")), width)?,
+            norm,
+            early_norm,
+            sum_norm,
         }));
     }
     Ok(None)
 }
 
 /// Binds the experts of layer `index`, and its shared expert if it has one.
-/// `count` is the most experts a layer has, and this one may have fewer
+/// `routing` has the most experts of any layer, and this one may have fewer
 /// (Nemotron 3 Puzzle).
 pub(super) fn experts(
     file: &Gguf,
     index: usize,
     d: usize,
-    count: usize,
+    routing: &Routing,
     ungated: bool,
 ) -> Result<Experts> {
     let name = |part: &str| format!("blk.{index}.{part}");
+    let count = routing.count;
     let down = file.tensor(&name("ffn_down_exps.weight")).ok_or_else(|| {
         Error::format(format!("missing tensor: {}", name("ffn_down_exps.weight")))
     })?;
@@ -2475,7 +2507,7 @@ pub(super) fn experts(
         (Some(router), None) => router.rows().min(count),
         _ => count,
     };
-    let latent = latent(file, index, d)?;
+    let latent = latent(file, index, d, routing.early)?;
     if depth.is_some() && latent.is_some() {
         return Err(Error::unsupported(format!(
             "layer {index}: experts in a space of their own, behind routers with a state"
@@ -2608,7 +2640,55 @@ fn delta_net(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<De
     match shape.kind {
         DeltaKind::Gated => gated_delta_net(file, index, d, shape),
         DeltaKind::Kimi { .. } => kimi_delta(file, index, d, shape),
+        DeltaKind::Products { .. } => delta_products(file, index, d, shape),
     }
+}
+
+/// Binds NemoChonk's delta products. Queries, keys and values have maps of
+/// their own, and their convolutions are one tensor. The keys, values and
+/// betas of a token's first correction come before those of the next.
+fn delta_products(file: &Gguf, index: usize, d: usize, shape: &DeltaNet) -> Result<DeltaWeights> {
+    let name = |part: &str| format!("blk.{index}.{part}");
+    let (heads, value_dim, channels) = (shape.heads, shape.value_dim(), shape.conv_channels());
+    let (key_dim, updates) = (heads * shape.width, shape.updates());
+    let conv = name("ssm_conv1d.weight");
+    let kernel = taps_first(file, &conv, shape.conv_kernel, channels)?;
+    let mut inputs = Vec::with_capacity(3);
+    let mut before = 0;
+    for (part, width) in [
+        ("attn_q", key_dim),
+        ("attn_k", updates * key_dim),
+        ("attn_v", updates * value_dim),
+    ] {
+        let taps = kernel.chunks_exact(channels);
+        inputs.push(DeltaInput {
+            map: whole(file, &name(part), width, d)?,
+            conv: taps
+                .flat_map(|tap| tap[before..before + width].iter().copied())
+                .collect(),
+        });
+        before += width;
+    }
+    let map = |part: &str, rows: usize| -> Result<Factored> {
+        Ok(Factored {
+            down: None,
+            up: whole(file, &name(part), rows, d)?,
+        })
+    };
+    Ok(DeltaWeights {
+        inputs,
+        z: map("attn_gate", value_dim)?,
+        gates: DeltaGates::Apart(
+            whole(file, &name("ssm_beta"), shape.betas(), d)?,
+            map("ssm_alpha", heads)?,
+        ),
+        alpha_bias: vector(file, &name("ssm_dt.bias"), heads)?,
+        write: None,
+        rates: vector(file, &name("ssm_a.weight"), heads)?,
+        conv_bias: vec![0.0; channels],
+        norm: vector(file, &name("ssm_norm.weight"), value_dim)?,
+        out: whole(file, &name("attn_output"), d, value_dim)?,
+    })
 }
 
 /// Binds Kimi's delta attention. Queries, keys and values have a convolution

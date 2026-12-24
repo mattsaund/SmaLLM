@@ -574,7 +574,8 @@ fn activation_code(activation: Activation) -> (u32, [f32; 4]) {
         Activation::GeluExact => (2, [0.0; 4]),
         Activation::SwigluOai => (3, [0.0; 4]),
         Activation::Situ { beta, linear } => (4, [beta, linear, 0.0, 0.0]),
-        Activation::ReluSquared => (5, [0.0; 4]),
+        // Only models that stay on the CPU have the cap.
+        Activation::ReluSquared | Activation::ReluSquaredCapped(_) => (5, [0.0; 4]),
         Activation::SiluClamped { gate, up } => (7, [gate, up, 0.0, 0.0]),
         Activation::Relu => (8, [0.0; 4]),
         Activation::Xielu {
