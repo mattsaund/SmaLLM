@@ -27,14 +27,14 @@
 //! keep them and llama.cpp keeps these, so the memory stays the same however
 //! long the sound.
 
-use super::vit::{self, attend_after};
-use super::whisper::gelu_exact;
+use super::scribe::{self, Desk, Until, likeliest};
+use super::vit;
+use super::window::Window;
 use super::{Kind, Projector};
 use crate::audio::mel::LogMel;
-use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
-use crate::model::{Linear, Model, Session};
-use crate::tensor::f16::{f16_to_f32, f32_to_f16};
+use crate::generate::{Guesser, Source};
+use crate::model::{Cost, Linear, Model};
 
 /// The rate it hears at.
 pub(crate) const SAMPLE_RATE: u32 = 16_000;
@@ -51,36 +51,22 @@ const PEAK: f64 = 1.5;
 /// The base of the encoder's rope.
 const ROPE_BASE: f32 = 1_000_000.0;
 
-/// Frames of the encoder in a stretch, 5.12 seconds.
+/// Frames of the encoder in a stretch at most, 5.12 seconds.
 const STRETCH: usize = 256;
 
-impl Projector {
-    /// Whether the file's encoder of sounds is one whose model transcribes as
-    /// it hears (Voxtral Realtime), with [`transcribe`](Self::transcribe)
-    /// rather than sounds in a prompt.
-    pub fn transcribes(&self) -> bool {
-        self.sound_projector() == Some("voxtral_rt")
-    }
+/// Frames of the spectrogram in a stretch at least while someone speaks, 0.32
+/// seconds. Fewer at a time would bring the text sooner, and take longer in
+/// all, since each stretch reads the window before it again.
+const LIVE: usize = 32;
 
-    /// Transcribes `sound` with `model` as it hears it, in `session`, which
-    /// must be the model's and hold nothing yet: `text` gets the bytes of
-    /// the text as it is chosen, and stops where it returns false. See
-    /// `voxtralrt.rs`.
-    pub fn transcribe(
-        &self,
-        model: &Model,
-        session: &mut Session,
-        sound: &Sound,
-        text: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> Result<()> {
-        if !self.transcribes() {
-            return Err(Error::invalid(
-                "this encoder's model does not transcribe as it hears",
-            ));
-        }
-        VoxtralRealtime::bind(self)?.transcribe(self, model, session, sound, text)
-    }
-}
+/// Rows that are read along at most on the guess that nothing was said. A
+/// third of those guesses are wrong, so a longer run of them seldom holds.
+const MOST_GUESSES: usize = 4;
+
+/// Rows whose heads a thread turns at a time, and numbers of a network's gate
+/// that it takes at a time.
+const TURNED: usize = 8;
+const GATED: usize = 16 * 1024;
 
 /// A block of the encoder.
 struct Layer {
@@ -120,9 +106,8 @@ struct Stream {
     mel: Vec<f32>,
     /// The last frame of the first convolution, zeros before the first.
     tail: Vec<f32>,
-    /// Each block's keys and values of the last frames, as 16-bit floats.
-    keys: Vec<Vec<u16>>,
-    values: Vec<Vec<u16>>,
+    /// What the next frames see of the last ones in each block.
+    windows: Vec<Window>,
     /// Frames read so far, the place of the next one.
     frames: usize,
 }
@@ -209,19 +194,6 @@ impl VoxtralRealtime {
         2 * self.stack * 160
     }
 
-    /// `sound` as the model hears it, at 16 kHz with the silence around it:
-    /// before it, and after it to a whole row, then `delay` and eleven rows
-    /// more.
-    fn padded(&self, samples: &[f32], delay: usize) -> Vec<f32> {
-        let per_row = self.samples_per_row();
-        let before = LEFT_ROWS * per_row;
-        let whole = samples.len().div_ceil(per_row) * per_row;
-        let after = (delay + RIGHT_ROWS) * per_row;
-        let mut out = vec![0.0f32; before + whole + after];
-        out[before..before + samples.len()].copy_from_slice(samples);
-        out
-    }
-
     /// The rows of a stretch of the spectrogram, `frames` frames of
     /// `bands` each, frame after frame, a whole number of rows of them.
     fn encode(&self, projector: &Projector, stream: &mut Stream, mel: &[f32]) -> Vec<f32> {
@@ -242,17 +214,12 @@ impl VoxtralRealtime {
         let mut x = causal(projector, &self.conv2, &input, d, 2);
         drop(input);
         let count = x.len() / d;
-        for (layer, (keys, values)) in self
-            .layers
-            .iter()
-            .zip(stream.keys.iter_mut().zip(stream.values.iter_mut()))
-        {
-            self.block(projector, layer, &mut x, stream.frames, keys, values);
+        let angles = angles(stream.frames, count, self.head_dim);
+        for (layer, window) in self.layers.iter().zip(&mut stream.windows) {
+            self.block(projector, layer, &mut x, &angles, window);
         }
         stream.frames += count;
-        for row in x.chunks_mut(d) {
-            vit::rms_norm(row, &self.post_norm, self.eps);
-        }
+        vit::rms_norm_rows(projector, &mut x, d, Some(&self.post_norm), self.eps);
         // Frames side by side, a row of the text model's for each group.
         let rows = count / self.stack;
         let output = self.up.rows;
@@ -263,110 +230,48 @@ impl VoxtralRealtime {
             d * self.stack,
             &mut [(&self.up, &mut hidden)],
         );
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut hidden);
         let mut out = vec![0.0f32; rows * self.down.rows];
         vit::multiply(projector, &hidden, output, &mut [(&self.down, &mut out)]);
         out
     }
 
-    /// One block over the frames `x` of a stretch whose first is at
-    /// `place`, after the frames whose keys and values are kept.
+    /// One block over the frames `x` of a stretch, whose heads turn by
+    /// `angles`. The window has the frames before them.
     fn block(
         &self,
         projector: &Projector,
         layer: &Layer,
         x: &mut [f32],
-        place: usize,
-        keys: &mut Vec<u16>,
-        values: &mut Vec<u16>,
+        angles: &[(f32, f32)],
+        window: &mut Window,
     ) {
         let (d, inner) = (self.width, self.heads * self.head_dim);
         let count = x.len() / d;
         let mut h = x.to_vec();
-        for row in h.chunks_mut(d) {
-            vit::rms_norm(row, &layer.norm1, self.eps);
-        }
-        let kept = keys.len() / inner;
-        let span = kept + count;
-        // The queries of the kept frames are not read: zeros stand there.
-        let mut q = vec![0.0f32; span * inner];
-        let mut k = vec![0.0f32; span * inner];
-        let mut v = vec![0.0f32; span * inner];
+        vit::rms_norm_rows(projector, &mut h, d, Some(&layer.norm1), self.eps);
+        let [mut q, mut k, mut v] = [(); 3].map(|()| vec![0.0f32; count * inner]);
         vit::multiply(
             projector,
             &h,
             d,
-            &mut [
-                (&layer.q, &mut q[kept * inner..]),
-                (&layer.k, &mut k[kept * inner..]),
-                (&layer.v, &mut v[kept * inner..]),
-            ],
+            &mut [(&layer.q, &mut q), (&layer.k, &mut k), (&layer.v, &mut v)],
         );
-        drop(h);
-        rope(&mut q[kept * inner..], place, inner, self.head_dim);
-        rope(&mut k[kept * inner..], place, inner, self.head_dim);
-        // Keys and values are read as the cache keeps them, the new ones too.
-        for (value, &half) in k.iter_mut().zip(keys.iter()) {
-            *value = f16_to_f32(half);
-        }
-        for (value, &half) in v.iter_mut().zip(values.iter()) {
-            *value = f16_to_f32(half);
-        }
-        for value in k[kept * inner..].iter_mut().chain(&mut v[kept * inner..]) {
-            *value = f16_to_f32(f32_to_f16(*value));
-        }
-        // Each frame sees itself and the frames before it in its window.
-        let window = self.window;
-        let band = move |_: usize, _: usize, row: usize, scores: &mut [f32]| {
-            for (key, score) in scores.iter_mut().enumerate() {
-                if key > row || row - key >= window {
-                    *score = f32::NEG_INFINITY;
-                }
-            }
-        };
-        let mut attended = vec![0.0f32; span * inner];
-        let scale = 1.0 / (self.head_dim as f32).sqrt();
-        let window = 0..span;
-        attend_after(
-            projector,
-            &q,
-            &k,
-            &v,
-            self.heads,
-            std::slice::from_ref(&window),
-            kept,
-            scale,
-            Some(&band),
-            &mut attended,
-        );
-        drop(q);
+        rope(projector, &mut q, angles, inner, self.head_dim);
+        rope(projector, &mut k, angles, inner, self.head_dim);
+        // Each frame sees itself and the frames before it in its window. The
+        // keys and values are read as the window keeps them, in 16 bits, the
+        // new ones too.
+        let mut attended = vec![0.0f32; count * inner];
+        window.attend(projector, [&q, &k, &v], &mut attended);
+        drop((q, k, v));
         let mut out = vec![0.0f32; count * d];
-        vit::multiply(
-            projector,
-            &attended[kept * inner..],
-            inner,
-            &mut [(&layer.out, &mut out)],
-        );
+        vit::multiply(projector, &attended, inner, &mut [(&layer.out, &mut out)]);
         drop(attended);
         vit::add(x, &out);
-        // The window kept for the next stretch: its last frames.
-        let keep = span.min(self.window - 1);
-        *keys = k[(span - keep) * inner..]
-            .iter()
-            .map(|&value| f32_to_f16(value))
-            .collect();
-        *values = v[(span - keep) * inner..]
-            .iter()
-            .map(|&value| f32_to_f16(value))
-            .collect();
-        drop((k, v));
         // The network.
-        let mut h = x.to_vec();
-        for row in h.chunks_mut(d) {
-            vit::rms_norm(row, &layer.norm2, self.eps);
-        }
+        h.copy_from_slice(x);
+        vit::rms_norm_rows(projector, &mut h, d, Some(&layer.norm2), self.eps);
         let hidden = layer.up.rows;
         let mut gate = vec![0.0f32; count * hidden];
         let mut up = vec![0.0f32; count * hidden];
@@ -378,40 +283,74 @@ impl VoxtralRealtime {
         );
         drop(h);
         let kernels = projector.kernels();
-        for (gate, up) in gate.chunks_mut(hidden).zip(up.chunks(hidden)) {
-            kernels.silu_mul(gate, up);
-        }
+        vit::in_pieces(projector, &mut gate, GATED, &|index, gate| {
+            kernels.silu_mul(gate, &up[index * GATED..]);
+        });
         drop(up);
         vit::multiply(projector, &gate, hidden, &mut [(&layer.down, &mut out)]);
         vit::add(x, &out);
     }
 
-    /// Transcribes `sound` with `model`, whose text model `session` runs
-    /// and must hold nothing yet. `text` gets the bytes of each token chosen
-    /// that is not a control, as it is chosen, and stops the transcription
-    /// where it returns false. Ends with the sound, or where the model ends
-    /// its text.
-    pub fn transcribe(
-        &self,
-        projector: &Projector,
-        model: &Model,
-        session: &mut Session,
-        sound: &Sound,
-        text: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> Result<()> {
+    /// A stream for a new sound.
+    fn stream(&self) -> Stream {
+        Stream {
+            mel: vec![0.0; 2 * self.bands],
+            tail: vec![0.0; self.width],
+            windows: self
+                .layers
+                .iter()
+                .map(|_| Window::new(self.heads, self.head_dim, self.window))
+                .collect(),
+            frames: 0,
+        }
+    }
+}
+
+/// How the model writes while it listens.
+pub(crate) struct Hand {
+    encoder: VoxtralRealtime,
+    stream: Stream,
+    mel: LogMel,
+    /// The sound from the first sample of the next frame on.
+    sound: Vec<f32>,
+    /// The samples so far, the silence among them too.
+    heard: usize,
+    /// The frames of the spectrogram that are not encoded yet.
+    frames: Vec<f32>,
+    /// The rows that the text model has not read yet.
+    rows: Vec<f32>,
+    /// The tokens that go with the first rows.
+    opening: Vec<u32>,
+    /// The token chosen last, which goes with the next row. None before the
+    /// first rows are read.
+    token: Option<u32>,
+    /// The token that says there is nothing to write yet, and the one that
+    /// announces a word, if the model has one.
+    pad: u32,
+    word: Option<u32>,
+    guesser: Guesser,
+    /// The rows that the text lags behind.
+    delay: usize,
+    /// The rows that the text model has read.
+    read: usize,
+    /// The rows after which the model may end its text: those that have any of
+    /// the sound. None as long as someone may say more.
+    end: Option<usize>,
+}
+
+impl Hand {
+    pub fn new(projector: &Projector, model: &Model) -> Result<Hand> {
+        let encoder = VoxtralRealtime::bind(projector)?;
         let config = model.config();
         let delay = config
             .realtime_delay
             .ok_or_else(|| Error::invalid("this model does not transcribe as it hears"))?;
-        if config.n_embd != self.width() {
+        if config.n_embd != encoder.width() {
             return Err(Error::invalid(format!(
                 "the encoder makes rows {} wide, and the model reads {}",
-                self.width(),
+                encoder.width(),
                 config.n_embd
             )));
-        }
-        if !session.tokens().is_empty() {
-            return Err(Error::invalid("a transcription starts a session"));
         }
         let tokenizer = model.tokenizer();
         let begin = tokenizer
@@ -420,108 +359,170 @@ impl VoxtralRealtime {
         let pad = tokenizer
             .find(b"[STREAMING_PAD]")
             .ok_or_else(|| Error::format("the model has no [STREAMING_PAD] token"))?;
-        if sound.rate == 0 {
-            return Err(Error::invalid("the sound has no rate"));
-        }
-        let resampled;
-        let samples = match sound.rate == SAMPLE_RATE {
-            true => &sound.samples,
-            false => {
-                resampled = sound.at_rate(SAMPLE_RATE);
-                &resampled.samples
-            }
-        };
-        // The spectrogram of the whole sound, frame after frame.
-        let bands = self.bands;
-        let (logs, frames) = {
-            let padded = self.padded(samples, delay);
-            LogMel::new(bands).centered_peak(&padded, PEAK)
-        };
-        let mut spectrogram = vec![0.0f32; frames * bands];
-        for (band, row) in logs.chunks(frames).enumerate() {
-            for (frame, &value) in row.iter().enumerate() {
-                spectrogram[frame * bands + band] = value;
-            }
-        }
-        drop(logs);
-        let width = self.width();
-        let mut stream = self.stream();
-        let mut read = 0usize;
-        let mut rows: Vec<f32> = Vec::new();
-        let mut used = 0usize;
-        // Encodes stretches until `count` rows wait, or the sound is read.
-        let mut fill = |rows: &mut Vec<f32>, used: usize, count: usize| {
-            while rows.len() / width < used + count && read < frames {
-                let end = (read + 2 * STRETCH).min(frames);
-                let stretch = &spectrogram[read * bands..end * bands];
-                rows.extend(self.encode(projector, &mut stream, stretch));
-                read = end;
-            }
-        };
-        // The beginning and the padding tokens read the first rows together.
-        let prefix: Vec<u32> = std::iter::once(begin)
-            .chain(std::iter::repeat_n(pad, LEFT_ROWS + delay))
-            .collect();
-        fill(&mut rows, used, prefix.len());
-        if rows.len() / width < prefix.len() {
-            return Err(Error::invalid("the sound is too short"));
-        }
-        let mut input = rows[..prefix.len() * width].to_vec();
-        for (row, &token) in input.chunks_mut(width).zip(&prefix) {
-            vit::add(row, &model.token_row(token)?);
-        }
-        session.eval_embeddings(&input)?;
-        used = prefix.len();
-        loop {
-            let token = likeliest(session.logits());
-            if tokenizer.is_end(token) {
-                break;
-            }
-            if !tokenizer.is_control(token) {
-                let mut bytes = Vec::new();
-                tokenizer.append_piece(token, false, &mut bytes);
-                if !text(&bytes) {
-                    break;
-                }
-            }
-            fill(&mut rows, used, 1);
-            if rows.len() / width <= used {
-                break;
-            }
-            // Rows read are let go now and then.
-            if used >= 1024 {
-                rows.drain(..used * width);
-                used = 0;
-            }
-            let mut row = rows[used * width..(used + 1) * width].to_vec();
-            vit::add(&mut row, &model.token_row(token)?);
-            session.eval_embeddings(&row)?;
-            used += 1;
-        }
-        Ok(())
+        let silence = LEFT_ROWS * encoder.samples_per_row();
+        let padding = std::iter::repeat_n(pad, LEFT_ROWS + delay);
+        Ok(Hand {
+            stream: encoder.stream(),
+            mel: LogMel::new(encoder.bands),
+            // The middle of the first frame is the first sample.
+            sound: vec![0.0; LogMel::FRAME / 2 + silence],
+            heard: silence,
+            frames: Vec::new(),
+            rows: Vec::new(),
+            opening: std::iter::once(begin).chain(padding).collect(),
+            token: None,
+            pad,
+            word: tokenizer.find(b"[STREAMING_WORD]"),
+            guesser: Guesser::new(MOST_GUESSES, Cost::new()),
+            delay,
+            read: 0,
+            end: None,
+            encoder,
+        })
     }
 
-    /// A stream for a new sound.
-    fn stream(&self) -> Stream {
-        Stream {
-            mel: vec![0.0; 2 * self.bands],
-            tail: vec![0.0; self.width],
-            keys: vec![Vec::new(); self.layers.len()],
-            values: vec![Vec::new(); self.layers.len()],
-            frames: 0,
+    /// Encodes the frames that are there and has the text model read their
+    /// rows. With `more` to come, those are the frames whose samples are all
+    /// known. Otherwise they are the ones whose middle is, and silence follows.
+    fn read(&mut self, desk: &mut Desk<'_>, more: bool) -> Result<bool> {
+        let (frame, hop) = (LogMel::FRAME, LogMel::HOP);
+        let len = self.sound.len();
+        let frames = match more {
+            true => (len + hop).saturating_sub(frame) / hop,
+            false => (len - frame / 2) / hop,
+        };
+        let logs = self.mel.following(&self.sound, frames, PEAK);
+        self.frames.extend(logs);
+        self.sound.drain(..frames * hop);
+        let (bands, per_row) = (self.encoder.bands, 2 * self.encoder.stack);
+        let least = if more { LIVE.max(per_row) } else { per_row };
+        loop {
+            let waiting = (self.frames.len() / bands).min(2 * STRETCH);
+            if waiting < least {
+                return Ok(true);
+            }
+            let stretch = waiting / per_row * per_row * bands;
+            let frames = &self.frames[..stretch];
+            let rows = self
+                .encoder
+                .encode(desk.projector, &mut self.stream, frames);
+            self.frames.drain(..stretch);
+            self.rows.extend(rows);
+            if !self.write(desk)? {
+                return Ok(false);
+            }
         }
+    }
+
+    /// Has the text model read the rows that wait, each with the token before
+    /// it, and writes the token it chooses after each.
+    ///
+    /// Each token waits for the one before it, and the model reads all of its
+    /// weights for every one of them. But most say that there is nothing to
+    /// write yet. So the next rows are read along on that guess, as far as it
+    /// is worth it (`generate/guess.rs`), and those after a wrong one again.
+    fn write(&mut self, desk: &mut Desk<'_>) -> Result<bool> {
+        let width = self.encoder.width();
+        let opening = self.opening.len();
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut done = 0;
+        if self.token.is_none() {
+            // The beginning and the padding tokens read the first rows
+            // together.
+            if rows.len() < opening * width {
+                self.rows = rows;
+                return Ok(true);
+            }
+            let first = &mut rows[..opening * width];
+            for (row, &token) in first.chunks_exact_mut(width).zip(&self.opening) {
+                vit::add(row, &desk.model.token_row(token)?);
+            }
+            desk.session.eval_embeddings(first)?;
+            desk.count(opening);
+            self.read = opening - 1;
+            let token = likeliest(desk.session.logits(), &[]);
+            if !self.take(desk, token) {
+                return Ok(false);
+            }
+            done = opening;
+        }
+        while let left @ 1.. = rows.len() / width - done {
+            let token = self.token.unwrap_or(self.pad);
+            desk.make_room(opening, 1);
+            let place = desk.session.tokens().len();
+            let most = desk.session.max_rows().min(desk.session.n_ctx() - place);
+            // A word follows the token that announces it.
+            let guesses = match Some(token) == self.word {
+                true => 0,
+                false => {
+                    let room = self.guesser.room(most.min(left) - 1);
+                    self.guesser.worth(Source::Rest, room)
+                }
+            };
+            let mut batch = rows[done * width..(done + 1 + guesses) * width].to_vec();
+            for (index, row) in batch.chunks_exact_mut(width).enumerate() {
+                let token = if index == 0 { token } else { self.pad };
+                vit::add(row, &desk.model.token_row(token)?);
+            }
+            desk.session.eval_embedding_rows(&batch)?;
+            let rows = 0..=guesses;
+            let chosen: Vec<u32> = rows
+                .map(|row| likeliest(desk.session.row_logits(row), &[]))
+                .collect();
+            let rests = chosen[..guesses].iter();
+            let right = rests.take_while(|&&token| token == self.pad).count();
+            if let Some(batch) = desk.session.last_batch() {
+                self.guesser.evaluated(guesses, batch);
+            }
+            self.guesser.turned_out(Source::Rest, guesses, right);
+            desk.session.truncate(place + 1 + right);
+            desk.count(1 + right);
+            done += 1 + right;
+            for &token in &chosen[..=right] {
+                if !self.take(desk, token) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Writes the token chosen after a row and goes on from it. False where the
+    /// text ends.
+    fn take(&mut self, desk: &mut Desk<'_>, token: u32) -> bool {
+        self.read += 1;
+        if !desk.model.tokenizer().is_end(token) {
+            self.token = Some(token);
+            return desk.write(token);
+        }
+        // A model may end its text at a long silence. Before the end of the
+        // sound that is no more than a rest.
+        self.token = Some(self.pad);
+        self.end.is_none_or(|end| self.read <= end)
     }
 }
 
-/// The likeliest token of `logits`, the first of the likeliest.
-fn likeliest(logits: &[f32]) -> u32 {
-    let mut best = 0;
-    for (token, &logit) in logits.iter().enumerate() {
-        if logit > logits[best] {
-            best = token;
+impl scribe::Hand for Hand {
+    fn go_on(&mut self, desk: &mut Desk<'_>, samples: &[f32], until: Until) -> Result<bool> {
+        for piece in samples.chunks(2 * STRETCH * LogMel::HOP) {
+            self.sound.extend_from_slice(piece);
+            self.heard += piece.len();
+            if !self.read(desk, true)? {
+                return Ok(false);
+            }
         }
+        if until == Until::More {
+            return Ok(true);
+        }
+        // Silence to a whole row, and then for as long as the text may lag.
+        let per_row = self.encoder.samples_per_row();
+        let rows = self.heard.div_ceil(per_row);
+        self.end = (until == Until::End).then_some(rows);
+        let silence = (rows + self.delay + RIGHT_ROWS) * per_row - self.heard;
+        self.sound.resize(self.sound.len() + silence, 0.0);
+        self.heard += silence;
+        self.read(desk, false)
     }
-    best as u32
 }
 
 /// A causal convolution of 3 over `input`, steps of `inputs` channels, the
@@ -549,28 +550,175 @@ fn causal(
     }
     let mut out = vec![0.0f32; count * conv.rows];
     vit::multiply(projector, &patches, cols, &mut [(conv, &mut out)]);
-    out.iter_mut().for_each(|value| *value = gelu_exact(*value));
+    vit::activate(projector, vit::Activation::GeluErf, &mut out);
     out
 }
 
-/// Turns each head of the rows of `x`, `inner` floats each, by the row's
-/// place, from `first` on: the numbers of a pair next to each other, as
-/// ggml's normal rope does, the angles in single precision.
-fn rope(x: &mut [f32], first: usize, inner: usize, head_dim: usize) {
+/// The sines and cosines by which the heads of `count` rows turn, `head_dim / 2`
+/// of each for a row. The first row is at `place`. ggml computes them in single
+/// precision, each angle from the one before.
+fn angles(place: usize, count: usize, head_dim: usize) -> Vec<(f32, f32)> {
     let step = ROPE_BASE.powf(-2.0 / head_dim as f32);
-    let mut angles = vec![(0.0f32, 0.0f32); head_dim / 2];
-    for (index, row) in x.chunks_mut(inner).enumerate() {
-        let mut theta = (first + index) as f32;
-        for angle in &mut angles {
-            *angle = theta.sin_cos();
+    let mut angles = Vec::with_capacity(count * head_dim / 2);
+    for row in place..place + count {
+        let mut theta = row as f32;
+        for _ in 0..head_dim / 2 {
+            angles.push(theta.sin_cos());
             theta *= step;
         }
-        for head in row.chunks_mut(head_dim) {
-            for (pair, &(sin, cos)) in head.chunks_mut(2).zip(&angles) {
-                let (a, b) = (pair[0], pair[1]);
-                pair[0] = a * cos - b * sin;
-                pair[1] = a * sin + b * cos;
+    }
+    angles
+}
+
+/// Turns each head of the rows of `x`, `inner` floats each, by the row's
+/// [`angles`]. The numbers of a pair are next to each other, as in ggml's
+/// normal rope.
+fn rope(
+    projector: &Projector,
+    x: &mut [f32],
+    angles: &[(f32, f32)],
+    inner: usize,
+    head_dim: usize,
+) {
+    vit::in_pieces(projector, x, TURNED * inner, &|index, rows| {
+        let angles = angles[index * TURNED * (head_dim / 2)..].chunks(head_dim / 2);
+        for (row, angles) in rows.chunks_mut(inner).zip(angles) {
+            for head in row.chunks_mut(head_dim) {
+                for (pair, &(sin, cos)) in head.chunks_exact_mut(2).zip(angles) {
+                    let (a, b) = (pair[0], pair[1]);
+                    pair[0] = a * cos - b * sin;
+                    pair[1] = a * sin + b * cos;
+                }
             }
         }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::gguf::Gguf;
+    use crate::gguf::testing::Builder;
+    use crate::media::scribe::tests::write;
+    use crate::tensor::TensorType;
+    use crate::testing::{Rng, TinyModel};
+
+    /// A tiny encoder of two blocks that see nine frames, two of which make a
+    /// row, `width` wide.
+    fn tiny(width: usize) -> Projector {
+        let mut rng = Rng(8);
+        let mut builder = Builder::new();
+        builder.string("general.architecture", "clip");
+        builder.bool("clip.has_audio_encoder", true);
+        builder.string("clip.projector_type", "voxtral_rt");
+        for (key, value) in [
+            ("embedding_length", 8),
+            ("feed_forward_length", 12),
+            ("block_count", 2),
+            ("attention.head_count", 2),
+            ("attention.head_dim", 6),
+            ("projection_dim", width as u32),
+            ("num_mel_bins", 4),
+            ("window_size", 9),
+            ("projector.stack_factor", 2),
+        ] {
+            builder.u32(&format!("clip.audio.{key}"), value);
+        }
+        builder.f32("clip.audio.attention.layer_norm_epsilon", 1e-5);
+        let mut tensor = |name: &str, dims: &[u64], middle: f32| {
+            let count = dims.iter().product::<u64>() as usize;
+            let data = rng.floats(count, middle - 0.5, middle + 0.5);
+            builder.tensor_f32(name, dims, &data);
+        };
+        tensor("a.conv1d.1.weight", &[3, 4, 8], 0.0);
+        tensor("a.conv1d.1.bias", &[1, 8], 0.0);
+        tensor("a.conv1d.2.weight", &[3, 8, 8], 0.0);
+        tensor("a.conv1d.2.bias", &[1, 8], 0.0);
+        for block in 0..2 {
+            let mut part = |name: &str, dims: &[u64], middle: f32| {
+                tensor(&format!("a.blk.{block}.{name}"), dims, middle);
+            };
+            part("ln1.weight", &[8], 1.0);
+            part("ln2.weight", &[8], 1.0);
+            for name in ["attn_q", "attn_k", "attn_v"] {
+                part(&format!("{name}.weight"), &[8, 12], 0.0);
+            }
+            part("attn_q.bias", &[12], 0.0);
+            part("attn_out.weight", &[12, 8], 0.0);
+            part("ffn_gate.weight", &[8, 12], 0.0);
+            part("ffn_up.weight", &[8, 12], 0.0);
+            part("ffn_down.weight", &[12, 8], 0.0);
+        }
+        tensor("a.post_ln.weight", &[8], 1.0);
+        tensor("mm.a.mlp.1.weight", &[16, width as u64], 0.0);
+        tensor("mm.a.mlp.2.weight", &[width as u64, width as u64], 0.0);
+        Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), 2).unwrap()
+    }
+
+    /// A tiny model of `n_vocab` tokens whose text lags three rows behind, with
+    /// its encoder.
+    fn listener(n_vocab: usize, seed: u64) -> (Arc<Model>, Projector) {
+        let mut spec = TinyModel::new("mistral3", TensorType::F32);
+        spec.n_vocab = n_vocab;
+        spec.seed = seed;
+        spec.controls = vec![(3, "[STREAMING_PAD]"), (4, "[STREAMING_WORD]")];
+        spec.numbers = vec![("mistral3.realtime_delay_tokens", 3)];
+        let width = spec.n_embd;
+        let model = Model::from_bytes(spec.build()).unwrap();
+        (Arc::new(model), tiny(width))
+    }
+
+    #[test]
+    fn a_spectrogram_in_stretches_makes_the_rows_of_the_whole() {
+        let projector = tiny(10);
+        let encoder = VoxtralRealtime::bind(&projector).unwrap();
+        // Forty rows of four frames, more than twice what a frame sees.
+        let mel = Rng(2).floats(160 * 4, -1.0, 1.0);
+        let whole = encoder.encode(&projector, &mut encoder.stream(), &mel);
+        assert_eq!(whole.len(), 40 * encoder.width());
+        for rows in [1, 3, 8, 21] {
+            let mut stream = encoder.stream();
+            let stretches = mel.chunks(rows * 4 * 4);
+            let pieces: Vec<f32> = stretches
+                .flat_map(|mel| encoder.encode(&projector, &mut stream, mel))
+                .collect();
+            assert_eq!(pieces.len(), whole.len());
+            for (index, (got, want)) in pieces.iter().zip(&whole).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "{rows} rows at a time, at {index}: {got} {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_does_not_depend_on_the_pieces_of_a_sound() {
+        let sound = Rng(5).floats(16_000 * 5, -0.5, 0.5);
+        let (first, second) = sound.split_at(16_000 * 3 + 77);
+        let mut texts = Vec::new();
+        for (n_vocab, seed) in [(6, 3), (6, 4), (12, 3), (12, 5), (16, 1), (16, 5)] {
+            let (model, projector) = listener(n_vocab, seed);
+            // The second context fills up on the way.
+            for n_ctx in [400, 60] {
+                let hear = |piece: usize, guesses: usize| {
+                    let mut hand = Hand::new(&projector, &model).unwrap();
+                    hand.guesser = Guesser::new(guesses, Cost::new());
+                    let sounds = [first, second];
+                    write((&model, &projector), hand, &sounds, piece, n_ctx)
+                };
+                let whole = hear(sound.len(), 0);
+                for (piece, guesses) in [(sound.len(), 4), (1600, 4), (1111, 0), (200, 4)] {
+                    let case = format!("{n_vocab} {seed} {n_ctx} {piece} {guesses}");
+                    assert_eq!(hear(piece, guesses), whole, "{case}");
+                }
+                texts.extend(whole.texts);
+            }
+        }
+        // Some of these random models say something, and some do not.
+        assert!(texts.iter().any(|text| text.is_empty()));
+        assert!(texts.iter().any(|text| text.len() > 100));
     }
 }

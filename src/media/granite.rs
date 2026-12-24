@@ -18,8 +18,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::vit;
-use super::{Kind, Projector, SharedOut};
+use super::convolve::{Depthwise, Walk};
+use super::vit::{self, Activation, Heads, Sight};
+use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, SAMPLE_RATE, Scale, hann, mel_filters};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media, Norm};
@@ -49,12 +50,12 @@ struct Block {
     k: Linear,
     v: Linear,
     out: Linear,
-    /// A row of a head's width for each distance, from `-max_pos` on.
+    /// A row of a head's width for each distance, from `max_pos` rows back
+    /// to as many ahead.
     distances: Vec<f32>,
     conv_norm: Norm,
     pw1: Linear,
-    /// The depthwise kernel, a row of the channels' weights for each tap.
-    depthwise: Vec<f32>,
+    depthwise: Depthwise,
     /// The batch norm, folded into a scale and a shift a channel.
     scale: Vec<f32>,
     shift: Vec<f32>,
@@ -156,7 +157,7 @@ impl QFormerLayer {
                 (&self.self_v, &mut v),
             ],
         );
-        let attended = attend_windows(&q, &k, &v, d, self.heads, count, count);
+        let attended = attend_windows(projector, [&q, &k, &v], d, self.heads, count, count);
         let mut out = vec![0.0f32; rows * d];
         vit::multiply(projector, &attended, d, &mut [(&self.self_out, &mut out)]);
         vit::add(&mut out, queries);
@@ -170,24 +171,18 @@ impl QFormerLayer {
             cols,
             &mut [(&self.cross_k, &mut k), (&self.cross_v, &mut v)],
         );
-        let attended = attend_windows(&q, &k, &v, d, self.heads, count, window);
+        let attended = attend_windows(projector, [&q, &k, &v], d, self.heads, count, window);
         vit::multiply(projector, &attended, d, &mut [(&self.cross_out, &mut out)]);
         vit::add(&mut out, queries);
         vit::layer_norm_rows(projector, &out, &self.cross_norm, QFORMER_EPS, queries);
         let hidden = self.up.rows;
         let mut up = vec![0.0f32; rows * hidden];
         vit::multiply(projector, queries, d, &mut [(&self.up, &mut up)]);
-        match self.exact {
-            true => up
-                .iter_mut()
-                .for_each(|value| *value = super::whisper::gelu_exact(*value)),
-            false => {
-                let ones = vec![1.0f32; hidden];
-                for row in up.chunks_mut(hidden) {
-                    projector.kernels().gelu_mul(row, &ones);
-                }
-            }
-        }
+        let activation = match self.exact {
+            true => Activation::GeluErf,
+            false => Activation::Gelu,
+        };
+        vit::activate(projector, activation, &mut up);
         vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut out)]);
         vit::add(&mut out, queries);
         vit::layer_norm_rows(projector, &out, &self.ffn_norm, QFORMER_EPS, queries);
@@ -197,46 +192,23 @@ impl QFormerLayer {
 /// Attention of each window's `count` queries to its `keys` keys, with
 /// `heads` heads over rows of `d`, all of every window seen.
 fn attend_windows(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
+    projector: &Projector,
+    [q, k, v]: [&[f32]; 3],
     d: usize,
     heads: usize,
     count: usize,
     keys: usize,
 ) -> Vec<f32> {
-    let head_dim = d / heads;
-    let scale = 1.0 / (head_dim as f32).sqrt();
-    let rows = q.len() / d;
-    let mut out = vec![0.0f32; rows * d];
-    let mut scores = vec![0.0f32; keys];
-    for row in 0..rows {
-        let window = row / count;
-        for head in 0..heads {
-            let at = head * head_dim;
-            let qh = &q[row * d + at..][..head_dim];
-            let mut top = f32::NEG_INFINITY;
-            for (key, score) in scores.iter_mut().enumerate() {
-                let kh = &k[(window * keys + key) * d + at..][..head_dim];
-                *score = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
-                top = top.max(*score);
-            }
-            let mut sum = 0.0f32;
-            for score in scores.iter_mut() {
-                *score = (*score - top).exp();
-                sum += *score;
-            }
-            let target = &mut out[row * d + at..][..head_dim];
-            for (key, &score) in scores.iter().enumerate() {
-                let vh = &v[(window * keys + key) * d + at..][..head_dim];
-                let weight = score / sum;
-                target
-                    .iter_mut()
-                    .zip(vh)
-                    .for_each(|(out, v)| *out += weight * v);
-            }
-        }
-    }
+    let sights: Vec<Sight> = (0..q.len() / (d * count))
+        .map(|window| Sight {
+            queries: window * count..(window + 1) * count,
+            keys: window * keys..(window + 1) * keys,
+        })
+        .collect();
+    let scale = 1.0 / ((d / heads) as f32).sqrt();
+    let heads = Heads::of(d, d, heads);
+    let mut out = vec![0.0f32; q.len()];
+    vit::attend_sights(projector, q, k, v, heads, &sights, scale, None, &mut out);
     out
 }
 
@@ -250,9 +222,8 @@ pub(crate) struct GraniteSpeech {
     eps: f32,
     /// The rows of a block of attention.
     context: usize,
-    /// The distance of the first row of each block's table of distances.
+    /// The farthest distance of each block's table of them.
     max_pos: usize,
-    taps: usize,
     ctc_out: Linear,
     ctc_mid: Linear,
     /// The Q-Former's learned queries, normalized, and its layers.
@@ -312,6 +283,10 @@ impl GraniteSpeech {
             let inner = rows(&name("conv_pw1.weight"))?;
             let channels = inner / 2;
             let table = 2 * max_pos + 1;
+            // The file has the distances the other way around. So, those of
+            // the rows a query sees lie in a line.
+            let stored = projector.vector(&name("attn_rel_pos_emb"), table * head_dim)?;
+            let distances = stored.chunks_exact(head_dim).rev().flatten().copied();
             blocks.push(Block {
                 first_norm: projector.norm(&name("ffn_norm"), width)?,
                 first_up: linear("ffn_up", hidden, width)?,
@@ -321,13 +296,10 @@ impl GraniteSpeech {
                 k: linear("attn_k", width, width)?,
                 v: linear("attn_v", width, width)?,
                 out: linear("attn_out", width, width)?,
-                distances: projector.vector(&name("attn_rel_pos_emb"), table * head_dim)?,
+                distances: distances.collect(),
                 conv_norm: projector.norm(&name("norm_conv"), width)?,
                 pw1: linear("conv_pw1", inner, width)?,
-                depthwise: tap_major(
-                    &projector.vector(&name("conv_dw.weight"), channels * taps)?,
-                    taps,
-                ),
+                depthwise: Depthwise::bind(projector, &name("conv_dw"), channels, (taps, 1))?,
                 scale: projector.vector(&name("conv_norm.weight"), channels)?,
                 shift: projector.vector(&name("conv_norm.bias"), channels)?,
                 pw2: linear("conv_pw2", width, channels)?,
@@ -374,7 +346,6 @@ impl GraniteSpeech {
             eps: settings.eps,
             context,
             max_pos,
-            taps,
             ctc_out: projector.linear("a.enc_ctc_out", labels, width)?,
             ctc_mid: projector.linear("a.enc_ctc_out_mid", width, labels)?,
             queries,
@@ -479,15 +450,10 @@ impl GraniteSpeech {
         vit::layer_norm_rows(projector, h, norm, self.eps, &mut normed);
         let mut hidden = vec![0.0f32; n * up.rows];
         vit::multiply(projector, &normed, d, &mut [(up, &mut hidden)]);
-        let ones = vec![1.0f32; up.rows];
-        for row in hidden.chunks_mut(up.rows) {
-            projector.kernels().silu_mul(row, &ones);
-        }
+        vit::activate(projector, Activation::Silu, &mut hidden);
         let mut out = vec![0.0f32; n * d];
         vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
-        for (h, out) in h.iter_mut().zip(&out) {
-            *h += 0.5 * out;
-        }
+        vit::add_scaled(projector, h, &out, 0.5);
     }
 
     /// Attention within blocks of `context` rows, with Shaw's relative
@@ -510,47 +476,38 @@ impl GraniteSpeech {
             &mut [(&block.q, &mut q), (&block.k, &mut k), (&block.v, &mut v)],
         );
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let context = self.context;
-        let mut attended = vec![0.0f32; n * d];
-        let out = SharedOut(attended.as_mut_ptr());
+        let blocks: Vec<Range<usize>> = (0..n)
+            .step_by(self.context)
+            .map(|start| start..(start + self.context).min(n))
+            .collect();
+        // The scores of the distances of the rows a query sees, the first of
+        // which is the farthest back.
         let kernels = projector.kernels();
-        projector
-            .pool()
-            .ranges(n * heads, 8, &|range: Range<usize>| {
-                let mut scores = vec![0.0f32; context];
-                for item in range {
-                    let (query, head) = (item / heads, item % heads);
-                    let at = head * head_dim;
-                    let qh = &q[query * d + at..][..head_dim];
-                    let (start, i) = (query - query % context, query % context);
-                    let keys = context.min(n - start);
-                    let scores = &mut scores[..keys];
-                    let mut top = f32::NEG_INFINITY;
-                    for (j, score) in scores.iter_mut().enumerate() {
-                        let kh = &k[(start + j) * d + at..][..head_dim];
-                        let distance =
-                            (i as isize - j as isize).clamp(-(context as isize), context as isize);
-                        let row = (distance + self.max_pos as isize) as usize;
-                        let ph = &block.distances[row * head_dim..][..head_dim];
-                        *score = (kernels.dot(qh, kh) + kernels.dot(qh, ph)) * scale;
-                        top = top.max(*score);
-                    }
-                    let mut sum = 0.0f32;
-                    for score in scores.iter_mut() {
-                        *score = (*score - top).exp();
-                        sum += *score;
-                    }
-                    // SAFETY: each query's head is written by one thread.
-                    let target = unsafe { out.slice(query * d + at, head_dim) };
-                    for (j, &score) in scores.iter().enumerate() {
-                        let vh = &v[(start + j) * d + at..][..head_dim];
-                        kernels.axpy(score / sum, vh, target);
-                    }
-                }
-            });
+        let far = |head: usize, _: usize, query: usize, scores: &mut [f32]| {
+            let first = self.max_pos - query % self.context;
+            let seen = scores.len();
+            let keys = &block.distances[first * head_dim..(first + seen) * head_dim];
+            let query = &q[query * d + head * head_dim..][..head_dim];
+            let mut more = vec![0.0f32; seen];
+            kernels.dot_rows(query, keys, head_dim, &mut more, seen);
+            let sums = scores.iter_mut().zip(&more);
+            sums.for_each(|(score, more)| *score += scale * more);
+        };
+        let mut attended = vec![0.0f32; n * d];
+        vit::attend_biased(
+            projector,
+            &q,
+            &k,
+            &v,
+            heads,
+            &blocks,
+            scale,
+            Some(&far),
+            &mut attended,
+        );
         let mut o = vec![0.0f32; n * d];
         vit::multiply(projector, &attended, d, &mut [(&block.out, &mut o)]);
-        vit::add(h, &o);
+        vit::add_all(projector, h, &o);
     }
 
     /// The convolution module, added to the rows: a gated map, a depthwise
@@ -564,41 +521,20 @@ impl GraniteSpeech {
         let channels = inner / 2;
         let mut doubled = vec![0.0f32; n * inner];
         vit::multiply(projector, &normed, d, &mut [(&block.pw1, &mut doubled)]);
-        let mut glu = vec![0.0f32; n * channels];
-        for (out, row) in glu.chunks_mut(channels).zip(doubled.chunks(inner)) {
-            let (value, gate) = row.split_at(channels);
-            for ((out, value), gate) in out.iter_mut().zip(value).zip(gate) {
-                *out = value * (1.0 / (1.0 + (-gate).exp()));
+        let gated = vit::glu(projector, &doubled, channels);
+        // Each row the weighted rows around it, zeros past the ends.
+        let walk = Walk::over_time(n, block.depthwise.across() / 2);
+        let mut y = block.depthwise.apply(projector, &gated, (n, 1), walk);
+        let kernels = projector.kernels();
+        vit::in_pieces(projector, &mut y, channels, &|_, row| {
+            for ((value, scale), shift) in row.iter_mut().zip(&block.scale).zip(&block.shift) {
+                *value = *value * scale + shift;
             }
-        }
-        // Each row the weighted rows around it, a tap at a time over all the
-        // channels, zeros past the ends, the rows shared between threads.
-        let (taps, reach) = (self.taps, self.taps / 2);
-        let mut y = vec![0.0f32; n * channels];
-        let out = SharedOut(y.as_mut_ptr());
-        projector.pool().ranges(n, 4, &|range: Range<usize>| {
-            for t in range {
-                // SAFETY: each row is written by one thread.
-                let row = unsafe { out.slice(t * channels, channels) };
-                for tap in 0..taps {
-                    let at = (t + tap).wrapping_sub(reach);
-                    if at < n {
-                        let weights = &block.depthwise[tap * channels..][..channels];
-                        let input = &glu[at * channels..][..channels];
-                        for ((out, w), x) in row.iter_mut().zip(weights).zip(input) {
-                            *out += w * x;
-                        }
-                    }
-                }
-                for ((value, scale), shift) in row.iter_mut().zip(&block.scale).zip(&block.shift) {
-                    let folded = *value * scale + shift;
-                    *value = folded / (1.0 + (-folded).exp());
-                }
-            }
+            Activation::Silu.apply(kernels, row);
         });
         let mut out = vec![0.0f32; n * d];
         vit::multiply(projector, &y, channels, &mut [(&block.pw2, &mut out)]);
-        vit::add(h, &out);
+        vit::add_all(projector, h, &out);
     }
 
     /// The CTC head's softmax over its labels, mapped back and added.
@@ -611,32 +547,14 @@ impl GraniteSpeech {
             self.width,
             &mut [(&self.ctc_out, &mut logits)],
         );
-        for row in logits.chunks_mut(labels) {
-            let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0f32;
-            for value in row.iter_mut() {
-                *value = (*value - top).exp();
-                sum += *value;
-            }
-            row.iter_mut().for_each(|value| *value /= sum);
-        }
+        let kernels = projector.kernels();
+        vit::in_pieces(projector, &mut logits, labels, &|_, row| {
+            kernels.softmax(row)
+        });
         let mut mid = vec![0.0f32; n * self.width];
         vit::multiply(projector, &logits, labels, &mut [(&self.ctc_mid, &mut mid)]);
         vit::add(h, &mid);
     }
-}
-
-/// A depthwise kernel of `taps` weights a channel, turned to a row of the
-/// channels' weights for each tap.
-fn tap_major(weights: &[f32], taps: usize) -> Vec<f32> {
-    let channels = weights.len() / taps.max(1);
-    let mut out = vec![0.0f32; weights.len()];
-    for c in 0..channels {
-        for tap in 0..taps {
-            out[tap * channels + c] = weights[c * taps + tap];
-        }
-    }
-    out
 }
 
 /// How many rows [`GraniteSpeech::encode`] makes of `samples` samples with

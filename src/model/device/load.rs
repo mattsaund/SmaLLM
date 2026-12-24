@@ -9,7 +9,8 @@ use crate::gpu::Backend;
 use crate::gpu::pack::{Format, pack_row};
 use crate::gpu::program::{Place, Span};
 use crate::model::weights::{Linear, Matrix};
-use crate::tensor::quant::{DecodedRow, dequantize_row};
+use crate::tensor::TensorType;
+use crate::tensor::quant::DecodedRow;
 
 /// Every tensor starts at a multiple of this, which covers what devices ask
 /// of the buffers of shaders.
@@ -128,14 +129,15 @@ pub struct Weights {
 
 /// Whether a device that reads files (Metal) reads a matrix as the file has
 /// it. It does for every format with a [`Format`] of its own, and widens the
-/// others. Shaders read rows a slice of 32 weights at a time, so rows of
+/// others, 8-bit floats to 16 bits. Shaders read rows a slice of 32 weights at a time, so rows of
 /// floats that end inside of a slice are packed, padded with zeros, as
 /// Mamba 1's narrow time step projections are: the next row, or what comes
 /// after the matrix in the file, could be infinities or not numbers.
 fn as_in_file(linear: &Linear) -> bool {
     let format = Format::of(linear.matrix.ty);
     let floats = matches!(format, Format::F32 | Format::F16 | Format::Bf16);
-    format != Format::Wide && !(floats && linear.matrix.cols % 32 != 0)
+    let own = format != Format::Wide && linear.matrix.ty != TensorType::F8E4M3;
+    own && !(floats && linear.matrix.cols % 32 != 0)
 }
 
 /// Bytes of a row as a device reads it: in the file's own layout, if the
@@ -354,9 +356,7 @@ impl Loader {
                     let width = matrix.cols.next_multiple_of(32);
                     let mut floats = vec![0.0; matrix.rows * width];
                     for (row, out) in floats.chunks_exact_mut(width).enumerate() {
-                        let start = matrix.offset + row * matrix.row_bytes;
-                        let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-                        dequantize_row(matrix.ty, bytes, &mut out[..matrix.cols]);
+                        matrix.read(map, row, &mut out[..matrix.cols]);
                     }
                     let data: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
                     device.write(&span, &data)?;
@@ -485,9 +485,7 @@ fn turned_floats(map: &Mapping, turned: &Turned) -> Vec<u8> {
     for head in 0..heads {
         let out = &mut floats[head * cols * rows..(head + 1) * cols * rows];
         for element in 0..rows {
-            let start = matrix.offset + (head * stride + offset + element) * matrix.row_bytes;
-            let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-            dequantize_row(matrix.ty, bytes, &mut row);
+            matrix.read(map, head * stride + offset + element, &mut row);
             for (column, value) in row.iter().enumerate() {
                 out[column * rows + element] = *value;
             }
@@ -520,7 +518,9 @@ fn pack(
                     let row = file_row(linear, picked, first + row);
                     let start = matrix.offset + row * matrix.row_bytes;
                     let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-                    pack_row(format, matrix.ty, matrix.cols, bytes, &mut decoded, out);
+                    let scale = matrix.scale(map, row);
+                    let ty = matrix.ty;
+                    pack_row(format, ty, matrix.cols, (bytes, scale), &mut decoded, out);
                 }
             });
         }

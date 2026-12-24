@@ -21,17 +21,21 @@ impl Worker {
             .as_ref()
             .expect("a model with one");
         let config = model.config();
+        let scales = Arc::clone(context.applied.at(0));
         let engine = Engine {
             kernels: self.kernels,
             pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales: &scales,
+            tiles: true,
         };
         let acts = &mut self.scratch.acts;
         let input = Input::Tokens(tokens);
         let read = encoder::read(&engine, acts, config, &t5.encoder, input);
         let encoded = context.encoded.as_mut().expect(ROOM);
         encoded.clear();
+        encoded.scales = Arc::clone(&scales);
         encoded.kv.reserve(tokens.len());
         let kv_dim = config.max_kv_dim();
         let mut keys = vec![0.0; tokens.len() * kv_dim];

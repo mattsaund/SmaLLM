@@ -132,22 +132,25 @@ pub enum Thinking {
     /// Answer without thinking. gpt-oss cannot, and thinks at its low
     /// level instead.
     Off,
-    /// Three levels of reasoning, for gpt-oss and Inkling 2. Other models
-    /// take each as [`On`](Thinking::On).
+    /// Levels of reasoning, for the models that have some, such as gpt-oss,
+    /// Inkling 2 and Muse. The last is the most that a model knows. Other
+    /// models take each as [`On`](Thinking::On).
     Low,
     Medium,
     High,
+    Max,
 }
 
 impl Thinking {
     /// Every choice, for listings.
-    pub const ALL: [Thinking; 6] = [
+    pub const ALL: [Thinking; 7] = [
         Thinking::Default,
         Thinking::On,
         Thinking::Off,
         Thinking::Low,
         Thinking::Medium,
         Thinking::High,
+        Thinking::Max,
     ];
 
     /// The name of the choice, as the command line and settings write it.
@@ -159,6 +162,7 @@ impl Thinking {
             Thinking::Low => "low",
             Thinking::Medium => "medium",
             Thinking::High => "high",
+            Thinking::Max => "max",
         }
     }
 
@@ -171,30 +175,28 @@ impl Thinking {
 
     /// True for the choices that ask for reasoning.
     fn asks_for_it(self) -> bool {
-        matches!(
-            self,
-            Thinking::On | Thinking::Low | Thinking::Medium | Thinking::High
-        )
+        !matches!(self, Thinking::Default | Thinking::Off)
     }
 
     /// gpt-oss's level for this choice. It always reasons, so off is low.
     fn harmony_level(self) -> &'static str {
         match self {
             Thinking::Off | Thinking::Low => "low",
-            Thinking::High => "high",
+            Thinking::High | Thinking::Max => "high",
             Thinking::Default | Thinking::On | Thinking::Medium => "medium",
         }
     }
 
     /// Inkling 2's thinking effort for this choice, from 0 to 0.99, as its
-    /// template prints it. The levels are the template's own for low,
-    /// medium and high. Its default is high, so on is high too.
+    /// template prints it. The levels are the template's own. Its default is
+    /// high, so on is high too.
     fn inkling_effort(self) -> &'static str {
         match self {
             Thinking::Off => "0",
             Thinking::Low => "0.2",
             Thinking::Medium => "0.7",
             Thinking::Default | Thinking::On | Thinking::High => "0.9",
+            Thinking::Max => "0.99",
         }
     }
 }

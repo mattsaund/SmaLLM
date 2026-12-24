@@ -5,17 +5,18 @@
 //! settings, a grammar or a schema, tools, and whether to think.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::audio::wav::{self, Encoding, Sound};
 use crate::chat::{Format, Message, Role, Thinking, ToolCall};
 use crate::error::{Error, Result as EngineResult};
-use crate::generate::{self, Options, Overflow, ToolUse};
+use crate::generate::{self, Options, Overflow, ToolUse, Trigger};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::media::{Attachment, Kind as MediaKind};
-use crate::model::Prompt;
+use crate::model::{Adapters, Prompt, Scales};
 use crate::sampler::Step;
+use crate::tokenizer::{Gap, Tokenizer};
 use crate::{Model, SamplerConfig};
 
 /// What stands for media in the text of a message, where an `input_audio`
@@ -65,11 +66,41 @@ fn logit_bias(value: &Json) -> Result<Vec<(u32, f32)>, String> {
     }
 }
 
+/// Reads a list of LoRA adapters, each an object with its number as `id` and
+/// how much of it is added as `scale`, as llama.cpp's server takes them.
+pub fn lora(list: &Json) -> Result<Vec<(usize, f32)>, String> {
+    let entry = |entry: &Json| {
+        let id = entry.get("id")?.as_usize()?;
+        let scale = entry.get("scale")?.as_f64()? as f32;
+        scale.is_finite().then_some((id, scale))
+    };
+    let entries = list.as_array().map(|list| list.iter().map(entry).collect());
+    entries.flatten().ok_or_else(|| {
+        "adapters are given as a list of objects with an 'id' and a 'scale'".to_string()
+    })
+}
+
+/// The scales of all of a model's adapters where `chosen` has those of some.
+/// The others are left out.
+pub fn scales(adapters: &Adapters, chosen: &[(usize, f32)]) -> Result<Scales, String> {
+    let count = adapters.list().len();
+    let mut scales = vec![0.0; count];
+    for &(id, scale) in chosen {
+        *scales.get_mut(id).ok_or_else(|| match count {
+            0 => "this model has no LoRA adapters".to_string(),
+            _ => format!(
+                "there is no LoRA adapter {id}: they are numbered from 0, and there are {count}"
+            ),
+        })? = scale;
+    }
+    Ok(scales.into())
+}
+
 /// The most answers a request may ask for.
 const MAX_ANSWERS: usize = 64;
 
 /// The most tokens whose probabilities a request may ask for at each place.
-const MAX_PROBABILITIES: usize = 100;
+const MAX_PROBABILITIES: usize = 1000;
 
 /// What a request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,10 +112,48 @@ pub enum Kind {
 }
 
 /// What to generate from.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Chat(Vec<Message>),
     Text(String),
+    /// Texts and tokens, one after the other.
+    Mixed(Vec<Part>),
+    /// A gap in code to fill.
+    Gap(Gap),
+}
+
+/// A part of a prompt that is not one text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Token(u32),
+}
+
+/// Reads the texts that a request has under `name`, each a text or a list of
+/// tokens and texts.
+pub fn inputs(body: &Json, name: &str) -> Result<Vec<Input>, String> {
+    let read = gathered(body, name)?;
+    if read.iter().any(|(_, media)| !media.marks.is_empty()) {
+        return Err(format!("'{name}' cannot hold media here"));
+    }
+    Ok(read.into_iter().map(|(input, _)| input).collect())
+}
+
+/// The tokens of a prompt in parts. A text at its start begins as texts do,
+/// with the model's first token.
+pub fn mixed_tokens(tokenizer: &Tokenizer, parts: &[Part]) -> EngineResult<Vec<u32>> {
+    let mut tokens = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(text) => tokens.extend(tokenizer.encode(text, index == 0, true)),
+            Part::Token(token) if (*token as usize) < tokenizer.n_tokens() => tokens.push(*token),
+            Part::Token(token) => {
+                let message = format!("the prompt has token {token}, which the model does not");
+                return Err(Error::invalid(message));
+            }
+        }
+    }
+    Ok(tokens)
 }
 
 /// A parsed completion request.
@@ -96,8 +165,16 @@ pub struct Job {
     pub count: usize,
     /// Send the prompt back before the answer, as plain completions can ask.
     pub echo: bool,
-    /// Generate nothing. Scoring a text is an echo of it with no answer.
-    pub prompt_only: bool,
+    /// Go on when the model ends its answer, up to the limit.
+    pub ignore_end: bool,
+    /// The context to use, out of those that a server keeps.
+    pub slot: Option<usize>,
+    /// How much of some of the model's LoRA adapters is added, over the
+    /// server's choice: their numbers and scales. Empty for that choice.
+    pub lora: Vec<(usize, f32)>,
+    /// Tokens at the start of the prompt to keep when the context is full,
+    /// over the server's choice.
+    pub keep: Option<usize>,
     /// The request's choice about thinking, over the server's.
     pub thinking: Option<Thinking>,
     /// Variables for the model's own chat template.
@@ -107,6 +184,9 @@ pub struct Job {
     pub tool_choice: ToolChoice,
     /// Whether an answer may hold several calls.
     pub parallel_calls: bool,
+    /// Report calls while they are written, for a stream that sends them so.
+    /// See [`Piece::begun`](generate::Piece::begun).
+    pub live_calls: bool,
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
@@ -124,17 +204,29 @@ pub struct Job {
 }
 
 impl Job {
+    /// The scales of all of the model's LoRA adapters that the request asks
+    /// for, if it does.
+    pub fn scales(&self, model: &Model) -> Result<Option<Scales>, String> {
+        match &self.lora[..] {
+            [] => Ok(None),
+            chosen => scales(model.adapters(), chosen).map(Some),
+        }
+    }
+
     /// Whether the request is for the answer to a conversation.
     pub fn is_chat(&self) -> bool {
         matches!(self.input, Input::Chat(_))
     }
 
-    /// The calls of an answer that the request allows.
+    /// The calls of an answer that the request allows: one where it wants no
+    /// more, and those up to another tool where it names one.
     pub fn allowed_calls<'c>(&self, calls: &'c [ToolCall]) -> &'c [ToolCall] {
-        match self.parallel_calls {
-            true => calls,
-            false => &calls[..calls.len().min(1)],
-        }
+        let most = if self.parallel_calls { calls.len() } else { 1 };
+        let other = calls.iter().position(|call| match &self.tool_choice {
+            ToolChoice::Named(name) => call.name != *name,
+            _ => false,
+        });
+        &calls[..other.unwrap_or(calls.len()).min(most)]
     }
 
     /// The chat format for the request: `format` with the request's choices.
@@ -148,15 +240,23 @@ impl Job {
             format.tools = Arc::clone(&self.tools);
             let syntax = format.tool_syntax();
             // A model that has to call a tool finds its call begun.
+            let mut tools = Arc::clone(&self.tools);
             let begun = match &self.tool_choice {
                 ToolChoice::Required => syntax.prefill(None),
-                ToolChoice::Named(name) => syntax.prefill(Some(name)),
-                ToolChoice::Auto | ToolChoice::None => None,
+                ToolChoice::Named(name) => {
+                    // The only one it may call, though it sees the others.
+                    let named = tools.iter().filter(|tool| name_of(tool) == Some(name));
+                    tools = Arc::new(named.cloned().collect());
+                    syntax.prefill(Some(name))
+                }
+                ToolChoice::Auto | ToolChoice::None => String::new(),
             };
             self.options.tools = Some(Arc::new(ToolUse {
                 syntax,
-                tools: Arc::clone(&self.tools),
-                begun: begun.unwrap_or_default(),
+                tools,
+                begun,
+                live: self.live_calls,
+                one: !self.parallel_calls,
             }));
         }
         format
@@ -175,8 +275,10 @@ impl Job {
         keep: Option<usize>,
     ) -> EngineResult<Vec<u32>> {
         let tokenizer = model.tokenizer();
+        let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
+        self.name_tokens(model)?;
         if !self.sounds.is_empty() {
             return Err(Error::unsupported(
                 "sounds here: they need the encoders of a model that hears",
@@ -187,35 +289,28 @@ impl Job {
                 "images here: they need the encoders of a model that sees",
             ));
         }
-        let format = match &self.input {
+        match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
-            Input::Chat(_) => format.ok_or_else(|| Error::unsupported("chats with this model"))?,
-        };
-        let format = self.format(format.clone());
-        let Input::Chat(messages) = &self.input else {
-            unreachable!("texts are done with above")
-        };
-        let (mut tokens, _) = generate::chat_tokens_fitting(
-            tokenizer,
-            &format,
-            messages,
-            n_ctx,
-            ANSWER_RESERVE,
-            overflow,
-        )?;
-        if keep.is_none() {
-            let opening = generate::opening_tokens(tokenizer, &format, messages, &tokens);
-            self.options.keep = Some(opening);
+            Input::Mixed(parts) => return mixed_tokens(tokenizer, parts),
+            Input::Gap(gap) => return gap.prompt(tokenizer, n_ctx),
+            Input::Chat(_) => {}
         }
-        if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
-            tokens.extend(tokenizer.encode_parts(&[(&tools.begun, true)], false));
-        }
-        Ok(tokens)
+        let (prompt, _) = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, &[])?;
+        Ok(prompt.tokens().to_vec())
     }
 
-    /// Like [`prompt`](Self::prompt), for a chat whose messages hold the
+    /// Finds the tokens that the grammar names, before anything is generated,
+    /// so that a request with others is refused.
+    fn name_tokens(&mut self, model: &Model) -> EngineResult<()> {
+        if let Some(grammar) = &mut self.options.grammar {
+            *grammar = model.with_tokens(grammar)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`prompt`](Self::prompt), for a chat or a text that holds the
     /// sounds and images of `attachments`, one for each [`MEDIA_MARK`], in
-    /// order.
+    /// order. What has no mark in a text goes before it.
     pub fn prompt_with(
         &mut self,
         model: &Model,
@@ -225,41 +320,77 @@ impl Job {
         keep: Option<usize>,
         attachments: &[Attachment],
     ) -> EngineResult<Prompt> {
-        let tokenizer = model.tokenizer();
+        let keep = self.keep.or(keep);
         self.options.overflow = overflow;
         self.options.keep = keep;
-        let Input::Chat(messages) = &mut self.input else {
-            return Err(Error::unsupported("media in a plain completion"));
-        };
+        self.name_tokens(model)?;
+        self.place(attachments)?;
+        if let Input::Text(text) = &self.input {
+            return Ok(generate::text_prompt(model.tokenizer(), text, attachments));
+        }
+        let prompt = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, attachments);
+        prompt.map(|(prompt, _)| prompt)
+    }
+
+    /// Puts the marker of each of `attachments` where a [`MEDIA_MARK`] is, in
+    /// order.
+    pub fn place(&mut self, attachments: &[Attachment]) -> EngineResult<()> {
         let mut markers = attachments.iter().map(Attachment::marker);
-        for message in messages.iter_mut() {
-            while let Some(at) = message.content.find(MEDIA_MARK) {
-                let marker = markers
-                    .next()
-                    .ok_or_else(|| Error::invalid("too little media for its places"))?;
-                message
-                    .content
-                    .replace_range(at..at + MEDIA_MARK.len(), marker);
+        let mut place = |text: &mut String| -> EngineResult<()> {
+            while let Some(at) = text.find(MEDIA_MARK) {
+                let marker = markers.next();
+                let marker =
+                    marker.ok_or_else(|| Error::invalid("too little media for its places"));
+                text.replace_range(at..at + MEDIA_MARK.len(), marker?);
+            }
+            Ok(())
+        };
+        match &mut self.input {
+            Input::Chat(messages) => {
+                for message in messages.iter_mut() {
+                    place(&mut message.content)?;
+                }
+                if markers.next().is_some() {
+                    return Err(Error::invalid("more media than places for it"));
+                }
+            }
+            // What has no mark in a text goes before it.
+            Input::Text(text) => place(text)?,
+            Input::Mixed(_) | Input::Gap(_) => {
+                return Err(Error::unsupported("media among tokens or around a gap"));
             }
         }
-        if markers.next().is_some() {
-            return Err(Error::invalid("more media than places for it"));
-        }
+        Ok(())
+    }
+
+    /// The prompt of a chat whose messages hold the markers of `attachments`.
+    /// The oldest messages are left out where all would not fit in a context
+    /// of `n_ctx` with `reserve` tokens for the answer. Returns how many, too.
+    pub fn chat_prompt(
+        &mut self,
+        model: &Model,
+        format: Option<&Format>,
+        n_ctx: usize,
+        reserve: usize,
+        attachments: &[Attachment],
+    ) -> EngineResult<(Prompt, usize)> {
+        let tokenizer = model.tokenizer();
         let format = format.ok_or_else(|| Error::unsupported("chats with this model"))?;
         let format = self.format(format.clone());
         let Input::Chat(messages) = &self.input else {
-            unreachable!("plain completions are refused above")
+            return Err(Error::invalid("this is the prompt of a chat"));
         };
-        let (mut prompt, _) = generate::chat_prompt_fitting(
+        let overflow = self.options.overflow;
+        let (mut prompt, dropped) = generate::chat_prompt_fitting(
             tokenizer,
             &format,
             messages,
             attachments,
             n_ctx,
-            ANSWER_RESERVE,
+            reserve,
             overflow,
         )?;
-        if keep.is_none() {
+        if self.options.keep.is_none() {
             let opening = generate::opening_places(
                 tokenizer,
                 &format,
@@ -270,9 +401,14 @@ impl Job {
             self.options.keep = Some(opening);
         }
         if let Some(tools) = self.options.tools.as_ref().filter(|t| !t.begun.is_empty()) {
-            prompt.push_tokens(&tokenizer.encode_parts(&[(&tools.begun, true)], false));
+            let begun = tokenizer.encode_parts(&[(&tools.begun, true)], false);
+            // Inkling's prompts can end with the marker that a call begins
+            // with.
+            let again = begun.first().filter(|&&first| tokenizer.is_control(first));
+            let again = again.is_some_and(|first| prompt.tokens().last() == Some(first));
+            prompt.push_tokens(&begun[usize::from(again)..]);
         }
-        Ok(prompt)
+        Ok((prompt, dropped))
     }
 
     /// The text of a chat's prompt.
@@ -287,7 +423,9 @@ impl Job {
         let parts = format.render(messages, true, &eos)?;
         let mut prompt: String = parts.into_iter().map(|part| part.text).collect();
         if let Some(tools) = &self.options.tools {
-            prompt.push_str(&tools.begun);
+            let marker = "<|message_model|>";
+            let again = tools.begun.starts_with(marker) && prompt.ends_with(marker);
+            prompt.push_str(&tools.begun[if again { marker.len() } else { 0 }..]);
         }
         Ok(prompt)
     }
@@ -312,36 +450,102 @@ impl Job {
         defaults: &SamplerConfig,
         seed: Option<u64>,
     ) -> Result<Job, String> {
-        let mut media = Gathered::default();
-        let input = match kind {
+        let mut jobs = Job::each_from_json(body, kind, defaults, seed)?;
+        match jobs.pop() {
+            Some(job) if jobs.is_empty() => Ok(job),
+            _ => Err("'prompt' must be one prompt, not several".to_string()),
+        }
+    }
+
+    /// Like [`from_json`](Self::from_json), for a request that may have
+    /// several prompts, as those for plain completions may. Each is a job of
+    /// its own.
+    pub fn each_from_json(
+        body: &Json,
+        kind: Kind,
+        defaults: &SamplerConfig,
+        seed: Option<u64>,
+    ) -> Result<Vec<Job>, String> {
+        let inputs = match kind {
             Kind::Chat => {
                 let list = body
                     .get("messages")
                     .and_then(Json::as_array)
                     .ok_or("'messages' must be an array")?;
+                let mut media = Gathered::default();
                 let mut messages = Vec::with_capacity(list.len());
                 for item in list {
                     messages.push(message(item, &mut media)?);
                 }
+                name_results(&mut messages);
                 if messages.is_empty() {
                     return Err("'messages' is empty".to_string());
                 }
-                Input::Chat(messages)
+                vec![(Input::Chat(messages), media)]
             }
-            Kind::Text => match body.get("prompt") {
-                Some(Json::String(prompt)) => Input::Text(prompt.clone()),
-                Some(Json::Array(prompts))
-                    if prompts.len() == 1 && prompts[0].as_str().is_some() =>
-                {
-                    Input::Text(prompts[0].as_str().unwrap_or_default().to_string())
-                }
-                _ => return Err("'prompt' must be a string".to_string()),
-            },
+            Kind::Text => prompts(body)?,
         };
+        let jobs = inputs.into_iter();
+        jobs.map(|(input, media)| Job::read(body, kind, input, media, defaults, seed))
+            .collect()
+    }
 
+    /// Reads a request to fill a gap in code, in the shape of llama.cpp's
+    /// `/infill`: what is before it (`input_prefix`), what is after it
+    /// (`input_suffix`), how what fills it begins (`prompt`), and other
+    /// pieces of code (`input_extra`).
+    pub fn infill(body: &Json, defaults: &SamplerConfig, seed: Option<u64>) -> Result<Job, String> {
+        let text = |name: &str| match body.get(name) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("'{name}' must be a string")),
+        };
+        let needed = |name: &str| text(name)?.ok_or_else(|| format!("'{name}' is required"));
+        let list = "'input_extra' must be a list of objects with a 'text', and a 'filename' if \
+                    there is one";
+        let others = match body.get("input_extra") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    let text = item.get("text").and_then(Json::as_str).ok_or(list)?;
+                    let name = match item.get("filename") {
+                        None => "tmp",
+                        Some(name) => name.as_str().ok_or(list)?,
+                    };
+                    Ok((name.to_string(), text.to_string()))
+                })
+                .collect::<Result<_, String>>()?,
+            Some(_) => return Err(list.to_string()),
+        };
+        let gap = Gap {
+            before: needed("input_prefix")?,
+            after: needed("input_suffix")?,
+            begun: text("prompt")?.unwrap_or_default(),
+            others,
+            suffix_first: false,
+        };
+        let media = Gathered::default();
+        Job::read(body, Kind::Text, Input::Gap(gap), media, defaults, seed)
+    }
+
+    /// Reads all of a request but what it generates from.
+    fn read(
+        body: &Json,
+        kind: Kind,
+        input: Input,
+        media: Gathered,
+        defaults: &SamplerConfig,
+        seed: Option<u64>,
+    ) -> Result<Job, String> {
         let number = |name: &str| body.get(name).and_then(Json::as_f64);
         let whole = |name: &str| body.get(name).and_then(Json::as_usize);
         let float = |name: &str, default: f32| number(name).map_or(default, |value| value as f32);
+        // Below zero stands for all there are.
+        let tokens_back = |name: &str| match number(name) {
+            Some(n) if n < 0.0 => Some(usize::MAX),
+            n => n.map(|n| n as usize),
+        };
         let clock_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_nanos() as u64);
@@ -356,11 +560,12 @@ impl Job {
         };
         let sampler = SamplerConfig {
             temperature: float("temperature", defaults.temperature),
-            top_k: whole("top_k").unwrap_or(defaults.top_k),
+            // Below zero stands for all of them, as zero does.
+            top_k: number("top_k").map_or(defaults.top_k, |n| n as usize),
             top_p: float("top_p", defaults.top_p),
             min_p: float("min_p", defaults.min_p),
             repeat_penalty: float("repeat_penalty", defaults.repeat_penalty),
-            repeat_last_n: whole("repeat_last_n").unwrap_or(defaults.repeat_last_n),
+            repeat_last_n: tokens_back("repeat_last_n").unwrap_or(defaults.repeat_last_n),
             frequency_penalty: float("frequency_penalty", defaults.frequency_penalty),
             presence_penalty: float("presence_penalty", defaults.presence_penalty),
             typical_p: float("typical_p", defaults.typical_p),
@@ -375,12 +580,8 @@ impl Job {
             dry_multiplier: float("dry_multiplier", defaults.dry_multiplier),
             dry_base: float("dry_base", defaults.dry_base),
             dry_allowed_length: whole("dry_allowed_length").unwrap_or(defaults.dry_allowed_length),
-            // Below zero stands for the whole context.
-            dry_penalty_last_n: match number("dry_penalty_last_n") {
-                None => defaults.dry_penalty_last_n,
-                Some(n) if n < 0.0 => usize::MAX,
-                Some(n) => n as usize,
-            },
+            dry_penalty_last_n: tokens_back("dry_penalty_last_n")
+                .unwrap_or(defaults.dry_penalty_last_n),
             dry_breakers: match body.get("dry_sequence_breakers").and_then(Json::as_array) {
                 None => defaults.dry_breakers.clone(),
                 Some(texts) => texts
@@ -412,22 +613,48 @@ impl Job {
                 .collect(),
             _ => Vec::new(),
         };
+        let flag = |name: &str| body.get(name).and_then(Json::as_bool).unwrap_or(false);
+        // llama.cpp's name goes before OpenAI's two. Below zero stands for no
+        // limit.
+        let limits = ["n_predict", "max_completion_tokens", "max_tokens"];
+        let limit = limits.iter().find(|name| number(name).is_some());
+        let max_tokens = limit.and_then(|name| whole(name));
+        let above_zero = |name: &str| whole(name).filter(|&number| number > 0);
+        let grammar = grammar(body)?.map(Arc::new);
         let options = Options {
-            max_tokens: whole("max_completion_tokens")
-                .or_else(|| whole("max_tokens"))
-                .unwrap_or(0),
+            max_tokens: max_tokens.unwrap_or(0),
+            // A text is scored that way, with an echo of it, and a prompt
+            // read ahead of the next request.
+            prompt_only: kind == Kind::Text && max_tokens == Some(0),
             sampler,
             stop,
             show_special: false,
+            shown: match body.get("preserved_tokens") {
+                Some(Json::Array(texts)) => {
+                    let texts = texts.iter().filter_map(Json::as_str);
+                    texts.map(str::to_string).collect()
+                }
+                _ => Vec::new(),
+            },
             // A chat answer keeps the model's reasoning apart, as
             // `reasoning_content`. A plain completion is raw text.
             reasoning: kind == Kind::Chat,
             probabilities: probabilities(body, kind)?,
-            grammar: grammar(body)?.map(Arc::new),
-            reasoning_budget: whole("reasoning_budget").or_else(|| whole("thinking_budget_tokens")),
+            triggers: match &grammar {
+                Some(_) => triggers(body)?,
+                None => Vec::new(),
+            },
+            grammar,
+            reasoning_budget: whole("reasoning_budget")
+                .or_else(|| whole("reasoning_budget_tokens"))
+                .or_else(|| whole("thinking_budget_tokens")),
+            fresh: body.get("cache_prompt") == Some(&Json::Bool(false)),
+            indent: whole("n_indent").unwrap_or(0),
+            time_limit: above_zero("t_max_predict_ms").map(|ms| Duration::from_millis(ms as u64)),
+            ids: flag("return_tokens"),
+            drawn: flag("post_sampling_probs"),
             ..Options::default()
         };
-        let flag = |name: &str| body.get(name).and_then(Json::as_bool).unwrap_or(false);
         let include_usage = body
             .get("stream_options")
             .and_then(|o| o.get("include_usage"))
@@ -448,26 +675,38 @@ impl Job {
         if options.reasoning_budget == Some(0) {
             thinking = thinking.or(Some(Thinking::Off));
         }
-        let count = match whole("n") {
+        let count = match whole("n_cmpl").or_else(|| whole("n")) {
             Some(count) if count > MAX_ANSWERS => {
                 return Err(format!("'n' is a number up to {MAX_ANSWERS}"));
             }
             count => count.unwrap_or(1).max(1),
         };
+        let mut tools = tools(body)?;
+        let tool_choice = tool_choice(body, &mut tools)?;
         Ok(Job {
             input,
             options,
             count,
             echo: kind == Kind::Text && flag("echo"),
-            prompt_only: kind == Kind::Text && whole("max_tokens") == Some(0),
-            thinking,
-            variables: match arguments {
-                Some(Json::Object(variables)) => variables.clone(),
-                _ => Vec::new(),
+            ignore_end: flag("ignore_eos"),
+            slot: whole("id_slot"),
+            lora: match body.get("lora") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(list) => lora(list).map_err(|error| format!("'lora': {error}"))?,
             },
-            tools: Arc::new(tools(body)?),
-            tool_choice: tool_choice(body)?,
+            keep: tokens_back("n_keep"),
+            thinking,
+            variables: {
+                let mut variables: Vec<_> = shown_format(body).into_iter().collect();
+                if let Some(Json::Object(more)) = arguments {
+                    variables.extend(more.iter().cloned());
+                }
+                variables
+            },
+            tools: Arc::new(tools),
+            tool_choice,
             parallel_calls: body.get("parallel_tool_calls") != Some(&Json::Bool(false)),
+            live_calls: false,
             stream: flag("stream"),
             include_usage,
             sounds: media.sounds,
@@ -478,31 +717,58 @@ impl Job {
     }
 }
 
-/// Tool calls in the API's shape. The calls of a stream are numbered.
-pub fn calls_json(calls: &[ToolCall], numbered: bool) -> Json {
-    let calls = calls.iter().enumerate().map(|(index, call)| {
-        let mut members = vec![
+/// Tool calls in the API's shape.
+pub fn calls_json(calls: &[ToolCall]) -> Json {
+    let calls = calls.iter().map(|call| {
+        let function = Json::object([
+            ("name", Json::string(&call.name)),
+            ("arguments", Json::string(&call.arguments)),
+        ]);
+        Json::object([
             ("id", Json::string(&call.id)),
             ("type", Json::string("function")),
-            (
-                "function",
-                Json::object([
-                    ("name", Json::string(&call.name)),
-                    ("arguments", Json::string(&call.arguments)),
-                ]),
-            ),
-        ];
-        if numbered {
-            members.insert(0, ("index", Json::Number(index as f64)));
-        }
-        let members = members.into_iter();
-        Json::Object(
-            members
-                .map(|(name, value)| (name.to_string(), value))
-                .collect(),
-        )
+            ("function", function),
+        ])
     });
     Json::Array(calls.collect())
+}
+
+/// Finds what is new in the calls of a stream, which sends each part of them
+/// once. It holds how much of each call's arguments was sent.
+#[derive(Default)]
+pub struct SentCalls(Vec<usize>);
+
+/// What is new of a call.
+pub struct CallNews<'c> {
+    /// The number of the call in the answer.
+    pub index: usize,
+    pub call: &'c ToolCall,
+    /// Whether nothing of it was sent before.
+    pub first: bool,
+    /// What the arguments go on with.
+    pub arguments: &'c str,
+}
+
+impl SentCalls {
+    /// What is new in `calls`, the answer's calls so far or all of them.
+    pub fn news<'c>(&mut self, calls: &'c [ToolCall]) -> Vec<CallNews<'c>> {
+        let sent = &mut self.0;
+        let news = calls.iter().enumerate().filter_map(|(index, call)| {
+            let first = index >= sent.len();
+            if first {
+                sent.push(0);
+            }
+            let arguments = call.arguments.get(sent[index]..).unwrap_or_default();
+            sent[index] += arguments.len();
+            (first || !arguments.is_empty()).then_some(CallNews {
+                index,
+                call,
+                first,
+                arguments,
+            })
+        });
+        news.collect()
+    }
 }
 
 /// How many of the most likely tokens to report for each one of the answer.
@@ -580,6 +846,56 @@ fn grammar(body: &Json) -> Result<Option<Grammar>, String> {
     }
 }
 
+/// The JSON that a request wants, as the variable `response_format` of chat
+/// templates. Some of them tell the model about it, which does better when it
+/// knows what it is held to.
+fn shown_format(body: &Json) -> Option<(String, Json)> {
+    let given = |name: &str| body.get(name).filter(|value| **value != Json::Null);
+    let format = given("response_format").cloned();
+    let format = format.filter(|format| {
+        let kind = format.get("type").and_then(Json::as_str);
+        matches!(kind, Some("json_object" | "json_schema"))
+    });
+    let format = format.or_else(|| given("json_schema").map(as_response_format));
+    format.map(|format| ("response_format".to_string(), format))
+}
+
+/// A schema in the form of OpenAI's `response_format`.
+pub fn as_response_format(schema: &Json) -> Json {
+    let named = [("name", Json::string("answer")), ("schema", schema.clone())];
+    Json::object([
+        ("type", Json::string("json_schema")),
+        ("json_schema", Json::object(named)),
+    ])
+}
+
+/// What a grammar waits for, as llama.cpp takes it: with `grammar_lazy`, a
+/// list of `grammar_triggers`, tokens and words. Other servers have patterns
+/// too.
+fn triggers(body: &Json) -> Result<Vec<Trigger>, String> {
+    if body.get("grammar_lazy").and_then(Json::as_bool) != Some(true) {
+        return Ok(Vec::new());
+    }
+    let trigger = |one: &Json| {
+        let number = |name: &str| one.get(name).and_then(Json::as_f64);
+        let word = one.get("value").and_then(Json::as_str);
+        match (number("type"), number("token"), word) {
+            (Some(0.0), Some(token), _) if token >= 0.0 => Ok(Trigger::Token(token as u32)),
+            (Some(1.0), _, Some(word)) if !word.is_empty() => Ok(Trigger::Word(word.to_string())),
+            (Some(2.0 | 3.0), ..) => Err("patterns that start a grammar are not supported"),
+            _ => Err("'grammar_triggers' are tokens (type 0) and words (type 1)"),
+        }
+    };
+    let list = body.get("grammar_triggers").and_then(Json::as_array);
+    match list.filter(|list| !list.is_empty()) {
+        Some(list) => {
+            let triggers: Result<Vec<Trigger>, &str> = list.iter().map(trigger).collect();
+            Ok(triggers?)
+        }
+        None => Err("'grammar_lazy' needs 'grammar_triggers'".to_string()),
+    }
+}
+
 /// A request's choice about thinking. `enable_thinking: false` turns it off
 /// and `true` on. `reasoning_effort` sets a level: `none` is off, and
 /// `minimal` is gpt-oss's lowest, `low`.
@@ -593,9 +909,11 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
         Some("minimal" | "low") => Some(Thinking::Low),
         Some("medium") => Some(Thinking::Medium),
         Some("high") => Some(Thinking::High),
+        Some("xhigh" | "max") => Some(Thinking::Max),
         Some(other) => {
             return Err(format!(
-                "'reasoning_effort' is none, minimal, low, medium or high, not '{other}'"
+                "'reasoning_effort' is none, minimal, low, medium, high, xhigh or max, not \
+                 '{other}'"
             ));
         }
     };
@@ -605,7 +923,7 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
 /// The sound of an `input_audio` part: `{"data": base64, "format": "wav"}`,
 /// or with `"format": "pcm16"` 16-bit samples of one channel at 24 kHz, as
 /// OpenAI's realtime API sends them.
-fn sound(part: &Json) -> Result<Sound, String> {
+pub(crate) fn sound(part: &Json) -> Result<Sound, String> {
     let audio = part.get("input_audio");
     let field = |name: &str| {
         audio
@@ -630,7 +948,7 @@ fn sound(part: &Json) -> Result<Sound, String> {
 /// base64,..."}` or the URL alone, or bare base64 as llama.cpp's server
 /// takes it. Images on the web or on the disk are not fetched, so a
 /// request cannot make the server read what it should not.
-fn image(part: &Json) -> Result<Vec<u8>, String> {
+pub(crate) fn image(part: &Json) -> Result<Vec<u8>, String> {
     let url = match part.get("image_url") {
         Some(Json::String(url)) => url.as_str(),
         Some(image) => image.get("url").and_then(Json::as_str).unwrap_or_default(),
@@ -701,6 +1019,92 @@ struct Gathered {
     marks: Vec<MediaKind>,
 }
 
+/// Reads what a request has under `name`: a text, a list of tokens, or of
+/// texts and tokens, or an object of llama.cpp's with a text and its media. A
+/// list without tokens has several of them.
+fn gathered(body: &Json, name: &str) -> Result<Vec<(Input, Gathered)>, String> {
+    let read = match body.get(name) {
+        None => return Err(format!("'{name}' is missing")),
+        Some(Json::Array(items)) if items.iter().all(|item| item.as_f64().is_none()) => {
+            let read = items.iter().map(|item| one_input(item, name));
+            read.collect::<Result<Vec<_>, _>>()?
+        }
+        Some(one) => vec![one_input(one, name)?],
+    };
+    match read.is_empty() {
+        true => Err(format!("'{name}' is empty")),
+        false => Ok(read),
+    }
+}
+
+/// Reads the `prompt` of a plain completion, which may be several. With a
+/// `suffix`, a text is what comes before a gap.
+fn prompts(body: &Json) -> Result<Vec<(Input, Gathered)>, String> {
+    let read = gathered(body, "prompt")?;
+    let after = body.get("suffix").and_then(Json::as_str);
+    let Some(after) = after.filter(|after| !after.is_empty()) else {
+        return Ok(read);
+    };
+    let read = read.into_iter().map(|(input, media)| match input {
+        Input::Text(before) if media.marks.is_empty() => {
+            let gap = Gap {
+                before,
+                after: after.to_string(),
+                ..Gap::default()
+            };
+            Ok((Input::Gap(gap), media))
+        }
+        _ => Err("'suffix' is for a prompt that is a text".to_string()),
+    });
+    read.collect()
+}
+
+/// Reads one text or list of what a request has under `name`.
+fn one_input(json: &Json, name: &str) -> Result<(Input, Gathered), String> {
+    let bad = || {
+        format!(
+            "'{name}' must be a string, a list of tokens and strings, an object with a \
+             'prompt_string', or a list of those"
+        )
+    };
+    let mut media = Gathered::default();
+    let input = match json {
+        Json::String(text) => Input::Text(text.clone()),
+        Json::Array(items) if items.is_empty() => return Err(format!("'{name}' is empty")),
+        Json::Array(items) => {
+            let part = |item: &Json| match item {
+                Json::String(text) => Ok(Part::Text(text.clone())),
+                other => {
+                    let token = other.as_usize().and_then(|token| u32::try_from(token).ok());
+                    token.map(Part::Token).ok_or_else(bad)
+                }
+            };
+            Input::Mixed(items.iter().map(part).collect::<Result<_, _>>()?)
+        }
+        other => {
+            let text = other.get("prompt_string").and_then(Json::as_str);
+            let files = other.get("multimodal_data").and_then(Json::as_array);
+            for file in files.unwrap_or(&[]) {
+                let bytes = file.as_str().and_then(from_base64);
+                let bytes = bytes.ok_or("'multimodal_data' is a list of files in base64")?;
+                match bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+                    true => {
+                        let sound = wav::read(&bytes).map_err(|error| error.to_string())?;
+                        media.sounds.push(sound);
+                        media.marks.push(MediaKind::Sound);
+                    }
+                    false => {
+                        media.images.push(bytes);
+                        media.marks.push(MediaKind::Image);
+                    }
+                }
+            }
+            Input::Text(text.ok_or_else(bad)?.to_string())
+        }
+    };
+    Ok((input, media))
+}
+
 /// Reads one chat message. Content is a string, or a list of text parts,
 /// `input_audio` parts and `image_url` parts. The sounds and the files of
 /// the images go to `media`, and a [`MEDIA_MARK`] in the text stands for
@@ -745,7 +1149,11 @@ fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
     };
     let text = |name: &str| json.get(name).and_then(Json::as_str).unwrap_or_default();
     let mut message = Message::new(role, content);
-    message.reasoning = text("reasoning_content").to_string();
+    // Clients of gpt-oss and of newer servers call it `reasoning`.
+    message.reasoning = match text("reasoning_content") {
+        "" => text("reasoning").to_string(),
+        reasoning => reasoning.to_string(),
+    };
     message.tool_call_id = text("tool_call_id").to_string();
     message.name = text("name").to_string();
     for call in json
@@ -775,6 +1183,36 @@ fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
     Ok(message)
 }
 
+/// Names the tool of each result that only says which call it answers, for
+/// templates that show it.
+fn name_results(messages: &mut [Message]) {
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for message in messages {
+        let called = message.tool_calls.iter();
+        calls.extend(called.map(|call| (call.id.clone(), call.name.clone())));
+        let id = &message.tool_call_id;
+        if message.role == Role::Tool && message.name.is_empty() && !id.is_empty() {
+            let call = calls.iter().rev().find(|(other, _)| other == id);
+            message.name = call.map(|(_, name)| name.clone()).unwrap_or_default();
+        }
+    }
+}
+
+/// A tool as chats have it, with what describes it under `function`. OpenAI's
+/// realtime and Responses APIs have that next to the tool's type.
+pub fn function_tool(tool: &Json) -> Json {
+    match tool {
+        Json::Object(members) if tool.get("function").is_none() => {
+            let function = members.iter().filter(|(name, _)| name != "type");
+            Json::object([
+                ("type", Json::string("function")),
+                ("function", Json::Object(function.cloned().collect())),
+            ])
+        }
+        other => other.clone(),
+    }
+}
+
 /// Whether the model has to call a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolChoice {
@@ -785,7 +1223,9 @@ pub enum ToolChoice {
     Named(String),
 }
 
-/// Reads the tools of a request. Only functions can be called.
+/// Reads the tools of a request. Only functions can be called. Whether their
+/// schemas are `strict` is between the client and the server, which always
+/// holds calls to them. No model learned to read that.
 fn tools(body: &Json) -> Result<Vec<Json>, String> {
     let given = match body.get("tools") {
         None | Some(Json::Null) => return Ok(Vec::new()),
@@ -798,31 +1238,73 @@ fn tools(body: &Json) -> Result<Vec<Json>, String> {
             return Err("a tool has no name".to_string());
         }
     }
-    Ok(given.clone())
+    let without = |tool: &Json, name: &str| match tool {
+        Json::Object(members) => {
+            let others = members.iter().filter(|(other, _)| other != name);
+            Json::Object(others.cloned().collect())
+        }
+        other => other.clone(),
+    };
+    let tools = given.iter().map(|tool| {
+        let mut tool = without(tool, "strict");
+        if let Json::Object(members) = &mut tool {
+            let function = members.iter_mut().find(|(name, _)| name == "function");
+            function
+                .into_iter()
+                .for_each(|(_, function)| *function = without(function, "strict"));
+        }
+        tool
+    });
+    Ok(tools.collect())
 }
 
-fn tool_choice(body: &Json) -> Result<ToolChoice, String> {
-    match body.get("tool_choice") {
-        None | Some(Json::Null) => Ok(ToolChoice::Auto),
-        Some(Json::String(choice)) => match choice.as_str() {
+/// The name of a tool, with or without a `function` around it.
+fn name_of(tool: &Json) -> Option<&str> {
+    let function = tool.get("function").unwrap_or(tool);
+    function.get("name").and_then(Json::as_str)
+}
+
+/// Reads whether one of `tools` has to be called. A request may allow some of
+/// them only, and then the model does not hear of the others.
+fn tool_choice(body: &Json, tools: &mut Vec<Json>) -> Result<ToolChoice, String> {
+    let choice = body.get("tool_choice").unwrap_or(&Json::Null);
+    let kind = choice.get("type").and_then(Json::as_str);
+    if kind == Some("allowed_tools") {
+        // The Responses API has these next to the type.
+        let allowed = choice.get("allowed_tools").unwrap_or(choice);
+        let some = allowed.get("tools").and_then(Json::as_array);
+        let some = some.ok_or("'tool_choice' has no list of 'tools'")?;
+        tools.retain(|tool| some.iter().any(|other| name_of(other) == name_of(tool)));
+        return match allowed.get("mode").and_then(Json::as_str) {
+            Some("required") => Ok(ToolChoice::Required),
+            Some("auto") | None => Ok(ToolChoice::Auto),
+            Some(other) => Err(format!("unknown 'mode' '{other}' in 'tool_choice'")),
+        };
+    }
+    match choice {
+        Json::Null => Ok(ToolChoice::Auto),
+        Json::String(choice) => match choice.as_str() {
             "auto" => Ok(ToolChoice::Auto),
             "none" => Ok(ToolChoice::None),
             "required" | "any" => Ok(ToolChoice::Required),
             other => Err(format!("unknown 'tool_choice' '{other}'")),
         },
-        Some(choice) => {
-            let function = choice.get("function").unwrap_or(choice);
-            match function.get("name").and_then(Json::as_str) {
-                Some(name) => Ok(ToolChoice::Named(name.to_string())),
-                None => Err("'tool_choice' names no function".to_string()),
+        choice => match name_of(choice) {
+            Some(name) if tools.iter().any(|tool| name_of(tool) == Some(name)) => {
+                Ok(ToolChoice::Named(name.to_string()))
             }
-        }
+            Some(name) => Err(format!(
+                "'tool_choice' names '{name}', which is no tool here"
+            )),
+            None => Err("'tool_choice' names no function".to_string()),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::base64;
 
     fn job(body: &str, kind: Kind) -> Result<Job, String> {
         Job::from_json(
@@ -831,6 +1313,38 @@ mod tests {
             &SamplerConfig::default(),
             None,
         )
+    }
+
+    #[test]
+    fn tools_reach_the_model_as_it_learned_them() {
+        let function = r#""name":"f","description":"d","parameters":{"type":"object"}"#;
+        let nested = format!(r#"{{"type":"function","function":{{{function}}}}}"#);
+        let flat = format!(r#"{{"type":"function",{function}}}"#);
+        for tool in [&nested, &flat] {
+            let tool = function_tool(&Json::parse(tool).unwrap());
+            assert_eq!(tool.to_text(), nested);
+        }
+        // Whether a schema is strict is no business of the model.
+        let strict = format!(r#"{{"type":"function","function":{{{function},"strict":true}}}}"#);
+        let body = format!(
+            r#"{{"messages": [
+                {{"role": "user", "content": "Go"}},
+                {{"role": "assistant", "tool_calls": [
+                    {{"id": "a", "function": {{"name": "f", "arguments": "{{}}"}}}},
+                    {{"id": "b", "function": {{"name": "g", "arguments": "{{}}"}}}}]}},
+                {{"role": "tool", "tool_call_id": "b", "content": "1"}},
+                {{"role": "tool", "tool_call_id": "a", "name": "own", "content": "2"}},
+                {{"role": "tool", "tool_call_id": "c", "content": "3"}}],
+            "tools": [{strict}]}}"#
+        );
+        let job = job(&body, Kind::Chat).unwrap();
+        assert_eq!(job.tools[0].to_text(), nested);
+        // A result says which tool it is from, where the calls tell.
+        let Input::Chat(messages) = &job.input else {
+            panic!("a chat");
+        };
+        let names: Vec<&str> = messages[2..].iter().map(|m| &m.name[..]).collect();
+        assert_eq!(names, ["g", "own", ""]);
     }
 
     #[test]
@@ -855,7 +1369,45 @@ mod tests {
             thinking_choice(Some(false), Some("high")),
             Ok(Some(Thinking::Off))
         );
-        assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "max"}}"#)).is_err());
+        for most in ["xhigh", "max"] {
+            assert_eq!(thinking_choice(None, Some(most)), Ok(Some(Thinking::Max)));
+        }
+        assert!(thinking(&format!(r#"{{{chat}, "reasoning_effort": "loud"}}"#)).is_err());
+    }
+
+    /// Templates learn what JSON the answer is held to, however the request
+    /// says it, and a variable of the request's own wins over that.
+    #[test]
+    fn templates_see_the_wanted_format() {
+        let shown = |more: &str| -> Vec<String> {
+            let body = format!(r#"{{"messages": [{{"role": "user", "content": "Hi"}}]{more}}}"#);
+            let variables = job(&body, Kind::Chat).unwrap().variables;
+            let all = variables.iter();
+            all.map(|(name, value)| format!("{name}={}", value.to_text()))
+                .collect()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(shown(""), none);
+        assert_eq!(shown(r#", "response_format": {"type": "text"}"#), none);
+        let object = r#"{"type":"json_object"}"#;
+        assert_eq!(
+            shown(&format!(r#", "response_format": {object}"#)),
+            [format!("response_format={object}")]
+        );
+        let schema =
+            r#"{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"array"}}}"#;
+        let wanted = format!("response_format={schema}");
+        assert_eq!(
+            shown(&format!(r#", "response_format": {schema}"#)),
+            [&wanted[..]]
+        );
+        assert_eq!(
+            shown(r#", "json_schema": {"type": "array"}"#),
+            [&wanted[..]]
+        );
+        let own =
+            r#", "json_schema": {"type": "array"}, "chat_template_kwargs": {"response_format": 1}"#;
+        assert_eq!(shown(own), [&wanted[..], "response_format=1"]);
     }
 
     #[test]
@@ -885,7 +1437,7 @@ mod tests {
             (0.5, usize::MAX)
         );
         assert_eq!(sampler.dry_breakers, ["\n"]);
-        assert_eq!(sampler.order, Step::ALL);
+        assert_eq!(sampler.order, Step::DEFAULT);
         assert_eq!(sampler.seed, 42);
         // llama.cpp's form, where false bans a token.
         let pairs = Json::parse(r#"[[3, false], [4, 1]]"#).unwrap();
@@ -904,8 +1456,8 @@ mod tests {
             let body = format!(r#"{{"messages": [{{"role": "user", "content": "x"}}], {fields}}}"#);
             job(&body, Kind::Chat).unwrap()
         };
-        let asked = chat(r#""samplers": ["top_k", "infill", "temperature"]"#);
-        let order = [Step::TopK, Step::Temperature];
+        let asked = chat(r#""samplers": ["top_k", "wishes", "infill", "temperature"]"#);
+        let order = [Step::TopK, Step::Infill, Step::Temperature];
         assert_eq!(asked.options.sampler.order, order);
         let asked = chat(r#""reasoning_budget": 100"#);
         assert_eq!(asked.options.reasoning_budget, Some(100));
@@ -1006,6 +1558,41 @@ mod tests {
             assert_eq!(with(choice).unwrap().tool_choice, expected);
         }
         assert!(with("\"maybe\"").is_err());
+        assert!(with(r#"{"type": "function", "function": {"name": "g"}}"#).is_err());
+        let call = |name: &str| ToolCall {
+            id: String::new(),
+            name: name.to_string(),
+            arguments: "{}".to_string(),
+        };
+        let calls = ["f", "f", "g"].map(call);
+        let mut named = with(r#"{"type": "function", "name": "f"}"#).unwrap();
+        assert_eq!(named.allowed_calls(&calls).len(), 1);
+        named.parallel_calls = true;
+        assert_eq!(named.allowed_calls(&calls).len(), 2);
+        named.tool_choice = ToolChoice::Auto;
+        assert_eq!(named.allowed_calls(&calls).len(), 3);
+        assert_eq!(named.allowed_calls(&[]).len(), 0);
+        // Some of the tools, as both of OpenAI's APIs say it.
+        for (name, count) in [("f", 1), ("g", 0)] {
+            let tool = format!(r#""tools": [{{"type": "function", "name": "{name}"}}]"#);
+            let flat = format!(r#"{{"type": "allowed_tools", "mode": "required", {tool}}}"#);
+            let nested = format!(
+                r#"{{"type": "allowed_tools", "allowed_tools": {{"mode": "auto", {}}}}}"#,
+                tool.replace("\"name\"", "\"function\": {\"name\"")
+                    .replace("}]", "}}]")
+            );
+            let read = with(&flat).unwrap();
+            assert_eq!(
+                (read.tools.len(), read.tool_choice),
+                (count, ToolChoice::Required)
+            );
+            let read = with(&nested).unwrap();
+            assert_eq!(
+                (read.tools.len(), read.tool_choice),
+                (count, ToolChoice::Auto)
+            );
+        }
+        assert!(with(r#"{"type": "allowed_tools"}"#).is_err());
         let bad = r#"{"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "x"}]}"#;
         assert!(job(bad, Kind::Chat).is_err());
     }
@@ -1055,25 +1642,192 @@ mod tests {
         assert!(job(r#"{"prompt":["a","b"]}"#, Kind::Text).is_err());
     }
 
-    /// Bytes in base64, with padding.
-    fn base64(bytes: &[u8]) -> String {
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for group in bytes.chunks(3) {
-            let mut word = [0u8; 3];
-            word[..group.len()].copy_from_slice(group);
-            let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
-            for index in 0..4 {
-                let six = (bits >> (18 - 6 * index)) & 63;
-                let padding = index > group.len();
-                out.push(if padding {
-                    '='
-                } else {
-                    alphabet[six as usize] as char
-                });
-            }
+    /// The jobs of a plain completion.
+    fn jobs(body: &str) -> Result<Vec<Job>, String> {
+        let body = Json::parse(body).unwrap();
+        Job::each_from_json(&body, Kind::Text, &SamplerConfig::default(), None)
+    }
+
+    #[test]
+    fn prompts_are_texts_tokens_or_both() {
+        let text = |text: &str| Part::Text(text.to_string());
+        let inputs = |body: &str| -> Vec<Input> {
+            let jobs = jobs(&format!(r#"{{"prompt": {body}}}"#)).unwrap();
+            jobs.into_iter().map(|job| job.input).collect()
+        };
+        let plain = |text: &str| Input::Text(text.to_string());
+        assert_eq!(inputs(r#""a""#), [plain("a")]);
+        assert_eq!(inputs(r#"["a", "b"]"#), [plain("a"), plain("b")]);
+        // Tokens in a list make it one prompt.
+        let tokens = Input::Mixed(vec![Part::Token(5), Part::Token(6)]);
+        assert_eq!(inputs("[5, 6]"), std::slice::from_ref(&tokens));
+        let mixed = Input::Mixed(vec![text("a"), Part::Token(5), text("b")]);
+        assert_eq!(inputs(r#"["a", 5, "b"]"#), std::slice::from_ref(&mixed));
+        assert_eq!(
+            inputs(r#"[[5, 6], "a", ["a", 5, "b"], {"prompt_string": "c"}]"#),
+            [tokens, plain("a"), mixed, plain("c")]
+        );
+        for bad in [
+            r#"[]"#,
+            r#"7"#,
+            r#"[[]]"#,
+            r#"[5, -1]"#,
+            r#"[5, 1.5]"#,
+            r#"[5, null]"#,
+        ] {
+            assert!(jobs(&format!(r#"{{"prompt": {bad}}}"#)).is_err(), "{bad}");
         }
-        out
+        assert!(jobs("{}").unwrap_err().contains("missing"));
+        // Each prompt has the request's options.
+        let both = jobs(r#"{"prompt": ["a", "b"], "n_predict": 3, "n": 2}"#).unwrap();
+        assert!(
+            both.iter()
+                .all(|job| (job.options.max_tokens, job.count) == (3, 2))
+        );
+        // OpenAI's suffix makes a gap of a text.
+        let gap = jobs(r#"{"prompt": "a", "suffix": "b"}"#).unwrap();
+        let Input::Gap(gap) = &gap[0].input else {
+            panic!("expected a gap")
+        };
+        assert_eq!((gap.before.as_str(), gap.after.as_str()), ("a", "b"));
+        assert!(jobs(r#"{"prompt": [5, 6], "suffix": "b"}"#).is_err());
+    }
+
+    #[test]
+    fn gaps_in_code_are_read() {
+        let infill =
+            |body: &str| Job::infill(&Json::parse(body).unwrap(), &SamplerConfig::default(), None);
+        let job = infill(
+            r#"{"input_prefix": "a", "input_suffix": "b", "prompt": "c", "n_predict": 9,
+                "input_extra": [{"filename": "x.py", "text": "d"}, {"text": "e"}]}"#,
+        )
+        .unwrap();
+        let other = |name: &str, text: &str| (name.to_string(), text.to_string());
+        let gap = Gap {
+            before: "a".to_string(),
+            after: "b".to_string(),
+            begun: "c".to_string(),
+            others: vec![other("x.py", "d"), other("tmp", "e")],
+            suffix_first: false,
+        };
+        assert_eq!(job.input, Input::Gap(gap));
+        assert_eq!(job.options.max_tokens, 9);
+        for bad in [
+            r#"{"input_prefix": "a"}"#,
+            r#"{"input_suffix": "b"}"#,
+            r#"{"input_prefix": "a", "input_suffix": 7}"#,
+            r#"{"input_prefix": "a", "input_suffix": "b", "input_extra": ["c"]}"#,
+            r#"{"input_prefix": "a", "input_suffix": "b", "input_extra": "c"}"#,
+        ] {
+            assert!(infill(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn scales_of_adapters_are_read() {
+        let read = |lora: &str| jobs(&format!(r#"{{"prompt": "x", "lora": {lora}}}"#));
+        let of = |lora: &str| read(lora).unwrap().remove(0).lora;
+        assert_eq!(
+            of(r#"[{"id": 1, "scale": 0.5}, {"id": 0, "scale": -1}]"#),
+            [(1, 0.5), (0, -1.0)]
+        );
+        assert_eq!((of("[]"), of("null")), (Vec::new(), Vec::new()));
+        for bad in [
+            r#"{"id": 0, "scale": 1}"#,
+            r#"[{"id": 0}]"#,
+            r#"[{"scale": 1}]"#,
+            r#"[{"id": -1, "scale": 1}]"#,
+            r#"[{"id": 0, "scale": "1"}]"#,
+            r#"[0.5]"#,
+            r#""all""#,
+        ] {
+            let error = read(bad).unwrap_err();
+            assert!(error.contains("'lora'"), "{bad}: {error}");
+        }
+        // A model without adapters has none to scale.
+        let none = Adapters::default();
+        assert_eq!(scales(&none, &[]).unwrap()[..], []);
+        assert!(scales(&none, &[(0, 1.0)]).is_err());
+    }
+
+    #[test]
+    fn fields_of_llama_cpps_own_are_read() {
+        let read = |fields: &str| {
+            jobs(&format!(r#"{{"prompt": "x"{fields}}}"#))
+                .unwrap()
+                .remove(0)
+        };
+        let job = read("");
+        assert_eq!((job.slot, job.keep, job.ignore_end), (None, None, false));
+        let options = job.options;
+        assert!(!options.fresh && !options.ids && !options.prompt_only);
+        assert_eq!((options.indent, options.time_limit), (0, None));
+
+        let job = read(
+            r#", "id_slot": 2, "n_keep": 5, "ignore_eos": true, "cache_prompt": false,
+                "return_tokens": true, "n_indent": 4, "t_max_predict_ms": 250"#,
+        );
+        assert_eq!(
+            (job.slot, job.keep, job.ignore_end),
+            (Some(2), Some(5), true)
+        );
+        let options = job.options;
+        assert!(options.fresh && options.ids);
+        let limit = Some(Duration::from_millis(250));
+        assert_eq!((options.indent, options.time_limit), (4, limit));
+
+        // Below zero has a meaning of its own for each of them.
+        let job = read(
+            r#", "id_slot": -1, "n_keep": -1, "n_predict": -1, "t_max_predict_ms": -1,
+                "top_k": -1, "repeat_last_n": -1, "dry_penalty_last_n": -1, "seed": -1"#,
+        );
+        assert_eq!((job.slot, job.keep), (None, Some(usize::MAX)));
+        let options = job.options;
+        assert_eq!((options.max_tokens, options.time_limit), (0, None));
+        let sampler = options.sampler;
+        assert_eq!((sampler.top_k, sampler.repeat_last_n), (0, usize::MAX));
+        assert_eq!(sampler.dry_penalty_last_n, usize::MAX);
+
+        // A grammar may wait for tokens and words.
+        let lazy = r#", "grammar": "root ::= [a-z]", "grammar_lazy": true"#;
+        let triggers = r#""grammar_triggers": [{"type": 0, "value": "{", "token": 9},
+            {"type": 1, "value": "call:"}]"#;
+        let shown = r#""preserved_tokens": ["<a>", "<b>"]"#;
+        let options = read(&format!("{lazy}, {triggers}, {shown}")).options;
+        let word = Trigger::Word("call:".to_string());
+        assert_eq!(options.triggers, [Trigger::Token(9), word]);
+        assert_eq!(options.shown, ["<a>", "<b>"]);
+        // They mean nothing without the switch, or without a grammar.
+        let ready = lazy.replace("true", "false");
+        assert!(
+            read(&format!("{ready}, {triggers}"))
+                .options
+                .triggers
+                .is_empty()
+        );
+        assert!(
+            read(r#", "grammar_lazy": true"#)
+                .options
+                .triggers
+                .is_empty()
+        );
+        for wrong in [
+            "[]",
+            "[7]",
+            r#"[{"type": 2, "value": "a+"}]"#,
+            r#"[{"type": 1, "value": ""}]"#,
+        ] {
+            let body = format!(r#"{{"prompt": "x"{lazy}, "grammar_triggers": {wrong}}}"#);
+            assert!(jobs(&body).is_err(), "{wrong}");
+        }
+
+        // Its name for the limit goes first, and none of a prompt only reads
+        // it.
+        let job = read(r#", "n_predict": 3, "max_tokens": 9"#);
+        assert_eq!(job.options.max_tokens, 3);
+        for zero in [r#", "n_predict": 0"#, r#", "max_tokens": 0"#] {
+            assert!(read(zero).options.prompt_only);
+        }
     }
 
     #[test]

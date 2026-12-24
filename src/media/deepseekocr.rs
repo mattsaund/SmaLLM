@@ -47,8 +47,9 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::convolve::Conv;
 use super::resize::{self, Filter};
-use super::vision::{Common, Conv, PatchEmbedding, convolve, media_id, read_row};
+use super::vision::{Common, PatchEmbedding, convolve, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
@@ -361,9 +362,7 @@ fn gelu(projector: &Projector, x: &mut [f32], width: usize) {
             for row in rows {
                 // SAFETY: each row is taken by one thread, inside `x`.
                 let values = unsafe { at.slice(row * width, width) };
-                values
-                    .iter_mut()
-                    .for_each(|value| *value = super::whisper::gelu_exact(*value));
+                projector.kernels().gelu_exact(values);
             }
         });
 }

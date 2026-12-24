@@ -140,11 +140,15 @@ pub(super) fn attend_rows(
         partials.resize(tokens * blocks * partial_size, 0.0);
     }
     let shared = SharedOutput(partials.as_mut_ptr());
+    // All caches of a pass are of one type.
+    let slot = query.sources.first().map(|(slot, _)| *slot);
+    let kv = parts.first().map(|part| &part.context.kv);
     let job = RowsJob {
         engine,
         parts,
         query,
         slots,
+        rotated: kv.zip(slot).is_some_and(|(kv, slot)| kv.rotates(slot)),
     };
 
     let unit = |index: usize, slot: usize| {
@@ -182,9 +186,18 @@ struct RowsJob<'a, 'p> {
     parts: &'a [Part<'p>],
     query: &'a SharedQuery<'a>,
     slots: &'a Slots,
+    /// The cache keeps the rows rotated, and so are sums of them.
+    rotated: bool,
 }
 
 impl RowsJob<'_, '_> {
+    /// Turns sums of rows back, if the cache keeps the rows rotated.
+    fn turn_back(&self, sums: &mut [f32]) {
+        if self.rotated {
+            self.engine.kernels.rotate(sums, self.query.width);
+        }
+    }
+
     /// Attention of `heads` of `token`. Without `partial`, all of it, into
     /// `out`. With it, block `block` of the token's rows, whose partials go
     /// there, unless the token sees one block or fewer, whose result goes to
@@ -291,6 +304,7 @@ impl RowsJob<'_, '_> {
                     &mut out[h * width..(h + 1) * width],
                 );
             }
+            self.turn_back(out);
             return;
         }
 
@@ -321,6 +335,7 @@ impl RowsJob<'_, '_> {
             });
             before += held(rows);
         }
+        self.turn_back(out);
     }
 
     /// Merges the blocks that units computed apart, in order, for every
@@ -359,7 +374,9 @@ impl RowsJob<'_, '_> {
                 }
                 let sink = query.sinks.map(|sinks| sinks[head]);
                 let at = (token * n_head + head) * width;
-                finish(acc, stats, sink, &mut out[at..at + width]);
+                let out = &mut out[at..at + width];
+                finish(acc, stats, sink, out);
+                self.turn_back(out);
             }
         }
     }
@@ -432,7 +449,7 @@ fn merge(acc: &mut [f32], stats: &mut [f32], (next_acc, next_stats): (&[f32], &[
 
 /// A head's attended row from its merged blocks, with its sink, a score that
 /// joins the softmax with nothing behind it.
-fn finish(acc: &[f32], stats: &[f32], sink: Option<f32>, out: &mut [f32]) {
+pub(super) fn finish(acc: &[f32], stats: &[f32], sink: Option<f32>, out: &mut [f32]) {
     let (mut scale, mut sum) = (1.0, stats[1]);
     if let Some(sink) = sink {
         let top = stats[0].max(sink);

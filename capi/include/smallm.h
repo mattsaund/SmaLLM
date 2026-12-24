@@ -72,8 +72,9 @@ typedef struct smallm_session_params {
                                  physical core, or n_threads when that is set. */
     uint32_t cache_type; /* What the key/value cache keeps: 0 for 16-bit
                             floats, 1 for 32-bit floats, twice the memory,
-                            2 for 8-bit integers, about half. GPUs keep
-                            16-bit floats. */
+                            2 for 8-bit integers, about half, 3 for 4-bit
+                            integers, about a third. GPUs keep 16-bit
+                            floats. */
     uint32_t n_gpu_layers; /* Layers that run on a GPU, counted from the
                               model's end. 0 is for as many as fit. */
 } smallm_session_params;
@@ -131,7 +132,9 @@ typedef bool (*smallm_text_callback)(const char *text, size_t len, void *user);
 typedef enum smallm_piece {
     SMALLM_PIECE_TEXT = 0,
     SMALLM_PIECE_REASONING = 1, /* What the model thinks before it answers. */
-    SMALLM_PIECE_TOOL_CALLS = 2 /* Calls, as OpenAI's tool_calls in JSON. */
+    /* Calls, as OpenAI's tool_calls in JSON. Where the token limit ended the
+       answer in one, its arguments end there too. */
+    SMALLM_PIECE_TOOL_CALLS = 2
 } smallm_piece;
 
 /*
@@ -245,6 +248,24 @@ smallm_session *smallm_session_sibling(const smallm_session *session);
 
 /* Releases a session. */
 void smallm_session_free(smallm_session *session);
+
+/*
+ * Sets how much of each LoRA adapter of the model is added to what the session
+ * reads from here on. scales has count numbers, one for each adapter in the
+ * order they were loaded, and 0 leaves one out. A conversation that goes on is
+ * read again with them. Without this call adapters have the scales they were
+ * loaded with. Returns SMALLM_OK or a negative status.
+ */
+int32_t smallm_session_set_adapters(smallm_session *session, const float *scales, size_t count);
+
+/*
+ * Lets the block for multi-token prediction that some models have in their
+ * file, such as Qwen3.5's, guess the next tokens of the session. Guesses are
+ * checked, so answers come faster and stay the same. It takes some memory.
+ * Returns 1 when the model has such a block, 0 when it has none that can guess
+ * here, or a negative status.
+ */
+int32_t smallm_session_use_predictor(smallm_session *session);
 
 /*
  * Writes the context to a file, or replaces it with one that was saved from

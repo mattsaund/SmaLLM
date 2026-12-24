@@ -38,7 +38,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] CLIP's class row first, all the blocks of CLIP's files, Llama 4's pixel shuffle and separators, and MiniCPM-V's
       slices and image numbers as the models and their processors have them, where llama.cpp departs from them
       (`tools/reference/standard.patch` for the comparisons).
-- [ ] Check Llama 4's tiles against Meta's own processor. llama.cpp cuts them as it cuts LLaVA 1.6's.
+- [x] Llama 4's tiles as Meta's own processor cuts them: up to 16, in the grid that enlarges the image least, with its
+      size kept where it fits. llama.cpp cuts them as it cuts LLaVA 1.6's.
 - [x] Granite Speech's encoder: a Conformer with Shaw's relative positions, a CTC head and a Q-Former.
 - [x] MiniCPM-V's resampler (2.5 to 4.5, MiniCPM-o 2.6): slices of 448, a SigLIP ViT and learned queries.
 - [x] Granite Vision 4.1: SigLIP, eight Q-Former streams, and the deepstack the language model adds them with.
@@ -103,6 +104,8 @@ The leads in speed, memory and size have to hold. These come first:
       and merged in them. Rows only: its model, 17.6 GB, is too large to keep for a golden test.
 - [x] Muse Glimmer's: fifty blocks with a 2D rope in windows of 32 by 32 patches, a channel-first pixel shuffle and
       a three-map adapter. Rows only, against llama.cpp and a computation in double precision.
+- [x] Muse Glimmer 1.5's, with a patch kernel for each of two frames, and its positions the other way around. The rows
+      are those of a patched llama.cpp, and the 30B model answers questions about a photo as llama.cpp b13642 does.
 - [x] Muse Spark's encoder of sounds: a pyramid of causal convolutions over the waveform at 24 kHz. Rows only.
 - [x] DeepSeek-V4.1's: a ViT with Qwen's 2D rope, an aligner of 3 by 3 squares and a block with start, newline and
       end rows from the file. Rows only. DeepSeek-V4's (`deepseek4v`, the same with another block) has no file
@@ -112,27 +115,46 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] The other encoders of sounds that llama.cpp has (0.8.1): VibeVoice-ASR, dots3-note, MiMo-V2.5, Nemotron
       Transcribe and Voxtral Realtime, which transcribes as it hears. Gemma 3n's too, which llama.cpp names but has
       no graph for, checked against transformers.
-- [ ] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones: their multiply has no tiles yet.
+- [x] Encoders of sounds with weights in 16-bit floats as fast as with 8-bit ones, and every encoder measured ahead
+      of llama.cpp ([the table](BENCHMARKS.md#speed)): attention, convolutions, activations and norms on the vector
+      kernels and on all threads.
 - [x] Speech as output with OuteTTS 0.2 and 0.3 and the WavTokenizer vocoder: `smallm speak` and `/v1/audio/speech`,
       as llama.cpp's former `tts` tool spoke.
 - [x] Soprano through the synthesizer of its mmproj file, with `smallm speak --mmproj`, and what llama.cpp's other
       synthesizers share: their files, its random numbers, WAV files of two channels and `tools/reference/gen.c`.
 - [x] LFM3-Omni through its mmproj file: its depth decoder, its liquid codec a frame at a time, and the orders of
       `std::shuffle`.
-- [ ] LFM3-Omni's other modes of speech: text that turns into speech in a conversation, and its voices and
-      languages as options.
-- [ ] `/v1/audio/speech` through the synthesizers of mmproj files, as `smallm speak` speaks.
-- [ ] Soprano's cleaning of text: numbers, abbreviations and symbols as words, as its own code writes them.
+- [x] LFM3-Omni's voices and languages as options: `--voice male`, `--lang de`.
+- [x] LFM3-Omni's answers in speech and its text by turns, in a conversation: `smallm run --speech`.
+- [x] `/v1/audio/speech` and llama.cpp's `/tts` through the synthesizers of mmproj files, as `smallm speak` speaks,
+      with the voice, a recording to clone, the language, pace and loudness of each request. The sound is streamed as
+      it is made, by `smallm speak -o - --stream` too.
+- [x] Streams of Chatterbox's speech by the sentence: the first of four is heard after 1.5 s in place of 5.1 on eight
+      cores of an i7-14700K. Its texts may be longer than 40 seconds now, in parts. YuE2's sound comes in pieces too,
+      but only after the flow, which reads the whole song and takes nearly all of the time.
+- [x] Soprano's cleaning of text: numbers, abbreviations and symbols as words, by its own rules, but for those that
+      made it say something else than the text does.
 - [x] Kokoro, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo and Fish S2 Pro through the synthesizers of
       their mmproj files, with `--voice`, `--lang` and `--speed`, and voices cloned from a recording with four of them.
 - [x] Moshi's ear, voice and loop, which listens and speaks at once, on a recording: `speech::Listener`.
 - [x] The last six kinds of speech files (0.8.3): the encoders of speakers of Fish S2 Pro and Chatterbox, Drama 3,
       tiny-voca, YuE2 and MiniMax Music 3.
-- [ ] llama.cpp's realtime API for Moshi, which streams the sound in and out, and a command that runs Hibiki.
+- [x] A command that runs Hibiki on a recording: `smallm speak hibiki-1b --audio talk.wav`.
+- [x] The realtime API over a WebSocket (`/v1/realtime`), as llama.cpp's server has it: conversations in text and
+      speech, tools, transcription, and Hibiki and Moshi, which speak while they listen.
+- [x] Transcripts while someone still speaks, with Voxtral Realtime and LFM3-Audio: `smallm run --audio -` and
+      `/v1/realtime?intent=transcription`. Recordings longer than the context are written down the same way.
+- [ ] The sound of a conversation read while it still comes in, as llama.cpp's server reads it. The encoder and the
+      model start after the commit here, so the first word of an answer to a long question comes later. That counts
+      most on boards.
+- [ ] Turn detection in realtime sessions (`server_vad`): the server notices that someone stopped speaking, and answers.
+      llama.cpp's server does not, but many clients of OpenAI's count on it.
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
       `--voice-text`.
-- [ ] The same for Qwen3-TTS.
-- [ ] ZONOS3 and VoxCPM2 as fast as llama.cpp, which takes 10 percent less time on eight cores of an i7-14700K.
+- [x] The same for Qwen3-TTS, with the `mmproj` files that have the encoder of its codes.
+- [x] Long texts of Fish S2 Pro in parts, with several speakers, as Drama 3's.
+- [x] ZONOS3 and VoxCPM2 as fast as llama.cpp: they are 1.1 and 1.3 times as fast now, on eight cores of an i7-14700K,
+      by the faster multiply of floats and the activations on the vector kernels. The ten measured are all ahead.
 - [ ] NPUs. Every vendor has its own toolkit (Rockchip RKNN, Qualcomm QNN and Hexagon, Intel OpenVINO, Huawei CANN,
       Apple Core ML), so each one is a backend of its own. Apple's Neural Engine is the first candidate here. The
       A733's NPU cannot run language models ([DEVELOPMENT.md](DEVELOPMENT.md) says why).
@@ -146,7 +168,8 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] RISC-V's vector kernels timed on a board, against the portable ones and llama.cpp, and with every release from
       then on. The first is to be an Orange Pi with SpacemiT's K1.
 - [ ] SpacemiT's matrix instructions, which four of the K1's eight cores have. They need the board.
-- [ ] RISC-V vectors for rows of NVFP4, Q1_0 and Q2_0, and for the low-bit formats without decoding them first.
+- [x] RISC-V vectors for rows of NVFP4, Q1_0 and Q2_0, the last formats that were left to portable code.
+- [ ] RISC-V vectors for the low-bit formats without decoding them first.
 
 ### Every model on GPUs
 
@@ -179,7 +202,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] Encoders: BERT and its relatives, Jina's, and T5.
 - [x] Control vectors on Vulkan.
 - [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
-- [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant), and the hidden states that they read of a model on a GPU.
+- [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant, prediction blocks), and the hidden states that they read of a
+      model on a GPU.
 - [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.
 - [ ] The same on Metal (`Feature::Embeddings`): its attention shaders read the end of each row.
 - [ ] What few models have: norms inside of blocks (BitNet), blocks that run several times (Nanbeige, HRM-Text), adapters
@@ -191,6 +215,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card, and as the file has it on Metal.
 - [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones. They are kept
       as 8-bit integers there today, which takes more memory.
+- [ ] Weights stored times a Hadamard matrix (Bonsai 2) on GPUs, which takes a shader for the transform.
 - [x] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
       and a single row convolved inside the scan.
 - [x] Only the most likely tokens read from a GPU behind a slow bus, where the sampler needs no more.
@@ -198,7 +223,10 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       as llama.cpp's CUDA build: fewer steps that wait for each other in their layers
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
-- [ ] An 8-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
+- [ ] An 8- or 4-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
+- [ ] Guessing ahead that pays on GPUs. A batch of guesses takes about as long there as its tokens one by one: Llama 3.2
+      1B copies a list at 358 tokens a second on an RTX 5060 Ti with 376 of 420 guesses right, and at 365 without.
+      The logits of every guessed row are read back whole, where a single row gives its best 128.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
 - [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
       two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates about
@@ -214,10 +242,24 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 ### Later, for models
 
+- [x] The first part of what llama.cpp has gained between b12870 and b13642: the architectures `aion` and
+      `bienenelfe1`, the weight format PTQ1_0, and weights stored times a Hadamard matrix (Bonsai 2).
+- [x] The architecture `ergo`, whose experts have a norm each.
+- [x] The decision models Clef 2 and Clef Omni, images and sounds in Clef's questions, and images for Qwen 4 Exp.
+- [x] The architecture `quark`, whose blocks run a short convolution beside attention and take parts of the first
+      block's values.
+- [ ] The rest of it: the architectures `cohere_asr_v2` and `nemochonk`, the encoders `cohere_asr_v2`, `fish_rt_a` and
+      `reverb_spkenc`, and the voices of Reverb and Phonon.
+- [ ] The other 15 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
+      to read the options and a calibration of its own. SmaLLM has Clef, Clef Omni and vLLM's Decision 2.
+- [x] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's
+      do.
+- [x] How words begin where a file says it (`tokenizer.ggml.metaspace.prepend_scheme`), and the tokenizer of the Carbon
+      models, which cuts DNA into pieces of six letters.
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
       them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
       Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
-- [ ] The other kinds of DFlash draft models (DFlash 2, DSpark, LiLiCorr), and draft models for targets with several
+- [ ] The DSpark head of Inkling 2, which carries a state from place to place, and draft models for targets with several
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
       transformers (`tools/reference/hf.py`) and AI BunCho's Japanese novel model of 6B.
@@ -231,7 +273,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       attention, hyper-connections, diffusion, decision, draft and speech models
 - [x] GPUs: Vulkan and Metal, several at once, and models split between GPUs and the CPU, without a dependency
 - [x] The numbers of llama.cpp's Vulkan, CUDA and Metal builds and of Ollama, on the same GPUs, in PARITY.md
-- [x] Twenty-eight weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
+- [x] 31 weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
       exactly as in ggml
 - [x] Kernels for AVX2, AVX-VNNI, AVX-512 VNNI, NEON and the ARM dot product extension
 - [x] Prompt reading in packed tiles
@@ -254,7 +296,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
 - [x] FreeBSD, OpenBSD, NetBSD, DragonFly BSD, illumos, Solaris and Haiku: `install.sh` installs it there, and CI runs
       the tests in virtual machines
-- [x] Tagged releases, the latest 0.8.3
+- [x] Tagged releases, the latest 0.8.4
 
 ## Fixes from board testing
 
@@ -304,13 +346,18 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] Vector kernels for RISC-V, for version 1.0 of the extension and registers of any size.
 - [ ] NEON kernels for 32-bit ARM.
 - [x] NEON kernels for IQ1, IQ2, IQ3, Q1_0, Q2_K and Q3_K, and AVX2 kernels for Q1_0.
-- [ ] NEON kernels for the ternary formats, TQ1_0 and TQ2_0.
+- [x] NEON kernels for the ternary formats, TQ1_0 and TQ2_0, and an AVX2 one for TQ1_0, which was decoded by the
+      portable code: 131 to 25 picoseconds per weight on the i7-14700K.
+- [x] Tile fills for these two, Q1_0, Q4_1 and Q5_1 on both, the last formats that took the portable one. They take
+      18 to 45 picoseconds per weight on the i7-14700K, from 516 to 1,070, and prompts come 1.2 to 1.4 times as fast.
+- [ ] Those timed on an ARM board. They ran in an emulator only.
 - [x] `--cpus`, to run on a chosen set of CPUs (one cluster) without `taskset`, as llama.cpp's `--cpu-range` does.
       Linux and Android.
 - [x] `--mlock`, opt-in, to keep the weights resident on boards with slow storage. On an SD card, pages dropped
       under memory pressure are slow to read again (6.2 GB takes about 95 seconds at 65 MB/s). Unix systems only.
-- [ ] `--mlock` on Windows, through `VirtualLock`.
-- [ ] Reading ahead at load (`MADV_WILLNEED`). Low value: at most 15 percent off a cold start from an SD card.
+- [x] `--mlock` on Windows, through `VirtualLock`.
+- [x] Reading ahead at load (`MADV_WILLNEED`), on Linux and Android. The first token of a model that is not in memory
+      yet comes 10 to 50 percent sooner from an NVMe drive. From an SD card at most 15 percent, not measured.
 
 ## Models
 
@@ -345,11 +392,13 @@ What is left for GPUs and NPUs is at the top of this page.
       llama.cpp b12711's on modernbert-embed-base and gte-reranker-modernbert-base.
 - [x] LoRA adapters (`--lora file.gguf:scale`), read in place. The logits of five architectures with a random adapter
       match llama.cpp b12711's (`tools/reference/tiny.py`).
-- [ ] Adapters of embeddings and of stacked experts, adapters that a sequence of tokens turns on (aLoRA), and scales
-      per request (llama-server's `/lora-adapters`).
+- [x] Adapters of embeddings and of stacked experts, whose logits match llama.cpp's (c2d2fc6) in floats, adapters that
+      a sequence of tokens turns on (aLoRA), and scales per request and for the server (`lora`, `/lora-adapters`).
+- [ ] Conversations with adapters of different scales in one batch. They take turns today, as in llama-server.
 - [x] Control vectors (`--control-vector file.gguf:scale`), checked against llama.cpp b12711 on four architectures.
 - [x] The weight formats NVFP4, Q1_0 and Q2_0, with AVX2 and NEON kernels for NVFP4 and Q2_0.
-- [ ] The weight format F8_E4M3, which llama.cpp added after b11846.
+- [x] The weight format F8_E4M3, with the factors of its rows. The logits of a dense model and of one with experts
+      match llama.cpp's (c2d2fc6).
 - [x] Models split across several GGUF files (`-00001-of-00004.gguf`), the way large models ship. `pull` gets all
       the files, and they are mapped as one.
 
@@ -363,12 +412,15 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] Grammars, tools, every sampler, the thinking switch and the model file's sampling defaults in the C API and the
       Python binding: `smallm_request` takes the server's JSON requests. Also sibling sessions, saved contexts,
       embeddings and reranking.
-- [ ] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger.
+- [x] Token literals in GBNF (`<[1234]>`, `<think>`), and grammars that only start at a trigger, a token or a word
+      (`grammar_lazy`, `grammar_triggers`).
 - [x] Forced text evaluated ahead. Where a grammar leaves one choice, such as the names of a JSON object, the tokens
       are guessed and evaluated together.
 - [x] Jinja chat templates, the default for every model whose template runs. On llama.cpp's 78 templates the output
       is jinja2's, and prompts are llama-server's on eight models. `--no-jinja` goes back to the built-in formats.
-- [ ] Reasoning shown to the model again in a chat, where its template asks for it. The chat keeps answers only.
+- [x] Reasoning shown to the model again in a chat, where its template asks for it, and kept in later turns where the
+      template has a switch for that (LFM3, GLM-4.7, DeepSeek V4, Nemotron 3 Nano), as in llama.cpp. LFM3's context is
+      used again as it is then: 200 of 200 tokens in a third turn, against 44 of 134.
 - [x] More samplers: Mirostat 1 and 2, typical, XTC, top-n-sigma, dynamic temperature, presence and frequency
       penalties, and a bias on chosen tokens, in llama.cpp's order and with its option names.
 - [x] DRY, llama.cpp's sampler against repeated sequences, and adaptive-p. DRY's penalties match llama.cpp b12711's
@@ -381,9 +433,23 @@ What is left for GPUs and NPUs is at the top of this page.
       times, and prose no slower (i7-14700K, 8 threads).
 - [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
       measured while generating, so it should stop where it does not pay.
-- [x] EAGLE-3, DFlash and Gemma 4's assistant as draft models (`--model-draft`). Checked on small random models, no real
-      file was tried.
-- [ ] Multi-token prediction heads as drafters.
+- [x] EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr and Gemma 4's assistant as draft models (`--model-draft`). All are
+      checked against llama.cpp on small random models. Real files were tried of DFlash 2 (Muse Glimmer 1.5) and DSpark
+      (LFM2.5 1.2B, LFM3 1.7B, MiniCPM5 2B). No small one of LiLiCorr was found.
+- [x] Guessing with recurrent states: Qwen3.5, Granite 4 H, Falcon-H1, Mamba, RWKV and others. Those that make
+      one row of a few in their cache (DeepSeek V4, Hy 4, Qwen 4 Exp) still take one token at a time, and so do recurrent
+      blocks on GPUs.
+- [x] Up to 15 guesses at a time, and 16 conversations in a batch. Both were bound to 7 rows, since more took the
+      prompts' kernels, which round in another way.
+- [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take
+      12 to 17 percent less time than with a fixed threshold, reckoned from the times of single steps.
+- [x] Multi-token prediction heads as drafters, for Qwen3.5 to 3.8 with and without experts: the block in a model's
+      own file by default, one in a file of its own with `--model-draft`. Checked against llama.cpp on small random
+      models, and on Qwen3.5 0.8B and 2B.
+- [x] Draft models with several conversations at once. They take turns with the steps, which wait for them.
+- [ ] The same heads of the 18 other architectures that llama.cpp runs them for: Qwen3-Next, GLM, DeepSeek, Hunyuan,
+      MiMo V2, Step 3.5, Nemotron, Cohere 2 MoE, Mellum and others.
+- [ ] Draft models of several conversations run as one batch, where eight or more get nothing from them today.
 - [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
       instead of 3.8.
@@ -392,8 +458,17 @@ What is left for GPUs and NPUs is at the top of this page.
       at 2,000 tokens and reads prompts 9 percent slower, Llama 3.2 1B 2 and 3 percent (i7-14700K, 6 threads).
 - [x] The 8-bit cache measured on an ARM board. It is free on the A733: Qwen3 0.6B with a 1,500-token prompt reads
       44.1 and generates 13.0 tokens per second, and 43.4 and 12.9 with 16-bit floats, in 116 MB instead of 206 MB.
-- [ ] Faster prompts with the 8-bit cache on x86: products of four queries at a time, and AVX-VNNI.
-- [ ] A 4-bit key/value cache.
+- [x] Faster attention for prompts, with every type of cache: some tokens go through the context together, 64
+      positions at a time, with the matrix multiply of the image encoders. On one core of an i7-14700K attention takes
+      1.5 to 2.5 times less time. The threads also share out the writing of keys and values, which makes the 8-bit cache
+      as fast as the 16-bit one: 1,095 and 1,117 tokens per second for 2,000 tokens of Qwen3 0.6B on 6 threads, 820 and
+      890 before.
+- [x] A 4-bit key/value cache (`--cache-type q4`), in 29 percent of the memory at long contexts. Full chunks of 256
+      positions are packed without the mean of their keys, and the first rows and the latest chunk stay in 8 bits. The
+      perplexity of nine models moves by less than half a percent. At 8,000 tokens Qwen3 0.6B writes 48.0 tokens per
+      second with it, 37.8 with 8 bits and 27.6 with 16, and reads the prompt 10 percent slower than with 16
+      (i7-14700K, 6 threads).
+- [ ] The 4-bit cache measured on an ARM board.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the
       point where the answer starts. On Gemma 3 270M, 84 MB became 38 MB at 3,964 tokens. High value on boards:
@@ -505,25 +580,41 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Endpoints for embeddings and reranking.
 - [x] Several requests at once, each in a context of its own, with their tokens in one batch. Four clients of Llama
       3.2 1B get 183 tokens per second together where one gets 53, against llama-server's 169 and 49 (i7-14700K, 8
-      threads). An answer does not depend on what else runs.
+      threads), and 16 of LFM2.5 1.2B get 396. An answer does not depend on what else runs.
 - [ ] Batches of several conversations for RWKV and Inkling, whose steps take turns today.
 - [x] A prompt's beginning, such as the same instructions, shared between contexts instead of read again in each, and
       its memory too. Four chats at once that begin with 1,200 tokens of instructions take 1.7 seconds instead of 6.7
       on Llama 3.2 1B, and 86 MB instead of 180 (i7-14700K, 8 threads). Models with windows or states cannot yet.
 - [x] Several answers to one request (`n`), at the same time, from one reading of the prompt. Four take 0.47 seconds
       where one takes 0.17 (Llama 3.2 1B, short answers, i7-14700K, 8 threads).
-- [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template and
-      held to the tools' schemas. Tried on Qwen3, Llama 3.2, LFM2.5 and Granite 4.0, and on Gemma 3 and SmolLM2, whose
-      templates have no tools.
-- [ ] Tool calls tried on real gpt-oss, Gemma 4, Mistral, DeepSeek, LFM3 and Inkling models. Their syntax is learned
-      from their templates, and the tests cover reading it.
-- [ ] Arguments of a tool call streamed as they are written. A call comes in one piece today.
+- [x] Tool calls (`tools`, `tool_choice`, `parallel_tool_calls`), in a syntax learned from each model's template. Tried
+      on Qwen3, Qwen3.5, Llama 3.2, LFM2, LFM2.5, LFM3, Granite 4.0, Gemma 4, gpt-oss and Inkling 2 Mini, and on Gemma
+      3 and SmolLM2, whose templates have no tools.
+- [x] Calls held to the tools' schemas in every notation: JSON, markers around each argument (LFM3, Qwen3-Coder, GLM),
+      Python's (LFM2), Gemma 4's, and those that a header announces (gpt-oss, Inkling, Muse). What the 77 chat
+      templates in llama.cpp's repository write of calls fits, and is read back as it was.
+- [x] The messages of Muse Glimmer and Muse Spark, which say to whom they go: themselves, the user or a tool. Tried on
+      Muse Glimmer 1.5 30B.
+- [x] The schema of a JSON answer shown to the models whose templates have a place for it.
+- [ ] Calls in MiniMax M3's notation. Its template shows tools, but how it writes calls is not learned, since a tag has
+      the name of an argument in its end as well, and lists and objects are tags within tags. It is told about tools in
+      words. The smallest files of it take 129 GB.
+- [ ] Tool calls tried on real Mistral and DeepSeek models. Their syntax is learned from their templates, and the tests
+      cover reading it.
+- [x] Arguments of a tool call streamed as they are written, in OpenAI's, Anthropic's and the realtime API. Ollama's API
+      has whole calls.
 - [ ] Tools in the chat and the one-shot command, with MCP servers.
-- [ ] An endpoint for code infill.
+- [x] Filling gaps in code: `/infill`, a `suffix` in OpenAI's and Ollama's requests, and the sampling step for it. On
+      three models the prompts are llama.cpp's to the token.
+- [x] llama.cpp's own endpoints, with its fields and answers: `/completion`, `/embedding` and the rest. Several prompts
+      in one request, as texts or tokens.
 - [x] The Anthropic Messages API, with tools, thinking and streams, and counting tokens.
-- [ ] The OpenAI Responses API.
+- [x] The OpenAI Responses API, with tools, reasoning, images and streams, and counting tokens. Responses are not
+      stored.
 - [x] Text to speech (`/v1/audio/speech`), as WAV or 16-bit samples.
-- [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, with the models above.
+- [x] Transcription (`/v1/audio/transcriptions`), as JSON or text, whole or as it is written, with the models above.
+      Those that learned to transcribe are asked in the words they learned.
+- [x] The Realtime API, over a WebSocket. Its other way to connect, WebRTC, needs encryption and Opus.
 - [x] Several models, loaded and unloaded on demand: `smallm serve a.gguf b.gguf`, or `smallm serve` for every one that
       is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for
@@ -537,6 +628,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] Converting and quantizing models, with importance matrices. Today the GGUF file comes from elsewhere.
 - [x] `smallm perplexity`, which scores a text as `llama-perplexity` does. On eight models the two agree within
       0.2 percent, and within 2 percent on LFM2.5 350M, whose rounding noise is that large in both engines.
-- [ ] The other evaluation tools (HellaSwag, WinoGrande, multiple choice, KL divergence).
+- [x] The other evaluation tools: HellaSwag, WinoGrande, multiple choice (MMLU, ARC, TruthfulQA) and the KL divergence,
+      from llama.cpp's files. With Qwen3 0.6B in floats, 100 questions of HellaSwag get llama.cpp's answers one by one.
+      With the Q4_K_M file they take 22 seconds instead of 30 (i7-14700K, 8 threads, best of two).
 - [ ] Bindings beyond Python, starting with Node.js and Go.
 - [ ] A `no_std` core, for boards without an operating system.

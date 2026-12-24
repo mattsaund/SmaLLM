@@ -15,9 +15,16 @@
 //! temperature (`mtmd_gen_inp_default`: "TODO: handle this on graph"). The
 //! model's code draws them at its `subtalker_temperature` of 0.9, and this
 //! follows the model.
+//!
+//! Files made since llama.cpp knows it also hold the encoder of the model's
+//! codec, a Mimi of 16 codebooks, which reads a recording as codes
+//! ([`Qwen3Tts::codes_of`]). A voice is cloned more closely with them: the
+//! talker reads the recording's words and frames as if it had just spoken
+//! them.
 
 use super::super::Projector;
 use super::dac::{Dac, DacFamily};
+use super::mimi::{Encoder, Gelu, Rope, SplitRvq};
 use super::predictor::{self, Cache, CodeFrame, CodeSampling, Nucleus, Stack};
 use crate::error::{Error, Result};
 use crate::model::Linear;
@@ -25,6 +32,10 @@ use crate::model::Linear;
 /// The rotary base of the code predictor, from the model's
 /// `code_predictor_config`. The files do not hold it.
 const ROPE_BASE: f64 = 1_000_000.0;
+
+/// The heads of the encoder's transformer, which the files do not hold
+/// either.
+const ENCODER_HEADS: usize = 8;
 
 /// Qwen3-TTS's synthesizer, bound to the tensors of a file.
 pub struct Qwen3Tts {
@@ -108,6 +119,50 @@ impl Qwen3Tts {
     /// The decoder of its codes.
     pub fn codec(&self) -> &Dac {
         &self.codec
+    }
+
+    /// Whether the file has the encoder that [`codes_of`](Self::codes_of)
+    /// runs.
+    pub fn reads_sound(projector: &Projector) -> bool {
+        let file = projector.gguf();
+        file.tensor("a.gen.enc.quant.rest.codebook.weight")
+            .is_some()
+    }
+
+    /// The codes of `samples`, a recording at 24 kHz: a frame of them for
+    /// each 80 ms, the last one filled up.
+    pub fn codes_of(&self, projector: &Projector, samples: &[f32]) -> Result<Vec<u32>> {
+        let encoder = Encoder::bind_with(
+            projector,
+            "a.gen.enc.tfm",
+            ENCODER_HEADS,
+            Gelu::Erf,
+            Rope::Halves,
+        )?;
+        let quantizer = SplitRvq::bind(projector, "a.gen.enc.quant", encoder.width())?;
+        if quantizer.count() != self.codec.groups()
+            || quantizer.bins() > self.entries.min(self.first.rows)
+            || encoder.frame_samples() != self.codec.samples_per_frame()
+        {
+            return Err(Error::format("the codec's encoder is not the decoder's"));
+        }
+        quantizer.encode(projector, &encoder.encode_clip(projector, samples))
+    }
+
+    /// The row that the talker reads of the frame of `codes`: the sum of the
+    /// rows of its codes, the first in the talker's table and each other in
+    /// that of its place.
+    pub fn row(&self, projector: &Projector, codes: &[u32]) -> Vec<f32> {
+        let map = projector.gguf().mapping();
+        let mut sum = vec![0.0f32; self.width()];
+        let mut row = sum.clone();
+        super::super::vision::read_row(map, &self.first.matrix, codes[0] as usize, &mut sum);
+        for (place, &code) in codes[1..].iter().enumerate() {
+            let at = place * self.entries + code as usize;
+            super::super::vision::read_row(map, &self.tables.matrix, at, &mut row);
+            sum.iter_mut().zip(&row).for_each(|(s, r)| *s += r);
+        }
+        sum
     }
 
     /// The codes of a frame whose first code the talker picked, `code0`,
@@ -270,6 +325,8 @@ mod tests {
         for (got, want) in frame.row.iter().zip(&sum) {
             assert!((f64::from(*got) - want).abs() < 1e-5);
         }
+        assert_eq!(synth.row(&projector, &frame.codes), frame.row);
+        assert!(!Qwen3Tts::reads_sound(&projector));
         // The codes make a wave.
         let wave = synth
             .codec()

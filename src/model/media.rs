@@ -509,6 +509,20 @@ impl Prompt {
         self.tokens.is_empty()
     }
 
+    /// The prompt in parts that are read one after another: each piece of
+    /// media, and the tokens between them, at most `most` at a time.
+    pub(super) fn runs(&self, most: usize) -> Vec<Run<'_>> {
+        let tokens = |range: std::ops::Range<usize>| self.tokens[range].chunks(most);
+        let (mut runs, mut at) = (Vec::new(), 0);
+        for placed in &self.media {
+            runs.extend(tokens(at..placed.start).map(Run::Tokens));
+            runs.push(Run::Media(&placed.media));
+            at = placed.end();
+        }
+        runs.extend(tokens(at..self.len()).map(Run::Tokens));
+        runs
+    }
+
     /// The media whose rows include place `index`.
     pub fn media_at(&self, index: usize) -> Option<&Placed> {
         self.media
@@ -584,6 +598,22 @@ impl Prompt {
     }
 }
 
+/// A part of a prompt. See [`Prompt::runs`].
+pub(super) enum Run<'p> {
+    Tokens(&'p [u32]),
+    Media(&'p Arc<Media>),
+}
+
+impl Run<'_> {
+    /// The places it takes in a context.
+    pub fn places(&self) -> usize {
+        match self {
+            Run::Tokens(tokens) => tokens.len(),
+            Run::Media(media) => media.len(),
+        }
+    }
+}
+
 /// A piece of media in a context, and the rotary positions it takes there.
 #[derive(Clone, Debug)]
 pub(super) struct Span {
@@ -604,9 +634,64 @@ impl Span {
     }
 }
 
+/// The rotary positions of some places of a text with `media`, as M-RoPE's
+/// four numbers: a row of media is where its media placed it, and text at its
+/// place less the lag of the media before it, in all four.
+pub(super) fn axes(media: &[Span], places: std::ops::Range<usize>) -> Vec<[u32; 4]> {
+    let mut axes = Vec::with_capacity(places.len());
+    let mut lag = 0;
+    // The first place that is left.
+    let next = |axes: &Vec<[u32; 4]>| places.start + axes.len();
+    for span in media {
+        let text = next(&axes)..span.start.min(places.end);
+        axes.extend(text.map(|place| [(place - lag) as u32; 4]));
+        let rows = next(&axes)..span.end().min(places.end);
+        if !rows.is_empty() {
+            let all = span.media.axes(span.start - lag);
+            axes.extend_from_slice(&all[rows.start - span.start..rows.end - span.start]);
+        }
+        lag += span.lag();
+    }
+    let text = next(&axes)..places.end;
+    axes.extend(text.map(|place| [(place - lag) as u32; 4]));
+    axes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_after_an_image_are_as_far_as_its_longer_side() {
+        let image = |start: usize, width: usize, height: usize| {
+            let rows = vec![0.5; width * height];
+            let layout = Layout::Grid { width, height };
+            let media = Arc::new(Media::new(rows, 1, layout, 3).unwrap());
+            let positions = media.positions(true);
+            Span {
+                start,
+                media,
+                positions,
+            }
+        };
+        // Two places, an image of six, three places, and one of four.
+        let spans = [image(2, 3, 2), image(11, 2, 2)];
+        let all = axes(&spans, 0..17);
+        let text = |at: u32| [at; 4];
+        let mut expected = vec![text(0), text(1)];
+        expected.extend([[2, 2, 2, 0], [2, 2, 3, 0], [2, 2, 4, 0]]);
+        expected.extend([[2, 3, 2, 0], [2, 3, 3, 0], [2, 3, 4, 0]]);
+        expected.extend([text(5), text(6), text(7)]);
+        expected.extend([[8, 8, 8, 0], [8, 8, 9, 0], [8, 9, 8, 0], [8, 9, 9, 0]]);
+        expected.extend([text(10), text(11)]);
+        assert_eq!(all, expected);
+        for start in 0..17 {
+            for end in start..=17 {
+                assert_eq!(axes(&spans, start..end), all[start..end], "{start} {end}");
+            }
+        }
+        assert_eq!(axes(&[], 3..5), [text(3), text(4)]);
+    }
 
     fn media(rows: usize, id: u64) -> Arc<Media> {
         let layout = Layout::Grid {

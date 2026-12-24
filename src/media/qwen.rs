@@ -45,7 +45,6 @@ use std::sync::Arc;
 use super::resize::{self, Filter};
 use super::vision::{Common, bicubic_positions, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
@@ -199,9 +198,7 @@ impl GlmMerger {
         vit::multiply(projector, &joined, merged, &mut [(&self.fc, &mut mapped)]);
         let mut normed = vec![0.0f32; mapped.len()];
         vit::layer_norm_rows(projector, &mapped, &self.norm, 1e-5, &mut normed);
-        normed
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut normed);
         let hidden = self.up.rows;
         let (mut up, mut gate) = (vec![0.0f32; count * hidden], vec![0.0f32; count * hidden]);
         vit::multiply(
@@ -210,18 +207,7 @@ impl GlmMerger {
             merged,
             &mut [(&self.up, &mut up), (&self.gate, &mut gate)],
         );
-        let kernels = projector.kernels();
-        for (gate, up) in gate.chunks_mut(hidden).zip(up.chunks(hidden)) {
-            match self.clamp {
-                Some(limit) => {
-                    for (value, &up) in gate.iter_mut().zip(up.iter()) {
-                        let gate = value.min(limit);
-                        *value = gate / (1.0 + (-gate).exp()) * up.clamp(-limit, limit);
-                    }
-                }
-                None => kernels.silu_mul(gate, up),
-            }
-        }
+        vit::gate_within(projector, self.clamp, &mut gate, &up);
         let mut out = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &gate, hidden, &mut [(&self.down, &mut out)]);
         out
@@ -391,7 +377,7 @@ impl Qwen {
                     true => image.clone(),
                     false => resize::resize_torch(image, inner_w, inner_h, Filter::Bicubic),
                 };
-                (width, height, on_canvas(&inner, width, height))
+                (width, height, resize::on_canvas(&inner, width, height))
             }
             false if self.youtu => {
                 let (width, height) = youtu_size(
@@ -541,10 +527,7 @@ impl Qwen {
         let count = x.len() / merged;
         let mut middle = vec![0.0f32; count * up.rows];
         vit::multiply(projector, x, merged, &mut [(up, &mut middle)]);
-        let ones = vec![1.0f32; up.rows];
-        for row in middle.chunks_mut(up.rows) {
-            projector.kernels().gelu_mul(row, &ones);
-        }
+        vit::activate(projector, Activation::Gelu, &mut middle);
         let mut out = vec![0.0f32; count * down.rows];
         vit::multiply(projector, &middle, up.rows, &mut [(down, &mut out)]);
         out
@@ -684,18 +667,6 @@ fn glm5_canvas(
     let inner_h = ((height as f64 * scale).floor() as usize).clamp(1, canvas_h);
     let inner_w = ((width as f64 * scale).floor() as usize).clamp(1, canvas_w);
     ((canvas_w, canvas_h), (inner_w, inner_h))
-}
-
-/// `image` at the top left of a black canvas of `width` by `height`.
-fn on_canvas(image: &Image, width: usize, height: usize) -> Image {
-    if (image.width(), image.height()) == (width, height) {
-        return image.clone();
-    }
-    let mut pixels = vec![0u8; width * height * 3];
-    for (line, row) in image.pixels().chunks(image.width() * 3).enumerate() {
-        pixels[line * width * 3..][..row.len()].copy_from_slice(row);
-    }
-    Image::new(width, height, pixels).expect("the sizes were made for the pixels")
 }
 
 /// The size Youtu-VL's processor resizes an image to: each side scaled
@@ -851,6 +822,8 @@ fn patch_kernels(
             cols,
             offset: 0,
             row_bytes: cols * 4,
+            scales: None,
+            fold: None,
         },
         first_row: 0,
         rows: width,

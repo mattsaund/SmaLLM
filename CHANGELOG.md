@@ -3,6 +3,265 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.4 - 2026-12-24
+
+- **Files made with the newest llama.cpp load.** Since December 15, 2026, its
+  programs write four dimensions for every tensor, with ones at the end. SmaLLM
+  0.8.3 and before refuse such files: "has shape [1024, 151936, 1, 1], expected
+  [1024, 151936]".
+- **Long prompts are read faster.** The tokens of a prompt go through the context
+  together, a block of positions at a time, where each read all of it again. On
+  an i7-14700K Qwen3 0.6B reads 2,000 tokens 1.2 times as fast and 8,000 twice
+  as fast, and Llama 3.2 1B 8,000 tokens 1.3 times. With the 8-bit cache
+  prompts are read as fast as with 16-bit floats, where they took 9 percent
+  longer.
+- **The key/value cache can keep 4-bit integers**, with `--cache-type q4`. That
+  takes 29 percent of the memory of 16-bit floats at long contexts: 276 MB for
+  8,000 tokens of Qwen3 0.6B, where it was 940. Answers come faster too, 48.0
+  tokens a second there and 27.6 with 16 bits, and prompts are read 5 to 10
+  percent slower. Keys are packed without their mean and the first tokens keep 8
+  bits. The perplexity of the nine models measured moves by less than half a
+  percent. 3 is its number in the C API.
+- **Prism ML's ternary models run**, Bonsai 2 and 2.5, in each packing of their
+  files: PTQ1_0, PQ2_0 and Q2_0. Their weights are stored folded. Signs and a
+  Hadamard matrix spread each one over a block, so that -1, 0 and 1 hold it well,
+  and what a layer reads is folded the same way. SmaLLM 0.8.3 writes nonsense
+  from the Q2_0 files and refuses the others. The 27B model is a file of 6.3 GB
+  and writes 5.3 tokens a second on 8 cores of an i7-14700K.
+- **Aion 1.0, Aleph Alpha's Bienenelfe, Amazon's Ergo and Empero's Quark run.**
+- **Decision models see and hear.** Questions at `/v1/systemone` may be about
+  images and sounds, for models served with their `mmproj` file. Clef 2, which
+  is built like Qwen 4 Exp, and Clef Omni, like Qwen3-Omni, run. Qwen 4 Exp
+  itself takes images now, which it refused.
+- **The Carbon models run**, which read and write DNA. What stands between
+  `<dna>` and `</dna>` is cut into pieces of six bases, each a token.
+- Spaces go before words where a file says it, as files made since the end of
+  November 2026 can: before the prompt alone, or before every word. mmBERT has
+  one before every word, and its texts were read without them.
+- Tokens that a model's file says are never to be written, as files of Gemma 4
+  and MiniMax do, are never picked. Models whose images bring rows for several
+  layers, such as Qwen3-Omni, take sounds, which they refused.
+- **GroveMoE answers rightly.** Its second set of experts read what the first
+  had put out, where it was trained to read what came into the block. That was
+  wrong in every version so far.
+- EXAONE 4 has its window in every file that names one, Llama 4's files may say
+  which layers rotate, and Apertus 1.5 scores the first of its tokens only.
+  Falcon, MPT, GPT-NeoX (Pythia) and Spark 2.5 compute the GELU that they were
+  trained with, where an approximation of it moved their logits a little.
+- **Photos and sounds are read 1.1 to 3.3 times as fast** on the CPU, and faster
+  than llama.cpp reads them on all 16 encoders measured, 1.46 times on average.
+  Qwen3-ASR takes 138 ms for 11 seconds of speech on 8 cores of an i7-14700K,
+  from 293, and Gemma 4 507 ms for a photo, from 898. Attention, convolutions,
+  activations and norms run on the vector kernels and on all threads now, and
+  what an encoder makes is the same as before.
+- **Speech is made up to 1.7 times as fast**: ZONOS3 and Pocket TTS take 30
+  percent less time than in 0.8.3, Kokoro 25 and tiny-voca 40. All ten models
+  measured are ahead of llama.cpp now, ZONOS3 and VoxCPM2 too.
+- **Gaps in code are filled**, for editors that write at the cursor. `/infill`
+  takes the requests of llama.vim and other plugins for llama.cpp's server, and
+  OpenAI's completions and Ollama's `/api/generate` take a `suffix`. The
+  sampling step `infill`, which ends an answer in time, is there too.
+- **llama.cpp's own API**, with its fields and answers: `/completion`,
+  `/embedding` and the others, next to OpenAI's, Anthropic's and Ollama's.
+  `/embeddings` without `/v1` answers in llama.cpp's shape now.
+- A request for plain completions may have several prompts, as texts or as
+  tokens, which are answered at the same time.
+- The chances of tokens can be those after the sampling steps
+  (`post_sampling_probs`). For 55 settings, the odds are llama.cpp's within
+  0.4 percent, which a new test keeps so.
+- `usage` says how many tokens of a prompt were in the context already.
+- Llama 4 gets its images in the tiles of Meta's own processor: up to 16, in
+  the grid that enlarges the image least.
+- **The server speaks with every model that `smallm speak` has**, at
+  `/v1/audio/speech` and at llama.cpp's `/tts`. A request chooses the voice,
+  the language, the pace and the loudness, or sends a recording to clone. The
+  sound is sent as it is made when the request asks for a stream: the first of
+  ZONOS3's after a quarter of a second on 8 cores of an i7-14700K, where the
+  whole takes 1.1. `smallm speak -o - --stream` does the same into a pipe.
+- **Soprano reads numbers, dates, times, money, units and abbreviations.**
+  "Dr. Smith paid $2.5 million on 1/15/2026" reaches it in the words that it
+  learned from. It used to stumble over anything but plain words.
+- **ZONOS3 speaks at another pace or loudness** with `--speed` and
+  `--loudness`.
+- `GET /props` says what a model can do, as llama.cpp's server does, and
+  `/v1/models` what goes into it and comes out. A form may name one of several
+  models.
+- **Fish S2 Pro says texts of any length**, in parts that each follow the
+  earlier ones, with several speakers in a text: `<|speaker:0|>`,
+  `<|speaker:1|>` and so on before what each says. It used to stop after 48
+  seconds. Between two parts, Drama 3's codec now goes on where it was.
+- **Text is composed where a model's own tokenizer does so.** An `e` and an
+  accent after it reach Qwen, OLMo, Command R, MiniMax, ModernBERT and a dozen
+  other families as `é`, which is how they were trained. File names on a Mac
+  are written apart, for one. Unigram files that ask for it load now.
+  llama.cpp composes for those and for Raon.
+- **LFM3-Omni answers aloud**: `smallm run LFM3-Omni-2B --speech answer.wav`
+  has it write an answer and say it, by turns of about a second. The question may
+  be a recording (`--audio`), and `--session` keeps the conversation going. On 8
+  cores of an i7-14700K a second of the answer takes about 0.55 seconds.
+- **Conversations in real time**, at `/v1/realtime` of `smallm serve`, with the
+  events of OpenAI's Realtime API over a WebSocket. LFM3-Omni hears a question
+  and answers aloud, with the first sound after 0.3 seconds on 8 cores of an
+  i7-14700K. Other models talk in text. Hibiki interprets while someone still
+  speaks. With `?intent=transcription` every sound is written down.
+- **What someone says is written down while they say it**, by Voxtral Realtime and
+  LFM3-Audio, for as long as they speak. `smallm run --audio -` hears a WAV that
+  is still being recorded, from `arecord` for one, and
+  `/v1/realtime?intent=transcription` sends the text as it comes, as llama.cpp's
+  server does. LFM3-Audio needs a quarter of the time that the sound lasts, on 8
+  cores of an i7-14700K. It keeps its context where llama.cpp starts anew every
+  30 seconds, and it keeps the language of French and German speakers more often.
+- Both models write down recordings longer than their context, on the command line
+  and at `/v1/audio/transcriptions`, which knows Voxtral Realtime now.
+- **Models that learned to transcribe do it better**, since they are asked in the
+  words they learned. LFM2.5-Audio used to chat about a recording and writes it
+  down now. Qwen3-ASR's transcripts have no `language English<asr_text>` before
+  them, and it takes the `language` of a request. The most likely words are
+  written, unless a request or `--temp` sets a temperature.
+- `/v1/audio/transcriptions` streams the text as it is written, with `stream`,
+  and says how many tokens it took.
+- **LFM3-Omni speaks 18 languages**, in a female or a male voice, with
+  `--lang` and `--voice`.
+- **Qwen3-TTS clones a voice better when it knows the words** of the recording:
+  `--voice-text`, and `speaker_ref_text` in a request. Its `mmproj` file needs
+  the encoder for them, which the older ones do not have.
+- **Hibiki translates speech as it hears it**: `smallm speak hibiki-1b --audio
+  talk.wav` prints in English what someone says in French, and says it. A
+  recording may be as long as it likes. Moshi answers a recording in the same
+  way.
+- **Chatterbox Turbo says texts of any length**, a few sentences at a time. It
+  used to stop after 40 seconds. A stream of it has a sentence at a time: the
+  first of four after 1.5 s, where all of them take 5.1.
+- RISC-V's vectors take NVFP4, Q1_0 and Q2_0 as well now, so every weight
+  format has kernels for them.
+- **Models that are not in memory yet start sooner** on Linux and Android, since
+  their weights are read ahead. From an NVMe drive the first token of Llama 3.2
+  1B comes after 0.22 seconds in place of 0.28, and ERNIE 4.5 0.3B's after 0.08
+  in place of 0.16.
+- **`--mlock` works on Windows.**
+- **A request chooses its LoRA adapters.** `lora` in a request says how much of
+  each it wants, and `/lora-adapters` shows and sets what holds for the others,
+  as in llama.cpp's server. Conversations keep their contexts apart by it. The
+  library has `Session::set_adapters`, and the C API
+  `smallm_session_set_adapters`.
+- **Adapters that tokens turn on** (aLoRA) start where the prompt has their
+  tokens last, and the text before stays in the context. Adapters may change the
+  embeddings of tokens and the matrices of experts too.
+- **Calls of tools are streamed while the model writes them**, in OpenAI's and
+  Anthropic's APIs and in realtime sessions: the name at once, and then the
+  arguments piece by piece, whatever notation the model has. They came in one
+  piece at the end, which on a small board can be minutes after the start.
+- **Calls of tools fit the tools, whatever notation the model has.** From its
+  first word on, a call is held to the names of the tools, to the arguments that
+  are required and to the type of each value. That was so for calls in JSON. Now
+  it is for LFM3, Qwen3-Coder, GLM, LFM2, Gemma 4, gpt-oss, Inkling and the
+  others as well. LFM3 and Gemma 4 used to give a text where a tool wants a list.
+- `tool_choice` makes gpt-oss and Inkling call a tool too. One that names a tool
+  allows calls of that tool alone, and OpenAI's `allowed_tools` works in chats as
+  well. With `parallel_tool_calls` off, an answer ends after its first call.
+- A call that the token limit cuts off comes as far as it was written, as in a
+  stream. It came as text, with the model's markers in it.
+- With 13 of the 77 chat templates in llama.cpp's repository, some calls were
+  misread or missed: every call of Solar Open and GigaChat 3, a second one after
+  one without arguments (DeepSeek V3.2 and V4, MiniMax M2, K2 Horizon), and lists
+  or booleans (Kimi K3, Seed-OSS, MiniCPM5). All of them are read now.
+- **A chat keeps what the model thought**, and the model sees it again where
+  its template asks for that. LFM3, GLM-4.7 and others have a switch for it,
+  which is on now, as in llama.cpp. Such a chat goes on without reading the last
+  answer again. `--chat-template-kwargs '{"preserve_reasoning": false}'` turns
+  it off.
+- **Grammars can ask for tokens**, by name or number: `<think>`,
+  `<[1000,1005-1010]>`, or `!</think>` for any other. One that has the tokens
+  around a model's reasoning holds the reasoning as well, and quoted control
+  tokens such as `"<|channel|>final<|message|>"` are met by the tokens. With
+  `grammar_lazy` and `grammar_triggers`, a grammar holds from a token or a word
+  on, and `preserved_tokens` are shown, as in llama.cpp's server.
+- Models in 8-bit floats (F8_E4M3) run, as `convert_hf_to_gguf.py` writes them
+  from checkpoints in FP8.
+- **OpenAI's Responses API**, at `/v1/responses`, for coding agents and other
+  clients that speak that one: conversations as items, tools, images, reasoning
+  that can go back with the next request, JSON schemas, and streams with an event
+  for each step. `/v1/responses/input_tokens` counts a request's tokens.
+- `usage` in OpenAI's chats says how many tokens were reasoning, and
+  `reasoning_effort` takes `xhigh` and `max`. Whether a tool's schema is `strict`
+  is not shown to the model any more, which never learned what that means.
+- **System messages may stand anywhere in a chat**, as programs that work with
+  tools send them. 18 of the 77 chat templates in llama.cpp's repository refused
+  a second one or left one out without a word, among them those of Qwen3.5,
+  Mistral, DeepSeek R1 and gpt-oss.
+- Chats with K2 Horizon go on after the first answer, which its template refused.
+  What it thinks is told from what it answers, and its calls of tools are read.
+- **`smallm perplexity` asks questions**: HellaSwag's, WinoGrande's, and those of
+  MMLU, ARC and TruthfulQA, or one's own as lines of JSON. It also measures the KL
+  divergence, which says what quantizing cost a model (`--save-logits`,
+  `--kl-divergence`). The files are llama.cpp's, and so are the results.
+- **Muse Glimmer and Muse Spark** say to whom each message goes, and the engine
+  reads that now: what they think stays out of the answer, and their calls of
+  tools are read, streamed and held to the tools. Muse Glimmer 1.5 sees images,
+  through its own encoder.
+- Muse Glimmer reads a photo in 6.3 seconds on 8 cores of an i7-14700K, where it
+  took 62. Its network puts out many numbers next to zero, which processors are
+  slow to multiply. They are zero now, which no result shows.
+- Prompts for Muse Glimmer begin with its beginning token. Its files name one,
+  and SmaLLM left it out, as Inkling 2, whose text splits the same way, has none.
+- Tokenizers of the `qwen4` and `bilge` families.
+- **Three more kinds of draft models**, which are made for one big model and guess
+  its next tokens: DFlash 2, DSpark and LiLiCorr. `--model-draft` takes them. On 8
+  cores of an i7-14700K, Muse Glimmer 1.5 writes code at 4.5 tokens a second with
+  its own draft model and at 2.5 alone. Reckoned from the times of single steps,
+  six answers of LFM2.5 1.2B come twice as fast, and those of LFM3 1.7B and
+  MiniCPM5 2B 1.6 times. The answers are the same byte for byte.
+- **A draft model guesses as far as it pays.** What its work and its guesses take
+  is measured while it runs, and how sure it may be of itself. It rests where it
+  costs more than it wins, and what stood in the context before is guessed where
+  that wins more. By the same reckoning, those answers take 12 to 17 percent less
+  time than with the fixed threshold of before.
+- **Qwen3.5, Granite 4 H, Falcon-H1, Mamba and RWKV guess ahead too.** Their
+  recurrent states cannot take a token back, so they used to write one at a
+  time. An answer that repeats much of its prompt comes 1.1 to 6 times as fast.
+  Qwen3.5 0.8B returned one file with a small change at 328 tokens a second on an
+  i7-14700K, where it wrote 71 before. The text is the same.
+- **Models that bring a block to guess with use it.** Many files of Qwen3.5,
+  3.6 and 3.8 have one after their last block, for multi-token prediction. Over
+  eight questions Qwen3.5 0.8B writes 1.6 times as fast with it and 2B 1.7 times,
+  on an i7-14700K with other work to do. Code and edits come 2 to 4 times as
+  fast, and some chats no faster. The text is the same, and images may be in it.
+  It needs no option, and `--draft-max 0` turns it off. Where the block has a
+  file of its own (`mtp-*.gguf`), `--model-draft` takes that. In C there is
+  `smallm_session_use_predictor`, and `use_predictor` in Python.
+- **Draft models help several conversations at once.** Each used to fall out of
+  step with the others, which made two of them slower than without. They take
+  turns now. They also go on guessing after a conversation is loaded from a file,
+  and after a start that it shares with another.
+- **Up to 15 tokens are guessed at a time**, up from 6. Reckoned from the
+  times of single steps, answers that copy much of their prompt, as edits do,
+  come 14 percent faster with LFM2.5 1.2B and its draft model, and other answers
+  7 percent. `--draft-max` sets another limit. Inkling 2 guesses from its context
+  now too, which it never did.
+- **Up to 16 conversations share a batch** on the CPU, up from 7. Sixteen
+  at once get 396 tokens a second together from LFM2.5 1.2B on an i7-14700K, from
+  246 before, and 471 from Qwen3 0.6B, from 365. Their answers are still the same
+  to the last bit whatever else runs. Live transcripts take part in that.
+- **`--think max`** asks for the most effort that a model's template knows, as
+  `reasoning_effort` with `xhigh` or `max` does in a request. Muse and Inkling 2
+  have levels above high. `--think off` is the least for Muse Glimmer, which
+  always thinks.
+- **Templates that show a model the JSON it is asked for** get the schema: Muse,
+  DeepSeek V4, Kimi K3, Command A+ and Solar Open. Muse Glimmer thinks for 62
+  tokens before such an answer, where it thought for over 900 without.
+- **JSON and grammars hold in a chat with a model that is not to think**, as
+  Qwen3.5's small models by default, and LFM3 with `--think off`. No answer came:
+  the model could open its reasoning all the same, and wrote empty thoughts until
+  the limit.
+- **Q4_1, Q5_1, Q1_0, TQ1_0 and TQ2_0 read prompts 1.2 to 1.4 times as fast** on
+  an i7-14700K, where their weights are unpacked by vectors now, and TQ1_0 writes
+  1.7 times as fast. On ARM the two ternary formats have kernels of their own, and
+  all five the faster unpacking.
+- A file that a model writes with a call keeps the line break at its end, in the
+  16 notations that put values between tags without lines of their own.
+- An argument that is not valid UTF-8 is refused with a message. It used to
+  crash the program.
+
 ## 0.8.3 - 2026-12-22
 
 - **Songs.** YuE2 and MiniMax Music 3 sing with `smallm speak`, in stereo, in

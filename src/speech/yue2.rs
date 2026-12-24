@@ -40,12 +40,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::prompt::{TtsTemplate, song_parts};
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
 use crate::media::synth::yue2::STEPS;
-use crate::media::synth::{self, Mt19937, uniform_f64};
+use crate::media::synth::{self, Mt19937, OobleckState, uniform_f64};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
 
@@ -222,11 +222,12 @@ impl Writer<'_> {
 }
 
 /// YuE2's language model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Yue2 {
-    synth: Box<synth::Yue2>,
+    synth: Arc<synth::Yue2>,
     /// The blocks of the synthesizer's transformer.
     blocks: Arc<Model>,
-    template: TtsTemplate,
+    template: Arc<TtsTemplate>,
     /// What to write before the codes, one of [`MODES`].
     mode: usize,
     /// The marks around a score and around a song, and the token of the
@@ -274,12 +275,12 @@ impl Yue2 {
             .ok_or_else(|| Error::invalid("this model has no \"tts\" template for its prompt"))?;
         Ok(Yue2 {
             blocks: Arc::new(synth.blocks(projector, model)?),
-            template,
+            template: Arc::new(template),
             mode: 0,
             score: (find("<abc>")?, find("</abc>")?),
             song: (find("<|music_start|>")?, find("<|music_end|>")?),
             code,
-            synth,
+            synth: synth.into(),
         })
     }
 
@@ -325,16 +326,26 @@ impl Yue2 {
     /// The tokens of the prompt for `text`: up to `<abc>`, or up to the start
     /// of the song where the text has the score or none is wanted. Those of
     /// the instruction alone too, the start of what guides a song without a
-    /// score.
-    fn prompt(&self, model: &Model, text: &str) -> Result<(Vec<u32>, Vec<u32>)> {
+    /// score. A `raw` text is that prompt itself.
+    fn prompt(&self, model: &Model, text: &str, raw: bool) -> Result<(Vec<u32>, Vec<u32>)> {
         let text = text.replace("\r\n", "\n");
-        let text = checked(&text, MODES[self.mode])?;
-        let rendered = self.template.render(text, "", MODES[self.mode], None)?;
-        let parts: Vec<(&str, bool)> = rendered
-            .pieces()
-            .into_iter()
-            .map(|(piece, outside)| (piece, !outside))
-            .collect();
+        let rendered = match raw {
+            true => None,
+            false => {
+                let mode = MODES[self.mode];
+                Some(
+                    self.template
+                        .render(checked(&text, mode)?, "", mode, None)?,
+                )
+            }
+        };
+        let parts: Vec<(&str, bool)> = match &rendered {
+            Some(rendered) => {
+                let pieces = rendered.pieces().into_iter();
+                pieces.map(|(piece, outside)| (piece, !outside)).collect()
+            }
+            None => vec![(&text, true)],
+        };
         let tokenizer = model.tokenizer();
         let prompt = tokenizer.encode_parts(&parts, false);
         let ends = prompt.last();
@@ -352,19 +363,19 @@ impl Yue2 {
     }
 
     /// Writes and sings `text` in `session`, which goes on from what it holds
-    /// of the prompt. `on_token` is told how many codes there are after each
-    /// token and each step of the synthesizer, and returning false stops
-    /// there. `options.max_tokens` is the most codes, 9,000 for zero.
+    /// of the prompt. `report` is told how many codes there are after each
+    /// token and each step of the synthesizer, and says when to stop.
+    /// `options.max_tokens` is the most codes, 9,000 for zero.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
-        let (mut prefix, bare) = self.prompt(&model, text)?;
+        let (mut prefix, bare) = self.prompt(&model, text, options.raw)?;
         let n_ctx = session.n_ctx();
         // A song needs its marks and a code at least.
         if prefix.len() + 4 > n_ctx {
@@ -414,7 +425,7 @@ impl Yue2 {
                 }
                 history.push(token);
                 writer.read(&[token])?;
-                if !on_token(0) {
+                if !report.tell(0, &[]) {
                     finish = Finish::Canceled;
                     break;
                 }
@@ -469,7 +480,7 @@ impl Yue2 {
             }
             places.push(place);
             writer.read(&[self.code + place - 1])?;
-            if !on_token(places.len()) {
+            if !report.tell(places.len(), &[]) {
                 finish = Finish::Canceled;
             }
         }
@@ -487,9 +498,9 @@ impl Yue2 {
                 steps => steps,
             };
             let song = (&prefix[..], &codes[..]);
-            let latents = self.latents(session, projector, song, seed, steps, &mut on_token)?;
-            match latents {
-                Some(latents) => samples = self.synth.wave(projector, &latents)?,
+            let sung = self.sing(session, projector, song, seed, steps, report)?;
+            match sung {
+                Some(sung) => samples = sung,
                 None => finish = Finish::Canceled,
             }
         }
@@ -519,19 +530,20 @@ impl Yue2 {
         })
     }
 
-    /// The latents of `codes`, which `session` read after `prefix` and
-    /// before the end of the song, in `steps` steps from noise: from its own
-    /// cache where that is on this machine and the synthesizer's blocks have
-    /// room for the whole song, or a part at a time. `None` where `on_token`
-    /// said to stop.
-    fn latents(
+    /// The sound of `codes`, which `session` read after `prefix` and before
+    /// the end of the song. Their latents come first, in `steps` steps from
+    /// noise: from the session's own cache where that is on this machine and
+    /// the synthesizer's blocks have room for the whole song, or a part at a
+    /// time. `report` is told of each step and of each piece of the sound.
+    /// `None` where it said to stop.
+    fn sing(
         &self,
         session: &Session,
         projector: &Projector,
         (prefix, codes): (&[u32], &[u32]),
         seed: u32,
         steps: usize,
-        on_token: &mut dyn FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Option<Vec<f32>>> {
         // A part takes a place for each code as the language model reads it
         // and one for its latents, with the end of the song and the rows at
@@ -540,9 +552,10 @@ impl Yue2 {
         let most = (room.saturating_sub(prefix.len() + 3) / 2).max(1);
         let shares = codes.len() <= most && session.is_on_cpu();
         let mut rng = Mt19937::new(seed);
-        let mut latents = Vec::new();
+        let (mut samples, mut state) = (Vec::new(), OobleckState::default());
         let mut reader = None;
-        for part in codes.chunks(most) {
+        let mut parts = codes.chunks(most).peekable();
+        while let Some(part) = parts.next() {
             let mut blocks = match shares {
                 true => session.beside(&self.blocks)?,
                 false => {
@@ -563,16 +576,24 @@ impl Yue2 {
             let mut pass = |rows: &[f32], each: &mut dyn FnMut(usize, &[f32])| {
                 blocks.eval_together(rows, |index, state| each(index, state))
             };
-            let mut on_step = |_| on_token(codes.len());
-            let made = self
+            let mut on_step = |_| report.tell(codes.len(), &[]);
+            let latents = self
                 .synth
                 .latents(projector, noise, steps, &mut pass, &mut on_step)?;
-            match made {
-                Some(made) => latents.extend(made),
-                None => return Ok(None),
+            let Some(latents) = latents else {
+                return Ok(None);
+            };
+            let mut heard = |made: &[f32]| {
+                samples.extend_from_slice(made);
+                report.tell(codes.len(), &samples)
+            };
+            let last = parts.peek().is_none();
+            let synth = &self.synth;
+            if !synth.sound(projector, &latents, &mut state, last, &mut heard)? {
+                return Ok(None);
             }
         }
-        Ok(Some(latents))
+        Ok(Some(samples))
     }
 }
 

@@ -27,8 +27,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::scalar;
-use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors, Widen};
+use super::{
+    ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q4_BYTES, Q4Rows, Q8_GROUP, Q8Rows, Vectors,
+    Widen,
+};
 use crate::tensor::TensorType;
+use crate::tensor::f16::{bf16_to_f32, f16_to_f32};
 use crate::tensor::quant::{self, Group, Tile};
 
 /// Assembly with the vector extension: the lines, then the operands. Every
@@ -315,18 +319,31 @@ fn table(unit: Unit) -> Kernels {
         mix_rows_half,
         dot_rows_q8,
         mix_rows_q8,
+        dot_rows_q4,
+        mix_rows_q4,
         to_half,
         silu_mul,
         gelu_mul,
+        gelu_exact,
         softmax,
+        softmax_part,
+        to_q8: scalar::to_q8,
+        to_q4: scalar::to_q4,
+        hadamard: scalar::hadamard_blocks,
+        widen_rows_q8,
+        widen_rows_q4,
         gemm,
+        to_panel: scalar::to_panel,
         quantize,
         mul_f32,
         mul_f16,
         mul_bf16,
+        mul_f8,
         lone_rows: 1,
         widen_f16,
         widen_bf16,
+        widen_f8: scalar::widen_f8,
+        widen_q8,
         row_quant,
         row_quant4: |_| None,
         // A row for each byte of a register, 64 at the most.
@@ -744,6 +761,20 @@ unsafe fn dot_bytes(a: *const i8, b: *const i8, n: usize) -> i32 {
     out as i32
 }
 
+/// [`scalar::product_q8_impl`] with the integers of a group at a time.
+unsafe fn product_q8(query: &[i8], factors: &[f32], row: *const i8, scales: *const f32) -> f32 {
+    let mut sum = 0.0;
+    for (group, (query, factor)) in query.chunks(Q8_GROUP).zip(factors).enumerate() {
+        // SAFETY: the caller guarantees a row as long as the query, and a
+        // scale for every group of it.
+        unsafe {
+            let integers = dot_bytes(query.as_ptr(), row.add(group * Q8_GROUP), query.len());
+            sum += integers as f32 * (factor * *scales.add(group));
+        }
+    }
+    sum
+}
+
 /// See [`Kernels::dot_rows_any`], for rows of 8-bit integers.
 unsafe fn dot_rows_q8(
     queries: *const f32,
@@ -753,20 +784,90 @@ unsafe fn dot_rows_q8(
     scores: *mut f32,
     stride: usize,
 ) {
-    let product = |query: &[i8], factors: &[f32], row: *const i8, scales: *const f32| {
-        let mut sum = 0.0;
-        for (group, (query, factor)) in query.chunks(Q8_GROUP).zip(factors).enumerate() {
-            // SAFETY: the caller guarantees a row as long as the query, and
-            // a scale for every group of it.
-            unsafe {
-                let integers = dot_bytes(query.as_ptr(), row.add(group * Q8_GROUP), query.len());
-                sum += integers as f32 * (factor * *scales.add(group));
-            }
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q8_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |query, factors, row, scales| product_q8(query, factors, row, scales),
+        )
+    }
+}
+
+/// [`scalar::unpack_q4`]. Half a group fits in a register of any size.
+unsafe fn unpack_q4(packed: *const u8, groups: usize, out: *mut i8) {
+    for group in 0..groups {
+        // SAFETY: the caller guarantees `groups` packed groups, and room for
+        // their integers.
+        unsafe {
+            rvv!([
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v0, ({packed})",
+                "vand.vi v1, v0, 15",
+                "vsrl.vi v2, v0, 4",
+                "vadd.vi v1, v1, -8",
+                "vadd.vi v2, v2, -8",
+                "vse8.v v1, ({low})",
+                "vse8.v v2, ({high})",
+            ],
+                packed = in(reg) packed.add(group * Q4_BYTES),
+                low = in(reg) out.add(group * Q8_GROUP),
+                high = in(reg) out.add(group * Q8_GROUP + Q4_BYTES),
+            );
         }
-        sum
-    };
-    // SAFETY: forwarded contract.
-    unsafe { scalar::dot_rows_q8_with(queries, n_queries, rows, len, scores, stride, product) }
+    }
+}
+
+/// See [`Kernels::dot_rows_any`], for rows of 4-bit integers.
+unsafe fn dot_rows_q4(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        scalar::dot_rows_q4_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |query, factors, row, scales| product_q8(query, factors, row, scales),
+        )
+    }
+}
+
+/// See [`Kernels::mix_rows_any`], for rows of 4-bit integers.
+unsafe fn mix_rows_q4(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows handed on keep.
+    unsafe {
+        scalar::mix_rows_q4_with(
+            weights,
+            n_queries,
+            rows,
+            len,
+            outs,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |weights, some| mix_rows_q8(weights, n_queries, some, len, outs, stride),
+        )
+    }
 }
 
 /// See [`Kernels::mix_rows_any`], for rows of 8-bit integers.
@@ -811,6 +912,66 @@ unsafe fn mix_rows_q8(
                     );
                 }
             }
+        }
+    }
+}
+
+/// See [`Kernels::widen_rows`], for rows of 8-bit integers. The floats of a
+/// group fill eight registers of any size.
+unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
+    let groups = len.div_ceil(Q8_GROUP);
+    for index in 0..rows.n * groups {
+        let (row, at) = (index / groups, index % groups * Q8_GROUP);
+        // SAFETY: the caller guarantees `n` rows of `len` integers with a
+        // scale for each group of them, and room for as many floats.
+        unsafe {
+            rvv!([
+                "vsetvli zero, {len}, e32, m8, ta, ma",
+                "vle8.v v4, ({q})",
+                "vsext.vf4 v8, v4",
+                "vfcvt.f.x.v v8, v8",
+                "vfmul.vf v8, v8, {scale}",
+                "vse32.v v8, ({out})",
+            ],
+                q = in(reg) rows.values.add(row * len + at),
+                out = in(reg) out.add(row * len + at),
+                len = in(reg) Q8_GROUP.min(len - at), scale = in(freg) *rows.scales.add(index),
+            );
+        }
+    }
+}
+
+/// See [`Kernels::widen_rows`], for rows of 4-bit integers.
+unsafe fn widen_rows_q4(rows: &Q4Rows, len: usize, out: *mut f32) {
+    let groups = len.div_ceil(Q8_GROUP);
+    let zeros = [0.0f32; Q8_GROUP];
+    let mut integers = [0i8; Q8_GROUP];
+    for index in 0..rows.n * groups {
+        let (row, at) = (index / groups, index % groups * Q8_GROUP);
+        // SAFETY: the caller guarantees `rows.n` rows of whole groups, each
+        // with a scale, room for `len` floats of each, and as many behind
+        // `center` unless it is null. A group fits in eight registers.
+        unsafe {
+            unpack_q4(rows.values.add(index * Q4_BYTES), 1, integers.as_mut_ptr());
+            rvv!([
+                "vsetvli zero, {len}, e32, m8, ta, ma",
+                "vle8.v v4, ({q})",
+                "vsext.vf4 v8, v4",
+                "vfcvt.f.x.v v8, v8",
+                "vle32.v v16, ({center})",
+                "vfmul.vf v8, v8, {scale}",
+                "vfadd.vv v8, v8, v16",
+                "vse32.v v8, ({out})",
+            ],
+                q = in(reg) integers.as_ptr(),
+                center = in(reg) match rows.center.is_null() {
+                    true => zeros.as_ptr(),
+                    false => rows.center.add(at),
+                },
+                out = in(reg) out.add(row * len + at),
+                len = in(reg) Q8_GROUP.min(len - at),
+                scale = in(freg) bf16_to_f32(*rows.scales.add(index)),
+            );
         }
     }
 }
@@ -911,6 +1072,60 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
     }
 }
 
+/// See [`Kernels::gelu_exact`] and the portable version, whose steps these
+/// are.
+unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    if n == 0 {
+        return;
+    }
+    // SAFETY: the caller guarantees `n` floats behind the pointer.
+    unsafe {
+        with_exp!([
+            "2:",
+            "vsetvli {t}, {n}, e32, m4, ta, ma",
+            "vle32.v v24, ({x})",
+            "vfsgnjx.vv v28, v24, v24",
+            // `t` in v0, and `p(t) t` in v4.
+            "vfmul.vf v0, v28, {slope}",
+            "vfadd.vf v0, v0, {one}",
+            "vfrdiv.vf v0, v0, {one}",
+            "vfmul.vf v4, v0, {p5}",
+            "vfadd.vf v4, v4, {p4}",
+            "vfmul.vv v4, v4, v0",
+            "vfadd.vf v4, v4, {p3}",
+            "vfmul.vv v4, v4, v0",
+            "vfadd.vf v4, v4, {p2}",
+            "vfmul.vv v4, v4, v0",
+            "vfadd.vf v4, v4, {p1}",
+            "vfmul.vv v4, v4, v0",
+            "vfmul.vf v0, v28, {minus_half}",
+            "vfmul.vv v8, v0, v28",
+            exp!(),
+            // What comes off is half of `|x|` times that, whose sign is
+            // turned already.
+            "vfmul.vv v4, v4, v0",
+            "vfmul.vv v4, v4, v8",
+            "vmfgt.vf v0, v28, {end}",
+            "vfmerge.vfm v4, v4, {zero}, v0",
+            "vfmax.vf v24, v24, {zero}",
+            "vfadd.vv v24, v24, v4",
+            "vse32.v v24, ({x})",
+            "slli {s}, {t}, 2",
+            "add {x}, {x}, {s}",
+            "sub {n}, {n}, {t}",
+            "bnez {n}, 2b",
+        ],
+            x = inout(reg) x => _, n = inout(reg) n => _,
+            slope = in(freg) scalar::ERF_SLOPE, p5 = in(freg) scalar::ERF[0],
+            p4 = in(freg) scalar::ERF[1], p3 = in(freg) scalar::ERF[2],
+            p2 = in(freg) scalar::ERF[3], p1 = in(freg) scalar::ERF[4],
+            minus_half = in(freg) -0.5f32, zero = in(freg) 0.0f32,
+            end = in(freg) scalar::GELU_END,
+            t = out(reg) _, s = out(reg) _,
+        );
+    }
+}
+
 /// See [`Kernels::softmax`].
 unsafe fn softmax(x: *mut f32, n: usize) {
     if n == 0 {
@@ -918,10 +1133,39 @@ unsafe fn softmax(x: *mut f32, n: usize) {
     }
     // SAFETY: the caller guarantees `n` floats behind the pointer.
     unsafe {
+        let (_, sum) = softmax_part(x, n, f32::NEG_INFINITY);
+        rvv!([
+            "2:",
+            "vsetvli {t}, {n}, e32, m8, ta, ma",
+            "vle32.v v0, ({x})",
+            "vfmul.vf v0, v0, {inverse}",
+            "vse32.v v0, ({x})",
+            "slli {s}, {t}, 2",
+            "add {x}, {x}, {s}",
+            "sub {n}, {n}, {t}",
+            "bnez {n}, 2b",
+        ],
+            x = inout(reg) x => _, n = inout(reg) n => _, inverse = in(freg) 1.0f32 / sum,
+            t = out(reg) _, s = out(reg) _,
+        );
+    }
+}
+
+/// See [`Kernels::softmax_part`]. The sum has as many parts as a group of
+/// registers has lanes, and the place of a number alone says which part it
+/// goes to. `vsetvli` may share out what is left in two halves when it is
+/// more than a group and less than two. Numbers would then change parts with
+/// the length, and hidden scores at the end the last digits of the others.
+unsafe fn softmax_part(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
+    if n == 0 {
+        return (top, 0.0);
+    }
+    // SAFETY: the caller guarantees `n` floats behind the pointer.
+    unsafe {
         let max: f32;
         rvv!([
             "vsetvli {t}, zero, e32, m1, ta, ma",
-            "vfmv.s.f v16, {lowest}",
+            "vfmv.s.f v16, {top}",
             "2:",
             "vsetvli {t}, {n}, e32, m8, ta, ma",
             "vle32.v v0, ({x})",
@@ -932,18 +1176,24 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             "bnez {n}, 2b",
             "vfmv.f.s {max}, v16",
         ],
-            x = inout(reg) x => _, n = inout(reg) n => _, lowest = in(freg) f32::NEG_INFINITY,
+            x = inout(reg) x => _, n = inout(reg) n => _, top = in(freg) top,
             max = out(freg) max, t = out(reg) _, s = out(reg) _,
         );
         let sum: f32;
         with_exp!([
-            "vsetvli {t}, zero, e32, m4, ta, ma",
+            "vsetvli {all}, zero, e32, m4, ta, ma",
             "vmv.v.i v24, 0",
             "2:",
-            "vsetvli {t}, {n}, e32, m4, tu, ma",
+            "mv {t}, {n}",
+            "bltu {n}, {all}, 3f",
+            "mv {t}, {all}",
+            "3:",
+            "vsetvli zero, {t}, e32, m4, tu, ma",
             "vle32.v v8, ({x})",
             "vfsub.vf v8, v8, {max}",
+            "vmflt.vf v0, v8, {end}",
             exp!(),
+            "vfmerge.vfm v8, v8, {zero}, v0",
             "vse32.v v8, ({x})",
             "vfadd.vv v24, v24, v8",
             "slli {s}, {t}, 2",
@@ -959,22 +1209,10 @@ unsafe fn softmax(x: *mut f32, n: usize) {
             "vfmv.f.s {sum}, v0",
         ],
             x = inout(reg) x => _, n = inout(reg) n => _, max = in(freg) max,
-            sum = out(freg) sum, t = out(reg) _, s = out(reg) _,
+            end = in(freg) scalar::SOFTMAX_END, zero = in(freg) 0.0f32,
+            sum = out(freg) sum, all = out(reg) _, t = out(reg) _, s = out(reg) _,
         );
-        rvv!([
-            "2:",
-            "vsetvli {t}, {n}, e32, m8, ta, ma",
-            "vle32.v v0, ({x})",
-            "vfmul.vf v0, v0, {inverse}",
-            "vse32.v v0, ({x})",
-            "slli {s}, {t}, 2",
-            "add {x}, {x}, {s}",
-            "sub {n}, {n}, {t}",
-            "bnez {n}, 2b",
-        ],
-            x = inout(reg) x => _, n = inout(reg) n => _, inverse = in(freg) 1.0f32 / sum,
-            t = out(reg) _, s = out(reg) _,
-        );
+        (max, sum)
     }
 }
 
@@ -1080,13 +1318,18 @@ unsafe fn row_f32(row: *const u8, x: *const f32, n: usize) -> f32 {
     }
 }
 
-/// The most elements of a row of 16-bit floats that are widened at once,
-/// where the row cannot be read as it is.
+/// The most elements of a row of floats that are widened at once, where the
+/// row cannot be read as it is.
 const WIDE: usize = 1024;
 
-/// The dot product of a row of 16-bit floats with a vector, by way of 32-bit
-/// ones: [`WIDE`] of them at a time.
-unsafe fn dot_widened(widen: Widen, row: *const u8, x: *const f32, n: usize) -> f32 {
+/// The dot product of a row of floats of `SIZE` bytes with a vector, by way of
+/// 32-bit ones: [`WIDE`] of them at a time.
+unsafe fn dot_widened<const SIZE: usize>(
+    widen: Widen,
+    row: *const u8,
+    x: *const f32,
+    n: usize,
+) -> f32 {
     let mut wide = [0.0f32; WIDE];
     let mut sum = 0.0;
     for from in (0..n).step_by(WIDE) {
@@ -1094,7 +1337,7 @@ unsafe fn dot_widened(widen: Widen, row: *const u8, x: *const f32, n: usize) -> 
         // SAFETY: the caller guarantees `n` elements behind both pointers,
         // and `wide` has room for `count`.
         unsafe {
-            widen(row.add(from * 2), wide.as_mut_ptr(), count);
+            widen(row.add(from * SIZE), wide.as_mut_ptr(), count);
             sum += dot(wide.as_ptr(), x.add(from), count);
         }
     }
@@ -1108,7 +1351,7 @@ unsafe fn row_f16(row: *const u8, x: *const f32, n: usize) -> f32 {
     unsafe {
         match has_half() && row as usize % 2 == 0 {
             true => dot_half(x, row.cast(), n),
-            false => dot_widened(scalar::widen_f16, row, x, n),
+            false => dot_widened::<2>(scalar::widen_f16, row, x, n),
         }
     }
 }
@@ -1129,6 +1372,18 @@ unsafe fn mul_f16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride:
 unsafe fn mul_bf16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
     // SAFETY: forwarded contract.
     unsafe { scalar::mul_each(row_bf16, a, x, n, out, out_stride) }
+}
+
+/// Row of 8-bit floats, which are looked up.
+unsafe fn row_f8(row: *const u8, x: *const f32, n: usize) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { dot_widened::<1>(scalar::widen_f8, row, x, n) }
+}
+
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f8(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { scalar::mul_each(row_f8, a, x, n, out, out_stride) }
 }
 
 /// See [`Widen`](super::Widen): half floats.
@@ -1157,6 +1412,30 @@ unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
             row = inout(reg) row => _, out = inout(reg) out => _, n = inout(reg) n => _,
             t = out(reg) _, s = out(reg) _,
         );
+    }
+}
+
+/// See [`Widen`](super::Widen): blocks of a scale and 32 signed bytes, whose
+/// floats fill eight registers of any size.
+unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
+    for block in 0..n / 32 {
+        // SAFETY: the caller guarantees whole blocks of `n` elements behind
+        // `row` and room for `n` floats at `out`.
+        unsafe {
+            let block_at = row.add(block * 34);
+            let scale = f16_to_f32((block_at as *const u16).read_unaligned());
+            rvv!([
+                "vsetvli zero, {len}, e32, m8, ta, ma",
+                "vle8.v v4, ({q})",
+                "vsext.vf4 v8, v4",
+                "vfcvt.f.x.v v8, v8",
+                "vfmul.vf v8, v8, {scale}",
+                "vse32.v v8, ({out})",
+            ],
+                q = in(reg) block_at.add(2), out = in(reg) out.add(block * 32),
+                len = in(reg) 32usize, scale = in(freg) scale,
+            );
+        }
     }
 }
 
@@ -1192,7 +1471,7 @@ unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
 unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     if row as usize % 2 != 0 {
         // SAFETY: forwarded contract.
-        return unsafe { dot_widened(scalar::widen_bf16, row, x, n) };
+        return unsafe { dot_widened::<2>(scalar::widen_bf16, row, x, n) };
     }
     let out: f32;
     // SAFETY: the caller guarantees `n` elements behind both pointers.
@@ -1624,6 +1903,9 @@ unsafe fn row_decoded(
     act: ActRef,
 ) -> f32 {
     let (block_bytes, group) = (ty.block_bytes(), ty.block_len());
+    // How many sums share a scale of the activations. PTQ1_0 has four such
+    // groups in a block, the other formats one.
+    let shared = ty.family().group() / 16;
     let mut decoded = Group::new();
     let mut integers = [0i32; 16];
     let mut total = 0.0f32;
@@ -1643,12 +1925,14 @@ unsafe fn row_decoded(
                 integers.as_mut_ptr(),
             );
             let sums = slice::from_raw_parts(act.sums.add(g * subs), subs);
-            let mut partial = 0.0f32;
-            for (sub, sum) in sums.iter().enumerate() {
-                partial +=
-                    decoded.scale[sub] * integers[sub] as f32 + decoded.offset[sub] * *sum as f32;
+            for first in (0..subs).step_by(shared) {
+                let mut partial = 0.0f32;
+                for sub in first..first + shared {
+                    partial += decoded.scale[sub] * integers[sub] as f32
+                        + decoded.offset[sub] * sums[sub] as f32;
+                }
+                total += partial * *act.scale.add((g * subs + first) / shared);
             }
-            total += partial * *act.scale.add(g);
         }
     }
     total
@@ -1815,6 +2099,124 @@ macro_rules! block_kernels {
                         let sum = sum_levels(block.add(1), act.q.add(b * 32), &quant::MXFP4_LEVELS);
                         let scale = quant::e8m0_half(*block);
                         total = add_block(total, scale, *act.scale.add(b), sum);
+                    }
+                }
+                total
+            }
+
+            /// NVFP4: four scales of 8 bits, then eight bytes of nibbles that
+            /// name levels for each 16 weights.
+            unsafe fn row_nvfp4(row: *const u8, n: usize, act: ActRef) -> f32 {
+                let mut total = 0.0f32;
+                let mut sums = [0i32; 4];
+                for b in 0..n / 64 {
+                    // SAFETY: as in `row_q8_0`, with blocks of 64 weights.
+                    unsafe {
+                        let block = row.add(b * 36);
+                        rvv!([
+                            concat!("vsetivli zero, 16, e8, ", $h8, ", ta, ma"),
+                            "vle8.v v6, ({table})",
+                            "2:",
+                            take_levels!($h8),
+                            "vle8.v v3, ({a})",
+                            "vwmul.vv v8, v4, v3",
+                            concat!("vsetvli zero, zero, e32, ", $h32, ", ta, ma"),
+                            "vmv.s.x v16, zero",
+                            concat!("vsetvli zero, zero, e16, ", $h16, ", ta, ma"),
+                            "vwredsum.vs v16, v8, v16",
+                            concat!("vsetvli zero, zero, e32, ", $h32, ", ta, ma"),
+                            "vmv.x.s {x}, v16",
+                            "sw {x}, 0({sums})",
+                            "addi {a}, {a}, 16",
+                            "addi {sums}, {sums}, 4",
+                            "addi {k}, {k}, -1",
+                            "bnez {k}, 2b",
+                        ],
+                            w = inout(reg) block.add(4) => _, a = inout(reg) act.q.add(b * 64) => _,
+                            sums = inout(reg) sums.as_mut_ptr() => _, k = inout(reg) 4usize => _,
+                            table = in(reg) quant::MXFP4_LEVELS.as_ptr(), x = out(reg) _,
+                        );
+                        for (run, sum) in sums.iter().enumerate() {
+                            let scale = quant::ue4m3_half(*block.add(run));
+                            total += *act.scale.add(2 * b + run / 2) * scale * *sum as f32;
+                        }
+                    }
+                }
+                total
+            }
+
+            /// Q1_0: blocks of a scale and 128 signs, a set bit for plus. The
+            /// activations take the signs and are added up.
+            unsafe fn row_q1_0(row: *const u8, n: usize, act: ActRef) -> f32 {
+                let mut total = 0.0f32;
+                for b in 0..n / 128 {
+                    // SAFETY: as in `row_q8_0`, with blocks of 128 weights.
+                    unsafe {
+                        let block = row.add(b * 18);
+                        let mut partial = 0.0f32;
+                        for g in 0..4 {
+                            let sum: i64;
+                            rvv!([
+                                concat!("vsetvli zero, {c32}, e8, ", $m8, ", ta, ma"),
+                                "vlm.v v0, ({signs})",
+                                "vle8.v v2, ({a})",
+                                "vrsub.vi v4, v2, 0",
+                                "vmerge.vvm v4, v4, v2, v0",
+                                concat!("vsetvli zero, zero, e16, ", $m16, ", ta, ma"),
+                                "vmv.s.x v16, zero",
+                                concat!("vsetvli zero, zero, e8, ", $m8, ", ta, ma"),
+                                "vwredsum.vs v16, v4, v16",
+                                concat!("vsetvli zero, zero, e16, ", $m16, ", ta, ma"),
+                                "vmv.x.s {sum}, v16",
+                            ],
+                                signs = in(reg) block.add(2 + 4 * g),
+                                a = in(reg) act.q.add(b * 128 + g * 32),
+                                c32 = in(reg) 32usize, sum = out(reg) sum,
+                            );
+                            partial += *act.scale.add(4 * b + g) * sum as f32;
+                        }
+                        total += half(block) * partial;
+                    }
+                }
+                total
+            }
+
+            /// Q2_0 and PQ2_0: a scale, then `GROUPS` groups of 32 values of 2
+            /// bits, 1 above the weight. Q2_0 has two of them, and PQ2_0 four.
+            unsafe fn row_pairs<const GROUPS: usize>(
+                row: *const u8,
+                n: usize,
+                act: ActRef,
+            ) -> f32 {
+                let mut total = 0.0f32;
+                for b in 0..n / (32 * GROUPS) {
+                    // SAFETY: as in `row_q8_0`, with longer blocks.
+                    unsafe {
+                        let block = row.add(b * (2 + 8 * GROUPS));
+                        let mut partial = 0.0f32;
+                        for g in 0..GROUPS {
+                            let sum: i64;
+                            rvv!([
+                                concat!("vsetivli zero, 8, e32, ", $m8, ", ta, ma"),
+                                spread_pairs!(),
+                                concat!("vsetvli zero, {c32}, e8, ", $m8, ", ta, ma"),
+                                "vadd.vi v4, v4, -1",
+                                "vle8.v v2, ({a})",
+                                "vwmul.vv v8, v4, v2",
+                                concat!("vsetvli zero, zero, e32, ", $m32, ", ta, ma"),
+                                "vmv.s.x v16, zero",
+                                concat!("vsetvli zero, zero, e16, ", $m16, ", ta, ma"),
+                                "vwredsum.vs v16, v8, v16",
+                                concat!("vsetvli zero, zero, e32, ", $m32, ", ta, ma"),
+                                "vmv.x.s {sum}, v16",
+                            ],
+                                w = in(reg) block.add(2 + 8 * g), pair = in(reg) 0x0303_0303usize,
+                                a = in(reg) act.q.add((b * GROUPS + g) * 32),
+                                c32 = in(reg) 32usize, sum = out(reg) sum,
+                            );
+                            partial += *act.scale.add(b * GROUPS + g) * sum as f32;
+                        }
+                        total += half(block) * partial;
                     }
                 }
                 total
@@ -2052,8 +2454,9 @@ macro_rules! block_kernels {
             decoded!(row_iq2_xxs, Iq2Xxs, quant::decode_iq2_xxs);
             decoded!(row_iq1_m, Iq1M, quant::decode_iq1_m);
             decoded!(row_iq1_s, Iq1S, quant::decode_iq1_s);
-            decoded!(row_tq2_0, Tq2_0, quant::decode_tq2_0);
-            decoded!(row_tq1_0, Tq1_0, quant::decode_tq1_0);
+            decoded!(row_tq2_0, Tq2_0, decode_tq2_0);
+            decoded!(row_tq1_0, Tq1_0, decode_tq1_0);
+            decoded!(row_ptq1_0, Ptq1_0, decode_ptq1_0);
 
             /// The row kernel for a quantized type.
             pub fn row_quant(ty: TensorType) -> DotQuant {
@@ -2066,6 +2469,10 @@ macro_rules! block_kernels {
                     TensorType::Iq4Nl => row_iq4_nl,
                     TensorType::Iq4Xs => row_iq4_xs,
                     TensorType::Mxfp4 => row_mxfp4,
+                    TensorType::Nvfp4 => row_nvfp4,
+                    TensorType::Q1_0 => row_q1_0,
+                    TensorType::Q2_0 => row_pairs::<2>,
+                    TensorType::Pq2_0 => row_pairs::<4>,
                     TensorType::Q4_1 => row_q4_1,
                     TensorType::Q5_0 => row_q5_0,
                     TensorType::Q5_1 => row_q5_1,
@@ -2080,7 +2487,8 @@ macro_rules! block_kernels {
                     TensorType::Iq1S => row_iq1_s,
                     TensorType::Tq2_0 => row_tq2_0,
                     TensorType::Tq1_0 => row_tq1_0,
-                    // NVFP4, Q1_0 and Q2_0, whose blocks span groups.
+                    TensorType::Ptq1_0 => row_ptq1_0,
+                    // Floats, which are no quantized type.
                     other => scalar::row_quant(other),
                 }
             }
@@ -2249,6 +2657,175 @@ macro_rules! block_kernels {
                 out.offset.fill(0.0);
             }
 
+            /// [`quant::decode_nvfp4`].
+            fn decode_nvfp4(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 36);
+                // SAFETY: the block holds 32 bytes of nibbles after its four
+                // scales, and the group has room for 64 weights.
+                unsafe {
+                    rvv!([
+                        concat!("vsetivli zero, 16, e8, ", $h8, ", ta, ma"),
+                        "vle8.v v6, ({table})",
+                        "2:",
+                        take_levels!($h8),
+                        "vse8.v v4, ({out})",
+                        "addi {out}, {out}, 16",
+                        "addi {k}, {k}, -1",
+                        "bnez {k}, 2b",
+                    ],
+                        w = inout(reg) block.as_ptr().add(4) => _,
+                        out = inout(reg) out.q.as_mut_ptr() => _, k = inout(reg) 4usize => _,
+                        table = in(reg) quant::MXFP4_LEVELS.as_ptr(),
+                    );
+                }
+                for (scale, &byte) in out.scale.iter_mut().zip(&block[..4]) {
+                    *scale = quant::ue4m3_half(byte);
+                }
+                out.offset[..4].fill(0.0);
+            }
+
+            /// [`quant::decode_q1_0`].
+            fn decode_q1_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 18);
+                // SAFETY: the block holds 16 bytes of signs after its scale,
+                // and the group has room for 128 weights.
+                unsafe {
+                    rvv!([
+                        // Eight registers hold 128 bytes, whatever their size.
+                        "vsetvli zero, {c128}, e8, m8, ta, ma",
+                        "vlm.v v0, ({signs})",
+                        "vmv.v.i v8, -1",
+                        "vmerge.vim v8, v8, 1, v0",
+                        "vse8.v v8, ({out})",
+                    ],
+                        signs = in(reg) block.as_ptr().add(2), out = in(reg) out.q.as_mut_ptr(),
+                        c128 = in(reg) 128usize,
+                    );
+                    out.scale[..8].fill(half(block.as_ptr()));
+                }
+                out.offset[..8].fill(0.0);
+            }
+
+            /// [`quant::decode_q2_0`] and [`quant::decode_pq2_0`], whose blocks
+            /// have `PARTS` parts of 64 weights: one and two.
+            fn decode_pairs<const PARTS: usize>(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 2 + 16 * PARTS && PARTS <= 4);
+                for part in 0..PARTS {
+                    // SAFETY: the block holds 16 bytes of values for each part
+                    // after its scale, and the group has room for 256 weights.
+                    unsafe {
+                    rvv!([
+                        // The registers of 16 words are those of 64 bytes.
+                        concat!("vsetivli zero, 16, e32, ", $h32, ", ta, ma"),
+                        spread_pairs!(),
+                        concat!("vsetvli zero, {c64}, e8, ", $h32, ", ta, ma"),
+                        "vadd.vi v4, v4, -1",
+                        "vse8.v v4, ({out})",
+                    ],
+                        w = in(reg) block.as_ptr().add(2 + 16 * part),
+                        pair = in(reg) 0x0303_0303usize,
+                        out = in(reg) out.q.as_mut_ptr().add(64 * part),
+                        c64 = in(reg) 64usize,
+                    );
+                    }
+                }
+                // SAFETY: the scale is the first two bytes.
+                let scale = unsafe { half(block.as_ptr()) };
+                out.scale[..4 * PARTS].fill(scale);
+                out.offset[..4 * PARTS].fill(0.0);
+            }
+
+            /// [`quant::decode_tq2_0`].
+            fn decode_tq2_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 66);
+                // SAFETY: the block holds 64 bytes of values before its scale,
+                // and the group has room for 256 weights.
+                unsafe {
+                    rvv!([
+                        concat!("vsetvli zero, {c32}, e8, ", $m8, ", ta, ma"),
+                        "2:",
+                        "vle8.v v0, ({from})",
+                        "addi {from}, {from}, 32",
+                        "li {n}, 4",
+                        "3:",
+                        "vand.vi v2, v0, 3",
+                        "vsrl.vi v0, v0, 2",
+                        "vadd.vi v2, v2, -1",
+                        "vse8.v v2, ({out})",
+                        "addi {out}, {out}, 32",
+                        "addi {n}, {n}, -1",
+                        "bnez {n}, 3b",
+                        "addi {k}, {k}, -1",
+                        "bnez {k}, 2b",
+                    ],
+                        from = inout(reg) block.as_ptr() => _,
+                        out = inout(reg) out.q.as_mut_ptr() => _,
+                        k = inout(reg) 2usize => _, n = out(reg) _, c32 = in(reg) 32usize,
+                    );
+                    out.scale.fill(half(block.as_ptr().add(64)));
+                }
+                out.offset.fill(0.0);
+            }
+
+            /// Writes `digits` digits of each of the `len` bytes at `from`,
+            /// 32 at most, less one: digit `n` of byte `m` goes to
+            /// `out[n * len + m]`.
+            ///
+            /// The bytes are fractions of 256, as in [`quant::decode_tq1_0`].
+            /// The high byte of three times one is its first digit, and the
+            /// low byte is the fraction that the others make.
+            unsafe fn trits(from: *const u8, len: usize, digits: usize, out: *mut i8) {
+                // SAFETY: the caller guarantees `len` bytes at `from` and room
+                // for `digits` times as many at `out`.
+                unsafe {
+                    rvv!([
+                        concat!("vsetvli zero, {len}, e8, ", $m8, ", ta, ma"),
+                        "vle8.v v0, ({from})",
+                        "2:",
+                        "vmulhu.vx v2, v0, {three}",
+                        "vmul.vx v0, v0, {three}",
+                        "vadd.vi v2, v2, -1",
+                        "vse8.v v2, ({out})",
+                        "add {out}, {out}, {len}",
+                        "addi {digits}, {digits}, -1",
+                        "bnez {digits}, 2b",
+                    ],
+                        from = in(reg) from, len = in(reg) len, three = in(reg) 3usize,
+                        digits = inout(reg) digits => _, out = inout(reg) out => _,
+                    );
+                }
+            }
+
+            /// [`quant::decode_tq1_0`].
+            fn decode_tq1_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 54);
+                // SAFETY: 52 bytes of digits before the scale, and room for
+                // 256 weights.
+                unsafe {
+                    let (from, q) = (block.as_ptr(), out.q.as_mut_ptr());
+                    trits(from, 32, 5, q);
+                    trits(from.add(32), 16, 5, q.add(160));
+                    trits(from.add(48), 4, 4, q.add(240));
+                    out.scale.fill(half(from.add(52)));
+                }
+                out.offset.fill(0.0);
+            }
+
+            /// [`quant::decode_ptq1_0`].
+            fn decode_ptq1_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 28);
+                // SAFETY: 26 bytes of digits before the scale, and room for
+                // more than 128 weights.
+                unsafe {
+                    let (from, q) = (block.as_ptr(), out.q.as_mut_ptr());
+                    trits(from, 16, 5, q);
+                    trits(from.add(16), 8, 5, q.add(80));
+                    trits(from.add(24), 2, 4, q.add(120));
+                    out.scale[..8].fill(half(from.add(26)));
+                }
+                out.offset[..8].fill(0.0);
+            }
+
             /// The decoders written for vectors.
             pub fn decoder(ty: TensorType) -> Option<quant::Decoder> {
                 Some(match ty {
@@ -2257,6 +2834,13 @@ macro_rules! block_kernels {
                     TensorType::Q4K => decode_q4_k,
                     TensorType::Q5K => decode_q5_k,
                     TensorType::Q6K => decode_q6_k,
+                    TensorType::Nvfp4 => decode_nvfp4,
+                    TensorType::Q1_0 => decode_q1_0,
+                    TensorType::Q2_0 => decode_pairs::<1>,
+                    TensorType::Pq2_0 => decode_pairs::<2>,
+                    TensorType::Tq2_0 => decode_tq2_0,
+                    TensorType::Tq1_0 => decode_tq1_0,
+                    TensorType::Ptq1_0 => decode_ptq1_0,
                     _ => return None,
                 })
             }
@@ -2270,14 +2854,15 @@ macro_rules! block_kernels {
                 a_stride: usize,
                 rows: usize,
                 panel: *const f32,
+                step: usize,
                 depth: usize,
                 c: *mut f32,
                 c_stride: usize,
                 cols: usize,
             ) {
                 // SAFETY: the caller guarantees `rows` rows of `depth` floats,
-                // `a_stride` apart, a panel of `depth` steps, and `cols`
-                // floats in each of the `rows` rows of `c`.
+                // `a_stride` apart, a panel of `depth` steps, `step` apart, and
+                // `cols` floats in each of the `rows` rows of `c`.
                 unsafe {
                     if rows == 6 {
                         rvv!([
@@ -2308,7 +2893,7 @@ macro_rules! block_kernels {
                             "addi {a4}, {a4}, 4",
                             "vfmacc.vf v28, {x5}, v4",
                             "addi {a5}, {a5}, 4",
-                            "addi {panel}, {panel}, 64",
+                            "add {panel}, {panel}, {step}",
                             "addi {depth}, {depth}, -1",
                             "bnez {depth}, 2b",
                             concat!("vsetvli zero, {cols}, e32, ", $h32, ", ta, ma"),
@@ -2326,7 +2911,7 @@ macro_rules! block_kernels {
                             a4 = inout(reg) a.add(4 * a_stride) => _,
                             a5 = inout(reg) a.add(5 * a_stride) => _,
                             c = inout(reg) c => _, stride = in(reg) c_stride * 4,
-                            cols = in(reg) cols,
+                            cols = in(reg) cols, step = in(reg) step * 4,
                             x0 = out(freg) _, x1 = out(freg) _, x2 = out(freg) _,
                             x3 = out(freg) _, x4 = out(freg) _, x5 = out(freg) _,
                         );
@@ -2341,7 +2926,7 @@ macro_rules! block_kernels {
                             "flw {x}, 0({a})",
                             "vfmacc.vf v8, {x}, v4",
                             "addi {a}, {a}, 4",
-                            "addi {panel}, {panel}, 64",
+                            "add {panel}, {panel}, {step}",
                             "addi {depth}, {depth}, -1",
                             "bnez {depth}, 2b",
                             concat!("vsetvli zero, {cols}, e32, ", $h32, ", ta, ma"),
@@ -2351,7 +2936,8 @@ macro_rules! block_kernels {
                         ],
                             panel = inout(reg) panel => _, depth = inout(reg) depth => _,
                             a = inout(reg) a.add(i * a_stride) => _,
-                            c = in(reg) c.add(i * c_stride), cols = in(reg) cols, x = out(freg) _,
+                            c = in(reg) c.add(i * c_stride), cols = in(reg) cols,
+                            step = in(reg) step * 4, x = out(freg) _,
                         );
                     }
                 }
@@ -2386,6 +2972,43 @@ macro_rules! take_run {
             $m8,
             ", ta, ma"
         )
+    };
+}
+
+/// The levels of the 16 weights of NVFP4 at `{w}` in [`block_kernels`], from
+/// the table in `v6` to `v4`: the low nibbles of eight bytes, then the high
+/// ones. Moves on to the next eight bytes.
+macro_rules! take_levels {
+    ($h8:literal) => {
+        concat!(
+            "vsetivli zero, 8, e8, ",
+            $h8,
+            ", ta, ma
+             vle8.v v0, ({w})
+             addi {w}, {w}, 8
+             vsetivli zero, 16, e8, ",
+            $h8,
+            ", ta, ma
+             vand.vi v1, v0, 15
+             vsrl.vi v2, v0, 4
+             vslideup.vi v1, v2, 8
+             vrgather.vv v4, v6, v1"
+        )
+    };
+}
+
+/// The values of 2 bits of the bytes at `{w}` in [`block_kernels`], a byte of
+/// `v4` for each. A byte becomes a word, and copies of it that are shifted by
+/// 6, 12 and 18 bits put its values at the start of the word's four bytes.
+macro_rules! spread_pairs {
+    () => {
+        "vle8.v v2, ({w})
+         vzext.vf4 v4, v2
+         vsll.vi v8, v4, 12
+         vor.vv v4, v4, v8
+         vsll.vi v8, v4, 6
+         vor.vv v4, v4, v8
+         vand.vx v4, v4, {pair}"
     };
 }
 

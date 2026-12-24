@@ -4,19 +4,19 @@ SmaLLM is an inference engine for language models in GGUF format. Much of
 its design is for low-power hardware (single-board computers, mini PCs, old
 laptops), and it runs just as well on desktops and GPUs. It reads the same
 model files and serves the same APIs as llama.cpp's server and Ollama, so it
-works as a drop-in replacement for either. One binary of 3.13 to 6.79 MB, no
+works as a drop-in replacement for either. One binary of 3.80 to 7.94 MB, no
 dependencies, no required configuration.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-5.03 MB Linux (x86_64), 3.81 MB Linux (arm64)\
-5.42 MB and 4.18 MB for the same with GPUs\
-3.81 MB Linux (armv7), 3.89 MB Linux (armv6), 3.13 MB Linux (riscv64)\
-5.16 MB macOS (Intel), 4.16 MB macOS (Apple silicon)\
-5.69 MB Windows (x86_64), 4.41 MB Windows (arm64)\
-5.18 to 5.35 MB FreeBSD, OpenBSD and NetBSD (x86_64), 4.04 to 4.09 MB (arm64)\
-6.47 MB DragonFly BSD, 6.79 MB illumos
+6.06 MB Linux (x86_64), 4.56 MB Linux (arm64)\
+6.47 MB and 4.96 MB for the same with GPUs\
+4.65 MB Linux (armv7), 4.74 MB Linux (armv6), 3.80 MB Linux (riscv64)\
+6.11 MB macOS (Intel), 4.88 MB macOS (Apple silicon)\
+6.75 MB Windows (x86_64), 5.21 MB Windows (arm64)\
+6.18 to 6.37 MB FreeBSD, OpenBSD and NetBSD (x86_64), 4.79 to 4.84 MB (arm64)\
+7.46 MB DragonFly BSD, 7.94 MB illumos
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB beyond the mapped model file
@@ -87,7 +87,7 @@ name is enough when it singles one out.
 | Command | Does |
 |---|---|
 | `run <model> [prompt]` | Answers a prompt, or opens a chat when none is given |
-| `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), and `/v1/rerank`, `/tokenize`, `/detokenize`, `/apply-template` and `/slots`. Several models, or all that are downloaded, load when a request wants them |
+| `serve [model...]` | Serves OpenAI's API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/realtime`, `/v1/models`), Anthropic's (`/v1/messages`), Ollama's (`/api/chat` and others), llama.cpp's own (`/completion`, `/infill` for code, `/tts`, `/props` and others), and `/v1/rerank`. Several models, or all that are downloaded, load when a request wants them |
 | `embed <model> [text...]` | Prints the embedding of each text, one JSON array per line |
 | `rerank <model> <query> <document>...` | Scores how well each document answers the query, best first |
 | `speak <model> [text]` | Says a text with a speech model, such as Kokoro or Qwen3-TTS, into a WAV file. `--voice` picks a voice, or clones one from a recording |
@@ -96,7 +96,7 @@ name is enough when it singles one out.
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
 | `devices` | Lists the GPUs that models can run on |
-| `perplexity <model> -f <file>` | Measures how well a model predicts a text |
+| `perplexity <model> -f <file>` | Measures how well a model predicts a text, or how many questions it answers right |
 | `tokenize <model> <text>` | Shows how a model reads a text |
 | `config` | Shows the settings and where they are kept. `--reset` restores the defaults |
 | `uninstall` | Removes the program, its downloaded models and its settings |
@@ -111,16 +111,16 @@ grammars, LoRA adapters, the context window, and the full list of models.
 
 ## What it runs
 
-- **Models:** 182 of the 183 architectures that llama.cpp b12870 names, GPT-J
+- **Models:** 188 of the 191 architectures that llama.cpp b13642 names, GPT-J
   among them. Transformers, mixtures of experts, hybrids, Mamba, RWKV,
   diffusion, draft, embedding and reranking models.
-- **Images and sounds:** 78 kinds of encoders, all that llama.cpp's `mmproj`
-  files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
+- **Images and sounds:** 79 of the 81 kinds of encoders that llama.cpp's
+  `mmproj` files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
   are read without a library.
 - **Speech:** Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3,
   Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano and OuteTTS. YuE2
-  and MiniMax Music 3 sing.
-- **Weights:** 28 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
+  and MiniMax Music 3 sing, and Hibiki says in English what it hears in French.
+- **Weights:** 31 formats, F32 down to the 1-bit Q1_0, bit-exact with ggml and
   read in place from the mapped file.
 - **Tokenizers:** SentencePiece, byte-level BPE (71 families), WordPiece,
   Unigram and RWKV's.
@@ -191,7 +191,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.8.3. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.4. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

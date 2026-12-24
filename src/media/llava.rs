@@ -29,6 +29,7 @@
 
 use std::sync::Arc;
 
+use super::convolve::{Depthwise, Walk};
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
@@ -53,12 +54,11 @@ enum Projection {
     },
     /// MobileVLM V2's: `mlp.0`, GELU, `mlp.2`, squares of 2 by 2 rows
     /// averaged, and a depthwise convolution of 3 by 3 of those added to
-    /// them. The kernels are nine floats a channel, line by line.
+    /// them.
     Ldpv2 {
         up: Linear,
         down: Linear,
-        kernels: Vec<f32>,
-        bias: Vec<f32>,
+        around: Depthwise,
     },
     /// GLM-Edge's adapter, boxed for its size.
     GlmEdge(Box<Adapter>),
@@ -78,8 +78,7 @@ struct Ldp {
 /// 3 by 3, a layer norm of each place's channels, hardswish, a squeeze and
 /// excitation of the channels, a map of 1 by 1 and a layer norm.
 struct MobileBlock {
-    /// Nine weights a channel, line by line.
-    depthwise: Vec<f32>,
+    depthwise: Depthwise,
     first_norm: Norm,
     squeeze: Linear,
     excite: Linear,
@@ -197,19 +196,10 @@ impl Llava {
             "ldpv2" => {
                 let hidden = hidden_of("mm.model.mlp.0.weight")?;
                 let output = hidden_of("mm.model.mlp.2.weight")?;
-                let kernels = vit::matrix_of(projector, "mm.model.peg.0.weight", output)?;
-                if kernels.matrix.cols != 9 {
-                    return Err(Error::format("MobileVLM's convolution is not 3 by 3"));
-                }
-                let mut flat = vec![0.0f32; output * 9];
-                for (index, row) in flat.chunks_mut(9).enumerate() {
-                    read_row(file.mapping(), &kernels.matrix, index, row);
-                }
                 Projection::Ldpv2 {
                     up: projector.linear("mm.model.mlp.0", hidden, features)?,
                     down: projector.linear("mm.model.mlp.2", output, hidden)?,
-                    kernels: flat,
-                    bias: projector.vector("mm.model.peg.0.bias", output)?,
+                    around: Depthwise::bind(projector, "mm.model.peg.0", output, (3, 3))?,
                 }
             }
             "ldp" => {
@@ -217,17 +207,9 @@ impl Llava {
                 let output = hidden_of("mm.model.mlp.3.weight")?;
                 let block = |index: usize| -> Result<MobileBlock> {
                     let name = |part: &str| format!("mm.model.mb_block.{index}.block.{part}");
-                    let kernels = vit::matrix_of(projector, &name("0.0.weight"), output)?;
-                    if kernels.matrix.cols != 9 {
-                        return Err(Error::format("MobileVLM's convolution is not 3 by 3"));
-                    }
-                    let mut depthwise = vec![0.0f32; output * 9];
-                    for (index, row) in depthwise.chunks_mut(9).enumerate() {
-                        read_row(file.mapping(), &kernels.matrix, index, row);
-                    }
                     let squeezed = hidden_of(&name("1.fc1.weight"))?;
                     Ok(MobileBlock {
-                        depthwise,
+                        depthwise: Depthwise::bind(projector, &name("0.0"), output, (3, 3))?,
                         first_norm: projector.norm(&name("0.1"), output)?,
                         squeeze: projector.linear(&name("1.fc1"), squeezed, output)?,
                         excite: projector.linear(&name("1.fc2"), output, squeezed)?,
@@ -445,17 +427,11 @@ impl Llava {
         side: usize,
     ) -> (Vec<f32>, Layout) {
         let n = x.len() / cols;
-        let gelu = |rows: &mut [f32], width: usize| {
-            let ones = vec![1.0f32; width];
-            for row in rows.chunks_mut(width) {
-                projector.kernels().gelu_mul(row, &ones);
-            }
-        };
         match &self.projection {
             Projection::Mlp { up, down } => {
                 let mut hidden = vec![0.0f32; n * up.rows];
                 vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
-                gelu(&mut hidden, up.rows);
+                vit::activate(projector, Activation::Gelu, &mut hidden);
                 let mut out = vec![0.0f32; n * down.rows];
                 vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
                 (out, grid(side))
@@ -471,22 +447,17 @@ impl Llava {
                 vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
                 let input = hidden.clone();
                 vit::layer_norm_rows(projector, &input, first, eps, &mut hidden);
-                gelu(&mut hidden, up.rows);
+                vit::activate(projector, Activation::Gelu, &mut hidden);
                 let mut out = vec![0.0f32; n * down.rows];
                 vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
                 let input = out.clone();
                 vit::layer_norm_rows(projector, &input, second, eps, &mut out);
                 (out, grid(side))
             }
-            Projection::Ldpv2 {
-                up,
-                down,
-                kernels,
-                bias,
-            } => {
+            Projection::Ldpv2 { up, down, around } => {
                 let mut hidden = vec![0.0f32; n * up.rows];
                 vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
-                gelu(&mut hidden, up.rows);
+                vit::activate(projector, Activation::Gelu, &mut hidden);
                 let c = down.rows;
                 let mut mapped = vec![0.0f32; n * c];
                 vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut mapped)]);
@@ -501,32 +472,17 @@ impl Llava {
                     }
                     out.iter_mut().for_each(|value| *value *= 0.25);
                 }
-                // Each channel's 3 by 3 neighborhood, zeros past the edges,
-                // plus the bias and the average itself.
-                let mut out = vec![0.0f32; pooled.len()];
-                for (index, row) in out.chunks_mut(c).enumerate() {
-                    let (px, py) = ((index % half) as isize, (index / half) as isize);
-                    for (channel, value) in row.iter_mut().enumerate() {
-                        let mut sum = 0.0f32;
-                        for ky in 0..3isize {
-                            for kx in 0..3isize {
-                                let (y, x) = (py + ky - 1, px + kx - 1);
-                                if y < 0 || x < 0 || y >= half as isize || x >= half as isize {
-                                    continue;
-                                }
-                                let at = (y as usize * half + x as usize) * c + channel;
-                                sum += kernels[channel * 9 + (ky * 3 + kx) as usize] * pooled[at];
-                            }
-                        }
-                        *value = sum + bias[channel] + pooled[index * c + channel];
-                    }
-                }
+                // What is around each place, plus the average itself.
+                let sides = (half, half);
+                let walk = Walk::padded(sides, 3, 1, 1);
+                let mut out = around.apply(projector, &pooled, sides, walk);
+                vit::add(&mut out, &pooled);
                 (out, grid(half))
             }
             Projection::Ldp(ldp) => {
                 let mut hidden = vec![0.0f32; n * ldp.up.rows];
                 vit::multiply(projector, x, cols, &mut [(&ldp.up, &mut hidden)]);
-                gelu(&mut hidden, ldp.up.rows);
+                vit::activate(projector, Activation::Gelu, &mut hidden);
                 let c = ldp.down.rows;
                 let mut mapped = vec![0.0f32; n * c];
                 vit::multiply(
@@ -577,7 +533,7 @@ impl Llava {
                 vit::multiply(projector, &merged, c, &mut [(linear, &mut h)]);
                 let input = h.clone();
                 vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut h);
-                gelu(&mut h, c);
+                vit::activate(projector, Activation::Gelu, &mut h);
                 let mut gates = vec![0.0f32; m * gate.rows];
                 let mut ups = vec![0.0f32; m * up.rows];
                 vit::multiply(projector, &h, c, &mut [(gate, &mut gates), (up, &mut ups)]);
@@ -610,30 +566,9 @@ fn mobile_block(
     let c = block.map.rows;
     let out_side = (side - 1) / stride + 1;
     let places = out_side * out_side;
-    // The depthwise convolution of 3 by 3, zeros past the edges.
-    let mut y = vec![0.0f32; places * c];
-    for oy in 0..out_side {
-        for ox in 0..out_side {
-            let out = &mut y[(oy * out_side + ox) * c..][..c];
-            for ky in 0..3 {
-                let iy = (oy * stride + ky).wrapping_sub(1);
-                if iy >= side {
-                    continue;
-                }
-                for kx in 0..3 {
-                    let ix = (ox * stride + kx).wrapping_sub(1);
-                    if ix >= side {
-                        continue;
-                    }
-                    let input = &x[(iy * side + ix) * c..][..c];
-                    let tap = ky * 3 + kx;
-                    for (channel, (out, value)) in out.iter_mut().zip(input).enumerate() {
-                        *out += block.depthwise[channel * 9 + tap] * value;
-                    }
-                }
-            }
-        }
-    }
+    let sides = (side, side);
+    let walk = Walk::padded(sides, 3, stride, 1);
+    let y = block.depthwise.apply(projector, x, sides, walk);
     let hard_sigmoid = |x: f32| ((x + 3.0) / 6.0).clamp(0.0, 1.0);
     let mut normed = vec![0.0f32; y.len()];
     vit::layer_norm_rows(projector, &y, &block.first_norm, eps, &mut normed);

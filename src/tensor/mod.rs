@@ -19,6 +19,8 @@ pub enum TensorType {
     F16,
     /// 16-bit brain float: the top half of an f32.
     BF16,
+    /// 8-bit float with 4 bits of exponent and 3 of mantissa.
+    F8E4M3,
     /// 4 bits per weight, one scale per 32.
     Q4_0,
     /// 4 bits per weight, one scale and one minimum per 32.
@@ -69,6 +71,8 @@ pub enum TensorType {
     Tq2_0,
     /// Weights of -1, 0 or 1, five to a byte, one scale per 256.
     Tq1_0,
+    /// Weights of -1, 0 or 1, five to a byte, one scale per 128.
+    Ptq1_0,
     /// 4-bit floats with a power of two shared by 32 of them.
     Mxfp4,
     /// 4-bit floats in blocks of 64, with an 8-bit float scale for each 16.
@@ -77,6 +81,8 @@ pub enum TensorType {
     Q1_0,
     /// Weights of -1, 0, 1 or 2, two bits each, with one scale per 64.
     Q2_0,
+    /// The same with one scale per 128, as Prism ML packs its models.
+    Pq2_0,
 }
 
 /// How a type's blocks group, which decides how activations are quantized
@@ -87,8 +93,8 @@ pub enum Family {
     Float,
     /// Activations in groups of 32, each with its own float scale, the way
     /// ggml quantizes them to Q8_0. Most of these formats have blocks of 32
-    /// too. NVFP4 and Q2_0 have blocks of 64 and Q1_0 blocks of 128, which
-    /// span two or four groups.
+    /// too. NVFP4 and Q2_0 have blocks of 64, and Q1_0, PQ2_0 and PTQ1_0
+    /// blocks of 128, which span two or four groups.
     Block32,
     /// Super-blocks of 256 elements with integer sub-block scales.
     /// Activations are quantized in groups of 256.
@@ -139,6 +145,9 @@ impl TensorType {
             40 => TensorType::Nvfp4,
             41 => TensorType::Q1_0,
             42 => TensorType::Q2_0,
+            43 => TensorType::F8E4M3,
+            142 => TensorType::Pq2_0,
+            143 => TensorType::Ptq1_0,
             _ => return None,
         })
     }
@@ -149,6 +158,7 @@ impl TensorType {
             TensorType::F32 => "F32",
             TensorType::F16 => "F16",
             TensorType::BF16 => "BF16",
+            TensorType::F8E4M3 => "F8_E4M3",
             TensorType::Q4_0 => "Q4_0",
             TensorType::Q4_1 => "Q4_1",
             TensorType::Q5_0 => "Q5_0",
@@ -170,10 +180,12 @@ impl TensorType {
             TensorType::Iq1S => "IQ1_S",
             TensorType::Tq2_0 => "TQ2_0",
             TensorType::Tq1_0 => "TQ1_0",
+            TensorType::Ptq1_0 => "PTQ1_0",
             TensorType::Mxfp4 => "MXFP4",
             TensorType::Nvfp4 => "NVFP4",
             TensorType::Q1_0 => "Q1_0",
             TensorType::Q2_0 => "Q2_0",
+            TensorType::Pq2_0 => "PQ2_0",
         }
     }
 
@@ -182,7 +194,7 @@ impl TensorType {
     pub fn block_len(self) -> usize {
         match self {
             TensorType::Nvfp4 | TensorType::Q2_0 => 64,
-            TensorType::Q1_0 => 128,
+            TensorType::Q1_0 | TensorType::Pq2_0 | TensorType::Ptq1_0 => 128,
             _ => self.family().group(),
         }
     }
@@ -192,6 +204,7 @@ impl TensorType {
         match self {
             TensorType::F32 => 4,
             TensorType::F16 | TensorType::BF16 => 2,
+            TensorType::F8E4M3 => 1,
             TensorType::Q4_0 | TensorType::Iq4Nl => 18,
             TensorType::Q4_1 => 20,
             TensorType::Q5_0 => 22,
@@ -211,6 +224,8 @@ impl TensorType {
             TensorType::Iq1M => 56,
             TensorType::Iq1S => 50,
             TensorType::Tq1_0 => 54,
+            TensorType::Ptq1_0 => 28,
+            TensorType::Pq2_0 => 34,
             TensorType::Mxfp4 => 17,
             TensorType::Nvfp4 => 36,
             TensorType::Q1_0 | TensorType::Q2_0 => 18,
@@ -220,7 +235,9 @@ impl TensorType {
     /// The block grouping of this type.
     pub fn family(self) -> Family {
         match self {
-            TensorType::F32 | TensorType::F16 | TensorType::BF16 => Family::Float,
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
+                Family::Float
+            }
             TensorType::Q4_0
             | TensorType::Q4_1
             | TensorType::Q5_0
@@ -230,7 +247,9 @@ impl TensorType {
             | TensorType::Mxfp4
             | TensorType::Nvfp4
             | TensorType::Q1_0
-            | TensorType::Q2_0 => Family::Block32,
+            | TensorType::Q2_0
+            | TensorType::Pq2_0
+            | TensorType::Ptq1_0 => Family::Block32,
             TensorType::Q2K
             | TensorType::Q3K
             | TensorType::Q4K
@@ -285,7 +304,7 @@ mod tests {
 
     #[test]
     fn ids_round_trip_through_names() {
-        for id in 0..64 {
+        for id in 0..256 {
             if let Some(ty) = TensorType::from_id(id) {
                 assert_eq!(type_name(id), ty.name());
                 assert!(ty.block_bytes() > 0);
@@ -310,6 +329,8 @@ mod tests {
             (TensorType::Nvfp4, 64, 36),
             (TensorType::Q2_0, 64, 18),
             (TensorType::Q1_0, 128, 18),
+            (TensorType::Ptq1_0, 128, 28),
+            (TensorType::Pq2_0, 128, 34),
         ] {
             assert_eq!(
                 (ty.block_len(), ty.block_bytes()),

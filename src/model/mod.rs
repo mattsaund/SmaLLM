@@ -39,6 +39,7 @@ mod blocks;
 mod config;
 mod context;
 mod conv;
+mod cost;
 mod decide;
 mod device;
 mod distance;
@@ -78,18 +79,19 @@ use std::sync::{Arc, OnceLock};
 use crate::chat::Format;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
-use crate::grammar::TokenBytes;
+use crate::grammar::{Grammar, TokenBytes};
 use crate::tokenizer::Tokenizer;
 
-pub use adapter::Adapters;
+pub use adapter::{Adapter, Adapters, Applied, Scales};
 pub use config::{
     ARCHITECTURES, Activation, BlockRows, Candidates, Chunks, Compress, Config, Decay, Decision,
     DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram, EngramLayer, Gating, Hyper, Index,
     Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
     Routing, RowSlot, Rwkv, Scored, Ssm, Switch, T5, Temperature, Yarn,
 };
+pub(crate) use cost::Cost;
 pub use decide::{Asked, DecisionHead, QuestionKind};
-pub use draft::{DraftWeights, Pick};
+pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
 pub(crate) use encoder::{Stack, StackShape};
@@ -101,6 +103,7 @@ pub use media::{
 };
 pub use profile::{Phase, Profile};
 pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
+pub(crate) use shared::Batch;
 pub use t5::{CrossWeights, T5Weights};
 pub use vocoder::Vocoder;
 pub use weights::{
@@ -184,6 +187,11 @@ impl Model {
                 adapters: Adapters::default(),
             });
         }
+        if Config::is_predictor(&file) {
+            let refused = format!("the prediction block of '{arch}' models");
+            let block = Model::of_predictor(&file, tokenizer.n_tokens(), tokenizer)?;
+            return block.ok_or_else(|| Error::unsupported(refused));
+        }
         let mut config = Config::from_gguf(&file, tokenizer.n_tokens())?;
         let weights = Weights::bind(&file, &mut config)?;
         Ok(Model {
@@ -216,9 +224,58 @@ impl Model {
         })
     }
 
+    /// The block that this model's file may have for multi-token prediction,
+    /// as a draft model for it.
+    pub(crate) fn predictor(&self) -> Result<Option<Model>> {
+        Model::of_predictor(&self.file, self.config.n_vocab, Tokenizer::none()?)
+    }
+
+    /// The block of `file` for multi-token prediction, as a draft model. It
+    /// shares the file. The matrices of tokens are its target's unless it has
+    /// its own, also where a file with the block alone has copies of them. An
+    /// output matrix for a list of tokens is no copy. `None` without a block
+    /// that this engine runs.
+    fn of_predictor(file: &Gguf, n_vocab: usize, tokenizer: Tokenizer) -> Result<Option<Model>> {
+        let Some((block, mut config)) = Config::of_predictor(file, n_vocab)? else {
+            return Ok(None);
+        };
+        let block = format!("blk.{block}.");
+        let has = |name: &str| file.tensor(name).is_some();
+        let own_norm = has(&format!("{block}nextn.shared_head_norm.weight"));
+        let own_scores = has(&format!("{block}nextn.shared_head_head.weight"));
+        let listed = has("d2t") && !own_scores;
+        let file = file.renamed(|name| {
+            let own = match name.strip_prefix(&block) {
+                Some("nextn.shared_head_norm.weight") => "output_norm.weight",
+                Some("nextn.shared_head_head.weight") => "output.weight",
+                Some("nextn.embed_tokens.weight") => "token_embd.weight",
+                Some(part) => return Some(format!("blk.0.{part}")),
+                None if name.starts_with("blk.") => return None,
+                None => match name {
+                    "output.weight" if listed => name,
+                    "token_embd.weight" | "output.weight" => return None,
+                    "output_norm.weight" if own_norm => return None,
+                    shared => shared,
+                },
+            };
+            Some(own.to_string())
+        });
+        let weights = Weights::bind(&file, &mut config)?;
+        Ok(Some(Model {
+            file,
+            config,
+            weights,
+            encoder: None,
+            tokenizer,
+            token_bytes: OnceLock::new(),
+            adapters: Adapters::default(),
+        }))
+    }
+
     /// Adds a LoRA adapter, a GGUF file made for this model, to what the
     /// weights do. `scale` is how much of it, 1 being as it was trained.
-    /// Several adapters add up.
+    /// Several adapters add up. A conversation may have scales of its own
+    /// ([`Session::set_adapters`]).
     pub fn load_adapter(&mut self, path: impl AsRef<Path>, scale: f32) -> Result<()> {
         self.adapters.load(&self.file, path.as_ref(), scale)
     }
@@ -316,8 +373,8 @@ impl Model {
             .iter()
             .filter_map(|layer| layer.experts())
             .all(|experts| experts.by_token.is_none() || experts.media_bias.is_some());
-        // Engram gives a row of media nothing. DeepSeek V4.1's code hashes
-        // nothing across it, Hy 4 Flash's hashes it as its placeholder.
+        // DeepSeek V4.1's code hashes no n-grams across a row of media. Hy 4
+        // Flash's and Qwen 4 Exp's hash it as its placeholder.
         let engram = config
             .engram
             .as_ref()
@@ -341,12 +398,12 @@ impl Model {
             )));
         }
         let mut row = vec![0.0f32; self.config.n_embd];
-        forward::read_row(
-            self.gguf().mapping(),
-            &self.weights.token_embd,
-            token as usize,
-            &mut row,
-        );
+        let (map, table) = (self.gguf().mapping(), &self.weights.token_embd);
+        forward::read_row(map, table, token as usize, &mut row);
+        let scales = self.adapters.over(&[], self.adapters.scales());
+        let kernels = crate::kernels::best();
+        self.adapters
+            .embed(kernels, scales.at(0), token as usize, &mut row);
         Ok(row)
     }
 
@@ -377,6 +434,21 @@ impl Model {
         Format::of_template(self.chat_template()?, &self.tokenizer)
     }
 
+    /// `grammar` with the numbers that the tokens it asks for by name, such as
+    /// `<think>`, have in this vocabulary. Fails where one is not a single
+    /// token here.
+    pub fn with_tokens(&self, grammar: &Arc<Grammar>) -> Result<Arc<Grammar>> {
+        let mut grammar = Arc::clone(grammar);
+        if grammar.needs_tokens() {
+            let find = |text: &str| match self.tokenizer.encode(text, false, true)[..] {
+                [token] => Some(token),
+                _ => None,
+            };
+            Arc::make_mut(&mut grammar).find_tokens(find)?;
+        }
+        Ok(grammar)
+    }
+
     /// The vocabulary as grammars follow it. Made the first time, since it
     /// takes a few megabytes that most uses never need.
     pub fn token_bytes(&self) -> Arc<TokenBytes> {
@@ -385,10 +457,15 @@ impl Model {
             let tokens = 0..tokenizer.n_tokens() as u32;
             let ends = tokens.clone();
             let ends = ends.filter(|&token| tokenizer.is_end(token)).collect();
-            // A control token writes nothing.
-            Arc::new(TokenBytes::collect(tokens, ends, |token, out| {
+            // A control token writes nothing, but a grammar may name it.
+            let control = tokens
+                .clone()
+                .filter(|&token| tokenizer.is_control(token))
+                .map(|token| (token, tokenizer.token_text(token).to_vec()));
+            let bytes = TokenBytes::collect(tokens.clone(), ends, |token, out| {
                 tokenizer.append_piece(token, false, out);
-            }))
+            });
+            Arc::new(bytes.with_control(control))
         };
         Arc::clone(self.token_bytes.get_or_init(made))
     }

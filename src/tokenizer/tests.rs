@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::gguf::testing::Builder;
+use crate::sampler::{Sampler, SamplerConfig};
 
 /// Builds a SentencePiece tokenizer from `(text, score, type)` entries.
 fn sentencepiece(entries: &[(&str, f32, i32)], configure: impl Fn(&mut Builder)) -> Tokenizer {
@@ -107,6 +108,93 @@ fn sentencepiece_adds_bos_and_a_leading_space() {
         },
     );
     assert_eq!(no_prefix.encode("a", true, false), [3]);
+}
+
+#[test]
+fn a_file_says_where_spaces_go() {
+    // SentencePiece: before text that starts a prompt or follows a special
+    // token, or only before what starts the prompt, unless it has one.
+    let entries = [
+        ("<unk>", 0.0, 2),
+        ("<s>", 0.0, 3),
+        ("</s>", 0.0, 3),
+        ("\u{2581}", -2.0, 1),
+        ("a", -3.0, 1),
+        ("\u{2581}a", -0.5, 1),
+        ("<|x|>", 0.0, 4),
+    ];
+    let scheme = |name: &'static str| {
+        sentencepiece(&entries, move |builder| {
+            if !name.is_empty() {
+                builder.string("tokenizer.ggml.metaspace.prepend_scheme", name);
+            }
+        })
+    };
+    for name in ["", "never", "always"] {
+        let usual = scheme(name);
+        assert_eq!(usual.encode("a<|x|>a", false, true), [5, 6, 5], "{name}");
+        assert_eq!(usual.encode(" a<|x|> a", false, true), [3, 5, 6, 3, 5]);
+    }
+    let first = scheme("first");
+    assert_eq!(first.encode("a<|x|>a", false, true), [5, 6, 4]);
+    assert_eq!(first.encode(" a<|x|> a", false, true), [5, 6, 5]);
+    assert_eq!(first.encode("<|x|>a a", true, true), [1, 6, 4, 5]);
+
+    // BPE: none, one before the prompt, or one before each word, where every
+    // space begins a word.
+    let scheme = |pre: &'static str, name: &'static str| {
+        bpe(
+            &[
+                "\u{2581}",
+                "a",
+                "b",
+                "\u{2581}a",
+                "ab",
+                "\u{2581}ab",
+                "\n",
+                "\n\n",
+                "<|x|>",
+            ],
+            &["\u{2581} a", "a b", "\u{2581}a b"],
+            pre,
+            move |builder| {
+                builder.i32s("tokenizer.ggml.token_type", &[1, 1, 1, 1, 1, 1, 1, 1, 3]);
+                if !name.is_empty() {
+                    builder.string("tokenizer.ggml.metaspace.prepend_scheme", name);
+                }
+            },
+        )
+    };
+    let text = "ab  ab\n\nab<|x|>b a";
+    let usual = [4, 0, 5, 7, 4, 8, 2, 3];
+    let always = [5, 0, 5, 7, 5, 8, 0, 2, 3];
+    for (pre, name, expected) in [
+        ("gemma4", "", &usual[..]),
+        ("gemma4", "never", &usual[..]),
+        ("gemma4", "first", &[5, 0, 5, 7, 4, 8, 2, 3]),
+        ("gemma4", "always", &always),
+        ("mmbert", "", &always),
+        ("mmbert", "never", &usual),
+    ] {
+        let tokenizer = scheme(pre, name);
+        assert_eq!(
+            tokenizer.encode(text, false, true),
+            expected,
+            "{pre} {name}"
+        );
+    }
+    let first = scheme("gemma4", "first");
+    assert_eq!(first.encode(" ab", false, true), [5]);
+    assert_eq!(first.encode("<|x|>ab", false, true), [8, 4]);
+
+    let mut builder = Builder::new();
+    builder
+        .string("tokenizer.ggml.model", "llama")
+        .strings("tokenizer.ggml.tokens", &[b"a"])
+        .f32s("tokenizer.ggml.scores", &[0.0])
+        .string("tokenizer.ggml.metaspace.prepend_scheme", "last");
+    let file = Gguf::from_bytes(builder.build()).unwrap();
+    assert!(Tokenizer::from_gguf(&file).is_err());
 }
 
 #[test]
@@ -385,6 +473,17 @@ fn special_ids_come_from_the_file_when_valid() {
     assert_eq!(tokenizer.encode("a", true, false), [1, 0, 2]);
     assert!(tokenizer.is_end(2));
 
+    // Inkling 2 has no such token, and Muse Glimmer, whose words split the
+    // same way, has one.
+    let inkling = bpe(&["a", "b"], &[], "inkling2", |_| {});
+    assert_eq!((inkling.bos(), inkling.adds_bos()), (None, false));
+    let muse = bpe(&["a", "b"], &[], "inkling2", |builder| {
+        builder
+            .u32("tokenizer.ggml.bos_token_id", 1)
+            .bool("tokenizer.ggml.add_bos_token", true);
+    });
+    assert_eq!(muse.encode("a", true, false), [1, 0]);
+
     // Ids outside the vocabulary are ignored instead of trusted.
     let broken = bpe(&["a", "b", "c"], &[], "gpt-2", |builder| {
         builder
@@ -393,6 +492,101 @@ fn special_ids_come_from_the_file_when_valid() {
     });
     assert_eq!(broken.bos(), None);
     assert_eq!(broken.encode("a", true, false), [0]);
+}
+
+#[test]
+fn tokens_that_are_never_written_come_from_the_file() {
+    let tokenizer = bpe(&["a", "b", "c", "d"], &[], "gpt-2", |builder| {
+        // Ids outside the vocabulary are left out.
+        builder.i32s("tokenizer.ggml.suppress_tokens", &[3, 1, 99, -1, 3, 4]);
+    });
+    assert_eq!(tokenizer.suppressed(), [1, 3]);
+    assert_eq!(small_bpe().suppressed(), []);
+    // A sampler for the tokenizer picks none of them.
+    let greedy = SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let mut sampler = Sampler::for_tokenizer(greedy, &tokenizer);
+    assert_eq!(sampler.sample(&[0.0, 3.0, 1.0, 2.0], &[]), 2);
+}
+
+#[test]
+fn dna_is_cut_into_pieces_of_six_bases() {
+    let vocabulary = |more: &[&'static str], finds: bool| {
+        let mut tokens = vec![
+            "A",
+            "C",
+            "G",
+            "T",
+            "a",
+            "t",
+            "x",
+            "\u{120}",
+            "CC",
+            "CCCC",
+            "CCCCCC",
+            "\u{120}x",
+            "<dna>",
+            "</dna>",
+            "<oov>",
+            "ACGTAC\u{E000}",
+            "CCCCCC\u{E000}",
+            "GTAAAA\u{E000}",
+            "TTTTTT\u{E000}",
+        ];
+        tokens.extend(more);
+        let texts: Vec<&[u8]> = tokens.iter().map(|token| token.as_bytes()).collect();
+        let rules: [&[u8]; 4] = [b"C C", b"CC CC", b"CCCC CC", "\u{120} x".as_bytes()];
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "hybriddna")
+            .string("tokenizer.ggml.pre", "gpt-2")
+            .strings("tokenizer.ggml.tokens", &texts)
+            .strings("tokenizer.ggml.merges", &rules)
+            .bool("tokenizer.ggml.dna_auto_tags", finds);
+        Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap()
+    };
+    let plain = vocabulary(&[], false);
+    let read = |text: &str| plain.encode(text, false, true);
+    // The word and the piece are two tokens.
+    assert_eq!(read("CCCCCC<dna>CCCCCC</dna>"), [10, 12, 16, 13]);
+    // Either case, with space around it, and a last piece filled up with A.
+    assert_eq!(read("x<dna> acgtacGT\n</dna> x"), [6, 12, 15, 17, 13, 11]);
+    // A letter that is no base, and a piece that has no token.
+    assert_eq!(read("<dna>ACGTANCCCCCCGGGGGG</dna>"), [12, 14, 16, 14, 13]);
+    assert_eq!(read("<dna>ACG\u{e9}ACTTTTTT</dna>"), [12, 14, 18, 13]);
+    // A tag may stand alone, and there may be nothing between two.
+    assert_eq!(read("CCCCCC</dna>x"), [16, 13, 6]);
+    assert_eq!(read("x<dna>CCCCCC"), [6, 12, 16]);
+    assert_eq!(read("<dna></dna>"), [12, 13]);
+    // Without tags it is text.
+    assert_eq!(read("CCCCCCCCCCCC"), [9, 9, 9]);
+    let written = plain.decode(&[10, 12, 15, 16, 17, 13, 11], false);
+    assert_eq!(written, "CCCCCC<dna>ACGTACCCCCCCGTAAAA</dna> x");
+
+    // A vocabulary with tokens for what is left at the end does not write
+    // what fills them up.
+    let filled = vocabulary(&["ANNNNN\u{E000}", "GTNNNN\u{E000}"], true);
+    let read = |text: &str| filled.encode(text, false, true);
+    assert_eq!(read("<dna>ACGTACGT</dna>"), [12, 15, 20, 13]);
+    assert_eq!(
+        filled.decode(&[12, 15, 20, 13], false),
+        "<dna>ACGTACGT</dna>"
+    );
+    // It finds DNA in text: six bases in a row.
+    assert_eq!(read("x CCCCCCGT x"), [6, 7, 12, 16, 20, 13, 11]);
+    assert_eq!(read("CCCCC"), [9, 1]);
+    // Twelve letters, of which a fifth may stand for one of several bases.
+    assert_eq!(read("CCCCCCACGTAN"), [12, 16, 14, 13]);
+    assert_eq!(read("ACNCCCCCCCC"), [0, 1, 9, 9]);
+    // Groups are put together where they hold twelve bases.
+    let groups = "CCC CCC\tACG TAC C CCCCC x";
+    assert_eq!(read(groups), [12, 16, 15, 16, 13, 11]);
+    assert_eq!(
+        read("x C C C C C C"),
+        [6, 7, 1, 7, 1, 7, 1, 7, 1, 7, 1, 7, 1]
+    );
 }
 
 #[test]
@@ -461,21 +655,54 @@ fn score_keys_sort_like_scores() {
 }
 
 #[test]
-fn most_files_may_ask_for_composed_characters() {
-    let composes = |builder: &mut Builder| {
-        builder.bool("tokenizer.ggml.normalizer.nfc", true);
+fn text_is_composed_where_the_model_does() {
+    // An e, the two bytes of an accent and those of é, spelled as the
+    // byte-level alphabet spells them.
+    let tokens = ["e", "\u{CC}", "\u{123}", "\u{C3}", "\u{A9}"];
+    let (apart, whole) = ([0, 1, 2], [3, 4]);
+    let encode = |family: &str, says: Option<bool>| {
+        let tokenizer = bpe(&tokens, &[], family, |builder| {
+            if let Some(says) = says {
+                builder.bool("tokenizer.ggml.normalizer.nfc", says);
+            }
+        });
+        tokenizer.encode("e\u{301}", false, false)
     };
-    let qwen = bpe(&["a", "b", "ab"], &["a b"], "qwen2", composes);
-    assert_eq!(qwen.encode("ab", false, false), [2]);
-    let mut builder = Builder::new();
-    builder
-        .string("tokenizer.ggml.model", "t5")
-        .strings("tokenizer.ggml.tokens", &[b"a", b"b"])
-        .f32s("tokenizer.ggml.scores", &[0.0; 2]);
-    composes(&mut builder);
-    let file = Gguf::from_bytes(builder.build()).unwrap();
-    let error = Tokenizer::from_gguf(&file).err().unwrap().to_string();
-    assert!(error.contains("NFC"), "{error}");
+    // By the family, and by what the file says where it does.
+    assert_eq!(encode("qwen2", None), whole);
+    assert_eq!(encode("llama-bpe", None), apart);
+    assert_eq!(encode("qwen2", Some(false)), apart);
+    assert_eq!(encode("llama-bpe", Some(true)), whole);
+
+    let unigram = |says: bool| {
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "t5")
+            .strings(
+                "tokenizer.ggml.tokens",
+                &[b"<pad>", b"</s>", b"<unk>", "\u{E9}".as_bytes(), b"e"],
+            )
+            .f32s("tokenizer.ggml.scores", &[0.0, 0.0, 0.0, -1.0, -1.0])
+            .bool("tokenizer.ggml.add_space_prefix", false)
+            .bool("tokenizer.ggml.normalizer.nfc", says);
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&file).unwrap();
+        tokenizer.encode("e\u{301}", false, false)
+    };
+    assert_eq!(unigram(true), [3]);
+    assert_eq!(unigram(false), [4, 2]);
+}
+
+#[test]
+fn nemotrons_brackets_lose_their_joiner() {
+    let encode = |family: &str, text: &str| {
+        let tokens = ["<", "[", "a", "\u{E2}", "\u{122}", "\u{12E}"];
+        bpe(&tokens, &[], family, |_| {}).encode(text, false, false)
+    };
+    let text = "<\u{200C}a[\u{200C}a\u{200C}";
+    assert_eq!(encode("nemotron-3.5-embed", text), [0, 2, 1, 2, 3, 4, 5]);
+    let apart = [0, 3, 4, 5, 2, 1, 3, 4, 5, 2, 3, 4, 5];
+    assert_eq!(encode("llama-bpe", text), apart);
 }
 
 #[test]
@@ -537,4 +764,127 @@ fn soprano_reads_lowercase_text_with_single_spaces() {
     let ids = soprano.encode("[TEXT]Hello", false, true);
     assert_eq!(ids, [1, 11]);
     assert_eq!(soprano.decode(&[11, 4, 11], false), "hello hello");
+}
+
+/// A BPE tokenizer whose tokens are the letters a to h, a space, a line's end
+/// and `marks`, and whose file has `keys` for some of them.
+fn infilling(marks: &[&str], keys: &[(&str, u32)]) -> Tokenizer {
+    let mut tokens = vec!["a", "b", "c", "d", "e", "f", "g", "h", "\u{120}", "\u{10a}"];
+    tokens.extend_from_slice(marks);
+    bpe(&tokens, &[], "gpt-2", |builder| {
+        for (key, id) in keys {
+            builder.u32(&format!("tokenizer.ggml.{key}"), *id);
+        }
+    })
+}
+
+#[test]
+fn tokens_of_a_gap_are_found_by_key_or_text() {
+    let marks = [
+        "<|fim_prefix|>",
+        "<fim_suffix>",
+        "<MID>",
+        "<|fim_pad|>",
+        "<|file_sep|>",
+    ];
+    let tokenizer = infilling(&marks, &[]);
+    let found = tokenizer.infill();
+    assert_eq!(
+        (found.prefix, found.suffix, found.middle),
+        (Some(10), Some(11), Some(12))
+    );
+    assert_eq!(
+        (found.pad, found.repository, found.file),
+        (Some(13), None, Some(14))
+    );
+    assert!(found.fill_gaps());
+    // They are control tokens, and what stands for other files ends an answer.
+    assert!((10..15).all(|id| tokenizer.is_control(id)));
+    assert!(tokenizer.is_end(13) && tokenizer.is_end(14));
+    assert!((10..13).all(|id| !tokenizer.is_end(id)));
+
+    // A key goes first, the newer one before the older. One that names a
+    // token that is not there does not count.
+    let keys = [
+        ("fim_pre_token_id", 0),
+        ("prefix_token_id", 1),
+        ("suffix_token_id", 2),
+        ("fim_mid_token_id", 99),
+    ];
+    let found = infilling(&marks, &keys).infill();
+    assert_eq!(
+        (found.prefix, found.suffix, found.middle),
+        (Some(0), Some(2), Some(12))
+    );
+
+    // Most models have none, or not all of them.
+    assert!(!infilling(&marks[..2], &[]).infill().fill_gaps());
+    let gap = Gap::default();
+    assert!(gap.prompt(&infilling(&marks[..2], &[]), 100).is_err());
+}
+
+#[test]
+fn a_gap_becomes_a_prompt() {
+    let marks = ["<PRE>", "<SUF>", "<MID>"];
+    let tokenizer = infilling(&marks, &[]);
+    let (pre, suf, mid) = (10, 11, 12);
+    let mut gap = Gap {
+        before: "abc".to_string(),
+        after: "de".to_string(),
+        begun: "f".to_string(),
+        ..Gap::default()
+    };
+    assert_eq!(
+        gap.prompt(&tokenizer, 100).unwrap(),
+        [pre, 0, 1, 2, 5, suf, 3, 4, mid]
+    );
+    gap.suffix_first = true;
+    assert_eq!(
+        gap.prompt(&tokenizer, 100).unwrap(),
+        [suf, 3, 4, pre, 0, 1, 2, 5, mid]
+    );
+
+    // Of a context of 32 tokens, 16 are for what is around the gap. The 12
+    // that end at it stay, and the 4 after it with two marks and what fills
+    // the gap already.
+    gap = Gap {
+        before: "h".repeat(20) + "a",
+        after: "b".repeat(20),
+        begun: "c".to_string(),
+        ..Gap::default()
+    };
+    let mut expected = vec![pre];
+    expected.extend([7; 11]);
+    expected.extend([0, 2, suf, 1, mid]);
+    assert_eq!(gap.prompt(&tokenizer, 32).unwrap(), expected);
+}
+
+#[test]
+fn other_files_come_before_a_gap() {
+    let marks = ["<PRE>", "<SUF>", "<MID>", "<REPO>", "<|file_sep|>"];
+    let tokenizer = infilling(&marks, &[]);
+    let (pre, suf, mid, repo, file) = (10, 11, 12, 13, 14);
+    let line = 9;
+    let encode = |text: &str| tokenizer.encode(text, false, false);
+    let gap = Gap {
+        before: "a".to_string(),
+        after: "b".to_string(),
+        others: vec![("ab".to_string(), "cd".to_string())],
+        ..Gap::default()
+    };
+    let mut expected = vec![repo];
+    expected.extend(encode("myproject"));
+    expected.extend([line, file, 0, 1, line, 2, 3, file]);
+    expected.extend(encode("filename"));
+    expected.extend([line, pre, 0, suf, 1, mid]);
+    assert_eq!(gap.prompt(&tokenizer, 200).unwrap(), expected);
+    // The end of them stays when they do not fit: a quarter of the context.
+    let cut = gap.prompt(&tokenizer, 32).unwrap();
+    assert_eq!(cut, expected[expected.len() - (8 + 5)..]);
+
+    // A model without a token for files reads snippets.
+    let tokenizer = infilling(&marks[..3], &[]);
+    let mut expected = tokenizer.encode("\n\n--- snippet ---\n\n", false, false);
+    expected.extend([2, 3, pre, 0, suf, 1, mid]);
+    assert_eq!(gap.prompt(&tokenizer, 200).unwrap(), expected);
 }

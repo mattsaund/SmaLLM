@@ -111,6 +111,14 @@ impl Projector {
                 "this is not a file of encoders for images or sounds (an mmproj file)",
             ));
         }
+        let small = Some(crate::tensor::TensorType::F8E4M3);
+        if file.tensors().iter().any(|tensor| tensor.ty == small) {
+            return Err(Error::unsupported("encoders in 8-bit floats"));
+        }
+        // Encoders multiply some of their weights without folding the input.
+        if file.tensors().iter().any(|tensor| tensor.fold.is_some()) {
+            return Err(Error::unsupported("encoders with folded weights"));
+        }
         let has = |key: &str| file.get_bool(key).unwrap_or(false);
         let image = match has("clip.has_vision_encoder") {
             true => Some(settings(&file, Kind::Image)?),
@@ -261,6 +269,19 @@ impl Projector {
         })
     }
 
+    /// The dimensions of the tensor `name` as `N` of them, innermost first. An
+    /// error if it is missing or has more.
+    pub fn shape<const N: usize>(&self, name: &str) -> Result<[usize; N]> {
+        let tensor = self.file.tensor(name);
+        let tensor = tensor.ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
+        tensor.shape().ok_or_else(|| {
+            Error::format(format!(
+                "tensor {name} has shape {:?}, which is not of {N} dimensions",
+                tensor.dims
+            ))
+        })
+    }
+
     /// The tensor `name` of the file as `len` floats.
     pub fn vector(&self, name: &str, len: usize) -> Result<Vec<f32>> {
         model::vector(&self.file, name, len)
@@ -316,6 +337,8 @@ impl Projector {
             pool: &self.pool,
             map,
             adapters: &self.adapters,
+            scales: &[],
+            tiles: true,
         };
         let mut targets: Vec<Target<'_>> = floats
             .iter_mut()
@@ -433,7 +456,7 @@ fn marks(kind: Kind, projector: &str) -> (&'static str, &'static str) {
         (Kind::Image, "kimik25" | "kimik31") => ("<|media_begin|>", "<|media_end|>"),
         (Kind::Image, "exaone4_5") => ("<vision>", "</vision>"),
         (Kind::Image, "inkling2v") => ("<|content_image|>", ""),
-        (Kind::Image, "muse-glimmer") => ("<|image_start|>", "<|image_end|>"),
+        (Kind::Image, "muse-glimmer" | "muse-glimmer-1.5") => ("<|image_start|>", "<|image_end|>"),
         (Kind::Image, "minimax_m3") => ("]<]start of image[>[", "]<]end of image[>["),
         (Kind::Image, "yasa2") => ("<image>", "</image>"),
         (Kind::Image, "sensenova_u1") => ("<img>", "</img>"),
@@ -476,6 +499,14 @@ pub(crate) mod tests {
         file(vision).unwrap()
     }
 
+    /// [`tiny`] on a few threads.
+    pub(crate) fn tiny_on(threads: usize) -> Projector {
+        let mut builder = Builder::new();
+        builder.string("general.architecture", "clip");
+        vision(&mut builder);
+        Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), threads).unwrap()
+    }
+
     fn file(build: impl FnOnce(&mut Builder)) -> Result<Projector> {
         let mut builder = Builder::new();
         builder.string("general.architecture", "clip");
@@ -499,6 +530,19 @@ pub(crate) mod tests {
     fn smolvlm(builder: &mut Builder) {
         siglip(builder, "idefics3", |tensor| {
             tensor("mm.model.fc.weight", &[32, 12]);
+        });
+    }
+
+    /// A tiny Llama 4 encoder of the same blocks: tiles of 8 by 8 pixels
+    /// with a class row, whose 4 by 4 patches are merged in squares of 2.
+    fn llama4(builder: &mut Builder) {
+        siglip(builder, "llama4", |tensor| {
+            tensor("v.class_embd", &[8]);
+            tensor("v.pre_ln.weight", &[8]);
+            tensor("v.pre_ln.bias", &[8]);
+            tensor("mm.model.mlp.1.weight", &[32, 16]);
+            tensor("mm.model.mlp.2.weight", &[16, 16]);
+            tensor("mm.model.fc.weight", &[16, 12]);
         });
     }
 
@@ -532,7 +576,9 @@ pub(crate) mod tests {
         };
         tensor("v.patch_embd.weight", &[2, 2, 3, width]);
         tensor("v.patch_embd.bias", &[width]);
-        tensor("v.position_embd.weight", &[width, 16]);
+        // One for each patch, and for Llama 4's class row.
+        let positions = 16 + u64::from(kind == "llama4");
+        tensor("v.position_embd.weight", &[width, positions]);
         for block in 0..2 {
             let name = |part: &str| format!("v.blk.{block}.{part}");
             for map in ["attn_q", "attn_k", "attn_v", "attn_out"] {
@@ -567,21 +613,41 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn smolvlm_cuts_an_image_into_tiles() {
-        let projector = file(smolvlm).unwrap();
-        // 20 by 9 pixels make three tiles of 8 across, and one down.
-        let pixels = (0..20 * 9 * 3).map(|at| (at * 5 % 256) as u8).collect();
-        let pieces = projector
-            .image_pieces(&Image::new(20, 9, pixels).unwrap())
-            .unwrap();
+    /// The pieces that an encoder makes of an image of this size, in words.
+    fn pieces_of(projector: &Projector, width: usize, height: usize) -> Vec<String> {
+        let pixels = (0..width * height * 3).map(|at| (at * 5 % 256) as u8);
+        let image = Image::new(width, height, pixels.collect()).unwrap();
         let text = |piece: &Piece| match piece {
             Piece::Markup(text) => text.clone(),
             Piece::Media(media) => format!("{} rows of {}", media.len(), media.width()),
             Piece::Token(token) => format!("token {token}"),
             Piece::ImageId => "the image's number".to_string(),
         };
-        let pieces: Vec<String> = pieces.iter().map(text).collect();
+        let pieces = projector.image_pieces(&image).unwrap();
+        pieces.iter().map(text).collect()
+    }
+
+    #[test]
+    fn llama_4_separates_its_tiles() {
+        let projector = file(llama4).unwrap();
+        // 12 by 9 pixels stay as they are in two tiles of 8 across and down.
+        let tile = "4 rows of 12";
+        let (x, y) = ("<|tile_x_separator|>", "<|tile_y_separator|>");
+        let (begin, whole, end) = ("<|image_start|>", "<|image|>", "<|image_end|>");
+        assert_eq!(
+            pieces_of(&projector, 12, 9),
+            [begin, tile, x, tile, y, tile, x, tile, y, whole, tile, end]
+        );
+        // An image that fits a tile is only that.
+        assert_eq!(pieces_of(&projector, 8, 5), [begin, whole, tile, end]);
+        assert_eq!(pieces_of(&projector, 3, 3), [begin, whole, tile, end]);
+    }
+
+    #[test]
+    fn smolvlm_cuts_an_image_into_tiles() {
+        let projector = file(smolvlm).unwrap();
+        // 20 by 9 pixels make three tiles of 8 across, and one down.
+        let pieces = pieces_of(&projector, 20, 9);
         let tile = "4 rows of 12";
         assert_eq!(
             pieces,

@@ -25,7 +25,7 @@
 //! where Soprano keeps floats.
 
 use super::super::vit::{self, layer_norm_rows};
-use super::super::{Projector, SharedOut, gelu_exact};
+use super::super::{Projector, SharedOut};
 use crate::audio::fft::Complex;
 use crate::audio::istft::{Istft, Padding};
 use crate::error::{Error, Result};
@@ -101,10 +101,9 @@ impl Vocos {
         // A kernel of one tap is a matrix, as llama.cpp's converter writes
         // Soprano 1.1's. Others keep their taps.
         let input_info = tensor(&name("input.weight"))?;
-        let (input_taps, matrix) = match input_info.dims[..] {
-            [_, _] => (1, true),
-            [taps, ..] => (taps, false),
-            _ => (0, false),
+        let (input_taps, matrix) = match input_info.dims.len() {
+            ..=2 => (1, true),
+            _ => (input_info.cols(), false),
         };
         if input_taps % 2 == 0 {
             return Err(Error::format("Soprano's input map has an even kernel"));
@@ -123,7 +122,7 @@ impl Vocos {
         let block = |index: usize| -> Result<Block> {
             let part = |part: &str| name(&format!("up.blk.{index}.{part}"));
             let dw = tensor(&part("dwconv.weight"))?;
-            let taps = dw.dims.first().copied().unwrap_or(0);
+            let taps = dw.cols();
             if taps % 2 == 0 || dw.n_elements() != taps * width {
                 return Err(Error::format(format!(
                     "{} is no depthwise convolution of {width} channels",
@@ -280,7 +279,7 @@ fn convolution(
     let full = format!("{name}.weight");
     let bind = |tensor: &TensorInfo| {
         let (ty, cols) = (tensor.ty?, taps.checked_mul(from)?);
-        if tensor.dims != [taps, from, to] {
+        if tensor.shape() != Some([taps, from, to]) {
             return None;
         }
         Some(Matrix {
@@ -289,6 +288,8 @@ fn convolution(
             cols,
             offset: tensor.offset,
             row_bytes: ty.row_bytes(cols)?,
+            scales: None,
+            fold: None,
         })
     };
     let file = projector.gguf();
@@ -381,9 +382,7 @@ fn gelu(projector: &Projector, x: &mut [f32]) {
     projector.pool().ranges(len, 16 * 1024, &|range| {
         // SAFETY: the ranges are disjoint and lie inside `x`.
         let values = unsafe { shared.slice(range.start, range.len()) };
-        values
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        projector.kernels().gelu_exact(values);
     });
 }
 

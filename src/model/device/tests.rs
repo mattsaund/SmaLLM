@@ -15,7 +15,14 @@ use crate::testing::{Rng, TinyModel};
 
 /// The device to test on.
 fn device() -> Option<DeviceInfo> {
-    let index: usize = std::env::var("SMALLM_TEST_GPU").ok()?.parse().ok()?;
+    named_device(0)
+}
+
+/// The device whose number stands at `place` in `SMALLM_TEST_GPU`, which names
+/// one, or two with a comma between them.
+fn named_device(place: usize) -> Option<DeviceInfo> {
+    let numbers = std::env::var("SMALLM_TEST_GPU").ok()?;
+    let index: usize = numbers.split(',').nth(place)?.parse().ok()?;
     gpu::devices()
         .into_iter()
         .find(|device| device.index == index)
@@ -63,6 +70,7 @@ fn models() -> Vec<(String, Tiny)> {
         "llama",
         "qwen2",
         "qwen3",
+        "aion",
         "gemma3",
         "smollm3",
         "gemma2",
@@ -133,7 +141,12 @@ fn models() -> Vec<(String, Tiny)> {
             format!("{arch} with windows"),
             Tiny::Model(Box::new(windowed)),
         ));
-        for ty in [TensorType::Q8_0, TensorType::Q4K, TensorType::Mxfp4] {
+        for ty in [
+            TensorType::Q8_0,
+            TensorType::Q4K,
+            TensorType::Mxfp4,
+            TensorType::F8E4M3,
+        ] {
             if arch == "gemma3n" {
                 break;
             }
@@ -151,6 +164,12 @@ fn models() -> Vec<(String, Tiny)> {
             if ty == TensorType::Q4K && large {
                 continue;
             }
+            // Cards get 8-bit floats times the factors of their rows, rounded
+            // to 16 bits. That swaps two experts of almost the same score in
+            // the first token of this gpt-oss.
+            if ty == TensorType::F8E4M3 && arch == "gpt-oss" {
+                continue;
+            }
             // MXFP4 is found in experts, and in a few plain models.
             let experts = [
                 "llama4",
@@ -160,7 +179,8 @@ fn models() -> Vec<(String, Tiny)> {
                 "olmoe",
                 "gpt-oss",
             ];
-            if ty == TensorType::Mxfp4 && arch != "llama" && !experts.contains(&arch) {
+            let rare = matches!(ty, TensorType::Mxfp4 | TensorType::F8E4M3);
+            if rare && arch != "llama" && !experts.contains(&arch) {
                 continue;
             }
             let tiny = TinyModel::new(arch, ty);
@@ -626,12 +646,14 @@ fn contexts_are_saved_and_loaded() {
 #[test]
 #[ignore = "needs a GPU"]
 fn layers_may_be_split_between_devices() {
-    let Some(info) = device() else { return };
-    // The same device twice, or another one.
-    let other = gpu::devices()
-        .into_iter()
-        .find(|other| other.index == info.index + 1)
-        .unwrap_or_else(|| info.clone());
+    let Some(mut info) = device() else { return };
+    // The same device twice, unless a second one is named.
+    let mut other = named_device(1).unwrap_or_else(|| info.clone());
+    // Each gets as many layers as it has room for. Here both have the same,
+    // whatever else runs on them.
+    for info in [&mut info, &mut other] {
+        (info.memory, info.available) = (4 << 30, 4 << 30);
+    }
     for arch in ["llama", "gemma2", "gpt2"] {
         let model = plain(arch);
         let tokens = random_tokens(&model, 90);

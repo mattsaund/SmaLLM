@@ -29,8 +29,14 @@ pub struct OwnTemplate {
 /// What a template can write.
 #[derive(Clone, Copy, Debug)]
 struct Abilities {
-    /// System messages.
+    /// System messages: one at the start, several there, and others later.
     system: bool,
+    systems: bool,
+    later_system: bool,
+    /// Two messages of the user in a row.
+    repeats: bool,
+    /// Answers only with what was thought before them, even if it was nothing.
+    needs_reasoning: bool,
     /// The tools there are.
     tools: bool,
     /// Tool calls.
@@ -48,10 +54,14 @@ struct Abilities {
 struct Switches {
     on_off: bool,
     effort: bool,
+    /// The word for the most effort.
+    most: &'static str,
     /// Reasoning before a tool call is in a field of its own (gpt-oss).
     thinking_field: bool,
-    /// The markers of gpt-oss and of Inkling.
-    harmony: bool,
+    /// The model always thinks, and less at a low effort (gpt-oss, K2 Horizon,
+    /// Muse Glimmer).
+    always: bool,
+    /// The markers of Inkling.
     inkling: bool,
 }
 
@@ -67,6 +77,7 @@ impl OwnTemplate {
     /// Parses a template, and finds out what it can do.
     pub fn new(source: &str, vocabulary: &dyn Vocabulary) -> Result<OwnTemplate> {
         let has = |text: &str| source.contains(text);
+        let quotes = |word: &str| has(&format!("'{word}'")) || has(&format!("\"{word}\""));
         let mut own = OwnTemplate {
             template: jinja::Template::parse(source)?,
             bos: vocabulary.bos_text(),
@@ -74,6 +85,10 @@ impl OwnTemplate {
             adds_bos: vocabulary.adds_bos(),
             abilities: Abilities {
                 system: true,
+                systems: true,
+                later_system: true,
+                repeats: true,
+                needs_reasoning: false,
                 tools: true,
                 calls: true,
                 results: true,
@@ -82,10 +97,19 @@ impl OwnTemplate {
             },
             syntax: Syntax::generic(),
             switches: Switches {
-                on_off: has("enable_thinking") || has("thinking"),
-                effort: has("reasoning_effort"),
+                on_off: ["enable_thinking", "thinking", "disable_reasoning"]
+                    .into_iter()
+                    .any(has),
+                effort: has("reasoning_effort") || has("reasoning_strength"),
+                most: match (quotes("max"), quotes("xhigh")) {
+                    (true, _) => "max",
+                    (false, true) => "xhigh",
+                    _ => "high",
+                },
                 thinking_field: has("message.thinking") || has("message['thinking']"),
-                harmony: has("<|channel|>"),
+                always: has("<|channel|>")
+                    || (has("ifm|think_faster") && !has("enable_thinking"))
+                    || (has("to=self") && !has("disable_reasoning")),
                 inkling: has("<|content_thinking|>"),
             },
         };
@@ -110,11 +134,27 @@ impl OwnTemplate {
                 }));
             }
         }
-        let system = [
-            Message::new(Role::System, "probe system"),
-            question[0].clone(),
-        ];
-        self.abilities.system = shows(self.probe(&system, &[]), "probe system");
+        let [asked] = &question;
+        let system = Message::new(Role::System, "probe system");
+        let shows_all = |own: &OwnTemplate, talk: &[&Message]| {
+            let talk: Vec<Message> = talk.iter().map(|&message| message.clone()).collect();
+            let text = own.probe(&talk, &[]);
+            talk.iter().all(|said| shows_ref(&text, &said.content))
+        };
+        self.abilities.system = shows_all(self, &[&system, asked]);
+        let answer = Message::new(Role::Assistant, "probe answer");
+        if !shows_all(self, &[asked, &answer]) {
+            self.abilities.needs_reasoning = true;
+            self.abilities.needs_reasoning = shows_all(self, &[asked, &answer]);
+        }
+        // More of them, which templates may refuse or leave out. Where turns
+        // have to alternate, one may pass in the place of an answer alone.
+        let other = Message::new(Role::System, "probe other");
+        let more = Message::new(Role::User, "probe more");
+        self.abilities.systems = shows_all(self, &[&system, &other, asked]);
+        self.abilities.later_system = shows_all(self, &[&system, asked, &other])
+            && shows_all(self, &[&system, asked, &answer, &other, &more]);
+        self.abilities.repeats = shows_all(self, &[asked, &more]);
 
         let tool = tools::probe_tool();
         let tools = std::slice::from_ref(&tool);
@@ -166,7 +206,13 @@ impl OwnTemplate {
             if let (Ok(one), Ok(plain)) = (one, plain) {
                 let two = two.unwrap_or_default();
                 match Syntax::learn(&one, &two, &plain) {
-                    Some(syntax) => self.syntax = syntax,
+                    Some(syntax) => {
+                        self.syntax = syntax;
+                        let mut values = talk(1)[..2].to_vec();
+                        values[1].tool_calls = vec![tools::probe_values()];
+                        let written = self.probe(&values, tools);
+                        self.syntax.learn_values(&written.unwrap_or_default());
+                    }
                     // Calls that cannot be read back are no use.
                     None => self.abilities.tools = false,
                 }
@@ -215,9 +261,7 @@ impl OwnTemplate {
         } else if has_calls && !self.abilities.results {
             messages = tools::in_plain_words(&messages, &[]);
         }
-        if !self.abilities.system {
-            merge_system(&mut messages);
-        }
+        let messages = self.arrange(messages);
         let choices = Choices {
             add_assistant,
             thinking,
@@ -240,6 +284,50 @@ impl OwnTemplate {
             }
         }
         Ok(parts)
+    }
+
+    /// Puts messages where the template writes them. Most templates have one
+    /// system message at the start in mind. They refuse others or leave them out
+    /// without a word, and some refuse two messages of the user in a row. The
+    /// conversations of programs that use tools have both. System messages at
+    /// the start become one there. Later ones, and all where a template knows
+    /// none, are said by the user, together with what the user says next to
+    /// them.
+    fn arrange(&self, messages: Vec<Message>) -> Vec<Message> {
+        let can = &self.abilities;
+        let mut arranged: Vec<Message> = Vec::with_capacity(messages.len());
+        // Whether the last message was one of the system's.
+        let mut moved = false;
+        for mut message in messages {
+            let before = arranged.last().map(|last| last.role);
+            let mut moves = false;
+            let joins = match (before, message.role) {
+                (None, Role::System) if can.system => false,
+                (Some(Role::System), Role::System) => !can.systems,
+                (Some(_), Role::System) if can.system && can.later_system => false,
+                (_, Role::System) => {
+                    if message.content.trim().is_empty() {
+                        continue;
+                    }
+                    message.role = Role::User;
+                    moves = true;
+                    before == Some(Role::User)
+                }
+                (Some(Role::User), Role::User) => moved || !can.repeats,
+                _ => false,
+            };
+            moved = moves;
+            match arranged.last_mut() {
+                Some(last) if joins => {
+                    let text = last.content.trim_end().len();
+                    last.content.truncate(text);
+                    last.content.push_str("\n\n");
+                    last.content.push_str(message.content.trim_start());
+                }
+                _ => arranged.push(message),
+            }
+        }
+        arranged
     }
 
     /// Runs the template.
@@ -265,17 +353,35 @@ impl OwnTemplate {
                 // Some templates write the reasoning of a message with a
                 // variable of this name.
                 variables.push(("thinking", on));
+                let off = Value::Bool(chosen == Thinking::Off);
+                variables.push(("disable_reasoning", off));
             }
         }
         let effort = match choices.thinking {
             Thinking::Low => Some(Value::own("low")),
             Thinking::Medium => Some(Value::own("medium")),
             Thinking::High => Some(Value::own("high")),
-            Thinking::Off if self.switches.harmony => Some(Value::own("low")),
+            Thinking::Max => Some(Value::own(self.switches.most)),
+            Thinking::Off if self.switches.always => Some(Value::own("low")),
             Thinking::Off if self.switches.inkling => Some(Value::Float(0.0)),
             _ => None,
         };
+        // The first Muse Glimmer has another name for it.
+        variables.extend(effort.clone().map(|effort| ("reasoning_strength", effort)));
         variables.extend(effort.map(|effort| ("reasoning_effort", effort)));
+        // Where a template lets one choose, what the model thought in earlier
+        // turns stays. So does its context then, which would be read again
+        // from there on. Each family has a name of its own for the choice, and
+        // `preserve_reasoning` is llama.cpp's for all of them.
+        let mut given = choices.variables.iter().rev();
+        let keep = given.find(|(name, _)| name == "preserve_reasoning");
+        let keep = keep.and_then(|(_, keep)| keep.as_bool()).unwrap_or(true);
+        variables.extend([
+            ("preserve_thinking", Value::Bool(keep)),
+            ("clear_thinking", Value::Bool(!keep)),
+            ("truncate_history_thinking", Value::Bool(!keep)),
+            ("drop_thinking", Value::Bool(!keep)),
+        ]);
         for (name, value) in choices.variables {
             let value = Value::from_json(value);
             match variables.iter_mut().find(|(known, _)| known == name) {
@@ -310,7 +416,8 @@ impl OwnTemplate {
             ("role", Value::own(message.role.name())),
             ("content", content),
         ];
-        if !message.reasoning.is_empty() {
+        let needed = self.abilities.needs_reasoning && message.role == Role::Assistant;
+        if needed || !message.reasoning.is_empty() {
             let reasoning = || Value::outside(message.reasoning.as_str());
             fields.push(("reasoning_content", reasoning()));
             if self.switches.thinking_field {
@@ -355,28 +462,6 @@ impl OwnTemplate {
 
 fn shows_ref(text: &Result<String>, needle: &str) -> bool {
     text.as_ref().is_ok_and(|text| text.contains(needle))
-}
-
-/// Puts what system messages say in front of the first message of the user.
-fn merge_system(messages: &mut Vec<Message>) {
-    let mut system = String::new();
-    messages.retain(|message| {
-        if message.role == Role::System {
-            system.push_str(message.content.trim());
-            system.push_str("\n\n");
-        }
-        message.role != Role::System
-    });
-    if system.is_empty() {
-        return;
-    }
-    match messages
-        .iter_mut()
-        .find(|message| message.role == Role::User)
-    {
-        Some(first) => first.content.insert_str(0, &system),
-        None => messages.insert(0, Message::new(Role::User, system.trim_end())),
-    }
 }
 
 #[cfg(test)]
@@ -569,8 +654,36 @@ mod tests {
                     .map(|call| Json::parse(&call.arguments).unwrap())
                     .collect();
                 assert_eq!(read, expected, "{syntax:?} in {turn}");
+                // The same while it is written.
+                let mut live = tools::Live::new(syntax.clone(), tools.to_vec().into());
+                let mut grown = String::new();
+                for (at, c) in turn.char_indices() {
+                    live.follow(&turn[..at + c.len_utf8()]);
+                    let last = live.calls().last().map(|call| call.arguments.clone());
+                    let last = last.unwrap_or_default();
+                    assert!(
+                        last.starts_with(&grown) || last == "{",
+                        "{syntax:?}: {last}"
+                    );
+                    grown = last;
+                }
+                let live = live.calls().iter();
+                let live = live.map(|call| Json::parse(&call.arguments).unwrap());
+                assert_eq!(live.collect::<Vec<_>>(), expected, "{syntax:?} in {turn}");
             }
         }
+        // Muse has each call in a message of its own.
+        let muse = template(
+            &format!(
+                "<|start|>to={{{{ f.name }}}}<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"{{{{ f.name }}}}\">\n{}</atem:invoke>\n\
+                 </atem:function_calls>",
+                pairs("<atem:parameter name=\"", "\">", "</atem:parameter>\n")
+            ),
+            "<|eom|>",
+            ["", ""],
+        );
+        assert_eq!(own(&muse).tool_syntax(), tools::Syntax::Muse);
         // Llama's call is the whole answer, one at a time.
         let bare = template(&json.replace("arguments\"", "parameters\""), "", ["", ""]);
         let bare = own(&bare);
@@ -598,6 +711,61 @@ mod tests {
         assert_eq!(
             written(&strict, &talk, &[]),
             "<|user|>system text\n\nquestion"
+        );
+        // Several, for templates that take one at the start: written, lost
+        // or refused.
+        let turns = "<|{{ m.role }}|>{{ m.content }}";
+        let of = |role: Role, text: &str| Message::new(role, text);
+        let (sys, user, model) = (Role::System, Role::User, Role::Assistant);
+        let agent = [
+            of(sys, "a\n"),
+            of(sys, "b"),
+            of(user, "c"),
+            of(user, "d"),
+            of(model, "e"),
+            of(sys, "f"),
+            of(user, "g"),
+            of(user, "h"),
+        ];
+        let any = own(&format!("{{% for m in messages %}}{turns}{{% endfor %}}"));
+        let as_it_is = "<|system|>a\n<|system|>b<|user|>c<|user|>d<|assistant|>e<|system|>f\
+                        <|user|>g<|user|>h";
+        assert_eq!(written(&any, &agent, &[]), as_it_is);
+        let lost = "{% for m in messages %}{% if m.role != 'system' or loop.first %}";
+        let refused = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}\
+                       {{ raise_exception('first only') }}{% else %}";
+        for one in [lost, refused] {
+            let one = own(&format!("{one}{turns}{{% endif %}}{{% endfor %}}"));
+            assert!(one.abilities.system && one.abilities.repeats);
+            assert_eq!(
+                written(&one, &agent, &[]),
+                "<|system|>a\n\nb<|user|>c<|user|>d<|assistant|>e<|user|>f\n\ng<|user|>h"
+            );
+        }
+        let alternate = own(&format!(
+            "{{% if messages[0].role == 'system' %}}[{{{{ messages[0].content }}}}]\
+             {{% set messages = messages[1:] %}}{{% endif %}}{{% for m in messages %}}\
+             {{% if (m.role == 'user') != (loop.index0 % 2 == 0) %}}\
+             {{{{ raise_exception('by turns') }}}}{{% endif %}}{turns}{{% endfor %}}"
+        ));
+        assert!(alternate.abilities.system && !alternate.abilities.repeats);
+        assert_eq!(
+            written(&alternate, &agent, &[]),
+            "[a\n\nb]<|user|>c\n\nd<|assistant|>e<|user|>f\n\ng\n\nh"
+        );
+        // One that wants to know what was thought before every answer.
+        let thoughts = own(&format!(
+            "{{% for m in messages %}}{{% if m.role == 'assistant' and \
+             m.reasoning_content is not string %}}{{{{ raise_exception('no thoughts') }}}}\
+             {{% endif %}}{turns}{{% endfor %}}"
+        ));
+        assert!(thoughts.abilities.needs_reasoning && thoughts.abilities.later_system);
+        assert_eq!(written(&thoughts, &agent, &[]), as_it_is);
+        assert!(!any.abilities.needs_reasoning);
+        // An empty one leaves no trace where the user would have to say it.
+        assert_eq!(
+            written(&strict, &[of(sys, " "), question.clone()], &[]),
+            "<|user|>question"
         );
         // No tools: they are described, and results come from the user.
         let text = written(&strict, &talk, tools);
@@ -688,12 +856,63 @@ mod tests {
         };
         assert_eq!(with(Thinking::Default, &[]), "q|||");
         assert_eq!(with(Thinking::Off, &[]), "q|False||");
-        assert_eq!(with(Thinking::High, &[]), "q|True|high|");
+        for most in [Thinking::High, Thinking::Max] {
+            assert_eq!(with(most, &[]), "q|True|high|");
+        }
         let variables = [
             ("extra".to_string(), Json::Number(3.0)),
             ("enable_thinking".to_string(), Json::Bool(true)),
         ];
         assert_eq!(with(Thinking::Off, &variables), "q|True||3");
+    }
+
+    /// Templates have words of their own for the most effort, and for none.
+    #[test]
+    fn efforts_have_the_template_s_words() {
+        let question = [Message::new(Role::User, "q")];
+        let written = |source: &str, thinking: Thinking| -> String {
+            let source = format!("{{{{ messages[0].content }}}}{source}");
+            let parts = own(&source).render(&question, true, thinking, &[], &[]);
+            parts.unwrap().into_iter().map(|part| part.text).collect()
+        };
+        let known =
+            "{% if reasoning_effort in ['low', 'xhigh'] %}{{ reasoning_effort }}{% endif %}";
+        assert_eq!(written(known, Thinking::Max), "qxhigh");
+        let known = known.replace("'low'", "'low', 'max'");
+        assert_eq!(written(&known, Thinking::Max), "qmax");
+        // The first Muse Glimmer always thinks, and Muse Spark can be told not
+        // to.
+        let glimmer = "{{ reasoning_strength }}{# to=self #}";
+        assert_eq!(written(glimmer, Thinking::Off), "qlow");
+        assert_eq!(written(glimmer, Thinking::Default), "q");
+        let spark = "{{ disable_reasoning }}{{ reasoning_effort }}{# to=self #}";
+        assert_eq!(written(spark, Thinking::Off), "qTrue");
+        assert_eq!(written(spark, Thinking::Medium), "qFalsemedium");
+    }
+
+    /// What was thought in earlier turns stays where a template lets one
+    /// choose, whatever that calls the choice.
+    #[test]
+    fn earlier_reasoning_stays_unless_told_otherwise() {
+        let own = own("{% for m in messages %}{{ m.content }}\
+             {% if preserve_thinking and clear_thinking is false %}({{ m.reasoning_content }})\
+             {% endif %}{% endfor %}");
+        let mut answer = Message::new(Role::Assistant, "b");
+        answer.reasoning = "hm".to_string();
+        let talk = [Message::new(Role::User, "a"), answer];
+        let with = |variables: &[(&str, bool)]| -> String {
+            let variables = variables.iter();
+            let variables = variables.map(|&(name, on)| (name.to_string(), Json::Bool(on)));
+            let variables: Vec<_> = variables.collect();
+            let parts = own.render(&talk, true, Thinking::Default, &[], &variables);
+            parts.unwrap().into_iter().map(|part| part.text).collect()
+        };
+        assert_eq!(with(&[]), "a()b(hm)");
+        assert_eq!(with(&[("preserve_reasoning", false)]), "ab");
+        // The template's own name has the last word.
+        assert_eq!(with(&[("clear_thinking", true)]), "ab");
+        let own_name = [("preserve_reasoning", false), ("preserve_thinking", true)];
+        assert_eq!(with(&own_name), "ab");
     }
 
     /// Prints what is learned from real templates, the `.jinja` files in the
@@ -713,10 +932,154 @@ mod tests {
         for path in files {
             let source = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
-            match OwnTemplate::new(&source, &Words) {
-                Ok(own) => println!("{name}: {:?} {:?}", own.abilities, own.syntax),
-                Err(error) => println!("{name}: {error}"),
+            let own = match OwnTemplate::new(&source, &Words) {
+                Ok(own) => own,
+                Err(error) => {
+                    println!("{name}: {error}");
+                    continue;
+                }
+            };
+            println!("{name}: {:?} {:?}", own.abilities, own.syntax);
+            // Nothing that is said may get lost, whoever says it when.
+            let roles = [
+                "system",
+                "system",
+                "user",
+                "user",
+                "assistant",
+                "system",
+                "user",
+                "assistant",
+                "user",
+                "system",
+            ];
+            let talk = roles.iter().enumerate().map(|(index, role)| {
+                Message::new(Role::from_name(role).unwrap(), format!("said {index}"))
+            });
+            let talk: Vec<Message> = talk.collect();
+            match own.render(&talk, true, Thinking::Default, &[], &[]) {
+                Ok(parts) => {
+                    let text: String = parts.into_iter().map(|part| part.text).collect();
+                    let lost = talk.iter().filter(|said| !text.contains(&said.content));
+                    let lost: Vec<_> = lost.map(|said| (said.role, &said.content)).collect();
+                    assert!(lost.is_empty(), "{name} loses {lost:?}: {text}");
+                }
+                Err(error) => panic!("{name}: {error}"),
             }
         }
+    }
+
+    /// Calls with every kind of value, as real templates write them, fit the
+    /// grammars that hold a model's own, and are read as they were:
+    /// `cargo test --release -p smallm-text real_calls -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a folder of templates"]
+    fn real_calls() {
+        let Some(folder) = std::env::var_os("SMALLM_TEST_TEMPLATES") else {
+            return;
+        };
+        let tool = |name: &str, parameters: &str| {
+            let text = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"description\":\"d\",\"parameters\":{parameters}}}}}"
+            );
+            // Command R's template fails without a word on each parameter.
+            let text = ["type", "anyOf"].into_iter().fold(text, |text, key| {
+                let described = format!("{{\"description\":\"d\",\"{key}\":");
+                text.replace(&format!("{{\"{key}\":"), &described)
+            });
+            Json::parse(&text).unwrap()
+        };
+        let tools = [
+            tool(
+                "write_file",
+                r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"},"mode":{"type":"integer"}},"required":["path","content"]}"#,
+            ),
+            tool(
+                "run",
+                r#"{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"env":{"type":"object","additionalProperties":{"type":"string"}},"seconds":{"type":"number"},"folder":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["command"]}"#,
+            ),
+            tool("now", r#"{"type":"object","properties":{}}"#),
+        ];
+        let call = |index: usize, name: &str, arguments: &str| ToolCall {
+            id: format!("call0000{index}"),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        };
+        let write = r#"{"path":"a b.txt","content":"fn main() {\n    say(\"it's\", <b>);\n}","append":true,"mode":-3}"#;
+        let command = r#"{"command":["ls","-la"],"env":{"A":"b"},"seconds":2.5,"folder":null}"#;
+        let talks = [
+            vec![call(0, "write_file", write)],
+            vec![call(0, "run", command), call(1, "write_file", write)],
+            vec![call(0, "now", "{}")],
+            vec![call(0, "now", "{}"), call(1, "run", r#"{"command":[]}"#)],
+        ];
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        let (mut good, mut bad) = (0, 0);
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            let Ok(own) = OwnTemplate::new(&source, &Words) else {
+                continue;
+            };
+            let syntax = &own.syntax;
+            if !own.abilities.calls {
+                println!("{name}: no calls");
+                continue;
+            }
+            for calls in &talks {
+                let mut calls = calls.clone();
+                if matches!(syntax, tools::Syntax::Python { .. }) {
+                    // Quotes around a text as it is: one before a comma ends it.
+                    for call in &mut calls {
+                        call.arguments = call.arguments.replace("s\\\", <b>", "s\\\" <b>");
+                    }
+                }
+                let mut answer = Message::new(Role::Assistant, String::new());
+                answer.tool_calls.clone_from(&calls);
+                let talk = [Message::new(Role::User, "Do it."), answer];
+                let parts = own.render(&talk, false, Thinking::Default, &tools, &[]);
+                let text = match parts {
+                    Ok(parts) => parts.into_iter().map(|part| part.text).collect::<String>(),
+                    Err(error) => {
+                        println!("{name}: {} calls: {error}", calls.len());
+                        continue;
+                    }
+                };
+                let text = &text[text.rfind("Do it.").unwrap()..];
+                // Some templates write the first or the last call alone.
+                let written = |call: &&ToolCall| text.contains(&call.name);
+                let calls: Vec<ToolCall> = calls.iter().filter(written).cloned().collect();
+                match tools::followed(syntax, text, &tools) {
+                    Ok(read) if same(&read, &calls) => good += 1,
+                    Ok(read) => {
+                        bad += 1;
+                        println!("{name}: read {read:?} in {text}");
+                    }
+                    Err(error) => {
+                        bad += 1;
+                        println!("{name}: {error} in {text}");
+                    }
+                }
+            }
+        }
+        println!("{good} good, {bad} bad");
+        assert_eq!(bad, 0);
+    }
+
+    /// Whether two lists of calls say the same.
+    fn same(a: &[ToolCall], b: &[ToolCall]) -> bool {
+        // Some templates sort the arguments.
+        let sorted = |call: &ToolCall| {
+            let mut arguments = Json::parse(&call.arguments).unwrap();
+            if let Json::Object(members) = &mut arguments {
+                members.sort_by(|(a, _), (b, _)| a.cmp(b));
+            }
+            (call.name.clone(), arguments)
+        };
+        a.iter().map(sorted).eq(b.iter().map(sorted))
     }
 }

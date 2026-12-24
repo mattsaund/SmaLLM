@@ -3,12 +3,16 @@
 
 use super::*;
 use crate::gguf::testing::Builder;
+use crate::media::Piece;
+use crate::model::{Layout, Media};
+use crate::testing::base64;
 
 /// Every character is a token here, so prompts are long.
 const VOCAB: usize = 3 + 256 + 1;
 
 /// Clef's template, and Decision 2's, with less text around the spans.
-const JOINT: &str = "{{ '<s>S' }}{{ sep }}{{ state if state is string else state | \
+const JOINT: &str = "{{ '<s>S' }}{% if images %}{{ sep }}{% for image in images %}{{ image }}\
+    {% endfor %}{{ '!' }}{% endif %}{{ sep }}{{ state if state is string else state | \
     tojson(separators=[',', ':']) }}{% for q in questions %}{{ sep }}{{ 'ID' }}{{ q.id }}{{ sep }}\
     {{ mark_question }}{{ q.instructions if q.instructions is string else q.instructions | \
     tojson(separators=[',', ':']) }}{{ sep }}{{ 'O' }}{% for o in q.options %}{{ sep }}\
@@ -168,7 +172,8 @@ fn a_joint_prompt_has_every_span() {
     let request = request(REQUEST);
     let questions = decider.questions(&request).unwrap();
     let state = prepared(request.get("state").unwrap());
-    let (tokens, asked) = decider.prompt(&state, &questions).unwrap();
+    let (prompt, asked) = decider.prompt(&state, &questions, &[]).unwrap();
+    let tokens = prompt.tokens();
     // The template may write control tokens, and the state may not.
     assert_eq!(tokens.iter().filter(|&&token| token == 1).count(), 1);
     assert_eq!(asked.len(), 3);
@@ -230,7 +235,8 @@ fn questions_of_their_own_have_a_prompt_each() {
     let mut total = 0;
     for question in &questions {
         let asked = std::slice::from_ref(question);
-        let (tokens, spans) = decider.prompt(&state, asked).unwrap();
+        let (prompt, spans) = decider.prompt(&state, asked, &[]).unwrap();
+        let tokens = prompt.tokens();
         total += tokens.len();
         assert_eq!(spans.len(), 1);
         let options = spans[0].options.iter();
@@ -260,6 +266,133 @@ fn questions_of_their_own_have_a_prompt_each() {
     };
     let ids = answers.iter().map(|(id, _)| id.as_str());
     assert!(ids.eq(["one", "two", "three"]));
+}
+
+/// The images of a request go where the template has their markers, and all
+/// else stays as it is without them.
+#[test]
+fn images_go_in_front_of_the_state() {
+    let mut decider = decider(true, Some(JOINT), &[]).unwrap();
+    let request = request(REQUEST);
+    let questions = decider.questions(&request).unwrap();
+    let state = prepared(request.get("state").unwrap());
+    let media = |rows: usize, id| {
+        let values = (0..rows * 8).map(|at| (at as f32 * 0.7 + id as f32).sin());
+        Arc::new(Media::new(values.collect(), 8, Layout::Line, id).unwrap())
+    };
+    // One of them has two pieces of media in markup.
+    let attachments = [
+        Attachment::new(vec![Piece::Media(media(3, 1))]),
+        Attachment::new(vec![
+            Piece::Markup("<s>".to_string()),
+            Piece::Media(media(2, 2)),
+            Piece::Markup("</s>".to_string()),
+            Piece::Media(media(4, 3)),
+        ]),
+    ];
+    let (plain, asked) = decider.prompt(&state, &questions, &[]).unwrap();
+    let (prompt, shifted) = decider.prompt(&state, &questions, &attachments).unwrap();
+    let starts = prompt.media().iter().map(|own| own.start);
+    let starts: Vec<usize> = starts.collect();
+    let first = starts[0];
+    assert_eq!(starts, [first, first + 4, first + 7]);
+    // `<s>` and `</s>`, and what the template has after the images.
+    let (own, end) = (prompt.tokens(), first + 11);
+    assert_eq!((own[first + 3], own[first + 6]), (1, 2));
+    let more = prompt.len() - plain.len();
+    assert_eq!(text(&decider, &own[end..first + more]), "!");
+    assert_eq!(own[..first], plain.tokens()[..first]);
+    assert_eq!(own[first + more..], plain.tokens()[first..]);
+    for (asked, shifted) in asked.iter().zip(&shifted) {
+        let spans = |asked: &Asked| [&[asked.text.clone()][..], &asked.options].concat();
+        let moved = spans(asked);
+        let moved = moved.iter().map(|span| span.start + more..span.end + more);
+        assert!(moved.eq(spans(shifted)));
+    }
+    // The answers depend on them.
+    let without = decider.session.decide(&plain, &asked).unwrap();
+    let with = decider.session.decide(&prompt, &shifted).unwrap();
+    assert_eq!(without.len(), with.len());
+    assert!(without.iter().zip(&with).any(|(a, b)| (a - b).abs() > 1e-4));
+
+    // A template that leaves them out does not go unnoticed.
+    let silent = JOINT.replace("{{ image }}", "");
+    let decider = self::decider(true, Some(&silent), &[]).unwrap();
+    assert!(decider.prompt(&state, &questions, &attachments).is_err());
+}
+
+#[test]
+fn files_are_taken_out_of_the_state() {
+    let wav = base64(&wav::write(&[0.5, -0.5], 16_000));
+    let png = "data:image/png;base64,iVBORw==";
+    let request = request(&format!(
+        r#"{{"files": ["data:audio/wav;base64,{wav}", "{png}"],
+             "images": ["data:image/jpeg;base64,AAEC"], "videos": [], "audio": null,
+             "state": {{"messages": [
+                {{"role": "user", "content": [
+                    {{"type": "text", "text": "a"}},
+                    {{"type": "input_audio", "input_audio": {{"data": "{wav}"}}}},
+                    {{"type": "image_url", "image_url": {{"url": "{png}"}}}},
+                    {{"type": "image_url"}}]}},
+                {{"role": "user", "content": "text"}}, 3], "more": 1}}}}"#
+    ));
+    let (state, files) = without_files(&request).unwrap();
+    // Images come first, and otherwise all are in order.
+    let sizes: Vec<(bool, usize)> = files
+        .iter()
+        .map(|file| match file {
+            File::Image(bytes) => (true, bytes.len()),
+            File::Sound(sound) => (false, sound.samples.len()),
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [(true, 4), (true, 3), (true, 4), (false, 2), (false, 2)]
+    );
+    // A part that has no file in it is as any other.
+    let rest = r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"},
+        {"type": "image_url"}]}, {"role": "user", "content": "text"}, 3], "more": 1}"#;
+    assert_eq!(state, self::request(rest));
+
+    // The messages may be the state.
+    let request = self::request(&format!(
+        r#"{{"state": [{{"content": [{{"type": "image_url", "image_url": "{png}"}}]}}]}}"#
+    ));
+    let (state, files) = without_files(&request).unwrap();
+    assert_eq!(
+        (state, files.len()),
+        (self::request(r#"[{"content": []}]"#), 1)
+    );
+
+    // Without encoders there is nothing to read them with.
+    let mut decider = decider(true, Some(JOINT), &[]).unwrap();
+    let Json::Object(mut members) = request else {
+        panic!("an object")
+    };
+    let questions = self::request(r#"{"q": {"type": "noul", "instructions": "i"}}"#);
+    members.push(("questions".to_string(), questions));
+    let answer = decider.answer(&Json::Object(members));
+    assert!(matches!(answer, Err(Error::Unsupported(_))));
+
+    let many = format!(
+        r#"{{"images": [{}]}}"#,
+        vec![format!("\"{png}\""); 9].join(", ")
+    );
+    for bad in [
+        r#"{"images": 3}"#,
+        r#"{"images": [3]}"#,
+        r#"{"images": ["iVBORw=="]}"#,
+        r#"{"images": ["https://example.com/a.png"]}"#,
+        r#"{"files": ["data:video/mp4;base64,AAEC"]}"#,
+        r#"{"files": ["data:audio/wav;base64,AAEC"]}"#,
+        r#"{"files": ["data:audio/wav;base64,?"]}"#,
+        r#"{"videos": ["data:video/mp4;base64,AAEC"]}"#,
+        r#"{"state": [{"content": [{"type": "image_url", "image_url": "*"}]}]}"#,
+        r#"{"state": [{"content": [{"type": "input_audio", "input_audio": {}}]}]}"#,
+        &many,
+    ] {
+        assert!(without_files(&self::request(bad)).is_err(), "{bad}");
+    }
 }
 
 #[test]

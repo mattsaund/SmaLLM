@@ -120,6 +120,98 @@ fn answers_follow_their_grammar() {
     }
 }
 
+/// A grammar with the tokens around the reasoning holds the reasoning too,
+/// whether it asks for them by name or spells them out.
+#[test]
+fn a_grammar_may_hold_the_reasoning() {
+    let Some(folder) = std::env::var_os("SMALLM_TEST_MODELS").map(PathBuf::from) else {
+        return;
+    };
+    let path = folder.join("Qwen3-0.6B-Q4_K_M.gguf");
+    if !path.is_file() {
+        return;
+    }
+    let model = Arc::new(Model::load(path).unwrap());
+    let prompt = "<|im_start|>user\nWhat is 2+3?<|im_end|>\n<|im_start|>assistant\n";
+    let prompt = model.tokenizer().encode(prompt, true, true);
+    let mut session = Session::new(model, SessionConfig::default()).unwrap();
+    for grammar in [
+        "root ::= <think> !</think>{4} </think> \"It is \" [0-9] \".\"",
+        "root ::= \"<think>\" [a-z ]{9} \"</think>It is \" [0-9] \".\"",
+    ] {
+        let options = Options {
+            max_tokens: 60,
+            sampler: SamplerConfig {
+                temperature: 0.0,
+                ..SamplerConfig::default()
+            },
+            grammar: Some(Arc::new(Grammar::parse(grammar).unwrap())),
+            reasoning: true,
+            ..Options::default()
+        };
+        let (mut thought, mut said) = (String::new(), String::new());
+        let stats = generate::run_tokens_with(&mut session, &prompt, &options, |piece| {
+            match piece.reasoning {
+                true => thought.push_str(piece.text),
+                false => said.push_str(piece.text),
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(stats.finish, Finish::End, "{said}");
+        assert!(said.starts_with("It is ") && said.len() == 8, "{said}");
+        assert!(!thought.is_empty() && !thought.contains('<'), "{thought}");
+    }
+}
+
+/// A prompt that has closed the reasoning gets the answer at once. These models
+/// would rather think again than write what the grammar wants, and once wrote
+/// one empty thought after another.
+#[test]
+fn a_model_that_is_not_to_think_keeps_to_the_grammar() {
+    let Some(folder) = std::env::var_os("SMALLM_TEST_MODELS").map(PathBuf::from) else {
+        return;
+    };
+    let grammar = Arc::new(Grammar::parse("root ::= \"{\" [a-zA-Z ]{1,9} \"}\"").unwrap());
+    for name in [
+        "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "Qwen3-0.6B-Q4_K_M.gguf",
+        "LFM3-1.7B-Q4_K_M.gguf",
+    ] {
+        let path = folder.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let model = Arc::new(Model::load(path).unwrap());
+        let prompt = "<|im_start|>user\nName one color.<|im_end|>\n\
+                      <|im_start|>assistant\n<think>\n\n</think>\n\n";
+        let prompt = model.tokenizer().encode(prompt, true, true);
+        let mut session = Session::new(model, SessionConfig::default()).unwrap();
+        let options = Options {
+            max_tokens: 20,
+            sampler: SamplerConfig {
+                temperature: 0.0,
+                ..SamplerConfig::default()
+            },
+            grammar: Some(Arc::clone(&grammar)),
+            reasoning: true,
+            ..Options::default()
+        };
+        let mut said = String::new();
+        let stats = generate::run_tokens_with(&mut session, &prompt, &options, |piece| {
+            assert!(!piece.reasoning, "{name}");
+            said.push_str(piece.text);
+            true
+        })
+        .unwrap();
+        assert_eq!(stats.finish, Finish::End, "{name}: {said}");
+        assert!(
+            said.starts_with('{') && said.ends_with('}'),
+            "{name}: {said}"
+        );
+    }
+}
+
 /// Times the vocabulary index, the masks and the checks on a real model:
 /// `SMALLM_TEST_MODELS=... cargo test --release --test structured grammar_speed
 /// -- --ignored --nocapture`.

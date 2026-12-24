@@ -18,13 +18,13 @@
 //! make the language model's rows, between `<|vision_start|>` and
 //! `<|vision_end|>`.
 
-use std::ops::Range;
 use std::sync::Arc;
 
+use super::convolve::{Depthwise, Walk};
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, read_row};
-use super::whisper::gelu_exact;
-use super::{Kind, Projector, SharedOut, vit};
+use super::vision::{Common, PatchEmbedding, media_id};
+use super::vit::{self, Activation};
+use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::model::{Layout, Linear, Media, Norm};
@@ -41,7 +41,7 @@ enum Mixer {
     /// 3 by 3, nine weights a channel line by line, and the map back.
     Conv {
         into: Linear,
-        spatial: Option<Vec<f32>>,
+        spatial: Option<Depthwise>,
         out: Linear,
     },
     /// Attention with grouped keys and values.
@@ -128,17 +128,8 @@ impl Lfm3Vision {
                 Some(_) => {
                     let spatial = match file.tensor(&name("conv2d_spatial.weight")) {
                         Some(_) => {
-                            let matrix =
-                                vit::matrix_of(projector, &name("conv2d_spatial.weight"), width)?
-                                    .matrix;
-                            if matrix.cols != 9 {
-                                return Err(Error::format("the spatial convolution is not 3 by 3"));
-                            }
-                            let mut weights = vec![0.0f32; width * 9];
-                            for (channel, row) in weights.chunks_mut(9).enumerate() {
-                                read_row(file.mapping(), &matrix, channel, row);
-                            }
-                            Some(weights)
+                            let name = name("conv2d_spatial");
+                            Some(Depthwise::bind(projector, &name, width, (3, 3))?)
                         }
                         None => None,
                     };
@@ -221,16 +212,14 @@ impl Lfm3Vision {
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);
         let d = self.width;
-        for row in x.chunks_mut(d) {
-            vit::rms_norm(row, &self.embedding_norm, self.eps);
-        }
+        vit::rms_norm_rows(projector, &mut x, d, Some(&self.embedding_norm), self.eps);
         let (across, down) = (width / patch, height / patch);
         let rope = vision_rope_angles(across, down, d / self.heads, ROPE_BASE);
         for block in &self.blocks {
-            let mut h = rms_rows(&x, &block.first_norm, self.eps);
+            let mut h = rms_rows(projector, &x, &block.first_norm, self.eps);
             h = match &block.mixer {
                 Mixer::Conv { into, spatial, out } => {
-                    self.gated_conv(projector, &h, into, spatial.as_deref(), out, across, down)
+                    self.gated_conv(projector, &h, into, spatial.as_ref(), out, (across, down))
                 }
                 Mixer::Attention {
                     q,
@@ -241,8 +230,8 @@ impl Lfm3Vision {
                     k_norm,
                 } => self.attend(projector, &h, [q, k, v, out], [q_norm, k_norm], &rope),
             };
-            vit::add(&mut x, &h);
-            let h = rms_rows(&x, &block.second_norm, self.eps);
+            vit::add_all(projector, &mut x, &h);
+            let h = rms_rows(projector, &x, &block.second_norm, self.eps);
             let n = x.len() / d;
             let n_ff = block.up.rows;
             let (mut gates, mut ups) = (vec![0.0f32; n * n_ff], vec![0.0f32; n * n_ff]);
@@ -252,12 +241,10 @@ impl Lfm3Vision {
                 d,
                 &mut [(&block.gate, &mut gates), (&block.up, &mut ups)],
             );
-            for (row, by) in gates.chunks_mut(n_ff).zip(ups.chunks(n_ff)) {
-                projector.kernels().silu_mul(row, by);
-            }
+            vit::gate(projector, Activation::Silu, &mut gates, &ups);
             let mut net = vec![0.0f32; n * d];
             vit::multiply(projector, &gates, n_ff, &mut [(&block.down, &mut net)]);
-            vit::add(&mut x, &net);
+            vit::add_all(projector, &mut x, &net);
         }
         // The projector: a layer norm, squares of 2 by 2 rows side by side,
         // line by line, and a GELU network.
@@ -275,9 +262,7 @@ impl Lfm3Vision {
         let count = out_across * out_down;
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &merged, 4 * d, &mut [(&self.up, &mut hidden)]);
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden);
         let mut rows = vec![0.0f32; count * self.down.rows];
         let hidden_width = self.up.rows;
         vit::multiply(
@@ -294,17 +279,15 @@ impl Lfm3Vision {
         Ok(Arc::new(media))
     }
 
-    /// The gated convolution of rows `x` of a grid `across` by `down`.
-    #[allow(clippy::too_many_arguments)]
+    /// The gated convolution of the rows `x` of a grid of `sides`.
     fn gated_conv(
         &self,
         projector: &Projector,
         x: &[f32],
         into: &Linear,
-        spatial: Option<&[f32]>,
+        spatial: Option<&Depthwise>,
         out: &Linear,
-        across: usize,
-        down: usize,
+        sides: (usize, usize),
     ) -> Vec<f32> {
         let d = self.width;
         let n = x.len() / d;
@@ -312,57 +295,26 @@ impl Lfm3Vision {
         vit::multiply(projector, x, d, &mut [(into, &mut triple)]);
         // The first part times the third, on the grid.
         let mut gated = vec![0.0f32; n * d];
-        for (row, parts) in gated.chunks_mut(d).zip(triple.chunks(3 * d)) {
-            for (i, value) in row.iter_mut().enumerate() {
-                *value = parts[i] * parts[2 * d + i];
+        vit::in_pieces(projector, &mut gated, d, &|place, row| {
+            let (first, rest) = triple[place * 3 * d..][..3 * d].split_at(d);
+            for ((value, a), b) in row.iter_mut().zip(first).zip(&rest[d..]) {
+                *value = a * b;
             }
-        }
-        let conv = match spatial {
-            Some(weights) => {
-                let mut conv = vec![0.0f32; n * d];
-                let out_at = SharedOut(conv.as_mut_ptr());
-                let gated = &gated;
-                projector.pool().ranges(down, 1, &|lines: Range<usize>| {
-                    for y in lines {
-                        for xx in 0..across {
-                            // SAFETY: each place is written by one thread.
-                            let place = unsafe { out_at.slice((y * across + xx) * d, d) };
-                            for ky in 0..3 {
-                                let sy = (y + ky).wrapping_sub(1);
-                                if sy >= down {
-                                    continue;
-                                }
-                                for kx in 0..3 {
-                                    let sx = (xx + kx).wrapping_sub(1);
-                                    if sx >= across {
-                                        continue;
-                                    }
-                                    let input = &gated[(sy * across + sx) * d..][..d];
-                                    let tap = ky * 3 + kx;
-                                    for (c, (out, value)) in place.iter_mut().zip(input).enumerate()
-                                    {
-                                        *out += weights[c * 9 + tap] * value;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                conv
+        });
+        let mut mixed = match spatial {
+            Some(kernel) => {
+                let walk = Walk::padded(sides, 3, 1, 1);
+                kernel.apply(projector, &gated, sides, walk)
             }
             None => gated,
         };
         // The second part times the convolution, mapped back.
-        let mut mixed = vec![0.0f32; n * d];
-        for ((row, parts), conv) in mixed
-            .chunks_mut(d)
-            .zip(triple.chunks(3 * d))
-            .zip(conv.chunks(d))
-        {
-            for (i, value) in row.iter_mut().enumerate() {
-                *value = parts[d + i] * conv[i];
-            }
-        }
+        vit::in_pieces(projector, &mut mixed, d, &|place, row| {
+            let second = &triple[(3 * place + 1) * d..][..d];
+            row.iter_mut()
+                .zip(second)
+                .for_each(|(value, by)| *value *= by);
+        });
         let mut result = vec![0.0f32; n * d];
         vit::multiply(projector, &mixed, d, &mut [(out, &mut result)]);
         result
@@ -395,40 +347,12 @@ impl Lfm3Vision {
         );
         for (values, norm) in [(&mut q, q_norm), (&mut k, k_norm)] {
             if let Some(gains) = norm {
-                for head in values.chunks_mut(head_dim) {
-                    vit::rms_norm(head, gains, self.eps);
-                }
+                vit::rms_norm_rows(projector, values, head_dim, Some(gains), self.eps);
             }
         }
-        // NEOX's layout over the whole head: pair `j` with `j + head_dim / 2`.
-        let half = head_dim / 2;
-        for (values, width) in [(&mut q, d), (&mut k, kv)] {
-            for (row, angles) in values.chunks_mut(width).zip(rope.chunks(head_dim)) {
-                for head in row.chunks_mut(head_dim) {
-                    let (low, high) = head.split_at_mut(half);
-                    for ((a, b), angle) in low.iter_mut().zip(high).zip(angles.chunks(2)) {
-                        let (x0, x1) = (*a, *b);
-                        *a = x0 * angle[0] - x1 * angle[1];
-                        *b = x0 * angle[1] + x1 * angle[0];
-                    }
-                }
-            }
-        }
-        // Each group of query heads reads its key and value head: repeated,
-        // the shared attention of the encoders reads them as its own.
-        let group = self.heads / self.kv_heads;
-        let widen = |values: &[f32]| -> Vec<f32> {
-            let mut wide = Vec::with_capacity(n * d);
-            for row in values.chunks(kv) {
-                for head in row.chunks(head_dim) {
-                    for _ in 0..group {
-                        wide.extend_from_slice(head);
-                    }
-                }
-            }
-            wide
-        };
-        let (k, v) = (widen(&k), widen(&v));
+        // Each group of query heads reads its key and value head.
+        vit::rotate(projector, &mut q, d, rope, head_dim);
+        vit::rotate(projector, &mut k, kv, rope, head_dim);
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut attended = vec![0.0f32; n * d];
         let whole = 0..n;
@@ -451,13 +375,14 @@ impl Lfm3Vision {
 
 /// RMS norms of the rows of `x`, times the gains, plus the biases where
 /// there are some.
-fn rms_rows(x: &[f32], norm: &Norm, eps: f32) -> Vec<f32> {
+fn rms_rows(projector: &Projector, x: &[f32], norm: &Norm, eps: f32) -> Vec<f32> {
     let mut out = x.to_vec();
-    for row in out.chunks_mut(norm.gain.len()) {
-        vit::rms_norm(row, &norm.gain, eps);
-        if !norm.bias.is_empty() {
-            vit::add(row, &norm.bias);
-        }
+    let width = norm.gain.len();
+    vit::rms_norm_rows(projector, &mut out, width, Some(&norm.gain), eps);
+    if !norm.bias.is_empty() {
+        vit::in_pieces(projector, &mut out, width, &|_, row| {
+            vit::add(row, &norm.bias)
+        });
     }
     out
 }

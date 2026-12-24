@@ -328,7 +328,7 @@ impl Pass<'_, '_> {
                 let position = part.position(token);
                 let of = |width: usize| token * width..(token + 1) * width;
                 let inputs = (&values[of(width)], &mut gates[of(gated)]);
-                let state = part.context.recurrent.block(run.index);
+                let state = part.context.recurrent.block(run.index).state;
                 row.clear();
                 let done = blocks.add(kernels, eps, position, inputs, state, &mut row);
                 let Some(block) = done else { continue };
@@ -581,7 +581,7 @@ impl Choice<'_, '_> {
                 continue;
             }
             kv.for_each_run(self.slot, 0, from, to, |first, keys, _| {
-                let n = keys.len() / width;
+                let n = keys.count(width);
                 products.clear();
                 products.resize(heads * n, 0.0);
                 kernels.dot_rows_any(queries, keys, width, products, n);

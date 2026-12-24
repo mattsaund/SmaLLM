@@ -1,4 +1,4 @@
-//! Turns a JSON schema into the grammar of the documents it describes.
+//! Turns a JSON schema into the grammar of the values it describes.
 //!
 //! What is followed: `type` (one or several), `properties`, `required`,
 //! `additionalProperties`, `items`, `prefixItems`, `minItems`, `maxItems`,
@@ -7,8 +7,15 @@
 //! of integers. Keywords that only narrow things further are ignored, as
 //! llama.cpp ignores them.
 //!
-//! Properties are written in the schema's order. A property that the schema
-//! does not name may follow only where `additionalProperties` asks for it.
+//! A document is written in JSON, with its properties in the schema's order. A
+//! property that the schema does not name may follow only where
+//! `additionalProperties` asks for it.
+//!
+//! The arguments of a tool call have a schema as well, and many models write
+//! them in a notation of their own, see [`Notation`]. They may come in any
+//! order, since a model that is made to follow another one than it has in mind
+//! would leave out what it is past. What cannot be followed in a tool's schema
+//! is left open, so that the rest of it holds all the same.
 //!
 //! White space is allowed where people put it, after brackets, commas and
 //! colons and before closing brackets, and at most one line break with its
@@ -17,12 +24,15 @@
 
 use std::collections::HashSet;
 
-use super::{MAX_REPEAT, Node, Rules, complement, gbnf, merged};
+use super::pattern::{Spelling, format_pattern, pattern_node};
+use super::prune::prune;
+use super::until::{self, Follows};
+use super::{Grammar, MAX_REPEAT, Member, Members, Node, Rules, compile, complement, gbnf};
 use crate::error::{Error, Result};
 use crate::json::Json;
 
-/// The rules that a schema's own rules build on.
-const PRIMITIVES: &str = r#"
+/// The rules of JSON's values.
+const JSON: &str = r#"
 ws ::= (" " | "\n" [ \t]{0,32})?
 value ::= object | array | string | number | boolean | null
 object ::= "{" ws (string ":" ws value ("," ws string ":" ws value)* ws)? "}"
@@ -36,89 +46,413 @@ boolean ::= "true" | "false"
 null ::= "null"
 "#;
 
+/// Those of Python's, as models write them. Their templates put texts between
+/// quotes as they are, so line ends stand for themselves, and a quote belongs
+/// to the text when what follows could not follow the text.
+const PYTHON: &str = r#"
+ws ::= (" " | "\n" [ \t]{0,32})?
+value ::= object | array | string | number | boolean | null
+object ::= "{" ws (string ":" ws value ("," ws string ":" ws value)* ws)? "}"
+array ::= "[" ws (value ("," ws value)* ws)? "]"
+string ::= "\"" char* "\"" | "'" single* "'"
+char ::= [^"\\\x7F\x00-\x08\x0B\x0C\x0E-\x1F] | escape | "\"" inside
+single ::= [^'\\\x7F\x00-\x08\x0B\x0C\x0E-\x1F] | escape | "'" inside
+inside ::= [ \t\n]{0,4} [^ ,:)}"'\]\\\x7F\x00-\x1F]
+escape ::= "\\" [^\x7F\x00-\x1F]
+number ::= integer ("." [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})?
+integer ::= "-"? ("0" | [1-9] [0-9]{0,15})
+boolean ::= "True" | "False" | "true" | "false"
+null ::= "None" | "null"
+"#;
+
+/// Those of Gemma 4's values. The rule `text` of what stands between two of
+/// its quotes is made apart.
+const GEMMA: &str = r#"
+ws ::= (" " | "\n" [ \t]{0,32})?
+value ::= object | array | string | number | boolean | null
+object ::= "{" ws (name ":" ws value ("," ws name ":" ws value)* ws)? "}"
+name ::= [A-Za-z0-9_.-]+ | string
+array ::= "[" ws (value ("," ws value)* ws)? "]"
+string ::= "<|\"|>" text
+number ::= integer ("." [0-9]{1,16})? ([eE] [-+]? [0-9]{1,3})?
+integer ::= "-"? ("0" | [1-9] [0-9]{0,15})
+boolean ::= "true" | "false"
+null ::= "null" | "None"
+"#;
+
+/// Gemma 4's quote, one token of its own.
+const GEMMA_QUOTE: &str = "<|\"|>";
+
+/// What may be between two tags.
+const GAP: &str = "gap ::= [ \\t\\r\\n]{0,8}\n";
+
 /// The most digits of an integer without an upper limit.
 const MAX_DIGITS: usize = 16;
 
-/// The rules of a schema, the rule `root` among them. `spaced` lets a space
-/// come before the document.
-pub(super) fn rules(schema: &Json, spaced: bool) -> Result<Rules> {
-    let mut converter = Converter {
-        document: schema,
-        rules: gbnf::rules(PRIMITIVES)?,
-        known: HashSet::new(),
-    };
-    // A schema that says nothing asks for any object, as in llama.cpp. One
-    // further in stands for any value.
-    let root = match schema {
-        Json::Object(members) if members.is_empty() => rule("object"),
-        _ => converter.node(schema, 0)?,
-    };
-    let root = match spaced {
-        true => Node::Sequence(vec![optional(literal(" ")), root]),
-        false => root,
-    };
-    converter.rules.push(("root".to_string(), root));
-    Ok(converter.rules)
+/// Stands in a marker for a word or number that is not always the same.
+pub(crate) const ANY_WORD: char = '\u{fffc}';
+
+/// Whether `c` can be in such a word.
+pub(crate) fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// A word of at most `longest` characters.
+pub(crate) fn word(longest: u32) -> Node {
+    let letters = vec![
+        (0x2d, 0x2d),
+        (0x30, 0x39),
+        (0x41, 0x5a),
+        (0x5f, 0x5f),
+        (0x61, 0x7a),
+    ];
+    repeat(Node::Class(letters), 1, Some(longest))
+}
+
+/// How values are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notation {
+    Json,
+    /// Python's literals.
+    Python,
+    /// The arguments of a call in Python: `(name=value, ...)`.
+    Keywords,
+    /// Gemma 4's. Names have no quotes, and a text stands between two tokens.
+    Gemma,
+    /// Arguments between markers, see [`Tags`].
+    Tags,
+    /// One value between those: a text as it is, and anything else in JSON.
+    Tagged,
+}
+
+/// The markers around the arguments of a call, for a model that writes them
+/// as `<parameter=name>value</parameter>` or in a like way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tags {
+    /// Before a name.
+    pub key: String,
+    /// After a name: before a text, and before anything else.
+    pub keyed: [String; 2],
+    /// After a value.
+    pub value: String,
+    /// After the last value, to end the call.
+    pub close: String,
+    /// Lists and objects are written as Python does.
+    pub python: bool,
+    /// Texts may stand in a CDATA section, as in XML.
+    pub cdata: bool,
+    /// A value stands on lines of its own, whose ends are none of it.
+    pub lines: bool,
+}
+
+/// Which values are meant, where the marker before a value tells texts from
+/// others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kinds {
+    All,
+    Texts,
+    Others,
 }
 
 /// A schema that cannot be followed.
-fn unsupported(what: &str) -> Error {
+pub(super) fn unsupported(what: &str) -> Error {
     Error::invalid(format!("JSON schema: {what}"))
 }
 
-fn rule(name: &str) -> Node {
+pub(crate) fn rule(name: &str) -> Node {
     Node::Rule(name.to_string())
 }
 
-fn literal(text: &str) -> Node {
+pub(crate) fn literal(text: &str) -> Node {
     Node::Literal(text.to_string())
 }
 
-fn repeat(node: Node, min: u32, max: Option<u32>) -> Node {
+pub(crate) fn repeat(node: Node, min: u32, max: Option<u32>) -> Node {
     Node::Repeat(Box::new(node), min, max)
 }
 
-fn optional(node: Node) -> Node {
+pub(crate) fn optional(node: Node) -> Node {
     repeat(node, 0, Some(1))
 }
 
-/// Nothing at all.
+/// The empty text.
 fn empty() -> Node {
     Node::Sequence(Vec::new())
 }
 
-/// A JSON value spelled out, without extra white space.
-fn spelled(value: &Json) -> Node {
-    Node::Literal(value.to_text())
+/// Not even that: what no text matches.
+fn never() -> Node {
+    Node::Choice(Vec::new())
 }
 
-struct Converter<'a> {
+/// A marker of a call. Between two tags, any white space is fine.
+pub(crate) fn marker(text: &str) -> Node {
+    let mut parts = Vec::new();
+    let mut plain = String::new();
+    let mut last = None;
+    let mut space = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space.push(c);
+            continue;
+        }
+        let tags = [last == Some('>'), c == '<'];
+        if tags == [true; 2] || (!space.is_empty() && tags != [false; 2]) {
+            parts.push(literal(&std::mem::take(&mut plain)));
+            parts.push(rule("gap"));
+        } else {
+            plain.push_str(&space);
+        }
+        space.clear();
+        if c == ANY_WORD {
+            parts.push(literal(&std::mem::take(&mut plain)));
+            parts.push(word(64));
+        } else {
+            plain.push(c);
+        }
+        last = Some(c);
+    }
+    parts.push(literal(&plain));
+    Node::Sequence(parts)
+}
+
+/// The rules of a grammar in the making.
+pub(crate) struct Builder {
+    rules: Rules,
+    notation: Notation,
+    tags: Option<Tags>,
+    /// Whether this is a document, which follows its schema to the letter and
+    /// has its members in order.
+    document: bool,
+    /// How many schemas were read, which may have the same names in them.
+    schemas: usize,
+}
+
+impl Builder {
+    /// For a JSON document.
+    pub fn document() -> Result<Builder> {
+        Ok(Builder {
+            rules: gbnf::rules(JSON)?,
+            notation: Notation::Json,
+            tags: None,
+            document: true,
+            schemas: 0,
+        })
+    }
+
+    /// For calls, with their arguments in `notation`.
+    pub fn calls(notation: Notation, tags: Option<Tags>) -> Result<Builder> {
+        let python = tags.as_ref().is_some_and(|tags| tags.python);
+        let values = match notation {
+            Notation::Gemma => GEMMA,
+            Notation::Python | Notation::Keywords => PYTHON,
+            _ if python => PYTHON,
+            _ => JSON,
+        };
+        let mut rules = gbnf::rules(&format!("{values}{GAP}"))?;
+        if notation == Notation::Gemma {
+            until::add(&mut rules, "text", GEMMA_QUOTE, &[], false);
+        }
+        if let Some(tags) = &tags {
+            // A text ends before the next argument or the end of the call.
+            let next = format!("{}{}", tags.value, tags.key);
+            let close = format!("{}{}", tags.value, tags.close);
+            for (name, may_close) in [("text", true), ("early text", false)] {
+                let follows = [(&next, true), (&close, may_close)];
+                let follows = follows.map(|(text, allowed)| Follows { text, allowed });
+                until::add(&mut rules, name, &tags.value, &follows, true);
+            }
+            rules.push(("end".to_string(), marker(&tags.value)));
+        }
+        Ok(Builder {
+            rules,
+            notation,
+            tags,
+            document: false,
+            schemas: 0,
+        })
+    }
+
+    /// The values that `schema` describes.
+    pub fn values(&mut self, schema: &Json) -> Result<Node> {
+        let mut converter = Converter::new(self, schema);
+        match schema {
+            // A schema that says nothing asks for any object, as in
+            // llama.cpp. One further in stands for any value.
+            Json::Object(members) if members.is_empty() => converter.object(schema, 0),
+            _ => converter.node(schema, 0),
+        }
+    }
+
+    /// The arguments that the parameters of a tool describe.
+    pub fn arguments(&mut self, parameters: &Json) -> Result<Node> {
+        if !matches!(self.notation, Notation::Keywords | Notation::Tags) {
+            return self.values(parameters);
+        }
+        // These are not values, but always the members of an object.
+        let mut converter = Converter::new(self, parameters);
+        let mut schema = parameters;
+        for _ in 0..8 {
+            let target = schema.get("$ref").and_then(Json::as_str);
+            match target.and_then(|target| resolve(parameters, target)) {
+                Some(next) => schema = next,
+                None => break,
+            }
+        }
+        converter.object(schema, 0)
+    }
+
+    /// Adds the rule `name`.
+    pub fn add(&mut self, name: &str, node: Node) {
+        self.rules.push((name.to_string(), node));
+    }
+
+    /// A member of an object whose name is none of `known`, in JSON.
+    pub fn other_member(&mut self, known: &[&str]) -> Node {
+        let name = Converter::new(self, &Json::Null).other_name(known);
+        Node::Sequence(vec![name, literal(":"), rule("ws"), rule("value")])
+    }
+
+    /// The grammar of `root`.
+    pub fn grammar(mut self, root: Node) -> Result<Grammar> {
+        self.add("root", root);
+        prune(&mut self.rules);
+        compile(self.rules)
+    }
+}
+
+/// What `target`, such as `#/$defs/name`, points to in `document`.
+fn resolve<'a>(document: &'a Json, target: &str) -> Option<&'a Json> {
+    let mut at = document;
+    for part in target.strip_prefix('#')?.split('/').skip(1) {
+        let part = part.replace("~1", "/").replace("~0", "~");
+        at = match at {
+            Json::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+            other => other.get(&part)?,
+        };
+    }
+    Some(at)
+}
+
+/// The type of a value, as schemas name it.
+pub(crate) fn kind_of(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Number(number) if number.fract() == 0.0 => "integer",
+        Json::Number(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }
+}
+
+/// Whether a value of the type `kind` could fit `schema`, a part of
+/// `document`. Without a word on types, any does.
+pub(crate) fn takes(document: &Json, schema: &Json, kind: &str) -> bool {
+    fn at(document: &Json, schema: &Json, kind: &str, depth: usize) -> bool {
+        let within = |schema: &Json| at(document, schema, kind, depth + 1);
+        let has = |keys: &[&str]| keys.iter().any(|key| schema.get(key).is_some());
+        let is = |name: &str| name == kind || (name == "number" && kind == "integer");
+        if depth > 32 {
+            return true;
+        }
+        if kind == "null" && schema.get("nullable").and_then(Json::as_bool) == Some(true) {
+            return true;
+        }
+        if let Some(target) = schema.get("$ref").and_then(Json::as_str) {
+            return resolve(document, target).is_none_or(within);
+        }
+        if has(&["properties"]) {
+            return kind == "object";
+        }
+        let list = |key: &str| schema.get(key).and_then(Json::as_array);
+        if let Some(choices) = list("anyOf").or(list("oneOf")) {
+            return choices.iter().any(within);
+        }
+        if let Some(value) = schema.get("const") {
+            return is(kind_of(value));
+        }
+        if let Some(values) = list("enum") {
+            return values.iter().any(|value| is(kind_of(value)));
+        }
+        match schema.get("type") {
+            Some(Json::String(name)) => is(name),
+            Some(Json::Array(names)) => names.iter().filter_map(Json::as_str).any(is),
+            _ if has(&["allOf"]) => list("allOf").is_none_or(|parts| parts.iter().all(within)),
+            _ if has(&["additionalProperties"]) => kind == "object",
+            _ if has(&["items", "prefixItems"]) => kind == "array",
+            _ if has(&["pattern", "format", "minLength", "maxLength"]) => kind == "string",
+            _ if has(&["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) => {
+                is("number")
+            }
+            _ => true,
+        }
+    }
+    at(document, schema, kind, 0)
+}
+
+/// Reads one schema.
+struct Converter<'a, 'b> {
     /// The whole schema, which references point into.
     document: &'a Json,
-    rules: Rules,
+    build: &'b mut Builder,
+    /// The number of the schema, which is part of the names of its rules.
+    number: usize,
     /// The references that have a rule, or are about to have one.
     known: HashSet<String>,
+    /// How what is read now is written.
+    notation: Notation,
+    /// Of a tagged value: what it may be, and whether it comes before another
+    /// argument that is missing.
+    kinds: Kinds,
+    early: bool,
 }
 
-impl<'a> Converter<'a> {
+impl<'a, 'b> Converter<'a, 'b> {
+    fn new(build: &'b mut Builder, document: &'a Json) -> Converter<'a, 'b> {
+        build.schemas += 1;
+        Converter {
+            document,
+            number: build.schemas,
+            known: HashSet::new(),
+            notation: build.notation,
+            kinds: Kinds::All,
+            early: false,
+            build,
+        }
+    }
+
+    /// What `make` makes in another notation.
+    fn within<T>(&mut self, notation: Notation, make: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.notation, notation);
+        let made = make(self);
+        self.notation = outer;
+        made
+    }
+
     /// The values that `schema` describes, `depth` schemas deep.
     fn node(&mut self, schema: &'a Json, depth: usize) -> Result<Node> {
-        if depth > 64 {
-            return Err(unsupported("it is nested too deep"));
-        }
-        match schema {
-            Json::Bool(true) => return Ok(rule("value")),
-            Json::Object(_) => {}
-            _ => return Err(unsupported("a schema is an object or true")),
-        }
-        let node = self.value(schema, depth)?;
+        let node = match self.followed(schema, depth) {
+            // A call is better held to the rest of its schema than to nothing.
+            Err(_) if !self.build.document => self.any(),
+            node => node?,
+        };
         if schema.get("nullable").and_then(Json::as_bool) == Some(true) {
-            return Ok(Node::Choice(vec![node, rule("null")]));
+            return Ok(Node::Choice(vec![node, self.typed(schema, "null", depth)?]));
         }
         Ok(node)
     }
 
-    fn value(&mut self, schema: &'a Json, depth: usize) -> Result<Node> {
+    fn followed(&mut self, schema: &'a Json, depth: usize) -> Result<Node> {
+        if depth > 64 {
+            return Err(unsupported("it is nested too deep"));
+        }
+        match schema {
+            Json::Bool(true) => return Ok(self.any()),
+            Json::Object(_) => {}
+            _ => return Err(unsupported("a schema is an object or true")),
+        }
         if let Some(target) = schema.get("$ref") {
             let target = target
                 .as_str()
@@ -150,14 +484,16 @@ impl<'a> Converter<'a> {
             }
         }
         if let Some(value) = schema.get("const") {
-            return Ok(spelled(value));
+            return Ok(self.spelled(value));
         }
         if let Some(values) = schema.get("enum").and_then(Json::as_array) {
             if values.is_empty() {
                 return Err(unsupported("enum has no values"));
             }
-            return Ok(Node::Choice(values.iter().map(spelled).collect()));
+            let values = values.iter().map(|value| self.spelled(value));
+            return Ok(Node::Choice(values.collect()));
         }
+        let has = |keys: &[&str]| keys.iter().any(|key| schema.get(key).is_some());
         match schema.get("type") {
             Some(Json::Array(types)) => {
                 let mut nodes = Vec::new();
@@ -172,33 +508,37 @@ impl<'a> Converter<'a> {
             Some(Json::String(name)) => self.typed(schema, name, depth),
             Some(_) => Err(unsupported("a type is not text")),
             // Without a type, the keywords tell.
-            None if has_properties
-                || schema.get("additionalProperties").is_some()
-                || schema.get("allOf").is_some() =>
-            {
-                self.object(schema, depth)
+            None if has_properties || has(&["additionalProperties", "allOf"]) => {
+                self.typed(schema, "object", depth)
             }
-            None if schema.get("items").is_some() || schema.get("prefixItems").is_some() => {
-                self.array(schema, depth)
+            None if has(&["items", "prefixItems"]) => self.typed(schema, "array", depth),
+            None if has(&["pattern", "format", "minLength", "maxLength"]) => self.string(schema),
+            None if has(&["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) => {
+                self.typed(schema, "number", depth)
             }
-            None if ["pattern", "format", "minLength", "maxLength"]
-                .iter()
-                .any(|key| schema.get(key).is_some()) =>
-            {
-                self.string(schema)
-            }
-            None if ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]
-                .iter()
-                .any(|key| schema.get(key).is_some()) =>
-            {
-                Ok(rule("number"))
-            }
-            None => Ok(rule("value")),
+            None => Ok(self.any()),
         }
     }
 
     /// The values of the type `name`.
     fn typed(&mut self, schema: &'a Json, name: &str, depth: usize) -> Result<Node> {
+        if self.notation == Notation::Tagged && name != "string" {
+            let python = self.build.tags.as_ref().is_some_and(|tags| tags.python);
+            let inner = if python {
+                Notation::Python
+            } else {
+                Notation::Json
+            };
+            let node = self.within(inner, |inner| inner.typed(schema, name, depth))?;
+            return Ok(match name {
+                // Many templates write these as Python does.
+                "boolean" => {
+                    self.closed(Node::Choice(vec![node, literal("True"), literal("False")]))
+                }
+                "null" => self.closed(Node::Choice(vec![node, literal("None")])),
+                _ => self.closed(node),
+            });
+        }
         match name {
             "object" => self.object(schema, depth),
             "array" => self.array(schema, depth),
@@ -209,113 +549,291 @@ impl<'a> Converter<'a> {
         }
     }
 
+    /// Any value.
+    fn any(&self) -> Node {
+        if self.notation != Notation::Tagged {
+            return rule("value");
+        }
+        if self.kinds != Kinds::Others {
+            // Whatever it is, it is text.
+            return self.text();
+        }
+        let kinds = ["object", "array", "number", "boolean", "null"].map(rule);
+        let words = ["True", "False", "None"].map(literal);
+        self.closed(Node::Choice(kinds.into_iter().chain(words).collect()))
+    }
+
+    /// Any text.
+    fn text(&self) -> Node {
+        match self.notation {
+            Notation::Tagged if self.kinds == Kinds::Others => never(),
+            Notation::Tagged if self.early => rule("early text"),
+            Notation::Tagged => rule("text"),
+            _ => rule("string"),
+        }
+    }
+
+    /// A tagged value that is no text, with the marker after it.
+    fn closed(&self, node: Node) -> Node {
+        match self.kinds {
+            Kinds::Texts => never(),
+            _ => Node::Sequence(vec![rule("gap"), node, rule("gap"), rule("end")]),
+        }
+    }
+
+    /// A text with what sets it apart, in every way there is. `inner` makes
+    /// what is between, for characters that are spelled in a way.
+    fn quoted(&self, inner: impl Fn(Spelling) -> Result<Node>) -> Result<Node> {
+        let between = |quote: &str, spelling: Spelling| {
+            let inner = inner(spelling)?;
+            Ok(Node::Sequence(vec![literal(quote), inner, literal(quote)]))
+        };
+        match self.notation {
+            Notation::Json => between("\"", Spelling::Quoted('"')),
+            Notation::Python | Notation::Keywords => Ok(Node::Choice(vec![
+                between("\"", Spelling::Quoted('"'))?,
+                between("'", Spelling::Quoted('\''))?,
+            ])),
+            Notation::Gemma => between(GEMMA_QUOTE, Spelling::Plain('<')),
+            Notation::Tags | Notation::Tagged if self.kinds == Kinds::Others => Ok(never()),
+            Notation::Tags | Notation::Tagged => {
+                let tags = self.build.tags.as_ref();
+                let end = tags.and_then(|tags| tags.value.chars().next());
+                // The line ends are part of a text that has no lines of its own.
+                let lines = tags.is_some_and(|tags| tags.lines);
+                let line = || match lines {
+                    true => optional(literal("\n")),
+                    false => empty(),
+                };
+                let inner = inner(Spelling::Plain(end.unwrap_or('<')))?;
+                Ok(Node::Sequence(vec![line(), inner, line(), rule("end")]))
+            }
+        }
+    }
+
+    /// A value spelled out, without extra white space.
+    fn spelled(&self, value: &Json) -> Node {
+        let word = |json: &str, python: &str| {
+            let python = match self.notation {
+                Notation::Json => None,
+                Notation::Gemma if python != "None" => None,
+                _ => Some(literal(python)),
+            };
+            Node::Choice([literal(json)].into_iter().chain(python).collect())
+        };
+        let node = match value {
+            Json::String(_) if self.notation == Notation::Json => literal(&value.to_text()),
+            Json::String(text) => {
+                let text = self.quoted(|spelling| Ok(spelling.text(text)));
+                return text.unwrap_or_else(|_| never());
+            }
+            Json::Null => word("null", "None"),
+            Json::Bool(true) => word("true", "True"),
+            Json::Bool(false) => word("false", "False"),
+            Json::Array(items) if self.notation == Notation::Gemma => {
+                let items = items.iter().map(|item| self.spelled(item));
+                listed("[", items, "]")
+            }
+            Json::Object(members) if self.notation == Notation::Gemma => {
+                let members = members.iter().map(|(name, value)| {
+                    Node::Sequence(vec![self.name(name), literal(":"), self.spelled(value)])
+                });
+                listed("{", members, "}")
+            }
+            // Python reads JSON's as well.
+            other => literal(&other.to_text()),
+        };
+        match self.notation {
+            Notation::Tagged => self.closed(node),
+            _ => node,
+        }
+    }
+
     /// The rule of the schema that `target` points to, made the first time.
     /// A schema that refers to itself refers to its rule.
     fn reference(&mut self, target: &str, depth: usize) -> Result<Node> {
-        let name = format!("ref {target}");
-        if self.known.insert(target.to_string()) {
-            let schema = self.resolve(target)?;
+        let missing = || unsupported(&format!("$ref {target} points to nothing in it"));
+        let schema = resolve(self.document, target).ok_or_else(missing)?;
+        // In another place it may be written in another way.
+        let place = (self.notation, self.kinds, self.early);
+        let name = format!("schema {} {place:?} {target}", self.number);
+        if self.known.insert(name.clone()) {
             let node = self.node(schema, depth + 1)?;
-            self.rules.push((name.clone(), node));
+            self.build.rules.push((name.clone(), node));
         }
         Ok(Node::Rule(name))
     }
 
-    /// What `target`, such as `#/$defs/name`, points to.
-    fn resolve(&self, target: &str) -> Result<&'a Json> {
-        let missing = || unsupported(&format!("$ref {target} points to nothing in it"));
-        let path = target.strip_prefix('#').ok_or_else(missing)?;
-        let mut at = self.document;
-        for part in path.split('/').skip(1) {
-            let part = part.replace("~1", "/").replace("~0", "~");
-            at = match at {
-                Json::Array(items) => part
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| items.get(index)),
-                other => other.get(&part),
-            }
-            .ok_or_else(missing)?;
-        }
-        Ok(at)
-    }
-
     /// Objects. `allOf` adds the properties of its parts.
     fn object(&mut self, schema: &'a Json, depth: usize) -> Result<Node> {
-        let mut members = Members::default();
+        static ANY: Json = Json::Bool(true);
+        let mut members = Gathered::default();
         self.gather(schema, &mut members, depth)?;
         if members.properties.is_empty() && members.additional.is_none() {
-            // `false` with no properties is the empty object.
-            return Ok(if members.closed {
-                literal("{}")
-            } else {
-                rule("object")
-            });
+            let value = !matches!(self.notation, Notation::Keywords | Notation::Tags);
+            match members.closed {
+                // `false` with no properties is the empty object.
+                true if value => return Ok(literal("{}")),
+                true => {}
+                false if value => return Ok(rule("object")),
+                false => members.additional = Some(&ANY),
+            }
         }
-
-        // Every member after the first has a comma in front. The rules are
-        // made from the last property back. Each comes in two forms, for
-        // whether anything was written before it.
+        let mut named = Vec::with_capacity(members.properties.len());
+        for &(name, value) in &members.properties {
+            let required = members.required.contains(name.as_str());
+            let name = |object: &Self| object.name(name);
+            named.push(self.member(name, value, required, depth)?);
+        }
         let others = match members.additional {
             Some(other) => {
-                let names: Vec<String> = members
-                    .properties
-                    .iter()
-                    .map(|(name, _)| Json::string(name.as_str()).to_text())
-                    .collect();
-                let name = other_names(&names);
-                let value = self.node(other, depth + 1)?;
-                let member = self.add(Node::Sequence(vec![name, literal(":"), rule("ws"), value]));
-                Some(member)
+                let known = members.properties.iter().map(|(name, _)| name.as_str());
+                let known: Vec<&str> = known.collect();
+                let name = |object: &Self| object.other_name(&known);
+                Some(self.member(name, other, false, depth)?)
             }
             None => None,
         };
-        // What is left after the last property: white space before the
-        // closing bracket, if anything was written.
-        let (mut first, mut later) = match &others {
-            Some(member) => {
-                let next = Node::Sequence(vec![literal(","), rule("ws"), rule(member)]);
-                let rest = self.add(Node::Sequence(vec![repeat(next, 0, None), rule("ws")]));
-                (
-                    optional(Node::Sequence(vec![rule(member), rule(&rest)])),
-                    rule(&rest),
-                )
-            }
-            None => (empty(), rule("ws")),
-        };
-        for (name, value) in members.properties.iter().rev() {
-            let required = members.required.contains(name.as_str());
-            let value = self.node(value, depth + 1)?;
-            let key = Json::string(name.as_str()).to_text() + ":";
-            let rest = self.add(later);
-            // The member and everything after it.
-            let written = self.add(Node::Sequence(vec![
-                literal(&key),
+        let comma = || Node::Sequence(vec![literal(","), rule("ws")]);
+        let (open, between, after, close) = match self.notation {
+            Notation::Tags | Notation::Tagged => (empty(), rule("gap"), rule("gap"), empty()),
+            Notation::Keywords => (
+                Node::Sequence(vec![literal("("), rule("ws")]),
+                comma(),
                 rule("ws"),
-                value,
-                rule(&rest),
-            ]));
-            let after_comma = Node::Sequence(vec![literal(","), rule("ws"), rule(&written)]);
-            (first, later) = if required {
-                (rule(&written), after_comma)
-            } else {
-                let without = self.add(first);
-                (
-                    Node::Choice(vec![rule(&written), rule(&without)]),
-                    Node::Choice(vec![after_comma, rule(&rest)]),
-                )
-            };
-        }
+                literal(")"),
+            ),
+            _ => (
+                Node::Sequence(vec![literal("{"), rule("ws")]),
+                comma(),
+                rule("ws"),
+                literal("}"),
+            ),
+        };
+        let members = Members {
+            named,
+            others,
+            ordered: self.build.document,
+            between,
+            after,
+        };
         Ok(Node::Sequence(vec![
-            literal("{"),
-            rule("ws"),
-            first,
-            literal("}"),
+            open,
+            Node::Members(Box::new(members)),
+            close,
         ]))
     }
 
+    /// A member of an object: its name, and a value that `schema` describes.
+    fn member(
+        &mut self,
+        name: impl Fn(&Self) -> Node,
+        schema: &'a Json,
+        required: bool,
+        depth: usize,
+    ) -> Result<Member> {
+        let name = |object: &Self| name(object);
+        let mut early = None;
+        let node = match self.notation {
+            Notation::Tags | Notation::Tagged => {
+                // A text has to know whether the call may end after it.
+                if takes(self.document, schema, "string") {
+                    let start = name(self);
+                    self.early = true;
+                    let node = self.tagged(start, schema, depth);
+                    self.early = false;
+                    early = Some(node?);
+                }
+                self.tagged(name(self), schema, depth)?
+            }
+            Notation::Keywords => {
+                let start = name(self);
+                let value = |python: &mut Self| python.node(schema, depth + 1);
+                let value = self.within(Notation::Python, value)?;
+                Node::Sequence(vec![start, literal("="), value])
+            }
+            _ => {
+                let start = name(self);
+                let value = self.node(schema, depth + 1)?;
+                Node::Sequence(vec![start, literal(":"), rule("ws"), value])
+            }
+        };
+        Ok(Member {
+            node,
+            early,
+            required,
+        })
+    }
+
+    /// An argument between markers.
+    fn tagged(&mut self, name: Node, schema: &'a Json, depth: usize) -> Result<Node> {
+        let Some(tags) = self.build.tags.clone() else {
+            return Ok(never());
+        };
+        let [text, other] = &tags.keyed;
+        let ways = match text == other {
+            true => vec![(Kinds::All, text)],
+            false => vec![(Kinds::Texts, text), (Kinds::Others, other)],
+        };
+        let mut values = Vec::new();
+        for (kinds, keyed) in ways {
+            self.kinds = kinds;
+            let value = |value: &mut Self| value.node(schema, depth + 1);
+            let value = self.within(Notation::Tagged, value);
+            self.kinds = Kinds::All;
+            values.push(Node::Sequence(vec![marker(keyed), value?]));
+        }
+        let value = Node::Choice(values);
+        Ok(Node::Sequence(vec![marker(&tags.key), name, value]))
+    }
+
+    /// The name of a member as it is written.
+    fn name(&self, name: &str) -> Node {
+        let quoted = || {
+            let quoted = self.quoted(|spelling| Ok(spelling.text(name)));
+            quoted.unwrap_or_else(|_| never())
+        };
+        let bare = |c: char| is_word(c) && c != '-';
+        match self.notation {
+            Notation::Json | Notation::Python => quoted(),
+            Notation::Keywords | Notation::Tags | Notation::Tagged => literal(name),
+            Notation::Gemma if !name.is_empty() && name.chars().all(bare) => literal(name),
+            // The template writes any name bare, and models are not sure.
+            Notation::Gemma => {
+                let clear = !name.contains([':', ',', '{', '}', '<', '"', '\'', '[', ']']);
+                let bare = (clear && name.trim() == name).then(|| literal(name));
+                Node::Choice([quoted()].into_iter().chain(bare).collect())
+            }
+        }
+    }
+
+    /// Any name that is none of `known`.
+    fn other_name(&self, known: &[&str]) -> Node {
+        // Telling a name apart takes a rule for each of its characters.
+        let few = known.iter().map(|name| name.len()).sum::<usize>() <= 4096
+            && known.iter().all(|name| name.len() <= 128);
+        let known = if few { known } else { &[] };
+        let differing = |names: Vec<Vec<char>>, spelling| {
+            let names: Vec<&[char]> = names.iter().map(Vec::as_slice).collect();
+            differing(&names, spelling)
+        };
+        if matches!(self.notation, Notation::Json | Notation::Python) {
+            let name = self.quoted(|spelling| {
+                // The names as they are between their quotes.
+                let known = known
+                    .iter()
+                    .map(|name| spelling.spell(name).chars().collect());
+                Ok(differing(known.collect(), Some(spelling)))
+            });
+            return name.unwrap_or_else(|_| rule("string"));
+        }
+        // Without quotes there is no empty name.
+        let known = known.iter().chain(&[""]);
+        differing(known.map(|name| name.chars().collect()).collect(), None)
+    }
+
     /// Collects the members that `schema` and its parts allow.
-    fn gather(&self, schema: &'a Json, members: &mut Members<'a>, depth: usize) -> Result<()> {
+    fn gather(&self, schema: &'a Json, members: &mut Gathered<'a>, depth: usize) -> Result<()> {
         if depth > 64 {
             return Err(unsupported("it is nested too deep"));
         }
@@ -343,7 +861,9 @@ impl<'a> Converter<'a> {
         }
         for part in schema.get("allOf").and_then(Json::as_array).unwrap_or(&[]) {
             let part = match part.get("$ref").and_then(Json::as_str) {
-                Some(target) => self.resolve(target)?,
+                Some(target) => resolve(self.document, target).ok_or_else(|| {
+                    unsupported(&format!("$ref {target} points to nothing in it"))
+                })?,
                 None => part,
             };
             self.gather(part, members, depth + 1)?;
@@ -382,7 +902,7 @@ impl<'a> Converter<'a> {
                 }
                 let item = match schema.get("items") {
                     Some(item) => self.node(item, depth + 1)?,
-                    None => rule("value"),
+                    None => self.any(),
                 };
                 let item = self.add(item);
                 // The count is of the items after the first. Limits too high
@@ -408,49 +928,45 @@ impl<'a> Converter<'a> {
     }
 
     /// Strings.
-    fn string(&mut self, schema: &Json) -> Result<Node> {
-        if let Some(pattern) = schema.get("pattern").and_then(Json::as_str) {
-            return pattern_node(pattern);
-        }
-        let format = schema.get("format").and_then(Json::as_str);
-        if let Some(pattern) = format.and_then(format_pattern) {
-            return pattern_node(&pattern);
+    fn string(&self, schema: &Json) -> Result<Node> {
+        let word = |key: &str| schema.get(key).and_then(Json::as_str);
+        let pattern = word("pattern").map(str::to_string);
+        if let Some(pattern) = pattern.or(word("format").and_then(format_pattern)) {
+            return match self.quoted(|spelling| pattern_node(&pattern, spelling)) {
+                // It is a text at least.
+                Err(_) if !self.build.document => Ok(self.text()),
+                node => node,
+            };
         }
         let limit = |key: &str| schema.get(key).and_then(Json::as_usize);
         let (min, max) = (limit("minLength"), limit("maxLength"));
         if max.is_some_and(|max| max < min.unwrap_or(0)) {
             return Err(unsupported("maxLength is below minLength"));
         }
-        // Limits too high to spell out are not enforced.
-        let within = |limit: &usize| *limit <= MAX_REPEAT as usize;
+        // Limits too high to spell out are not enforced, and none is where a
+        // text ends with a marker instead of a quote.
+        let quotes = matches!(self.notation, Notation::Json | Notation::Python);
+        let within = |limit: &usize| quotes && *limit <= MAX_REPEAT as usize;
         let min = min.filter(within);
         let max = max.filter(within);
         if min.is_none() && max.is_none() {
-            return Ok(rule("string"));
+            return Ok(self.text());
         }
-        let characters = repeat(
-            rule("char"),
-            min.unwrap_or(0) as u32,
-            max.map(|max| max as u32),
-        );
-        Ok(Node::Sequence(vec![
-            literal("\""),
-            characters,
-            literal("\""),
-        ]))
+        let (min, max) = (min.unwrap_or(0) as u32, max.map(|max| max as u32));
+        self.quoted(|spelling| Ok(repeat(spelling.any(), min, max)))
     }
 
     /// Makes a rule of `node`, and returns its name.
     fn add(&mut self, node: Node) -> String {
-        let name = format!("part {}", self.rules.len());
-        self.rules.push((name.clone(), node));
+        let name = format!("part {}", self.build.rules.len());
+        self.build.rules.push((name.clone(), node));
         name
     }
 }
 
 /// The members an object may have.
 #[derive(Default)]
-struct Members<'a> {
+struct Gathered<'a> {
     properties: Vec<(&'a String, &'a Json)>,
     required: HashSet<&'a str>,
     /// What other members hold, when there may be any.
@@ -459,27 +975,21 @@ struct Members<'a> {
     closed: bool,
 }
 
-/// A string that is none of `names`, which are spelled as JSON.
-fn other_names(names: &[String]) -> Node {
-    // Telling a name apart takes a rule for each of its characters.
-    if names.iter().map(String::len).sum::<usize>() > 4096
-        || names.iter().any(|name| name.len() > 128)
-    {
-        return rule("string");
+/// `items` with commas between them.
+fn listed(open: &str, items: impl Iterator<Item = Node>, close: &str) -> Node {
+    let mut parts = vec![literal(open)];
+    for (index, item) in items.enumerate() {
+        parts.extend((index > 0).then(|| literal(",")));
+        parts.push(item);
     }
-    // The names as they are between their quotes.
-    let inner: Vec<Vec<char>> = names
-        .iter()
-        .map(|name| name[1..name.len() - 1].chars().collect())
-        .collect();
-    let inner: Vec<&[char]> = inner.iter().map(Vec::as_slice).collect();
-    Node::Sequence(vec![literal("\""), differing(&inner), literal("\"")])
+    parts.push(literal(close));
+    Node::Sequence(parts)
 }
 
-/// The text of a string that differs from all of `names`, given what is left
-/// of them. Escapes are taken as they are written, so this keeps out the
-/// plain spelling of a name.
-fn differing(names: &[&[char]]) -> Node {
+/// The text of a name that differs from all of `names`, given what is left of
+/// them. Escapes are taken as they are written, so this keeps out the plain
+/// spelling of a name. Without a `spelling` it stands without quotes.
+fn differing(names: &[&[char]], spelling: Option<Spelling>) -> Node {
     let mut heads: Vec<char> = names
         .iter()
         .filter_map(|name| name.first().copied())
@@ -487,15 +997,26 @@ fn differing(names: &[&[char]]) -> Node {
     heads.sort_unstable();
     heads.dedup();
     // Leave the names at this character, and then write anything.
-    let mut not_here = vec![(0, 0x1f), (0x22, 0x22), (0x5c, 0x5c), (0x7f, 0x7f)];
+    let letters = match spelling {
+        Some(spelling) => spelling.plain(),
+        None => vec![
+            (0x2d, 0x2e),
+            (0x30, 0x39),
+            (0x41, 0x5a),
+            (0x5f, 0x5f),
+            (0x61, 0x7a),
+        ],
+    };
+    let mut not_here = complement(letters.clone());
     not_here.extend(heads.iter().map(|&c| (u32::from(c), u32::from(c))));
     let mut other = vec![Node::Class(complement(not_here))];
-    if !heads.contains(&'\\') {
+    if spelling.is_some() && !heads.contains(&'\\') {
         other.push(rule("escape"));
     }
+    let any = spelling.map_or_else(|| Node::Class(letters), Spelling::any);
     let mut choices = vec![Node::Sequence(vec![
         Node::Choice(other),
-        repeat(rule("char"), 0, None),
+        repeat(any, 0, None),
     ])];
     // Follow some of them for one more character.
     for head in heads {
@@ -506,7 +1027,7 @@ fn differing(names: &[&[char]]) -> Node {
             .collect();
         choices.push(Node::Sequence(vec![
             Node::Literal(head.to_string()),
-            differing(&rest),
+            differing(&rest, spelling),
         ]));
     }
     // End here, unless a name does.
@@ -600,309 +1121,4 @@ fn between(low: &[u8], high: &[u8]) -> Node {
     }
     choices.push(step(high[0], between(&zeros, &high[1..])));
     Node::Choice(choices)
-}
-
-/// The pattern of the formats that have one here.
-fn format_pattern(format: &str) -> Option<String> {
-    let date = r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])";
-    let time = r"([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)";
-    Some(match format {
-        "date" => format!("^{date}$"),
-        "time" => format!("^{time}$"),
-        "date-time" => format!("^{date}T{time}$"),
-        "uuid" => r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$".to_string(),
-        _ => return None,
-    })
-}
-
-/// The JSON strings whose text matches a regular expression.
-fn pattern_node(pattern: &str) -> Result<Node> {
-    let mut reader = Pattern {
-        text: pattern.chars().collect(),
-        pos: 0,
-        ended: false,
-    };
-    // A pattern matches anywhere unless it is tied to an end.
-    let tied = reader.take('^');
-    let node = reader.choice(0)?;
-    if reader.pos != reader.text.len() {
-        return Err(reader.error("expected its end"));
-    }
-    let mut parts = vec![literal("\"")];
-    if !tied {
-        parts.push(repeat(rule("char"), 0, None));
-    }
-    parts.push(node);
-    if !reader.ended {
-        parts.push(repeat(rule("char"), 0, None));
-    }
-    parts.push(literal("\""));
-    Ok(Node::Sequence(parts))
-}
-
-/// Reads a regular expression.
-struct Pattern {
-    text: Vec<char>,
-    pos: usize,
-    /// Whether the pattern is tied to the end of the text.
-    ended: bool,
-}
-
-impl Pattern {
-    fn error(&self, message: &str) -> Error {
-        let pattern: String = self.text.iter().collect();
-        unsupported(&format!(
-            "pattern {pattern}, character {}: {message}",
-            self.pos + 1
-        ))
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.text.get(self.pos).copied()
-    }
-
-    fn take(&mut self, c: char) -> bool {
-        let found = self.peek() == Some(c);
-        self.pos += usize::from(found);
-        found
-    }
-
-    fn choice(&mut self, depth: usize) -> Result<Node> {
-        if depth > 64 {
-            return Err(self.error("it is nested too deep"));
-        }
-        let mut choices = vec![self.sequence(depth)?];
-        while self.take('|') {
-            choices.push(self.sequence(depth)?);
-        }
-        Ok(match choices.len() {
-            1 => choices.remove(0),
-            _ => Node::Choice(choices),
-        })
-    }
-
-    fn sequence(&mut self, depth: usize) -> Result<Node> {
-        let mut items = Vec::new();
-        while let Some(c) = self.peek() {
-            let node = match c {
-                '|' | ')' => break,
-                '$' if self.pos + 1 == self.text.len() && depth == 0 => {
-                    self.pos += 1;
-                    self.ended = true;
-                    break;
-                }
-                '^' | '$' => return Err(self.error("anchors belong at its ends")),
-                '(' => {
-                    self.pos += 1;
-                    if self.take('?') {
-                        if self.take('<') && !matches!(self.peek(), Some('=' | '!')) {
-                            while self.peek().is_some_and(|c| c != '>') {
-                                self.pos += 1;
-                            }
-                            self.pos += 1;
-                        } else if !self.take(':') {
-                            return Err(self.error("looking ahead or behind is not supported"));
-                        }
-                    }
-                    let node = self.choice(depth + 1)?;
-                    if !self.take(')') {
-                        return Err(self.error("expected a closing parenthesis"));
-                    }
-                    node
-                }
-                '[' => {
-                    self.pos += 1;
-                    characters(self.class()?)
-                }
-                '.' => {
-                    self.pos += 1;
-                    let line = vec![(0x0a, 0x0a), (0x0d, 0x0d)];
-                    characters(complement(line))
-                }
-                '\\' => {
-                    self.pos += 1;
-                    characters(self.escape()?)
-                }
-                '*' | '+' | '?' => return Err(self.error("there is nothing to repeat")),
-                c => {
-                    self.pos += 1;
-                    characters(vec![(u32::from(c), u32::from(c))])
-                }
-            };
-            items.push(self.repeated(node)?);
-        }
-        Ok(Node::Sequence(items))
-    }
-
-    /// `node`, repeated if an operator follows it.
-    fn repeated(&mut self, node: Node) -> Result<Node> {
-        let range = match self.peek() {
-            Some('*') => (0, None),
-            Some('+') => (1, None),
-            Some('?') => (0, Some(1)),
-            Some('{')
-                if self
-                    .text
-                    .get(self.pos + 1)
-                    .is_some_and(char::is_ascii_digit) =>
-            {
-                self.pos += 1;
-                let min = self.number();
-                let max = if self.take(',') {
-                    self.peek()
-                        .is_some_and(|c| c.is_ascii_digit())
-                        .then(|| self.number())
-                } else {
-                    Some(min)
-                };
-                if self.peek() != Some('}') {
-                    return Err(self.error("expected a closing brace"));
-                }
-                (min, max)
-            }
-            _ => return Ok(node),
-        };
-        self.pos += 1;
-        // A lazy quantifier matches the same texts.
-        self.take('?');
-        let (min, max) = range;
-        if max.is_some_and(|max| max < min) || min.max(max.unwrap_or(0)) > MAX_REPEAT {
-            return Err(self.error(&format!("repeats go up to {MAX_REPEAT}, in order")));
-        }
-        Ok(repeat(node, min, max))
-    }
-
-    fn number(&mut self) -> u32 {
-        let mut value: u32 = 0;
-        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
-            value = value.saturating_mul(10).saturating_add(digit);
-            self.pos += 1;
-        }
-        value
-    }
-
-    /// The characters that an escape stands for.
-    fn escape(&mut self) -> Result<Vec<(u32, u32)>> {
-        let Some(c) = self.peek() else {
-            return Err(self.error("an escape has no character"));
-        };
-        self.pos += 1;
-        let digit = vec![(0x30, 0x39)];
-        let word = vec![(0x30, 0x39), (0x41, 0x5a), (0x5f, 0x5f), (0x61, 0x7a)];
-        let space = vec![(0x09, 0x0d), (0x20, 0x20)];
-        let one = |c: u32| vec![(c, c)];
-        Ok(match c {
-            'd' => digit,
-            'D' => complement(digit),
-            'w' => word,
-            'W' => complement(word),
-            's' => space,
-            'S' => complement(space),
-            'n' => one(0x0a),
-            'r' => one(0x0d),
-            't' => one(0x09),
-            'f' => one(0x0c),
-            'v' => one(0x0b),
-            'x' | 'u' => {
-                let digits = if c == 'x' { 2 } else { 4 };
-                let end = (self.pos + digits).min(self.text.len());
-                let text: String = self.text[self.pos..end].iter().collect();
-                let value = u32::from_str_radix(&text, 16)
-                    .ok()
-                    .filter(|_| text.len() == digits)
-                    .ok_or_else(|| self.error("an escape needs hexadecimal digits"))?;
-                self.pos = end;
-                one(value)
-            }
-            c if c.is_ascii_alphanumeric() => {
-                return Err(self.error(&format!("the escape \\{c} is not supported")));
-            }
-            c => one(u32::from(c)),
-        })
-    }
-
-    /// A character class, after its opening bracket.
-    fn class(&mut self) -> Result<Vec<(u32, u32)>> {
-        let negated = self.take('^');
-        let mut ranges = Vec::new();
-        loop {
-            let Some(c) = self.peek() else {
-                return Err(self.error("a character class has no closing bracket"));
-            };
-            self.pos += 1;
-            let low = match c {
-                ']' => break,
-                '\\' => self.escape()?,
-                c => vec![(u32::from(c), u32::from(c))],
-            };
-            // A dash between two characters makes a range.
-            let range = self.peek() == Some('-')
-                && self.text.get(self.pos + 1).is_some_and(|&c| c != ']')
-                && low.len() == 1
-                && low[0].0 == low[0].1;
-            if !range {
-                ranges.extend(low);
-                continue;
-            }
-            self.pos += 1;
-            let c = self.peek().expect("checked above");
-            self.pos += 1;
-            let high = match c {
-                '\\' => self.escape()?,
-                c => vec![(u32::from(c), u32::from(c))],
-            };
-            let (low, high) = (low[0].0, high.last().map_or(0, |range| range.1));
-            if high < low {
-                return Err(self.error("a character range runs backwards"));
-            }
-            ranges.push((low, high));
-        }
-        let ranges = if negated {
-            complement(ranges)
-        } else {
-            merged(ranges)
-        };
-        if ranges.is_empty() {
-            return Err(self.error("a character class matches nothing"));
-        }
-        Ok(ranges)
-    }
-}
-
-/// One of the characters in `ranges`, as a JSON string spells it.
-fn characters(ranges: Vec<(u32, u32)>) -> Node {
-    let holds = |c: u32| ranges.iter().any(|&(low, high)| (low..=high).contains(&c));
-    let mut choices = Vec::new();
-    // What JSON writes as itself.
-    let mut escaped = vec![(0, 0x1f), (0x22, 0x22), (0x5c, 0x5c), (0x7f, 0x7f)];
-    escaped.extend(complement(ranges.clone()));
-    let plain = complement(escaped);
-    if !plain.is_empty() {
-        choices.push(Node::Class(plain));
-    }
-    // What has a short escape.
-    for (c, text) in [
-        (0x22, "\\\""),
-        (0x5c, "\\\\"),
-        (0x0a, "\\n"),
-        (0x0d, "\\r"),
-        (0x09, "\\t"),
-        (0x08, "\\b"),
-        (0x0c, "\\f"),
-    ] {
-        if holds(c) {
-            choices.push(literal(text));
-        }
-    }
-    match choices.len() {
-        1 => choices.remove(0),
-        // A control character without a short escape is spelled in full.
-        0 => Node::Choice(
-            (0..0x20)
-                .filter(|&c| holds(c))
-                .map(|c| Node::Literal(format!("\\u{c:04x}")))
-                .collect(),
-        ),
-        _ => Node::Choice(choices),
-    }
 }

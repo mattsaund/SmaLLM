@@ -4,12 +4,13 @@
 
 use std::sync::Arc;
 
-use super::{Asked, Embedder, Model, Pooling, QuestionKind, Session, SessionConfig};
+use super::{Asked, Embedder, Model, Pooling, Prompt, QuestionKind, Session, SessionConfig};
 use crate::gguf::testing::Builder;
 use crate::gguf::{Gguf, TensorInfo, Value, ValueType};
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
-use crate::testing::{Rng, fitting, random_weights, type_id};
+pub use crate::testing::gelu_exact;
+use crate::testing::{Rng, fitting, random_weights};
 
 /// Tokens in the vocabulary of a small model.
 pub const VOCAB: usize = 40;
@@ -66,7 +67,7 @@ impl Small {
         let ty = fitting(self.ty, cols);
         let data = random_weights(&mut self.rng, ty, rows * cols, magnitude);
         let dims = [cols as u64, rows as u64];
-        self.builder.tensor(name, &dims, type_id(ty), data);
+        self.builder.weights(name, &dims, ty, data);
     }
 
     /// A linear map, with a bias if it has one.
@@ -97,7 +98,7 @@ impl Small {
         let magnitude = 1.5 / (cols as f32).sqrt();
         let data = random_weights(&mut self.rng, ty, count * rows * cols, magnitude);
         let dims = [cols as u64, rows as u64, count as u64];
-        self.builder.tensor(name, &dims, type_id(ty), data);
+        self.builder.weights(name, &dims, ty, data);
     }
 
     /// The bytes of the file.
@@ -208,18 +209,6 @@ pub fn softmax(scores: &[f64]) -> Vec<f64> {
 pub fn gelu(x: f64) -> f64 {
     let z = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x.powi(3));
     0.5 * x * (1.0 + z.tanh())
-}
-
-/// GELU by the series of the error function, which a test's small numbers
-/// are fine for.
-pub fn gelu_exact(x: f64) -> f64 {
-    let z = x / std::f64::consts::SQRT_2;
-    let (mut term, mut sum) = (z, z);
-    for n in 1..200 {
-        term *= -z * z / n as f64;
-        sum += term / (2 * n + 1) as f64;
-    }
-    0.5 * x * (1.0 + sum * 2.0 / std::f64::consts::PI.sqrt())
 }
 
 /// Attention of `queries` to `keys`, with heads of `width` side by side.
@@ -491,7 +480,7 @@ fn run(model: Arc<Model>) {
             text: 6..9,
             options: vec![1..2, 3..5],
         };
-        let _ = session.decide(&tokens, &[asked]);
+        let _ = session.decide(&Prompt::from_tokens(tokens.to_vec()), &[asked]);
         return;
     }
     if model.decoder_start().is_some() {

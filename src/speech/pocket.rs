@@ -33,7 +33,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -49,6 +49,10 @@ const CHUNK_TOKENS: usize = 50;
 /// The frames a second.
 const FRAME_RATE: f64 = 12.5;
 
+/// The frames that are made into sound at a time where it is heard as it
+/// comes, a third of a second.
+const STREAM_FRAMES: usize = 4;
+
 /// Settings that the packs of the model's weights keep in their own files,
 /// by the name of the weights (`clip.gen.audio.model_variant`), as
 /// llama.cpp's `pockettts_pack` lists them: the frames after the end, where
@@ -62,12 +66,13 @@ const PACKS: [(&str, usize, bool); 5] = [
 ];
 
 /// Pocket TTS's language model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Pocket {
-    synth: Box<PocketTts>,
+    synth: Arc<PocketTts>,
     /// The encoder of voices beside the synthesizer, where the file has one,
     /// the file's own voices by name, and the rows of the voice to speak in.
-    encoder: Option<PocketVoice>,
-    named: Vec<(String, Vec<f32>)>,
+    encoder: Option<Arc<PocketVoice>>,
+    named: Arc<Vec<(String, Vec<f32>)>>,
     reference: Option<Vec<f32>>,
     audio_bos: u32,
     before_voice: Option<u32>,
@@ -135,9 +140,9 @@ impl Pocket {
             .copied()
             .unwrap_or(("", 0, false));
         Ok(Pocket {
-            synth,
-            encoder,
-            named,
+            synth: synth.into(),
+            encoder: encoder.map(Arc::new),
+            named: Arc::new(named),
             reference,
             audio_bos,
             before_voice: tokenizer.find(b"<|bos_before_voice|>"),
@@ -233,16 +238,16 @@ impl Pocket {
         chunks
     }
 
-    /// Speaks `text` in `session`, which starts empty for it. `on_token` is
-    /// told how many frames of speech there are after each, and returning
-    /// false stops there.
+    /// Speaks `text` in `session`, which starts empty for it. `report` is
+    /// told how many frames of speech there are after each, and says when to
+    /// stop.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         let Some(rows) = &self.reference else {
@@ -317,7 +322,11 @@ impl Pocket {
                 0 => 3,
                 pinned => pinned,
             };
+            // Each chunk's latents go through a decoder of their own, as the
+            // model's code and llama.cpp start one for each chunk.
+            let (mut decoder, mut heard) = (synth.start(), 0);
             let (mut latents, mut ended) = (Vec::new(), None);
+            let mut waited = Duration::ZERO;
             for step in 0.. {
                 if temperature > 0.0 {
                     let mut normal = Normal::new(0.0, temperature.sqrt());
@@ -334,7 +343,13 @@ impl Pocket {
                 }
                 latents.extend_from_slice(&made.latent);
                 frames += 1;
-                if !on_token(frames) {
+                if options.stream && latents.len() - heard >= STREAM_FRAMES * synth.latent_width() {
+                    let begun = Instant::now();
+                    samples.extend(synth.wave(projector, &mut decoder, &latents[heard..])?);
+                    heard = latents.len();
+                    waited += begun.elapsed();
+                }
+                if !report.tell(frames, &samples) {
                     finish = Finish::Canceled;
                 }
                 if options.max_tokens > 0 && frames >= options.max_tokens {
@@ -350,14 +365,12 @@ impl Pocket {
                     hidden.copy_from_slice(row)
                 })?;
             }
-            generate_time += begun.elapsed();
-            // Each chunk's latents through a decoder of their own, as the
-            // model's code and llama.cpp start one for each chunk.
+            generate_time += begun.elapsed().saturating_sub(waited);
             let begun = Instant::now();
-            if !latents.is_empty() {
-                samples.extend(synth.wave(projector, &mut synth.start(), &latents)?);
+            if latents.len() > heard {
+                samples.extend(synth.wave(projector, &mut decoder, &latents[heard..])?);
             }
-            wave_time += begun.elapsed();
+            wave_time += waited + begun.elapsed();
             if finish != Finish::End {
                 break 'chunks;
             }

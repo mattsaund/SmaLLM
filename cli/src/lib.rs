@@ -20,6 +20,7 @@ mod server;
 mod sha256;
 mod term;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 const HELP: &str = "\
@@ -51,7 +52,13 @@ Run 'smallm <command> --help' for the options of a command.
 /// Runs the program, as its arguments say.
 pub fn main() -> ExitCode {
     config::init();
-    let mut raw = std::env::args().skip(1);
+    let mut raw = match arguments(std::env::args_os().skip(1)) {
+        Ok(raw) => raw.into_iter(),
+        Err(message) => {
+            eprintln!("smallm: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let Some(command) = raw.next() else {
         print!("{HELP}");
         return ExitCode::SUCCESS;
@@ -112,6 +119,14 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// The arguments as text. Unix lets one be any bytes, and `std::env::args`
+/// panics at one that is not UTF-8.
+fn arguments(raw: impl Iterator<Item = OsString>) -> Result<Vec<String>, String> {
+    raw.map(OsString::into_string)
+        .collect::<Result<_, _>>()
+        .map_err(|odd| format!("this argument is not valid UTF-8: {odd:?}"))
+}
+
 /// Prints help or version text.
 fn show(text: String) -> Result<(), String> {
     print!("{text}");
@@ -120,7 +135,23 @@ fn show(text: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::commands;
+    use super::{arguments, commands};
+    use std::ffi::OsString;
+
+    #[test]
+    fn an_argument_that_is_no_text_is_an_error() {
+        let plain = ["run", "m\u{f6}del.gguf"].map(OsString::from);
+        assert_eq!(
+            arguments(plain.into_iter()).unwrap(),
+            ["run", "m\u{f6}del.gguf"]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let odd = OsString::from_vec(b"\xff.gguf".to_vec());
+            assert!(arguments(std::iter::once(odd)).unwrap_err().contains("xFF"));
+        }
+    }
 
     /// The manual page, which `tools/man.py` writes from the help below.
     const MANUAL: &str = include_str!("../../docs/smallm.1");

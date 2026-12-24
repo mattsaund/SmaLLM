@@ -12,6 +12,12 @@
 //! speaks: a voice of the file by its name, or a recording to clone. YuE2
 //! and MiniMax Music 3 sing. YuE2 writes the score of a song first, which
 //! `--score` keeps.
+//!
+//! Hibiki and Moshi speak while they listen. They answer the recording of
+//! `--audio` in place of a text, and what they write goes to standard output.
+//!
+//! With `--stream` the sound goes out while the rest is still made, so that a
+//! player at the other end of a pipe starts early.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,14 +29,20 @@ use smallm::generate::Finish;
 use smallm::gguf::Gguf;
 use smallm::media::Projector;
 use smallm::model::Vocoder;
-use smallm::speech::{Options, Speaker, Speech, Spoken, Voice};
+use smallm::speech::{Listener, Options, Progress, Speaker, Speech, Spoken, Voice};
 use smallm::{Model, Session, SessionConfig};
 
 use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
-const SPECS: [Spec; 17] = [
+const SPECS: [Spec; 20] = [
+    value(
+        "audio",
+        None,
+        "A recording to answer in place of a text, a WAV file, for Hibiki and Moshi, which speak \
+         while they listen",
+    ),
     value(
         "output",
         Some('o'),
@@ -45,36 +57,24 @@ const SPECS: [Spec; 17] = [
          (default: one beside the model that makes sound)",
     ),
     SPEAKER,
-    value(
-        "voice",
-        None,
-        "Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, \
-         or a WAV file of someone speaking, whose voice to clone (default: the first voice of \
-         the file). A name it does not have lists those it has. For YuE2, what it writes before \
-         it sings: a score with chords (full, the default), the melody alone (melody), or \
-         nothing (off)",
-    ),
-    value(
-        "voice-text",
-        None,
-        "The words that the recording of --voice says, for Drama 3 and Fish S2 Pro, which clone \
-         a voice better when they know them",
-    ),
+    VOICE,
+    VOICE_TEXT,
     value(
         "score",
         None,
         "Write the score of YuE2's song to this file, in ABC notation",
     ),
-    value(
-        "lang",
-        None,
-        "The language of the text, by a code such as en, en-gb or de, for Kokoro, Qwen3-TTS and \
-         ZONOS3 (default: the model's own, mostly English)",
-    ),
+    LANG,
     value(
         "speed",
         None,
-        "How fast to speak, 1 for the voice's own pace, for Kokoro and tiny-voca (default: 1)",
+        "How fast to speak, 1 for the voice's own pace, for Kokoro, tiny-voca and ZONOS3 \
+         (default: 1)",
+    ),
+    value(
+        "loudness",
+        None,
+        "How loud to speak, in LUFS such as -23, for ZONOS3 (default: the model's own)",
     ),
     value(
         "steps",
@@ -110,8 +110,38 @@ const SPECS: [Spec; 17] = [
         None,
         "Start each word with its own first token, so that none is left out or made up",
     ),
+    switch(
+        "stream",
+        None,
+        "With -o -, write the sound while the rest is still made, for a player that reads from a \
+         pipe",
+    ),
     switch("quiet", Some('q'), "Print nothing but errors"),
 ];
+
+/// Who speaks, in which words and which language. `smallm serve` takes these
+/// for requests that do not say.
+pub const VOICE: Spec = value(
+    "voice",
+    None,
+    "Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a \
+     WAV file of someone speaking, whose voice to clone (default: the first voice of the file). \
+     A name it does not have lists those it has. LFM3-Omni speaks as female (the default) or \
+     male. For YuE2, what it writes before it sings: a score with chords (full, the default), \
+     the melody alone (melody), or nothing (off)",
+);
+pub const VOICE_TEXT: Spec = value(
+    "voice-text",
+    None,
+    "The words that the recording of --voice says, for Drama 3, Fish S2 Pro and Qwen3-TTS, \
+     which clone a voice better when they know them",
+);
+pub const LANG: Spec = value(
+    "lang",
+    None,
+    "The language of the text, by a code such as en, en-gb or de, for Kokoro, Qwen3-TTS, \
+     ZONOS3 and LFM3-Omni (default: the model's own, mostly English)",
+);
 
 /// Shared with `smallm serve`.
 pub const VOCODER: Spec = value(
@@ -138,7 +168,7 @@ fn specs() -> Vec<Spec> {
 
 /// The families that speak through the synthesizer in their mmproj file, and
 /// what each speaks.
-const FAMILIES: [(&str, &str); 13] = [
+const FAMILIES: [(&str, &str); 14] = [
     (
         "Kokoro",
         "English, in the voices of its file, at any --speed",
@@ -166,13 +196,13 @@ const FAMILIES: [(&str, &str); 13] = [
     ),
     (
         "Fish S2 Pro",
-        "many languages, in a voice of its own or a cloned one",
+        "many languages, several speakers in a text, or a cloned voice",
     ),
     (
         "Drama 3",
         "many languages, up to 16 speakers in a text, or a cloned voice",
     ),
-    ("LFM3-Omni", "English, in a voice of its own"),
+    ("LFM3-Omni", "18 languages, in a female or a male voice"),
     ("Soprano", "English, in a voice of its own"),
     (
         "YuE2",
@@ -182,14 +212,20 @@ const FAMILIES: [(&str, &str); 13] = [
         "MiniMax Music 3",
         "songs in stereo, of a style and lyrics, up to six minutes",
     ),
+    (
+        "Hibiki, Moshi",
+        "what they hear in --audio: Hibiki says French in English, Moshi answers",
+    ),
 ];
 
 pub fn help() -> String {
     let families = FAMILIES.map(|(name, what)| format!("  {name:<18}{what}\n"));
     format!(
-        "Usage: smallm speak <model> [text] [options]\n\n\
+        "Usage: smallm speak <model> [text] [options]\n       \
+         smallm speak <model> --audio FILE [options]\n\n\
          Says the text with a speech model and writes the sound to a file.\n\
-         Without a text, it reads standard input.\n\n\
+         Without a text, it reads standard input. With --audio it answers a\n\
+         recording, and prints what it says.\n\n\
          Most models speak through the synthesizer in their mmproj file:\n\n\
          {}\n\
          OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer.\n\
@@ -221,7 +257,15 @@ impl Talker {
     fn new(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Talker, String> {
         let wants_voice = args.get("mmproj").is_some() || !Speech::is_in(model);
         if args.get("vocoder").is_some() || !wants_voice {
-            let options = ["voice", "voice-text", "lang", "speed", "steps", "guidance"];
+            let options = [
+                "voice",
+                "voice-text",
+                "lang",
+                "speed",
+                "loudness",
+                "steps",
+                "guidance",
+            ];
             if let Some(name) = options.iter().find(|name| args.has(name)) {
                 return Err(format!(
                     "--{name} is for models that speak through their mmproj file: OuteTTS speaks \
@@ -244,38 +288,15 @@ impl Talker {
                  with --mmproj, or a vocoder with --vocoder for OuteTTS",
             )?,
         };
-        let shown = file.display();
-        let gguf = Gguf::open(&file).map_err(|error| format!("{shown}: {error}"))?;
-        let projector = Projector::from_gguf(gguf, encoders::threads(args)?)
-            .map_err(|error| format!("{shown}: {error}"))?;
-        let mut voice = Voice::new(Arc::clone(model), Arc::new(projector))
-            .map_err(|error| format!("{shown}: {error}"))?;
-        // A file that exists is a recording, anything else the name of one
-        // of the model's voices.
-        let said = args.get("voice-text");
-        let recorded = args
-            .get("voice")
-            .is_some_and(|name| Path::new(name).is_file());
-        if said.is_some() && !recorded {
-            return Err("--voice-text goes with a recording, given to --voice".into());
-        }
-        if let Some(name) = args.get("voice") {
-            match recorded {
-                true => {
-                    let sound = sound::read_sound(name)?;
-                    voice.clone_voice_saying(&sound, said.unwrap_or_default())
-                }
-                false => voice.set_voice(name),
-            }
-            .map_err(|error| format!("--voice {name}: {error}"))?;
-        }
-        if let Some(language) = args.get("lang") {
-            let set = voice.set_language(language);
-            set.map_err(|error| format!("--lang {language}: {error}"))?;
-        }
+        let mut voice = open_voice(&file, model, encoders::threads(args)?)?;
+        choose_voice(args, &mut voice)?;
         if let Some(speed) = args.number("speed")? {
             let set = voice.set_speed(speed);
             set.map_err(|error| format!("--speed {speed}: {error}"))?;
+        }
+        if let Some(loudness) = args.number("loudness")? {
+            let set = voice.set_loudness(loudness);
+            set.map_err(|error| format!("--loudness {loudness}: {error}"))?;
         }
         Ok(Talker::Voice(Box::new(voice)))
     }
@@ -287,6 +308,14 @@ impl Talker {
                 vocoder.samples_per_code() as f64 / vocoder.sample_rate() as f64
             }
             Talker::Voice(voice) => voice.seconds_per_token(),
+        }
+    }
+
+    /// The samples a second of what it says, and the channels.
+    fn format(&self) -> (u32, u16) {
+        match self {
+            Talker::OuteTts { vocoder, .. } => (vocoder.sample_rate(), 1),
+            Talker::Voice(voice) => (voice.rate(), voice.channels()),
         }
     }
 
@@ -317,20 +346,29 @@ impl Talker {
     }
 
     /// Speaks `text` in `session`, as [`Speech::speak`] and [`Voice::speak`],
-    /// or without one, as [`Voice::say`].
+    /// or without one, as [`Voice::say`]. OuteTTS's sound comes at once, at
+    /// the end.
     fn speak(
         &mut self,
         session: Option<&mut Session>,
         text: &str,
         options: &Options,
-        on_token: impl FnMut(usize) -> bool,
+        mut listen: impl FnMut(Progress<'_>) -> bool,
     ) -> smallm::Result<Spoken> {
         match (self, session) {
             (Talker::OuteTts { speech, vocoder }, Some(session)) => {
-                speech.speak(session, vocoder, text, options, on_token)
+                let samples = &[];
+                let spoken = speech.speak(session, vocoder, text, options, |tokens| {
+                    listen(Progress { tokens, samples })
+                })?;
+                listen(Progress {
+                    tokens: spoken.written.codes.len(),
+                    samples: &spoken.samples,
+                });
+                Ok(spoken)
             }
-            (Talker::Voice(voice), Some(session)) => voice.speak(session, text, options, on_token),
-            (Talker::Voice(voice), None) => voice.say(text, options, on_token),
+            (Talker::Voice(voice), Some(session)) => voice.speak(session, text, options, listen),
+            (Talker::Voice(voice), None) => voice.say(text, options, listen),
             (Talker::OuteTts { .. }, None) => {
                 Err(smallm::Error::invalid("OuteTTS speaks in a session"))
             }
@@ -338,10 +376,229 @@ impl Talker {
     }
 }
 
+/// The voice of `model` through the synthesizer in `file`, an mmproj file,
+/// which computes on `threads` threads, zero for every core.
+pub fn open_voice(file: &Path, model: &Arc<Model>, threads: usize) -> Result<Voice, String> {
+    let projector = open_projector(file, threads)?;
+    Voice::new(Arc::clone(model), Arc::new(projector))
+        .map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The mmproj file `file`, which computes on `threads` threads, zero for every
+/// core.
+fn open_projector(file: &Path, threads: usize) -> Result<Projector, String> {
+    let shown = file.display();
+    let gguf = Gguf::open(file).map_err(|error| format!("{shown}: {error}"))?;
+    Projector::from_gguf(gguf, threads).map_err(|error| format!("{shown}: {error}"))
+}
+
+/// Has `voice` speak as `--voice` and `--voice-text` say, in the language of
+/// `--lang`.
+pub fn choose_voice(args: &Args, voice: &mut Voice) -> Result<(), String> {
+    // A file that exists is a recording, anything else the name of one of
+    // the model's voices.
+    let said = args.get("voice-text");
+    let recorded = args
+        .get("voice")
+        .is_some_and(|name| Path::new(name).is_file());
+    if said.is_some() && !recorded {
+        return Err(match args.get("voice") {
+            Some(name) => format!("--voice-text goes with a recording, and {name} is no file"),
+            None => "--voice-text goes with a recording, given to --voice".to_string(),
+        });
+    }
+    if let Some(name) = args.get("voice") {
+        match recorded {
+            true => {
+                let sound = sound::read_sound(name)?;
+                voice.clone_voice_saying(&sound, said.unwrap_or_default())
+            }
+            false => voice.set_voice(name),
+        }
+        .map_err(|error| format!("--voice {name}: {error}"))?;
+    }
+    if let Some(language) = args.get("lang") {
+        let set = voice.set_language(language);
+        set.map_err(|error| format!("--lang {language}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Where the sound goes: into a file once it is whole, or to standard output,
+/// with `--stream` as it is made.
+pub struct Output<'a> {
+    path: &'a str,
+    streams: bool,
+    /// The bytes that wait to go out, the header of the stream first, and what
+    /// kept them from it.
+    waiting: Vec<u8>,
+    written: std::io::Result<()>,
+}
+
+impl<'a> Output<'a> {
+    /// The output that `--output` and `--stream` ask for, of sound with `rate`
+    /// samples a second in `channels` channels.
+    fn new(args: &'a Args, format: (u32, u16)) -> Result<Output<'a>, String> {
+        let path = args.get("output").unwrap_or("speech.wav");
+        let streams = args.has("stream");
+        if streams && path != "-" {
+            return Err("--stream goes with -o -, which writes to standard output".to_string());
+        }
+        Ok(Output::to(path, streams, format))
+    }
+
+    /// An output into the file at `path`, or to standard output for `-`, as
+    /// the sound is made if it `streams`.
+    pub fn to(path: &'a str, streams: bool, (rate, channels): (u32, u16)) -> Output<'a> {
+        Output {
+            path,
+            streams,
+            waiting: wav::header(rate, channels, None),
+            written: Ok(()),
+        }
+    }
+
+    /// Takes `samples` more, which go out at once in a stream. False once
+    /// nobody reads them.
+    pub fn take(&mut self, samples: &[f32]) -> bool {
+        if self.streams && !samples.is_empty() && self.written.is_ok() {
+            self.waiting.extend(wav::pcm16(samples));
+            self.written = write_out(&self.waiting);
+            self.waiting.clear();
+        }
+        self.written.is_ok()
+    }
+
+    /// Writes all of the sound, `samples`, unless it went out as it was made.
+    pub fn finish(mut self, samples: &[f32], (rate, channels): (u32, u16)) -> Result<(), String> {
+        let path = self.path;
+        if !self.streams {
+            let raw = [".pcm", ".raw"].iter().any(|end| path.ends_with(end));
+            let bytes = match raw {
+                true => wav::pcm16(samples),
+                false => wav::write_channels(samples, rate, channels),
+            };
+            match path {
+                "-" => self.written = write_out(&bytes),
+                _ => std::fs::write(path, &bytes).map_err(|error| format!("{path}: {error}"))?,
+            }
+        }
+        self.written
+            .map_err(|error| format!("cannot write the sound: {error}"))
+    }
+}
+
+/// What `model`, the text side of Hibiki or Moshi at `path`, hears and speaks
+/// with: the mmproj file that `--mmproj` names, or the one beside it.
+pub fn open_listener(args: &Args, model: &Arc<Model>, path: &Path) -> Result<Listener, String> {
+    let file = match args.get("mmproj") {
+        Some(name) => models::resolve(name)?,
+        None => encoders::find_synth(path).ok_or(
+            "this model hears and speaks through its mmproj file, which is not beside it: name it \
+             with --mmproj",
+        )?,
+    };
+    let projector = open_projector(&file, encoders::threads(args)?)?;
+    Listener::new(Arc::clone(model), Arc::new(projector))
+        .map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// Has `model`, which speaks as it listens, answer the recording of `--audio`.
+/// What it writes goes to standard output as it comes, or to standard error
+/// where the sound goes there, and what it says goes into the file of
+/// `--output`.
+fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
+    for name in ["voice", "voice-text", "lang", "speed", "speaker", "vocoder"] {
+        if args.has(name) {
+            return Err(format!(
+                "--{name} is for models that say a text, and this one answers what it hears"
+            ));
+        }
+    }
+    let heard = args.get("audio").ok_or(
+        "this model speaks while it listens: give it a recording with --audio, such as someone \
+         who speaks French for Hibiki",
+    )?;
+    if args.positional(1).is_some() {
+        return Err("this model answers the recording of --audio, and reads no text".to_string());
+    }
+    let sound = sound::read_sound(heard)?;
+    let listener = open_listener(args, model, path)?;
+    let config = SessionConfig {
+        n_ctx: args.number("ctx")?.unwrap_or(listener.context()),
+        ..session_config(args)?
+    };
+    let mut session = Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?;
+    let options = options(args, listener.options())?;
+    let mut output = Output::new(args, (Listener::RATE, 1))?;
+    let (path, quiet) = (output.path, args.has("quiet"));
+    if !quiet {
+        eprintln!("{}", describe(model));
+    }
+    term::install_interrupt_handler();
+    term::begin_generation();
+    let mut begun = false;
+    let mut show = |text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        begun = true;
+        match path {
+            "-" if quiet => {}
+            "-" => eprint!("{text}"),
+            _ => {
+                print!("{text}");
+                std::io::stdout().flush().ok();
+            }
+        }
+    };
+    let most = options.max_tokens;
+    let answer = listener.answer(&mut session, &sound, &options, |said| {
+        show(said.text);
+        let enough = most > 0 && said.frames >= most;
+        output.take(said.samples) && !enough && !term::interrupted()
+    });
+    term::end_generation();
+    if begun {
+        match path {
+            "-" => eprintln!(),
+            _ => println!(),
+        }
+    }
+    let spoken = answer.map_err(|error| error.to_string())?.spoken;
+    output.finish(&spoken.samples, (spoken.rate, spoken.channels))?;
+    if !quiet {
+        let took = spoken.written.generate_time + spoken.wave_time;
+        let file = if path == "-" { "" } else { " | " };
+        eprintln!(
+            "{:.2} s heard and {:.2} s said in {:.2} s{file}{}",
+            sound.seconds(),
+            spoken.seconds(),
+            took.as_secs_f64(),
+            path.trim_start_matches('-'),
+        );
+    }
+    Ok(())
+}
+
 pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &specs())?;
     let usage = "Usage: smallm speak <model> [text]";
     let name = args.positional(0).ok_or(format!("which model? {usage}"))?;
+    let path = models::resolve(name)?;
+    if let Some(sound) = args.get("audio") {
+        // Before standard input is waited for.
+        std::fs::metadata(sound).map_err(|error| format!("{sound}: {error}"))?;
+        let model = load_model(name, &args)?.model;
+        if model.config().arch != "moshi" {
+            return Err(
+                "--audio is for models that speak while they listen, Hibiki and Moshi. `smallm run \
+                 --audio` asks a model about a sound, and --voice clones the voice of one"
+                    .to_string(),
+            );
+        }
+        return answer(&args, &model, &path);
+    }
     let text = match args.rest(1) {
         [] => {
             let mut text = String::new();
@@ -354,7 +611,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let loaded = load_model(name, &args)?;
     let model = &loaded.model;
-    let mut talker = Talker::new(&args, model, &models::resolve(name)?)?;
+    if model.config().arch == "moshi" {
+        return answer(&args, model, &path);
+    }
+    let mut talker = Talker::new(&args, model, &path)?;
     let config = SessionConfig {
         n_ctx: args.number("ctx")?.unwrap_or(talker.context()),
         ..session_config(&args)?
@@ -364,6 +624,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         false => None,
     };
     let options = options(&args, talker.options())?;
+    let mut output = Output::new(&args, talker.format())?;
     let quiet = args.has("quiet");
     if !quiet {
         eprintln!("{}", describe(model));
@@ -374,12 +635,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let shows = !quiet && term::stderr_is_terminal();
     let per_token = talker.seconds_per_token();
     let mut shown = Instant::now();
-    let spoken = talker.speak(session.as_mut(), &text, &options, |tokens| {
+    let spoken = talker.speak(session.as_mut(), &text, &options, |heard| {
         if shows && shown.elapsed().as_millis() >= 100 {
             shown = Instant::now();
-            eprint!("\rspeaking: {:.1} s", tokens as f64 * per_token);
+            eprint!("\rspeaking: {:.1} s", heard.tokens as f64 * per_token);
         }
-        !term::interrupted()
+        output.take(heard.samples) && !term::interrupted()
     });
     term::end_generation();
     if shows {
@@ -393,28 +654,22 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         std::fs::write(path, score).map_err(|error| format!("{path}: {error}"))?;
     }
 
-    let output = args.get("output").unwrap_or("speech.wav");
-    let raw = [".pcm", ".raw"].iter().any(|end| output.ends_with(end));
-    let bytes = match raw {
-        true => wav::pcm16(&spoken.samples),
-        false => wav::write_channels(&spoken.samples, spoken.rate, spoken.channels),
-    };
-    if output == "-" {
-        let mut stdout = std::io::stdout().lock();
-        stdout
-            .write_all(&bytes)
-            .and_then(|()| stdout.flush())
-            .map_err(|error| format!("cannot write the sound: {error}"))?;
-    } else {
-        std::fs::write(output, &bytes).map_err(|error| format!("{output}: {error}"))?;
-    }
+    let path = output.path;
+    output.finish(&spoken.samples, (spoken.rate, spoken.channels))?;
     if !quiet {
-        eprintln!("{}", report(&spoken, output));
+        eprintln!("{}", report(&spoken, path));
     }
-    if output == "-" && std::io::stdout().is_terminal() {
+    if path == "-" && std::io::stdout().is_terminal() {
         eprintln!("smallm: that was sound, written to the terminal");
     }
     Ok(())
+}
+
+/// Writes `bytes` to standard output now.
+fn write_out(bytes: &[u8]) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(bytes)?;
+    stdout.flush()
 }
 
 /// The vocoder of `--vocoder`, or the one beside the model at `model`.
@@ -480,6 +735,7 @@ fn options(args: &Args, defaults: Options) -> Result<Options, String> {
     sampler.seed = args.number("seed")?.unwrap_or(clock);
     options.max_tokens = args.number("max-tokens")?.unwrap_or(options.max_tokens);
     options.guide = args.has("guide");
+    options.stream = args.has("stream");
     options.steps = args.number("steps")?.unwrap_or(options.steps);
     options.guidance = args.number("guidance")?.unwrap_or(options.guidance);
     Ok(options)

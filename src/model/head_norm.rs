@@ -65,11 +65,11 @@ impl HeadNorm {
         };
         let all = heads * head_dim;
         let mut width = head_dim;
-        let gain = if tensor.dims == [1, heads] && head_dim > 1 {
+        let gain = if tensor.shape() == Some([1, heads]) && head_dim > 1 {
             let gains = vector(file, &weight, heads)?;
             let each = |&gain: &f32| std::iter::repeat_n(gain, head_dim);
             gains.iter().flat_map(each).collect()
-        } else if tensor.dims == [head_dim, heads] {
+        } else if tensor.shape() == Some([head_dim, heads]) {
             vector(file, &weight, all)?
         } else if tensor.n_elements() == all {
             if kind != QkNorms::RmsOfHeads {

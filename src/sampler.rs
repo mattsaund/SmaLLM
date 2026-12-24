@@ -23,11 +23,19 @@
 //! 11. A random draw, or the best token when the temperature is zero.
 //!     Adaptive-p draws from the tokens whose probability is near a target.
 //!
+//! One more step is only taken when the settings name it: `infill`, for what
+//! fills a gap in code (see `sampler/infill.rs`).
+//!
 //! Mirostat replaces steps 4 to 9: after the temperature it truncates the
 //! candidates to keep the surprise of the chosen tokens near a target.
 
 mod dry;
+mod infill;
 
+use std::sync::Arc;
+
+use crate::generate::Choice;
+use crate::grammar::TokenBytes;
 use crate::tokenizer::Tokenizer;
 use dry::Breakers;
 
@@ -114,11 +122,12 @@ pub enum Step {
     MinP,
     Xtc,
     Temperature,
+    Infill,
 }
 
 impl Step {
-    /// Every step, in llama.cpp's order.
-    pub const ALL: [Step; 9] = [
+    /// The steps that are taken by default, in llama.cpp's order.
+    pub const DEFAULT: [Step; 9] = [
         Step::Penalties,
         Step::Dry,
         Step::TopNSigma,
@@ -129,6 +138,22 @@ impl Step {
         Step::Xtc,
         Step::Temperature,
     ];
+
+    /// The step's name in llama.cpp.
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Penalties => "penalties",
+            Step::Dry => "dry",
+            Step::TopNSigma => "top_n_sigma",
+            Step::TopK => "top_k",
+            Step::Typical => "typ_p",
+            Step::TopP => "top_p",
+            Step::MinP => "min_p",
+            Step::Xtc => "xtc",
+            Step::Temperature => "temperature",
+            Step::Infill => "infill",
+        }
+    }
 
     /// The step with one of llama.cpp's names.
     pub fn from_name(name: &str) -> Option<Step> {
@@ -142,6 +167,7 @@ impl Step {
             "min_p" => Step::MinP,
             "xtc" => Step::Xtc,
             "temperature" | "temp" => Step::Temperature,
+            "infill" => Step::Infill,
             _ => return None,
         })
     }
@@ -185,7 +211,7 @@ impl Default for SamplerConfig {
             dry_breakers: ["\n", ":", "\"", "*"].map(String::from).to_vec(),
             adaptive_target: -1.0,
             adaptive_decay: 0.9,
-            order: Step::ALL.to_vec(),
+            order: Step::DEFAULT.to_vec(),
             logit_bias: Vec::new(),
             seed: 0,
         }
@@ -312,6 +338,12 @@ pub struct Sampler {
     adaptive: (f32, f32),
     /// The probability of the token drawn last, until it is accepted.
     drawn: Option<f32>,
+    /// Whether the last pick was drawn, and not the best token.
+    drew: bool,
+    /// What the model's tokens write, for the infill step.
+    tokens: Option<Arc<TokenBytes>>,
+    /// The tokens that the model's file says are never to be written, sorted.
+    suppressed: Vec<u32>,
 }
 
 impl Sampler {
@@ -332,6 +364,9 @@ impl Sampler {
             recent: Vec::new(),
             order: Vec::new(),
             breakers: Breakers::default(),
+            drew: false,
+            tokens: None,
+            suppressed: Vec::new(),
         }
     }
 
@@ -341,7 +376,15 @@ impl Sampler {
         if sampler.config.uses_dry() {
             sampler.breakers = Breakers::new(tokenizer, &sampler.config.dry_breakers);
         }
+        sampler.suppressed = tokenizer.suppressed().to_vec();
         sampler
+    }
+
+    /// Gives the sampler what the model's tokens write. The infill step
+    /// needs it, and is left out without.
+    pub fn with_tokens(mut self, tokens: Arc<TokenBytes>) -> Sampler {
+        self.tokens = Some(tokens);
+        self
     }
 
     /// The options this sampler was created with.
@@ -357,7 +400,8 @@ impl Sampler {
     ///
     /// The greedy pick needs the best token. Llama.cpp's order keeps the
     /// `top_k` most likely before the steps that weigh the rest, so its
-    /// defaults need 40.
+    /// defaults need 40. Tokens that are never to be written may be among
+    /// the best, so there have to be as many more.
     pub fn top_needed(&self) -> Option<usize> {
         let config = &self.config;
         let takes = |step: Step| config.order.contains(&step);
@@ -369,20 +413,23 @@ impl Sampler {
         if !config.logit_bias.is_empty() || penalize || dry || config.mirostat != 0 {
             return None;
         }
+        let infill = self.tokens.is_some() && takes(Step::Infill);
         let greedy =
             config.temperature <= 0.0 && config.dynatemp_range <= 0.0 && takes(Step::Temperature);
-        if greedy {
-            return Some(1);
+        let ruled_out = self.suppressed.len();
+        if greedy && !infill {
+            return Some(1 + ruled_out);
         }
         for step in &config.order {
             let weighs_all = match step {
-                Step::TopK if config.top_k > 0 => return Some(config.top_k),
+                Step::TopK if config.top_k > 0 => return Some(config.top_k + ruled_out),
                 Step::TopNSigma => config.top_n_sigma > 0.0,
                 Step::Typical => config.typical_p < 1.0,
                 Step::TopP => config.top_p < 1.0,
                 Step::MinP => config.min_p > 0.0,
                 Step::Xtc => config.xtc_probability > 0.0 && config.xtc_threshold <= 0.5,
                 Step::Temperature => config.dynatemp_range > 0.0,
+                Step::Infill => infill,
                 _ => false,
             };
             if weighs_all {
@@ -407,6 +454,9 @@ impl Sampler {
             breakers,
             adaptive,
             drawn,
+            drew,
+            tokens,
+            suppressed,
         } = self;
         let takes = |step: Step| config.order.contains(&step);
         let any_penalty = config.repeat_penalty != 1.0
@@ -417,14 +467,20 @@ impl Sampler {
             && !history.is_empty()
             && takes(Step::Penalties);
         let dry = config.uses_dry() && takes(Step::Dry);
+        let tokens = tokens.as_deref().filter(|_| takes(Step::Infill));
         let greedy = config.temperature <= 0.0
             && config.dynatemp_range <= 0.0
             && config.mirostat == 0
+            && tokens.is_none()
             && takes(Step::Temperature);
+        *drew = !greedy;
 
         // The common greedy case needs no candidate list at all.
         if greedy && !penalize && !dry && config.logit_bias.is_empty() {
-            return argmax(logits);
+            let token = argmax(logits);
+            if suppressed.binary_search(&token).is_err() {
+                return token;
+            }
         }
 
         candidates.clear();
@@ -441,6 +497,7 @@ impl Sampler {
                 candidate.logit += bias;
             }
         }
+        rule_out(suppressed, candidates);
         // Mirostat takes the place of the other steps.
         if config.mirostat != 0 || greedy {
             if penalize {
@@ -459,7 +516,7 @@ impl Sampler {
         // logits are still to be divided by.
         let (mut sorted, mut temperature) = (false, 1.0);
         for step in &config.order {
-            // These four need the candidates in order, and their
+            // These five need the candidates in order, and their
             // probabilities.
             let ranked = match step {
                 Step::Typical => config.typical_p < 1.0 && candidates.len() > 1,
@@ -471,6 +528,7 @@ impl Sampler {
                         && candidates.len() >= 2
                         && rng.next_f32() <= config.xtc_probability
                 }
+                Step::Infill => tokens.is_some(),
                 _ => false,
             };
             if ranked {
@@ -499,6 +557,11 @@ impl Sampler {
                     candidates.truncate(config.top_k);
                 }
                 Step::Typical if ranked => typical(config, order, candidates, probabilities),
+                Step::Infill => {
+                    if let Some(tokens) = tokens {
+                        infill::apply(tokens, candidates, probabilities);
+                    }
+                }
                 // The shortest prefix that reaches the target mass.
                 Step::TopP if ranked => {
                     let mut cumulative = 0.0;
@@ -568,6 +631,27 @@ impl Sampler {
     pub fn odds(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
         let tokens = self.candidates.iter().map(|candidate| candidate.token);
         tokens.zip(self.probabilities.iter().copied())
+    }
+
+    /// How likely the pick of `token` was, after the steps, and the `top`
+    /// most likely tokens then. The best token has all of it when nothing was
+    /// drawn, and so has one that was not picked here.
+    pub fn choice(&self, token: u32, top: usize) -> Choice {
+        let of = self.odds().find(|&(other, _)| self.drew && other == token);
+        let Some((_, probability)) = of else {
+            let top = [(token, 0.0)].into_iter().take(top);
+            return Choice {
+                token,
+                log_probability: 0.0,
+                top: top.collect(),
+            };
+        };
+        let top = self.odds().take(top);
+        Choice {
+            token,
+            log_probability: probability.ln(),
+            top: top.map(|(token, p)| (token, p.ln())).collect(),
+        }
     }
 
     /// Says that the token picked last was used. A token may be picked again
@@ -804,6 +888,24 @@ pub fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// Rules out the tokens that the model's file says are never to be written:
+/// they stand for an image, say, or were never trained. This comes after the
+/// biases, so none brings them back. Where a grammar has left nothing else,
+/// they stay, since the grammar has the last word.
+fn rule_out(suppressed: &[u32], candidates: &mut [Candidate]) {
+    let others = |candidate: &Candidate| {
+        candidate.logit > f32::NEG_INFINITY && suppressed.binary_search(&candidate.token).is_err()
+    };
+    if suppressed.is_empty() || !candidates.iter().any(others) {
+        return;
+    }
+    for &token in suppressed {
+        if let Some(candidate) = candidates.get_mut(token as usize) {
+            candidate.logit = f32::NEG_INFINITY;
+        }
+    }
+}
+
 /// The candidate with the largest logit. The lowest token id wins a tie.
 fn best(candidates: &[Candidate]) -> Candidate {
     let mut best = candidates[0];
@@ -833,6 +935,147 @@ fn softmax(candidates: &[Candidate], temperature: f32, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sampler for the infill step over a vocabulary of a few pieces of
+    /// code, where token 0 ends the text.
+    fn filling(steps: &str, temperature: f32) -> Sampler {
+        let pieces = ["", "re", "return", "ret", "x", "y", "z", " ", "w"];
+        let tokens = TokenBytes::collect(0..pieces.len() as u32, vec![0], |token, out| {
+            out.extend_from_slice(pieces[token as usize].as_bytes());
+        });
+        let config = SamplerConfig {
+            order: Step::parse_order(steps).unwrap(),
+            temperature,
+            ..Default::default()
+        };
+        Sampler::new(config).with_tokens(Arc::new(tokens))
+    }
+
+    /// The tokens left for the last draw, with logits that give these
+    /// probabilities.
+    fn left(sampler: &mut Sampler, probabilities: &[f32]) -> Vec<u32> {
+        let logits: Vec<f32> = probabilities.iter().map(|p| p.ln()).collect();
+        sampler.sample(&logits, &[]);
+        sampler.odds().map(|(token, _)| token).collect()
+    }
+
+    #[test]
+    fn a_gap_is_filled_only_as_far_as_the_model_is_sure() {
+        let mut sampler = filling("infill", 1.0);
+        // An end with a fair share wins, though it is not the most likely.
+        let ending = [0.05, 0.0, 0.0, 0.0, 0.75, 0.2, 0.0, 0.0, 0.0];
+        assert_eq!(left(&mut sampler, &ending), [0]);
+        // Tokens that begin alike count together, for the likeliest of them.
+        let same = [0.001, 0.15, 0.16, 0.14, 0.549, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(left(&mut sampler, &same), [4, 2, 0]);
+        // Ways that are too unlikely go: those under a fifth, and then those
+        // under an even share of what is left.
+        let some = [0.001, 0.0, 0.0, 0.0, 0.5, 0.31, 0.189, 0.0, 0.0];
+        assert_eq!(left(&mut sampler, &some), [4, 5, 0]);
+        let one = [0.001, 0.0, 0.0, 0.0, 0.74, 0.239, 0.02, 0.0, 0.0];
+        assert_eq!(left(&mut sampler, &one), [4, 0]);
+        // When all are, the text ends.
+        let none = [0.001, 0.0, 0.0, 0.17, 0.17, 0.17, 0.17, 0.16, 0.159];
+        assert_eq!(left(&mut sampler, &none), [0]);
+        assert_eq!((sampler.top_needed(), sampler.drew), (None, true));
+
+        // It comes in its place in the order, also when the best token is
+        // wanted.
+        let mut sampler = filling("top_k;infill;temperature", 0.0);
+        assert_eq!(sampler.top_needed(), Some(40));
+        assert_eq!(left(&mut sampler, &ending), [0]);
+        assert_eq!(left(&mut sampler, &same), [4]);
+        // Without the vocabulary it is left out.
+        let mut sampler = Sampler::new(sampler.config().clone());
+        assert_eq!(sampler.top_needed(), Some(1));
+        assert_eq!(sampler.sample(&ending.map(f32::ln), &[]), 4);
+    }
+
+    #[test]
+    fn the_odds_of_a_draw_are_known() {
+        let config = SamplerConfig {
+            top_k: 2,
+            order: vec![Step::TopK],
+            ..Default::default()
+        };
+        let mut sampler = Sampler::new(config);
+        let logits = [0.1f32, 0.6, 0.3].map(f32::ln);
+        let token = sampler.sample(&logits, &[]);
+        let choice = sampler.choice(token, 5);
+        let near = |a: f32, b: f32| (a.exp() - b).abs() < 1e-6;
+        assert_eq!(
+            (choice.top.len(), choice.top[0].0, choice.top[1].0),
+            (2, 1, 2)
+        );
+        assert!(near(choice.top[0].1, 2.0 / 3.0) && near(choice.top[1].1, 1.0 / 3.0));
+        let of = choice
+            .top
+            .iter()
+            .find(|(other, _)| *other == token)
+            .unwrap();
+        assert_eq!(choice.log_probability, of.1);
+        assert_eq!(sampler.choice(token, 1).top.len(), 1);
+        // The best token was not drawn, and had no other beside it.
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(sampler.sample(&logits, &[]), 1);
+        assert_eq!(sampler.choice(1, 5).top, [(1, 0.0)]);
+    }
+
+    #[test]
+    fn tokens_that_are_never_written_are_never_picked() {
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let without = |config: &SamplerConfig, tokens: &[u32]| {
+            let mut sampler = Sampler::new(config.clone());
+            sampler.suppressed = tokens.to_vec();
+            sampler
+        };
+        let logits = [1.0f32, 5.0, 4.0, 3.0, 2.0];
+        assert_eq!(without(&greedy, &[]).sample(&logits, &[]), 1);
+        assert_eq!(without(&greedy, &[0, 4]).sample(&logits, &[]), 1);
+        assert_eq!(without(&greedy, &[1, 2]).sample(&logits, &[]), 3);
+        // No bias brings one back, and a draw never finds one.
+        let biased = SamplerConfig {
+            logit_bias: vec![(1, 100.0), (4, 1.0)],
+            ..greedy.clone()
+        };
+        assert_eq!(without(&biased, &[1]).sample(&logits, &[]), 2);
+        for mirostat in [0, 2] {
+            let mut sampler = without(
+                &SamplerConfig {
+                    temperature: 5.0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    mirostat,
+                    ..Default::default()
+                },
+                &[1, 3],
+            );
+            let mut seen = [false; 5];
+            for _ in 0..500 {
+                seen[sampler.sample(&logits, &[]) as usize] = true;
+            }
+            assert_eq!(
+                seen,
+                [true, false, true, false, true],
+                "mirostat {mirostat}"
+            );
+        }
+        // Where a grammar has left nothing else, such a token is written.
+        let mut only = [f32::NEG_INFINITY; 5];
+        only[3] = -2.0;
+        assert_eq!(without(&greedy, &[1, 3]).sample(&only, &[]), 3);
+
+        // A GPU has to send as many more of the best tokens.
+        assert_eq!(without(&greedy, &[1, 3]).top_needed(), Some(3));
+        let drawn = SamplerConfig::default();
+        assert_eq!(without(&drawn, &[1, 3]).top_needed(), Some(42));
+    }
 
     #[test]
     fn picks_say_how_many_of_the_best_tokens_they_need() {
@@ -957,7 +1200,7 @@ mod tests {
         assert!(Step::parse_order("top_k;wishes").is_err());
         assert_eq!(
             Step::parse_order("penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature"),
-            Ok(Step::ALL.to_vec())
+            Ok(Step::DEFAULT.to_vec())
         );
     }
 

@@ -17,9 +17,11 @@
 //! <tts_pad> + <|codec_think_eos|>
 //! <tts_pad> + the row of the voice         where there is a voice to clone
 //! <tts_text_bos> + <|codec_pad|>
+//! each token of the recording's words + <|codec_pad|>   where they are known
 //! each token of the text + <|codec_pad|>
 //! <tts_text_eod> + <|codec_pad|>
 //! <tts_pad> + <|codec_bos|>
+//! <tts_pad> + the row of each frame of the recording    where they are known
 //! ```
 //!
 //! The talker then picks a code, the code predictor makes the rest of the
@@ -36,18 +38,20 @@
 //!
 //! The row of a voice comes from the encoder of speakers beside the
 //! synthesizer (`media/synth/ecapa.rs`), the model's `x_vector_only_mode`.
-//! Its other mode also reads the codes of the recording and what is said
-//! in it, which is not here yet. Without a voice the Base model makes one
-//! up, another one for each seed.
+//! Its other mode, which its code calls ICL, also reads the words of the
+//! recording and its frames, as if the talker had just spoken them. It goes
+//! on in that voice, and so does the decoder, whose first samples follow the
+//! recording's last. That takes a file with the codec's encoder. Without a
+//! voice the Base model makes one up, another one for each seed.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
-use crate::media::synth::{self, CodeSampling, Mt19937, uniform_f32};
+use crate::media::synth::{self, CodeSampling, DacState, MIMI_RATE, Mt19937, uniform_f32};
 use crate::media::{Kind, Projector};
 use crate::model::{Input, Model, Session};
 use crate::sampler::{Sampler, SamplerConfig};
@@ -56,14 +60,19 @@ use crate::sampler::{Sampler, SamplerConfig};
 /// allows: 11 minutes of speech.
 const MOST_FRAMES: usize = 8192;
 
+/// The frames that are made into sound at a time where it is heard as it
+/// comes, two thirds of a second.
+const STREAM_FRAMES: usize = 8;
+
 /// The codes of the first codebook, which the talker's table starts with.
 /// Its last 1,024 codes are its control tokens.
 const CODES: u32 = 2048;
 const CONTROLS: u32 = 1024;
 
 /// Qwen3-TTS's talker and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Qwen3Tts {
-    synth: Box<synth::Qwen3Tts>,
+    synth: Arc<synth::Qwen3Tts>,
     /// The talker's token of code 0, and of its control tokens.
     codec_0: u32,
     codec_eos: u32,
@@ -80,6 +89,18 @@ pub(super) struct Qwen3Tts {
     tts_eos: u32,
     /// The row of the voice to speak in, empty where the model makes it up.
     voice: Vec<f32>,
+    /// The recording that the talker goes on from, where its words are known.
+    recording: Option<Arc<Recording>>,
+}
+
+/// A recording and its words, as the talker reads them.
+struct Recording {
+    /// The tokens of the words.
+    words: Vec<u32>,
+    /// The row of each frame.
+    rows: Vec<f32>,
+    /// The codec's decoder after the frames.
+    decoder: DacState,
 }
 
 /// The languages Qwen3-TTS speaks: their codes, and their names in its
@@ -136,14 +157,23 @@ impl Qwen3Tts {
             tts_pad: find("<tts_pad>")?,
             tts_bos: find("<tts_text_bos>")?,
             tts_eos: find("<tts_text_eod>")?,
-            synth,
+            synth: synth.into(),
             voice: Vec::new(),
+            recording: None,
         })
     }
 
     /// Speaks from now on in the voice of `sound`, a recording of it, which
-    /// the encoder of speakers beside the synthesizer makes a row of.
-    pub(super) fn clone_voice(&mut self, projector: &Projector, sound: &Sound) -> Result<()> {
+    /// the encoder of speakers beside the synthesizer makes a row of. Where
+    /// the words `said` in it are given, the talker goes on from them, which
+    /// takes a file that reads the recording's codes.
+    pub(super) fn clone_voice(
+        &mut self,
+        model: &Model,
+        projector: &Projector,
+        sound: &Sound,
+        said: &str,
+    ) -> Result<()> {
         let encoder = projector.settings(Kind::Sound);
         if encoder.map(|settings| settings.projector.as_str()) != Some("qwen3tts_spkenc") {
             return Err(Error::invalid(
@@ -156,8 +186,56 @@ impl Qwen3Tts {
                 "the speaker encoder's row is not as wide as the model's",
             ));
         }
+        let recording = match said.trim() {
+            "" => None,
+            said => Some(Arc::new(self.recording(model, projector, sound, said)?)),
+        };
         self.voice = ecapa.embed(projector, sound)?;
+        self.recording = recording;
         Ok(())
+    }
+
+    /// What the talker and the decoder take of `sound`, someone who says
+    /// `said`.
+    fn recording(
+        &self,
+        model: &Model,
+        projector: &Projector,
+        sound: &Sound,
+        said: &str,
+    ) -> Result<Recording> {
+        if !synth::Qwen3Tts::reads_sound(projector) {
+            return Err(Error::unsupported(
+                "the words of a recording, with a synthesizer file that has no encoder for the \
+                 recording's codes (files made by a recent converter have it)",
+            ));
+        }
+        let words = model.tokenizer().encode_parts(
+            &[
+                ("<|im_start|>assistant\n", true),
+                (said, false),
+                ("<|im_end|>\n", true),
+            ],
+            false,
+        );
+        if words.len() < 6 {
+            return Err(Error::invalid(
+                "the words of the recording make too few tokens",
+            ));
+        }
+        let sound = sound.at_rate(MIMI_RATE);
+        let codes = self.synth.codes_of(projector, &sound.samples)?;
+        let codec = self.synth.codec();
+        let frames = codes.chunks_exact(codec.groups());
+        let rows = frames.flat_map(|codes| self.synth.row(projector, codes));
+        let rows = rows.collect();
+        let mut decoder = codec.state();
+        codec.decode(projector, &mut decoder, &codes)?;
+        Ok(Recording {
+            words: words[3..words.len() - 2].to_vec(),
+            rows,
+            decoder,
+        })
     }
 
     /// Speaks `language` from now on, by its code or its English name.
@@ -222,7 +300,10 @@ impl Qwen3Tts {
             return Err(Error::invalid("the text makes too few tokens"));
         }
         let width = model.config().n_embd;
-        let mut rows = Vec::with_capacity((ids.len() + 7) * width);
+        let recorded = self.recording.as_deref();
+        let words = recorded.map_or(&[][..], |recording| &recording.words);
+        let frames = recorded.map_or(&[][..], |recording| &recording.rows);
+        let mut rows = Vec::with_capacity((ids.len() + 7 + words.len()) * width + frames.len());
         // A row of the text table, with one of a code or of the voice added.
         let mut push = |token: u32, added: &[f32]| -> Result<()> {
             let row = model.token_row(token)?;
@@ -241,24 +322,27 @@ impl Qwen3Tts {
         }
         let silent = model.token_row(self.codec_pad)?;
         push(self.tts_bos, &silent)?;
-        for &id in &ids[3..ids.len() - 5] {
+        for &id in words.iter().chain(&ids[3..ids.len() - 5]) {
             push(id, &silent)?;
         }
         push(self.tts_eos, &silent)?;
         push(self.tts_pad, &model.token_row(self.codec_bos)?)?;
+        for frame in frames.chunks_exact(width) {
+            push(self.tts_pad, frame)?;
+        }
         Ok(rows)
     }
 
-    /// Speaks `text` in `session`. `on_token` is told how many frames there
-    /// are after each, and returning false stops there. A temperature of
-    /// zero picks the best code everywhere, the code predictor's too.
+    /// Speaks `text` in `session`. `report` is told how many frames there are
+    /// after each, and says when to stop. A temperature of zero picks the
+    /// best code everywhere, the code predictor's too.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         let width = model.config().n_embd;
@@ -300,6 +384,11 @@ impl Qwen3Tts {
             most => most.min(MOST_FRAMES),
         };
         let (mut written, mut codes) = (Vec::new(), Vec::new());
+        let codec = self.synth.codec();
+        let recorded = self.recording.as_deref();
+        let decoder = recorded.map(|recording| recording.decoder.clone());
+        let (mut decoder, mut heard) = (decoder.unwrap_or_else(|| codec.state()), 0);
+        let (mut samples, mut wave_time) = (Vec::new(), Duration::ZERO);
         let finish = loop {
             if written.len() >= most {
                 break Finish::Length;
@@ -330,7 +419,13 @@ impl Qwen3Tts {
                 .synth
                 .frame(projector, &state, code0, &frame_sampling, &mut draw)?;
             codes.extend_from_slice(&frame.codes);
-            if !on_token(written.len()) {
+            if options.stream && codes.len() - heard >= STREAM_FRAMES * codec.groups() {
+                let start = Instant::now();
+                samples.extend(codec.decode(projector, &mut decoder, &codes[heard..])?);
+                heard = codes.len();
+                wave_time += start.elapsed();
+            }
+            if !report.tell(written.len(), &samples) {
                 break Finish::Canceled;
             }
             if session.tokens().len() >= n_ctx {
@@ -343,14 +438,15 @@ impl Qwen3Tts {
             })?;
         };
         session.rest();
-        let generate_time = start.elapsed();
+        let generate_time = start.elapsed().saturating_sub(wave_time);
         if written.is_empty() {
             return Err(Error::invalid("the talker wrote no speech"));
         }
         let start = Instant::now();
-        let codec = self.synth.codec();
-        let samples = codec.decode(projector, &mut codec.state(), &codes)?;
-        let wave_time = start.elapsed();
+        if codes.len() > heard {
+            samples.extend(codec.decode(projector, &mut decoder, &codes[heard..])?);
+        }
+        wave_time += start.elapsed();
         let generated = written.len() + usize::from(matches!(finish, Finish::End));
         Ok(Spoken {
             samples,

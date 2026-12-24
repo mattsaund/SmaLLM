@@ -32,10 +32,13 @@ pub fn find(path: &Path, model: &Model, kind: Kind) -> Option<PathBuf> {
 /// [`find`] finds encoders: one whose `clip.has_gen_audio_encoder` is set.
 /// Its kind and its fit are checked when it is opened.
 pub fn find_synth(path: &Path) -> Option<PathBuf> {
-    find_by(path, &|file| {
-        let file = Gguf::open(file);
-        file.is_ok_and(|file| file.get_bool("clip.has_gen_audio_encoder") == Some(true))
-    })
+    find_by(path, &is_synth)
+}
+
+/// Whether the mmproj file at `path` has a synthesizer.
+pub fn is_synth(path: &Path) -> bool {
+    let file = Gguf::open(path);
+    file.is_ok_and(|file| file.get_bool("clip.has_gen_audio_encoder") == Some(true))
 }
 
 /// The file next to the model at `path` that `fits` takes: the one `smallm

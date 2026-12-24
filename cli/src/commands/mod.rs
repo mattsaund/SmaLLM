@@ -1,5 +1,6 @@
 //! The commands of the `smallm` program, and what they share.
 
+pub mod aloud;
 pub mod bench;
 pub mod config;
 pub mod devices;
@@ -22,10 +23,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smallm::chat::{Format, Template, Thinking};
 use smallm::generate::{Finish, Overflow, Stats};
+use smallm::gguf::Gguf;
 use smallm::gpu::DeviceChoice;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
+use smallm::request;
 use smallm::sampler::Step;
 use smallm::tensor::type_name;
 use smallm::{Model, SamplerConfig, Session, SessionConfig};
@@ -37,7 +40,8 @@ use crate::models;
 pub const LORA: Spec = value(
     "lora",
     None,
-    "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again",
+    "A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. \
+     Requests to a server may set other scales, and file:0 loads one for those that do",
 );
 
 /// Options of every command that runs a model.
@@ -60,12 +64,14 @@ pub const SESSION_SPECS: [Spec; 11] = [
     value(
         "batch",
         Some('b'),
-        "Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)",
+        "Prompt tokens evaluated together (default: 64, or 128 for models with \
+         experts, twice that on more than 8 threads, 512 on a GPU)",
     ),
     value(
         "cache-type",
         None,
-        "What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)",
+        "What the key/value cache keeps: f16 (default), q8 (about half the memory), \
+         q4 (about a third) or f32 (exact)",
     ),
     value(
         "device",
@@ -88,7 +94,7 @@ pub const SESSION_SPECS: [Spec; 11] = [
         "mlock",
         None,
         "Read the whole model into memory at load and keep it there, for slow storage. \
-         Needs a locked-memory limit (ulimit -l) as large as the file",
+         Needs a locked-memory limit (ulimit -l) as large as the file, but not on Windows",
     ),
     LORA,
     value(
@@ -118,13 +124,16 @@ pub const DRAFT_SPECS: [Spec; 2] = [
     value(
         "draft-max",
         None,
-        "Tokens to guess ahead from what the context and the grammar say, 0 for none. \
-         Guesses are checked, so they change the speed and not the answer (default: 6)",
+        "The most tokens to guess ahead at a time, 0 for none. Guesses are \
+         checked, so they change the speed and not the answer. They come from \
+         the context, and from the model's own block for multi-token \
+         prediction if its file has one (default: 15)",
     ),
     value(
         "model-draft",
         None,
-        "A small model with the same vocabulary that guesses tokens ahead",
+        "A small model with the same vocabulary that guesses tokens ahead, or \
+         one that was made for this model",
     ),
 ];
 
@@ -154,9 +163,16 @@ fn add_adapters(model: &mut Model, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Gives a session the draft model of `--model-draft`, if there is one.
+/// Gives a session the draft model of `--model-draft`. Without one, the block
+/// for multi-token prediction guesses that the model itself may have.
 pub fn add_drafter(session: &mut Session, args: &Args) -> Result<(), String> {
     let Some(name) = args.get("model-draft") else {
+        if guess_option(args)? != Some(0) {
+            // It only saves time, so the model runs without a damaged one.
+            if let Err(error) = session.use_predictor() {
+                eprintln!("smallm: warning: guessing without its prediction block: {error}");
+            }
+        }
         return Ok(());
     };
     let path = models::resolve(name)?;
@@ -222,7 +238,7 @@ pub const SAMPLER_SPECS: [Spec; 27] = [
     value(
         "repeat-last-n",
         None,
-        "Tokens the penalties look back (default: the model's, else 64)",
+        "Tokens the penalties look back, -1 for all (default: the model's, else 64)",
     ),
     value(
         "typical",
@@ -361,8 +377,9 @@ pub const TEMPLATE_SPECS: [Spec; 7] = [
     value(
         "think",
         None,
-        "Whether a reasoning model thinks first: on or off, or low, medium or high for gpt-oss and \
-         Inkling. gpt-oss cannot turn it off (default: as the model does)",
+        "Whether a reasoning model thinks first: on or off, or low, medium, high or max for those \
+         that know levels, such as gpt-oss, Inkling and Muse. gpt-oss and Muse Glimmer cannot turn \
+         it off (default: as the model does)",
     ),
     value(
         "reasoning-budget",
@@ -396,8 +413,8 @@ pub const GRAMMAR_SPECS: [Spec; 4] = [
     ),
 ];
 
-/// Reads the grammar options.
-pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
+/// The text of the grammar options, and whether it is a JSON schema.
+fn grammar_text(args: &Args) -> Result<Option<(bool, String)>, String> {
     let mut texts = Vec::new();
     for spec in &GRAMMAR_SPECS {
         let Some(given) = args.get(spec.long) else {
@@ -409,14 +426,23 @@ pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
         };
         texts.push((spec.long.starts_with("json"), text));
     }
-    let grammar = match &texts[..] {
-        [] => return Ok(None),
-        [(false, text)] => Grammar::parse(text),
-        [(true, text)] => {
-            let schema = Json::parse(text).map_err(|error| format!("JSON schema: {error}"))?;
-            Grammar::from_schema(&schema)
-        }
-        _ => return Err("give one grammar or one JSON schema".to_string()),
+    match texts.len() {
+        0 | 1 => Ok(texts.pop()),
+        _ => Err("give one grammar or one JSON schema".to_string()),
+    }
+}
+
+/// Reads a JSON schema from a text.
+fn json_schema(text: &str) -> Result<Json, String> {
+    Json::parse(text).map_err(|error| format!("JSON schema: {error}"))
+}
+
+/// Reads the grammar options.
+pub fn grammar_option(args: &Args) -> Result<Option<Arc<Grammar>>, String> {
+    let grammar = match grammar_text(args)? {
+        None => return Ok(None),
+        Some((false, text)) => Grammar::parse(&text),
+        Some((true, text)) => Grammar::from_schema(&json_schema(&text)?),
     };
     Ok(Some(Arc::new(grammar.map_err(|error| error.to_string())?)))
 }
@@ -436,15 +462,24 @@ pub fn load_model(name: &str, args: &Args) -> Result<Loaded, String> {
     }
     let path = models::resolve(name)?;
     let start = Instant::now();
-    let mut model = Model::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let open = || {
+        let file = Gguf::open(&path)?;
+        // The drive works while the vocabulary is read. Locking reads more.
+        if !args.has("mlock") {
+            file.read_ahead();
+        }
+        Model::from_gguf(file)
+    };
+    let mut model = open().map_err(|error| format!("{}: {error}", path.display()))?;
     add_adapters(&mut model, args)?;
     if args.has("mlock") {
         let size = models::human_bytes(model.file_size() as u64);
         model.lock_in_memory().map_err(|error| {
-            format!(
-                "--mlock: could not keep the model's {size} in memory: {error}. The limit is \
-                 'ulimit -l'. Raise it, or set LimitMEMLOCK= for a service."
-            )
+            let help = match cfg!(unix) {
+                true => " The limit is 'ulimit -l'. Raise it, or set LimitMEMLOCK= for a service.",
+                false => "",
+            };
+            format!("--mlock: could not keep the model's {size} in memory: {error}.{help}")
         })?;
         eprintln!("locked the model's {size} in memory");
     }
@@ -473,8 +508,8 @@ pub fn refuse_speech(model: &Model) -> Result<(), String> {
     match (model.is_speech(), arch) {
         (false, _) => Ok(()),
         (true, "moshi") => Err(
-            "this is the text side of Moshi, which listens as it speaks: the library runs it \
-             (speech::Listener), and no command does yet"
+            "this is the text side of Moshi, which speaks while it listens. `smallm speak --audio` \
+             has it answer a recording"
                 .to_string(),
         ),
         (true, _) => Err(format!(
@@ -555,7 +590,7 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
         cache: match args.get("cache-type") {
             None => CacheType::default(),
             Some(name) => CacheType::from_name(name)
-                .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, f32"))?,
+                .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, q4, f32"))?,
         },
         device: device_option(args)?,
         gpu_layers: args.number("gpu-layers")?,
@@ -570,6 +605,11 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
     let clock_seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as u64);
+    // Below zero stands for all there are.
+    let tokens_back = |name: &str| {
+        let number: Option<i64> = args.number(name)?;
+        Ok::<_, String>(number.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+    };
     let mut logit_bias = Vec::new();
     for entry in args.all("logit-bias") {
         logit_bias.push(parse_logit_bias(&entry)?);
@@ -582,9 +622,7 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
         repeat_penalty: args
             .number("repeat-penalty")?
             .unwrap_or(defaults.repeat_penalty),
-        repeat_last_n: args
-            .number("repeat-last-n")?
-            .unwrap_or(defaults.repeat_last_n),
+        repeat_last_n: tokens_back("repeat-last-n")?.unwrap_or(defaults.repeat_last_n),
         frequency_penalty: args
             .number("frequency-penalty")?
             .unwrap_or(defaults.frequency_penalty),
@@ -623,10 +661,8 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
         dry_allowed_length: args
             .number("dry-allowed-length")?
             .unwrap_or(defaults.dry_allowed_length),
-        dry_penalty_last_n: match args.number::<i64>("dry-penalty-last-n")? {
-            None => defaults.dry_penalty_last_n,
-            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
-        },
+        dry_penalty_last_n: tokens_back("dry-penalty-last-n")?
+            .unwrap_or(defaults.dry_penalty_last_n),
         dry_breakers: match args.all("dry-sequence-breaker") {
             none if none.is_empty() => defaults.dry_breakers,
             texts => texts
@@ -702,7 +738,7 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
         None if reasoning_budget(args)? == Some(0) => Thinking::Off,
         None => Thinking::Default,
         Some(name) => Thinking::from_name(name).ok_or_else(|| {
-            format!("--think is on, off, low, medium, high or auto, not '{name}'")
+            format!("--think is on, off, low, medium, high, max or auto, not '{name}'")
         })?,
     };
     let built_in = |template| Format::built_in(template, model.chat_template());
@@ -731,9 +767,14 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
         return Ok(None);
     };
     format.thinking = thinking;
+    // Some templates tell the model what JSON it is held to.
+    if let Some((true, text)) = grammar_text(args)? {
+        let shown = request::as_response_format(&json_schema(&text)?);
+        format.variables = vec![("response_format".to_string(), shown)];
+    }
     if let Some(text) = args.get("chat-template-kwargs") {
         match Json::parse(text) {
-            Ok(Json::Object(variables)) => format.variables = variables,
+            Ok(Json::Object(variables)) => format.variables.extend(variables),
             _ => return Err("--chat-template-kwargs wants a JSON object".to_string()),
         }
     }
@@ -852,6 +893,7 @@ mod tests {
     #[test]
     fn the_stats_line_says_speed_and_context() {
         let stats = Stats {
+            reasoning_tokens: 0,
             prompt_tokens: 512,
             reused_tokens: 489,
             prompt_time: Duration::from_millis(50),
@@ -860,6 +902,7 @@ mod tests {
             guessed_tokens: 0,
             accepted_tokens: 0,
             finish: Finish::Context,
+            stop: None,
             context_tokens: 554,
             context_size: 4096,
             dropped_tokens: 0,
@@ -873,6 +916,7 @@ mod tests {
         let slid = Stats {
             dropped_tokens: 2048,
             finish: Finish::End,
+            stop: None,
             ..stats
         };
         assert!(stats_line(&slid).ends_with("9.4 MB, 2048 oldest tokens dropped"));

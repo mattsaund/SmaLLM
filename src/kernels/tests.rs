@@ -2,11 +2,11 @@
 //! and every other backend against the scalar kernels.
 
 use super::*;
-use crate::tensor::f16::{f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{bf16_to_f32, e4m3_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{Tile, dequantize_row};
-use crate::testing::{Rng, random_weights, set_scales};
+use crate::testing::{Rng, erf, f32_to_e4m3, gelu_exact, random_weights, set_scales};
 
-const QUANT_TYPES: [TensorType; 25] = [
+const QUANT_TYPES: [TensorType; 27] = [
     TensorType::Q4_0,
     TensorType::Q4_1,
     TensorType::Q5_0,
@@ -32,6 +32,8 @@ const QUANT_TYPES: [TensorType; 25] = [
     TensorType::Nvfp4,
     TensorType::Q1_0,
     TensorType::Q2_0,
+    TensorType::Ptq1_0,
+    TensorType::Pq2_0,
 ];
 
 /// An activation vector quantized by one backend.
@@ -293,8 +295,38 @@ fn stored(ty: TensorType, values: &[f32]) -> Vec<u8> {
             let brains = values.iter().map(|w| (w.to_bits() >> 16) as u16);
             brains.flat_map(|brain| brain.to_le_bytes()).collect()
         }
+        TensorType::F8E4M3 => values.iter().map(|&w| f32_to_e4m3(w)).collect(),
         _ => panic!("{} is not a type of floats", ty.name()),
     }
+}
+
+/// The types of floats that weights have.
+const FLOATS: [TensorType; 4] = [
+    TensorType::F32,
+    TensorType::F16,
+    TensorType::BF16,
+    TensorType::F8E4M3,
+];
+
+/// Every 8-bit float but the two that are not numbers becomes what it stands
+/// for, and comes back from there.
+#[test]
+fn small_floats_are_widened_exactly() {
+    let bytes: Vec<u8> = (0..=u8::MAX).filter(|byte| byte & 0x7f != 0x7f).collect();
+    let values: Vec<f32> = bytes.iter().map(|&byte| e4m3_to_f32(byte)).collect();
+    for kernels in available() {
+        for n in [bytes.len(), 13, 5] {
+            let mut wide = vec![0.0; n];
+            kernels.widen(TensorType::F8E4M3, &bytes[..n], &mut wide);
+            assert_eq!(wide, values[..n], "{}", kernels.name);
+        }
+    }
+    assert_eq!(stored(TensorType::F8E4M3, &values), bytes);
+    // Halfway between two, and beyond the largest.
+    assert_eq!(f32_to_e4m3(1.0 + 1.0 / 16.0), 0x38);
+    assert_eq!(f32_to_e4m3(1.0 + 3.0 / 16.0), 0x3a);
+    assert_eq!(f32_to_e4m3(1.96), 0x40);
+    assert_eq!(f32_to_e4m3(-1e9), 0xfe);
 }
 
 /// An output of rows of floats has the same bits whatever else is computed
@@ -305,7 +337,7 @@ fn float_rows_give_the_same_in_any_company() {
     let mut rng = Rng(29);
     let (most_rows, most_vectors) = (14, 9);
     for kernels in available() {
-        for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+        for ty in FLOATS {
             let RowDot::Float(multiply) = kernels.row_dot(ty) else {
                 panic!("{ty:?} is a float type");
             };
@@ -444,6 +476,16 @@ fn matrix_multiply_steps_match_the_definition() {
                             assert_close(c[at], start[at] as f64 + sum, depth as f64 + 1.0, &what);
                         }
                     }
+                    // Steps that lie apart give the same, to the bit.
+                    let step = GEMM_COLS + 3;
+                    let mut apart = rng.floats(depth * step, -1.0, 1.0);
+                    for (to, from) in apart.chunks_mut(step).zip(panel.chunks(GEMM_COLS)) {
+                        to[..GEMM_COLS].copy_from_slice(from);
+                    }
+                    let mut other = start.clone();
+                    let panel = (&apart[..], step, depth);
+                    kernels.gemm_apart(&a, a_stride, rows, panel, &mut other, c_stride, cols);
+                    assert_eq!(other, c, "{what}: steps apart");
                 }
             }
         }
@@ -475,6 +517,99 @@ fn gates_match_the_definition() {
 }
 
 #[test]
+fn the_exact_gelu_is_exact() {
+    assert!((erf(0.5) - 0.520_499_877_813_046_5).abs() < 1e-13);
+    assert!((erf(-3.5) + 0.999_999_256_901_627_7).abs() < 1e-13);
+    let mut rng = Rng(31);
+    for kernels in available() {
+        for n in [0, 1, 3, 4, 7, 8, 9, 33, 1000] {
+            let x = rng.floats(n, -9.0, 9.0);
+            let mut gelu = x.clone();
+            kernels.gelu_exact(&mut gelu);
+            for (&x, &got) in x.iter().zip(&gelu) {
+                let x = f64::from(x);
+                let expected = gelu_exact(x);
+                let error = (f64::from(got) - expected).abs();
+                assert!(
+                    error <= 2e-7 * x.abs().max(1e-3),
+                    "{}: gelu({x}) = {got}, not {expected}",
+                    kernels.name
+                );
+            }
+        }
+        // Far out it is the input or nothing, and it has no surprises.
+        let mut x = [
+            0.0,
+            -0.0,
+            50.0,
+            -50.0,
+            1e30,
+            -1e30,
+            1e-30,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        kernels.gelu_exact(&mut x);
+        assert_eq!(x[..3], [0.0, 0.0, 50.0]);
+        assert!(x[3].abs() < 1e-30 && x[4] == 1e30 && x[5].abs() < 1e-7);
+        assert!((x[6] - 0.5e-30).abs() < 1e-36, "{x:?}");
+        // Nor is anything denormal, which processors are slow with.
+        let mut x: Vec<f32> = (-4000..4000).map(|i| i as f32 * 0.05).collect();
+        kernels.gelu_exact(&mut x);
+        let slow = x.iter().find(|x| x.is_subnormal());
+        assert_eq!(slow, None, "{}", kernels.name);
+    }
+}
+
+#[test]
+fn rows_turn_into_panels() {
+    let mut rng = Rng(32);
+    for kernels in available() {
+        for depth in [0, 1, 3, 4, 7, 8, 9, 16, 31, 64, 256] {
+            for stride in [depth.max(1), depth + 5] {
+                let rows = rng.floats(GEMM_COLS * stride, -1.0, 1.0);
+                let mut panel = vec![0.0; depth * GEMM_COLS];
+                kernels.to_panel(&rows, stride, &mut panel);
+                for (at, &value) in panel.iter().enumerate() {
+                    let (k, row) = (at / GEMM_COLS, at % GEMM_COLS);
+                    assert_eq!(value, rows[row * stride + k], "{} {depth}", kernels.name);
+                }
+            }
+        }
+    }
+}
+
+/// Parts of rows turn into the floats that `dequantize_row` makes of them,
+/// for a format with a kernel of its own and one without.
+#[test]
+fn rows_of_any_type_turn_into_floats() {
+    let mut rng = Rng(33);
+    for ty in [TensorType::Q8_0, TensorType::Q4_0, TensorType::F16] {
+        for n in [32, 64, 320] {
+            let bytes = match ty {
+                TensorType::F16 => stored(ty, &rng.floats(n, -2.0, 2.0)),
+                _ => {
+                    let len = n / ty.block_len() * ty.block_bytes();
+                    let mut bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    // Scales that are numbers.
+                    for block in bytes.chunks_mut(ty.block_bytes()) {
+                        block[..2].copy_from_slice(&f32_to_f16(0.37).to_le_bytes());
+                    }
+                    bytes
+                }
+            };
+            let mut plain = vec![0.0; n];
+            dequantize_row(ty, &bytes, &mut plain);
+            for kernels in available() {
+                let mut floats = vec![0.0; n];
+                kernels.floats(ty, &bytes, &mut floats);
+                assert_eq!(floats, plain, "{} {ty:?} {n}", kernels.name);
+            }
+        }
+    }
+}
+
+#[test]
 fn softmax_matches_the_definition() {
     let mut rng = Rng(13);
     for kernels in available() {
@@ -493,6 +628,70 @@ fn softmax_matches_the_definition() {
             assert!((sum - 1.0).abs() < 1e-5, "{}: sums to {sum}", kernels.name);
         }
         kernels.softmax(&mut []);
+        // What is far below the highest score gets nothing, not even a
+        // denormal number.
+        let mut x: Vec<f32> = (0..4000).map(|i| i as f32 * -0.05).collect();
+        x[1] = f32::NEG_INFINITY;
+        kernels.softmax(&mut x);
+        let slow = x.iter().find(|x| x.is_subnormal());
+        assert_eq!((slow, x[1]), (None, 0.0), "{}", kernels.name);
+        // A geometric series without its second term.
+        let ratio = (-0.05f64).exp();
+        let total = 1.0 / (1.0 - ratio) - ratio;
+        assert_close(x[0], 1.0 / total, 1.0, kernels.name);
+    }
+}
+
+/// Sixteen hidden scores more at the end change nothing about the others, not
+/// in the last digit. A window that moves along with a sound has more or fewer
+/// of them, depending on how many rows come at once.
+#[test]
+fn softmax_does_not_see_hidden_scores() {
+    let mut rng = Rng(15);
+    for kernels in available() {
+        for n in [16, 32, 48, 80, 112, 208] {
+            let given = rng.floats(n, -12.0, 12.0);
+            let mut alone = given.clone();
+            kernels.softmax(&mut alone);
+            for more in [16, 32, 48, 112] {
+                let mut scores = given.clone();
+                scores.resize(n + more, f32::NEG_INFINITY);
+                kernels.softmax(&mut scores);
+                assert_eq!(scores[..n], alone, "{}: {n} and {more}", kernels.name);
+                assert!(scores[n..].iter().all(|&score| score == 0.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_softmax_in_parts_is_that_of_the_whole() {
+    let mut rng = Rng(16);
+    for kernels in available() {
+        for (n, size) in [(1, 1), (7, 3), (64, 16), (131, 37), (200, 64)] {
+            let scores = rng.floats(n, -12.0, 12.0);
+            let mut whole = scores.clone();
+            kernels.softmax(&mut whole);
+            let mut parts = scores.clone();
+            let (mut top, mut sum) = (f32::NEG_INFINITY, 0.0f32);
+            for start in (0..n).step_by(size) {
+                let part = start..(start + size).min(n);
+                let (high, more) = kernels.softmax_part(&mut parts[part], top);
+                let fade = softmax_power(top - high);
+                parts[..start].iter_mut().for_each(|power| *power *= fade);
+                (top, sum) = (high, sum * fade + more);
+            }
+            let highest = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(top, highest, "{}", kernels.name);
+            for (part, whole) in parts.iter().zip(&whole) {
+                assert_close(part / sum, *whole as f64, 1.0, kernels.name);
+            }
+        }
+        // A part without scores, and one of hidden ones.
+        assert_eq!(kernels.softmax_part(&mut [], 3.0), (3.0, 0.0));
+        let mut hidden = [f32::NEG_INFINITY; 13];
+        assert_eq!(kernels.softmax_part(&mut hidden, -2.0), (-2.0, 0.0));
+        assert_eq!(hidden, [0.0; 13], "{}", kernels.name);
     }
 }
 
@@ -985,7 +1184,7 @@ fn float_rows_match_the_definition() {
             let weights = rng.floats(n, -2.0, 2.0);
             let x = rng.floats(n, -2.0, 2.0);
 
-            for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+            for ty in FLOATS {
                 let row = stored(ty, &weights);
                 let mut values = vec![0.0; n];
                 dequantize_row(ty, &row, &mut values);
@@ -1040,6 +1239,70 @@ fn float_speed() {
             scan.push_str(&format!("  {} {picos:>5.1}", kernels.name));
         }
         println!("{axpy}\n{scan}");
+    }
+}
+
+/// A microbenchmark, not a check. Run it with:
+/// `cargo test --release --lib cached_rows_speed -- --ignored --nocapture`
+///
+/// Prints the time per element that the kernels of the key/value cache take
+/// to write rows of each type, to score them, to add them up and to widen
+/// them.
+#[test]
+#[ignore = "a benchmark, run on request"]
+fn cached_rows_speed() {
+    let (mut rng, n, len) = (Rng(47), 64, 128);
+    let floats = rng.floats(n * len, -3.0, 3.0);
+    let query = rng.floats(len, -1.0, 1.0);
+    println!("picoseconds per element, {n} rows of {len}:");
+    for kernels in available() {
+        let time = |work: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..200 {
+                let start = std::time::Instant::now();
+                work();
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            best * 1e12 / (n * len) as f64
+        };
+        let mut half = vec![0u16; n * len];
+        let (mut bytes, mut scales) = (vec![0i8; n * len], vec![0.0f32; n * len / Q8_GROUP]);
+        let (mut packed, mut halves) = (vec![0u8; n * len / 2], vec![0u16; n * len / Q8_GROUP]);
+        let write = [
+            time(&mut || kernels.to_half(&floats, &mut half)),
+            time(&mut || {
+                for (j, row) in floats.chunks(len).enumerate() {
+                    let scales = &mut scales[j * len / Q8_GROUP..][..len / Q8_GROUP];
+                    kernels.to_q8(row, scales, &mut bytes[j * len..][..len], true);
+                }
+            }),
+            time(&mut || kernels.to_q4(&floats, &mut halves, &mut packed)),
+        ];
+        let q4 = Rows::Q4(PackedRows {
+            values: &packed,
+            scales: &halves,
+            center: &query,
+            kept: (&[], &[]),
+            rotated: true,
+        });
+        let q8 = Rows::Q8 {
+            values: &bytes,
+            scales: &scales,
+            rotated: true,
+        };
+        let types = [("f16", Rows::F16(&half)), ("q8", q8), ("q4", q4)];
+        for ((name, rows), write) in types.into_iter().zip(write) {
+            let (mut scores, mut wide) = (vec![0.0f32; n], vec![0.0f32; n * len]);
+            let dot = time(&mut || kernels.dot_rows_any(&query, rows, len, &mut scores, n));
+            let mix =
+                time(&mut || kernels.mix_rows_any(&floats[..n], rows, len, &mut wide[..len], n));
+            let widen = time(&mut || kernels.widen_rows(rows, len, &mut wide));
+            println!(
+                "  {:<14} {name:<4} write {write:>6.0}  score {dot:>5.0}  add up {mix:>5.0}  \
+                 widen {widen:>5.0}",
+                kernels.name
+            );
+        }
     }
 }
 
@@ -1325,7 +1588,7 @@ fn attention_kernels_on_8_bit_rows_match_the_definition() {
                     let round = |query: &[f32]| {
                         let mut bytes = vec![0i8; len];
                         let (mut scales, mut out) = (vec![0.0; groups], vec![0.0; len]);
-                        to_q8(query, &mut scales, &mut bytes, false);
+                        kernels.to_q8(query, &mut scales, &mut bytes, false);
                         from_q8(&bytes, &scales, &mut out, false);
                         out
                     };
@@ -1377,6 +1640,206 @@ fn attention_kernels_on_8_bit_rows_match_the_definition() {
     }
 }
 
+/// Rows of 4-bit integers, some of them kept in 8 bits.
+struct Packs {
+    values: Vec<u8>,
+    scales: Vec<u16>,
+    center: Vec<f32>,
+    kept: (Vec<i8>, Vec<f32>),
+}
+
+impl Packs {
+    /// `n` rows of `len` elements that mean nothing, `kept` of them in 8 bits.
+    fn any(rng: &mut Rng, (n, kept): (usize, usize), len: usize, centered: bool) -> Packs {
+        let groups = len.div_ceil(Q8_GROUP);
+        let scales = rng.floats(n * groups, -0.2, 0.2);
+        let bytes = rng.bytes(kept * len);
+        Packs {
+            values: rng.bytes(n * groups * Q4_BYTES),
+            scales: scales
+                .iter()
+                .map(|scale| (scale.to_bits() >> 16) as u16)
+                .collect(),
+            center: rng.floats(if centered { len } else { 0 }, -3.0, 3.0),
+            kept: (
+                bytes.iter().map(|&b| (b as i8).max(-127)).collect(),
+                rng.floats(kept * groups, 0.001, 0.02),
+            ),
+        }
+    }
+
+    fn rows(&self, rotated: bool) -> Rows<'_> {
+        Rows::Q4(PackedRows {
+            values: &self.values,
+            scales: &self.scales,
+            center: &self.center,
+            kept: (&self.kept.0, &self.kept.1),
+            rotated,
+        })
+    }
+
+    /// Element `i` of row `j` in two parts, of which the second is the same
+    /// for all rows that have one.
+    fn at(&self, len: usize, j: usize, i: usize) -> (f64, f64) {
+        let groups = len.div_ceil(Q8_GROUP);
+        let (group, place) = (j * groups + i / Q8_GROUP, i % Q8_GROUP);
+        if let Some(&value) = self.kept.0.get(j * len + i) {
+            return (value as f64 * self.kept.1[group] as f64, 0.0);
+        }
+        let byte = self.values[group * Q4_BYTES + place % Q4_BYTES];
+        let code = if place < Q4_BYTES {
+            byte & 15
+        } else {
+            byte >> 4
+        };
+        let scale = bf16_to_f32(self.scales[group]) as f64;
+        let center = self.center.get(i).map_or(0.0, |&value| value as f64);
+        ((code as f64 - 8.0) * scale, center)
+    }
+}
+
+#[test]
+fn attention_kernels_on_4_bit_rows_match_the_definition() {
+    let mut rng = Rng(41);
+    for kernels in available() {
+        for len in [1usize, 7, 9, 32, 40, 64, 71, 128, 300, 4200] {
+            for (n_queries, n, kept, centered) in [
+                (1, 1, 0, false),
+                (1, 33, 4, true),
+                (2, 5, 0, true),
+                (3, 37, 1, false),
+                (4, 4, 4, true),
+                (5, 2, 1, true),
+                (8, 0, 0, true),
+                (9, 6, 2, true),
+            ] {
+                let packs = Packs::any(&mut rng, (n, kept), len, centered);
+                let rows = packs.rows(false);
+                assert_eq!(rows.count(len), n);
+                let groups = len.div_ceil(Q8_GROUP);
+                let queries = rng.floats(n_queries * len, -2.0, 2.0);
+                let round = |query: &[f32]| {
+                    let (mut bytes, mut scales) = (vec![0i8; len], vec![0.0; groups]);
+                    let mut out = vec![0.0; len];
+                    kernels.to_q8(query, &mut scales, &mut bytes, false);
+                    from_q8(&bytes, &scales, &mut out, false);
+                    out
+                };
+                let rounded: Vec<f32> = queries.chunks(len).flat_map(round).collect();
+                let stride = n + 1;
+                let what = format!("{} len {len} queries {n_queries} rows {n}", kernels.name);
+
+                let mut scores = vec![-7.0f32; n_queries * stride];
+                kernels.dot_rows_any(&queries, rows, len, &mut scores, stride);
+                for h in 0..n_queries {
+                    for j in 0..n {
+                        let expected: f64 = (0..len)
+                            .map(|i| {
+                                let (own, shared) = packs.at(len, j, i);
+                                rounded[h * len + i] as f64 * own
+                                    + queries[h * len + i] as f64 * shared
+                            })
+                            .sum();
+                        let terms = 6.0 * len as f64;
+                        assert_close(scores[h * stride + j], expected, terms, &what);
+                    }
+                    assert_eq!(scores[h * stride + n], -7.0, "{what}: wrote past the rows");
+                }
+
+                let weights = rng.floats(n_queries * stride, -1.0, 1.0);
+                let start = rng.floats(n_queries * len, -1.0, 1.0);
+                let mut outs = start.clone();
+                kernels.mix_rows_any(&weights, rows, len, &mut outs, stride);
+                for h in 0..n_queries {
+                    for i in 0..len {
+                        let mixed: f64 = (0..n)
+                            .map(|j| {
+                                let (own, shared) = packs.at(len, j, i);
+                                weights[h * stride + j] as f64 * (own + shared)
+                            })
+                            .sum();
+                        let expected = start[h * len + i] as f64 + mixed;
+                        assert_close(outs[h * len + i], expected, 6.0 * (n as f64 + 1.0), &what);
+                    }
+                }
+
+                // As floats, all of them and some from the middle.
+                for part in [0..n, n / 3..n - n / 3] {
+                    let mut wide = vec![-7.0f32; part.len() * len + 1];
+                    kernels.widen_rows(rows.part(part.clone(), len), len, &mut wide);
+                    assert_eq!(wide.pop(), Some(-7.0), "{what}");
+                    for (at, value) in wide.iter().enumerate() {
+                        let (own, shared) = packs.at(len, part.start + at / len, at % len);
+                        assert_eq!(*value, own as f32 + shared as f32, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_round_to_4_bits_with_little_error() {
+    let mut rng = Rng(43);
+    let mut sums = (0.0, 0.0);
+    for len in [1usize, 5, 32, 48, 64, 71, 128, 300, 4096] {
+        let groups = len.div_ceil(Q8_GROUP);
+        let mut row = rng.floats(len, -3.0, 3.0);
+        // The furthest from zero is above it in one group and below in another.
+        row[0] = 4.0;
+        row[len - 1] = -4.5;
+        let (mut values, mut scales) = (vec![0u8; groups * Q4_BYTES], vec![0u16; groups]);
+        scalar().to_q4(&row, &mut scales, &mut values);
+        for kernels in available() {
+            let (mut own, mut own_scales) = (vec![7u8; values.len()], vec![7u16; groups]);
+            kernels.to_q4(&row, &mut own_scales, &mut own);
+            assert_eq!((&own, &own_scales), (&values, &scales), "{}", kernels.name);
+        }
+        let packed = Rows::Q4(PackedRows {
+            values: &values,
+            scales: &scales,
+            center: &[],
+            kept: (&[], &[]),
+            rotated: false,
+        });
+        let mut back = vec![0.0f32; len];
+        scalar().widen_rows(packed, len, &mut back);
+        for (group, back) in row.chunks(Q8_GROUP).zip(back.chunks(Q8_GROUP)) {
+            // The best of the scales that let -8 reach the furthest element or
+            // cut some of it off, tried one by one. Zeros behind the end of a
+            // short group cost nothing.
+            let furthest = group.iter().fold(
+                0.0f32,
+                |most, &v| if v.abs() > most.abs() { v } else { most },
+            );
+            let error = |scale: f32| -> f64 {
+                let off = |v: &f32| v - (v / scale).round().clamp(-8.0, 7.0) * scale;
+                group.iter().map(|v| (off(v) as f64).powi(2)).sum()
+            };
+            let tried = (50..=108).map(|share| error(furthest / -8.0 * share as f32 / 100.0));
+            let least = tried.fold(f64::MAX, f64::min);
+            let own = group
+                .iter()
+                .zip(back)
+                .map(|(v, b)| ((v - b) as f64).powi(2));
+            let (own, plain) = (own.sum::<f64>(), error(furthest / -8.0));
+            // One or few values may fit a scale by chance, of which the finer
+            // steps find more. The scale itself is rounded too.
+            let size: f64 = group.iter().map(|v| (*v as f64).powi(2)).sum();
+            assert!(
+                own <= 1.35 * least + 2e-4 * size,
+                "len {len}: {own}, not {least}"
+            );
+            sums = (sums.0 + own, sums.1 + plain);
+        }
+    }
+    assert!(sums.0 < 0.93 * sums.1, "{sums:?}");
+    // Zeros have no scale.
+    let (mut values, mut scales) = (vec![0u8; Q4_BYTES], [7u16]);
+    scalar().to_q4(&[0.0; Q8_GROUP], &mut scales, &mut values);
+    assert_eq!((scales, &values[..]), ([0], &[0x88; Q4_BYTES][..]));
+}
+
 #[test]
 fn rotated_rows_keep_their_products() {
     let mut rng = Rng(31);
@@ -1389,7 +1852,7 @@ fn rotated_rows_keep_their_products() {
         let (mut values, mut scales) = (vec![0i8; n * len], vec![0.0; n * groups]);
         for (j, row) in rows.chunks(len).enumerate() {
             let values = &mut values[j * len..][..len];
-            to_q8(row, &mut scales[j * groups..][..groups], values, true);
+            scalar().to_q8(row, &mut scales[j * groups..][..groups], values, true);
         }
         let stored = Rows::Q8 {
             values: &values,
@@ -1411,6 +1874,113 @@ fn rotated_rows_keep_their_products() {
                     kernels.name
                 );
             }
+            // Every backend rounds to the same.
+            let (mut own, mut own_scales) = (vec![0i8; len], vec![0.0; groups]);
+            kernels.to_q8(&rows[..len], &mut own_scales, &mut own, true);
+            assert_eq!(
+                (&own[..], &own_scales[..]),
+                (&values[..len], &scales[..groups])
+            );
+            // As floats, with the queries turned as the rows are.
+            let (mut wide, mut turned) = (vec![0.0f32; n * len], queries.clone());
+            kernels.widen_rows(stored, len, &mut wide);
+            kernels.rotate(&mut turned, len);
+            let mut floats = vec![0.0f32; n_queries * n];
+            kernels.dot_rows(&turned, &wide, len, &mut floats, n);
+            assert!(stored.rotated());
+            // Turning twice gives the row, with 8 bits of it left.
+            kernels.rotate(&mut wide[..len], len);
+            for (value, back) in rows[..len].iter().zip(&wide) {
+                assert!(
+                    (value - back).abs() <= 0.012 * size(&rows[..len]),
+                    "len {len}"
+                );
+            }
+            for (index, score) in floats.iter().enumerate() {
+                let query = &queries[index / n * len..][..len];
+                let row = &rows[index % n * len..][..len];
+                let exact: f32 = query.iter().zip(row).map(|(a, b)| a * b).sum();
+                let bound = 0.012 * size(query) * size(row);
+                assert!((score - exact).abs() <= bound, "{} len {len}", kernels.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn hadamard_transforms_are_the_ones_of_the_definition() {
+    let mut rng = Rng(43);
+    // Published models have blocks of 512 to 4,096.
+    for bits in 0..14 {
+        let block = 1usize << bits;
+        let values = rng.floats(3 * block, -1.0, 1.0);
+        for kernels in available() {
+            let mut turned = values.clone();
+            kernels.hadamard(&mut turned, block);
+            for (own, sums) in values.chunks(block).zip(turned.chunks(block)) {
+                // All of a short block, and some of a long one.
+                for i in (0..block).step_by((block / 32).max(1) + block / 64) {
+                    let entry = |j: usize| match (i & j).count_ones() % 2 {
+                        0 => f64::from(own[j]),
+                        _ => -f64::from(own[j]),
+                    };
+                    let exact = (0..block).map(entry).sum::<f64>() / (block as f64).sqrt();
+                    let error = (f64::from(sums[i]) - exact).abs();
+                    assert!(
+                        error < 3e-6,
+                        "{} block {block} element {i}: {error}",
+                        kernels.name
+                    );
+                }
+            }
+            // The transform undoes itself.
+            kernels.hadamard(&mut turned, block);
+            for (value, back) in values.iter().zip(&turned) {
+                assert!(
+                    (value - back).abs() < 3e-6,
+                    "{} block {block}",
+                    kernels.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_widen_to_the_floats_they_stand_for() {
+    let mut rng = Rng(37);
+    for len in [1usize, 7, 24, 32, 40, 71, 128] {
+        let (n, groups) = (9, len.div_ceil(Q8_GROUP));
+        let floats = rng.floats(n * len, -3.0, 3.0);
+        let halves: Vec<u16> = floats.iter().map(|&value| f32_to_f16(value)).collect();
+        let values: Vec<i8> = rng.bytes(n * len).iter().map(|&b| b as i8).collect();
+        let scales = rng.floats(n * groups, 0.001, 0.02);
+        let bytes = Rows::Q8 {
+            values: &values,
+            scales: &scales,
+            rotated: false,
+        };
+        let of_bytes = |at: usize| {
+            let (row, element) = (at / len, at % len);
+            values[at] as f32 * scales[row * groups + element / Q8_GROUP]
+        };
+        for kernels in available() {
+            // Three rows from the middle, and nothing past them.
+            let part = 3 * len..6 * len;
+            let widen = |rows: Rows<'_>| {
+                let mut out = vec![-7.0f32; 3 * len + 1];
+                kernels.widen_rows(rows.part(3..6, len), len, &mut out);
+                assert_eq!(out.pop(), Some(-7.0), "{} len {len}", kernels.name);
+                out
+            };
+            assert_eq!(widen(Rows::F32(&floats)), floats[part.clone()]);
+            let expected: Vec<f32> = halves[part.clone()]
+                .iter()
+                .map(|&h| f16_to_f32(h))
+                .collect();
+            assert_eq!(widen(Rows::F16(&halves)), expected, "{}", kernels.name);
+            let expected: Vec<f32> = part.map(of_bytes).collect();
+            assert_eq!(widen(bytes), expected, "{} len {len}", kernels.name);
         }
     }
 }

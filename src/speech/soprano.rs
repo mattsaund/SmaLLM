@@ -20,7 +20,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::clean::clean;
+use super::{Codes, Options, Reporter, Spoken};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
@@ -38,8 +39,9 @@ const LONGEST_PART: usize = 300;
 const SHORTEST_PART: usize = 30;
 
 /// Soprano's language model and its decoder.
+#[derive(Clone)]
 pub(super) struct Soprano {
-    vocos: Vocos,
+    vocos: Arc<Vocos>,
     /// The control tokens of the prompt.
     text: u32,
     start: u32,
@@ -71,7 +73,7 @@ impl Soprano {
             text: find("[TEXT]")?,
             start: find("[START]")?,
             stop: find("[STOP]")?,
-            vocos,
+            vocos: Arc::new(vocos),
         })
     }
 
@@ -113,8 +115,8 @@ impl Soprano {
     }
 
     /// Speaks `text` in `session`, a part after another, and puts their
-    /// waves one after another. `on_token` is told how many tokens of
-    /// speech there are after each, and returning false stops there.
+    /// waves one after another. `report` is told how many tokens of speech
+    /// there are after each, and says when to stop. It hears a part at a time.
     /// `options.max_tokens` is the most for the whole text, zero for no
     /// limit, and each part takes at most 512.
     pub(super) fn speak(
@@ -123,9 +125,9 @@ impl Soprano {
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
-        let parts = parts(text);
+        let parts = parts(&clean(text));
         if parts.is_empty() {
             return Err(Error::invalid("there is nothing to say"));
         }
@@ -151,8 +153,9 @@ impl Soprano {
                 break;
             }
             let done = written.codes.len();
-            let (states, codes) =
-                self.states(session, part, options, left, &mut |n| on_token(done + n))?;
+            let (states, codes) = self.states(session, part, options, left, &mut |n| {
+                report.tell(done + n, &samples)
+            })?;
             written.codes.extend_from_slice(&codes.codes);
             written.prompt_tokens += codes.prompt_tokens;
             written.reused_tokens += codes.reused_tokens;

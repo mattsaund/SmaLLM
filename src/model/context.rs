@@ -5,13 +5,14 @@
 //! and cutting back or shifting one means doing it to all.
 
 use super::Model;
+use super::adapter::Applied;
 use super::config::{Config, LayerSpec, Mixer};
 use super::conv::ConvState;
 use super::device::Devices;
 use super::forward::{CCA_ROWS, cca_kept};
 use super::given::Given;
 use super::kv::{CacheType, KvCache};
-use super::media::{Prompt, Span};
+use super::media::{Prompt, Span, axes};
 use super::recurrent::{self, RecurrentState};
 use super::rope::{RopeTables, rotate};
 use super::state::{Reader, Writer};
@@ -19,6 +20,8 @@ use super::t5::Encoded;
 use super::weights::MixerWeights;
 use crate::error::Result;
 use crate::kernels::Kernels;
+
+use std::sync::Arc;
 
 /// One conversation's state.
 pub(super) struct Context {
@@ -36,6 +39,9 @@ pub(super) struct Context {
     /// The media in the context, in order. Their rows are kept, so that
     /// they can be read again where a state has to be rebuilt.
     pub media: Vec<Span>,
+    /// The scales that the model's adapters have at each place, those in the
+    /// context and those to come.
+    pub applied: Applied,
     /// Where the context may be cut back to without reading tokens again,
     /// for models that free parts of their cache: positions from here on.
     /// Absent until an answer is started, and then nothing is freed.
@@ -108,14 +114,18 @@ fn cache_ratios(config: &Config) -> impl Iterator<Item = usize> {
 }
 
 impl Context {
-    /// An empty conversation of up to `n_ctx` tokens.
+    /// An empty conversation of up to `n_ctx` tokens with `model`.
     pub fn new(
-        config: &Config,
+        model: &Model,
         cache: CacheType,
         n_ctx: usize,
         kernels: &'static Kernels,
         devices: Option<&Devices>,
     ) -> Context {
+        let config = model.config();
+        // Adapters that tokens turn on wait for those of a prompt.
+        let adapters = model.adapters();
+        let applied = adapters.over(&[], adapters.scales());
         let slots = config.slots.iter().zip(config.n_layer..);
         let index_slots = slots.filter(|(slot, _)| slot.index_of.is_some());
         let index_slots = index_slots.map(|(_, number)| number);
@@ -136,11 +146,7 @@ impl Context {
                 cca_kept(&config.layers[0]),
             ),
             None => {
-                let blocks: Vec<bool> = config
-                    .layers
-                    .iter()
-                    .map(|layer| layer.mixer == Mixer::ShortConv)
-                    .collect();
+                let blocks: Vec<bool> = config.layers.iter().map(LayerSpec::convolves).collect();
                 ConvState::split(&blocks, config.conv_kernel, config.n_embd, here)
             }
         };
@@ -167,11 +173,13 @@ impl Context {
                 Box::new(Encoded {
                     tokens: Vec::new(),
                     kv: KvCache::new(&shapes, cache, kernels),
+                    scales: Arc::clone(applied.at(0)),
                 })
             }),
             given: None,
             tokens: Vec::new(),
             media: Vec::new(),
+            applied,
             anchor: None,
             prompting: false,
         }
@@ -183,21 +191,9 @@ impl Context {
         self.media.iter().map(Span::lag).sum()
     }
 
-    /// The rotary position of place `index` as M-RoPE's four numbers: a
-    /// row of media where its media placed it, text at its place less the
-    /// lag of the media before it, in all four.
+    /// The rotary position of place `index` as M-RoPE's four numbers.
     pub fn axes_of(&self, index: usize) -> [u32; 4] {
-        let mut lag = 0;
-        for span in &self.media {
-            if index < span.start {
-                break;
-            }
-            if index < span.end() {
-                return span.media.axes(span.start - lag)[index - span.start];
-            }
-            lag += span.lag();
-        }
-        [(index - lag) as u32; 4]
+        axes(&self.media, index..index + 1)[0]
     }
 
     /// `len`, or the start of the media whose rows it falls among. A context
@@ -309,8 +305,10 @@ impl Context {
 
     /// Cuts the context back to `len` tokens or, where a state cannot go
     /// there, to fewer. Returns what up to `len` must be read again: tokens,
-    /// and media among them. `len` must not cut media.
+    /// and media among them. `len` must not cut media. Adapters go on from
+    /// there with the scales they had at the end.
     pub fn truncate(&mut self, len: usize) -> Prompt {
+        self.applied.cut(len);
         // Both kinds of state must stand at the same position. Each one
         // stays where it is when asked for its own position, so this ends.
         // Nor do they stop inside media, which is read again whole.
@@ -397,6 +395,7 @@ impl Context {
         if discard == 0 {
             return None;
         }
+        self.applied.shift(keep, discard);
         // The rows after the gap move back by as many rotary positions as the
         // gap takes, which is fewer than its places where it holds images.
         let gone = self
@@ -474,6 +473,7 @@ impl Context {
     /// Empties the context without reading anything again, whatever state it
     /// is in.
     pub fn reset(&mut self) {
+        self.applied.cut(0);
         self.kv.clear();
         self.conv.rewind(0);
         self.rewind_recurrent(0);

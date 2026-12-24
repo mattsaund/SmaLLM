@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use super::vit;
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media};
@@ -56,14 +55,7 @@ impl CausalConv {
     /// The convolution `{name}.weight` and its bias.
     fn bind(projector: &Projector, name: &str, stride: usize) -> Result<CausalConv> {
         let weight = format!("{name}.weight");
-        let tensor = projector
-            .gguf()
-            .tensor(&weight)
-            .ok_or_else(|| Error::format(format!("missing tensor: {weight}")))?;
-        let (kernel, inputs, outputs) = match tensor.dims[..] {
-            [kernel, inputs, outputs] => (kernel, inputs, outputs),
-            _ => return Err(Error::format(format!("{weight} is not a convolution"))),
-        };
+        let [kernel, inputs, outputs] = projector.shape(&weight)?;
         if kernel < stride || stride == 0 {
             return Err(Error::format(format!(
                 "{weight} is shorter than its stride"
@@ -379,9 +371,7 @@ impl VibeVoice {
         let mut middle = vec![0.0f32; steps * hidden];
         vit::multiply(projector, &h, width, &mut [(&block.up, &mut middle)]);
         drop(h);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut middle);
         let mut out = vec![0.0f32; steps * width];
         vit::multiply(projector, &middle, hidden, &mut [(&block.down, &mut out)]);
         for (row, out) in x.chunks_mut(width).zip(out.chunks(width)) {

@@ -30,7 +30,6 @@ use std::sync::Arc;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -169,9 +168,7 @@ impl CogVlm {
         let mut normed = vec![0.0f32; mapped.len()];
         vit::layer_norm_rows(projector, &mapped, &self.norm, NORM_EPS, &mut normed);
         drop(mapped);
-        normed
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut normed);
         let hidden = self.up.rows;
         let (mut gate, mut up) = (vec![0.0f32; count * hidden], vec![0.0f32; count * hidden]);
         vit::multiply(
@@ -181,9 +178,7 @@ impl CogVlm {
             &mut [(&self.gate, &mut gate), (&self.up, &mut up)],
         );
         drop(normed);
-        for (gate, &up) in gate.iter_mut().zip(&up) {
-            *gate = *gate / (1.0 + (-*gate).exp()) * up;
-        }
+        vit::gate(projector, Activation::Silu, &mut gate, &up);
         drop(up);
         let mut rows = Vec::with_capacity((count + 1) * output);
         rows.extend_from_slice(&self.boi);

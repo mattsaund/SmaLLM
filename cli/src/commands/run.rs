@@ -5,7 +5,7 @@
 //! keeps the conversation in context from turn to turn. Diffusion models
 //! only answer once, see `diffuse.rs`. Images go with a prompt through
 //! `--image`, or with a message of the chat through `/image`, see
-//! `image.rs`.
+//! `image.rs`. `--speech` has the answer spoken as well, see `aloud.rs`.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -15,14 +15,16 @@ use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Options, Stats};
 use smallm::json::Json;
 use smallm::media::{Attachment, Piece};
+use smallm::model::Prompt;
+use smallm::speech::Form;
 use smallm::{Model, Session};
 
 use super::diffuse::{self, DIFFUSION_SPECS};
 use super::encoders;
 use super::image::{self, IMAGE_SPECS, Sight};
-use super::sound::{self, SOUND_SPECS};
+use super::sound::{self, Recording, SOUND_SPECS};
 use super::{
-    CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS,
+    CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, aloud,
     chat_template, describe, load_model, sampler_config, stats_line,
 };
 use crate::args::{self, Args, Spec, switch, value};
@@ -75,6 +77,7 @@ fn specs() -> Vec<Spec> {
         .chain(DIFFUSION_SPECS)
         .chain(SOUND_SPECS)
         .chain(IMAGE_SPECS)
+        .chain([aloud::SPEECH])
         .collect()
 }
 
@@ -87,7 +90,8 @@ pub fn help() -> String {
          --audio, a model that hears writes sounds down when there is no\n\
          prompt. Their encoders, an mmproj file, are found next to the\n\
          model, or named with --mmproj. In a chat, /image shows an image\n\
-         with the next message.\n\n\
+         with the next message. With --speech, a model that speaks says its\n\
+         answer as well.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -121,7 +125,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     }
     // Images and sounds are read on the CPU alone, so a prompt with them
     // runs there unless the command line names a device.
-    let config = match args.given("image") || args.given("audio") {
+    let media = ["image", "audio", "speech"].iter();
+    let config = match media.clone().any(|name| args.given(name)) {
         true => sound::hearing_config(&args)?,
         false => super::session_config(&args)?,
     };
@@ -152,6 +157,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     term::install_interrupt_handler();
 
     let file = args.get("session").map(Path::new);
+    let save = |talk: &Conversation, session: &Session| match file {
+        Some(path) => talk.save(path, session),
+        None => Ok(()),
+    };
     let mut talk = Conversation::default();
     if let Some(path) = file.filter(|path| path.exists()) {
         talk = Conversation::load(path, &mut session)?;
@@ -159,21 +168,67 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(system) = args.get("system") {
         talk.system = Some(system.to_string());
     }
-    let media = args.given("image") || args.given("audio");
+    let media = media.into_iter().any(|name| args.given(name));
     if let Some(reason) = encoders::refused(&session).filter(|_| media) {
         return Err(reason);
     }
-    // A model that transcribes as it hears writes its sounds down alone.
-    if sound::realtime(&args, name, model, &mut session, verbose)? {
-        return Ok(());
-    }
+    let voice = aloud::voice(&args, name, model)?;
+    let ears = sound::Ears::open(&args, name, model)?;
     let images = image::attachments(&args, name, model, verbose)?;
-    let sounds = sound::attachments(&args, name, model, session.n_ctx(), verbose)?;
+    // What is asked about the sounds or answered aloud. Standard input may have
+    // a sound instead, and is not waited for where nothing can be asked.
+    let text = match &ears {
+        Some(ears) if ears.read_stdin() || sound::only_writes_down(model) => given_prompt(&args)?,
+        None if voice.is_none() => None,
+        _ => one_shot_prompt(&args)?,
+    };
+    let mut sounds = Vec::new();
+    if let Some(ears) = ears {
+        let silent = text.as_deref().is_none_or(|text| text.trim().is_empty());
+        let asked = !silent || voice.is_some() || talk.system.is_some() || !images.is_empty();
+        if ears.write_live(&mut session, !asked, verbose)? {
+            return Ok(());
+        }
+        sounds = ears.recordings(model, session.n_ctx(), verbose)?;
+    }
+    if let Some(voice) = voice {
+        // A sound without a text is the question.
+        let text = match text {
+            Some(text) => text,
+            None if !sounds.is_empty() => String::new(),
+            None => return Err("--speech answers a prompt, or the sound of --audio".to_string()),
+        };
+        let template = template.as_ref().ok_or("this model has no chat format")?;
+        let sounds = sounds.into_iter().map(|sound| sound.attachment);
+        talk.ask(&text, images.into_iter().chain(sounds).collect());
+        let system = voice.system_prompt(talk.system.as_deref().unwrap_or(""), Form::Speech);
+        let messages = talk.messages(Some(&system));
+        let (prompt, options) = fitted(&session, template, &messages, &talk.media, &options)?;
+        let reply = aloud::answer(&args, &voice, &mut session, &prompt, &options)?;
+        report.answer(&reply.stats);
+        talk.reply(reply.said.marker(), String::new());
+        talk.media.push(reply.said);
+        return save(&talk, &session);
+    }
     if !sounds.is_empty() {
-        // Sounds without a question are to be written down. Images go
-        // before them.
-        let text = one_shot_prompt(&args)?.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
+        // Sounds without a question are to be written down. A model that
+        // learned to does so, one after another.
+        let text = text.filter(|text| !text.trim().is_empty());
+        let mut options = options.clone();
+        if text.is_none() {
+            // The most likely words, and not some of the likely ones.
+            options.sampler.temperature = args.number("temp")?.unwrap_or(0.0);
+        }
+        let alone = text.is_none() && images.is_empty() && talk.system.is_none();
+        if let Some(template) = template.as_ref().filter(|_| alone) {
+            if write_down(&mut session, template, &sounds, &options, report)? {
+                return Ok(());
+            }
+        }
+        let text = text.unwrap_or_else(|| sound::TRANSCRIBE.to_string());
         let system = talk.system.as_deref();
+        // Images go before the sounds.
+        let sounds = sounds.into_iter().map(|sound| sound.attachment);
         let media: Vec<Attachment> = images.into_iter().chain(sounds).collect();
         let prompt = sound::prompt(model, template.as_ref(), system, &text, &media)?;
         term::begin_generation();
@@ -204,10 +259,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
             chat(&mut session, model, template, chat_with, &options, report)?
         }
     }
-    match file {
-        Some(path) => talk.save(path, &session),
-        None => Ok(()),
-    }
+    save(&talk, &session)
 }
 
 /// A conversation, as it is kept in a file.
@@ -215,11 +267,35 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
 struct Conversation {
     system: Option<String>,
     messages: Vec<Message>,
-    /// The images of the messages, whose markers their text holds.
-    images: Vec<Attachment>,
+    /// The images and sounds of the messages, and what the model said aloud.
+    /// The messages' text holds the markers of them.
+    media: Vec<Attachment>,
 }
 
 impl Conversation {
+    /// Adds `prompt`, with `media`, as the next message.
+    fn ask(&mut self, prompt: &str, media: Vec<Attachment>) {
+        let content = image::place(prompt, &media);
+        self.media.extend(media);
+        self.messages.push(Message::new(Role::User, content));
+    }
+
+    /// Adds the model's answer, with what it thought before. The model's
+    /// template decides whether the model sees that again.
+    fn reply(&mut self, content: impl Into<String>, reasoning: String) {
+        let mut message = Message::new(Role::Assistant, content);
+        message.reasoning = reasoning;
+        self.messages.push(message);
+    }
+
+    /// The messages, after a `system` prompt where there is one.
+    fn messages(&self, system: Option<&str>) -> Vec<Message> {
+        let system = system.filter(|text| !text.is_empty());
+        let system = system.map(|text| Message::new(Role::System, text));
+        let messages = system.into_iter().chain(self.messages.iter().cloned());
+        messages.collect()
+    }
+
     /// Answers `prompt`, with `images`, as the next message, and keeps
     /// both.
     fn answer(
@@ -230,30 +306,23 @@ impl Conversation {
         images: Vec<Attachment>,
         options: &Options,
     ) -> Result<Stats, String> {
-        let content = image::place(prompt, &images);
-        self.images.extend(images);
-        self.messages.push(Message::new(Role::User, content));
-        let mut messages: Vec<Message> = self
-            .system
-            .iter()
-            .map(|text| Message::new(Role::System, text))
-            .collect();
-        messages.extend(self.messages.iter().cloned());
-        let (reply, stats) = answer(session, template, &messages, &self.images, options)?;
-        self.messages.push(Message::new(Role::Assistant, reply));
+        self.ask(prompt, images);
+        let messages = self.messages(self.system.as_deref());
+        let (reply, reasoning, stats) = answer(session, template, &messages, &self.media, options)?;
+        self.reply(reply, reasoning);
         Ok(stats)
     }
 
     fn clear(&mut self, session: &mut Session) {
         self.messages.clear();
-        self.images.clear();
+        self.media.clear();
         session.clear();
     }
 
-    /// The images, as a saved conversation keeps them: each one's marker
+    /// The media, as a saved conversation keeps it: each one's marker
     /// and pieces, with the rows of its media named by their ids. The rows
     /// themselves are in the context, which is saved with it.
-    fn images_json(&self) -> Json {
+    fn media_json(&self) -> Json {
         let piece = |piece: &Piece| match piece {
             Piece::Markup(text) => Json::object([("markup", Json::string(text))]),
             Piece::Token(token) => Json::object([("token", Json::Number(f64::from(*token)))]),
@@ -262,30 +331,32 @@ impl Conversation {
             }
             Piece::ImageId => Json::object([("image_id", Json::Bool(true))]),
         };
-        let images = self.images.iter().map(|image| {
-            let pieces = image.pieces().iter().map(piece).collect();
+        let media = self.media.iter().map(|attachment| {
+            let pieces = attachment.pieces().iter().map(piece).collect();
             Json::object([
-                ("marker", Json::string(image.marker())),
+                ("marker", Json::string(attachment.marker())),
                 ("pieces", Json::Array(pieces)),
             ])
         });
-        Json::Array(images.collect())
+        Json::Array(media.collect())
     }
 
-    /// Takes back the images of a saved conversation, with the rows that
-    /// the context of `session` holds of them. Each gets a marker of its own
+    /// Takes back the media of a saved conversation, with the rows that
+    /// the context of `session` holds of it. Each gets a marker of its own
     /// again, which takes the old one's place in the messages. An image
     /// whose rows the context no longer holds is left out of the messages.
-    fn restore_images(&mut self, saved: &Json, session: &Session) {
+    fn restore_media(&mut self, saved: &Json, session: &Session) {
         let prompt = session.prompt();
         let held = |id: &str| {
             let id = u64::from_str_radix(id, 16).ok()?;
             let found = prompt.media().iter().find(|placed| placed.media.id() == id);
             found.map(|placed| std::sync::Arc::clone(&placed.media))
         };
-        for image in saved.as_array().unwrap_or(&[]) {
-            let marker = image.get("marker").and_then(Json::as_str).unwrap_or("");
-            let pieces = image.get("pieces").and_then(Json::as_array).unwrap_or(&[]);
+        for attachment in saved.as_array().unwrap_or(&[]) {
+            let marker = attachment.get("marker").and_then(Json::as_str);
+            let marker = marker.unwrap_or("");
+            let pieces = attachment.get("pieces").and_then(Json::as_array);
+            let pieces = pieces.unwrap_or(&[]);
             let piece = |piece: &Json| {
                 let text = |name: &str| piece.get(name).and_then(Json::as_str);
                 if let Some(markup) = text("markup") {
@@ -307,7 +378,7 @@ impl Conversation {
                     message.content = message.content.replace(marker, new_marker);
                 }
             }
-            self.images.extend(restored);
+            self.media.extend(restored);
         }
     }
 
@@ -317,13 +388,14 @@ impl Conversation {
             Json::object([
                 ("role", Json::string(message.role.name())),
                 ("content", Json::string(&message.content)),
+                ("reasoning_content", Json::string(&message.reasoning)),
             ])
         });
         let system = self.system.as_ref().map_or(Json::Null, Json::string);
         let note = Json::object([
             ("system", system),
             ("messages", Json::Array(messages.collect())),
-            ("images", self.images_json()),
+            ("images", self.media_json()),
         ]);
         // The new file takes the old one's place once it is whole.
         let mut partial = path.as_os_str().to_owned();
@@ -363,11 +435,13 @@ impl Conversation {
             let text = |name: &str| message.get(name).and_then(Json::as_str);
             if let Some((role, content)) = text("role").zip(text("content")) {
                 let role = Role::from_name(role).ok_or_else(|| error(&"unknown role"))?;
-                talk.messages.push(Message::new(role, content));
+                let mut message = Message::new(role, content);
+                message.reasoning = text("reasoning_content").unwrap_or("").to_string();
+                talk.messages.push(message);
             }
         }
         if let Some(images) = note.get("images") {
-            talk.restore_images(images, session);
+            talk.restore_media(images, session);
         }
         Ok(talk)
     }
@@ -391,14 +465,8 @@ impl Report {
 /// The prompt of a one-shot run: from the command line, a file, or a pipe.
 /// `None` when the user should be asked interactively.
 fn one_shot_prompt(args: &Args) -> Result<Option<String>, String> {
-    if let Some(path) = args.get("file") {
-        return std::fs::read_to_string(path)
-            .map(Some)
-            .map_err(|error| format!("{path}: {error}"));
-    }
-    let words = args.rest(1);
-    if !words.is_empty() {
-        return Ok(Some(words.join(" ")));
+    if let Some(prompt) = given_prompt(args)? {
+        return Ok(Some(prompt));
     }
     if !io::stdin().is_terminal() {
         let mut prompt = String::new();
@@ -410,6 +478,17 @@ fn one_shot_prompt(args: &Args) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+/// The prompt from the command line or from the file it names.
+fn given_prompt(args: &Args) -> Result<Option<String>, String> {
+    if let Some(path) = args.get("file") {
+        return std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|error| format!("{path}: {error}"));
+    }
+    let words = args.rest(1);
+    Ok((!words.is_empty()).then(|| words.join(" ")))
+}
+
 /// Prints a piece of the answer as it arrives. Returns false to stop the
 /// generation, after Ctrl+C or when nobody is reading the output any more.
 fn print_piece(piece: &str) -> bool {
@@ -418,6 +497,31 @@ fn print_piece(piece: &str) -> bool {
         .and_then(|()| out.flush())
         .is_ok()
         && !term::interrupted()
+}
+
+/// Prints what is said in `sounds`, each on lines of its own. False for a model
+/// that did not learn to write sounds down in words of its own, which has to be
+/// asked about them.
+fn write_down(
+    session: &mut Session,
+    template: &Format,
+    sounds: &[Recording],
+    options: &Options,
+    report: Report,
+) -> Result<bool, String> {
+    for sound in sounds {
+        let Some(prompt) = sound::dictation_prompt(session.model(), template, sound) else {
+            return Ok(false);
+        };
+        let prompt = prompt.map_err(|error| error.to_string())?;
+        term::begin_generation();
+        let result = sound::write_down(session, &prompt, options, print_piece);
+        term::end_generation();
+        println!();
+        let (_, stats) = result.map_err(|error| error.to_string())?;
+        report.answer(&stats);
+    }
+    Ok(true)
 }
 
 /// Completes a plain text prompt, with `images` where it says or before it.
@@ -440,21 +544,22 @@ fn complete(
     result.map_err(|error| error.to_string())
 }
 
-/// Answers a conversation whose messages hold the markers of `images`.
-/// Returns the answer and how it went.
-fn answer(
-    session: &mut Session,
+/// The prompt of a conversation whose messages hold the markers of `media`,
+/// without its oldest messages where all of them do not fit, and the options
+/// for its answer.
+fn fitted(
+    session: &Session,
     template: &Format,
     messages: &[Message],
-    images: &[Attachment],
+    media: &[Attachment],
     options: &Options,
-) -> Result<(String, Stats), String> {
+) -> Result<(Prompt, Options), String> {
     let tokenizer = session.model().tokenizer();
     let (prompt, dropped) = generate::chat_prompt_fitting(
         tokenizer,
         template,
         messages,
-        images,
+        media,
         session.n_ctx(),
         ANSWER_RESERVE,
         options.overflow,
@@ -466,24 +571,36 @@ fn answer(
     options.keep = options.keep.or_else(|| {
         let tokens = prompt.tokens();
         Some(generate::opening_places(
-            tokenizer, template, messages, images, tokens,
+            tokenizer, template, messages, media, tokens,
         ))
     });
-    let options = &options;
     if dropped > 0 {
         eprintln!("smallm: the context is full, so the {dropped} oldest messages were left out");
     }
+    Ok((prompt, options))
+}
+
+/// Answers a conversation whose messages hold the markers of `media`.
+/// Returns the answer, what the model thought before it, and how it went.
+fn answer(
+    session: &mut Session,
+    template: &Format,
+    messages: &[Message],
+    media: &[Attachment],
+    options: &Options,
+) -> Result<(String, String, Stats), String> {
+    let (prompt, mut options) = fitted(session, template, messages, media, options)?;
     // The reasoning of a thinking model is shown faint in a terminal and
-    // left out of a file or pipe. It is not part of the reply that the
-    // conversation keeps.
-    let mut options = options.clone();
+    // left out of a file or pipe. The conversation keeps it apart from the
+    // reply.
     options.reasoning = true;
     let show_reasoning = term::stdout_is_terminal();
-    let mut reply = String::new();
+    let (mut reply, mut reasoning) = (String::new(), String::new());
     let mut thinking = false;
     term::begin_generation();
     let result = generate::run_prompt_with(session, &prompt, &options, |piece| {
         if piece.reasoning {
+            reasoning.push_str(piece.text);
             if !show_reasoning {
                 return !term::interrupted();
             }
@@ -501,7 +618,7 @@ fn answer(
     });
     term::end_generation();
     let stats = result.map_err(|error| error.to_string())?;
-    Ok((reply, stats))
+    Ok((reply, reasoning, stats))
 }
 
 const CHAT_HELP: &str = "\

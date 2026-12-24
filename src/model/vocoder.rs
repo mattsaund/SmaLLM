@@ -227,6 +227,8 @@ impl Vocoder {
                 pool: &self.pool,
                 map: self.file.mapping(),
                 adapters: &self.adapters,
+                scales: &[],
+                tiles: true,
             },
             acts: &mut self.acts,
             group: self.group,
@@ -340,7 +342,7 @@ fn conv(file: &Gguf, name: &str, taps: usize, from: usize, to: usize) -> Result<
     let full = format!("{name}.weight");
     let bind = |tensor: &TensorInfo| {
         let (ty, cols) = (tensor.ty?, taps.checked_mul(from)?);
-        if tensor.dims != [taps, from, to] || tensor.n_elements() == 0 {
+        if tensor.shape() != Some([taps, from, to]) || tensor.n_elements() == 0 {
             return None;
         }
         Some(Matrix {
@@ -349,6 +351,8 @@ fn conv(file: &Gguf, name: &str, taps: usize, from: usize, to: usize) -> Result<
             cols,
             offset: tensor.offset,
             row_bytes: ty.row_bytes(cols)?,
+            scales: None,
+            fold: None,
         })
     };
     let wrong = || Error::format(format!("tensor {full} is not a convolution of {taps} rows"));
@@ -546,7 +550,7 @@ mod tests {
         let kernel = file.tensor(&format!("{name}.weight"));
         let bias = file.tensor(&format!("{name}.bias"));
         let info = file.info(&format!("{name}.weight"));
-        let (taps, inputs) = (info.dims[0], info.dims[1]);
+        let (taps, inputs) = (info.dim(0), info.dim(1));
         let value = |row: usize, to: usize| {
             // A channel of `dw` reads itself alone.
             let channels = if inputs == 1 { to..to + 1 } else { 0..inputs };

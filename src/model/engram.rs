@@ -2,14 +2,10 @@
 //! math is in `forward/engram.rs`.
 
 use crate::error::{Error, Result};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorInfo};
 
 use super::config::{Config, Engram};
-use super::weights::{Linear, Matrix, matrix, optional_vector, taps_first, vector, whole};
-
-/// The type of tensors of 8-bit floats (E4M3) in files. Only tables may have
-/// it, which nothing is multiplied by.
-const E4M3: u32 = 43;
+use super::weights::{Linear, Matrix, outer_scale, table, taps_first, vector, whole};
 
 /// What one layer makes of the rows it looks up.
 pub struct EngramLayerWeights {
@@ -46,48 +42,11 @@ pub struct EngramNorms {
     pub offset: Vec<f32>,
 }
 
-/// The table. It stays in the file, and only the rows that are looked up are
-/// read.
-pub enum EngramTable {
-    Rows(Matrix),
-    /// Of 8-bit floats, whose first is this byte of the file.
-    Bytes(usize),
-}
-
-impl EngramTable {
-    /// Binds the table, of which `rows` rows are looked up that are `width`
-    /// wide.
-    fn bind(file: &Gguf, rows: usize, width: usize) -> Result<EngramTable> {
-        let name = "per_layer_token_embd.weight";
-        let tensor = file.tensor(name);
-        let there = match tensor.map(|tensor| &tensor.dims[..]) {
-            Some(&[_, rows]) => rows,
-            _ => 0,
-        };
-        if there < rows {
-            return Err(Error::format(format!(
-                "{name} has {there} rows, and {rows} are looked up"
-            )));
-        }
-        let Some(tensor) = tensor.filter(|tensor| tensor.type_id == E4M3) else {
-            return Ok(EngramTable::Rows(matrix(file, name, there, width)?));
-        };
-        // The file reader does not know the size of these.
-        let end = rows.checked_mul(width);
-        let end = end.and_then(|len| tensor.offset.checked_add(len));
-        let held = file.mapping().as_slice().len();
-        match tensor.cols() == width && end.is_some_and(|end| end <= held) {
-            true => Ok(EngramTable::Bytes(tensor.offset)),
-            false => Err(Error::format(format!(
-                "tensor {name} has rows of another width, or extends past the end of the file"
-            ))),
-        }
-    }
-}
-
 /// The weights of Engram.
 pub struct EngramWeights {
-    pub table: EngramTable,
+    /// The table. It stays in the file, and only the rows that are looked up
+    /// are read.
+    pub table: Matrix,
     /// What its rows are multiplied by.
     pub scale: f32,
     /// One per layer that has it, in order.
@@ -153,10 +112,24 @@ impl EngramWeights {
             let own = EngramLayerWeights::bind(file, own.layer, (d, wide), engram)?;
             layers.push(own);
         }
-        let scale = optional_vector(file, "per_layer_token_embd.scale", 1)?;
+        let name = "per_layer_token_embd";
+        let weights = format!("{name}.weight");
+        let (rows, there) = (
+            engram.rows(),
+            file.tensor(&weights).map_or(0, TensorInfo::rows),
+        );
+        if there < rows {
+            return Err(Error::format(format!(
+                "{weights} has {there} rows, and {rows} are looked up"
+            )));
+        }
+        let scale = match outer_scale(file, name) {
+            Some(tensor) => vector(file, &tensor.name, 1)?[0],
+            None => 1.0,
+        };
         Ok(EngramWeights {
-            table: EngramTable::bind(file, engram.rows(), engram.width)?,
-            scale: scale.map_or(1.0, |scale| scale[0]),
+            table: table(file, &weights, there, engram.width)?,
+            scale,
             layers,
         })
     }

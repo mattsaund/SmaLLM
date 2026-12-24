@@ -52,28 +52,54 @@ second:
 | A 250-word explanation | 53 | **57** |
 
 `--draft-max 0` turns it off, and `--model-draft` adds a small model that
-guesses.
+guesses. Models with a block for multi-token prediction guess with that as well.
 
 Speech, in seconds of work for a second of sound (below 1 is faster than it
 is heard):
 
 | Model | SmaLLM | llama.cpp |
 |---|---|---|
-| tiny-voca | **0.006** | 0.007 |
-| Pocket TTS, a cloned voice | **0.04** | 0.08 |
-| Kokoro 82M | **0.14** | 0.20 |
-| ZONOS3-Mini (Q8_0) | 0.24 | **0.22** |
-| Chatterbox Turbo (Q8_0) | **0.43** | 0.76 |
-| Qwen3-TTS 1.7B (Q4_K_M) | **0.88** | 1.12 |
-| Drama 3 35B (Q3_K_M, Q4_K tower) | **1.60** | 2.01 |
-| VoxCPM2 (Q8_0) | 2.12 | **1.91** |
-| Fish S2 Pro (Q3_K_M) | **4.77** | 5.79 |
+| tiny-voca | **0.005** | 0.009 |
+| Pocket TTS, a cloned voice | **0.05** | 0.08 |
+| Kokoro 82M | **0.11** | 0.17 |
+| ZONOS3-Mini (Q8_0) | **0.18** | 0.20 |
+| Chatterbox Turbo (Q8_0) | **0.54** | 0.66 |
+| Qwen3-TTS 1.7B (Q4_K_M) | **0.75** | 0.99 |
+| VoxCPM2 (Q8_0) | **1.35** | 1.72 |
+| Drama 3 35B (Q3_K_M, Q4_K tower) | **1.74** | 2.13 |
+| Fish S2 Pro (Q3_K_M) | **5.03** | 5.45 |
+| YuE2 3B (Q8_0), a song without a score | **6.8** | 8.9 |
 
-SmaLLM 0.8.2 and llama.cpp b12870, on the 8 performance cores of the
+SmaLLM 0.8.4 and llama.cpp b12870, on the 8 performance cores of the
 i7-14700K, a sentence of four to six seconds, without the time to load, the
-best of three runs (two for the last four), the engines taking turns. tiny-voca
-and Drama 3 are of SmaLLM 0.8.3, and tiny-voca said 76 seconds, since a sentence
-takes it 0.04.
+best of three or four runs, the engines taking turns. tiny-voca said 76
+seconds, since a sentence takes it 0.03, and YuE2 sang ten.
+
+Images and sounds, in milliseconds until the encoder has read one:
+
+| Encoder | Reads a | SmaLLM | llama.cpp |
+|---|---|---|---|
+| LFM2.5-Audio 1.5B (Q8_0) | sound | **60** | 82 |
+| Qwen3-ASR 0.6B (Q8_0) | sound | **138** | 240 |
+| Gemma 4 E2B (Q8_0) | sound | **207** | 250 |
+| Granite Speech 4.1 2B (F16) | sound | **604** | 1,077 |
+| Voxtral Mini 3B (Q8_0) | sound | **2,460** | 3,497 |
+| Ultravox 0.5 1B (F16) | sound | **2,526** | 4,713 |
+| LFM2-VL 450M (Q8_0) | photo | **268** | 282 |
+| Janus Pro 1B (Q8_0) | photo | **481** | 525 |
+| Gemma 4 E2B (Q8_0) | photo | **507** | 860 |
+| Gemma 3n E2B (F16) | photo | **1,412** | 4,169 |
+| LightOnOCR 2 1B (Q8_0) | photo | **1,677** | 2,970 |
+| MiniCPM-V 4.6 (Q8_0) | photo | **1,867** | 1,940 |
+| PaddleOCR-VL 1.8 (BF16) | photo | **2,057** | 3,114 |
+| InternVL3 1B (Q8_0) | photo | **3,807** | 5,300 |
+| dots.ocr (Q8_0) | photo | **4,349** | 5,864 |
+| MiniCPM-V 4 (F16) | photo | **5,651** | 6,158 |
+
+SmaLLM 0.8.4 and llama.cpp b12870, on the same 8 cores, with a photo of
+640 by 488 pixels or 11 seconds of speech, the best of four runs, the engines
+taking turns. llama.cpp rounds what an encoder's 8-bit weights meet to 8 bits,
+and SmaLLM keeps it in floats ([why](ARCHITECTURE.md#seeing)).
 
 ## Memory
 
@@ -103,9 +129,11 @@ the servers hold 64 MB, 9,957 MB and 11,810 MB.
   session starts. Memory scales with the tokens in the context, not with
   the configured window. Layers that attend over a sliding window (Gemma,
   gpt-oss, LFM2) also free the chunks that fall behind it. `--cache-type q8`
-  keeps 8-bit integers in 56 percent of the memory.
+  keeps 8-bit integers in 56 percent of the memory, and `q4` 4-bit integers in
+  29 percent when the context is long.
 - **Small working set.** Scratch buffers are sized for a 64-token batch,
-  or 128 for models with experts. The vocabulary is read from the mapped
+  or 128 for models with experts, and for twice that on more than 8 threads.
+  The vocabulary is read from the mapped
   file.
   Logits are computed for the last token only.
 - **Per-architecture state.** DeepSeek's latent attention caches one
@@ -154,9 +182,9 @@ llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 3.13 to 6.79 MB depending on the
-platform. The engine as a shared library is 1.98 to 2.71 MB. llama.cpp
-b12858's CPU-only libraries total 8.5 MB on the same machine, and 27 MB with
+The program (chat, server, downloader) is 3.80 to 7.94 MB depending on the
+platform. The engine as a shared library is 2.28 to 3.12 MB. llama.cpp
+b13642's CPU-only libraries total 8.9 MB on the same machine, and 29 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
 [TODO.md](TODO.md).
@@ -164,4 +192,4 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-6.6 MB.
+7.7 MB.

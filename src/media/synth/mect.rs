@@ -32,7 +32,7 @@
 use std::ops::Range;
 
 use super::super::vit::{self, layer_norm_rows};
-use super::super::{Projector, SharedOut, gelu_exact};
+use super::super::{Projector, SharedOut};
 use crate::audio::fbank::{self, Fbank, Window};
 use crate::audio::resample::resample;
 use crate::error::{Error, Result};
@@ -601,17 +601,11 @@ impl Block {
         // The residual blocks widen the channels, the outputs of their 1x1
         // convolutions, which the last dimension counts. A reduction may
         // narrow them to the bands' share of the frame's values after.
-        let outputs = |part: &str| {
-            let tensor = file.tensor(&name(part));
-            tensor.and_then(|tensor| tensor.dims.last().copied())
-        };
-        let wide = outputs("cnn.0.pw1.weight").unwrap_or(0);
-        if wide == 0 {
-            return Err(Error::format(format!(
-                "missing tensor: {}",
-                name("cnn.0.pw1.weight")
-            )));
-        }
+        let first = file.tensor(&name("cnn.0.pw1.weight"));
+        let wide = first.and_then(|tensor| tensor.dims.last().copied());
+        let wide = wide.filter(|&wide| wide > 0).ok_or_else(|| {
+            Error::format(format!("missing tensor: {}", name("cnn.0.pw1.weight")))
+        })?;
         let mut cnn = Vec::with_capacity(depth);
         for index in 0..depth {
             let inputs = if index == 0 { channels } else { wide };
@@ -769,8 +763,7 @@ impl Block {
             }
         });
         self.places.bn.apply(&mut conv);
-        conv.iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, vit::Activation::GeluErf, &mut conv);
         let mut out = vec![0.0; h.len()];
         let targets = &mut [(&self.places.pointwise, &mut out[..])];
         vit::multiply(projector, &conv, HIDDEN, targets);

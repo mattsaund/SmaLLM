@@ -51,7 +51,7 @@ impl Server {
         };
         let action = request.query_value("action").unwrap_or_default();
         if action == "erase" {
-            let Some(mut session) = pool.take_slot(number) else {
+            let Some(mut session) = pool.take_slot(number, None) else {
                 return send_error(out, 400, "there is no such slot");
             };
             let erased = session.tokens().len();
@@ -81,7 +81,7 @@ impl Server {
             (Some(name), Some(folder)) if is_plain(name) => folder.join(name),
             _ => return send_error(out, 400, "'filename' must be a plain file name"),
         };
-        let Some(mut session) = pool.take_slot(number) else {
+        let Some(mut session) = pool.take_slot(number, None) else {
             return send_error(out, 400, "there is no such slot");
         };
         let start = Instant::now();

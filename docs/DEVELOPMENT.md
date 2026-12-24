@@ -27,9 +27,9 @@ engine matches llama.cpp on real models there.
   `src/threads.rs` count them, by `cpu_capacity` on Linux, among the CPUs
   in the process's affinity mask. Physical cores are told apart by their
   sibling lists, since some boards number each cluster's cores from zero.
-- **Memory.** The key/value cache keeps 16-bit floats, or 8-bit integers
-  with `--cache-type q8`, and grows in chunks of 256 positions as the
-  context fills. Recurrent models (Mamba, RWKV)
+- **Memory.** The key/value cache keeps 16-bit floats, or 8- or 4-bit
+  integers with `--cache-type q8` or `q4`, and grows in chunks of 256
+  positions as the context fills. Recurrent models (Mamba, RWKV)
   keep a fixed state plus one saved copy of it.
 
 The desktop's numbers against llama.cpp are in the README.
@@ -40,8 +40,14 @@ board:
 - Guessing ahead (`--draft-max 0` against the default), on code and on
   prose. A wrong guess costs arithmetic, which a board has less of next to
   its memory speed.
-- `--cache-type q8` at contexts of several thousand tokens. At 1,500 it costs
-  nothing on the A733.
+- `--cache-type q8` and `q4` at contexts of several thousand tokens. At 1,500
+  `q8` costs nothing on the A733. `cargo test --release --lib cached_rows_speed
+  -- --ignored --nocapture` times what each type takes to be written and read.
+- Long prompts, whose tokens go through the cache together since 0.8.4
+  (`src/model/forward/attend.rs`). `cargo test --release --lib attention_speed --
+  --ignored --nocapture` times that against one token at a time. The desktop
+  gains 1.5 to 2.5 times. 8 or more tokens take the new way on every processor,
+  so a core where it loses would need a limit of its own.
 - Models in 16-bit and 32-bit floats, whose kernels were rewritten for 0.8.3.
   Prompts read twice as fast on the desktop. For a generated token the NEON
   kernels take two rows at a time (`lone_rows` in `src/kernels/arm.rs`), a
@@ -180,9 +186,9 @@ Findings:
   file, and the board's is 8 MB (`ulimit -l`), so a service needs
   `LimitMEMLOCK=infinity`. A cold start is fine: LFM3's first token
   (1.05 GB of weights) took 18.7 seconds straight off the card through page
-  faults, against 16.1 to read the file in order and 1.2 warm. Asking the
-  kernel to read ahead at load (`MADV_WILLNEED`) would save at most 15
-  percent.
+  faults, against 16.1 to read the file in order and 1.2 warm. Since then the
+  kernel is asked to read ahead at load (`MADV_WILLNEED`), which can save at
+  most 15 percent of that. It has not been measured on a card yet.
 - **Thinking costs a lot here.** At about 7 tokens per second on two A76
   cores, LFM3 reasons for tens of seconds before every answer. 0.3.0 had no
   switch to turn that off. `--think off` does now (added in 0.4.0).
@@ -529,7 +535,9 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
    the NEON work"). `sum_squares` and `to_half` are still portable.
 5. **Are the prompt batch sizes right here?** The defaults are 64 tokens,
    and 128 for models with experts, whose batch is split among the experts
-   its tokens are routed to. The dense default was measured on the A733,
+   its tokens are routed to. Where prompts have more than 8 threads both are
+   twice as large, which was measured on x86, where 20 threads found too
+   little to share out. The dense default was measured on the A733,
    the expert one only on x86. Time `-b 32`, `64`,
    `128` and `256` on an expert model on a board, alternating and starting
    each run at the same temperature, and watch the memory `bench` reports.
@@ -545,17 +553,16 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   A733's two A76 cores (41.5 against 44.5 tokens per second; it was 3.6
   times slower), and 2 to 8 percent on all eight. See "After the NEON work"
   above for what is left.
-- **Formats without SIMD.** TQ1_0 and TQ2_0 have no NEON kernels, and the
-  ternary formats, Q1_0, Q4_1 and Q5_1 use the portable tile fill on both
-  backends.
+- **NEON kernels not timed yet.** Those of the ternary formats TQ1_0 and
+  TQ2_0, and the tile fills of these, Q1_0, Q4_1 and Q5_1, were tested in an
+  emulator only. `kernel_speed` times them on a board.
 - **Row kernels for four vectors** exist for floats, Q4_K, Q6_K and the
   32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). The
   other formats unpack a row once per vector when several requests run
   together.
 - **32-bit ARM**, LoongArch and POWER run portable code only.
 - **RISC-V's vectors** have no kernels for the low-bit formats' own layouts:
-  those are decoded by portable code, and multiplied with vectors. Rows of
-  NVFP4, Q1_0 and Q2_0 are left to portable code.
+  those are decoded by portable code, and multiplied with vectors.
 - **Long contexts with latent attention** (DeepSeek). A token that sees
   more than 256 rows takes them in blocks of 256, each with a softmax of its
   own, merged in order, and threads share the blocks of a generated token
@@ -668,6 +675,8 @@ What a board with vectors of version 1.0 has to answer first:
   ignored by default, and return at once unless `SMALLM_TEST_GPU` names a
   device, counted from 0 in Vulkan's order:
   `SMALLM_TEST_GPU=0 cargo test --release --lib model::device -- --ignored`.
+  The test of a model split between two takes one twice, or the second of two
+  numbers (`SMALLM_TEST_GPU=0,1`).
 - `scan_speed` and `matmul_speed` in `src/gpu/vulkan/tests.rs` time the scans
   of recurrent blocks and the products of tiles, in shapes that variables set
   (`KERNEL=delta`, `HEADS`, `CHUNK`, `FORMAT`, `TILE`, `ACROSS` and others).

@@ -12,17 +12,19 @@
 //! A large model may come in several files, each a GGUF of its own with some
 //! of the tensors. They are read as if they were one.
 
+mod fold;
 mod mmap;
 mod reader;
 mod split;
 
+pub use fold::Fold;
 pub use mmap::Mapping;
 pub use split::{Part, parts};
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use crate::error::{Error, Result};
 use crate::tensor::{TensorType, type_name};
@@ -327,7 +329,9 @@ enum Stored {
 pub struct TensorInfo {
     /// The tensor's name, for example `blk.0.attn_q.weight`.
     pub name: String,
-    /// Dimensions, innermost first. A matrix is `[columns, rows]`.
+    /// Dimensions, innermost first, without those of one at the end. A matrix
+    /// is `[columns, rows]`, and one of a single row `[columns]`. Compare them
+    /// with [`shape`](Self::shape), which knows that.
     pub dims: Vec<usize>,
     /// The raw GGUF type id.
     pub type_id: u32,
@@ -337,6 +341,8 @@ pub struct TensorInfo {
     pub offset: usize,
     /// Size of the data in bytes. Zero when the type is not supported.
     pub size: usize,
+    /// How its rows are folded, for a matrix that is stored so.
+    pub fold: Option<Fold>,
 }
 
 impl TensorInfo {
@@ -347,7 +353,7 @@ impl TensorInfo {
 
     /// Length of one row: the innermost dimension.
     pub fn cols(&self) -> usize {
-        self.dims.first().copied().unwrap_or(1)
+        self.dim(0)
     }
 
     /// Number of rows: the product of every dimension but the innermost.
@@ -355,20 +361,18 @@ impl TensorInfo {
         self.dims.iter().skip(1).product()
     }
 
-    /// The dimensions as `N` of them, innermost first, with a 1 for each that
-    /// is missing: llama.cpp's writer, and so its `llama-quantize`, leaves
-    /// out the last ones of a tensor where they are 1. `None` for a tensor of
-    /// more dimensions.
+    /// Dimension `index`, innermost first. Those past the last are one.
+    pub fn dim(&self, index: usize) -> usize {
+        self.dims.get(index).copied().unwrap_or(1)
+    }
+
+    /// The dimensions as `N` of them, innermost first, with ones for those that
+    /// [`dims`](Self::dims) leaves out. `None` for a tensor of more dimensions.
     pub fn shape<const N: usize>(&self) -> Option<[usize; N]> {
-        let mut shape = [1; N];
-        for (index, &dim) in self.dims.iter().enumerate() {
-            match shape.get_mut(index) {
-                Some(place) => *place = dim,
-                None if dim == 1 => {}
-                None => return None,
-            }
+        match self.dims.len() <= N {
+            true => Some(std::array::from_fn(|index| self.dim(index))),
+            false => None,
         }
-        Some(shape)
     }
 
     /// The name of the element type, known or not.
@@ -386,6 +390,8 @@ pub struct Gguf {
     tensor_index: HashMap<String, usize>,
     data_start: usize,
     alignment: usize,
+    /// Whether the weights were read ahead.
+    ahead: Once,
 }
 
 impl Gguf {
@@ -397,7 +403,7 @@ impl Gguf {
         let file = Gguf::parse_files(Arc::new(Mapping::open(path)?))?;
         let count = file.get_usize("split.count").unwrap_or(1);
         if count <= 1 {
-            return Ok(file);
+            return file.marked();
         }
         match parts(path) {
             Some(paths) if paths.len() == count => {
@@ -414,7 +420,38 @@ impl Gguf {
     /// Reads the whole file into memory and keeps it there. See
     /// [`Mapping::lock`].
     pub fn lock_in_memory(&self) -> std::io::Result<()> {
+        // Locking waits for page after page, a few at a time. So they are on
+        // their way before it comes to them.
+        self.ahead.call_once(|| {
+            self.map
+                .read_ahead(std::iter::once(0..self.map.len()).collect())
+        });
         self.map.lock()
+    }
+
+    /// Has the system read the weights that every token meets into its cache,
+    /// in the background and once, where that is faster than reading them as
+    /// they are used (see [`Mapping::read_ahead`]). A session does this when it
+    /// begins. A program that knows that one will begin may do it before the
+    /// model is made of the file.
+    ///
+    /// The weights of experts are left to the tokens that choose them. LFM2 8B
+    /// A1B, whose tokens meet one weight of eight, had its first token after
+    /// 0.63 seconds, and after 1.1 when the whole file was read ahead. Tables
+    /// are read by the row as well.
+    pub fn read_ahead(&self) {
+        self.ahead.call_once(|| {
+            let tied = self.tensor("output.weight").is_none();
+            let every_token = |tensor: &&TensorInfo| match &tensor.name[..] {
+                "token_embd.weight" => tied,
+                "per_layer_token_embd.weight" => false,
+                name => !name.contains("_exps.") && !name.contains("engram"),
+            };
+            let place = |tensor: &TensorInfo| tensor.offset..tensor.offset + tensor.size;
+            let mut places: Vec<_> = self.tensors.iter().filter(every_token).map(place).collect();
+            places.sort_by_key(|place| place.start);
+            self.map.read_ahead(places);
+        });
     }
 
     /// Parses a file that is already in memory.
@@ -435,7 +472,14 @@ impl Gguf {
                 "the files are not the parts of one model, or not all of them",
             ));
         }
-        Ok(file)
+        file.marked()
+    }
+
+    /// The same file with what its metadata says of single tensors in their
+    /// entries. All of the tensors have to be there for that.
+    fn marked(mut self) -> Result<Gguf> {
+        fold::mark(&mut self)?;
+        Ok(self)
     }
 
     /// [`parse`](Self::parse), without checking that the files belong
@@ -449,6 +493,7 @@ impl Gguf {
             tensor_index: HashMap::new(),
             data_start: 0,
             alignment: DEFAULT_ALIGNMENT,
+            ahead: Once::new(),
         };
         // The metadata is the first file's. The others only number
         // themselves.
@@ -523,6 +568,7 @@ impl Gguf {
             tensor_index: HashMap::new(),
             data_start: 0,
             alignment: DEFAULT_ALIGNMENT,
+            ahead: Once::new(),
         };
         if let Some(alignment) = file.get("general.alignment").and_then(|v| v.as_u64()) {
             if alignment == 0 || alignment > 1 << 20 || !alignment.is_power_of_two() {
@@ -553,6 +599,13 @@ impl Gguf {
                     .map_err(|_| Error::format(format!("tensor {name} is too large")))?;
                 dims.push(dim);
             }
+            // Writers differ in the dimensions of one at the end, which say
+            // nothing. Converters write those that an array has. llama.cpp's
+            // programs left them out, and write four dimensions for every
+            // tensor since December 2026. Here none is kept.
+            while dims.len() > 1 && dims.last() == Some(&1) {
+                dims.pop();
+            }
             let type_id = reader.u32()?;
             relative_offsets.push(reader.u64()?);
             let ty = TensorType::from_id(type_id);
@@ -569,6 +622,7 @@ impl Gguf {
                 ty,
                 offset: 0,
                 size,
+                fold: None,
             });
         }
 
@@ -673,6 +727,31 @@ impl Gguf {
                 true
             }
             None => false,
+        }
+    }
+
+    /// The same file with other names for its tensors, those that `name` gives
+    /// them. A tensor that gets none is not in there, so a part of a model can
+    /// be bound as one of its own.
+    pub fn renamed(&self, name: impl Fn(&str) -> Option<String>) -> Gguf {
+        let named = |tensor: &TensorInfo| {
+            let name = name(&tensor.name)?;
+            Some(TensorInfo {
+                name,
+                ..tensor.clone()
+            })
+        };
+        let tensors: Vec<TensorInfo> = self.tensors.iter().filter_map(named).collect();
+        let index = tensors.iter().enumerate();
+        Gguf {
+            map: Arc::clone(&self.map),
+            version: self.version,
+            entries: self.entries.clone(),
+            tensor_index: index.map(|(at, own)| (own.name.clone(), at)).collect(),
+            tensors,
+            data_start: self.data_start,
+            alignment: self.alignment,
+            ahead: Once::new(),
         }
     }
 
@@ -785,6 +864,8 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
 pub(crate) mod testing {
     //! A minimal GGUF writer, for building model files inside tests.
 
+    use crate::tensor::TensorType;
+
     /// Accumulates metadata and tensors, then serializes them.
     #[derive(Clone, Default)]
     pub struct Builder {
@@ -856,6 +937,17 @@ pub(crate) mod testing {
             self
         }
 
+        pub fn u32s(&mut self, key: &str, values: &[u32]) -> &mut Builder {
+            self.key(key, 9);
+            self.entries.extend_from_slice(&4u32.to_le_bytes());
+            self.entries
+                .extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                self.entries.extend_from_slice(&value.to_le_bytes());
+            }
+            self
+        }
+
         pub fn i32s(&mut self, key: &str, values: &[i32]) -> &mut Builder {
             self.key(key, 9);
             self.entries.extend_from_slice(&5u32.to_le_bytes());
@@ -889,6 +981,20 @@ pub(crate) mod testing {
             self
         }
 
+        /// Puts the metadata of `other` before its own. Where both have a key,
+        /// that of `other` counts.
+        pub fn put_before(&mut self, other: &Builder) -> &mut Builder {
+            self.entries.splice(0..0, other.entries.iter().copied());
+            self.n_entries += other.n_entries;
+            self
+        }
+
+        /// The names of the tensors so far, with their widths.
+        pub fn tensors(&self) -> impl Iterator<Item = (&str, u64)> {
+            let tensors = self.tensors.iter();
+            tensors.map(|(name, dims, ..)| (&name[..], dims[0]))
+        }
+
         /// Adds a tensor. `dims` are innermost first, as GGUF stores them.
         pub fn tensor(
             &mut self,
@@ -900,6 +1006,24 @@ pub(crate) mod testing {
             self.tensors
                 .push((name.to_string(), dims.to_vec(), type_id, data));
             self
+        }
+
+        /// Adds random weights. Those in 8-bit floats get the factors of their
+        /// rows: by turns one for all, one for each row, and one for each of
+        /// the matrices that are stacked in the tensor.
+        pub fn weights(&mut self, name: &str, dims: &[u64], ty: TensorType, data: Vec<u8>) {
+            self.tensor(name, dims, crate::testing::type_id(ty), data);
+            let (Some(name), TensorType::F8E4M3) = (name.strip_suffix(".weight"), ty) else {
+                return;
+            };
+            let dims = match self.tensors.len() / 2 % 3 {
+                0 => vec![1],
+                1 => dims[1..].to_vec(),
+                _ => vec![dims.get(2).copied().unwrap_or(1)],
+            };
+            let count = dims.iter().product::<u64>();
+            let scales: Vec<f32> = (0..count).map(|n| 0.7 + (n % 7) as f32 / 9.0).collect();
+            self.tensor_f32(&format!("{name}.scale"), &dims, &scales);
         }
 
         /// Adds an f32 tensor from its values.
@@ -1100,6 +1224,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The same tensor with as many dimensions as it needs, with one more, as
+    /// converters may write it, and with all four, as llama.cpp's programs do.
+    #[test]
+    fn dimensions_of_one_at_the_end_are_left_out() {
+        let read = |dims: &[u64]| {
+            let mut builder = Builder::new();
+            builder.tensor_f32("a", dims, &[0.5; 6]);
+            let file = Gguf::from_bytes(builder.build()).unwrap();
+            file.tensor("a").unwrap().clone()
+        };
+        for dims in [&[6][..], &[6, 1], &[6, 1, 1, 1]] {
+            let tensor = read(dims);
+            assert_eq!(tensor.dims, [6], "{dims:?}");
+            assert_eq!(tensor.shape(), Some([6]));
+            assert_eq!(tensor.shape(), Some([6, 1, 1]));
+            assert_eq!((tensor.cols(), tensor.rows(), tensor.size), (6, 1, 24));
+        }
+        // Ones before others count.
+        let kernel = read(&[1, 1, 6, 1]);
+        assert_eq!(kernel.dims, [1, 1, 6]);
+        assert_eq!(kernel.shape::<2>(), None);
+        assert_eq!(kernel.shape(), Some([1, 1, 6, 1]));
+        assert_eq!((kernel.dim(2), kernel.dim(3), kernel.rows()), (6, 1, 6));
+        assert_eq!(read(&[2, 3, 1, 1]).shape(), Some([2, 3]));
     }
 
     #[test]

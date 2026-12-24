@@ -31,7 +31,6 @@
 
 use super::super::vision::read_row;
 use super::super::vit;
-use super::super::whisper::gelu_exact;
 use super::super::{Projector, SharedOut};
 use super::windowed::{Shape, Transformer, WindowState};
 use crate::error::{Error, Result};
@@ -186,6 +185,7 @@ pub struct Dac {
 /// seen of them, and what each convolution keeps of the rows before: its
 /// input's last rows, or for a transposed one, what its last rows put past
 /// them.
+#[derive(Clone)]
 pub struct DacState {
     window: WindowState,
     contexts: Vec<Vec<f32>>,
@@ -452,22 +452,10 @@ impl Dac {
 impl Tables {
     /// Binds the tables of a file of `family`.
     fn bind(projector: &Projector, family: DacFamily) -> Result<Tables> {
-        let file = projector.gguf();
-        let dims = |name: &str| -> Result<Vec<usize>> {
-            file.tensor(name)
-                .map(|tensor| tensor.dims.clone())
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
-        };
         let first_name = "a.gen.wav.quant.first.codebook.weight";
         let rest_name = "a.gen.wav.quant.rest.codebook.weight";
-        let [width, first_entries] = dims(first_name)?[..] else {
-            return Err(Error::format("the first codebook is not a table"));
-        };
-        let [rest_width, rest_entries, stacked] = dims(rest_name)?[..] else {
-            return Err(Error::format(
-                "the other codebooks are not a stack of tables",
-            ));
-        };
+        let [width, first_entries] = projector.shape(first_name)?;
+        let [rest_width, rest_entries, stacked] = projector.shape(rest_name)?;
         if rest_width != width || first_entries == 0 || rest_entries == 0 || stacked == 0 {
             return Err(Error::format("the codebooks do not have one width"));
         }
@@ -883,7 +871,7 @@ impl ConvNext {
         projector.pool().ranges(len, 4096, &|range| {
             // SAFETY: the ranges are disjoint and inside `wide`.
             let values = unsafe { at.slice(range.start, range.len()) };
-            values.iter_mut().for_each(|v| *v = gelu_exact(*v));
+            projector.kernels().gelu_exact(values);
         });
         let mut narrow = multiply(projector, &wide, &self.pw2);
         drop(wide);
@@ -928,14 +916,7 @@ impl DacBlock {
 /// The map `{name}.weight`, of the shape the file gives it, with its bias
 /// where it has one.
 pub(crate) fn map(projector: &Projector, name: &str) -> Result<Linear> {
-    let weight = format!("{name}.weight");
-    let tensor = projector
-        .gguf()
-        .tensor(&weight)
-        .ok_or_else(|| Error::format(format!("missing tensor: {weight}")))?;
-    let [cols, rows] = tensor.dims[..] else {
-        return Err(Error::format(format!("{weight} is not a matrix")));
-    };
+    let [cols, rows] = projector.shape(&format!("{name}.weight"))?;
     projector.linear(name, rows, cols)
 }
 
@@ -948,21 +929,11 @@ pub(crate) fn vector_of(projector: &Projector, name: &str) -> Result<Vec<f32>> {
     projector.vector(name, tensor.n_elements())
 }
 
-/// The three dimensions of the kernel `name`, none of them zero. A file
-/// may leave out the last ones where they are one, as a kernel with one
-/// output channel has.
+/// The three dimensions of the kernel `name`, none of them zero.
 pub(crate) fn dims3(projector: &Projector, name: &str) -> Result<[usize; 3]> {
-    let tensor = projector
-        .gguf()
-        .tensor(name)
-        .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-    let dim = |i: usize| tensor.dims.get(i).copied().unwrap_or(1);
-    let dims = [dim(0), dim(1), dim(2)];
-    match tensor.dims.len() <= 3 && dims.iter().all(|&d| d > 0) {
-        true => Ok(dims),
-        false => Err(Error::format(format!(
-            "{name} is not a kernel of 3 dimensions"
-        ))),
+    match projector.shape(name)? {
+        dims if !dims.contains(&0) => Ok(dims),
+        _ => Err(Error::format(format!("the kernel {name} is empty"))),
     }
 }
 
@@ -1694,6 +1665,8 @@ pub(crate) mod tests {
                     cols: outputs,
                     offset: 0,
                     row_bytes: ty.row_bytes(outputs).unwrap(),
+                    scales: None,
+                    fold: None,
                 };
                 let mut out = vec![0.0f32; n * outputs];
                 multiply_columns(&projector, &bytes, &x, &matrix, &mut out);

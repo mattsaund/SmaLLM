@@ -168,7 +168,7 @@ pub fn shuffle<T>(rng: &mut Mt19937, items: &mut [T]) {
 /// Lemire's method. A draw times the range, in 64 bits, has the number in
 /// its high half. Where its low half is below `2^32 mod range`, some
 /// numbers would come up more often than others, and it is drawn again.
-fn below(rng: &mut Mt19937, range: u32) -> u32 {
+pub fn below(rng: &mut Mt19937, range: u32) -> u32 {
     let mut product = u64::from(rng.next_u32()) * u64::from(range);
     let mut low = product as u32;
     if low < range {

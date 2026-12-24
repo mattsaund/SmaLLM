@@ -15,10 +15,13 @@ side of that comparison.
 | `hf.py` | Compares SmaLLM with Hugging Face's transformers on the architectures llama.cpp cannot run (GPT-J). |
 | `tts.cpp` | The OuteTTS side of llama.cpp's former `tts` tool: prompts, greedy codes and waves. |
 | `media.c` | Images and sounds through llama.cpp's encoders (libmtmd): their rows, the logits after a prompt with them, and greedy answers about them. |
+| `live.c` | What Voxtral Realtime and LFM3-Audio write while they listen (libmtmd's streams of audio), for `tests/golden/live`. |
 | `gen.c` | The sound that the synthesizers of `mmproj` files make (libmtmd's generation of audio): one step, or the whole loop of `llama-tts` with the most likely tokens. |
 | `prompt.cpp` | The prompts that speech models' "tts" templates write, rendered by llama.cpp's own Jinja engine, for `tests/golden/tts`. |
 | `to_f32.py` | Copies a GGUF file with every tensor as 32-bit floats, so that llama.cpp computes an encoder in floats, as SmaLLM does. |
-| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine. |
+| `sampling.py` | Asks llama.cpp's server how likely each token is after its sampling steps, for `tests/golden/sampling.json`. |
+| `decide.py` | Asks llama.cpp's server what a decision model answers about texts, images and sounds, for `tests/golden/decide.json`. |
+| `standard.patch` | llama.cpp's encoders, and a few language models' reading of images, as the models were trained and their own code runs them, where llama.cpp departs (the section below lists them). Also the tanh GELU in single precision, fixes to the converter for CogVLM2, SenseNova and Gemma 3n, and strings counted in characters in the Jinja engine, and the characters of a text composed for the models that compose them. |
 
 The golden files are checked in, so running the tests needs none of this.
 Use it to add a model to the tests, to refresh the results after llama.cpp
@@ -197,6 +200,12 @@ The weights are 32-bit floats, so the engines should agree to about four
 digits. The last column is llama.cpp against SmaLLM in exact float math with
 a 32-bit cache, which shows what llama.cpp's 16-bit cache rounds away.
 
+What llama.cpp gained after b12870 needs a newer one. The entries for `aion`,
+`bienenelfe1` and the names with `folded` were compared with b13642, whose
+official build works too: `ref.c` compiled against the headers of its source and
+linked with the libraries of the release. `quant.c` needs that version as well,
+for PTQ1_0.
+
 llama.cpp names GPT-J but cannot run it. `hf.py` writes the same kind of
 random model and compares SmaLLM with Hugging Face's transformers on it.
 Unlike the rest of this folder it needs packages, in a venv of their own:
@@ -330,6 +339,13 @@ patch strings are measured in characters and `int` reads 64 bits, and
 SmaLLM writes every prompt of `tests/golden/tts` as the patched build does.
 Three of Kokoro's 272 differ without it.
 
+The tokenizers of 18 BPE families compose characters before anything else
+(NFC), Qwen's and GPT-NeoX's among them, as the `normalizer` of their
+`tokenizer.json` says. llama.cpp does so for Raon alone. The patch does it for
+all of them, and for files that ask for it. `texts/mixed.txt` has an `é` that is
+written as two characters, so the token lines of their golden files are the
+patched build's.
+
 Build it beside the release's libraries and point the harness at it:
 
 ```sh
@@ -341,9 +357,31 @@ export LD_LIBRARY_PATH=build-standard/bin
 export REF_CPU_BACKEND=build-standard/bin/libggml-cpu.so
 ```
 
-The separators that Llama 4's processor writes between tiles are not in the
-patch, as they change no rows. llama.cpp writes none, and SmaLLM writes
-them.
+Llama 4's tiles are not in the patch. SmaLLM cuts them as Meta's processor
+does, up to 16 in the grid that enlarges the image least, and writes that
+processor's separators between them. llama.cpp cuts them as LLaVA 1.6's and
+writes none. An image of 336 by 336 pixels is one tile for both, so its rows
+can be compared.
+
+`llama-perplexity --winogrande` takes the wrong logits for the second word
+of a gap when little of the sentence is left after it, as a note in its source
+says. That is 4 of the 200 questions it picks. SmaLLM takes the right ones, and
+the other 196 agree to 0.002 on a model in floats.
+
+LFM3-Audio's live transcripts depart on purpose. llama.cpp clears the
+context every 30 seconds, or at a pause after 15. Words are lost there, and
+the text goes on in another language at times. SmaLLM lets the oldest chunks
+go and keeps the rest. llama.cpp puts nothing before a sound, and of ten
+recordings in French and German the model wrote eight in English. SmaLLM
+puts 640 milliseconds of silence before it, with which eight kept their
+language. The next section says how the two are compared all the same.
+
+An adapter that tokens turn on (aLoRA) begins at the first of them, as in
+PEFT, which such adapters are trained with. llama.cpp begins one token
+before. To compare the two, give llama.cpp a copy of the adapter whose
+`adapter.alora.invocation_tokens` lack the first token. With Granite 4.0
+350M in 32-bit floats and an adapter made for it, the odds agree as well as
+without the adapter.
 
 ## Compare images and sounds
 
@@ -370,6 +408,20 @@ is from itself there. Each file in
 the sound, followed by what `greedy` printed. Give llama.cpp the sound at
 16 kHz: it resamples others with miniaudio, and SmaLLM with a filter of
 its own, which makes rows that differ a little.
+
+`live.c` is built like `media.c` and gives a sound to a model that writes
+while it listens. It prints how many tokens were chosen and the text, which
+are the last two lines of the files in `tests/golden/live`:
+
+```sh
+./live Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf mmproj-Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf jfk.wav
+LIVE_SILENCE=640 ./live LFM3-Audio-2B-Q4_K_M.gguf mmproj-LFM3-Audio-2B-Q8_0.gguf jfk.wav \
+    tests/golden/live/LFM3-Audio-2B.prompt
+```
+
+`LIVE_SILENCE` puts the silence before the sound that SmaLLM puts there for
+LFM3-Audio. The recording is shorter than 15 seconds, so llama.cpp does not
+clear its context, and the two can be compared.
 
 SmaLLM's encoders keep their rows as floats against quantized weights.
 llama.cpp rounds them to 8 bits for a quantized `mmproj` file, which leaves
@@ -428,6 +480,13 @@ codebooks from the seed, even when it takes the most likely codes.
 runs it, each text token and code the most likely one. It prints the text
 tokens and writes the samples.
 
+`reply` has LFM3-Omni answer a whole prompt from a file, in text, in speech or
+in both by turns, as llama-server's realtime API runs it. `ref` writes no such
+prompt, so render it with the model's chat template first. It prints a line for
+each token and each frame, with the codes of the frames, and writes the samples
+and the state that each was picked from. `REF_FRAMES` is the most of both, and
+`REF_TEMP=-1` takes the temperature of the codes from the file.
+
 Some loops pick the codes of each frame in the helper, which shows none of
 them: ZONOS3's reads ten codes off each hidden state. `gen.c` defines
 `mtmd_gen_audio_process` itself, which takes the place of libmtmd's for the
@@ -445,5 +504,5 @@ a state, one `GEN_CODE` step. Given the text, it compares the tokens and
 then the waves of the whole loop. Some models write no tokens. There it
 compares the frames by their sound (LFM3), their number (Pocket TTS,
 VoxCPM2), the rows of codes (ZONOS3), or the length of the wave (Kokoro). It
-also compares the rows of a speaker's clip, and what Moshi answers to a
-recording.
+also compares the rows of a speaker's clip, what Moshi answers to a
+recording, and what LFM3-Omni answers in a conversation.

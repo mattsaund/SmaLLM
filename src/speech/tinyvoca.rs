@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken, TtsTemplate};
+use super::{Codes, Options, Reporter, Spoken, TtsTemplate};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
@@ -45,13 +45,14 @@ const STRESSES: [char; 2] = ['ˈ', 'ˌ'];
 type Phone = (u32, u8);
 
 /// tiny-voca's text model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct TinyVoca {
-    synth: Synth,
+    synth: Arc<Synth>,
     /// The reader of English. Without one, the text is phonemes.
-    template: Option<TtsTemplate>,
+    template: Option<Arc<TtsTemplate>>,
     /// The encoder, which reads the rows of a sentence at once.
-    reader: Mutex<Embedder>,
-    symbols: Symbols,
+    reader: Arc<Mutex<Embedder>>,
+    symbols: Arc<Symbols>,
     /// The most tokens of a sentence.
     longest: usize,
     /// The voice it speaks in, by its name, and its pace.
@@ -77,12 +78,13 @@ impl TinyVoca {
         let symbols = Symbols::new(texts, |token| synth.is_sound(token))?;
         let template = TtsTemplate::of(model.gguf(), "<bos>", "<eos>")?;
         let voice = synth.voices().first().cloned().unwrap_or_default();
+        let reader = Embedder::with_pooling(Arc::clone(model), 0, Pooling::Each)?;
         Ok(TinyVoca {
-            template,
-            reader: Mutex::new(Embedder::with_pooling(Arc::clone(model), 0, Pooling::Each)?),
+            template: template.map(Arc::new),
+            reader: Arc::new(Mutex::new(reader)),
             longest: config.n_ctx_train.max(4),
-            symbols,
-            synth,
+            symbols: Arc::new(symbols),
+            synth: synth.into(),
             voice,
             speed: 1.0,
         })
@@ -136,17 +138,20 @@ impl TinyVoca {
     }
 
     /// Speaks `text` in its voice. The seed of `options` draws the noise of
-    /// its breath. `on_token` is told how many sentences are spoken after
-    /// each, and returning false stops there.
+    /// its breath. `report` is told how many sentences are spoken after each,
+    /// and says when to stop.
     pub(super) fn say(
         &self,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let start = Instant::now();
-        let phonemes = self.phonemes(text)?;
+        let phonemes = match options.raw {
+            true => text.to_string(),
+            false => self.phonemes(text)?,
+        };
         // What is still to say, the next sentence last.
         let mut left = self.symbols.sentences(&phonemes);
         if left.is_empty() {
@@ -191,7 +196,9 @@ impl TinyVoca {
             };
             samples.extend_from_slice(&wave);
             said += 1;
-            if !on_token(said) {
+            // The loudest of the whole text decides how loud it is, so none
+            // of it can be heard before the end.
+            if !report.tell(said, &[]) {
                 finish = Finish::Canceled;
                 break;
             }

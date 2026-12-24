@@ -18,17 +18,23 @@
 //!
 //! The golden files are written by `tools/reference/golden.sh`. Speech is
 //! checked the same way, with the files in `golden/speech`, sounds that
-//! models hear with those in `golden/hear`, and the prompts that speech
-//! models' "tts" templates write with those in `golden/tts`.
+//! models hear with those in `golden/hear`, what models write while they
+//! listen with those in `golden/live`, and the prompts that speech models'
+//! "tts" templates write with those in `golden/tts`. The odds after the
+//! sampling steps are in `golden/sampling.json`, and what a decision model
+//! answers is in `golden/decide.json`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use smallm::audio::wav;
+use smallm::generate::{Finish, Overflow, run_tokens_with};
+use smallm::json::Json;
 use smallm::model::Vocoder;
+use smallm::request::{Job, Kind};
 use smallm::sampler::argmax;
 use smallm::speech::Speech;
-use smallm::{Model, Session, SessionConfig};
+use smallm::{Model, SamplerConfig, Session, SessionConfig};
 
 /// The reference results for one model.
 struct Golden {
@@ -156,9 +162,10 @@ fn check(name: &str) {
         threads: 4,
         ..Default::default()
     };
-    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    let mut session = Session::new(Arc::clone(&model), config.clone()).unwrap();
     session.eval(&context).unwrap();
     let mut ties = 0;
+    let mut alone = Vec::new();
     for (step, &expected) in golden.greedy.iter().enumerate() {
         let logits = session.logits();
         let chosen = argmax(logits);
@@ -176,16 +183,120 @@ fn check(name: &str) {
         // Continue along the reference's path, so one tie does not turn
         // every later step into a comparison of different texts.
         session.eval(&[expected]).unwrap();
+        alone.push(digest(session.logits()));
     }
     assert!(
         ties <= MAX_TIES,
         "{ties} steps differed from the reference within the tie margin"
     );
+
+    // Guesses are evaluated many at a time, and get what they got alone. A
+    // model whose state cannot go back takes no guesses.
+    let mut session = Session::new(model, config).unwrap();
+    session.eval(&context).unwrap();
+    let rows = session.max_rows();
+    let steps = golden.greedy.chunks(rows).zip(alone.chunks(rows));
+    for (tokens, alone) in steps.filter(|_| rows > 1) {
+        session.eval_rows(&tokens[..alone.len()]).unwrap();
+        for (row, &alone) in alone.iter().enumerate() {
+            assert_eq!(digest(session.row_logits(row)), alone, "row {row}");
+        }
+    }
+}
+
+/// A number that changes with any bit of `logits`.
+fn digest(logits: &[f32]) -> u64 {
+    logits.iter().fold(0xcbf2_9ce4_8422_2325, |hash, logit| {
+        (hash ^ u64::from(logit.to_bits())).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 #[test]
 fn stories_260k() {
     check("stories260K");
+}
+
+/// How far the odds of a token may be from the reference's. The model has
+/// 32-bit floats, so its logits differ in late digits, which a low
+/// temperature brings forward.
+const ODDS_MARGIN: f32 = 0.004;
+
+/// The odds of the first token after a few prompts are llama.cpp's, whatever
+/// the sampling settings: each step alone, and several in other orders.
+#[test]
+fn sampling_steps_leave_the_odds_of_the_reference() {
+    let Some(path) = find_model("stories260K", "stories260K.gguf") else {
+        return;
+    };
+    let model = Arc::new(Model::load(&path).unwrap());
+    let config = SessionConfig {
+        n_ctx: 512,
+        threads: 2,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    let text = std::fs::read_to_string(golden_dir().join("sampling.json")).unwrap();
+    let golden = Json::parse(&text).unwrap();
+    let list = |json: &Json, name: &str| json.get(name).and_then(Json::as_array).unwrap().to_vec();
+    let prompts = list(&golden, "prompts");
+    for case in list(&golden, "cases") {
+        let settings = case.get("settings").unwrap();
+        for (prompt, expected) in prompts.iter().zip(list(&case, "odds")) {
+            let Json::Object(mut body) = settings.clone() else {
+                panic!("the settings are an object")
+            };
+            body.push(("prompt".to_string(), prompt.clone()));
+            for (name, number) in [("n_predict", 1.0), ("n_probs", 512.0)] {
+                body.push((name.to_string(), Json::Number(number)));
+            }
+            body.push(("post_sampling_probs".to_string(), Json::Bool(true)));
+            let defaults = SamplerConfig::default();
+            let mut job =
+                Job::from_json(&Json::Object(body), Kind::Text, &defaults, Some(1)).unwrap();
+            // The token may end the text, and is wanted all the same.
+            job.options.every = true;
+            let tokens = job.prompt(&model, None, 512, Overflow::Stop, None).unwrap();
+            let mut odds = Vec::new();
+            run_tokens_with(&mut session, &tokens, &job.options, |piece| {
+                for choice in piece.tokens {
+                    odds = choice
+                        .top
+                        .iter()
+                        .map(|&(token, p)| (token, p.exp()))
+                        .collect();
+                }
+                true
+            })
+            .unwrap();
+            let odds_of = |wanted: u32| {
+                let found = odds.iter().find(|&&(token, _)| token == wanted);
+                found.map_or(0.0, |&(_, chance)| chance)
+            };
+            let what = || format!("{} after {}", settings.to_text(), prompt.to_text());
+            let mut rest = 1.0;
+            for pair in expected.as_array().unwrap() {
+                let pair = pair.as_array().unwrap();
+                let token = pair[0].as_usize().unwrap() as u32;
+                let chance = pair[1].as_f64().unwrap() as f32;
+                let ours = odds_of(token);
+                assert!(
+                    (ours - chance).abs() < ODDS_MARGIN,
+                    "{}: token {token} has {ours}, not {chance}",
+                    what()
+                );
+                rest -= ours;
+            }
+            // The file has the 12 best tokens, and what others have together
+            // fits what these leave.
+            let listed = expected.as_array().unwrap().iter();
+            let listed: f64 = listed.filter_map(|pair| pair.as_array()?[1].as_f64()).sum();
+            assert!(
+                (rest - (1.0 - listed as f32)).abs() < 3.0 * ODDS_MARGIN,
+                "{}",
+                what()
+            );
+        }
+    }
 }
 
 #[test]
@@ -355,9 +466,29 @@ fn gemma_3n_e2b_q4_k_m() {
     check("gemma-3n-E2B-it-Q4_K_M");
 }
 
+/// Ternary weights that are folded, of which 128 take 28 bytes.
+#[test]
+fn ternary_bonsai_2_2b_ptq1_0() {
+    check("Ternary-Bonsai-2-2B-PTQ1_0");
+}
+
+/// A model that writes DNA, whose tokens are six bases each.
+#[test]
+fn carbon_500m_q4_k_m() {
+    check("carbon-500m-q4_k_m");
+}
+
+#[test]
+fn quark_150m_q4_k_m() {
+    check("Quark-150M-1M-RL-Q4_K_M");
+}
+
 #[test]
 fn every_golden_file_has_a_test() {
     let tested = [
+        "Ternary-Bonsai-2-2B-PTQ1_0",
+        "carbon-500m-q4_k_m",
+        "Quark-150M-1M-RL-Q4_K_M",
         "gemma-3n-E2B-it-Q4_K_M",
         "Qwen3.5-0.8B-Q4_K_M",
         "ERNIE-4.5-0.3B-PT-Q4_K_M",
@@ -415,12 +546,539 @@ fn every_golden_file_has_a_test() {
     }
 }
 
+/// What a decision model answers about texts, images and sounds, against
+/// llama.cpp's server. The model is a tiny one with random weights.
+/// `golden/decide.json` comes from `tools/reference/decide.py`.
+#[test]
+fn tiny_clef_omni_decides() {
+    use smallm::decide::Decider;
+    use smallm::media::Projector;
+    let name = "tiny-clef-omni";
+    let (Some(model), Some(encoders)) = (
+        find_model(name, "decide/tiny-clef-omni-for-testing-Q4_0.gguf"),
+        find_model(name, "decide/mmproj-tiny-clef-omni-for-testing-Q8_0.gguf"),
+    ) else {
+        return;
+    };
+    let config = SessionConfig {
+        n_ctx: 2048,
+        threads: 4,
+        ..Default::default()
+    };
+    let mut decider = Decider::new(Arc::new(Model::load(&model).unwrap()), config).unwrap();
+    let encoders = Projector::open(&encoders).unwrap();
+    decider.set_encoders(Arc::new(encoders)).unwrap();
+    let text = std::fs::read_to_string(golden_dir().join("decide.json")).unwrap();
+    let golden = Json::parse(&text).unwrap();
+    let questions = golden.get("questions").unwrap();
+    for case in golden.get("cases").and_then(Json::as_array).unwrap() {
+        let Json::Object(mut request) = with_files(case, "") else {
+            panic!("a case is an object")
+        };
+        let asked = match case.get("asked").and_then(Json::as_array) {
+            None => questions.clone(),
+            Some(names) => {
+                let names = names.iter().filter_map(Json::as_str);
+                let asked = names.map(|name| {
+                    let question = questions.get(name).unwrap();
+                    (name.to_string(), question.clone())
+                });
+                Json::Object(asked.collect())
+            }
+        };
+        request.push(("questions".to_string(), asked));
+        let decisions = decider.answer(&Json::Object(request)).unwrap();
+        let what = case.get("state").unwrap().to_text();
+        let tokens = case.get("tokens").and_then(Json::as_usize);
+        assert_eq!(Some(decisions.input_tokens), tokens, "{what}");
+        assert_same_answers(&decisions.answers, case.get("answers").unwrap(), &what);
+    }
+}
+
+/// `value` with the files of the golden folder that it names in place of
+/// their paths: as data URLs, and a sound in a message, under `data`, as the
+/// data alone.
+fn with_files(value: &Json, key: &str) -> Json {
+    let path = match value {
+        Json::Object(members) => {
+            let members = members.iter();
+            let filled = members.map(|(name, part)| (name.clone(), with_files(part, name)));
+            return Json::Object(filled.collect());
+        }
+        Json::Array(parts) => {
+            return Json::Array(parts.iter().map(|part| with_files(part, key)).collect());
+        }
+        Json::String(path) => path,
+        _ => return value.clone(),
+    };
+    let kind = match path.rsplit_once('.') {
+        Some((_, "jpeg")) => "image/jpeg",
+        Some((_, "png")) => "image/png",
+        Some((_, "wav")) => "audio/wav",
+        _ => return value.clone(),
+    };
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut data = String::new();
+    for group in std::fs::read(golden_dir().join(path)).unwrap().chunks(3) {
+        let byte = |at: usize| group.get(at).map_or(0, |&byte| u32::from(byte));
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for digit in 0..4 {
+            data.push(match digit <= group.len() {
+                true => DIGITS[(bits >> (18 - 6 * digit)) as usize % 64] as char,
+                false => '=',
+            });
+        }
+    }
+    Json::string(match key {
+        "data" => data,
+        _ => format!("data:{kind};base64,{data}"),
+    })
+}
+
+/// Checks that two answers have the same members, and numbers that are about
+/// the same.
+fn assert_same_answers(got: &Json, expected: &Json, what: &str) {
+    match (got, expected) {
+        (Json::Number(a), Json::Number(b)) => {
+            assert!((a - b).abs() < 0.002, "{what}: {a}, not {b}");
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            assert_eq!(a.len(), b.len(), "{what}: {got:?}");
+            for (name, part) in b {
+                let ours = got.get(name).unwrap_or(&Json::Null);
+                assert_same_answers(ours, part, &format!("{what} {name}"));
+            }
+        }
+        _ => assert_eq!(got, expected, "{what}"),
+    }
+}
+
 /// The speech that llama.cpp's `tts` tool makes of a text with OuteTTS:
 /// the prompt, the greedy tokens after it, and the wave of some of their
 /// codes. The files in `golden/speech` come from `tools/reference/tts.cpp`.
 #[test]
 fn outetts_0_2_500m_q8_0_speaks() {
     check_speech("OuteTTS-0.2-500M-Q8_0");
+}
+
+/// What a voice says is heard as it is made, piece by piece, and it is the
+/// sound that it makes all at once: the same samples, but for the rounding of
+/// a codec that convolves a few frames at a time. Models are run for a second
+/// or two of speech each.
+#[test]
+fn voices_stream_what_they_say_at_once() {
+    use smallm::media::Projector;
+    use smallm::speech::{Options, Voice};
+    const WITH_ENCODER: &str = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-enc-bf16";
+    // The model, its mmproj file, the tokens to write and whether its sound
+    // comes before the end.
+    let voices = [
+        // Kokoro says as many sentences at once as it can read.
+        ("Kokoro-82M-F32", "mmproj-Kokoro-82M-F16", 0, false),
+        ("tiny-voca-F32", "mmproj-tiny-voca-F32", 0, false),
+        (
+            "Soprano-1.1-80M-Q8_0",
+            "mmproj-Soprano-1.1-80M-F16",
+            0,
+            true,
+        ),
+        (
+            "tinyLFM3-Omni-for-testing-Q2_K",
+            "mmproj-tinyLFM3-Omni-for-testing-Q2_K",
+            24,
+            true,
+        ),
+        (
+            "pocket-tts-multilingual-q8_0",
+            "mmproj-pocket-tts-multilingual-f32",
+            24,
+            true,
+        ),
+        ("ZONOS3-Mini.Q2_K", "ZONOS3-Mini.mmproj-bf16", 40, true),
+        (
+            "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M",
+            "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0",
+            20,
+            true,
+        ),
+        // A file of the same synthesizer that also has the encoder with which
+        // it reads a recording and its words. It goes on from those.
+        ("Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M", WITH_ENCODER, 20, true),
+        ("VoxCPM2-Q8_0", "mmproj-VoxCPM2-BF16", 7, true),
+        ("s2-pro.Q3_K_M", "s2-pro.mmproj-bf16", 20, true),
+    ];
+    let recording = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
+    let recording = wav::read(&recording).unwrap();
+    let said = "And so, my fellow Americans, ask not what your country can do for you, \
+                ask what you can do for your country.";
+    for (name, projector, max_tokens, early) in voices {
+        let find = |file: &str| find_model(name, &format!("speech/{file}.gguf"));
+        let (Some(model), Some(synth)) = (find(name), find(projector)) else {
+            continue;
+        };
+        let reads_words = projector == WITH_ENCODER;
+        let model = Arc::new(Model::load(&model).unwrap());
+        let file = smallm::gguf::Gguf::open(&synth).unwrap();
+        let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+        let mut voice = Voice::new(Arc::clone(&model), projector).unwrap();
+        if voice.kind() == "pockettts_gen" {
+            // It has no voice of its own.
+            voice.clone_voice(&recording).unwrap();
+        }
+        if reads_words {
+            voice.clone_voice_saying(&recording, said).unwrap();
+        }
+        let mut session = voice.needs_session().then(|| {
+            let config = SessionConfig {
+                n_ctx: 1024,
+                ..Default::default()
+            };
+            Session::new(Arc::clone(&model), config).unwrap()
+        });
+        let mut say = |stream: bool| {
+            let mut options = Options {
+                max_tokens,
+                stream,
+                ..voice.options()
+            };
+            options.sampler.seed = 7;
+            let (mut heard, mut pieces) = (Vec::new(), 0);
+            let text = "It was a bright cold day in April. The clocks were striking thirteen.";
+            let listen = |progress: smallm::speech::Progress<'_>| {
+                heard.extend_from_slice(progress.samples);
+                pieces += usize::from(!progress.samples.is_empty());
+                true
+            };
+            let spoken = match &mut session {
+                Some(session) => {
+                    // With the prompt still in the context, its last token
+                    // would be read alone, by the kernels of small batches,
+                    // whose sums end in other digits.
+                    session.truncate(0);
+                    voice.speak(session, text, &options, listen)
+                }
+                None => voice.say(text, &options, listen),
+            };
+            assert_eq!(heard, spoken.unwrap().samples, "{name}: what was heard");
+            (heard, pieces)
+        };
+        let ((whole, _), (stream, pieces)) = (say(false), say(true));
+        assert_eq!(whole.len(), stream.len(), "{name}: the length");
+        assert_eq!(pieces > 1, early, "{name}: {pieces} pieces");
+        let power: f64 = whole.iter().map(|&x| f64::from(x).powi(2)).sum();
+        let apart = whole.iter().zip(&stream).map(|(&x, &y)| f64::from(x - y));
+        let apart: f64 = apart.map(|by| by.powi(2)).sum();
+        let decibels = 10.0 * (power / apart.max(1e-30)).log10();
+        println!("{name}: {pieces} pieces, {decibels:.0} dB");
+        assert!(
+            decibels > 80.0,
+            "{name}: the stream is off, {decibels:.1} dB"
+        );
+    }
+}
+
+/// Draft models that were made for a model guess most of what it writes, and
+/// know how often they are right.
+#[test]
+fn draft_models_guess_what_their_targets_write() {
+    use smallm::model::Next;
+    let prompt = "Here is a Python function that says whether a number is prime:\n\n```python\n";
+    // Qwen3.5 has a block in its own file that guesses.
+    for (name, draft, least) in [
+        (
+            "LFM2.5-1.2B-Instruct-Q4_K_M",
+            Some("LFM2.5-1.2B-Instruct-DSpark-Q8_0"),
+            0.85,
+        ),
+        ("LFM3-1.7B-Q4_K_M", Some("LFM3-1.7B-DSpark-Q8_0"), 0.75),
+        ("mtp/Qwen3.5-0.8B-MTP-Q4_K_M", None, 0.75),
+        ("mtp/Qwen3.5-2B-MTP-Q4_K_M", None, 0.75),
+    ] {
+        let draft = draft.map(|draft| find_model(name, &format!("dspark/{draft}.gguf")));
+        let (Some(model), false) = (
+            find_model(name, &format!("{name}.gguf")),
+            matches!(draft, Some(None)),
+        ) else {
+            continue;
+        };
+        let load = |path: &Path| Arc::new(Model::load(path).unwrap());
+        let config = SessionConfig {
+            n_ctx: 1024,
+            ..Default::default()
+        };
+        let mut session = Session::new(load(&model), config.clone()).unwrap();
+        match draft.flatten() {
+            Some(draft) => {
+                let drafter = Session::for_drafting(load(&draft), config).unwrap();
+                session.set_drafter(drafter).unwrap();
+            }
+            None => assert!(session.use_predictor().unwrap()),
+        }
+        let context = session.model().tokenizer().encode(prompt, true, false);
+        session.eval(&context).unwrap();
+        let answer: Vec<u32> = (0..80)
+            .map(|_| {
+                let token = argmax(session.logits());
+                session.eval(&[token]).unwrap();
+                token
+            })
+            .collect();
+        session.truncate(context.len());
+        // Guesses three tokens after each one of the answer.
+        let (mut right, mut tried, mut sure) = (0, 0, 0.0);
+        for (at, &token) in answer.iter().enumerate() {
+            let mut guess = Vec::new();
+            let mut chances = Vec::new();
+            session.draft(token, 3, &mut guess, &mut |place| {
+                let best = argmax(place.scores);
+                // DSpark says how sure it is. The scores of others tell.
+                chances.push(place.sure.unwrap_or_else(|| {
+                    let top = place.scores[best as usize];
+                    let powers = place.scores.iter().map(|score| (score - top).exp());
+                    1.0 / powers.sum::<f32>()
+                }));
+                Next::Token(best as usize)
+            });
+            // What comes after a wrong one says nothing.
+            let pairs = guess.iter().zip(&answer[at + 1..]);
+            for ((guess, token), chance) in pairs.zip(chances) {
+                tried += 1;
+                sure += chance;
+                if guess != token {
+                    break;
+                }
+                right += 1;
+            }
+            session.eval(&[token]).unwrap();
+        }
+        let (share, sure) = (right as f32 / tried as f32, sure / tried as f32);
+        println!("{name}: {right} of {tried} guesses are right, and it said {sure:.2}");
+        assert!(share > least, "{name}: {share}");
+        assert!((share - sure).abs() < 0.12, "{name}: {share} and {sure}");
+    }
+}
+
+/// Hibiki answers a stream of sound the same however it comes in, a few
+/// samples or seconds at a time, and goes on when its context is full.
+#[test]
+fn hibiki_hears_a_stream() {
+    use smallm::media::Projector;
+    use smallm::speech::Listener;
+    let name = "hibiki-1b-Q8_0";
+    let (Some(model), Some(synth)) = (
+        find_model(name, "speech/hibiki-1b-Q8_0.gguf"),
+        find_model(name, "speech/mmproj-hibiki-1b-BF16.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let file = smallm::gguf::Gguf::open(&synth).unwrap();
+    let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+    let listener = Listener::new(Arc::clone(&model), projector).unwrap();
+    assert_eq!(listener.context(), 1500);
+    let recording = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
+    let recording = wav::read(&recording).unwrap().at_rate(Listener::RATE);
+    // Two seconds, 25 frames, and a part of another.
+    let heard = &recording.samples[..50_000];
+    let mut options = listener.options();
+    options.sampler.seed = 3;
+    // The tokens and the sound of what it answers, in a context of `n_ctx`,
+    // where the sound comes in pieces of these lengths by turns.
+    let answer = |n_ctx: usize, lengths: &[usize]| {
+        let config = SessionConfig {
+            n_ctx,
+            ..Default::default()
+        };
+        let mut session = Session::new(Arc::clone(&model), config).unwrap();
+        let mut exchange = listener.listen(&mut session, &options).unwrap();
+        let (mut text, mut samples, mut rest) = (Vec::new(), Vec::new(), heard);
+        for length in lengths.iter().cycle() {
+            let (piece, after) = rest.split_at(rest.len().min(*length));
+            let goes_on = listener.hear(&mut session, &mut exchange, piece, |said| {
+                text.push(said.token);
+                samples.extend_from_slice(said.samples);
+                assert_eq!(said.frames, text.len());
+                true
+            });
+            assert!(goes_on.unwrap());
+            rest = after;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        assert!(session.tokens().len() <= n_ctx);
+        (text, samples)
+    };
+    let (text, whole) = answer(1500, &[usize::MAX]);
+    // A token for each whole frame, and the sound two frames late.
+    assert_eq!((text.len(), whole.len()), (26, 24 * 1920));
+    let (same, pieces) = answer(1500, &[1, 1919, 700, 5000]);
+    assert_eq!(same, text);
+    let power: f32 = whole.iter().map(|x| x * x).sum();
+    let apart: f32 = whole
+        .iter()
+        .zip(&pieces)
+        .map(|(x, y)| (x - y).powi(2))
+        .sum();
+    assert!(apart < 1e-8 * power, "{apart} of {power}");
+    let (longer, _) = answer(16, &[usize::MAX]);
+    assert_eq!(longer.len(), 26);
+    assert_eq!(longer[..16], text[..16]);
+}
+
+/// LFM3-Omni answers a conversation in speech and its text by turns, and what
+/// it said goes into the next turn's prompt: the context goes on from it, and
+/// one that has lost it reads it again.
+#[test]
+fn lfm3_omni_2b_answers_aloud() {
+    use smallm::chat::{Message, Role};
+    use smallm::generate::{Finish, Options, chat_prompt};
+    use smallm::media::{Attachment, Piece, Projector};
+    use smallm::model::Prompt;
+    use smallm::speech::{Form, Voice};
+    let name = "LFM3-Omni-2B";
+    let (Some(model), Some(synth)) = (
+        find_model(name, "LFM3-Omni-2B-Q4_K_M.gguf"),
+        find_model(name, "mmproj-LFM3-Omni-2B-Q8_0.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let file = smallm::gguf::Gguf::open(&synth).unwrap();
+    let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+    let voice = Voice::new(Arc::clone(&model), projector).unwrap();
+    assert!(voice.replies());
+    let format = model.chat_format().unwrap();
+    let session = || Session::new(Arc::clone(&model), SessionConfig::default()).unwrap();
+    let options = |max_tokens: usize| Options {
+        max_tokens,
+        sampler: SamplerConfig {
+            temperature: 0.0,
+            seed: 1,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let system = voice.system_prompt("", Form::Speech);
+    let mut messages = vec![
+        Message::new(Role::System, system),
+        Message::new(Role::User, "Name a famous bridge in San Francisco."),
+    ];
+    let prompt = |messages: &[Message], media: &[Attachment]| {
+        chat_prompt(model.tokenizer(), &format, messages, media).unwrap()
+    };
+    let first = prompt(&messages, &[]);
+    // Text and samples of an answer, and how it went.
+    let answer = |session: &mut Session, prompt: &Prompt, form: Form, most: usize| {
+        let (mut text, mut samples) = (String::new(), 0);
+        let reply = voice.reply(session, prompt, form, &options(most), |piece| {
+            text.push_str(piece.text);
+            samples += piece.samples.len();
+            true
+        });
+        (text, samples, reply.unwrap())
+    };
+    let mut talk = session();
+    let (text, samples, reply) = answer(&mut talk, &first, Form::Speech, 400);
+    assert!(text.contains("Golden Gate"), "{text}");
+    assert_eq!(reply.stats.finish, Finish::End);
+    // A row for each frame of 80 ms, and one for the end of the speech.
+    let pieces = reply.said.pieces();
+    let rows = pieces.iter().filter(|p| matches!(p, Piece::Media(_)));
+    assert_eq!(samples, (rows.count() - 1) * 1920);
+    // The opening token is said, and does not count.
+    assert_eq!(pieces.len(), reply.stats.generated_tokens + 1);
+
+    // The next turn goes on from what was said.
+    messages.push(Message::new(Role::Assistant, reply.said.marker()));
+    messages.push(Message::new(Role::User, "In which country is it?"));
+    let second = prompt(&messages, std::slice::from_ref(&reply.said));
+    let held = first.len() + pieces.len();
+    let (text, _, reply) = answer(&mut talk, &second, Form::Speech, 400);
+    assert_eq!(reply.stats.reused_tokens, held);
+    assert!(text.contains("United States"), "{text}");
+    // Read anew, it says the same, for as long as no codes are drawn.
+    let (again, _, reply) = answer(&mut session(), &second, Form::Speech, 6);
+    assert_eq!(reply.stats.reused_tokens, 0);
+    assert!(!again.is_empty() && text.starts_with(&again), "{again}");
+
+    // The model goes by the system prompt where the form is its own to pick,
+    // and is held to text where it is not.
+    let (_, samples, _) = answer(&mut talk, &first, Form::Any, 40);
+    assert!(samples > 0);
+    assert_eq!(voice.system_prompt("", Form::Text), "");
+    let plain = prompt(&messages[1..2], &[]);
+    let (text, samples, reply) = answer(&mut talk, &plain, Form::Text, 40);
+    assert!(text.contains("Golden Gate") && samples == 0, "{text}");
+    assert!(reply.said.media().next().is_none());
+
+    // A limit ends an answer within its speech, and so does whoever hears it.
+    let (_, samples, reply) = answer(&mut talk, &first, Form::Speech, 10);
+    assert_eq!(reply.stats.finish, Finish::Length);
+    assert_eq!((reply.stats.generated_tokens, samples), (10, 4 * 1920));
+    let canceled = voice.reply(&mut talk, &first, Form::Speech, &options(400), |piece| {
+        piece.samples.is_empty()
+    });
+    assert_eq!(canceled.unwrap().stats.finish, Finish::Canceled);
+}
+
+/// Chatterbox Turbo's sound comes a sentence at a time when it is streamed.
+/// A text of one sentence is the same sound either way, and one that is too
+/// long for its talker is said to the end.
+#[test]
+fn chatterbox_streams_sentences() {
+    use smallm::media::Projector;
+    use smallm::speech::{Options, Voice};
+    let name = "chatterbox-turbo-Q8_0";
+    let (Some(model), Some(synth)) = (
+        find_model(name, "speech/chatterbox-turbo-Q8_0.gguf"),
+        find_model(name, "speech/mmproj-chatterbox-turbo-F16.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let file = smallm::gguf::Gguf::open(&synth).unwrap();
+    let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
+    let voice = Voice::new(Arc::clone(&model), projector).unwrap();
+    let config = SessionConfig {
+        n_ctx: 2048,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).unwrap();
+    // The sound of a text, how many pieces it came in, and why it ended.
+    let mut say = |text: &str, stream: bool, max_tokens: usize| {
+        let mut options = Options {
+            stream,
+            max_tokens,
+            ..voice.options()
+        };
+        options.sampler.seed = 7;
+        let (mut heard, mut pieces) = (Vec::new(), 0);
+        let spoken = voice.speak(&mut session, text, &options, |progress| {
+            heard.extend_from_slice(progress.samples);
+            pieces += usize::from(!progress.samples.is_empty());
+            true
+        });
+        let spoken = spoken.unwrap();
+        assert_eq!(heard, spoken.samples);
+        (heard, pieces, spoken.written.finish)
+    };
+    let first = "It was a bright cold day in April, and the wind was up.";
+    let second = "The clocks were striking thirteen in the tower.";
+    let one = say(first, false, 0);
+    assert_eq!((one.1, one.2), (1, Finish::End));
+    assert!(
+        say(first, true, 0) == one,
+        "a sentence is the same streamed"
+    );
+    let two = say(&format!("{first} {second}"), true, 0);
+    assert_eq!((two.1, two.2), (2, Finish::End));
+    // The first of two is the one alone, and the second follows it.
+    assert!(two.0.starts_with(&one.0));
+    assert!(two.0.len() > one.0.len() + 24_000);
+    // The limit is for all of the parts.
+    let cut = say(&format!("{first} {second}"), true, 20);
+    assert_eq!((cut.1, cut.2), (1, Finish::Length));
 }
 
 /// How many steps of a speech may differ within the margin. Thousands of
@@ -571,6 +1229,54 @@ fn gemma_4_e2b_hears() {
     check_hearing("gemma-4-E2B-it");
 }
 
+/// What models write while they listen, always with the likeliest token. The
+/// files in `golden/live` come from `tools/reference/live.c`, and the sound is
+/// the one of `golden/hear`.
+#[test]
+fn voxtral_mini_4b_realtime_writes_as_it_listens() {
+    check_live("Voxtral-Mini-4B-Realtime-2602");
+}
+
+#[test]
+fn lfm3_audio_2b_writes_as_it_listens() {
+    check_live("LFM3-Audio-2B");
+}
+
+/// Speech is heard after a long silence, and a silence has no words. llama.cpp
+/// starts its context anew there, so its text is no measure.
+#[test]
+fn lfm3_audio_2b_waits_through_a_silence() {
+    use smallm::media::{Projector, Scribe, Until};
+    let name = "LFM3-Audio-2B";
+    let (Some(model), Some(projector)) = (
+        find_model(name, "speech/LFM3-Audio-2B-Q4_K_M.gguf"),
+        find_model(name, "speech/mmproj-LFM3-Audio-2B-Q8_0.gguf"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let projector = Projector::open(&projector).unwrap();
+    let speech = std::fs::read(golden_dir().join("hear/jfk.wav")).unwrap();
+    let speech = wav::read(&speech).unwrap().samples;
+    let mut session = live_session(&model);
+    let mut scribe = Scribe::new(&model, &projector).unwrap();
+    let mut text = String::new();
+    let mut each = |piece: &str| {
+        text.push_str(piece);
+        true
+    };
+    // Longer than all that the context holds.
+    for part in [&speech[..], &vec![0.0; 40 * 16_000], &speech[..]] {
+        let more = scribe.hear(&mut session, part, Until::More, &mut each);
+        assert!(more.unwrap());
+    }
+    scribe
+        .hear(&mut session, &[], Until::End, &mut each)
+        .unwrap();
+    let times = text.matches("fellow American").count();
+    assert!(times == 2 && text.len() < 100, "{text}");
+}
+
 /// What a model answers about an image, as [`check_hearing`] replays a
 /// sound: the files in `golden/see` come from `tools/reference/media.c
 /// greedy`. They share two images: a photo from llama.cpp's tests of mtmd,
@@ -715,6 +1421,63 @@ fn youtu_vl_reads() {
 /// Replays a golden file of hearing against the engine.
 fn check_hearing(name: &str) {
     check_media("hear", name);
+}
+
+/// A session for a transcript, with room for a minute of it.
+fn live_session(model: &Arc<Model>) -> Session {
+    let config = SessionConfig {
+        n_ctx: 1024,
+        threads: 4,
+        ..SessionConfig::default()
+    };
+    Session::new(Arc::clone(model), config).unwrap()
+}
+
+/// Replays a golden file of `golden/live` against the engine: the text and the
+/// tokens of a sound that comes at once, and of one that comes in pieces.
+fn check_live(name: &str) {
+    use smallm::media::{Projector, Scribe, Until};
+    let path = golden_dir().join("live").join(format!("{name}.live"));
+    let golden = std::fs::read_to_string(&path).unwrap();
+    let field = |prefix: &str| {
+        let line = golden.lines().find_map(|line| line.strip_prefix(prefix));
+        line.unwrap_or_else(|| panic!("{} has no '{prefix}' line", path.display()))
+    };
+    let (Some(model), Some(projector)) = (
+        find_model(name, field("model ")),
+        find_model(name, field("mmproj ")),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(&model).unwrap());
+    let projector = Projector::open(&projector).unwrap();
+    assert!(Scribe::knows(&model, &projector));
+    let sound = std::fs::read(golden_dir().join("hear").join(field("sound "))).unwrap();
+    let sound = wav::read(&sound).unwrap();
+    assert_eq!(sound.rate, Scribe::RATE);
+    let mut session = live_session(&model);
+    for piece in [sound.samples.len(), 1600, 1111] {
+        session.clear();
+        let mut scribe = Scribe::new(&model, &projector).unwrap();
+        let mut text = String::new();
+        let mut each = |piece: &str| {
+            text.push_str(piece);
+            true
+        };
+        for samples in sound.samples.chunks(piece) {
+            let more = scribe.hear(&mut session, samples, Until::More, &mut each);
+            assert!(more.unwrap());
+        }
+        scribe
+            .hear(&mut session, &[], Until::End, &mut each)
+            .unwrap();
+        let tokens = scribe.tokens();
+        assert_eq!(text, field("text "), "in pieces of {piece} samples");
+        assert_eq!(tokens.to_string(), field("tokens "), "tokens");
+        // There is nothing after the end.
+        let late = scribe.hear(&mut session, &[0.0], Until::More, &mut |_| true);
+        assert!(late.is_err());
+    }
 }
 
 /// Replays a golden file of seeing against the engine.

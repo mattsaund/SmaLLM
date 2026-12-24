@@ -18,7 +18,7 @@ mod meta;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorInfo};
 
 use super::embed::Pooling;
 
@@ -26,7 +26,7 @@ use arch::Settings;
 pub(crate) use arch::own_names;
 pub use arch::{ARCHITECTURES, MAX_RUNS};
 pub use blocks::{BlockRows, Candidates, Compress, POOL_FLOATS, RowSlot};
-pub use draft::{Draft, DraftKind};
+pub use draft::{Chain, Draft, DraftKind, Head, Lattice, Reach, Selector};
 pub use engram::{Engram, EngramLayer};
 pub use hyper::{Hyper, MAX_STREAMS, Merge, Mixing};
 pub use indexer::{Index, Indexer};
@@ -226,9 +226,9 @@ impl Routing {
     }
 }
 
-/// GroveMoE's chunk experts, a second mixture that reads what the first one
-/// puts out. `size` experts next to each other share one chunk expert, and
-/// a token goes through those of its experts.
+/// GroveMoE's chunk experts, a second mixture beside the first one, which
+/// reads the same. `size` experts next to each other share one chunk expert,
+/// and a token goes through those of its experts, with their weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chunks {
     pub size: usize,
@@ -328,6 +328,16 @@ pub enum Mixer {
     /// RWKV-7's time mixing ("Goose"), which also removes from the state
     /// what a token replaces.
     Rwkv7,
+}
+
+/// What runs beside the attention of a block and reads the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Beside {
+    /// A Mamba block. The outputs are added (Falcon-H1).
+    Mamba(Ssm),
+    /// A short convolution. The output is a blend of both, with a share for
+    /// each channel (Quark).
+    ShortConv,
 }
 
 /// The shape of a Mamba block, a selective state space model.
@@ -740,9 +750,8 @@ pub const MAX_TAPS: usize = 16;
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSpec {
     pub mixer: Mixer,
-    /// A Mamba block beside the mixer, which adds to its output
-    /// (Falcon-H1).
-    pub beside: Option<Ssm>,
+    /// What runs beside the mixer, when it is attention.
+    pub beside: Option<Beside>,
     /// Attention heads. Zero in convolution blocks.
     pub n_head: usize,
     /// Key and value heads. Fewer than `n_head` when query heads share them
@@ -849,6 +858,19 @@ impl LayerSpec {
             n_ff: 0,
             n_ff_expert: 0,
         }
+    }
+
+    /// The shape of the layer's Mamba block, which is its mixer or beside it.
+    pub fn ssm(&self) -> Option<Ssm> {
+        match (self.mixer, self.beside) {
+            (Mixer::Mamba(ssm), _) | (_, Some(Beside::Mamba(ssm))) => Some(ssm),
+            _ => None,
+        }
+    }
+
+    /// Whether the layer has a short convolution, as its mixer or beside it.
+    pub fn convolves(&self) -> bool {
+        self.mixer == Mixer::ShortConv || self.beside == Some(Beside::ShortConv)
     }
 
     /// Width of the query projection: all heads side by side.
@@ -1088,6 +1110,8 @@ pub struct Config {
     /// Every block has experts beside its feed-forward network, which read
     /// the block's input (Arctic).
     pub experts_beside: bool,
+    /// The values of the first block join those of every other one (Quark).
+    pub first_values: bool,
     /// The settings of RWKV blocks, for RWKV models.
     pub rwkv: Option<Rwkv>,
     /// Inkling 2's settings, for Inkling models.
@@ -1225,6 +1249,7 @@ impl Config {
             halves: false,
             routing: None,
             experts_beside: false,
+            first_values: false,
             rwkv: None,
             inkling: None,
             hyper: None,
@@ -1260,6 +1285,43 @@ impl Config {
     /// Reads the configuration of a model file. `n_vocab` comes from the
     /// tokenizer, which is loaded first.
     pub fn from_gguf(file: &Gguf, n_vocab: usize) -> Result<Config> {
+        Config::read(file, n_vocab, false)
+    }
+
+    /// Whether a file has blocks for multi-token prediction and none of the
+    /// model that they are for. llama.cpp's converter writes such files, named
+    /// `mtp-<model>.gguf`.
+    pub fn is_predictor(file: &Gguf) -> bool {
+        let arch = file.get_str("general.architecture").unwrap_or("");
+        let block = Meta { file, arch }.predictor();
+        let first = |tensor: &TensorInfo| tensor.name.starts_with("blk.0.");
+        block.is_some_and(|block| block > 0) && !file.tensors().iter().any(first)
+    }
+
+    /// The block that a file may have for multi-token prediction, and the
+    /// configuration of a draft model with this block alone. The first one,
+    /// where there are several. `None` for a file without one, and for those
+    /// that this engine does not run.
+    pub fn of_predictor(file: &Gguf, n_vocab: usize) -> Result<Option<(usize, Config)>> {
+        let arch = file.get_str("general.architecture").unwrap_or("");
+        let meta = Meta { file, arch };
+        let Some(block) = meta.predictor() else {
+            return Ok(None);
+        };
+        let Some(draft) = Draft::predictor(arch, block, meta.required("embedding_length")?) else {
+            return Ok(None);
+        };
+        // The rules see it as one more layer of the model.
+        let mut config = Config::read(file, n_vocab, true)?;
+        config.layers = vec![config.layers.swap_remove(block)];
+        config.n_layer = 1;
+        config.draft = Some(draft);
+        Ok(Some((block, config)))
+    }
+
+    /// Reads the configuration of the layers, and `with_predictors` of the
+    /// blocks for multi-token prediction as well.
+    fn read(file: &Gguf, n_vocab: usize, with_predictors: bool) -> Result<Config> {
         let arch = file
             .get_str("general.architecture")
             .ok_or_else(|| Error::format("the file does not name its architecture"))?
@@ -1275,12 +1337,13 @@ impl Config {
         let n_ctx_train = meta.required("context_length")?;
         let n_embd = meta.required("embedding_length")?;
         // A file with multi-token prediction counts its extra blocks as
-        // layers. They come last, and this engine does not run them.
+        // layers. They come last, and are no part of the model itself.
         let blocks = meta.required("block_count")?;
-        let n_layer = blocks
+        let trained = blocks
             .checked_sub(meta.prediction_blocks(blocks))
             .filter(|&layers| layers > 0)
             .ok_or_else(|| Error::format("more prediction blocks than blocks"))?;
+        let n_layer = if with_predictors { blocks } else { trained };
         // Guard the sizes that later multiply into buffer lengths. Two of them
         // do in 32 bits.
         let plausible = |what: &str, value: usize, most: usize| match value > most {
@@ -1375,7 +1438,11 @@ impl Config {
             })
             .collect();
         let mut config = Config {
-            norm_eps: meta.f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
+            // Files of the first Qwen and of EXAONE may name the other one.
+            norm_eps: meta
+                .f32("attention.layer_norm_rms_epsilon")
+                .or_else(|| meta.f32("attention.layer_norm_epsilon"))
+                .unwrap_or(1e-5),
             rope_attn_factor: meta.rope_attn_factor(),
             long_context_after: meta
                 .usize("rope.scaling.original_context_length")
@@ -1494,7 +1561,8 @@ impl Config {
                 self.n_vocab
             )));
         }
-        if self.conv_kernel == 1 || self.conv_kernel > 64 {
+        let convolves = self.layers.iter().any(LayerSpec::convolves);
+        if self.conv_kernel == 1 || self.conv_kernel > 64 || (convolves && self.conv_kernel == 0) {
             return Err(Error::format(format!(
                 "a short convolution of {} positions",
                 self.conv_kernel
@@ -1508,10 +1576,17 @@ impl Config {
         self.post_norm_eps.unwrap_or(self.norm_eps)
     }
 
-    /// The width of a row of media: the embedding, and the rows that the
+    /// The width of a row of an image: the embedding, and the rows that the
     /// deepstack blocks add after it.
     pub fn media_width(&self) -> usize {
         self.n_embd * (1 + self.deepstack)
+    }
+
+    /// Whether the model reads rows of media of this width. Those that are
+    /// the embedding alone, as Qwen3-Omni's and Clef Omni's of sounds are,
+    /// bring nothing to the deepstack blocks.
+    pub fn takes_media_of(&self, width: usize) -> bool {
+        width == self.media_width() || width == self.n_embd
     }
 
     /// The widest of each per-layer size, for sizing buffers.

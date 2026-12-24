@@ -49,6 +49,12 @@ def check(model_path):
     assert session.generate(text, max_tokens=24, temperature=0) == first
     print("generate:", repr(first))
 
+    # A model that has a block of its own to guess with writes the same.
+    ahead = model.session(n_ctx=512, threads=2)
+    print("prediction block:", ahead.use_predictor())
+    assert ahead.generate(text, max_tokens=24, temperature=0) == first
+    ahead.close()
+
     # The same as a request, whose prompt the context still has.
     reply = session.request(prompt=text, max_tokens=24, temperature=0)
     assert reply["text"] == first and not reply["reasoning"] and not reply["tool_calls"]

@@ -46,11 +46,11 @@ const DELTA_ROWS: u32 = 4;
 pub fn mixer_width(config: &Config) -> usize {
     let widths = config.layers.iter().map(|layer| {
         let mamba = |ssm: &Ssm| ssm.inner + ssm.conv_channels() + ssm.heads();
-        match (layer.mixer, layer.beside) {
-            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => mamba(&ssm),
-            (Mixer::ShortConv, _) => 3 * config.n_embd,
-            (Mixer::DeltaNet(shape), _) => shape.conv_channels() + shape.value_dim(),
-            (Mixer::Lightning(shape), _) => 3 * shape.heads * shape.width,
+        match (layer.ssm(), layer.mixer) {
+            (Some(ssm), _) => mamba(&ssm),
+            (_, Mixer::ShortConv) => 3 * config.n_embd,
+            (_, Mixer::DeltaNet(shape)) => shape.conv_channels() + shape.value_dim(),
+            (_, Mixer::Lightning(shape)) => 3 * shape.heads * shape.width,
             _ => 0,
         }
     });

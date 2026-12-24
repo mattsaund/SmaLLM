@@ -92,14 +92,8 @@ impl ZacWave {
     /// mixes two waves with an odd number of taps, and the resampler makes
     /// 735 samples of each 736 and the samples around them.
     pub(crate) fn bind(projector: &Projector) -> Result<ZacWave> {
-        let file = projector.gguf();
-        let dims = |name: &str| -> Result<Vec<usize>> {
-            file.tensor(name)
-                .map(|tensor| tensor.dims.clone())
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))
-        };
         let mixer_name = format!("{PREFIX}.mixer.weight");
-        let taps = match dims(&mixer_name)?[..] {
+        let taps = match projector.shape(&mixer_name)? {
             [taps, 2] if taps % 2 == 1 => taps,
             _ => {
                 return Err(Error::format(
@@ -108,7 +102,7 @@ impl ZacWave {
             }
         };
         let kernel_name = format!("{PREFIX}.resample.weight");
-        let kernel_len = match dims(&kernel_name)?[..] {
+        let kernel_len = match projector.shape(&kernel_name)? {
             [len, outputs] if outputs == RATE_OUT && len >= RATE_IN && (len - RATE_IN) % 2 == 0 => {
                 len
             }

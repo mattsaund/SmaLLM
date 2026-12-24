@@ -1,4 +1,4 @@
-.TH SMALLM 1 "" "smallm 0.8.3" "User Commands"
+.TH SMALLM 1 "" "smallm 0.8.4" "User Commands"
 .SH NAME
 smallm \- a small, fast engine for language models
 .SH SYNOPSIS
@@ -60,7 +60,7 @@ Each command's options, as 'smallm <command> \-\-help' lists them.
 .SS smallm run
 .B smallm run <model> [prompt] [options]
 .PP
-Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-image, a model that sees answers about images, and with \-\-audio, a model that hears writes sounds down when there is no prompt. Their encoders, an mmproj file, are found next to the model, or named with \-\-mmproj. In a chat, /image shows an image with the next message.
+Answers the prompt and exits. Without a prompt, opens a chat. The model is a .gguf file or the name of a downloaded model. With \-\-image, a model that sees answers about images, and with \-\-audio, a model that hears writes sounds down when there is no prompt. Their encoders, an mmproj file, are found next to the model, or named with \-\-mmproj. In a chat, /image shows an image with the next message. With \-\-speech, a model that speaks says its answer as well.
 .TP
 \fB\-n\fR, \fB\-\-max\-tokens\fR \fIvalue\fR
 Stop after this many tokens, reasoning included unless \-\-reasoning\-budget is given (default: no limit)
@@ -96,10 +96,10 @@ Threads to read prompts with (default: every core, or \-\-threads when set)
 Context window in tokens (default: the model's, up to 4096)
 .TP
 \fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
-Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+Prompt tokens evaluated together (default: 64, or 128 for models with experts, twice that on more than 8 threads, 512 on a GPU)
 .TP
 \fB\-\-cache\-type\fR \fIvalue\fR
-What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+What the key/value cache keeps: f16 (default), q8 (about half the memory), q4 (about a third) or f32 (exact)
 .TP
 \fB\-\-device\fR \fIvalue\fR
 Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
@@ -111,10 +111,10 @@ Layers that run on the GPU, counted from the model's end (default: as many as fi
 Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
 .TP
 \fB\-\-mlock\fR
-Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -141,7 +141,7 @@ Drop tokens below this share of the best (default: the model's, else 0.05)
 Penalty on recent tokens, 1 for none (default: the model's, else 1.0)
 .TP
 \fB\-\-repeat\-last\-n\fR \fIvalue\fR
-Tokens the penalties look back (default: the model's, else 64)
+Tokens the penalties look back, \-1 for all (default: the model's, else 64)
 .TP
 \fB\-\-typical\fR \fIvalue\fR
 Keep tokens of typical surprise up to this mass, 1 for all (default: 1)
@@ -219,10 +219,10 @@ Keep the answer to JSON that follows this schema ({} for any object)
 Keep the answer to JSON that follows the schema in a file
 .TP
 \fB\-\-draft\-max\fR \fIvalue\fR
-Tokens to guess ahead from what the context and the grammar say, 0 for none. Guesses are checked, so they change the speed and not the answer (default: 6)
+The most tokens to guess ahead at a time, 0 for none. Guesses are checked, so they change the speed and not the answer. They come from the context, and from the model's own block for multi\-token prediction if its file has one (default: 15)
 .TP
 \fB\-\-model\-draft\fR \fIvalue\fR
-A small model with the same vocabulary that guesses tokens ahead
+A small model with the same vocabulary that guesses tokens ahead, or one that was made for this model
 .TP
 \fB\-\-template\fR \fIvalue\fR
 A built\-in chat format instead of the model's own template: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4\-mini, zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv\-world
@@ -240,7 +240,7 @@ Use the built\-in chat format the model's template is recognized as, if there is
 Complete the prompt as plain text, with no chat format
 .TP
 \fB\-\-think\fR \fIvalue\fR
-Whether a reasoning model thinks first: on or off, or low, medium or high for gpt\-oss and Inkling. gpt\-oss cannot turn it off (default: as the model does)
+Whether a reasoning model thinks first: on or off, or low, medium, high or max for those that know levels, such as gpt\-oss, Inkling and Muse. gpt\-oss and Muse Glimmer cannot turn it off (default: as the model does)
 .TP
 \fB\-\-reasoning\-budget\fR \fIvalue\fR
 End the reasoning after this many tokens, which \-\-max\-tokens then leaves out. \-1 for no end (default: \-1)
@@ -264,14 +264,17 @@ Draw the answer while it is filled in
 The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
 .TP
 \fB\-\-audio\fR \fIvalue\fR
-A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes
+A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes. \- reads a WAV file from standard input, which Voxtral Realtime and LFM3\-Audio write down while it is recorded
 .TP
 \fB\-\-image\fR \fIvalue\fR
 An image for the model to see, a PNG or JPEG file. May be repeated. Each <__media__> in the prompt says where the next one goes, and the others go first
+.TP
+\fB\-\-speech\fR \fIvalue\fR
+Have a model that speaks as well as it writes, such as LFM3\-Omni, say its answer too: into this WAV file, or to standard output (\-) as it is made
 .SS smallm serve
 .B smallm serve [model...] [options]
 .PP
-Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/completions and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A speech model, OuteTTS, speaks at /v1/audio/speech with its vocoder. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats. The sampling options set the defaults for requests that do not give their own.
+Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/responses and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats, and a decision model with its own decides about both. A model whose mmproj file has a synthesizer speaks at /v1/audio/speech and /tts, as smallm speak does, and so does OuteTTS with its vocoder. Conversations in real time go over a WebSocket at /v1/realtime, and live transcripts at /v1/realtime?intent=transcription. The sampling options set the defaults for requests that do not give their own.
 .TP
 \fB\-\-host\fR \fIvalue\fR
 Address to listen on (default: 127.0.0.1, this machine only)
@@ -291,17 +294,29 @@ Models that stay loaded at once, when several are served (default: 2)
 \fB\-\-slot\-save\-path\fR \fIvalue\fR
 Folder that clients may save the context to and load it from (default: none)
 .TP
+\fB\-\-spm\-infill\fR
+Have the model read what is after a gap in code before what is ahead of it, as some models prefer
+.TP
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
+.TP
+\fB\-\-mmproj\fR \fIvalue\fR
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
+.TP
+\fB\-\-voice\fR \fIvalue\fR
+Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
+.TP
+\fB\-\-voice\-text\fR \fIvalue\fR
+The words that the recording of \-\-voice says, for Drama 3, Fish S2 Pro and Qwen3\-TTS, which clone a voice better when they know them
+.TP
+\fB\-\-lang\fR \fIvalue\fR
+The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3 and LFM3\-Omni (default: the model's own, mostly English)
 .TP
 \fB\-\-vocoder\fR \fIvalue\fR
 The vocoder that makes waves of a speech model's codes, a WavTokenizer file (default: one beside the model with wavtokenizer in its name)
 .TP
 \fB\-\-speaker\fR \fIvalue\fR
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
-.TP
-\fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to generate with (default: one per performance core)
@@ -313,10 +328,10 @@ Threads to read prompts with (default: every core, or \-\-threads when set)
 Context window in tokens (default: the model's, up to 4096)
 .TP
 \fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
-Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+Prompt tokens evaluated together (default: 64, or 128 for models with experts, twice that on more than 8 threads, 512 on a GPU)
 .TP
 \fB\-\-cache\-type\fR \fIvalue\fR
-What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+What the key/value cache keeps: f16 (default), q8 (about half the memory), q4 (about a third) or f32 (exact)
 .TP
 \fB\-\-device\fR \fIvalue\fR
 Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
@@ -328,10 +343,10 @@ Layers that run on the GPU, counted from the model's end (default: as many as fi
 Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
 .TP
 \fB\-\-mlock\fR
-Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -358,7 +373,7 @@ Use the built\-in chat format the model's template is recognized as, if there is
 Complete the prompt as plain text, with no chat format
 .TP
 \fB\-\-think\fR \fIvalue\fR
-Whether a reasoning model thinks first: on or off, or low, medium or high for gpt\-oss and Inkling. gpt\-oss cannot turn it off (default: as the model does)
+Whether a reasoning model thinks first: on or off, or low, medium, high or max for those that know levels, such as gpt\-oss, Inkling and Muse. gpt\-oss and Muse Glimmer cannot turn it off (default: as the model does)
 .TP
 \fB\-\-reasoning\-budget\fR \fIvalue\fR
 End the reasoning after this many tokens, which \-\-max\-tokens then leaves out. \-1 for no end (default: \-1)
@@ -379,7 +394,7 @@ Drop tokens below this share of the best (default: the model's, else 0.05)
 Penalty on recent tokens, 1 for none (default: the model's, else 1.0)
 .TP
 \fB\-\-repeat\-last\-n\fR \fIvalue\fR
-Tokens the penalties look back (default: the model's, else 64)
+Tokens the penalties look back, \-1 for all (default: the model's, else 64)
 .TP
 \fB\-\-typical\fR \fIvalue\fR
 Keep tokens of typical surprise up to this mass, 1 for all (default: 1)
@@ -445,10 +460,10 @@ Lower the score of every recently used token (default: 0)
 Seed of the random draw (default: random)
 .TP
 \fB\-\-draft\-max\fR \fIvalue\fR
-Tokens to guess ahead from what the context and the grammar say, 0 for none. Guesses are checked, so they change the speed and not the answer (default: 6)
+The most tokens to guess ahead at a time, 0 for none. Guesses are checked, so they change the speed and not the answer. They come from the context, and from the model's own block for multi\-token prediction if its file has one (default: 15)
 .TP
 \fB\-\-model\-draft\fR \fIvalue\fR
-A small model with the same vocabulary that guesses tokens ahead
+A small model with the same vocabulary that guesses tokens ahead, or one that was made for this model
 .SS smallm pull
 .B smallm pull <user/repo>[:quantization]
 .PP
@@ -505,10 +520,10 @@ Threads to read prompts with (default: every core, or \-\-threads when set)
 Context window in tokens (default: the model's, up to 4096)
 .TP
 \fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
-Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+Prompt tokens evaluated together (default: 64, or 128 for models with experts, twice that on more than 8 threads, 512 on a GPU)
 .TP
 \fB\-\-cache\-type\fR \fIvalue\fR
-What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+What the key/value cache keeps: f16 (default), q8 (about half the memory), q4 (about a third) or f32 (exact)
 .TP
 \fB\-\-device\fR \fIvalue\fR
 Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
@@ -520,10 +535,10 @@ Layers that run on the GPU, counted from the model's end (default: as many as fi
 Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
 .TP
 \fB\-\-mlock\fR
-Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -532,9 +547,13 @@ A control vector for the model, a GGUF file, or file:scale
 .PP
 Lists the GPUs that models can run on, by the numbers that \-\-device takes.
 .SS smallm perplexity
-.B smallm perplexity <model> \-f <text file> [options]
+.B smallm perplexity <model> \-f <file> [options]
 .PP
 Measures how well a model predicts a text: the perplexity, lower is better. The text is read in chunks of \-\-ctx tokens (default: 512), and the second half of each is scored, as llama.cpp's llama\-perplexity does.
+.PP
+With \-\-hellaswag, \-\-winogrande or \-\-multiple\-choice the file has questions with several answers, and it says how many the model gets right.
+.PP
+\-\-save\-logits and \-\-kl\-divergence tell what quantizing costs: run the first on the unquantized model, and the second on the others.
 .TP
 \fB\-f\fR, \fB\-\-file\fR \fIvalue\fR
 The text, or '\-' for standard input
@@ -544,6 +563,24 @@ The text itself
 .TP
 \fB\-\-chunks\fR \fIvalue\fR
 Stop after this many chunks (default: all of the text)
+.TP
+\fB\-\-save\-logits\fR \fIvalue\fR
+Keep the model's probabilities in this file, to measure other formats of it by
+.TP
+\fB\-\-kl\-divergence\fR \fIvalue\fR
+Measure how far the model is from the probabilities in this file, on the text they are of
+.TP
+\fB\-\-hellaswag\fR
+Ask HellaSwag's questions, a text with six lines for each
+.TP
+\fB\-\-winogrande\fR
+Ask WinoGrande's questions, a CSV file
+.TP
+\fB\-\-multiple\-choice\fR
+Ask questions from llama.cpp's binary files, or from lines of JSON
+.TP
+\fB\-\-tasks\fR \fIvalue\fR
+How many questions to ask (default: 400 of HellaSwag's, or all)
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to generate with (default: one per performance core)
@@ -555,10 +592,10 @@ Threads to read prompts with (default: every core, or \-\-threads when set)
 Context window in tokens (default: the model's, up to 4096)
 .TP
 \fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
-Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+Prompt tokens evaluated together (default: 64, or 128 for models with experts, twice that on more than 8 threads, 512 on a GPU)
 .TP
 \fB\-\-cache\-type\fR \fIvalue\fR
-What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+What the key/value cache keeps: f16 (default), q8 (about half the memory), q4 (about a third) or f32 (exact)
 .TP
 \fB\-\-device\fR \fIvalue\fR
 Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
@@ -570,10 +607,10 @@ Layers that run on the GPU, counted from the model's end (default: as many as fi
 Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
 .TP
 \fB\-\-mlock\fR
-Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale
@@ -602,7 +639,7 @@ Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with
 The texts are ids of tokens, with spaces in between
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .SS smallm rerank
 .B smallm rerank <model> <query> <document>...
 .PP
@@ -618,11 +655,13 @@ Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with
 The texts are ids of tokens, with spaces in between
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .SS smallm speak
 .B smallm speak <model> [text] [options]
 .PP
-Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input.
+smallm speak <model> \-\-audio FILE [options]
+.PP
+Says the text with a speech model and writes the sound to a file. Without a text, it reads standard input. With \-\-audio it answers a recording, and prints what it says.
 .PP
 Most models speak through the synthesizer in their mmproj file:
 .TP
@@ -648,13 +687,13 @@ many languages, in a cloned voice or one described in parentheses
 English, in the voice of its file or a cloned one
 .TP
 \fBFish S2 Pro\fR
-many languages, in a voice of its own or a cloned one
+many languages, several speakers in a text, or a cloned voice
 .TP
 \fBDrama 3\fR
 many languages, up to 16 speakers in a text, or a cloned voice
 .TP
 \fBLFM3\-Omni\fR
-English, in a voice of its own
+18 languages, in a female or a male voice
 .TP
 \fBSoprano\fR
 English, in a voice of its own
@@ -664,10 +703,16 @@ songs in stereo, of a style and lyrics, with a score it writes first
 .TP
 \fBMiniMax Music 3\fR
 songs in stereo, of a style and lyrics, up to six minutes
+.TP
+\fBHibiki, Moshi\fR
+what they hear in \-\-audio: Hibiki says French in English, Moshi answers
 .PP
 OuteTTS 0.2 and 0.3 speak English through a vocoder, WavTokenizer. Kokoro, tiny\-voca and ZONOS3 write numbers and symbols out as words. Give the others words.
 .PP
 The text of a song has a line [Tags], the style, a line [Lyrics] and the words. YuE2 also takes a score to sing, under a line [ABC].
+.TP
+\fB\-\-audio\fR \fIvalue\fR
+A recording to answer in place of a text, a WAV file, for Hibiki and Moshi, which speak while they listen
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
 The file to write: a WAV file, or raw 16\-bit samples if it ends in .pcm or .raw. \- writes WAV to standard output (default: speech.wav)
@@ -682,19 +727,22 @@ The synthesizer that makes the sound of a model other than OuteTTS, its mmproj f
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-\-voice\fR \fIvalue\fR
-Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
+Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
 .TP
 \fB\-\-voice\-text\fR \fIvalue\fR
-The words that the recording of \-\-voice says, for Drama 3 and Fish S2 Pro, which clone a voice better when they know them
+The words that the recording of \-\-voice says, for Drama 3, Fish S2 Pro and Qwen3\-TTS, which clone a voice better when they know them
 .TP
 \fB\-\-score\fR \fIvalue\fR
 Write the score of YuE2's song to this file, in ABC notation
 .TP
 \fB\-\-lang\fR \fIvalue\fR
-The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS and ZONOS3 (default: the model's own, mostly English)
+The language of the text, by a code such as en, en\-gb or de, for Kokoro, Qwen3\-TTS, ZONOS3 and LFM3\-Omni (default: the model's own, mostly English)
 .TP
 \fB\-\-speed\fR \fIvalue\fR
-How fast to speak, 1 for the voice's own pace, for Kokoro and tiny\-voca (default: 1)
+How fast to speak, 1 for the voice's own pace, for Kokoro, tiny\-voca and ZONOS3 (default: 1)
+.TP
+\fB\-\-loudness\fR \fIvalue\fR
+How loud to speak, in LUFS such as \-23, for ZONOS3 (default: the model's own)
 .TP
 \fB\-\-steps\fR \fIvalue\fR
 The steps that turn noise into sound, for YuE2, MiniMax Music 3 and VoxCPM2. Fewer are faster and less accurate (default: the model's own: 32, 30 and 10)
@@ -717,6 +765,9 @@ Seed of the random draw (default: random)
 \fB\-\-guide\fR
 Start each word with its own first token, so that none is left out or made up
 .TP
+\fB\-\-stream\fR
+With \-o \-, write the sound while the rest is still made, for a player that reads from a pipe
+.TP
 \fB\-q\fR, \fB\-\-quiet\fR
 Print nothing but errors
 .TP
@@ -730,10 +781,10 @@ Threads to read prompts with (default: every core, or \-\-threads when set)
 Context window in tokens (default: the model's, up to 4096)
 .TP
 \fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
-Prompt tokens evaluated together (default: 64, 128 for models with experts, 512 on a GPU)
+Prompt tokens evaluated together (default: 64, or 128 for models with experts, twice that on more than 8 threads, 512 on a GPU)
 .TP
 \fB\-\-cache\-type\fR \fIvalue\fR
-What the key/value cache keeps: f16 (default), q8 (about half the memory) or f32 (exact)
+What the key/value cache keeps: f16 (default), q8 (about half the memory), q4 (about a third) or f32 (exact)
 .TP
 \fB\-\-device\fR \fIvalue\fR
 Where to run: cpu, auto, or GPUs by their numbers in 'smallm devices', such as 1 or 1,2. auto takes the graphics cards, if the model runs on them (default: auto)
@@ -745,10 +796,10 @@ Layers that run on the GPU, counted from the model's end (default: as many as fi
 Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
 .TP
 \fB\-\-mlock\fR
-Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file
+Read the whole model into memory at load and keep it there, for slow storage. Needs a locked\-memory limit (ulimit \-l) as large as the file, but not on Windows
 .TP
 \fB\-\-lora\fR \fIvalue\fR
-A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
 .TP
 \fB\-\-control\-vector\fR \fIvalue\fR
 A control vector for the model, a GGUF file, or file:scale

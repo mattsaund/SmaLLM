@@ -13,6 +13,8 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
+use super::adapter::{Applied, Scales};
+use super::config::Config;
 use super::media::{Canvas, Layout, Media, Span, is_media};
 use super::session::{NO_TOKEN, Session};
 use crate::error::{Error, Result};
@@ -27,6 +29,9 @@ const END: u32 = 0x5d5d_5d5d;
 /// of the end. A file without media ends as files did before there was any.
 const MEDIA: u32 = 0x6d65_6469;
 
+/// The same for the scales that adapters had, in a model that has some.
+const ADAPTED: u32 = 0x6164_6170;
+
 /// The longest note kept with a context.
 const MAX_NOTE: u64 = 64 << 20;
 
@@ -38,6 +43,13 @@ pub(super) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    pub fn over(out: &'a mut dyn Write) -> Writer<'a> {
+        Writer {
+            out,
+            buffer: Vec::new(),
+        }
+    }
+
     pub fn u32(&mut self, value: u32) -> Result<()> {
         Ok(self.out.write_all(&value.to_le_bytes())?)
     }
@@ -73,6 +85,10 @@ impl<'a> Writer<'a> {
         self.slice(values, i8::to_le_bytes)
     }
 
+    pub fn u8s(&mut self, values: &[u8]) -> Result<()> {
+        Ok(self.out.write_all(values)?)
+    }
+
     pub fn f32s(&mut self, values: &[f32]) -> Result<()> {
         self.slice(values, f32::to_le_bytes)
     }
@@ -85,6 +101,13 @@ pub(super) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    pub fn over(input: &'a mut dyn Read) -> Reader<'a> {
+        Reader {
+            input,
+            buffer: Vec::new(),
+        }
+    }
+
     pub fn u32(&mut self) -> Result<u32> {
         let mut bytes = [0; 4];
         self.input.read_exact(&mut bytes)?;
@@ -95,6 +118,15 @@ impl<'a> Reader<'a> {
         let mut bytes = [0; 8];
         self.input.read_exact(&mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// A number that is 0 or 1.
+    pub fn mark(&mut self) -> Result<bool> {
+        match self.u32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(damaged()),
+        }
     }
 
     /// A number that must not be above `limit`.
@@ -133,6 +165,10 @@ impl<'a> Reader<'a> {
         self.slice(values, i8::from_le_bytes)
     }
 
+    pub fn u8s(&mut self, values: &mut [u8]) -> Result<()> {
+        Ok(self.input.read_exact(values)?)
+    }
+
     pub fn f32s(&mut self, values: &mut [f32]) -> Result<()> {
         self.slice(values, f32::from_le_bytes)
     }
@@ -167,10 +203,7 @@ impl Session {
     /// The file takes what the context takes in memory, such as 32 KB per
     /// token for Llama 3.2 1B.
     pub fn save(&self, out: &mut impl Write, note: &[u8]) -> Result<()> {
-        let mut writer = Writer {
-            out,
-            buffer: Vec::new(),
-        };
+        let mut writer = Writer::over(out);
         writer.out.write_all(MAGIC)?;
         writer.u64(self.fingerprint().0)?;
         writer.u64(note.len() as u64)?;
@@ -178,6 +211,18 @@ impl Session {
         writer.u64(self.tokens().len() as u64)?;
         writer.u32s(self.tokens())?;
         self.save_states(&mut writer)?;
+        if !self.model().adapters().is_empty() {
+            writer.u32(ADAPTED)?;
+            let runs = self.applied().runs();
+            writer.u64(runs.len() as u64)?;
+            for (start, scales) in runs {
+                writer.u64(*start as u64)?;
+                writer.f32s(scales)?;
+            }
+            let encoded = self.encoded_with();
+            writer.u32(u32::from(encoded.is_some()))?;
+            writer.f32s(encoded.map_or(&[], |scales| scales))?;
+        }
         let media = self.media_spans();
         if !media.is_empty() {
             writer.u32(MEDIA)?;
@@ -197,10 +242,7 @@ impl Session {
     /// an error that changes nothing. One that turns out to be damaged
     /// leaves an empty context.
     pub fn restore(&mut self, input: &mut impl Read) -> Result<Vec<u8>> {
-        let mut reader = Reader {
-            input,
-            buffer: Vec::new(),
-        };
+        let mut reader = Reader::over(input);
         let mut magic = [0; 8];
         reader.input.read_exact(&mut magic)?;
         if magic[..7] != MAGIC[..7] {
@@ -239,25 +281,53 @@ impl Session {
         self.reset();
         let restored = self
             .restore_states(tokens.clone(), &mut reader)
-            .and_then(|()| match reader.u32()? {
-                END => Ok(Vec::new()),
-                MEDIA => {
-                    let media = self.restore_media(&tokens, &mut reader)?;
-                    match reader.u32()? {
-                        END => Ok(media),
-                        _ => Err(damaged()),
-                    }
+            .and_then(|()| {
+                let mut kind = reader.u32()?;
+                if kind == ADAPTED {
+                    self.restore_scales(&mut reader)?;
+                    kind = reader.u32()?;
                 }
-                _ => Err(damaged()),
+                if kind == MEDIA {
+                    let media = self.restore_media(&tokens, &mut reader)?;
+                    self.set_media(media);
+                    kind = reader.u32()?;
+                }
+                match kind {
+                    END => Ok(()),
+                    _ => Err(damaged()),
+                }
             });
-        match restored {
-            Ok(media) => self.set_media(media),
-            Err(error) => {
-                self.reset();
-                return Err(error);
-            }
+        if let Err(error) = restored {
+            self.reset();
+            return Err(error);
         }
+        self.catch_up();
         Ok(note)
+    }
+
+    /// Reads the scales of adapters that [`save`](Self::save) wrote, and puts
+    /// them back.
+    fn restore_scales(&mut self, input: &mut Reader<'_>) -> Result<()> {
+        let count = self.model().adapters().list().len();
+        let scales = |input: &mut Reader<'_>| -> Result<Scales> {
+            let mut scales = vec![0.0; count];
+            input.f32s(&mut scales)?;
+            Ok(scales.into())
+        };
+        let changes = input.count(self.n_ctx())?;
+        let mut runs = Vec::new();
+        for _ in 0..changes {
+            let start = input.count(self.n_ctx())?;
+            runs.push((start, scales(input)?));
+        }
+        let applied = Applied::from_runs(runs).ok_or_else(damaged)?;
+        let encoded = match input.u32()? {
+            0 => None,
+            1 => Some(scales(input)?),
+            _ => return Err(damaged()),
+        };
+        self.set_applied(applied, encoded);
+        Ok(())
     }
 
     /// Reads the media that [`save`](Self::save) wrote, and checks that it
@@ -270,7 +340,7 @@ impl Session {
         let mut spans: Vec<Span> = Vec::with_capacity(count);
         for _ in 0..count {
             let start = input.count(tokens.len())?;
-            let media = read_media(input, config.media_width(), tokens.len())?;
+            let media = read_media(input, config, tokens.len())?;
             let end = start + media.len();
             let after = spans.last().map_or(0, Span::end);
             if start < after || end > tokens.len() {
@@ -328,9 +398,9 @@ fn save_media(out: &mut Writer<'_>, span: &Span) -> Result<()> {
     out.f32s(media.rows())
 }
 
-/// Reads what [`save_media`] wrote after the start, for a model that reads
-/// rows of media `row_width` wide, in a context of `n_ctx` places.
-fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<Media> {
+/// Reads what [`save_media`] wrote after the start, for a model with this
+/// configuration, in a context of `n_ctx` places.
+fn read_media(input: &mut Reader<'_>, config: &Config, n_ctx: usize) -> Result<Media> {
     let kind = input.u32()?;
     let width = input.count(n_ctx)?;
     let height = input.count(n_ctx)?;
@@ -350,7 +420,8 @@ fn read_media(input: &mut Reader<'_>, row_width: usize, n_ctx: usize) -> Result<
     }
     let together = input.u32()?;
     let id = input.u64()?;
-    if input.count(row_width)? != row_width || together > 1 {
+    let row_width = input.count(config.media_width())?;
+    if !config.takes_media_of(row_width) || together > 1 {
         return Err(damaged());
     }
     let len = input.count(n_ctx)?;

@@ -5,36 +5,40 @@ short version, and `man smallm` has every command, option and chat command.
 
 ## What it runs
 
-**Models.** 182 of the 183 architectures that llama.cpp b12870 names, GPT-J
-included, which llama.cpp names but cannot run. Of the 183rd, `clip`, the encoders and
-synthesizers in `mmproj` files, 93 of its 99 kinds run: every encoder of
-images and sounds, and 15 of the 21 kinds that speech models need.
+**Models.** 188 of the 191 architectures that llama.cpp b13642 names, GPT-J
+included, which llama.cpp names but cannot run. One more is `clip`, the encoders
+and synthesizers in `mmproj` files. 100 of its 104 kinds run: 79 encoders of
+images and sounds, and 21 that speech models need.
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
   Qwen-VL included), Gemma to Gemma 4 and Gemma 3n, Phi-2 to Phi-4, OLMo to
   OLMo 3, GLM-4, ERNIE 4.5, Hunyuan, EXAONE, InternLM2, MiniCPM, Command-R,
-  Granite, SmolLM3, Seed-OSS, Apertus, Nemotron, StableLM, StarCoder 1 and 2,
-  Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
+  Granite, SmolLM3, Seed-OSS, Apertus, Aion, Nemotron, StableLM, StarCoder 1
+  and 2, Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
-  GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, dots.llm1,
-  MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX, MiMo V2, Hunyuan V4,
-  DeepSeek from MoE to V4 with latent and sparse attention and
-  hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend over
-  the outputs of earlier blocks and whose middle layers run three times.
+  GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, GroveMoE,
+  Bienenelfe, Ergo, dots.llm1, MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX,
+  MiMo V2, Hunyuan V4, DeepSeek from MoE to V4 with latent and sparse attention
+  and hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend
+  over the outputs of earlier blocks and whose middle layers run three times.
 - Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
-  (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
+  (gated delta nets and attention), LFM2, LFM3 and Quark (short convolutions and
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
   attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
   RWKV-7.
-- Diffusion models (Dream, LLaDA), decision models (Clef), draft models
-  (EAGLE-3, DFlash, Gemma 4's assistant), and the text sides of image and
-  speech models.
+- Ternary models: BitNet, and Prism ML's Bonsai 2 and 2.5, whose weights are
+  stored times a Hadamard matrix.
+- Diffusion models (Dream, LLaDA), decision models (Clef, Clef 2, Clef Omni
+  and vLLM's Decision 2), draft models
+  (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's assistant, and the
+  blocks for multi-token prediction that Qwen3.5 to 3.8 have in their own files
+  or in one apart), and the text sides of image and speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS,
   VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni and Soprano
   speak through the synthesizers of their mmproj files, as `llama-tts` has them.
-  YuE2 and MiniMax Music 3 sing with theirs. Moshi's Hibiki listens and answers,
-  through the library alone.
+  YuE2 and MiniMax Music 3 sing with theirs. Hibiki, made like Moshi, says in
+  English what it hears in French.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
@@ -59,22 +63,24 @@ images and sounds, and 15 of the 21 kinds that speech models need.
 
 The engine is tested against llama.cpp on 60 models. Tokens match exactly,
 and greedy output matches up to near ties between two candidates. Every
-architecture added since 0.4.0 is also compared with llama.cpp b12870 on a
-small random model ([tools/reference](../tools/reference/README.md)). LFM3 is
-checked against llama.cpp's source.
+architecture added since 0.4.0 is also compared with llama.cpp b12870 or b13642
+on a small random model ([tools/reference](../tools/reference/README.md)).
 
 **Tokenizers.** SentencePiece, byte-level BPE with the word splitting rules
 of all 71 families llama.cpp knows, Gemma 4's, RWKV's World tokenizer, and
-the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa).
+the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa). The
+Carbon models' too, which has a token for every six bases of DNA.
 llama.cpp's own tokenizer test texts pass on every vocabulary it ships that
 uses one of these, and on RWKV's.
 
-**Weights.** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
-Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-IQ3_S, IQ4_NL and IQ4_XS, the ternary TQ1_0 and TQ2_0, MXFP4, NVFP4, and the
-1- and 2-bit Q1_0 and Q2_0.
-Dequantization is bit-exact with ggml for every format, checked by
-`tests/quant.rs`. Weights stay in the file's format and are memory mapped.
+**Weights.** F32, F16, BF16, F8_E4M3, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
+Q4_K, Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+IQ3_S, IQ4_NL and IQ4_XS, the ternary TQ1_0, TQ2_0 and PTQ1_0, MXFP4, NVFP4, and
+the 1- and 2-bit Q1_0, Q2_0 and PQ2_0.
+Dequantization is bit-exact with ggml for every format it has, checked by
+`tests/quant.rs`. PQ2_0 is Prism ML's alone, and holds the same weights as their
+Q2_0 files, number for number. Weights stay in the file's format and are memory
+mapped.
 Loading takes milliseconds and allocates no memory for weights.
 
 **Platforms.** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD
@@ -94,12 +100,15 @@ the CPU.
 built in. Sixteen formats are written out by hand for files without one that
 runs: ChatML, Llama 3, Llama 2, Mistral, Gemma, Gemma 4, Granite, Phi-3,
 Phi-4-mini, Zephyr, DeepSeek, DeepSeek V2, Kimi, OpenAI's Harmony (gpt-oss),
-RWKV World and Inkling.
+RWKV World and Inkling. System messages may stand anywhere in a chat. Where a
+template takes one at the start alone, the others are put another way.
 
 **Tool calls.** The server takes OpenAI's `tools` and answers with
-`tool_calls`. How a model writes calls is learned from its template, and they
-are held to the tools' schemas. Models whose template has no tools are told
-about them in words.
+`tool_calls`. How a model writes calls is learned from its template. Whatever
+notation that is, every call is held to the tools there are: their names, the
+arguments that are required, and the type of each value. Models whose template has
+no tools are told about them in words. A stream sends a call while the model writes
+it.
 
 ## Running models
 
@@ -120,21 +129,25 @@ stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
 and Metal, without CUDA or another toolkit to install.
 
 **Reasoning output.** For models that emit reasoning before the answer
-(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss), the chat prints it
-dimmed and keeps it out of the conversation history. Piped output omits it.
-The server returns it as `reasoning_content`, the field llama.cpp uses.
+(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon, Muse), the
+chat prints it dimmed. Piped output omits it. The server returns it as
+`reasoning_content`, the field llama.cpp uses. The model's template decides whether the model sees
+it again in later turns. Where that has a switch, it does, and
+`--chat-template-kwargs '{"preserve_reasoning": false}'` turns that off.
 `--think off` makes Qwen3, LFM3 and RWKV-7 G1 answer without reasoning, and
-`--think on` turns it on for Gemma 4. gpt-oss always reasons and takes
-`--think low`, `medium` or `high`. Inkling 2 sets its effort from the same
-choices: off is 0, which shortens its reasoning but does not end it. In the
+`--think on` turns it on for Gemma 4. gpt-oss, K2 Horizon and Muse Glimmer
+always reason and take `--think low`, `medium` or `high`, and `max` where a model
+knows of more. Inkling 2 sets its effort from the same choices: off is 0, which
+shortens its reasoning but does not end it. In the
 server, `chat_template_kwargs.enable_thinking` and `reasoning_effort` choose
 per request. `--reasoning-budget 200` ends the reasoning after 200 tokens, so
 that the answer begins.
 
 **Structured output.** `--json-schema` (`-j`) keeps an answer to JSON that
 follows a schema, and `--grammar` to a grammar in llama.cpp's GBNF notation.
+That may ask for tokens by name or number, `<think>` or `<[1000,1005-1010]>`.
 The server takes OpenAI's `response_format` and llama.cpp's `grammar` and
-`json_schema`.
+`json_schema`. A model whose template has a place for the schema is shown it.
 
 ```sh
 smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
@@ -144,15 +157,20 @@ smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
 
 **Adapters.** `--lora adapter.gguf` adds a LoRA adapter to a model, and
 `--lora adapter.gguf:0.5` half of it. `--control-vector` adds a control
-vector. Both are read in place.
+vector. Both are read in place. A server may have several adapters, and a
+request says how much of which it wants: `"lora": [{"id": 0, "scale": 0.5}]`.
+Those that it does not name are left out. `GET /lora-adapters` lists them, and
+`POST /lora-adapters` takes such a list for all requests that have none. One
+loaded with `:0` waits for a request that names it. An adapter that a sequence
+of tokens turns on (aLoRA) starts where the prompt has them last, and what the
+model read before that is used again.
 
 **Speech.** `smallm speak OuteTTS-0.2-500M "Hello there."` writes
 `speech.wav`. The model writes codes of sound, and a vocoder makes the wave:
 WavTokenizer, a file of its own, found beside the model or named with
-`--vocoder`. `smallm serve` says texts at `/v1/audio/speech` with the same
-two files. The others speak through the synthesizer in their mmproj file,
+`--vocoder`. The others speak through the synthesizer in their mmproj file,
 found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
-"Hello there."`.
+"Hello there."`. `smallm serve` says texts with the same files, see below.
 
 | Model | Languages | Voices |
 |---|---|---|
@@ -161,24 +179,28 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Pocket TTS | Those of the file | Those of its file, or cloned |
 | Qwen3-TTS | 10, with `--lang` | Cloned, or one it makes up |
 | VoxCPM2 | Many | Cloned, or described in parentheses before the text |
-| ZONOS3 | 43 | Those of its file, or cloned |
+| ZONOS3 | 43 | Those of its file, or cloned, at any `--speed` and `--loudness` |
 | Chatterbox Turbo | English | The one of its file, or cloned |
-| Fish S2 Pro | Many | Cloned, or one it makes up |
+| Fish S2 Pro | Many | Cloned, or as many as speak in the text |
 | Drama 3 | Many | Cloned, or up to 16 it makes up |
-| LFM3-Omni, Soprano | English | Their own |
+| LFM3-Omni | 18, with `--lang` | `female` or `male` |
+| Soprano | English | Its own |
 | YuE2, MiniMax Music 3 | Songs in many | What they make of the style |
+| Hibiki | French that it hears, in English | Its own |
 
 `--voice` takes the name of a voice, and a name the file does not have lists
 those it has. It also takes a WAV file of someone speaking, for the models
-that clone a voice: ten seconds are plenty. Fish S2 Pro and Drama 3 clone it
-better when `--voice-text` gives the words of the recording. Clone your own
+that clone a voice: ten seconds are plenty. Fish S2 Pro, Drama 3 and Qwen3-TTS
+clone it better when `--voice-text` gives the words of the recording, which
+Qwen3-TTS takes with a file that has the encoder for them. Clone your own
 voice, or that of someone who agreed to it. Kokoro, tiny-voca and ZONOS3 write
 numbers, money, times and dates out as words. Give the others words.
 
-Drama 3 has several people speak in one text: `"<|speaker:0|> Did you hear?
-<|speaker:1|> [laughs] No."` It and Fish S2 Pro take directions in brackets.
-A long text is spoken in parts of about 300 bytes, each with the last one and
-the first in mind, so that it can be as long as it needs to be.
+Drama 3 and Fish S2 Pro have several people speak in one text, and take
+directions in brackets: `"<|speaker:0|> Did you hear? <|speaker:1|> [laughs]
+No."` They speak a long text in parts of about 300 bytes, each with earlier
+ones in mind, so that it can be as long as it needs to be. Chatterbox Turbo
+says a long text in such parts too, each on its own.
 
 YuE2 and MiniMax Music 3 write songs of up to six minutes, in stereo. Their text
 has the style and the words under headings of their own:
@@ -206,13 +228,147 @@ a third of that and gives a rougher sound, which is enough to hear how a style
 works out. `--steps` and `--guidance`, how far the sound is steered toward the
 text, are for YuE2 and VoxCPM2 too.
 
+LFM3-Omni also takes part in a conversation: it writes an answer and says it, by
+turns of about a second. The question is a text, or a recording of someone who
+asks it:
+
+```sh
+smallm run LFM3-Omni-2B "Name a famous bridge in San Francisco." --speech answer.wav
+smallm run LFM3-Omni-2B --audio question.wav --speech - | mpv -
+```
+
+`--session talk` keeps the conversation, so that the next question can go on from
+the answer. For another language, ask for it: `-s "Always answer in German."`
+
+Hibiki and Moshi speak while they listen. `--audio` gives them a recording in
+place of a text: `smallm speak hibiki-1b --audio talk.wav -o english.wav` prints
+the English of someone who speaks French, and says it. Hibiki 1B needs 0.8
+seconds for a second of sound on 8 cores of a desktop. A recording may be as
+long as it likes, since the model looks back two minutes.
+
+Soprano, which learned from words alone, gets "Dr. Smith paid $2.5 million" as
+"doctor smith paid two point five million dollars". Numbers, dates, times,
+money, units, web addresses and common abbreviations are written out for it, in
+English.
+
+`-o - --stream` writes the sound to standard output while the rest is still
+made, so that a player at the other end of a pipe starts early:
+`smallm speak ZONOS3-Mini "Hello there." -o - --stream | mpv -`. Fish S2 Pro,
+Drama 3, Qwen3-TTS, Pocket TTS, VoxCPM2, ZONOS3 and LFM3-Omni come a third to
+half a second at a time, Kokoro, Soprano and Chatterbox Turbo a sentence or so,
+and MiniMax Music 3 a window of the song. YuE2 needs all of a song for its
+sound, which comes in pieces close to the end.
+
+**A server that speaks.** `smallm serve ZONOS3-Mini` says texts at
+`/v1/audio/speech` in OpenAI's shape and at `/tts` in llama.cpp's, a WAV file
+unless the request asks for bare samples:
+
+```sh
+curl http://127.0.0.1:8080/v1/audio/speech -o hello.wav \
+  -d '{"input": "Hello there.", "voice": "Cillian_en-Irish_M_1", "speed": 1.2}'
+```
+
+A request may give what the options of `smallm speak` give: `voice` a name
+(`GET /props` lists those there are), `lang`, `speed`, `loudness`,
+`temperature`, `top_k`, `top_p`, `seed`, `n_predict`, `flow_steps` and
+`cfg_scale`. A recording to clone comes as base64 in `speaker_ref_b64`, or as
+the file `speaker_ref` of a form, with its words in `speaker_ref_text`. The
+last one is kept, so that the next request with it does not wait for its
+encoder. `"raw_prompt": true` takes the text as the model's template would
+write it, such as phonemes for Kokoro. With `"stream_format": "audio"`, or
+`"stream": true` at `/tts`, the sound is sent as it is made. ZONOS3's starts
+after a quarter of a second on 8 cores of an i7-14700K. `--voice`,
+`--voice-text` and `--lang` of `smallm serve` are for requests that do not say.
+
+**Filling gaps in code.** Editors have a model write what is missing at the
+cursor. Models of code are trained for that, and have tokens for what is ahead
+of a gap and behind it: Qwen2.5-Coder, Granite 4.0 and StarCoder2, for example.
+`smallm serve` fills a gap at `/infill`, the endpoint of llama.cpp's server that
+llama.vim and other plugins use:
+
+```sh
+curl http://127.0.0.1:8080/infill -d '{
+  "input_prefix": "def add(a, b):\n", "input_suffix": "\nprint(add(1, 2))\n",
+  "n_predict": 32, "samplers": ["top_k", "top_p", "infill"]}'
+```
+
+`input_extra` holds other files that may help, and `prompt` how the missing part
+begins. The sampling step `infill` ends the answer where the model is no longer
+sure of it. `n_indent` ends it where the code is indented less, and
+`t_max_predict_ms` after a time. OpenAI's `/v1/completions` and Ollama's
+`/api/generate` fill a gap when the request has a `suffix`.
+
+**llama.cpp's own API.** Programs written for llama.cpp's server find its own
+endpoints here too, with the same fields and answers: `/completion`, `/infill`,
+`/embedding`, `/tokenize`, `/detokenize`, `/apply-template`, `/slots`, `/props`,
+`/lora-adapters`, `/health` and `/metrics`. A prompt may be a text, a list of tokens and texts, or
+several of either, which are answered at the same time. `n_predict: 0` reads a
+prompt ahead of the question. `id_slot` chooses the context, `cache_prompt:
+false` reads the prompt anew, `response_fields` picks what comes back,
+`return_tokens` adds the tokens, and `post_sampling_probs` gives the odds after
+the sampling steps. Those agree with llama.cpp's for every step, which a test
+checks.
+
 **Hearing.** A model that hears does it through encoders in a file of their
 own, llama.cpp's `mmproj` file. `smallm run Llama-3.2-1B --mmproj
 mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf --audio talk.wav` writes down what
 the sound says, and with a prompt answers about it. WAV files of any rate
 are read, and raw samples at 24 kHz: 16-bit ones from a `.pcm` file and
 floats from a `.f32` one. `smallm serve` with `--mmproj` hears at
-`/v1/audio/transcriptions` and in the `input_audio` parts of chats.
+`/v1/audio/transcriptions` and in the `input_audio` parts of chats. A model
+that learned to write sounds down is asked for it in the words it learned:
+LFM2.5-Audio, LFM3-Omni, Qwen3-ASR and VibeVoice-ASR. A request may name the
+`language` and give a `prompt` with names that come up, and with `stream` the
+text comes as it is written.
+
+**Writing down live.** Voxtral Realtime and LFM3-Audio write while someone
+speaks, about a second behind the voice and for as long as it goes on. With
+`--audio -` the sound is a WAV file that is still being recorded:
+
+```sh
+arecord -q -f S16_LE -r 16000 | smallm run LFM3-Audio-2B --audio -
+```
+
+Ctrl+C ends the sound, and the rest of its text is still written. Both models
+write down recordings longer than their context in the same way. LFM3-Audio also
+answers questions about a sound that fits. Voxtral Realtime only writes down.
+On 8 cores of an i7-14700K, LFM3-Audio needs a quarter of the time that the
+sound lasts ([the numbers](BENCHMARKS.md#speed)).
+
+**Conversations in real time.** `smallm serve` holds them over a WebSocket at
+`/v1/realtime`, with the events of OpenAI's Realtime API. The client sends its
+sound as it is recorded, as 16-bit samples, says that a turn is over with
+`input_audio_buffer.commit`, and asks for an answer with `response.create`:
+
+```json
+{"type": "session.update", "session": {"output_modalities": ["audio"],
+  "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}}}
+{"type": "input_audio_buffer.append", "audio": "...base64..."}
+{"type": "input_audio_buffer.commit"}
+{"type": "response.create"}
+```
+
+LFM3-Omni answers aloud, with the text of what it says. On 8 cores of an
+i7-14700K the first sound comes 0.3 seconds after a question of 3 seconds. Any
+other chat model holds a conversation in text, about sounds too if it hears.
+Tools, limits and instructions work as in chats, `response.cancel` stops an
+answer at once, and a client that says nothing takes no context from others. A
+conversation may go on for days: the oldest messages are forgotten once the
+context is full.
+Hibiki and Moshi speak while they listen: the first sound opens a response, and
+every 80 ms heard brings 80 ms of speech until `response.cancel`.
+
+With `?intent=transcription` every sound is written down instead. Voxtral
+Realtime and LFM3-Audio do that while it comes in, with
+`conversation.item.input_audio_transcription.delta` events. A commit completes a
+part of the transcript, and one with `"final": true` ends the session. Other
+models write a sound down after its commit. A session with Voxtral Realtime is
+of this kind without being asked.
+
+Sound comes in at 16 kHz unless the client says otherwise. The server does not
+find out by itself when someone stops speaking (`turn_detection`), so the client
+has to. A page of another site may only connect to a server with an API key,
+which a browser sends as the protocol `openai-insecure-api-key.` and the key.
 
 **Seeing.** A model that sees does it through its encoder of images, an
 `mmproj` file too, which `smallm pull` fetches with the model and which is
@@ -227,6 +383,38 @@ to 8 bits and loses some rows of most encoders that way. A server
 that only finds a model's encoders, without `--mmproj`, keeps the model on
 its GPU and leaves them unused there.
 
+**Decisions.** A decision model answers questions about a text with numbers and
+writes nothing. `smallm serve` asks one at `/v1/systemone`, as llama.cpp's
+server does. A `noul` question is one of yes or no, a `choice` has options, and
+a `score` has levels from the lowest to the highest:
+
+```sh
+curl localhost:8080/v1/systemone -d '{"state": "The parcel has not come.",
+  "questions": {
+    "angry": {"type": "noul", "instructions": "Is the writer angry?"},
+    "team": {"type": "choice", "instructions": "Who should answer?",
+             "criteria": {"billing": null, "shipping": "parcels and letters"}}}}'
+```
+
+Clef reads images as well, and Clef Omni sounds too, through the encoders in
+their `mmproj` file. They come as data URLs in `images` and `audio`, or in the
+messages that the state is made of, eight at most.
+
+**Measuring a model.** `smallm perplexity <model> -f text.txt` says how well a
+model predicts a text. What quantizing cost it shows in the KL divergence, for
+which the unquantized model leaves its probabilities in a file:
+
+```sh
+smallm perplexity model-f16.gguf -f text.txt --chunks 20 --save-logits model.logits
+smallm perplexity model-q4_k_m.gguf --kl-divergence model.logits
+```
+
+`--hellaswag`, `--winogrande` and `--multiple-choice` take a file of questions
+instead and say how many a model gets right. Those files, the questions picked
+with `--tasks 100` and the files of probabilities are the same as llama.cpp's.
+Questions of one's own are lines of JSON:
+`{"question": "Which is blue?", "choices": ["Snow", "The sky"], "answer": 1}`.
+
 **Settings.** Every setting has a line in one file, `smallm.conf`, named like
 its command-line option. `smallm config` shows the settings in effect and
 where the file is, and writes it with the defaults the first time.
@@ -237,7 +425,10 @@ line wins over the file.
 
 The context window has no built-in limit. The key/value cache is allocated
 in 256-token chunks as the context fills, so a large window allocates
-nothing up front.
+nothing up front. It keeps 16-bit floats. `--cache-type q8` takes 56 percent of
+that memory and `--cache-type q4` 29 percent when the context is long, both at a
+small cost in accuracy that [ARCHITECTURE.md](ARCHITECTURE.md) measures. They
+write faster too, since attention has less to read. GPUs keep 16-bit floats.
 
 ```sh
 smallm run model.gguf --ctx 262144
@@ -268,3 +459,14 @@ comes at 41 (i7-14700K, 8 threads). What conversations begin with, such as the
 same instructions, is read once and is in memory once.
 `smallm serve a.gguf b.gguf` serves both models, loaded when a request wants
 them. Clients made for Anthropic's and Ollama's APIs work too.
+
+**OpenAI's Responses API.** `/v1/responses` takes a conversation as a list of
+items: messages, reasoning, calls of tools and what those gave. Coding agents and
+other clients that speak only this API run on local models with it. An answer
+comes whole or as a stream of events. What the model thought is an item too, which
+can go back with the next request, and then the context goes on from there.
+`text.format` holds an answer to a JSON schema, `reasoning.effort` says how much to
+think, and `/v1/responses/input_tokens` counts the tokens of a request. Nothing is
+stored, so a request has to bring the whole conversation, and
+`previous_response_id` and stored files are refused with a message. Tools that run
+on OpenAI's own servers are left out.

@@ -9,12 +9,13 @@ use super::record::{
     DeviceAltup, DeviceAltupLayer, DeviceAttention, DeviceDense, DeviceExperts, DeviceFfn,
     DeviceInputs, DeviceLayer, DeviceMixer, DeviceNorm, DevicePerLayer, ExpertMap, NormKind,
 };
-use crate::model::config::{Config, LayerSpec, Mixer, Ssm};
+use crate::model::config::{Beside, Config, LayerSpec, Mixer, Ssm};
 use crate::model::head_norm::HeadNorm;
 use crate::model::rope::RopeTables;
 use crate::model::weights::{
-    Absorb, AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, ExpertMatrix, Experts,
-    FeedForward, HeadMatrix, Layer, Linear, MambaWeights, MixerWeights, MlaWeights, Norm, Weights,
+    Absorb, AttentionWeights, BesideWeights, ConvWeights, DeltaGates, DeltaWeights, Dense,
+    ExpertMatrix, Experts, FeedForward, HeadMatrix, Layer, Linear, MambaWeights, MixerWeights,
+    MlaWeights, Norm, Weights,
 };
 
 pub fn bind_norm(loader: &mut Loader, norm: &Norm) -> DeviceNorm {
@@ -66,7 +67,9 @@ pub fn bind_layer(
         _ => unreachable!("only supported blocks are bound"),
     };
     let beside = match (&layer.beside, spec.beside) {
-        (Some(w), Some(ssm)) => Some(bind_mamba(loader, w, ssm)),
+        (Some(BesideWeights::Mamba(w)), Some(Beside::Mamba(ssm))) => {
+            Some(bind_mamba(loader, w, ssm))
+        }
         _ => None,
     };
     let ffn = match &layer.ffn {

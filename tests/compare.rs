@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use smallm::decide::Decider;
 use smallm::diffuse::Diffuser;
-use smallm::model::{Asked, CacheType, Embedder, Input, Pooling, QuestionKind, Vocoder};
+use smallm::model::{
+    Asked, CacheType, DraftKind, Embedder, Input, Next, Pooling, QuestionKind, Vocoder,
+};
 use smallm::{Model, Session, SessionConfig};
 
 /// How the logits compare.
@@ -145,12 +147,11 @@ fn logits_match_the_reference() {
             found.top10
         );
     };
-    for batch in [32, 1] {
+    let against = [32, 1].map(|batch| {
         let found = agreement(&logits(&model, &ids, batch, false), &reference);
         show(&format!("batch {batch} against the reference"), &found);
-        assert!(found.cosine > 0.99, "the logits point elsewhere");
-        assert!(found.top10 >= 7, "the best tokens differ");
-    }
+        found
+    });
     // Both engines round activations before multiplying, each in its own
     // way. Float math without that rounding shows how much of the
     // difference is rounding: the reference should sit about as far from
@@ -169,6 +170,11 @@ fn logits_match_the_reference() {
     // Float math in batches only adds in another order.
     let batched = agreement(&logits(&model, &ids, 32, true), &exact);
     show("float math in batches against one by one", &batched);
+    // Only now, so that what differs is seen in full.
+    for found in against {
+        assert!(found.cosine > 0.99, "the logits point elsewhere");
+        assert!(found.top10 >= 7, "the best tokens differ");
+    }
     assert!(batched.cosine > 0.99999, "batching changes the result");
 }
 
@@ -561,6 +567,9 @@ fn decisions_match_the_reference() {
 /// SMALLM_COMPARE_DRAFT="model.gguf draft.gguf ids.txt reference.bin" \
 ///     cargo test --release --test compare -- --ignored --nocapture
 /// ```
+///
+/// Where the draft model is the model itself, its block for multi-token
+/// prediction guesses.
 #[test]
 #[ignore = "needs models and a reference file, see above"]
 fn drafts_match_the_reference() {
@@ -586,7 +595,13 @@ fn drafts_match_the_reference() {
     let model = Arc::new(Model::load(model_path).expect("the model loads"));
     let draft = Arc::new(Model::load(draft_path).expect("the draft model loads"));
     let (n_vocab, (&next, text)) = (model.config().n_vocab, ids.split_last().expect("ids"));
-    let scores = |batch: usize, exact: bool| -> Vec<f32> {
+    let own_block = draft_path == model_path;
+    // Such a block scores the tokens that are likely, and the others count as
+    // they are in the reference.
+    let head = draft.config().draft.as_ref();
+    let predicts = own_block || head.is_some_and(|draft| draft.kind == DraftKind::Predictor);
+    let mut sure = Vec::new();
+    let mut scores = |batch: usize, exact: bool| -> Vec<f32> {
         let config = SessionConfig {
             n_ctx: ids.len() + 64,
             batch,
@@ -599,18 +614,32 @@ fn drafts_match_the_reference() {
             ..Default::default()
         };
         let mut session = Session::new(Arc::clone(&model), config.clone()).expect("session");
-        let drafter = Session::for_drafting(Arc::clone(&draft), config).expect("a draft model");
-        session.set_drafter(drafter).expect("they fit");
+        if own_block {
+            let there = session
+                .use_predictor()
+                .expect("a prediction block that runs");
+            assert!(there, "no prediction block that runs");
+        } else {
+            let drafter = Session::for_drafting(Arc::clone(&draft), config).expect("a draft model");
+            session.set_drafter(drafter).expect("they fit");
+        }
         session.eval(text).expect("evaluation");
         let mut all = Vec::new();
         let count = reference.len() / n_vocab;
-        session.draft(next, count, &mut Vec::new(), &mut |scores, tokens| {
-            let mut row = vec![f32::MIN; n_vocab];
+        sure.clear();
+        session.draft(next, count, &mut Vec::new(), &mut |place| {
+            let (scores, tokens) = (place.scores, place.tokens);
+            sure.extend(place.sure.map(|sure| format!(" {sure:.5}")));
+            let mut row = match predicts {
+                true => reference[all.len()..][..n_vocab].to_vec(),
+                false => vec![f32::MIN; n_vocab],
+            };
             for (index, &score) in scores.iter().enumerate() {
                 row[tokens.get(index).map_or(index, |&token| token as usize)] = score;
             }
             all.extend(row);
-            (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            let best = (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]));
+            best.map_or(Next::Nothing, Next::Token)
         });
         all
     };
@@ -628,6 +657,10 @@ fn drafts_match_the_reference() {
         "reference against float math: max error {:.4}",
         found.max_error
     );
+    // How likely the draft model finds its guesses right, if it tells.
+    if !sure.is_empty() {
+        println!("sure{}", sure.concat());
+    }
 }
 
 /// Compares an encoder's pooled output with a reference file from
@@ -1229,7 +1262,8 @@ fn tower_codes_match_the_reference() {
 /// ```
 ///
 /// Who speaks is what `gen` was told: `REF_SPEAKER` names a recording of a
-/// voice to clone, `REF_VOICE` a voice of the file, and `REF_SPEED` the pace.
+/// voice to clone, `REF_SPEAKER_TEXT` has the words of it, `REF_VOICE` names a
+/// voice of the file, and `REF_SPEED` the pace.
 ///
 /// It holds the ids of the text to those `gen` printed, then prints where
 /// the tokens part, if they do, and how far apart the waves are, and their
@@ -1299,7 +1333,10 @@ fn speech_matches_the_reference() {
     if let Some(path) = given("REF_SPEAKER") {
         let bytes = std::fs::read(&path).expect("the recording of the voice");
         let sound = smallm::audio::wav::read_named(&bytes, &path).expect("a sound");
-        voice.clone_voice(&sound).expect("the voice is read");
+        let said = given("REF_SPEAKER_TEXT").unwrap_or_default();
+        voice
+            .clone_voice_saying(&sound, &said)
+            .expect("the voice is read");
     }
     if let Some(name) = given("REF_VOICE") {
         voice.set_voice(&name).expect("a voice of the file");
@@ -1714,43 +1751,250 @@ fn listening_matches_the_reference() {
     };
     let mut session = Session::new(Arc::clone(&model), config).expect("a session");
     let start = std::time::Instant::now();
-    let answer = listener
-        .answer(&mut session, &sound, &options, |_| true)
+    // As a stream, which llama.cpp's loop takes a recording for.
+    let mut exchange = listener.listen(&mut session, &options).expect("a stream");
+    let (mut text, mut samples) = (Vec::new(), Vec::new());
+    let mut heard = sound.samples;
+    let frame = (0.08 * f64::from(Listener::RATE)) as usize;
+    heard.resize(heard.len().div_ceil(frame) * frame, 0.0);
+    listener
+        .hear(&mut session, &mut exchange, &heard, |said| {
+            text.push(said.token);
+            samples.extend_from_slice(said.samples);
+            true
+        })
         .expect("an answer");
     let took = start.elapsed();
-    let same = answer
-        .text
-        .iter()
-        .zip(&theirs)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let same = text.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
     println!(
         "{} text tokens here, {} in llama.cpp's, the same for the first {same}",
-        answer.text.len(),
+        text.len(),
         theirs.len()
     );
-    let spoken = &answer.spoken;
     if let [out] = out {
-        let bytes: Vec<u8> = spoken
-            .samples
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(out, bytes).expect("the wave is written");
     }
     let reference = floats(reference);
     println!(
         "{:.2} s of speech in {:.2} s: over {} samples the waves agree to {:.1} dB, their spectra \
          to {:.1} dB",
-        spoken.seconds(),
+        samples.len() as f64 / f64::from(Listener::RATE),
         took.as_secs_f64(),
-        spoken.samples.len().min(reference.len()),
-        decibels(&spoken.samples, &reference),
-        spectral_decibels(&spoken.samples, &reference),
+        samples.len().min(reference.len()),
+        decibels(&samples, &reference),
+        spectral_decibels(&samples, &reference),
     );
-    assert_eq!(answer.text.len(), theirs.len(), "a token a frame");
-    assert_eq!(spoken.samples.len(), reference.len(), "as many samples");
+    assert_eq!(text.len(), theirs.len(), "a token a frame");
+    assert_eq!(samples.len(), reference.len(), "as many samples");
     assert!(same * 10 >= theirs.len() * 9, "the tokens part early");
+}
+
+/// Compares the answer of a model that writes and speaks in turns (LFM3-Omni)
+/// with llama.cpp's, from `tools/reference/gen.c`, each text token the most
+/// likely one:
+///
+/// ```sh
+/// REF_TEMP=-1 gen reply model.gguf mmproj.gguf prompt.txt mixed reference.f32 > printed.txt
+/// SMALLM_COMPARE_REPLY="model.gguf mmproj.gguf prompt.txt mixed printed.txt reference.f32" \
+///     cargo test --release --test compare -- --ignored --nocapture
+/// ```
+///
+/// `prompt.txt` holds the whole prompt, control tokens and all, and the fourth
+/// word is what `gen` was given: auto, text or mixed. The codes of the
+/// speech are drawn at the temperature of the file, which a `REF_TEMP` below
+/// zero has `gen` do too, from the seed in `REF_SEED`. A draw goes the other way
+/// where two engines round differently, and the rest of the answer with it. A
+/// seventh word names the hidden states that `gen` wrote: llama.cpp's own
+/// answer is read here then, the state after each part of it compared, and the
+/// codes drawn from llama.cpp's states.
+#[test]
+#[ignore = "needs a model, its mmproj file and reference files, see above"]
+fn replies_match_the_reference() {
+    use smallm::generate::Options;
+    use smallm::media::synth::{DepthDecoder, Frame, Mt19937, shuffle, uniform_f64};
+    use smallm::media::{Piece, Projector};
+    use smallm::model::{Input, Prompt, hash_bytes};
+    use smallm::speech::{Form, Voice};
+    let Ok(spec) = std::env::var("SMALLM_COMPARE_REPLY") else {
+        eprintln!("set SMALLM_COMPARE_REPLY to \"model mmproj prompt form printed reference\"");
+        return;
+    };
+    let paths: Vec<&str> = spec.split_whitespace().collect();
+    let [
+        model,
+        projector,
+        prompt,
+        form,
+        printed,
+        reference,
+        ref states @ ..,
+    ] = paths[..]
+    else {
+        panic!("SMALLM_COMPARE_REPLY needs six words: model, mmproj, prompt, form, printed, wave");
+    };
+    let model = Arc::new(Model::load(model).expect("model loads"));
+    let projector = Arc::new(Projector::open(projector).expect("the mmproj file loads"));
+    let depth = DepthDecoder::bind(&projector).expect("LFM3's synthesizer");
+    let voice = Voice::new(Arc::clone(&model), Arc::clone(&projector)).expect("the voice binds");
+    let prompt = std::fs::read_to_string(prompt).expect("the prompt");
+    let prompt = Prompt::from_tokens(model.tokenizer().encode(&prompt, false, true));
+    let form = match form {
+        "text" => Form::Text,
+        "mixed" => Form::Speech,
+        "auto" => Form::Any,
+        other => panic!("no form is called {other}"),
+    };
+    // Each slot of the answer: a token, or the number that the row of a frame
+    // has, which comes of its codes.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    enum Slot {
+        Token(u32),
+        Frame(u64),
+    }
+    let number = |codes: &[u32]| {
+        let bytes: Vec<u8> = codes.iter().flat_map(|code| code.to_le_bytes()).collect();
+        Slot::Frame(hash_bytes(&bytes))
+    };
+    let end = number(&vec![depth.end_code(); depth.codebooks()]);
+    let printed = std::fs::read_to_string(printed).expect("what gen printed");
+    let mut theirs: Vec<Slot> = Vec::new();
+    // The codes of each frame, none for a token.
+    let mut codes_of: Vec<Vec<u32>> = Vec::new();
+    for line in printed.lines() {
+        if let Some(token) = line.strip_prefix("token ") {
+            theirs.push(Slot::Token(token.trim().parse().unwrap()));
+            codes_of.push(Vec::new());
+        } else if line == "frame" {
+            theirs.push(end);
+            codes_of.push(vec![depth.end_code(); depth.codebooks()]);
+        } else if let Some(codes) = line.strip_prefix("wav ") {
+            let codes: Vec<u32> = codes
+                .split_whitespace()
+                .map(|c| c.parse().unwrap())
+                .collect();
+            *theirs.last_mut().expect("a frame before its codes") = number(&codes);
+            *codes_of.last_mut().expect("a frame before its codes") = codes;
+        }
+    }
+    let options = Options {
+        max_tokens: theirs.len(),
+        sampler: smallm::SamplerConfig {
+            temperature: 0.0,
+            seed: ref_seed(),
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let config = SessionConfig {
+        cache: CacheType::F16,
+        ..Default::default()
+    };
+    let mut session = Session::new(Arc::clone(&model), config).expect("a session");
+    if let [states] = states {
+        let width = model.config().n_embd;
+        let states = floats(states);
+        let mut hidden = vec![0.0f32; width];
+        let mut tokens = prompt.tokens().to_vec();
+        let opening = model.tokenizer().find(b"<|mixed_start|>");
+        tokens.extend(opening.filter(|_| form == Form::Speech));
+        session
+            .eval_hidden(Input::Tokens(&tokens), |_, row| hidden.copy_from_slice(row))
+            .expect("the prompt");
+        let mut rng = Mt19937::new(ref_seed() as u32);
+        let (mut history, mut worst) = (Vec::new(), f64::INFINITY);
+        let (mut drawn, mut all) = ([0, 0], 0);
+        for ((slot, codes), state) in theirs.iter().zip(&codes_of).zip(states.chunks_exact(width)) {
+            worst = worst.min(decibels(&hidden, state));
+            if let Slot::Token(token) = slot {
+                let keep = |_: usize, row: &[f32]| hidden.copy_from_slice(row);
+                session.eval_hidden(Input::Tokens(&[*token]), keep).unwrap();
+                continue;
+            }
+            let mut order: Vec<usize> = (0..depth.codebooks()).collect();
+            shuffle(&mut rng, &mut order);
+            let draws: Vec<f64> = (0..depth.codebooks())
+                .map(|_| uniform_f64(&mut rng, 0.0, 1.0))
+                .collect();
+            for (state, drawn) in [state, &hidden].into_iter().zip(&mut drawn) {
+                let mut draws = draws.iter();
+                let mut uniform = || *draws.next().expect("a draw for each codebook");
+                let sampling = depth.sampling();
+                let frame = depth
+                    .frame(&projector, state, &order, &history, &sampling, &mut uniform)
+                    .expect("a frame");
+                let frame = match frame {
+                    Frame::Codes(codes) => codes,
+                    Frame::End => vec![depth.end_code(); depth.codebooks()],
+                };
+                *drawn += frame.iter().zip(codes).filter(|(a, b)| a == b).count();
+            }
+            all += codes.len();
+            if codes[0] != depth.end_code() {
+                history.extend_from_slice(codes);
+            }
+            let row = depth.feedback(&projector, codes).expect("a row");
+            let keep = |_: usize, row: &[f32]| hidden.copy_from_slice(row);
+            session.eval_hidden(Input::Embeddings(&row), keep).unwrap();
+        }
+        println!(
+            "along llama.cpp's answer the states agree to {worst:.1} dB at worst. {} of {all} codes \
+             drawn from its states are the same, and {} of those drawn from the states here",
+            drawn[0], drawn[1]
+        );
+        assert!(drawn[0] * 100 >= all * 98, "the codes differ");
+        session.clear();
+    }
+    let mut samples = Vec::new();
+    let start = std::time::Instant::now();
+    let reply = voice
+        .reply(&mut session, &prompt, form, &options, |piece| {
+            samples.extend_from_slice(piece.samples);
+            true
+        })
+        .expect("an answer");
+    let took = start.elapsed();
+    let mut ours: Vec<Slot> = reply
+        .said
+        .pieces()
+        .iter()
+        .map(|piece| match piece {
+            Piece::Token(token) => Slot::Token(*token),
+            Piece::Media(media) => Slot::Frame(media.id()),
+            _ => unreachable!("an answer has tokens and rows"),
+        })
+        .collect();
+    // The token that llama.cpp adds to the prompt for the form.
+    if form == Form::Speech {
+        ours.remove(0);
+    }
+    // The token that ends an answer is not part of it here.
+    if reply.stats.finish == smallm::generate::Finish::End && theirs.len() == ours.len() + 1 {
+        theirs.pop();
+    }
+    let frames = |slots: &[Slot]| {
+        let speech = slots.iter().filter(|slot| matches!(slot, Slot::Frame(_)));
+        speech.count()
+    };
+    let same = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    println!(
+        "{} slots here with {} frames, {} with {} in llama.cpp's, the same for the first {same}, \
+         in {:.2} s, {:?}",
+        ours.len(),
+        frames(&ours),
+        theirs.len(),
+        frames(&theirs),
+        took.as_secs_f64(),
+        reply.stats.finish,
+    );
+    let reference = floats(reference);
+    println!(
+        "{} samples here and {} there: the waves agree to {:.1} dB, their spectra to {:.1} dB",
+        samples.len(),
+        reference.len(),
+        decibels(&samples, &reference),
+        spectral_decibels(&samples, &reference),
+    );
 }
 
 /// Compares the codes ZONOS3's heads read off llama.cpp's own hidden

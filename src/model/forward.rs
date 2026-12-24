@@ -43,6 +43,7 @@
 //! its math.
 
 mod altup;
+mod attend;
 mod cca;
 mod compress;
 mod cross;
@@ -74,26 +75,27 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use crate::kernels::{self, Kernels, exp_approx, tanh_approx};
-use crate::tensor::quant::dequantize_row;
 use crate::threads::{ThreadPool, default_batch_threads, default_threads};
 
 use super::Model;
 use super::config::{Activation, Config, Gating, LayerSpec, Mixer, Rope, Routing, Temperature};
 use super::context::Context;
 use super::device::Devices;
-use super::distance::{Distances, slopes, take_slope};
+use super::distance::slopes;
+use super::draft::Smear;
 use super::head_norm::HeadNorm;
-use super::matmul::{ActScratch, Engine, SharedOutput, Target};
+use super::matmul::{ActScratch, Engine, SharedOutput, TILE_BATCH, Target};
 use super::media::is_media;
 use super::profile::{Phase, Profile, lap};
 use super::rope::{RopeTables, rope_factors, rotate};
 use super::rwkv::{self, RwkvScratch};
 use super::session::SessionConfig;
 use super::weights::{
-    AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights, Norm,
-    PerLayerInputs, PerLayerWeights, Values, Weights,
+    AttentionWeights, BesideWeights, ConvWeights, Dense, ExpertNorm, Experts, FeedForward, Linear,
+    Matrix, MixerWeights, Norm, PerLayerInputs, PerLayerWeights, Values, Weights,
 };
 use altup::AltupScratch;
+use attend::{Query, RelBias, attend};
 use cca::CcaScratch;
 pub(super) use cca::{CCA_ROWS, cca_kept};
 use compress::CompressScratch;
@@ -101,7 +103,7 @@ use delta::DeltaScratch;
 use depth::DepthScratch;
 use engram::EngramScratch;
 use hyper::HyperScratch;
-use indexer::{IndexerScratch, Selection, held};
+use indexer::IndexerScratch;
 use inkling::{Buffers, InklingScratch};
 use lightning::LightningScratch;
 pub(super) use lightning::decays;
@@ -127,12 +129,23 @@ const DEFAULT_BATCH: usize = 64;
 /// to 51 percent faster than 32 for 13 to 44 MB more scratch memory.
 const DEFAULT_BATCH_EXPERTS: usize = 128;
 
+/// With more threads than this both are twice as large. Attention shares a
+/// batch out in a few pieces for each head, which are too few for more. On 20
+/// threads prompts read 2 to 16 percent faster so, for 4 to 34 MB more. A
+/// board has no more than 8.
+const FEW_THREADS: usize = 8;
+
 /// The same when layers run on a GPU.
 pub(super) const DEFAULT_BATCH_DEVICES: usize = 512;
 
 /// Rows of logits computed together when every token's are wanted. Each is
 /// a float per vocabulary entry, half a megabyte for the larger ones.
 pub(super) const LOGIT_ROWS: usize = 8;
+
+/// Rows of a batch of steps at most: the tokens of conversations that write,
+/// and the guesses after them. It has room for the largest blocks of draft
+/// models, 15 guesses.
+pub(super) const STEP_ROWS: usize = 16;
 
 /// The most likely tokens of a row whose logits [`Want::Top`] may give
 /// alone, the `TOP` of `top.comp`.
@@ -148,7 +161,8 @@ pub(super) enum Want<'e> {
     State,
     /// The logits after the last token.
     Last(&'e mut [f32]),
-    /// The logits after every token, at most [`LOGIT_ROWS`], row after row.
+    /// The logits after every token of a batch of steps, row after row. They
+    /// are what each token would get in a batch of its own, to the last bit.
     Rows(&'e mut [f32]),
     /// The same, where only the most likely tokens of each row need theirs
     /// and the others may be negative infinity: a GPU behind a slow bus
@@ -228,11 +242,15 @@ impl<'a> Part<'a> {
         }
     }
 
-    /// The same from something else than embeddings, and at a position. Such
-    /// a part makes a batch of its own.
-    pub fn from(self, start: Start<'a>, first_position: usize) -> Part<'a> {
+    /// The same from something else than embeddings. Such a part makes a
+    /// batch of its own.
+    pub fn from(self, start: Start<'a>) -> Part<'a> {
+        Part { start, ..self }
+    }
+
+    /// The same at a position that the context does not end at.
+    pub fn at(self, first_position: usize) -> Part<'a> {
         Part {
-            start,
             first_position,
             rotary: Rotary::From(first_position),
             ..self
@@ -373,12 +391,7 @@ fn split_gates(rows: &mut [f32], gates: &mut [f32], q_dim: usize, head_dim: usiz
 
 /// Reads row `row` of `matrix` as f32.
 pub(super) fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f32]) {
-    let start = matrix.offset + row * matrix.row_bytes;
-    dequantize_row(
-        matrix.ty,
-        &map.as_slice()[start..start + matrix.row_bytes],
-        out,
-    );
+    matrix.read(map, row, out);
 }
 
 /// Buffers of the attention blocks, sized for a full batch.
@@ -452,7 +465,8 @@ struct ExpertScratch {
     /// The shared expert's gate, one per row.
     shared_gates: Vec<f32>,
     /// The rows in the space the experts work in, and their output out of
-    /// it. Empty for models whose experts work on the hidden state.
+    /// it. Empty for models whose experts work on the hidden state. GroveMoE
+    /// keeps the input of its two mixtures in the latter.
     latent: Vec<f32>,
     latent_out: Vec<f32>,
     /// What routers pass on from block to block.
@@ -531,7 +545,7 @@ impl Scratch {
     fn new(model: &Model, batch: usize, slots: usize, n_ctx: usize, rope: RopeTables) -> Scratch {
         let c = model.config();
         let d = c.n_embd;
-        let conv_scratch = if c.layers.iter().any(|layer| layer.mixer == Mixer::ShortConv) {
+        let conv_scratch = if c.layers.iter().any(LayerSpec::convolves) {
             ConvScratch {
                 b: vec![0.0; batch * d],
                 c: vec![0.0; batch * d],
@@ -545,10 +559,8 @@ impl Scratch {
         let mamba = c
             .layers
             .iter()
-            .find_map(|layer| match (layer.mixer, layer.beside) {
-                (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => Some(MambaScratch::new(&ssm, batch)),
-                _ => None,
-            })
+            .find_map(LayerSpec::ssm)
+            .map(|ssm| MambaScratch::new(&ssm, batch))
             .unwrap_or_default();
         let delta = c
             .layers
@@ -622,6 +634,7 @@ impl Scratch {
                 // where they work in a space of their own.
                 let width = most(|experts, _| experts.width(), d);
                 let latent = most(|experts, _| experts.latent_width(), 0);
+                let keeps_rows = latent > 0 || routing.chunks.is_some();
                 let mut routers = experts.clone().filter_map(|(w, _)| w.depth.as_ref());
                 ExpertScratch {
                     depth: routers.next().map_or(DepthScratch::default(), |router| {
@@ -629,7 +642,7 @@ impl Scratch {
                     }),
                     shared_gates: vec![0.0; batch],
                     latent: vec![0.0; batch * latent],
-                    latent_out: vec![0.0; if latent > 0 { batch * d } else { 0 }],
+                    latent_out: vec![0.0; if keeps_rows { batch * d } else { 0 }],
                     ..ExpertScratch::new(batch * count, pairs, [width, n_ff_expert])
                 }
             }
@@ -714,9 +727,9 @@ pub(super) struct Worker {
     model: Arc<Model>,
     kernels: &'static Kernels,
     /// Threads for generating, one token at a time.
-    pool: ThreadPool,
+    pool: Arc<ThreadPool>,
     /// Threads for reading prompts, when their number differs.
-    batch_pool: Option<ThreadPool>,
+    batch_pool: Option<Arc<ThreadPool>>,
     /// Tokens evaluated together at most.
     batch: usize,
     /// One past the last block that keeps something for later tokens: a
@@ -741,13 +754,6 @@ impl Worker {
         let c = model.config();
         let rope = RopeTables::new(c, rope_factors(&model, n_ctx));
         let shares = Devices::plan(&model, config, n_ctx, &rope)?;
-        let batch = match config.batch {
-            0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
-            0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS,
-            0 => DEFAULT_BATCH,
-            chosen => chosen,
-        };
-        let batch = batch.max(c.least_batch());
         let threads = if config.threads == 0 {
             default_threads()
         } else {
@@ -758,12 +764,21 @@ impl Worker {
             (0, _) => threads,
             (chosen, _) => chosen,
         };
+        let more = if batch_threads > FEW_THREADS { 2 } else { 1 };
+        let batch = match config.batch {
+            0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
+            0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS * more,
+            0 => DEFAULT_BATCH * more,
+            chosen => chosen,
+        };
+        let batch = batch.max(c.least_batch());
         if threads > 4096 || batch_threads > 4096 || batch > 1 << 16 {
             return Err(Error::invalid("thread count or batch size out of range"));
         }
         let kernels = config.kernels.unwrap_or_else(kernels::best);
-        let pool = ThreadPool::new(threads);
-        let batch_pool = (batch_threads != threads).then(|| ThreadPool::new(batch_threads));
+        let new = |threads| Arc::new(ThreadPool::new(threads));
+        let pool = new(threads);
+        let batch_pool = (batch_threads != threads).then(|| new(batch_threads));
 
         let scratch = Scratch::new(&model, batch, threads.max(batch_threads), n_ctx, rope);
         let state_end = (0..c.n_layer)
@@ -784,6 +799,17 @@ impl Worker {
             devices,
             n_ctx,
         })
+    }
+
+    /// Runs on the threads of `other` from here on, if they are as many. A
+    /// model and its draft model take turns, and the idle threads of one would
+    /// be in the way of the other's for a moment each time.
+    pub fn share_threads(&mut self, other: &Worker) {
+        let own = (self.threads(), self.batch_threads());
+        if own == (other.threads(), other.batch_threads()) {
+            self.pool = Arc::clone(&other.pool);
+            self.batch_pool = other.batch_pool.clone();
+        }
     }
 
     /// Makes room for batches of `rows` tokens. Media whose rows attend to
@@ -841,6 +867,16 @@ impl Worker {
         &self.scratch.rope
     }
 
+    /// Rows of a batch of steps at most.
+    pub fn step_rows(&self) -> usize {
+        // GPUs have a kernel for a few rows, and more take the prompts'.
+        let most = match self.devices {
+            Some(_) => TILE_BATCH - 1,
+            None => STEP_ROWS,
+        };
+        self.batch.min(most)
+    }
+
     /// Whether the tokens of several conversations can run as one batch.
     pub fn batches_parts(&self) -> bool {
         // RWKV's and Inkling's blocks run one conversation at a time.
@@ -870,29 +906,69 @@ impl Worker {
         Some(profile)
     }
 
-    /// Multiplies the rows of `x` by `linear`, a map of `model`.
-    pub fn apply(&mut self, model: &Model, linear: &Linear, x: &[f32]) -> Vec<f32> {
+    /// Multiplies the rows of `x` by `linear`, a map of `model`, whose
+    /// adapters have these `scales`.
+    pub fn apply(&mut self, model: &Model, scales: &[f32], linear: &Linear, x: &[f32]) -> Vec<f32> {
         let rows = x.len() / linear.matrix.cols;
         let mut out = vec![0.0; rows * linear.rows];
-        let engine = Engine {
-            kernels: self.kernels,
-            pool: self.batch_pool.as_ref().unwrap_or(&self.pool),
-            map: model.gguf().mapping(),
-            adapters: model.adapters(),
-        };
+        let (engine, acts) = self.engine_for(model, scales, rows);
         let mut targets = [Target::new(linear, &mut out)];
-        engine.multiply(&mut self.scratch.acts, x, linear.matrix.cols, &mut targets);
+        engine.multiply(acts, x, linear.matrix.cols, &mut targets);
         out
     }
 
-    /// Writes the logits of rows of the final hidden state to `out`.
-    pub fn logits(&mut self, hidden: &[f32], out: &mut [f32]) {
+    /// The same with some rows of the map, those of `ranges`. For each row of
+    /// `x` there is what one range after another makes of it.
+    pub fn apply_parts(
+        &mut self,
+        model: &Model,
+        scales: &[f32],
+        linear: &Linear,
+        ranges: &[Range<usize>],
+        x: &[f32],
+    ) -> Vec<f32> {
+        let rows = x.len() / linear.matrix.cols;
+        let each: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+        let mut out = vec![0.0; rows * each];
+        let (engine, acts) = self.engine_for(model, scales, rows);
+        multiply_parts(&engine, acts, linear, ranges, x, &mut out);
+        out
+    }
+
+    /// What multiplies `rows` rows by weights of `model`. A few rows are
+    /// arithmetic and get every core. One waits on memory and gets the fast
+    /// ones, as in the forward pass.
+    fn engine_for<'w>(
+        &'w mut self,
+        model: &'w Model,
+        scales: &'w [f32],
+        rows: usize,
+    ) -> (Engine<'w>, &'w mut ActScratch) {
+        let engine = Engine {
+            kernels: self.kernels,
+            pool: match &self.batch_pool {
+                Some(batch_pool) if rows > 1 => batch_pool,
+                _ => &self.pool,
+            },
+            map: model.gguf().mapping(),
+            adapters: model.adapters(),
+            scales,
+            tiles: true,
+        };
+        (engine, &mut self.scratch.acts)
+    }
+
+    /// Writes the logits of rows of the final hidden state to `out`, with
+    /// adapters of these `scales`.
+    pub fn logits(&mut self, scales: &[f32], hidden: &[f32], out: &mut [f32]) {
         let (model, acts) = (&self.model, &mut self.scratch.acts);
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales,
+            tiles: true,
         };
         score(&engine, acts, model.config(), model.weights(), hidden, out);
     }
@@ -901,13 +977,21 @@ impl Worker {
     /// row of the final hidden state, one range after another. Only their
     /// rows of the output matrix are read, where that has a row for each
     /// token.
-    pub fn logits_among(&mut self, hidden: &[f32], ranges: &[Range<usize>], out: &mut [f32]) {
+    pub fn logits_among(
+        &mut self,
+        scales: &[f32],
+        hidden: &[f32],
+        ranges: &[Range<usize>],
+        out: &mut [f32],
+    ) {
         let (model, acts) = (&self.model, &mut self.scratch.acts);
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
             map: model.gguf().mapping(),
             adapters: model.adapters(),
+            scales,
+            tiles: true,
         };
         let (config, weights) = (model.config(), model.weights());
         let rows = hidden.len() / config.n_embd;
@@ -920,33 +1004,14 @@ impl Worker {
             out.iter_mut().zip(picked).for_each(|(o, p)| *o = *p);
             return;
         }
-        // An empty range has no rows to multiply by.
-        let parts = ranges.iter().filter(|range| !range.is_empty());
-        let mut parts: Vec<(Linear, Vec<f32>)> = parts
-            .map(|range| {
-                let part = weights.output.part(range.start, range.len());
-                (part, vec![0.0; rows * range.len()])
-            })
-            .collect();
-        let mut targets: Vec<Target<'_>> = parts
-            .iter_mut()
-            .map(|(part, scores)| Target::new(part, scores))
-            .collect();
-        engine.multiply(acts, hidden, config.n_embd, &mut targets);
-        let mut rest = &mut *out;
-        for row in 0..rows {
-            for (part, scores) in &parts {
-                let (here, after) = rest.split_at_mut(part.rows);
-                here.copy_from_slice(&scores[row * part.rows..(row + 1) * part.rows]);
-                rest = after;
-            }
-        }
+        multiply_parts(&engine, acts, &weights.output, ranges, hidden, out);
         soften(&engine, config, out);
     }
 
     /// Runs one batch through the model, the next tokens of one conversation
     /// or of several, and adds them to their contexts. Only a batch of one
-    /// part may want the output of fewer than all of its rows.
+    /// part may want the output of fewer than all of its rows. All of its
+    /// rows have adapters of the same scales, those of the first one.
     pub fn forward(&mut self, parts: &mut [Part<'_>], want: Want<'_>) {
         let Worker {
             model,
@@ -977,6 +1042,8 @@ impl Worker {
         };
         let (config, weights) = (model.config(), model.weights());
         let map = model.gguf().mapping();
+        let adapters = model.adapters();
+        let scales = Arc::clone(parts[0].context.applied.at(parts[0].first_position));
         let Scratch {
             x,
             h,
@@ -1048,12 +1115,16 @@ impl Worker {
                     let switched = config.switch.as_ref().and_then(|switch| switch.find(token));
                     let token = switched.map_or(token, |(_, embedded)| embedded);
                     read_row(map, &weights.token_embd, token as usize, row);
+                    adapters.embed(kernels, &scales, token as usize, row);
                 }
                 if scale != 1.0 {
                     row.iter_mut().for_each(|value| *value *= scale);
                 }
                 if let Some((weight, bias)) = &weights.embd_norm {
-                    rwkv::layer_norm(row, weight, bias, eps);
+                    match config.layer_norm || config.rwkv.is_some() {
+                        true => rwkv::layer_norm(row, weight, bias, eps),
+                        false => rms_norm_in_place(kernels, row, weight, eps),
+                    }
                 }
                 if config.unit_embeddings {
                     rms_norm_unit(kernels, row, eps);
@@ -1087,6 +1158,11 @@ impl Worker {
             }
             let end = part.first_position + part.rows.len();
             part.context.kv.reserve(end);
+            // The tokens after the first are guesses, and it is one itself in
+            // the eyes of a state, which takes in all of a batch or none.
+            let guesses = matches!(want, Want::Rows(_)) && part.rows.len() > 1;
+            let guessed = if guesses { part.rows.len() } else { 0 };
+            part.context.recurrent.begin(guessed);
             if let Some(given) = &mut part.context.given {
                 // Hidden states that are given of all tokens have to be
                 // computed for all.
@@ -1103,7 +1179,9 @@ impl Worker {
                 kernels,
                 pool,
                 map,
-                adapters: model.adapters(),
+                adapters,
+                scales: &scales,
+                tiles: !matches!(want, Want::Rows(_) | Want::Top(_)),
             },
             config,
             weights,
@@ -1179,6 +1257,9 @@ impl Worker {
         if hyper.is_some() {
             pass.hyper_start(x, hyper_scratch);
         }
+        // DFlash 2 has convolutions over the batch around what blocks do.
+        let smears = weights.extras.draft.as_deref();
+        let smears = smears.map_or(&[][..], |draft| &draft.smears);
         // An image of CogVLM's goes through the blocks' visual experts. It is
         // evaluated alone.
         let visual = pass.parts.iter().any(|part| part.experts);
@@ -1264,7 +1345,7 @@ impl Worker {
                 }
                 // Side by side with the mixer, the feed-forward network
                 // reads the same, or the block's input behind a norm of its
-                // own. A Mamba block beside the mixer reads the same.
+                // own. A second mixer reads the same.
                 if config.parallel {
                     let rows = run.active.start * d..run.active.end * d;
                     let out = &mut parallel[..n_active * d];
@@ -1283,6 +1364,8 @@ impl Worker {
                         *x = h * scale;
                     }
                 }
+                let around = smears.get(index).map(|[around, _]| around);
+                let added = around.map(|smear| pass.smear(smear, &mut h[..count * d]));
                 pass.lap(Phase::Norm);
                 match &layer.mixer {
                     MixerWeights::Attention(weights) => {
@@ -1306,10 +1389,26 @@ impl Worker {
                     }
                     MixerWeights::Cca(weights) => pass.cca(&run, weights, h, attention, cca),
                 }
-                if let Some(weights) = &layer.beside {
-                    pass.mamba(&run, weights, parallel, mamba);
-                    for (value, other) in h[..n_active * d].iter_mut().zip(parallel.iter()) {
-                        *value += other;
+                if let Some((smear, added)) = around.zip(added) {
+                    smear.apply(&added, true, &mut h[..n_active * d]);
+                }
+                match &layer.beside {
+                    None => {}
+                    Some(BesideWeights::Mamba(weights)) => {
+                        pass.mamba(&run, weights, parallel, mamba);
+                        for (value, other) in h[..n_active * d].iter_mut().zip(parallel.iter()) {
+                            *value += other;
+                        }
+                    }
+                    Some(BesideWeights::ShortConv(both)) => {
+                        let (weights, share) = &**both;
+                        pass.short_conv(&run, weights, parallel, conv_scratch);
+                        let rows = h[..n_active * d].chunks_exact_mut(d);
+                        for (row, others) in rows.zip(parallel.chunks_exact(d)) {
+                            for ((value, other), share) in row.iter_mut().zip(others).zip(share) {
+                                *value = other + (*value - other) * share;
+                            }
+                        }
                     }
                 }
             }
@@ -1368,6 +1467,8 @@ impl Worker {
                     *x = h * scale;
                 }
             }
+            let around = smears.get(index).map(|[_, around]| around);
+            let added = around.map(|smear| pass.smear(smear, h_active));
             pass.lap(Phase::Norm);
             pass.first = run.active.start;
             match &layer.ffn {
@@ -1381,6 +1482,9 @@ impl Worker {
                 }
                 FeedForward::None => unreachable!("Mamba blocks skip the feed-forward network"),
                 FeedForward::ChannelMix(_) => unreachable!("RWKV blocks took their own path"),
+            }
+            if let Some((smear, added)) = around.zip(added) {
+                smear.apply(&added, true, h_active);
             }
             let post_norm = layer.ffn_post_norm.as_deref();
             if let Some(hyper) = hyper {
@@ -1485,6 +1589,51 @@ impl Worker {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Multiplies the rows of `x` by some rows of a map, those of `ranges`. `out`
+/// gets for each row of `x` what one range after another makes of it.
+fn multiply_parts(
+    engine: &Engine<'_>,
+    acts: &mut ActScratch,
+    linear: &Linear,
+    ranges: &[Range<usize>],
+    x: &[f32],
+    out: &mut [f32],
+) {
+    let cols = linear.matrix.cols;
+    // An empty range has no rows to multiply by.
+    let parts = ranges.iter().filter(|range| !range.is_empty());
+    let parts: Vec<Linear> = parts
+        .map(|range| linear.part(range.start, range.len()))
+        .collect();
+    // The products of a range are side by side, so those of a single row are
+    // where they belong.
+    let rows = x.len() / cols;
+    let mut products = vec![0.0; if rows > 1 { out.len() } else { 0 }];
+    let mut rest = if rows > 1 {
+        &mut products[..]
+    } else {
+        &mut *out
+    };
+    let mut targets = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let (own, after) = rest.split_at_mut(rows * part.rows);
+        targets.push(Target::new(part, own));
+        rest = after;
+    }
+    engine.multiply(acts, x, cols, &mut targets);
+    if rows > 1 {
+        let each = out.len() / rows;
+        let mut before = 0;
+        for part in &parts {
+            let own = &products[rows * before..][..rows * part.rows];
+            for (out, own) in out.chunks_exact_mut(each).zip(own.chunks_exact(part.rows)) {
+                out[before..before + part.rows].copy_from_slice(own);
+            }
+            before += part.rows;
         }
     }
 }
@@ -1644,6 +1793,17 @@ impl Pass<'_, '_> {
 
     pub(super) fn multiply(&mut self, x: &[f32], cols: usize, targets: &mut [Target<'_>]) {
         self.engine.multiply(self.acts, x, cols, targets);
+    }
+
+    /// DFlash 2: sums up each of `rows`, which half of a layer is about to
+    /// read, with those before it. Returns the weights that this made from
+    /// them, for what the half puts out.
+    fn smear(&mut self, smear: &Smear, rows: &mut [f32]) -> Vec<f32> {
+        let d = self.config.n_embd;
+        let mut added = vec![0.0; rows.len() / d * smear.added.rows];
+        self.multiply(rows, d, &mut [Target::new(&smear.added, &mut added)]);
+        smear.apply(&added, false, rows);
+        added
     }
 
     /// Normalizes a row of the hidden state for the output, unless what made
@@ -1809,38 +1969,50 @@ impl Pass<'_, '_> {
             if wv.is_none() && values.is_none() {
                 v.copy_from_slice(k);
             }
-            for part in self.parts.iter_mut() {
-                for token in part.rows.clone() {
-                    let key = &mut k[token * kv_dim..(token + 1) * kv_dim];
-                    let value = &mut v[token * v_dim..(token + 1) * v_dim];
-                    prepare(
-                        key,
-                        &w.k_norm,
-                        rope.row(run.index, token),
-                        rope.spatial(token),
-                    );
-                    clamp(value);
-                    if config.value_norm {
-                        for head in value.chunks_exact_mut(value_dim) {
-                            rms_norm_unit(kernels, head, eps);
-                        }
+        }
+        let parts = &*self.parts;
+        let pool = self.engine.pool;
+        let (keys, vals, queries) = (
+            SharedOutput(k.as_mut_ptr()),
+            SharedOutput(v.as_mut_ptr()),
+            SharedOutput(q.as_mut_ptr()),
+        );
+        each_row(pool, count, q_dim + kv_dim + v_dim, &|token| {
+            let (angles, spatial) = (rope.row(run.index, token), rope.spatial(token));
+            if w.kv.is_some() {
+                // SAFETY: both have a row for each token of the batch, and
+                // each token goes to one thread.
+                let (key, value) = unsafe {
+                    let key = keys.slice(token * kv_dim, kv_dim);
+                    (key, vals.slice(token * v_dim, v_dim))
+                };
+                prepare(key, &w.k_norm, angles, spatial);
+                clamp(value);
+                if config.value_norm {
+                    for head in value.chunks_exact_mut(value_dim) {
+                        rms_norm_unit(kernels, head, eps);
                     }
-                    let position = part.position(token);
-                    part.context.kv.write(run.index, position, key, value);
                 }
             }
-        }
-        for (row, token) in q.chunks_exact_mut(q_dim).zip(run.active.clone()) {
-            prepare(
-                row,
-                &w.q_norm,
-                rope.row(run.index, token),
-                rope.spatial(token),
-            );
+            if !run.active.contains(&token) {
+                return;
+            }
+            // SAFETY: the same, for the tokens that have a query.
+            let row = unsafe { queries.slice((token - run.active.start) * q_dim, q_dim) };
+            prepare(row, &w.q_norm, angles, spatial);
             let grows = |temperature: &Temperature| !temperature.unrotated || spec.rope_dims == 0;
             if let Some(temperature) = config.temperature.filter(grows) {
-                let scale = temperature.at(part_of(self.parts, token).position(token));
+                let scale = temperature.at(part_of(parts, token).position(token));
                 row.iter_mut().for_each(|value| *value *= scale);
+            }
+        });
+        if w.kv.is_some() {
+            for part in self.parts.iter_mut() {
+                let (rows, first) = (part.rows.clone(), part.first_position);
+                let keys = &k[rows.start * kv_dim..rows.end * kv_dim];
+                let values = &v[rows.start * v_dim..rows.end * v_dim];
+                let cache = &mut part.context.kv;
+                cache.write_rows(pool, run.index, first, keys, values);
             }
         }
         if let Some(indexer) = indexer {
@@ -2132,6 +2304,9 @@ impl Pass<'_, '_> {
             None => self.run_experts(w, spec, routing.used, h, s),
             Some(_) => self.run_latent(w, spec, rows, s),
         }
+        if w.chunks.is_some() {
+            s.latent_out[..h.len()].copy_from_slice(h);
+        }
 
         // A shared expert sees every row, scaled by its own gate. Then the
         // chosen experts' outputs are added with their weights.
@@ -2148,6 +2323,11 @@ impl Pass<'_, '_> {
                     None => gates.fill(1.0),
                 }
                 self.dense(shared, spec, h, dense.0, dense.1);
+                if let Some(gain) = &w.shared_norm {
+                    for row in h.chunks_exact_mut(d) {
+                        rms_norm_in_place(kernels, row, gain, config.norm_eps);
+                    }
+                }
                 for (row, &g) in h.chunks_exact_mut(d).zip(gates.iter()) {
                     row.iter_mut().for_each(|value| *value *= g);
                 }
@@ -2320,8 +2500,12 @@ impl Pass<'_, '_> {
                 &mut s.bias,
             );
         }
-        if let Some(gain) = &w.post_norm {
-            self.normalize_experts(gain, out);
+        match &w.post_norm {
+            None => {}
+            Some(ExpertNorm::Shared(gain)) => self.normalize_experts(gain, out),
+            Some(ExpertNorm::Each(gains)) => {
+                self.normalize_each(gains, &s.groups, &s.group_experts, out, &mut s.bias);
+            }
         }
         self.lap(Phase::FeedForwardDown);
     }
@@ -2596,19 +2780,6 @@ fn swiglu_oai(kernels: &Kernels, gate: &mut [f32], up: &mut [f32]) {
     kernels.silu_mul(gate, up);
 }
 
-/// GELU in its exact form, with the error function, by the approximation of
-/// Abramowitz and Stegun, which is good to 1.5e-7.
-pub(super) fn gelu_exact(x: f32) -> f32 {
-    let z = (x as f64) / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let erf = (1.0 - poly * (-z * z).exp()).copysign(z);
-    (0.5 * x as f64 * (1.0 + erf)) as f32
-}
-
 /// Applies the gate of the feed-forward network: `gate = act(gate) * up`.
 /// Large batches are split between the threads.
 pub(super) fn apply_gate(
@@ -2624,8 +2795,9 @@ pub(super) fn apply_gate(
         Activation::Silu => kernels.silu_mul(gate, up),
         Activation::Gelu => kernels.gelu_mul(gate, up),
         Activation::GeluExact => {
+            kernels.gelu_exact(gate);
             for (g, &mut u) in gate.iter_mut().zip(up) {
-                *g = gelu_exact(*g) * u;
+                *g *= u;
             }
         }
         Activation::SwigluOai => swiglu_oai(kernels, gate, up),
@@ -2779,239 +2951,4 @@ pub(super) fn normalize_rows(
         let out = unsafe { out.slice(part.start, d) };
         normalize(kernels, config, &x[part], norm, out);
     });
-}
-
-/// The queries of one attention call.
-struct Query<'a> {
-    /// One row per token, all heads side by side.
-    q: &'a [f32],
-    /// The row of the batch that the first one belongs to.
-    first_row: usize,
-    /// Tokens only attend to earlier ones. Otherwise they attend to all of
-    /// the batch, which is the whole input (embedding models).
-    causal: bool,
-    /// How many positions a token may look back, itself included, or both
-    /// ways. Zero for no limit.
-    window: usize,
-    /// A window is the part of the context that the position falls in.
-    chunked: bool,
-    /// Soft cap on the scores, `cap * tanh(score / cap)`. Zero for none.
-    softcap: f32,
-    /// Each query head's sink score, when the model has them.
-    sinks: Option<&'a [f32]>,
-    /// A bias on each score from the distance between the positions
-    /// (Inkling).
-    bias: Option<RelBias<'a>>,
-    /// Each query head's slope, for a bias that grows with the distance
-    /// (ALiBi). Empty for none.
-    slopes: &'a [f32],
-    /// What an indexer chose of the visible positions, for each key/value
-    /// head. Has neither a bias nor a window beside it.
-    selection: Option<&'a Selection>,
-    /// What is added to each score for the distance (T5).
-    distances: Option<&'a Distances>,
-    /// The keys and values are those of what the encoder read (T5), or of a
-    /// model that a draft model guesses for.
-    encoded: bool,
-    /// A window that is not causal reaches to the end of the context, and
-    /// back as far as a causal one (DFlash).
-    ahead: bool,
-}
-
-impl<'a> Query<'a> {
-    /// Queries that attend to all that came before, with nothing that changes
-    /// their scores.
-    fn plain(q: &'a [f32], first_row: usize) -> Query<'a> {
-        Query {
-            q,
-            first_row,
-            causal: true,
-            window: 0,
-            chunked: false,
-            softcap: 0.0,
-            sinks: None,
-            bias: None,
-            slopes: &[],
-            selection: None,
-            distances: None,
-            encoded: false,
-            ahead: false,
-        }
-    }
-}
-
-/// Inkling's bias on each score from the distance between the positions.
-/// A head's relative query dots with the table's row for the distance, and
-/// distances past the table get none. The head's own sink score is taken
-/// off every score, which makes it a sink next to the zero sink the query
-/// adds. None of it is scaled: llama.cpp adds it to the mask, which joins
-/// the scores after their scale.
-struct RelBias<'a> {
-    /// Relative queries: one row per token, `len` floats per head, the
-    /// heads side by side.
-    queries: &'a [f32],
-    /// Each token's sink score per head.
-    sinks: &'a [f32],
-    /// `len` weights per distance.
-    table: &'a [f32],
-    len: usize,
-}
-
-/// Computes attention for every token and head of `query`, reading the
-/// keys and values of cache layer `layer`.
-///
-/// For one head: score every visible position by the dot product of the
-/// query with that position's key, turn the scores into weights with a
-/// softmax, and sum the positions' values with those weights.
-///
-/// The unit of work is one token and one key/value head. Query heads that
-/// share that head are handled together, so its keys and values are read
-/// from memory once instead of once per query head. Where that leaves
-/// threads without work, as one token does in a model with one key/value
-/// head, the query heads are split between them.
-fn attend(
-    engine: &Engine<'_>,
-    parts: &[Part<'_>],
-    layer: usize,
-    spec: &LayerSpec,
-    query: &Query<'_>,
-    slots: &Slots,
-    out: &mut [f32],
-) {
-    let kernels = engine.kernels;
-    let (head_dim, q_dim, n_kv) = (spec.head_dim, spec.q_dim(), spec.n_head_kv);
-    let (value_dim, out_dim) = (spec.value_width(), spec.out_dim());
-    let shared = spec.n_head / n_kv;
-    let groups = query.q.len() / q_dim * n_kv;
-    // Two query heads at least, since a pair costs little more than one.
-    let pieces = (engine.pool.threads() / groups.max(1)).clamp(1, shared.div_ceil(2));
-    let per_piece = shared.div_ceil(pieces);
-    let pieces = shared.div_ceil(per_piece);
-    let units = groups * pieces;
-    let output = SharedOutput(out.as_mut_ptr());
-
-    let unit = |index: usize, slot: usize| {
-        let (index, piece) = (index / pieces, index % pieces);
-        let (token, kv_head) = (index / n_kv, index % n_kv);
-        // The query heads of this unit, among the ones that share the head.
-        let heads = piece * per_piece..shared.min((piece + 1) * per_piece);
-        let group_dim = heads.len() * head_dim;
-        let row = query.first_row + token;
-        let part = part_of(parts, row);
-        let (kv, position) = (&part.context.kv, part.position(row));
-        let total = part.first_position + part.rows.len();
-        // Rows that attend to each other both ways see the rest of their part.
-        let last = match part.together {
-            true => total,
-            false => position + 1,
-        };
-        let (first, end) = match query.window {
-            0 if query.causal => (0, last),
-            0 => (0, total),
-            window if query.chunked => (position / window * window, last),
-            window if query.causal => ((position + 1).saturating_sub(window), last),
-            window if query.ahead => ((position + 1).saturating_sub(window), total),
-            // Half the window on each side.
-            window => (
-                position.saturating_sub(window / 2),
-                (position + window / 2 + 1).min(total),
-            ),
-        };
-        // Or all that the encoder read, or what of it is in the window.
-        let (kv, first, end) = match &part.context.encoded {
-            Some(encoded) if query.encoded => (&encoded.kv, first, encoded.kv.len()),
-            _ => (kv, first, end),
-        };
-        let all = first as u32..end as u32;
-        let seen = match query.selection {
-            Some(selection) => selection.of(row, kv_head),
-            None => std::slice::from_ref(&all),
-        };
-        let visible = held(seen);
-        // Each head's scores, with room for its sink at the end.
-        let stride = visible + usize::from(query.sinks.is_some());
-        // The query heads that read one key/value head sit side by side.
-        let first_head = kv_head * shared + heads.start;
-        let group = token * q_dim + first_head * head_dim;
-
-        // SAFETY: this thread is the only user of its slot, and this unit
-        // the only writer of its slice of the output.
-        let (scores, scaled) = unsafe { &mut *slots.0[slot].get() };
-        let place = token * out_dim + first_head * value_dim;
-        let out = unsafe { output.slice(place, heads.len() * value_dim) };
-
-        // Scaling the queries once is cheaper than scaling every score.
-        scaled.clear();
-        scaled.extend(
-            query.q[group..group + group_dim]
-                .iter()
-                .map(|value| value * spec.attention_scale),
-        );
-        scores.clear();
-        scores.resize(heads.len() * stride, 0.0);
-
-        kv.for_each_seen(layer, kv_head, seen, |at, keys, _| {
-            kernels.dot_rows_any(scaled, keys, head_dim, &mut scores[at..], stride);
-        });
-        for (head, head_scores) in scores.chunks_exact_mut(stride).enumerate() {
-            if let Some(bias) = &query.bias {
-                let len = bias.len;
-                let extent = bias.table.len() / len;
-                let at = token * spec.n_head + first_head + head;
-                let relative = &bias.queries[at * len..(at + 1) * len];
-                let sink = bias.sinks[at];
-                for (index, score) in head_scores[..visible].iter_mut().enumerate() {
-                    let distance = position - (first + index);
-                    let shift = if distance < extent {
-                        let row = &bias.table[distance * len..(distance + 1) * len];
-                        row.iter().zip(relative).map(|(a, b)| a * b).sum::<f32>()
-                    } else {
-                        0.0
-                    };
-                    *score += shift - sink;
-                }
-            }
-            if let Some(distances) = query.distances {
-                let scores = &mut head_scores[..visible];
-                distances.add(first_head + head, position, first, scores);
-            }
-            if query.softcap > 0.0 {
-                let cap = query.softcap;
-                head_scores[..visible]
-                    .iter_mut()
-                    .for_each(|score| *score = cap * tanh_approx(*score / cap));
-            }
-            if let Some(&slope) = query.slopes.get(first_head + head) {
-                take_slope(&mut head_scores[..visible], first, position, slope);
-            }
-            // A sink joins the softmax as one more score. Its weight is
-            // never used, so the others add up to less than one.
-            if let Some(sinks) = query.sinks {
-                head_scores[visible] = sinks[first_head + head];
-            }
-            kernels.softmax(head_scores);
-        }
-        out.fill(0.0);
-        kv.for_each_seen(layer, kv_head, seen, |at, _, values| {
-            kernels.mix_rows_any(&scores[at..], values, value_dim, out, stride);
-        });
-    };
-
-    // A unit reads about two floats per visible position and head element.
-    let longest = parts.iter().map(|part| match &part.context.encoded {
-        Some(encoded) if query.encoded => encoded.kv.len(),
-        _ => part.first_position + part.rows.len(),
-    });
-    let visible = longest.max().unwrap_or(0);
-    let visible = match (query.window, query.selection) {
-        (0, None) => visible,
-        (0, Some(selection)) => visible.min(selection.most()),
-        (window, _) => visible.min(window),
-    };
-    let work_per_unit = 2 * visible * per_piece * head_dim;
-    if units * work_per_unit <= INLINE_ATTENTION_WORK {
-        (0..units).for_each(|index| unit(index, 0));
-    } else {
-        engine.pool.run_slotted(units, &unit);
-    }
 }

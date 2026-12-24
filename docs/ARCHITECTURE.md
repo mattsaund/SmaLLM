@@ -37,6 +37,7 @@ Each module depends only on the ones below it in this list:
 | `jinja` | Runs the chat templates that model files carry. |
 | `chat` | Formats a conversation the way a model was trained on. |
 | `generate` | The generation loop: prompt in, text out. |
+| `evaluate` | Perplexity, KL divergence, and tests with questions. |
 | `speech` | Text to speech: OuteTTS's codes and their wave, and models that speak through synthesizers. |
 
 The program in `cli` and the C API in `capi` are two users of
@@ -66,11 +67,29 @@ This is why a model loads in a few milliseconds. The pages of the file are
 shared with the system's page cache, so the weights cost no memory of the
 process's own, and a second program on the same model shares them.
 
+A page that is not in the cache yet has to come from the drive, and a thread
+that meets one waits for it. On Linux and Android a thread of its own asks for
+the weights ahead of the first token, 128 KB at a time, so the drive has much
+to do at once (`Gguf::read_ahead`). Llama 3.2 1B has its first token after 0.22
+seconds in place of 0.28 that way, from an NVMe drive. The weights of experts
+are left out: a token meets a few of them, and reading them all ahead made the
+first token of LFM2 8B A1B come later. So is a model that does not fit in the
+memory that is free.
+
 A LoRA adapter is a GGUF file too, with two narrow matrices for each weight
 matrix it changes. The multiply adds their product to the matrix's output,
 one vector at a time (`model/adapter.rs`). Merging them into the weights
 would take a copy of the weights. A control vector is added to the outputs
 of the blocks.
+
+Every conversation has scales of its own for the adapters. What a context holds
+is good only for the scales it was read with, so the context knows the scales of
+each of its places (`Applied`). A new prompt goes on from the first place where
+the tokens or the scales differ, and a saved context has them in its file. In
+one batch all conversations have the same scales, and those with others wait
+their turn. An adapter that tokens turn on (aLoRA) is a change of scales in the
+middle of a prompt: nothing before the tokens, and the adapter from the first of
+them on, as PEFT trains it. llama.cpp begins one token earlier.
 
 A large model comes in several files (`name-00001-of-00004.gguf`). They are
 mapped one after another into a single range of addresses, each from a
@@ -100,6 +119,10 @@ scanners in `tokenizer/pretok.rs`, which are several times faster, and a
 test checks every scanner against its expression on thousands of texts.
 Gemma 4 has a family of its own: it splits only at newlines and merges raw
 UTF-8 bytes with spaces written as `▁`.
+
+Eighteen families have tokenizers that compose characters before anything
+else (NFC), so that an `e` and an accent after it are one `é`. `compose.rs`
+does the same, and leaves text that is composed already where it is.
 
 Embedding models bring two more kinds. WordPiece (BERT) cleans the text,
 lowercasing it and stripping accents with tables taken from llama.cpp, cuts
@@ -142,6 +165,10 @@ b c s  = h * Wb, h * Wc, h * Ws
 y      = sum over taps i of kernel[i] * (b * s)[position - taps + 1 + i]
 mix    = (c * y) * Wout
 ```
+
+Quark runs both on the same input in three of four blocks, and blends what
+they put out with a share for each channel. Its blocks also take parts of the
+first block's values for the same token (`model/forward/values.rs`).
 
 Mamba blocks (Mamba, Falcon Mamba, Mamba 2, and most blocks of Granite 4.0
 H, Jamba and Nemotron-H) carry a state of fixed size from one position to
@@ -310,11 +337,17 @@ with a scale for every 128. They all fit the same shape. `tests/quant.rs`
 checks every format against ggml's own expansion, number for number.
 
 `tensor/quant.rs` is the single description of each format's bit layout, as
-plain scalar code. The kernels for the common formats are written again
-with SIMD in `kernels/x86.rs` and `kernels/arm.rs`, and the tests hold every
-one of them to the scalar result on random blocks, on extreme values and on
-every row length. The ternary formats have no SIMD decoder. On x86 the
-scalar code decodes their blocks, and AVX2 multiplies.
+plain scalar code. All of them are written again with SIMD in
+`kernels/x86.rs` and `kernels/arm.rs`, and the tests hold every kernel to the
+scalar result on random blocks, on extreme values and on every row length.
+
+TQ1_0 packs five ternary digits in a byte, as a fraction of 256 whose first
+digit is the most significant. A digit is zero below a third and two above two
+thirds, so two comparisons count it, for every byte of a register at once.
+Three times the byte, without what goes over, is the fraction that begins with
+the next digit. PTQ1_0 packs them the same way in blocks of 128 weights, whose
+last 8 are in two bytes of four digits. PQ2_0 is Q2_0 in blocks of 128. Both
+come from Prism ML, and ggml has only the first.
 
 The low-bit formats with blocks of 256 weights (Q2_K, Q3_K, IQ1, IQ2 and
 IQ3) share one kernel shape on each CPU. Their weights are small integers
@@ -411,9 +444,14 @@ that SmaLLM runs in a few.
 fills the common formats with its own instructions. A test holds those to
 the portable fill bit for bit.
 
-Generation does not use tiles. One vector per row leaves nothing to share
-the unpacking with, and at that point speed is set by how fast memory
-delivers the weights, not by the multiply. The row kernels read each row
+Generation does not use tiles, and neither do prompts with fewer than 8
+tokens left to read. One vector per row leaves nothing to share the unpacking with, and at
+that point speed is set by how fast memory delivers the weights, not by the
+multiply. The row kernels add their floats in another order than the tiles, so
+the last digits of a result differ between the two. A prompt that is mostly in
+the context already has few tokens left to read, and may then be answered in
+other words than one that is read whole. A request that must not depend on what
+came before it sets `cache_prompt` to false. The row kernels read each row
 from start to end, one stream that the hardware prefetcher follows well.
 On NEON they take four blocks of 32 at a time and scale them together:
 four sums in the lanes of one register, four scales gathered and converted
@@ -423,15 +461,17 @@ apart came from memory 20 to 50 percent slower on a Cortex-A76.
 
 ### Rows of floats
 
-Weights that are floats, in 32 bits or 16, are multiplied as they are
-(`mul_f32` and its kin in each backend). Every output is one running sum with
-as many lanes as a register has. It is the same sum whatever else is computed
-beside it, so a token's results do not depend on its batch here either.
+Weights that are floats, in 32 bits, 16 or 8, are multiplied as they are
+(`mul_f32` and its kin in each backend). Those in 8 bits have factors beside
+them, one for a matrix or one for each of its rows, which the outputs are
+multiplied by at the end. Every output is one running sum with as many lanes as
+a register has. It is the same sum whatever else is computed beside it, so a
+token's results do not depend on its batch here either.
 
 A sum alone leaves a core waiting: a multiply-add takes four cycles, and two
 can start in each. So a batch's outputs are made in blocks whose sums fill the
 registers, three rows with four vectors on AVX2 and four with four on NEON.
-Rows of 16-bit floats are widened once for the whole batch. The inputs are
+Rows of smaller floats are widened once for the whole batch. The inputs are
 taken 1,024 at a time, which keeps the vectors in the first cache and a set of
 24 rows in the second. A lone vector meets four rows at a time, or two on ARM,
 and each row is read from its start to its end, since few long streams come
@@ -441,6 +481,29 @@ Qwen2.5 0.5B in 16-bit floats reads its prompt at 1,104 tokens per second this
 way on eight cores of an i7-14700K. One row and one vector at a time gave 532,
 and llama.cpp's 712.
 
+### Folded weights
+
+When a weight may only be -1, 0 or 1 times a scale that a group shares, one
+large weight sets the scale and its neighbors become zero. The ternary models
+of Prism ML (Bonsai 2) avoid that. Each row was multiplied by signs and by a
+Hadamard matrix, block by block, before it was rounded. All entries of such a
+matrix have the same size, so every weight is spread over its whole block and
+none stands out.
+
+Signs and a Hadamard matrix undo themselves. So a matrix times `x` is the
+stored matrix times `x` with the same signs and the same transform, and the
+weights are used as they are. `gguf/fold.rs` reads from the metadata
+(`prism.hadamard`) which matrices are stored so and how. `Engine::multiply`
+folds an input before it is rounded to 8 bits, once for all matrices that read
+it. The fast transform takes one addition per element for each time a block can
+be halved, 10 for blocks of 1,024. That is 2 percent of the time of a token
+with the 27B model, and with the rounding 6 percent of a prompt's.
+
+Adapters read the input as it is, since they are trained on weights that are not
+folded. A row that is read alone, as the embedding of a token, is folded back
+instead. The value heads of a gated delta net are in another order in the file
+than they were when its output was folded, so they change places first.
+
 ## Attention and the key/value cache
 
 Each layer stores one key and one value vector for every position it has
@@ -449,6 +512,16 @@ history: a dot product of its query with every key, then a weighted sum of
 every value. Models share one key/value head between several query heads,
 and the kernels handle all the query heads of a group in one pass over the
 keys.
+
+A prompt's tokens would each read the whole history again. They go through it
+together instead, 64 positions at a time (`forward/attend.rs`). The keys and
+values of such a block are unpacked to floats once for up to 48 queries. The
+matrix multiply of the image encoders then computes sixteen scores of six
+queries at a time, and sixteen elements of six sums. The softmax is taken
+block by block. A query keeps its highest score so far and the sums under
+weights relative to it, which shrink when a higher score comes. So a thread
+needs room for one block, however long the context is. Writing the keys and
+values is shared out as well, a head of the cache to each thread.
 
 The cache is allocated in chunks of 256 positions, as positions are filled:
 
@@ -476,20 +549,54 @@ scores are integer products. Keys are rotated before they are rounded
 (`to_q8` in `kernels/mod.rs`): the Hadamard transform spreads an element
 that stands out over the whole row, where it no longer takes the precision
 of the 31 others in its group. Queries are rotated too, so the products stay
-the same. llama.cpp does this as well. Values are not rotated, since it made
-no difference there.
+the same. llama.cpp does this as well. On Qwen3 0.6B the rounding costs three
+times as much without it. Values are not rotated, since it made no difference
+there.
 
-| Qwen3 0.6B (Q4_K_M) | f16 | q8 | q8, keys not rotated |
-|---|---|---|---|
-| Perplexity (17,340 tokens) | 32.56 | 32.55 | 32.91 |
-| Mean KL divergence from f32 | 0.0143 | 0.0186 | 0.0563 |
-| Cache for 2,048 tokens | 235 MB | 132 MB | 132 MB |
-| Prompt of 2,000 tokens, tokens/s | 752 | 687 | |
-| Generation after it, tokens/s | 56.4 | 63.0 | |
+`--cache-type q4` keeps 4-bit integers, in 29 percent of the memory when the
+context is long. Rounding each key to 4 bits as it comes ruins some models:
+the perplexity of Qwen3 0.6B goes from 24 to 111. In its first layers one of
+128 elements makes up more than nine tenths of a key, and it is nearly the
+same for every token. The error follows the size of the whole key and drowns
+what tells the tokens apart. So the cache does more (`Packed` in
+`model/kv.rs`):
 
-The 0.0143 is what any change in rounding does to this model. llama.cpp's
-8-bit cache measures 0.0178 against its own (i7-14700K, 6 threads, while the
-desktop was in use).
+- A chunk of 256 positions has 8 bits while it is written. It is packed when 32
+  more positions have followed, which is further back than a step ever goes.
+- The mean of a chunk's keys is taken out and kept once.
+- The first 4 rows of the context stay in 8 bits. Models rest most of their
+  attention on the first token, so an error there reaches every answer.
+- Values are rotated as well, and the sum of them is turned back.
+- The scale of every 32 is the best of eight attempts.
+- A chunk that is opened again, since the conversation was cut back within it,
+  knows what its rows were packed as. The rows that stay get the same bits
+  again. The start that many requests share would otherwise be rounded anew
+  for each and wear down.
+
+| Qwen3 0.6B (Q4_K_M) | f32 | f16 | q8 | q4 |
+|---|---|---|---|---|
+| Perplexity (20,480 tokens of WikiText-2) | 16.90 | 16.90 | 16.93 | 16.94 |
+| Mean KL divergence from f32 | 0 | 0.0102 | 0.0122 | 0.0156 |
+| Cache for 8,000 tokens | 1,879 MB | 940 MB | 529 MB | 276 MB |
+| Prompt of 2,000 tokens, tokens/s | | 1,140 | 1,127 | 1,087 |
+| Generation after it, tokens/s | | 64.3 | 75.1 | 81.5 |
+| Prompt of 8,000 tokens, tokens/s | | 523 | 511 | 473 |
+| Generation after it, tokens/s | | 27.6 | 37.8 | 48.0 |
+
+The 0.0102 is what any change in rounding does to this model (i7-14700K, 6
+threads, best of several runs while the desktop was in use). The same
+divergence for other models, with 8 and with 4 bits:
+
+| Model (Q4_K_M) | q8 | q4 |
+|---|---|---|
+| Llama 3.2 1B | 0.0027 | 0.0049 |
+| Qwen3.5 0.8B | 0.0035 | 0.0050 |
+| LFM2.5 1.2B | 0.0042 | 0.0059 |
+| Gemma 2 2B | 0.0055 | 0.0060 |
+| Phi-4-mini | 0.0045 | 0.0054 |
+| Granite 3.1 1B MoE | 0.0110 | 0.0139 |
+| DeepSeek Coder V2 Lite | 0.0124 | 0.0146 |
+| Gemma 3 270M | 0.0148 | 0.0259 |
 
 Layers that attend over a window (Gemma 2, 3 and 4, gpt-oss, LFM2, Inkling)
 free the chunks that fall behind it. How far back a chunk may still be
@@ -523,10 +630,17 @@ tokens after it again.
 
 A recurrent block (Mamba, RWKV) folds each token into a state of fixed
 size, a matrix per head, so it needs no cache that grows. A state cannot be
-taken apart again, though. `model/recurrent.rs` saves every block's state at
-the end of each prompt and keeps the last three. Going back into a reply
-restores the state after the prompt before it, and the reply is read again
-as one batch, which is quick.
+taken apart again, though. `model/recurrent.rs` saves every block's state
+before the last token of each prompt, and keeps one copy. Going back into a
+reply restores the state after the prompt before it, and the reply is read
+again as one batch, which is quick.
+
+Guesses are taken back at every other step, and need no copy. A block leaves
+them out of its state. It runs them through a copy of one head's matrix at a
+time, which stays in a core's cache, and keeps what each of them would put into
+the state: a key, a value and a few factors. The next batch takes in the guesses
+that stayed, before its own tokens. The state is then the one that single tokens
+would have made, to the last bit.
 
 When the window is full, the session drops the oldest tokens after a kept
 start: the first token, or the conversation's opening. The tokens after the
@@ -594,8 +708,9 @@ The loop in `generate.rs` does the bookkeeping around it:
   oldest turns are left out and the system message is kept.
 - **It keeps reasoning apart.** Thinking models write their reasoning
   between `<think>` tags, in Gemma 4's `<|channel>thought` block, in
-  Inkling 2's `<|content_thinking|>` messages or, in OpenAI's Harmony
-  format, on a channel other than the final one. A small state machine
+  Inkling 2's `<|content_thinking|>` messages, in OpenAI's Harmony format on a
+  channel other than the final one or, in Muse's messages, to themselves
+  (`to=self`). A small state machine
   follows those markers, so the reasoning can be shown faint, sent as its
   own field, or left out, and the markers never reach the output.
 
@@ -612,6 +727,21 @@ between them kept in tables. Most of a JSON document is in the same few
 states, so nearly every byte is one look at a table. The tables are dropped
 when there are more than 2,048 states, which only a grammar with long
 counted repeats reaches.
+
+GBNF can ask for tokens too, by number or by name (`<think>`). Those stand on a
+stack like a byte range does, and a token passes them as a whole. A token that
+is asked for anywhere is never met by its text, as in llama.cpp. Control tokens
+write nothing, so no class of characters lets them through, but a literal that
+spells one out, such as `"<|channel|>final<|message|>"`, is met by the tokens. A
+grammar with the tokens around the reasoning holds the reasoning as well, and
+any other the answer alone. One may also wait for a trigger: the answer is free
+until that is written, and then the grammar follows what was written since.
+
+The members of a JSON document come in the order of its schema. The arguments of
+a tool call may come in any order, each at most once, and none that is required
+may be missing at the end. Rules for every order would be too many, so there is a
+step of its own for that. While it is on a stack, the entries under it say which
+members came.
 
 The sampler picks a token freely first, and the grammar checks it, which
 takes about a microsecond. Only if it does not fit is the whole vocabulary
@@ -636,18 +766,70 @@ logits after each. The sampler then picks the tokens one by one, as always.
 The first pick that differs from the guess ends the batch, and the context
 is cut back to there.
 
-Batches of up to seven tokens are multiplied row by row, as single tokens
-are, so their logits are the same to the last bit. The random draws come in
-the same order too. An answer is the same byte for byte with and without
-guesses, which a test checks for fifteen architectures.
+A batch of guesses, a token and up to 15 after it, is multiplied row by row
+as a single token is. Tiles would be faster for so many and round in another
+way, so the batch says that it does not want them (`Engine::tiles`). Its
+logits are the same to the last bit, and the random draws come in the same
+order too. An answer is the same byte for byte with and without guesses. Tests
+check that for every architecture, and the golden tests for every real model.
 
 A guess is the only way a grammar leaves, the tokens of a draft model, or
 what followed the longest earlier match of the end of the context, at least
 three tokens long. How far it goes depends on what it is worth. The loop
-measures what a guessed token adds to the time of a batch, and how often
-each kind of guess was right of late. A token is guessed while the chance
-that it is reached and right is above its cost. Models with a recurrent
-state cannot take tokens back for free, and do not guess.
+measures what a guessed token adds to the time of a batch (`model/cost.rs`), and
+how often each kind of guess was right of late. A token is guessed while the
+chance that it is reached and right is worth more than what it adds. The first
+few add little, since their arithmetic fits in the time that a token waits for
+memory, and those after the seventh have a cost of their own. The times of
+batches jump about where other programs run, so each one changes what is known
+by no more than it can tell. A match gets longer with each guess that is right,
+and longer matches are right more often.
+Models with a recurrent state guess too. Their blocks leave guesses out of the
+state until it is known which of them stay (see [the cache](#attention-and-the-keyvalue-cache)).
+
+A draft model says how likely each of its tokens is, and is believed as far as
+it was right before. It is asked where it wins more than a look at the context
+would. When it has cost more time than it won, it rests for a few tokens.
+
+A draft model can be any small one with the same vocabulary. Others are
+trained for one big model, and read what its layers make of each token, which
+the session keeps for them (`model/given.rs`). EAGLE-3 goes on from there token
+by token. DFlash guesses a block at once: the last token and a row of masks
+attend to the text and to each other, and each mask scores the token in its
+place. In DFlash 2 the tokens of a block also look at the one before them. What
+attention and the network of each layer read and put out of a token takes in a
+share of its neighbor's, with weights that the token makes itself
+(`model/draft.rs`).
+
+Some models bring a block of their own for this, trained with them (multi-token
+prediction). Qwen3.5's comes after its last block, and models with experts have
+one too. It reads what the model made of a token and the embedding of the token
+after it, and scores the one after that with the model's own output matrix. Its
+output is what the next guess goes on from. The program and the server use it
+without being asked (`Session::use_predictor`). It may also have a file of its
+own, for `--model-draft`.
+
+Such a block is small, and the output matrix is not. Qwen3.5 0.8B has 248,320
+tokens, and scoring them reads two fifths of its file. So a block scores only
+those that the text is likely to use, 256 at a time (`model/draft/listed.rs`):
+those near the tokens it had so far, and the common ones, which come first in a
+vocabulary. In English and in code that is an eighth of them, with 95 of 100
+tokens that come. A guess takes 5 to 10 percent of a token's time then, where
+it took 40. A token that is not scored is not guessed, and the model finds it
+anyway.
+
+The masks of a block know nothing of what the others settle on, and a word that
+fits in its place may not fit after the one chosen before it. So the later
+kinds go through the places in turn (`model/draft/heads.rs`). DFlash 2 weighs
+the best tokens of each place by the last one, and DSpark all of them. DSpark
+also says how likely its guess is right, which held to within a tenth on the
+three models tried. In LiLiCorr a small transformer reads the best tokens
+of all places at once, and makes two rows of each: what should stand before it
+and what after.
+
+A block has as many masks as there were right guesses in a row of late, and
+three more. Each one takes time. They also see each other, and with one of the
+models tried, more of them made the first ones worse.
 
 ### Several conversations at once
 
@@ -668,14 +850,24 @@ is sampled. The first one waits for those that were there the last time, at
 most an eighth of what the last step took and never more than 4 ms. One that
 stays away longer is not waited for until it comes back.
 
-A batch of steps has at most seven rows, few enough to compute exactly as
-single tokens do. So an answer does not depend on what else runs, which a
-test checks to the last bit for every architecture. With several sessions
-the guesses of each are cut to what fits. RWKV's and Inkling's blocks run one
-conversation at a time, so their steps take turns.
+Draft models run on the same threads. They take turns with everything else, and
+a step waits for those that run or are about to. Without that, sessions that
+guess fell out of step, and each paid for batches of its own: two of them came
+at half the speed that they have without guesses. With many sessions a token
+costs little, as they share the weights, so a guess has to win more to be worth
+its time. With eight or more most draft models rest. What a row and a guess take
+is known to all sessions together, so a new answer does not learn it again.
+
+A batch of steps has at most 16 rows, seven where layers run on a GPU. They are
+computed exactly as single tokens are, like guesses. So an answer does not
+depend on what else runs, which a test checks to the last bit for every
+architecture. With several sessions the guesses of each are cut to what fits.
+RWKV's and Inkling's blocks run one conversation at a time, so their steps take
+turns.
 
 On Llama 3.2 1B (i7-14700K, 8 threads) one session generates 45 tokens per
-second, two 86 together, four 150 and six 188.
+second, two 86 together, four 150 and six 188. Sixteen get 396 from LFM2.5
+1.2B, where they got 246 in batches of seven.
 
 Conversations that begin with the same tokens, such as the instructions of an
 app, share them. When a request is done, the server keeps the start of its
@@ -702,16 +894,20 @@ keep that, and the tokenizer reads control tokens from the rest only.
 
 What a template can do differs, and is found out when it loads, by having it
 write a few short conversations and looking for the texts in them
-(`chat/own.rs`). A template without system messages gets theirs in front of
-the first message of the user. One that cannot list tools has them described
-in plain words. Arguments of tool calls are passed as objects or as text,
-whichever comes out right.
+(`chat/own.rs`). Most take one system message, at the start, and refuse others
+or leave them out without a word. Several at the start are joined for those. A
+later one, or any where a template knows none, is said by the user, together with
+what the user says next to it. A template that cannot list tools has them
+described in plain words. Arguments of tool calls are passed as objects or as
+text, whichever comes out right.
 
 Where a file has no template that runs, one of sixteen formats built in is
 used, recognized from the template text and written out by hand
 (`chat/builtin.rs`). Those write each model's switch for thinking themselves.
 For a model's own template the switch is a variable: `enable_thinking`,
-`thinking` or `reasoning_effort`.
+`thinking`, `disable_reasoning` or `reasoning_effort`, which gets the template's
+own word for the most effort. `response_format` tells it what JSON the answer is
+held to.
 
 ### Tool calls
 
@@ -720,15 +916,29 @@ knows none of them by name. It has the template write a call with a name and
 arguments it made up, next to a plain answer, and reads the syntax off the
 difference: JSON objects after a marker, a name and JSON with a marker
 between them, markers around each argument, or calls as Python writes them.
-Writing two calls shows what comes between them. gpt-oss, Inkling and Gemma 4
-have notations of their own.
+Writing two calls shows what comes between them, and a value of several lines
+whether its marker stands on a line of its own. gpt-oss, Inkling, Gemma 4 and
+Muse have notations of their own.
 
 While an answer is written, `generate/calls.rs` holds back text that could be
-the beginning of a call. From a call on, nothing is answer any more. A call,
-or its arguments where the name is outside of the JSON, is held to a grammar
-made of the tools' schemas, so it always names a tool there is, with
-arguments that tool takes. A model that has to call a tool finds its call
-begun at the end of the prompt.
+the beginning of a call. From a call on, nothing is answer any more. The call is
+held to a grammar, which `chat/tools/held.rs` makes of the tools and the notation,
+so it always names a tool there is, with arguments that tool takes. gpt-oss,
+Inkling and Muse name the tool in the header of a message, and are held from there
+on. A model that has to call a tool finds its call begun at the end of the prompt.
+
+`grammar/schema.rs` writes the values of a schema in each notation: JSON,
+Python's literals, Gemma 4's, and values between markers. A text between markers
+stands as it is, so it may have the marker of its own end in it. It ends where
+another argument or the end of the call follows that marker (`until.rs`). What a
+tool's schema says that cannot be followed is left open, and the rest of it holds.
+
+A stream sends calls while they are written, which `chat/tools/live.rs` reads
+from the text so far. It turns every notation into JSON arguments that only
+grow. What is not certain is held back: a number that may have more digits, or
+a `<` in a text that may be the beginning of the marker after it. When the
+answer ends, the whole text is read as usual, and calls that were sent stay as
+they were.
 
 ## Images and sounds in a prompt
 
@@ -919,6 +1129,16 @@ draw noise draw it from `std::mt19937` and libstdc++'s distributions, which
 `media/synth/random.rs` follows to the bit, so that a seed makes the noise
 llama.cpp makes.
 
+A loop tells a `Reporter` of every token, with the sound there is so far, and
+whoever listens gets what is new of it. With `Options::stream`, the loops of
+codecs that decode as a stream make the sound in pieces of a third to half a
+second between the tokens. The pieces are the samples that the whole speech
+has, to the last bit or the one before it. The server's `/v1/audio/speech` and
+`smallm speak --stream` pass them on. A `Voice` is cloned for a request that
+speaks as someone else: the copies share the model and the synthesizer, and
+each has a speaker, a language and a pace of its own
+(`cli/src/server/speech.rs`).
+
 Soprano is a Qwen3 of 80 million parameters whose vocabulary is 8,000
 tokens of speech and some letters. After `[STOP][TEXT]`, the text and
 `[START]`, it writes speech tokens until `[STOP]`. What is spoken is not the
@@ -934,8 +1154,16 @@ waves of the two engines agree to 110 dB when llama.cpp computes in floats.
 The decoder turns the smallest differences of the states into differences of
 phase, so the two engines' whole waves agree less than their spectra do.
 
+The model learned from texts in lowercase whose numbers, abbreviations and
+symbols are words, so a text is rewritten that way first (`speech/clean.rs`).
+The rules are Soprano's own, regular expressions one after another. Where the
+model was heard to say something else than the text does, they differ: Soprano's
+own code makes "covid minus nineteen" of "COVID-19". llama.cpp leaves a text as
+it is.
+
 LFM3-Omni speaks in frames of 80 ms, each twelve codes of a liquid codec.
-After its "tts" prompt, every step of the language model is a frame. A depth
+After its "tts" prompt, which names a language and a female or a male voice,
+every step of the language model is a frame. A depth
 decoder (`media/synth/lfm3speech.rs`) maps the hidden state to a row for each
 codebook, adds the embedding of each code that is known and a mask where it
 is not, and runs three LFM3 layers in which every row sees every other. Each
@@ -948,6 +1176,19 @@ rows, and runs eight LFM3 layers of short convolutions and attention to the
 30 rows up to each, both causal, so that it decodes a frame at a time with
 what it keeps of the frames before. Each row ends as a spectrum of 641 bins,
 and the inverse transform makes it 320 samples at 24 kHz.
+
+It answers a conversation in the same way (`speech/reply.rs`), and switches
+between text and speech by itself. The token `<|mixed_start|>` starts six tokens
+of text and twelve frames of speech by turns, `<|text_end|>` ends the text and
+leaves the speech to go on alone, and the end of the speech brings back text, most
+often only the token that ends the answer. The text is the same loop as every
+other answer's, with its sampling, stop strings and tools. A caller who wants
+speech has the answer open with `<|mixed_start|>`, and one who wants text alone
+bars it. The context keeps the row of each frame as it keeps those of an image,
+under a number made from its codes. So the next question goes on from the answer
+without reading it again, and a context that lost it can read it anew. Along
+llama.cpp's own answer, with both engines in floats, the states of the two agree
+to 77 dB and every code drawn from them is the same.
 
 These models run a few rows at a time, 12 in the depth decoder and 6 a frame
 in the codec, against weights in Q8_0. Their multiply turns each row of the
@@ -978,10 +1219,14 @@ wrote. A depformer, a small transformer over the codebooks with weights of
 its own for each step, draws the codes it speaks, and Mimi's decoder makes
 their sound. Both sides agree with llama.cpp's: the codes of what Hibiki
 hears are the same, and so are the most likely codes it speaks.
-`speech::Listener` runs them a frame at a time on a recording, as llama.cpp's
-realtime API does: each frame's row is the text token, the codes heard and
-the codes said last, and each frame is said two frames later, once its codes
-of sound are drawn.
+`speech::Listener` runs them a frame at a time, as llama.cpp's realtime API
+does: each frame's row is the text token, the codes heard and the codes said
+last, and each frame is said two frames later, once its codes of sound are
+drawn. A stream has no end. Once the context holds the two minutes that the
+model looks back, the first three rows stay and a sixth of the others goes. A
+recording is heard as Kyutai's own code hears one: its first frame twice, and
+after the last the codes that stand for the end, on which Hibiki says what is
+left and ends its text.
 
 Qwen3-TTS, Fish S2 Pro and ZONOS3 speak in frames of codes. Their language
 model picks the first code of a frame, or all ten for ZONOS3, whose heads
@@ -999,12 +1244,19 @@ of the frame. The language model writes 4,096 codes and the end of its turn,
 out of a vocabulary of 252,288 tokens, so `Session::logits_among` scores
 those alone.
 
+Both of Fish Audio's models say a long text in parts, as turns of one
+conversation (`speech/turns.rs`). Fish S2 Pro goes on in the same session, and
+drops the parts between the first and the latest when the context is full.
+Drama 3 always reads those two again before the next, as its makers' servers
+do.
+
 VoxCPM2 and Chatterbox Turbo match flows: noise becomes latents, or a mel
 spectrogram, in a few steps of a small transformer. VoxCPM2 does that for
 each hidden state of its language model, 0.16 seconds at a time, and its
 AudioVAE makes 48 kHz sound of the latents. Chatterbox's GPT-2 writes all its
 speech tokens first, then `cfm.rs` makes the spectrogram of them and
-`hift.rs` the wave.
+`hift.rs` the wave. It does so for a sentence at a time where the sound is
+streamed, and for a few at a time where the text is long.
 
 Kokoro is no language model. Its template turns the text into phonemes, an
 ALBERT reads them at once, and StyleTTS 2 predicts how long each lasts, its
@@ -1018,13 +1270,13 @@ YuE2 sings. Its language model writes a score in ABC notation, which is
 ordinary text, and then the codes of the song, 25 for a second. A second
 transformer of the same shape goes on from the first one's keys and values as
 if they were its own. It makes latents out of noise in 32 steps, each of whose
-rows attends to the whole song. `Session::beside` opens such a model on the
-cache of another, so the song is neither read nor kept twice. A stack of
-upsamplers (`oobleck.rs`) turns the latents into stereo sound, a piece at a
-time, exactly as it would the whole. Without a score the song is guided: the
-same codes are read after two prompts, and what the style adds is made
-stronger. `Session::eval_hidden_pair` reads both as one batch, which is nearly
-twice as fast as one after the other.
+rows attends to the whole song, so a stream of it can only begin once they are
+done. `Session::beside` opens such a model on the cache of another, so the song
+is neither read nor kept twice. A stack of upsamplers (`oobleck.rs`) turns the
+latents into stereo sound, a piece at a time, exactly as it would the whole.
+Without a score the song is guided: the same codes are read after two prompts,
+and what the style adds is made stronger. `Session::eval_hidden_pair` reads
+both as one batch, which is nearly twice as fast as one after the other.
 
 MiniMax Music 3 sings too, a frame each 40 ms. Its language model picks the
 first of a frame's eight codes, and a small transformer the others, both guided
@@ -1038,12 +1290,14 @@ short one.
 
 A voice to clone is read by an encoder of speakers beside the synthesizer:
 Mimi's for Pocket TTS, an ECAPA-TDNN for Qwen3-TTS, MECT-B2 for ZONOS3 and
-the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and Drama
-3 read the recording as codes of their own codec (`dacencoder.rs`), as if they
-had said it themselves. Chatterbox Turbo needs three encoders: one tells the talker who speaks
-(`voiceencoder.rs`), one writes the recording as speech tokens
-(`s3tokenizer.rs`), and one tells the flow whose voice to make
-(`campplus.rs`).
+the AudioVAE's own for VoxCPM2. Its rows go into the prompt. Fish S2 Pro and
+Drama 3 read the recording as codes of their own codec (`dacencoder.rs`), as if
+they had said it themselves. Qwen3-TTS does so too where the words of the
+recording are given, with an encoder and a quantizer built like Mimi's. Its
+decoder goes on from the recording as well, so that the new speech follows the
+old without a seam. Chatterbox Turbo needs three encoders: one tells the talker
+who speaks (`voiceencoder.rs`), one writes the recording as speech tokens
+(`s3tokenizer.rs`), and one tells the flow whose voice to make (`campplus.rs`).
 
 ## Hearing
 
@@ -1072,13 +1326,73 @@ The rows of each 30 seconds are media of their own, between the markup the
 model expects around a sound, such as Voxtral's `[BEGIN_AUDIO]`. How many
 rows a sound makes is known from its length alone, so the server and the
 command line refuse a sound too long for the context before the work.
-Weights stored as floats take the matrix multiply of the encoders of
-images (`media/gemm.rs`, see Seeing). Quantized weights take the tiles of
-the engine's multiply.
+The maps take the matrix multiply of the encoders of images
+(`media/gemm.rs`, see Seeing), whatever their weights are stored as.
 
 The golden tests hold Ultravox with Llama 3.2 1B and Voxtral Mini to
 llama.cpp, with `tools/reference/media.c`: the same tokens and rows of media
 in the prompt, and the answer step by step.
+
+### Writing down live
+
+Voxtral Realtime and LFM3-Audio learned to write while they listen. A
+`media::Scribe` takes their sound in pieces of any size and gives the text as
+it comes (`media/scribe.rs`). The text is the same whatever the pieces are.
+Neither the memory nor the work for a second of sound grows with its length.
+
+**The encoders go on from where they were.** No row of theirs sees what comes
+after it, so a sound may come in stretches. Each block keeps what the next
+rows still see of the last ones: the ends of its convolutions, and the keys and
+values of its attention. Voxtral's blocks look back 750 rows, which is 200 MB
+for its 32 blocks. Moving that along for each stretch took longer than the
+rest of the encoder. So they lie in a ring, packed as the matrix multiply reads
+them, and a new row takes the place of the oldest (`media/window.rs`).
+
+**Voxtral Realtime** has a row for every 80 ms and chooses a token for each. Its
+next row is the sum of the next 80 ms and that token. Most tokens only say that
+there is nothing to write yet. While rows wait, that is the guess for them, and
+up to four are read together, as in [Guessing ahead](#guessing-ahead). When the
+context is full, the first rows stay and half of the others go.
+
+**LFM3-Audio** hears twelve rows, 0.96 seconds, writes what was said in them,
+and hears the next twelve (`media/lfm3a.rs`). It learned that on sounds of up to
+30 seconds, so the oldest chunks leave the context when it holds more. In a long
+silence a chunk without text takes the place of the one before it. Silence
+would pile up otherwise, and the model would write nothing when someone speaks
+again. Before the sound come 640 ms of silence. Without them the model has to
+begin at once, and it often began French and German in English.
+
+The token is always the likeliest one. The golden tests hold both models to
+llama.cpp's streams, with `tools/reference/live.c`.
+
+## Conversations in real time
+
+`/v1/realtime` is a WebSocket on which both sides send events
+(`cli/src/server/realtime/`). One thread reads those of the client into a queue,
+and another answers them in order. So a `response.cancel` counts while a
+response is still written. Events are numbered, and a cancel is for the
+responses that were asked for before it.
+
+A conversation is a list of messages and the rows of its sounds. Each answer
+makes a prompt of all of it and takes a context of the pool, as a request of a
+chat does. The pool gives it the context that has read most of the prompt, and
+only the new turn is read. A client that says nothing keeps its messages, and
+no context. Once the conversation does not fit any more, half of the context is
+made free at once. What follows a gap has to be read again, and that should not
+happen at every turn. What someone says before an answer is one message for the
+model, and the older half of it goes when it alone is too long. Messages that
+could not fit beside the newer ones are forgotten as those come in, so a client
+that never asks for an answer fills no memory.
+
+Hibiki and Moshi run in a loop of their own (`duplex.rs`). What they heard is in
+the context and nowhere else, so a response of theirs keeps it until it ends.
+Transcripts of Voxtral Realtime and LFM3-Audio do the same from the first sound
+to the end of the session (`live.rs`). Sound that waits is read in one piece, so
+a machine that falls behind catches up when it can.
+
+Browsers let any page connect to this machine, and say in the `Origin` header
+which site the page is from. A server without an API key refuses those of other
+sites.
 
 ## Seeing
 
@@ -1146,9 +1460,19 @@ for an encoder's quantized weights, and that leaves some rows of most
 encoders far from what floats give: of 51 encoders tried in Q8_0, 31 had a
 row of a photo or a sound under 0.95 of the float row, LLaVA 1.5's at
 -0.02. Ollama keeps the weights of encoders unquantized for the same
-reason, in files twice the size. Floats take about twice the time of 8-bit
-rows. Attention takes the same steps as the maps, against keys and values
-packed the same way.
+reason, in files twice the size. The step runs at about 90 percent of what a
+core can do, which makes up for the floats: photos and sounds are read faster
+than llama.cpp reads them ([BENCHMARKS.md](BENCHMARKS.md#speed)).
+
+Attention takes the same steps as the maps, against keys and values packed the
+same way (`media/vit.rs`). A group of queries comes with the keys it can see:
+all of them, a window, or a band of rows around each. Keys that a query cannot
+see are left out, not scored at minus infinity. What the softmax makes of such
+a score is a number so small that many CPUs multiply with it at a fraction of
+their speed. Convolutions (`media/convolve.rs`) gather what each place reads
+into rows for the matrix multiply, or go tap by tap where every channel has a
+kernel of its own. Activations, norms and sums take the vector kernels, and all
+of it runs on all threads.
 
 `tests/compare.rs` holds the encoders to llama.cpp's, with
 `tools/reference/media.c`: the rows of an image, and the logits after a

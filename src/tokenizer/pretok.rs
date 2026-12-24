@@ -30,8 +30,6 @@ pub(super) struct Family {
     pub add_bos: bool,
     /// Spaces become `\u{2581}` before splitting, as in SentencePiece.
     pub escape_spaces: bool,
-    /// The family has no BOS token, whatever the file says.
-    pub no_bos: bool,
     /// The vocabulary spells text as raw UTF-8 rather than in the GPT-2
     /// byte-level alphabet.
     pub raw_bytes: bool,
@@ -108,7 +106,6 @@ pub(super) struct PreTokenizer {
     pub ignore_merges: bool,
     pub add_bos: bool,
     pub escape_spaces: bool,
-    pub no_bos: bool,
     pub raw_bytes: bool,
     /// False when the name was not recognized and the default is used.
     pub known: bool,
@@ -128,7 +125,6 @@ impl PreTokenizer {
             ignore_merges: family.is_some_and(|family| family.ignore_merges),
             add_bos: family.is_some_and(|family| family.add_bos),
             escape_spaces: family.is_some_and(|family| family.escape_spaces),
-            no_bos: family.is_some_and(|family| family.no_bos),
             raw_bytes: family.is_some_and(|family| family.raw_bytes),
             known: family.is_some() || name == "default",
         })
@@ -531,12 +527,12 @@ mod tests {
         assert!(llama.ignore_merges && llama.add_bos && llama.known);
         let gemma = PreTokenizer::for_name("gemma4").unwrap();
         assert!(gemma.escape_spaces && gemma.raw_bytes);
-        assert!(PreTokenizer::for_name("chatglm-bpe").unwrap().no_bos);
-        // Inkling 2 splits words as GPT-4o does, takes a word that is a
-        // token whole, and has no BOS token.
+        // Inkling 2 splits words as GPT-4o does, and takes a word that is a
+        // token whole.
         let inkling = PreTokenizer::for_name("inkling2").unwrap();
-        assert!(inkling.ignore_merges && inkling.no_bos && !inkling.add_bos && inkling.known);
+        assert!(inkling.ignore_merges && !inkling.add_bos && inkling.known);
         assert_eq!(family("inkling2"), family("gpt-4o"));
+        assert_eq!(family("qwen4"), family("qwen35"));
         assert!(PreTokenizer::for_name("default").unwrap().known);
         assert!(!PreTokenizer::for_name("something-new").unwrap().known);
     }

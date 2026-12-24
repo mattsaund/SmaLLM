@@ -58,6 +58,15 @@ impl Distances {
         Ok(Distances { table })
     }
 
+    /// Biases for `n_head` heads that `bias` makes of a head and an offset.
+    #[cfg(test)]
+    pub(super) fn of(n_head: usize, bias: impl Fn(usize, isize) -> f32) -> Distances {
+        let table = (0..n_head * OFFSETS)
+            .map(|at| bias(at / OFFSETS, (at % OFFSETS) as isize - FARTHEST as isize))
+            .collect();
+        Distances { table }
+    }
+
     /// Adds the biases of head `head` to the scores that a query at
     /// `position` gives the keys from position `first` on.
     pub(super) fn add(&self, head: usize, position: usize, first: usize, scores: &mut [f32]) {

@@ -31,7 +31,7 @@ pub fn bf16_to_f32(half: u16) -> f32 {
 
 /// Converts an 8-bit float to an f32. It has four bits of exponent and three
 /// of mantissa (E4M3), no infinities, and one NaN of either sign.
-pub fn e4m3_to_f32(byte: u8) -> f32 {
+pub const fn e4m3_to_f32(byte: u8) -> f32 {
     let (exponent, mantissa) = ((byte as u32 >> 3) & 15, byte as u32 & 7);
     let magnitude = match (exponent, mantissa) {
         (15, 7) => f32::NAN,
@@ -45,6 +45,17 @@ pub fn e4m3_to_f32(byte: u8) -> f32 {
         false => -magnitude,
     }
 }
+
+/// What each byte stands for as an 8-bit float.
+pub static E4M3: [f32; 256] = {
+    let mut values = [0.0; 256];
+    let mut byte = 0;
+    while byte < values.len() {
+        values[byte] = e4m3_to_f32(byte as u8);
+        byte += 1;
+    }
+    values
+};
 
 /// Converts an f32 to IEEE binary16 bits, rounding to nearest, ties to even.
 pub fn f32_to_f16(value: f32) -> u16 {

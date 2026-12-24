@@ -76,7 +76,7 @@ impl Conv {
         let full = format!("{name}.weight");
         let wrong = || Error::format(format!("{full} is no convolution"));
         let tensor = file.tensor(&full).ok_or_else(wrong)?;
-        let [taps, inputs, outputs] = tensor.dims[..] else {
+        let Some([taps, inputs, outputs]) = tensor.shape() else {
             return Err(wrong());
         };
         let ty = tensor.ty.ok_or_else(wrong)?;
@@ -90,6 +90,8 @@ impl Conv {
                     cols,
                     offset: tensor.offset,
                     row_bytes,
+                    scales: None,
+                    fold: None,
                 },
                 first_row: 0,
                 rows: outputs,
@@ -177,7 +179,7 @@ impl Transposed {
         let full = format!("{name}.weight");
         let wrong = || Error::format(format!("{full} is no upsampling of twice its stride"));
         let tensor = file.tensor(&full).ok_or_else(wrong)?;
-        let [taps, outputs, inputs] = tensor.dims[..] else {
+        let Some([taps, outputs, inputs]) = tensor.shape() else {
             return Err(wrong());
         };
         if taps < 2 || taps % 2 != 0 {
@@ -210,6 +212,8 @@ impl Transposed {
                     cols,
                     offset: 0,
                     row_bytes: cols * 4,
+                    scales: None,
+                    fold: None,
                 },
                 first_row: 0,
                 rows,

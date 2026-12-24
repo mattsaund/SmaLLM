@@ -38,7 +38,7 @@
 //! What is stacked of the last rows of a chunk is left out, as llama.cpp
 //! leaves it out.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::conformer::{self, Conformer};
 use super::dots3a::{self, Dots3Audio};
@@ -51,6 +51,7 @@ use super::spark::{self, SparkAudio};
 use super::synth::{MIMI_RATE, PocketVoice};
 use super::transcribe::Transcribe;
 use super::vibevoice::{self, VibeVoice};
+use super::vit::{self, Activation};
 use super::{Kind, Piece, Projector, gemm};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::audio::wav::Sound;
@@ -139,7 +140,7 @@ impl Projector {
         if samples.is_empty() {
             return Err(Error::invalid("the sound has no samples"));
         }
-        if self.transcribes() {
+        if self.sound_projector() == Some("voxtral_rt") {
             return Err(Error::unsupported(
                 "sounds in a prompt for a model that transcribes as it hears",
             ));
@@ -496,7 +497,7 @@ impl Encoder {
             }
             Projection::Higgs => {
                 let name = "a.downsample.conv.weight";
-                let taps = super::vit::matrix_of(projector, name, d)?;
+                let taps = vit::matrix_of(projector, name, d)?;
                 if taps.matrix.cols != 3 {
                     return Err(Error::format(
                         "Higgs Audio's downsampling is not of three rows",
@@ -572,7 +573,7 @@ impl Encoder {
             x = pairs.flatten().collect();
         }
         if let Some(norm) = &self.last_norm {
-            layer_norms(projector, &mut x, norm, self.eps, d);
+            x = normed(projector, &x, norm, self.eps);
         }
         self.project(projector, x)
     }
@@ -580,8 +581,7 @@ impl Encoder {
     /// One block, on the `n` rows of `x`.
     fn block(&self, projector: &Projector, block: &Block, x: &mut [f32], n: usize) {
         let d = self.width;
-        let mut h = x.to_vec();
-        layer_norms(projector, &mut h, &block.attention_norm, self.eps, d);
+        let mut h = normed(projector, x, &block.attention_norm, self.eps);
         let (mut q, mut k, mut v) = (vec![0.0; n * d], vec![0.0; n * d], vec![0.0; n * d]);
         multiply(
             projector,
@@ -595,66 +595,22 @@ impl Encoder {
         );
         let attended = self.attend(projector, &q, &k, &v, n);
         multiply(projector, &attended, d, &mut [(&block.out, &mut h)]);
-        add(x, &h);
-        h.copy_from_slice(x);
-        layer_norms(projector, &mut h, &block.network_norm, self.eps, d);
+        vit::add_all(projector, x, &h);
+        vit::layer_norm_rows(projector, x, &block.network_norm, self.eps, &mut h);
         let mut up = vec![0.0; n * block.up.rows];
         multiply(projector, &h, d, &mut [(&block.up, &mut up)]);
         gelu(projector, &mut up);
         multiply(projector, &up, block.up.rows, &mut [(&block.down, &mut h)]);
-        add(x, &h);
+        vit::add_all(projector, x, &h);
     }
 
-    /// Attention of every row to every row, head by head. Each piece of
-    /// work takes some rows through every head.
+    /// Attention of every row to every row.
     fn attend(&self, projector: &Projector, q: &[f32], k: &[f32], v: &[f32], n: usize) -> Vec<f32> {
-        let (d, heads) = (self.width, self.heads);
-        let size = d / heads;
-        // The keys and the values of each head together.
-        let by_head = |rows: &[f32]| {
-            let mut out = vec![0.0; n * d];
-            for (index, row) in rows.chunks_exact(d).enumerate() {
-                for (head, part) in row.chunks_exact(size).enumerate() {
-                    let at = (head * n + index) * size;
-                    out[at..at + size].copy_from_slice(part);
-                }
-            }
-            out
-        };
-        let (keys, values) = (by_head(k), by_head(v));
-        let scale = 1.0 / (size as f32).sqrt();
-        let kernels = projector.kernels();
-        let mut out = vec![0.0; n * d];
-        let pieces: Vec<Mutex<&mut [f32]>> =
-            out.chunks_mut(PIECE_ROWS * d).map(Mutex::new).collect();
-        projector.pool().run(pieces.len(), &|index| {
-            let mut piece = pieces[index]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (first, rows) = (index * PIECE_ROWS, piece.len() / d);
-            let mut query = vec![0.0; rows * size];
-            let mut scores = vec![0.0; rows * n];
-            let mut mixed = vec![0.0; rows * size];
-            for head in 0..heads {
-                for (row, query) in query.chunks_exact_mut(size).enumerate() {
-                    let at = (first + row) * d + head * size;
-                    for (to, from) in query.iter_mut().zip(&q[at..at + size]) {
-                        *to = from * scale;
-                    }
-                }
-                let span = head * n * size..(head + 1) * n * size;
-                kernels.dot_rows(&query, &keys[span.clone()], size, &mut scores, n);
-                for row in scores.chunks_exact_mut(n) {
-                    kernels.softmax(row);
-                }
-                mixed.fill(0.0);
-                kernels.mix_rows(&scores, &values[span], size, &mut mixed, n);
-                for (row, part) in piece.chunks_exact_mut(d).zip(mixed.chunks_exact(size)) {
-                    row[head * size..(head + 1) * size].copy_from_slice(part);
-                }
-            }
-        });
-        drop(pieces);
+        let scale = 1.0 / ((self.width / self.heads) as f32).sqrt();
+        let mut out = vec![0.0; n * self.width];
+        let every = 0..n;
+        let sights = std::slice::from_ref(&every);
+        vit::attend(projector, q, k, v, self.heads, sights, scale, &mut out);
         out
     }
 
@@ -670,7 +626,7 @@ impl Encoder {
         match self.projection {
             Projection::Ultravox => {
                 let mut stacked = stacked.to_vec();
-                rms_norms(&mut stacked, &self.norms[0]);
+                ultravox_norm(projector, &mut stacked, &self.norms[0]);
                 let hidden = self.maps[0].rows;
                 let mut h = vec![0.0; rows * hidden];
                 multiply(projector, &stacked, width, &mut [(&self.maps[0], &mut h)]);
@@ -681,7 +637,7 @@ impl Encoder {
                     out.copy_from_slice(&row[half..]);
                     projector.kernels().silu_mul(out, &row[..half]);
                 }
-                rms_norms(&mut gated, &self.norms[1]);
+                ultravox_norm(projector, &mut gated, &self.norms[1]);
                 multiply(projector, &gated, half, &mut [(&self.maps[1], &mut y)]);
             }
             Projection::Qwen2Audio => {
@@ -718,7 +674,7 @@ impl Encoder {
                 let hidden = self.maps[0].rows;
                 let mut h = vec![0.0; rows * hidden];
                 multiply(projector, &normed, width, &mut [(&self.maps[0], &mut h)]);
-                h.iter_mut().for_each(|value| *value = silu(*value));
+                vit::activate(projector, Activation::Silu, &mut h);
                 let (mut gate, mut pool) = (vec![0.0; rows * hidden], vec![0.0; rows * hidden]);
                 multiply(
                     projector,
@@ -726,9 +682,7 @@ impl Encoder {
                     hidden,
                     &mut [(&self.maps[1], &mut gate), (&self.maps[2], &mut pool)],
                 );
-                for (gate, pool) in gate.iter_mut().zip(&pool) {
-                    *gate = silu(*gate) * pool;
-                }
+                vit::gate(projector, Activation::Silu, &mut gate, &pool);
                 multiply(projector, &gate, hidden, &mut [(&self.maps[3], &mut y)]);
             }
             Projection::Higgs => return self.project_higgs(projector, &x),
@@ -741,7 +695,7 @@ impl Encoder {
     fn project_glm(&self, projector: &Projector, mut x: Vec<f32>) -> Vec<f32> {
         let d = self.width;
         if let Some(norm) = &self.layer_norm {
-            layer_norms(projector, &mut x, norm, self.eps, d);
+            x = normed(projector, &x, norm, self.eps);
         }
         let width = d * self.stack;
         let rows = x.len() / width;
@@ -800,11 +754,6 @@ impl Encoder {
     }
 }
 
-/// SiLU, `x * sigmoid(x)`.
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
 /// Binds the convolution `name` of three rows, from `from` channels to
 /// `to`. Its tensor has the taps of every input channel for each output
 /// channel, so it is a matrix of what is gathered around a row.
@@ -817,7 +766,7 @@ pub(crate) fn convolution(
     let full = format!("{name}.weight");
     let bind = |tensor: &TensorInfo| {
         let (ty, cols) = (tensor.ty?, 3 * from);
-        if tensor.dims != [3, from, to] {
+        if tensor.shape() != Some([3, from, to]) {
             return None;
         }
         Some(Matrix {
@@ -826,6 +775,8 @@ pub(crate) fn convolution(
             cols,
             offset: tensor.offset,
             row_bytes: ty.row_bytes(cols)?,
+            scales: None,
+            fold: None,
         })
     };
     let wrong = || Error::format(format!("tensor {full} is not a convolution of 3 rows"));
@@ -858,16 +809,20 @@ pub(crate) fn convolve(
     for (piece, out) in out.chunks_mut(GATHER_ROWS * map.rows).enumerate() {
         let rows = out.len() / map.rows;
         let gathered = &mut gathered[..rows * cols];
-        for (row, gathered) in gathered.chunks_exact_mut(cols).enumerate() {
-            let center = (piece * GATHER_ROWS + row) * stride;
-            for tap in 0..3 {
-                let from = (center + tap).checked_sub(1).filter(|&from| from < n);
-                let values = from.map(|from| &x[from * width..(from + 1) * width]);
-                for (channel, place) in gathered[tap..].iter_mut().step_by(3).enumerate() {
-                    *place = values.map_or(0.0, |values| values[channel]);
+        vit::in_pieces(projector, gathered, PIECE_ROWS * cols, &|part, gathered| {
+            for (row, gathered) in gathered.chunks_exact_mut(cols).enumerate() {
+                let center = (piece * GATHER_ROWS + part * PIECE_ROWS + row) * stride;
+                for tap in 0..3 {
+                    let places = gathered[tap..].iter_mut().step_by(3);
+                    match (center + tap).checked_sub(1).filter(|&from| from < n) {
+                        Some(from) => places
+                            .zip(&x[from * width..(from + 1) * width])
+                            .for_each(|(place, &value)| *place = value),
+                        None => places.for_each(|place| *place = 0.0),
+                    }
                 }
             }
-        }
+        });
         multiply(projector, gathered, cols, &mut [(map, out)]);
     }
     out
@@ -889,64 +844,22 @@ fn add(x: &mut [f32], other: &[f32]) {
     x.iter_mut().zip(other).for_each(|(a, b)| *a += b);
 }
 
-/// Splits `x` into pieces of `len` floats and calls `each` on every piece,
-/// on the projector's threads.
-fn in_pieces(projector: &Projector, x: &mut [f32], len: usize, each: &(dyn Fn(&mut [f32]) + Sync)) {
-    let pieces: Vec<Mutex<&mut [f32]>> = x.chunks_mut(len.max(1)).map(Mutex::new).collect();
-    projector.pool().run(pieces.len(), &|index| {
-        let mut piece = pieces[index]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        each(&mut piece);
-    });
-}
-
 /// GELU in its exact form, as Whisper has it, on every value.
 fn gelu(projector: &Projector, x: &mut [f32]) {
-    in_pieces(projector, x, 16 * 1024, &|piece| {
-        piece
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
-    });
+    vit::activate(projector, Activation::GeluErf, x);
 }
 
-/// GELU with the error function, by the approximation of Abramowitz and
-/// Stegun, which is good to 1.5e-7, as the engine computes it elsewhere.
-pub(crate) fn gelu_exact(x: f32) -> f32 {
-    let z = (x as f64) / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let erf = (1.0 - poly * (-z * z).exp()).copysign(z);
-    (0.5 * x as f64 * (1.0 + erf)) as f32
-}
-
-/// A layer norm of every row of `x`, `width` wide.
-fn layer_norms(projector: &Projector, x: &mut [f32], norm: &Norm, eps: f32, width: usize) {
-    in_pieces(projector, x, PIECE_ROWS * width, &|piece| {
-        for row in piece.chunks_exact_mut(width) {
-            let mean = row.iter().map(|&v| v as f64).sum::<f64>() / width as f64;
-            let variance =
-                row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / width as f64;
-            let scale = 1.0 / (variance + eps as f64).sqrt();
-            for (index, value) in row.iter_mut().enumerate() {
-                let unit = ((*value as f64 - mean) * scale) as f32;
-                *value = unit * norm.gain[index] + norm.bias.get(index).copied().unwrap_or(0.0);
-            }
-        }
-    });
+/// A layer norm of every row of `x`.
+fn normed(projector: &Projector, x: &[f32], norm: &Norm, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0; x.len()];
+    vit::layer_norm_rows(projector, x, norm, eps, &mut out);
+    out
 }
 
 /// An RMS norm of every row of `x`, as wide as `gain`, with Ultravox's
 /// epsilon.
-fn rms_norms(x: &mut [f32], gain: &[f32]) {
-    for row in x.chunks_exact_mut(gain.len()) {
-        let mean = row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / row.len() as f64;
-        let scale = (1.0 / (mean + 1e-6).sqrt()) as f32;
-        row.iter_mut().zip(gain).for_each(|(v, g)| *v *= scale * g);
-    }
+fn ultravox_norm(projector: &Projector, x: &mut [f32], gain: &[f32]) {
+    vit::rms_norm_rows(projector, x, gain.len(), Some(gain), 1e-6);
 }
 
 #[cfg(test)]
@@ -1057,7 +970,7 @@ mod tests {
     type Rows = Vec<Vec<f64>>;
 
     fn gelu(x: f64) -> f64 {
-        gelu_exact(x as f32) as f64
+        crate::testing::gelu_exact(x)
     }
 
     /// The map `name` of `values` on `x`, with its bias if it has one.

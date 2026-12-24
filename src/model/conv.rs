@@ -9,9 +9,10 @@
 //! a new prompt shares only part of the old one. The inputs before the cut
 //! are gone. Two things bring them back:
 //!
-//! - Each block keeps the inputs of the last [`RECENT`] positions as well,
-//!   in a ring. Cutting back that far costs nothing. This is the usual case
-//!   in a chat, where the next prompt repeats the conversation so far.
+//! - Each block keeps the inputs of the last 15 positions as well, in a ring.
+//!   Cutting back that far costs nothing. This is the usual case in a chat,
+//!   where the next prompt repeats the conversation so far, and it covers the
+//!   guesses of a step that were wrong. GPUs and files keep [`RECENT`] of them.
 //! - The state of every block is saved each [`CHECKPOINT_EVERY`] positions.
 //!   Going back further restores the last checkpoint before the cut, and
 //!   the session reads the tokens after it again (see `Session::truncate`).
@@ -27,14 +28,19 @@
 //! positions, so neither are those of the blocks here: a cut back further
 //! than the rings reach reads the context again from its start.
 
+use super::forward::STEP_ROWS;
 use super::recurrent::Elsewhere;
 use super::state::{Reader, Writer, damaged};
 use crate::error::Result;
 
+use std::ops::Range;
+
 /// Positions between two saved states.
 pub const CHECKPOINT_EVERY: usize = 256;
 
-/// Positions the context can be cut back without reading tokens again.
+/// Positions the context can be cut back without reading tokens again where
+/// blocks run on a GPU, and after a file was read. Blocks that run here can go
+/// back over all the guesses of a step. A file is the same either way.
 pub const RECENT: usize = 8;
 
 /// Memory the saved states may take together. A small state keeps many,
@@ -58,7 +64,7 @@ pub struct ConvState {
     rows: usize,
     /// Floats in one input.
     n_embd: usize,
-    /// Inputs each ring holds: `rows + RECENT`.
+    /// Inputs each ring holds.
     capacity: usize,
     /// Per convolution block, its latest inputs. Position `p` is at row
     /// `p % capacity`.
@@ -97,7 +103,11 @@ impl ConvState {
         }
         let blocks = is_conv.iter().filter(|&&conv| conv).count();
         let rows = taps.saturating_sub(1);
-        let capacity = rows + RECENT;
+        // All rings have the same positions, those on GPUs among them.
+        let capacity = match count == blocks {
+            true => rows + STEP_ROWS - 1,
+            false => rows + RECENT,
+        };
         let checkpoint_bytes = (blocks * rows * n_embd * std::mem::size_of::<f32>()).max(1);
         let file_checkpoints = (CHECKPOINT_BYTES / checkpoint_bytes).max(MIN_CHECKPOINTS);
         ConvState {
@@ -262,6 +272,13 @@ impl ConvState {
         self.valid_from = first - discard;
     }
 
+    /// The positions whose inputs a file has, when those from `first` on are
+    /// known.
+    fn in_file(&self, first: usize) -> Range<usize> {
+        let kept = self.len.saturating_sub(self.rows + RECENT);
+        first.max(kept).min(self.len)..self.len
+    }
+
     /// Writes the rings and checkpoints. `elsewhere` writes the rings that
     /// GPUs keep, which follow these.
     pub fn save_to<'w>(
@@ -271,9 +288,12 @@ impl ConvState {
     ) -> Result<()> {
         out.u64(self.len as u64)?;
         // Without any convolution block, nothing keeps this up to date.
-        out.u64(self.valid_from.min(self.len) as u64)?;
+        let first = self.in_file(self.valid_from).start;
+        out.u64(first as u64)?;
         for ring in &self.rings {
-            out.f32s(ring)?;
+            let mut part = vec![0.0; (self.rows + RECENT) * self.n_embd];
+            turn(ring, &mut part, self.n_embd, self.in_file(first));
+            out.f32s(&part)?;
         }
         elsewhere(None, out)?;
         out.u64(self.checkpoints.len() as u64)?;
@@ -297,9 +317,13 @@ impl ConvState {
             return Err(damaged());
         }
         self.len = len;
-        self.valid_from = input.count(len)?;
+        let first = input.count(len)?;
+        let held = self.in_file(first);
+        self.valid_from = held.start;
         for ring in &mut self.rings {
-            input.f32s(ring)?;
+            let mut part = vec![0.0; (self.rows + RECENT) * self.n_embd];
+            input.f32s(&mut part)?;
+            turn(&part, ring, self.n_embd, held.clone());
         }
         elsewhere(None, input)?;
         let size = self.blocks * self.rows * self.n_embd;
@@ -329,6 +353,16 @@ impl ConvState {
                 .map(|(_, saved)| saved.len())
                 .sum::<usize>();
         floats * std::mem::size_of::<f32>()
+    }
+}
+
+/// Copies the inputs at `positions` from one ring to another, which may have
+/// room for more or fewer of them. Each has `d` floats.
+fn turn(from: &[f32], to: &mut [f32], d: usize, positions: Range<usize>) {
+    let place = |ring: usize, position: usize| position % (ring / d) * d;
+    for position in positions {
+        let (source, target) = (place(from.len(), position), place(to.len(), position));
+        to[target..target + d].copy_from_slice(&from[source..source + d]);
     }
 }
 
@@ -389,21 +423,50 @@ mod tests {
     fn short_cuts_use_the_ring() {
         let mut state = ConvState::new(&[true], 4, 3);
         feed(&mut state, &[0], 0, 100, 32);
-        // Back as far as the ring reaches, at no cost.
-        for len in [100, 99, 95, 92] {
+        // Back over the guesses of a step, at no cost.
+        for len in [100, 99, 95, 92, 85] {
             assert_eq!(state.rewind(len), len);
             assert_eq!(state_at(&state, 0, len), expected(3, 3, len));
         }
         // Going on from there overwrites what came after.
-        feed(&mut state, &[0], 92, 96, 1);
+        feed(&mut state, &[0], 85, 96, 1);
         assert_eq!(state_at(&state, 0, 96), expected(3, 3, 96));
+        // With some blocks on a GPU, the rings are as short as there.
+        let mut state = ConvState::split(&[true, true], 4, 3, 1);
+        feed(&mut state, &[0], 0, 100, 32);
+        assert_eq!(state.rewind(92), 92);
+        assert_eq!(state.rewind(91), 0);
+    }
+
+    /// What a file has does not depend on how much a session keeps.
+    #[test]
+    fn files_have_the_last_eight_positions() {
+        let mut state = ConvState::new(&[true], 4, 3);
+        for len in [2, 9, 40] {
+            let from = state.len;
+            feed(&mut state, &[0], from, len, 5);
+            let mut file = Vec::new();
+            let mut writer = Writer::over(&mut file);
+            state.save_to(&mut writer, &mut |_, _| Ok(())).unwrap();
+            let first = u64::from_le_bytes(file[8..16].try_into().unwrap());
+            assert_eq!(first as usize, len.saturating_sub(3 + RECENT));
+            let mut back = ConvState::new(&[true], 4, 3);
+            let mut input = &file[..];
+            let mut reader = Reader::over(&mut input);
+            back.restore_from(len, &mut reader, &mut |_, _| Ok(()))
+                .unwrap();
+            for at in [len, len.saturating_sub(RECENT)] {
+                assert_eq!(back.rewind(at), at);
+                assert_eq!(state_at(&back, 0, at), expected(3, 3, at));
+            }
+        }
     }
 
     #[test]
     fn long_cuts_restore_a_checkpoint() {
         let mut state = ConvState::new(&[true, false, true], 3, 1);
         feed(&mut state, &[0, 2], 0, 3 * CHECKPOINT_EVERY + 50, 100);
-        let rings = 2 * (2 + RECENT) * 4;
+        let rings = 2 * (2 + STEP_ROWS - 1) * 4;
         let saved = 3 * (2 * 2 * 4);
         assert_eq!(state.bytes(), rings + saved);
 
@@ -460,7 +523,7 @@ mod tests {
         // The state at the new end is the inputs of the old positions 298
         // and 299, which held 299 and 300.
         assert_eq!(state_at(&state, 0, 200), [299.0, 300.0]);
-        assert_eq!(state.bytes(), (2 + RECENT) * 4);
+        assert_eq!(state.bytes(), (2 + STEP_ROWS - 1) * 4);
     }
 
     #[test]

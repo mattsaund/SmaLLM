@@ -1,0 +1,5 @@
+model speech/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf
+mmproj speech/mmproj-Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf
+sound jfk.wav
+tokens 66
+text  And so, my fellow Americans, ask not

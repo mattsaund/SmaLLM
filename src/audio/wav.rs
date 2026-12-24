@@ -7,6 +7,8 @@
 //! a sample one after the other. What comes from the network is read here,
 //! so every size is checked against what is there, and nothing panics.
 
+use std::io::{ErrorKind, Read};
+
 use crate::error::{Error, Result};
 
 /// Sound of one channel.
@@ -47,6 +49,14 @@ const PCM: u16 = 1;
 const FLOAT: u16 = 3;
 const EXTENSIBLE: u16 = 0xFFFE;
 
+/// The least size of the data that says nothing about its length. Programs that
+/// write into a pipe do not know it when they begin. They write a size of zero,
+/// of all ones or, as ALSA's `arecord` does, of about 2 GB.
+const ENDLESS: u32 = 0x7FFF_FF00;
+
+/// The longest `fmt ` there may be. It has 40 bytes at most.
+const LONGEST_FORMAT: u32 = 1024;
+
 /// Rates outside this are taken for a damaged file.
 const RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
 
@@ -56,11 +66,21 @@ pub const RAW_RATE: u32 = 24_000;
 
 /// Reads a WAV file of 8, 16, 24 or 32-bit integers or 32 or 64-bit floats.
 /// Several channels are mixed into one, as their average.
-pub fn read(bytes: &[u8]) -> Result<Sound> {
+pub fn read(mut bytes: &[u8]) -> Result<Sound> {
+    let (format, size) = begin(&mut bytes)?;
+    let size = size.map_or(bytes.len(), |size| bytes.len().min(size as usize));
+    format.decode(&bytes[..size])
+}
+
+/// Reads a WAV file up to where its samples begin. Returns their format, and
+/// how many bytes they take if the file knows that.
+fn begin(input: &mut impl Read) -> Result<(Format, Option<u64>)> {
     let bad = |what: &str| Error::invalid(format!("not a WAV file this can read: {what}"));
-    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    let mut head = Vec::new();
+    input.by_ref().take(12).read_to_end(&mut head)?;
+    if head.len() < 12 || &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
         // Compressed sounds are common, and need a decoder this has not.
-        let compressed = match bytes {
+        let compressed = match head[..] {
             [b'I', b'D', b'3', ..] | [0xFF, 0xE0..=0xFF, ..] => Some("MP3"),
             [b'f', b'L', b'a', b'C', ..] => Some("FLAC"),
             [b'O', b'g', b'g', b'S', ..] => Some("Ogg"),
@@ -72,28 +92,93 @@ pub fn read(bytes: &[u8]) -> Result<Sound> {
         });
     }
     let mut format = None;
-    let mut at: usize = 12;
-    while let Some(head) = at.checked_add(8).and_then(|end| bytes.get(at..end)) {
-        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-        let start = at + 8;
-        let end = start.saturating_add(size).min(bytes.len());
-        match &head[..4] {
-            b"fmt " => format = Some(Format::read(&bytes[start..end]).ok_or_else(|| bad("fmt"))?),
+    loop {
+        let mut head = Vec::new();
+        input.by_ref().take(8).read_to_end(&mut head)?;
+        let [name @ .., a, b, c, d] = &head[..] else {
+            return Err(bad("it has no data"));
+        };
+        let size = u32::from_le_bytes([*a, *b, *c, *d]);
+        match name {
+            _ if name.len() < 4 => return Err(bad("it has no data")),
             b"data" => {
                 let format = format.ok_or_else(|| bad("the data comes before its format"))?;
-                // Streams that did not know their length write a size of
-                // zero or of all ones: what follows is the data then.
-                let end = match size {
-                    0 | 0xFFFF_FFFF => bytes.len(),
-                    _ => end,
-                };
-                return format.decode(&bytes[start..end]);
+                let known = size != 0 && size < ENDLESS;
+                return Ok((format, known.then_some(u64::from(size))));
             }
-            _ => {}
+            b"fmt " if size <= LONGEST_FORMAT => {
+                let mut chunk = Vec::new();
+                input.by_ref().take(size.into()).read_to_end(&mut chunk)?;
+                format = Some(Format::read(&chunk).ok_or_else(|| bad("fmt"))?);
+            }
+            _ => {
+                std::io::copy(&mut input.by_ref().take(size.into()), &mut std::io::sink())?;
+            }
         }
-        at = start.saturating_add(size).saturating_add(size & 1);
+        // Chunks have an even size.
+        std::io::copy(
+            &mut input.by_ref().take((size & 1).into()),
+            &mut std::io::sink(),
+        )?;
     }
-    Err(bad("it has no data"))
+}
+
+/// A WAV file that comes while it is recorded, from a pipe. It gives the
+/// samples as they come, mixed into one channel, and waits for more until the
+/// file ends.
+pub struct Incoming<R> {
+    input: R,
+    format: Format,
+    /// The bytes of samples that are still to come, if the file knows that.
+    left: Option<u64>,
+    /// The start of a frame whose rest has not come.
+    held: Vec<u8>,
+}
+
+impl<R: Read> Incoming<R> {
+    /// Waits for the start of the file.
+    pub fn new(mut input: R) -> Result<Incoming<R>> {
+        let (format, left) = begin(&mut input)?;
+        Ok(Incoming {
+            input,
+            format,
+            left,
+            held: Vec::new(),
+        })
+    }
+
+    /// Its samples a second.
+    pub fn rate(&self) -> u32 {
+        self.format.rate
+    }
+}
+
+impl<R: Read> Iterator for Incoming<R> {
+    type Item = Result<Vec<f32>>;
+
+    fn next(&mut self) -> Option<Result<Vec<f32>>> {
+        let mut block = [0; 16 * 1024];
+        let frame = self.format.frame();
+        loop {
+            let most = self
+                .left
+                .map_or(block.len(), |left| block.len().min(left as usize));
+            let count = match self.input.read(&mut block[..most]) {
+                Ok(0) => return None,
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Some(Err(error.into())),
+            };
+            self.left = self.left.map(|left| left - count as u64);
+            self.held.extend_from_slice(&block[..count]);
+            let whole = self.held.len() / frame * frame;
+            if whole > 0 {
+                let samples = self.format.samples(&self.held[..whole]);
+                self.held.drain(..whole);
+                return Some(Ok(samples));
+            }
+        }
+    }
 }
 
 /// Reads raw samples of `channels` channels, mixed into one, at `rate`.
@@ -167,9 +252,26 @@ impl Format {
         (known && fits).then_some(self)
     }
 
+    /// The bytes of a sample of every channel.
+    fn frame(self) -> usize {
+        self.bits as usize / 8 * self.channels as usize
+    }
+
+    /// The sound that `data` holds.
+    fn decode(self, data: &[u8]) -> Result<Sound> {
+        let samples = self.samples(data);
+        if samples.is_empty() {
+            return Err(Error::invalid("the sound has no samples"));
+        }
+        Ok(Sound {
+            samples,
+            rate: self.rate,
+        })
+    }
+
     /// The samples of `data`, mixed into one channel. A frame cut short at
     /// the end is left out.
-    fn decode(self, data: &[u8]) -> Result<Sound> {
+    fn samples(self, data: &[u8]) -> Vec<f32> {
         let width = self.bits as usize / 8;
         let channels = self.channels as usize;
         let value = |bytes: &[u8]| -> f32 {
@@ -192,18 +294,11 @@ impl Format {
                 }
             }
         };
-        let samples = data.chunks_exact(width * channels).map(|frame| {
+        let samples = data.chunks_exact(self.frame()).map(|frame| {
             let sum: f32 = frame.chunks_exact(width).map(value).sum();
             sum / channels as f32
         });
-        let samples: Vec<f32> = samples.collect();
-        if samples.is_empty() {
-            return Err(Error::invalid("the sound has no samples"));
-        }
-        Ok(Sound {
-            samples,
-            rate: self.rate,
-        })
+        samples.collect()
     }
 }
 
@@ -231,14 +326,23 @@ pub fn write(samples: &[f32], rate: u32) -> Vec<u8> {
 /// left and right, for two. A frame cut short at the end is left out, and
 /// zero channels are taken for one.
 pub fn write_channels(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
+    let whole = samples.len() - samples.len() % channels.max(1) as usize;
+    let mut out = header(rate, channels, Some((2 * whole) as u32));
+    out.extend_from_slice(&pcm16(&samples[..whole]));
+    out
+}
+
+/// The start of a WAV file of 16-bit samples at `rate`, up to where they
+/// begin. There are `bytes` bytes of them. `None` is for a stream, whose
+/// length nobody knows when it starts: its sizes are the largest there are,
+/// as FFmpeg writes them into a pipe, and players read on to the end.
+pub fn header(rate: u32, channels: u16, bytes: Option<u32>) -> Vec<u8> {
     let channels = channels.max(1);
-    let whole = samples.len() - samples.len() % channels as usize;
-    let samples = &samples[..whole];
     let frame = 2 * u32::from(channels);
-    let data = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data as usize);
+    let size = bytes.map_or(u32::MAX, |bytes| bytes.saturating_add(36));
+    let mut out = Vec::with_capacity(44 + bytes.unwrap_or(0) as usize);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&PCM.to_le_bytes());
@@ -248,8 +352,7 @@ pub fn write_channels(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
     out.extend_from_slice(&(frame as u16).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
-    out.extend_from_slice(&data.to_le_bytes());
-    out.extend_from_slice(&pcm16(samples));
+    out.extend_from_slice(&bytes.unwrap_or(u32::MAX).to_le_bytes());
     out
 }
 
@@ -285,6 +388,61 @@ mod tests {
         let want = [0.0, 16383.0, -16383.0, 32767.0, -32767.0, 32767.0].map(|v| v / 32768.0);
         assert_eq!(sound.samples, want);
         assert_eq!(&pcm16(&samples)[..4], &[0, 0, 0xFF, 0x3F]);
+    }
+
+    #[test]
+    fn a_stream_starts_without_its_length() {
+        let samples = [0.5, -0.5, 0.25];
+        let mut bytes = header(24_000, 1, None);
+        assert_eq!(bytes[4..8], [0xFF; 4]);
+        assert_eq!(bytes[40..44], [0xFF; 4]);
+        bytes.extend(pcm16(&samples));
+        // All that follows is its sound.
+        let whole = write(&samples, 24_000);
+        assert_eq!(read(&bytes).unwrap(), read(&whole).unwrap());
+        assert_eq!(bytes[8..40], whole[8..40]);
+        assert_eq!(header(24_000, 1, Some(6)), whole[..44]);
+    }
+
+    #[test]
+    fn a_recording_is_read_while_it_is_made() {
+        /// Gives the bytes a few at a time, as a pipe does.
+        struct Pipe<'a>(&'a [u8], usize);
+        impl Read for Pipe<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let most = out.len().min(self.1);
+                self.0.read(&mut out[..most])
+            }
+        }
+        let samples: Vec<f32> = (0..50).map(|n| n as f32 / 64.0).collect();
+        let known = write_channels(&samples, 48_000, 2);
+        let whole = read(&known).unwrap();
+        // One that knows its length may have more after the sound. Others go
+        // on to the end.
+        let mut tagged = known.clone();
+        tagged.extend_from_slice(b"LIST\x04\0\0\0abcd");
+        let endless = |size: u32| {
+            let mut bytes = known.clone();
+            bytes[40..44].copy_from_slice(&size.to_le_bytes());
+            bytes
+        };
+        for bytes in [tagged, endless(0), endless(u32::MAX), endless(0x7FFF_FF00)] {
+            assert_eq!(read(&bytes).unwrap(), whole);
+            for piece in [1, 3, 7, 1000] {
+                let incoming = Incoming::new(Pipe(&bytes, piece)).unwrap();
+                assert_eq!(incoming.rate(), 48_000);
+                let samples: Vec<Vec<f32>> = incoming.map(|piece| piece.unwrap()).collect();
+                assert_eq!(samples.concat(), whole.samples, "{piece} bytes at a time");
+            }
+        }
+        assert!(Incoming::new(&known[..40]).is_err());
+        assert!(
+            Incoming::new(&b"ID3\x04"[..])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("MP3")
+        );
     }
 
     #[test]

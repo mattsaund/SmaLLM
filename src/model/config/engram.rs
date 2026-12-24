@@ -34,10 +34,10 @@ pub struct Engram {
     /// other forms.
     pub taps: usize,
     /// The token that a row of media is hashed as in the tokens after it
-    /// (Hy 4 Flash's image placeholder, which its code hashes). Without
-    /// one, nothing is hashed from a row of media on back, as DeepSeek
-    /// V4.1's code hashes. A row of media takes nothing from the table
-    /// either way.
+    /// (the image placeholder of Hy 4 Flash and Qwen 4 Exp, which their
+    /// codes hash). Without one, nothing is hashed from a row of media on
+    /// back, as DeepSeek V4.1's code hashes. The row itself takes something
+    /// from the table in the third form only.
     pub media_token: Option<u32>,
 }
 
@@ -75,6 +75,21 @@ impl Engram {
         self.taps.saturating_sub(1) * self.tokens
     }
 
+    /// Whether a row of media takes rows of the table, those of its
+    /// placeholder, as any token does (Qwen 4 Exp).
+    pub fn reads_media(&self) -> bool {
+        self.taps > 0 && self.media_token.is_some()
+    }
+
+    /// The token that `token` is hashed as, which is another for a row of
+    /// media.
+    fn hashed_as(&self, token: u32) -> u32 {
+        match self.media_token {
+            Some(placeholder) if is_media(token) => placeholder,
+            _ => token,
+        }
+    }
+
     /// The number that stands for `token`. `None` where there is none.
     fn number(&self, token: u32) -> Option<u32> {
         // A row of media is not a token of the map.
@@ -97,16 +112,16 @@ impl Engram {
         before: &[u32],
         rows: &mut Vec<usize>,
     ) -> bool {
-        let own = self.number(token);
+        let own = match self.reads_media() {
+            true => self.number(self.hashed_as(token)),
+            false => self.number(token),
+        };
         let mut blocked = own.is_none();
         let mut rolling = u64::from(own.unwrap_or(self.pad)).wrapping_mul(layer.multipliers[0]);
         rows.clear();
         for back in 1..self.tokens {
             let there = before.len().checked_sub(back).map(|index| before[index]);
-            let there = there.map(|token| match self.media_token {
-                Some(media) if is_media(token) => media,
-                _ => token,
-            });
+            let there = there.map(|token| self.hashed_as(token));
             // Nothing is hashed beyond the end of another text.
             let there = there.filter(|&token| !self.token_map.is_empty() || token != self.pad);
             let number = there.and_then(|token| self.number(token));
@@ -310,6 +325,18 @@ mod tests {
         // start of a context.
         (engram.normalized, engram.media_token) = (false, None);
         let mut start = Vec::new();
+        assert!(engram.hash(&layer, 2, &[1, media], &mut ours));
+        assert!(engram.hash(&layer, 2, &[], &mut start));
+        assert_eq!(ours, start);
+        // Qwen 4 Exp: the row is its placeholder in every way.
+        engram.token_map.clear();
+        (engram.taps, engram.media_token) = (4, Some(5));
+        assert!(engram.hash(&layer, media, &[1, media], &mut ours));
+        assert!(engram.hash(&layer, 5, &[1, 5], &mut placeholder));
+        assert_eq!(ours, placeholder);
+        // Where a file names no placeholder, it is the end of a text, which
+        // cuts what is after it from what is before.
+        engram.media_token = Some(engram.pad);
         assert!(engram.hash(&layer, 2, &[1, media], &mut ours));
         assert!(engram.hash(&layer, 2, &[], &mut start));
         assert_eq!(ours, start);

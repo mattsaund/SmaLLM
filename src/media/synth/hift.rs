@@ -106,15 +106,8 @@ impl Hift {
         let file = projector.gguf();
         let name = |part: &str| format!("{PREFIX}.{part}");
         let has = |part: &str| file.tensor(&name(part)).is_some();
-        let dims = |part: &str| -> Result<Vec<usize>> {
-            let full = name(part);
-            let tensor = file
-                .tensor(&full)
-                .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-            Ok(tensor.dims.clone())
-        };
-        let pre_dims = dims("conv_pre.weight")?;
-        let base = pre_dims.get(2).copied().unwrap_or(0);
+        let dims = |part: &str| projector.shape::<3>(&name(part));
+        let [_, _, base] = dims("conv_pre.weight")?;
         let mut f0 = Vec::new();
         let mut channels = mels;
         for index in (0..).step_by(2) {
@@ -122,10 +115,7 @@ impl Hift {
             if !has(&format!("{part}.weight")) {
                 break;
             }
-            let outputs = dims(&format!("{part}.weight"))?
-                .get(2)
-                .copied()
-                .unwrap_or(0);
+            let [_, _, outputs] = dims(&format!("{part}.weight"))?;
             f0.push(Conv::bind(projector, &name(&part), channels, outputs)?);
             channels = outputs;
         }
@@ -172,7 +162,7 @@ impl Hift {
             (0..count).map(|i| unit(prefix, i, channels)).collect()
         };
         let post_dims = dims("conv_post.weight")?;
-        if post_dims.get(2) != Some(&(N_FFT + 2)) {
+        if post_dims[2] != N_FFT + 2 {
             return Err(Error::format(format!(
                 "Chatterbox's vocoder ends in {post_dims:?}, not {} values a frame",
                 N_FFT + 2
@@ -186,8 +176,7 @@ impl Hift {
             if !has(&format!("{up_name}.weight")) {
                 break;
             }
-            let up_dims = dims(&format!("{up_name}.weight"))?;
-            let (taps, outputs) = (up_dims[0], up_dims.get(1).copied().unwrap_or(0));
+            let [taps, outputs, _] = dims(&format!("{up_name}.weight"))?;
             // HiFTGenerator's ConvTranspose1d(k, u, padding=(k - u) // 2),
             // with kernels twice its strides.
             let stride = taps / 2;
@@ -200,7 +189,7 @@ impl Hift {
                 (taps - stride) / 2,
             )?;
             let source_name = format!("source_downs.{index}");
-            let source_taps = dims(&format!("{source_name}.weight"))?[0];
+            let [source_taps, ..] = dims(&format!("{source_name}.weight"))?;
             // Conv1d(n_fft + 2, ch, u * 2, u, padding=u // 2), or one tap.
             let source_stride = if source_taps > 1 { source_taps / 2 } else { 1 };
             let source_pad = if source_taps > 1 {

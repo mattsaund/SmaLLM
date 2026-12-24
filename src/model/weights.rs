@@ -8,17 +8,19 @@
 //! Binding checks every shape against the configuration, so the forward
 //! pass can index without further checks.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::gguf::{Gguf, Mapping, TensorInfo};
+use crate::gguf::{Fold, Gguf, Mapping, TensorInfo};
+use crate::kernels;
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
 
 use super::blocks::{CompressWeights, IndexerWeights};
 use super::config::{
-    Config, Decay, DeltaKind, DeltaNet, Indexer, LayerSpec, Mixer, Passes, Routing, Rwkv, Scored,
-    Ssm, Switch,
+    Beside, Config, Decay, DeltaKind, DeltaNet, Indexer, LayerSpec, Mixer, Passes, Routing, Rwkv,
+    Scored, Ssm, Switch,
 };
 use super::decide::DecisionHead;
 use super::draft::{self, DraftWeights};
@@ -43,6 +45,87 @@ pub struct Matrix {
     pub offset: usize,
     /// Bytes per row.
     pub row_bytes: usize,
+    /// The factors of its rows, for weights in 8-bit floats.
+    pub scales: Option<RowScales>,
+    /// How its rows are folded, for weights that are stored so.
+    pub fold: Option<Fold>,
+}
+
+/// Factors of a matrix's rows. 8-bit floats need them, since they reach from
+/// 1/512 to 448 whatever the weights are. A file has one for the matrix, one
+/// for each row, or one for each of the matrices stacked in it.
+#[derive(Clone, Copy, Debug)]
+pub struct RowScales {
+    /// Byte offset of the first from the start of the file.
+    offset: usize,
+    count: NonZeroU32,
+}
+
+impl RowScales {
+    /// The factors that `file` has for the matrix `name` of type `ty`, whose
+    /// `rows` are those of `stacked` matrices. They are in `{name}.scale`,
+    /// without the `.weight`.
+    fn bind(
+        file: &Gguf,
+        (name, ty): (&str, TensorType),
+        rows: usize,
+        stacked: usize,
+    ) -> Result<Option<RowScales>> {
+        let name = format!("{}.scale", name.strip_suffix(".weight").unwrap_or(name));
+        if ty != TensorType::F8E4M3 || file.tensor(&name).is_none() {
+            return Ok(None);
+        }
+        let (tensor, ty) = supported(file, &name)?;
+        let count = tensor.n_elements();
+        let fits = ty == TensorType::F32 && [1, stacked, rows].contains(&count);
+        match u32::try_from(count).map(NonZeroU32::new) {
+            Ok(Some(count)) if fits => Ok(Some(RowScales {
+                offset: tensor.offset,
+                count,
+            })),
+            _ => Err(Error::format(format!(
+                "tensor {name} has {count} numbers, expected 1 or {rows} in 32-bit floats"
+            ))),
+        }
+    }
+}
+
+/// The tensor `{name}.scale`, with factors for what the matrix
+/// `{name}.weight` puts out. The factors of 8-bit floats are not among
+/// these, since their [`Matrix`] has them.
+pub(super) fn outer_scale<'a>(file: &'a Gguf, name: &str) -> Option<&'a TensorInfo> {
+    let weights = file.tensor(&format!("{name}.weight"));
+    match weights.and_then(|tensor| tensor.ty) {
+        Some(TensorType::F8E4M3) => None,
+        _ => file.tensor(&format!("{name}.scale")),
+    }
+}
+
+impl Matrix {
+    /// What row `row` is multiplied by.
+    pub(crate) fn scale(&self, map: &Mapping, row: usize) -> f32 {
+        let Some(scales) = self.scales else {
+            return 1.0;
+        };
+        let count = scales.count.get() as usize;
+        let start = scales.offset + row * count / self.rows * 4;
+        let bytes = &map.as_slice()[start..start + 4];
+        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    /// Reads row `row` as 32-bit floats.
+    pub(crate) fn read(&self, map: &Mapping, row: usize, out: &mut [f32]) {
+        let start = self.offset + row * self.row_bytes;
+        let bytes = &map.as_slice()[start..start + self.row_bytes];
+        dequantize_row(self.ty, bytes, out);
+        if self.scales.is_some() {
+            let scale = self.scale(map, row);
+            out.iter_mut().for_each(|value| *value *= scale);
+        }
+        if let Some(fold) = self.fold {
+            fold.undo(kernels::best(), map, out);
+        }
+    }
 }
 
 /// A linear map: a run of rows of a matrix, plus an optional bias.
@@ -160,6 +243,30 @@ pub enum Values {
     Embedded(Linear),
     /// Experts chosen for each token make them (K2 Horizon).
     Experts(ValueExperts),
+    /// The values of the first block, which later ones take parts of (Quark).
+    First,
+    /// Those of a later one.
+    AfterFirst(FirstValues),
+}
+
+/// How the values of the first block join those of a later one. What a block
+/// reads makes a gate for each of its value heads, and how much each head of
+/// the first block adds to it.
+pub struct FirstValues {
+    /// The map that makes both: first the gates, then a row of parts for each
+    /// head.
+    pub parts: Linear,
+    /// What is added to the parts, whatever the block reads.
+    pub always: Vec<f32>,
+    /// Value heads of the first block.
+    pub heads: usize,
+}
+
+/// What runs beside the attention of a block, see [`Beside`].
+pub enum BesideWeights {
+    Mamba(Box<MambaWeights>),
+    /// The convolution, and the share of attention's output in each channel.
+    ShortConv(Box<(ConvWeights, Vec<f32>)>),
 }
 
 /// Value projections, of which a router picks a few for each token.
@@ -287,7 +394,8 @@ pub struct Factored {
 }
 
 /// How a delta net's file stores what its heads' corrections (betas) and
-/// decays (alphas) are made of.
+/// decays (alphas) are made of. A layer has one, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum DeltaGates {
     /// Betas and alphas of all heads.
     Apart(Linear, Factored),
@@ -580,7 +688,7 @@ impl ExpertTable {
         let name = format!("blk.{layer}.ffn_gate_tid2eid.weight");
         let bad = |what: &str| Error::format(format!("tensor {name}: {what}"));
         let tensor = file.tensor(&name).ok_or_else(|| bad("missing"))?;
-        if tensor.type_id != ExpertTable::I32 || tensor.dims != [used, n_vocab] {
+        if tensor.type_id != ExpertTable::I32 || tensor.shape() != Some([used, n_vocab]) {
             return Err(bad("not a table of experts for every token"));
         }
         // The file reader knows the size of weights only.
@@ -693,11 +801,23 @@ pub struct Experts {
     pub shared: Option<(Dense, Option<Linear>)>,
     /// The space the experts work in, when it is not the hidden state's.
     pub latent: Option<Latent>,
-    /// The gains that multiply what each expert puts out, which is then
-    /// RMS-normalized, before the router's weights apply (Muse Spark).
-    pub post_norm: Option<Vec<f32>>,
+    /// The norm of what each expert puts out, before the router's weights
+    /// apply.
+    pub post_norm: Option<ExpertNorm>,
+    /// The gains of the RMS norm of what the shared expert puts out (Ergo).
+    pub shared_norm: Option<Vec<f32>>,
     /// The second mixture of GroveMoE, whose router is the first one's.
     pub chunks: Option<Box<Experts>>,
+}
+
+/// An RMS norm of what experts put out.
+pub enum ExpertNorm {
+    /// Gains that all experts have in common. They multiply what is
+    /// normalized then (Muse Spark).
+    Shared(Vec<f32>),
+    /// A row of gains for each expert, which multiply what is normalized
+    /// already (Ergo). They stay in the file until a row is used.
+    Each(Matrix),
 }
 
 impl Experts {
@@ -722,6 +842,7 @@ impl Experts {
             shared: None,
             latent: None,
             post_norm: None,
+            shared_norm: None,
             chunks: None,
         }
     }
@@ -830,7 +951,7 @@ pub struct Layer {
     pub mixer: MixerWeights,
     /// A Mamba block that reads what the mixer reads and adds to what it
     /// puts out (Falcon-H1).
-    pub beside: Option<Box<MambaWeights>>,
+    pub beside: Option<BesideWeights>,
     /// Normalization of the mixer's output, when the model has it.
     pub attn_post_norm: Option<Vec<f32>>,
     /// The norm of what the feed-forward network reads. `None` when it reads
@@ -1316,7 +1437,7 @@ impl Weights {
         } else {
             None
         };
-        // RWKV normalizes the embeddings, and so does ModernBERT.
+        // RWKV normalizes the embeddings, and so do ModernBERT and Quark.
         let channel_mixing = config.rwkv.is_some_and(|rwkv| !rwkv.qwen);
         let embd_norm = if channel_mixing || config.embedding_norm {
             let bias = optional_vector(file, "token_embd_norm.bias", d)?;
@@ -1334,6 +1455,7 @@ impl Weights {
         // Feed-forward widths, which come from the tensors.
         let mut widths: Vec<(usize, usize)> = Vec::with_capacity(config.n_layer);
         let normed = config.pre_norms || config.normed_streams();
+        let first_heads = config.layers.first().map_or(0, |layer| layer.n_head_kv);
         for (layer, spec) in config.layers.iter_mut().enumerate() {
             let index = blocks[layer];
             // A block that runs again has the weights of its first run.
@@ -1429,6 +1551,13 @@ impl Weights {
                         }
                     };
                     let values = match &kv {
+                        Some(_) if config.first_values => Some(first_value_heads(
+                            file,
+                            index,
+                            d,
+                            spec.n_head_kv,
+                            first_heads,
+                        )?),
                         Some((_, v)) => {
                             let projected = v.is_some();
                             values(file, index, d, spec, config.value_routing, projected)?
@@ -1483,25 +1612,7 @@ impl Weights {
                 }
                 Mixer::Linear => MixerWeights::Linear(layer_whole("attn_output", d, d)?),
                 Mixer::ShortConv => {
-                    let taps = config.conv_kernel;
-                    let kernel = taps_first(file, &name("shortconv.conv.weight"), taps, d)?;
-                    let in_proj = layer_whole("shortconv.in_proj", 3 * d, d)?;
-                    let part = |index: usize| Linear {
-                        matrix: in_proj.matrix,
-                        first_row: index * d,
-                        rows: d,
-                        bias: in_proj
-                            .bias
-                            .as_ref()
-                            .map(|bias| bias[index * d..(index + 1) * d].to_vec()),
-                    };
-                    MixerWeights::ShortConv(ConvWeights {
-                        b: part(0),
-                        c: part(1),
-                        x: part(2),
-                        kernel,
-                        out_proj: layer_whole("shortconv.out_proj", d, d)?,
-                    })
+                    MixerWeights::ShortConv(short_conv(file, index, d, config.conv_kernel)?)
                 }
                 Mixer::Mamba(ssm) => MixerWeights::Mamba(Box::new(mamba(file, index, d, &ssm)?)),
                 Mixer::DeltaNet(shape) => {
@@ -1524,7 +1635,15 @@ impl Weights {
                 Mixer::None => MixerWeights::None,
             };
             let beside = match spec.beside {
-                Some(ssm) => Some(Box::new(mamba(file, index, d, &ssm)?)),
+                Some(Beside::Mamba(ssm)) => {
+                    let weights = mamba(file, index, d, &ssm)?;
+                    Some(BesideWeights::Mamba(Box::new(weights)))
+                }
+                Some(Beside::ShortConv) => {
+                    let weights = short_conv(file, index, d, config.conv_kernel)?;
+                    let share = vector(file, &name("local_mix.weight"), d)?;
+                    Some(BesideWeights::ShortConv(Box::new((weights, share))))
+                }
                 None => None,
             };
 
@@ -1764,6 +1883,8 @@ fn ends(file: &Gguf, config: &mut Config, vocab_rows: usize) -> Result<(Matrix, 
             cols: d,
             offset: 0,
             row_bytes: 0,
+            scales: None,
+            fold: None,
         };
         let output = Linear {
             matrix: none,
@@ -1773,7 +1894,10 @@ fn ends(file: &Gguf, config: &mut Config, vocab_rows: usize) -> Result<(Matrix, 
         };
         return Ok((none, output));
     }
-    let token_embd = matrix(file, "token_embd.weight", vocab_rows, d)?;
+    let token_embd = match file.tensor("output.weight") {
+        Some(_) => table(file, "token_embd.weight", vocab_rows, d)?,
+        None => matrix(file, "token_embd.weight", vocab_rows, d)?,
+    };
     let mut scored = config.n_vocab;
     let output = match file.tensor("output.weight") {
         Some(tensor) if config.scored != Scored::All && tensor.rows() < scored => {
@@ -1856,7 +1980,7 @@ fn cca(file: &Gguf, index: usize, d: usize, spec: &LayerSpec) -> Result<CcaWeigh
     // A matrix per head and tap, back to back.
     let part = name("cca_conv_grp.weight");
     let (tensor, ty) = supported(file, &part)?;
-    if tensor.dims != [width, width, channels / width, 2] {
+    if tensor.shape() != Some([width, width, channels / width, 2]) {
         return Err(Error::format(format!(
             "tensor {part} has shape {:?}",
             tensor.dims
@@ -1870,6 +1994,8 @@ fn cca(file: &Gguf, index: usize, d: usize, spec: &LayerSpec) -> Result<CcaWeigh
         row_bytes: ty
             .row_bytes(width)
             .ok_or_else(|| Error::format(format!("tensor {part} has a bad row size")))?,
+        scales: None,
+        fold: None,
     };
     Ok(CcaWeights {
         q,
@@ -1926,6 +2052,50 @@ fn values(
         return Ok(Some(Values::Embedded(gate)));
     }
     Ok(None)
+}
+
+/// Binds what the values of the first block add to the `heads` value heads
+/// of block `index` (Quark). `first_heads` is how many the first block has.
+fn first_value_heads(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    heads: usize,
+    first_heads: usize,
+) -> Result<Values> {
+    if index == 0 {
+        return Ok(Values::First);
+    }
+    let name = |part: &str| format!("blk.{index}.attn_value_res_{part}");
+    Ok(Values::AfterFirst(FirstValues {
+        parts: whole(file, &name("z"), heads * (1 + first_heads), d)?,
+        always: vector(file, &name("lambda.weight"), heads * first_heads)?,
+        heads: first_heads,
+    }))
+}
+
+/// Binds the short convolution of block `index`, which reads `taps`
+/// positions.
+fn short_conv(file: &Gguf, index: usize, d: usize, taps: usize) -> Result<ConvWeights> {
+    let name = |part: &str| format!("blk.{index}.shortconv.{part}");
+    let kernel = taps_first(file, &name("conv.weight"), taps, d)?;
+    let in_proj = whole(file, &name("in_proj"), 3 * d, d)?;
+    let part = |index: usize| Linear {
+        matrix: in_proj.matrix,
+        first_row: index * d,
+        rows: d,
+        bias: in_proj
+            .bias
+            .as_ref()
+            .map(|bias| bias[index * d..(index + 1) * d].to_vec()),
+    };
+    Ok(ConvWeights {
+        b: part(0),
+        c: part(1),
+        x: part(2),
+        kernel,
+        out_proj: whole(file, &name("out_proj"), d, d)?,
+    })
 }
 
 /// Binds the time mixing of RWKV block `index`.
@@ -2111,7 +2281,7 @@ fn dense(
         (Some(half(0)), half(n_ff))
     };
     // Older BitNet files keep a scale apart from each matrix.
-    if file.tensor(&format!("{}.scale", part("up"))).is_some() {
+    if outer_scale(file, &part("up")).is_some() {
         return Err(Error::unsupported("matrices with scales of their own"));
     }
     Ok(Dense {
@@ -2316,15 +2486,18 @@ pub(super) fn experts(
     // Gate and up are separate tensors, or one with each expert's gate
     // rows followed by its up rows.
     let fused = file.tensor(&name("ffn_gate_up_exps.weight")).is_some();
-    let scale = |part: &str| optional_vector(file, &name(part), count);
+    let scale = |part: &str| match outer_scale(file, &name(part)) {
+        Some(tensor) => vector(file, &tensor.name, count).map(Some),
+        None => Ok(None),
+    };
     let scales = if fused {
-        let shared = scale("ffn_gate_up_exps.scale")?;
-        [shared.clone(), shared, scale("ffn_down_exps.scale")?]
+        let shared = scale("ffn_gate_up_exps")?;
+        [shared.clone(), shared, scale("ffn_down_exps")?]
     } else {
         [
-            scale("ffn_gate_exps.scale")?,
-            scale("ffn_up_exps.scale")?,
-            scale("ffn_down_exps.scale")?,
+            scale("ffn_gate_exps")?,
+            scale("ffn_up_exps")?,
+            scale("ffn_down_exps")?,
         ]
     };
     let (gate, up) = if fused {
@@ -2394,8 +2567,21 @@ pub(super) fn experts(
         scales,
         shared,
         latent,
-        post_norm: optional_vector(file, &name("ffn_post_exp_norm.weight"), width)?,
+        post_norm: expert_norm(file, &name("ffn_post_exp_norm.weight"), count, width)?,
+        shared_norm: optional_vector(file, &name("ffn_post_shexp_norm.weight"), d)?,
         ..Experts::plain(router, gate, up, down)
+    })
+}
+
+/// Binds the norm of what `count` experts put out, when they have one: gains
+/// for all of them, or a row for each.
+fn expert_norm(file: &Gguf, name: &str, count: usize, width: usize) -> Result<Option<ExpertNorm>> {
+    Ok(match file.tensor(name) {
+        None => None,
+        Some(tensor) if tensor.n_elements() == width => {
+            Some(ExpertNorm::Shared(vector(file, name, width)?))
+        }
+        Some(_) => Some(ExpertNorm::Each(matrix(file, name, count, width)?)),
     })
 }
 
@@ -2785,9 +2971,7 @@ fn delay_scale(
         let mut row = vec![0.0f32; matrix.cols];
         (0..matrix.rows)
             .map(|index| {
-                let start = matrix.offset + index * matrix.row_bytes;
-                let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-                dequantize_row(matrix.ty, bytes, &mut row);
+                matrix.read(map, index, &mut row);
                 let sum: f64 = row
                     .iter()
                     .zip(x)
@@ -2797,10 +2981,8 @@ fn delay_scale(
             })
             .collect()
     };
-    let inner: Vec<f32> = product(&down, &time)
-        .into_iter()
-        .map(crate::media::gelu_exact)
-        .collect();
+    let mut inner = product(&down, &time);
+    kernels::best().gelu_exact(&mut inner);
     Ok(Some(product(&up, &inner)))
 }
 
@@ -2813,8 +2995,8 @@ pub(crate) fn stacked(
     rows: usize,
     cols: usize,
 ) -> Result<Matrix> {
-    let (tensor, ty) = supported(file, name)?;
-    if tensor.dims != [cols, rows, count] || tensor.n_elements() == 0 {
+    let (tensor, ty) = weights(file, name)?;
+    if tensor.shape() != Some([cols, rows, count]) || tensor.n_elements() == 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}, expected [{cols}, {rows}, {count}]",
             tensor.dims
@@ -2823,13 +3005,18 @@ pub(crate) fn stacked(
     let row_bytes = ty
         .row_bytes(cols)
         .ok_or_else(|| Error::format(format!("tensor {name} has a bad row size")))?;
-    Ok(Matrix {
-        ty,
-        rows: rows * count,
-        cols,
-        offset: tensor.offset,
-        row_bytes,
-    })
+    factored(
+        name,
+        Matrix {
+            ty,
+            rows: rows * count,
+            cols,
+            offset: tensor.offset,
+            row_bytes,
+            scales: RowScales::bind(file, (name, ty), rows * count, count)?,
+            fold: tensor.fold,
+        },
+    )
 }
 
 /// Binds the whole matrix `{name}.weight`, with `{name}.bias` when there is
@@ -2843,8 +3030,24 @@ pub(super) fn whole(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result
     })
 }
 
-/// Looks up a tensor and requires a type this engine computes with.
+/// Looks up a tensor and requires a type this engine computes with. 8-bit
+/// floats have factors for their rows, which go with whole matrices only, and
+/// so does a [`Fold`].
 fn supported<'a>(file: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, TensorType)> {
+    match weights(file, name)? {
+        (_, TensorType::F8E4M3) => Err(Error::unsupported(format!(
+            "tensor {name} is in 8-bit floats"
+        ))),
+        (tensor, _) if tensor.fold.is_some() => Err(Error::unsupported(format!(
+            "tensor {name} is stored folded (prism.hadamard)"
+        ))),
+        found => Ok(found),
+    }
+}
+
+/// [`supported`] for a matrix, whose [`RowScales`] and [`Fold`] the caller
+/// binds.
+fn weights<'a>(file: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, TensorType)> {
     let tensor = file
         .tensor(name)
         .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
@@ -2860,14 +3063,25 @@ fn supported<'a>(file: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, TensorTy
 /// Binds the matrix `name`, which must have exactly `rows` by `cols`
 /// elements.
 pub(crate) fn matrix(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
-    let (tensor, ty) = supported(file, name)?;
-    // A single row may be stored as a vector.
-    let shape_ok = match tensor.dims.len() {
-        1 => rows == 1 && tensor.dims[0] == cols,
-        2 => tensor.cols() == cols && tensor.rows() == rows,
-        _ => false,
-    };
-    if !shape_ok || rows == 0 || cols == 0 {
+    factored(name, table(file, name, rows, cols)?)
+}
+
+/// Refuses the matrix `name` if it is in 8-bit floats and the file does not
+/// say what its rows are multiplied by.
+fn factored(name: &str, matrix: Matrix) -> Result<Matrix> {
+    match matrix.ty == TensorType::F8E4M3 && matrix.scales.is_none() {
+        true => Err(Error::format(format!(
+            "tensor {name} is in 8-bit floats and has no scale: convert the model again"
+        ))),
+        false => Ok(matrix),
+    }
+}
+
+/// Like [`matrix`], for tables whose rows are looked up. Those may do without
+/// factors.
+pub(super) fn table(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
+    let (tensor, ty) = weights(file, name)?;
+    if tensor.shape() != Some([cols, rows]) || rows == 0 || cols == 0 {
         return Err(Error::format(format!(
             "tensor {name} has shape {:?}, expected [{cols}, {rows}]",
             tensor.dims
@@ -2883,6 +3097,8 @@ pub(crate) fn matrix(file: &Gguf, name: &str, rows: usize, cols: usize) -> Resul
         cols,
         offset: tensor.offset,
         row_bytes,
+        scales: RowScales::bind(file, (name, ty), rows, 1)?,
+        fold: tensor.fold,
     })
 }
 
@@ -2899,15 +3115,15 @@ fn gains(file: &Gguf, name: &str) -> String {
 /// half of a block. It is on the matrix's output, so it can only be taken as a
 /// factor on what the half puts out when nothing else comes in between.
 fn half_scale(file: &Gguf, name: &str, normalized: bool) -> Result<f32> {
-    let scale = format!("{name}.scale");
-    let Some(tensor) = file.tensor(&scale) else {
+    let Some(tensor) = outer_scale(file, name) else {
         return Ok(1.0);
     };
+    let scale = &tensor.name;
     let biased = file.tensor(&format!("{name}.bias")).is_some();
     if normalized || biased || tensor.n_elements() != 1 {
         return Err(Error::unsupported(format!("the scale {scale}")));
     }
-    Ok(vector(file, &scale, 1)?[0])
+    Ok(vector(file, scale, 1)?[0])
 }
 
 /// Reads the norm `{name}.weight`, with `{name}.bias` when there is one.

@@ -32,13 +32,13 @@ pub const SETTINGS: [(&str, &str, &str); 45] = [
         "batch",
         "auto",
         "Prompt tokens read together. More reads prompts faster and takes more memory.\n\
-         # auto: 64, or 128 for models with experts.",
+         # auto: 64, or 128 for models with experts, and twice that on more than 8 threads.",
     ),
     (
         "cache-type",
         "f16",
-        "What the key/value cache keeps. q8: about half the memory of f16. f32: exact, in\n\
-         # twice the memory.",
+        "What the key/value cache keeps. q8: about half the memory of f16. q4: about a\n\
+         # third, a little less exact. f32: exact, in twice the memory.",
     ),
     (
         "overflow",
@@ -209,8 +209,8 @@ pub const SETTINGS: [(&str, &str, &str); 45] = [
     (
         "think",
         "auto",
-        "Whether a reasoning model thinks first: on or off, or low, medium or high\n\
-         # for gpt-oss and Inkling. auto: as the model does.",
+        "Whether a reasoning model thinks first: on or off, or low, medium, high or\n\
+         # max for those that know levels. auto: as the model does.",
     ),
     (
         "reasoning-budget",

@@ -9,9 +9,11 @@
 
 use std::slice;
 
-use super::{ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q8_GROUP, Q8Rows, Vectors};
+use super::{
+    ActRef, DotQuant, FloatRows, GEMM_COLS, Kernels, Q4_BYTES, Q4Rows, Q8_GROUP, Q8Rows, Vectors,
+};
 use crate::tensor::TensorType;
-use crate::tensor::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use crate::tensor::f16::{E4M3, bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{self, Group, Tile};
 
 pub static KERNELS: Kernels = Kernels {
@@ -28,18 +30,31 @@ pub static KERNELS: Kernels = Kernels {
     mix_rows_half,
     dot_rows_q8,
     mix_rows_q8,
+    dot_rows_q4,
+    mix_rows_q4,
     to_half,
     silu_mul,
     gelu_mul,
+    gelu_exact,
     softmax,
+    softmax_part,
+    to_q8,
+    to_q4,
+    hadamard: hadamard_blocks,
+    widen_rows_q8,
+    widen_rows_q4,
     gemm,
+    to_panel,
     quantize,
     mul_f32,
     mul_f16,
     mul_bf16,
+    mul_f8,
     lone_rows: 1,
     widen_f16,
     widen_bf16,
+    widen_f8,
+    widen_q8,
     row_quant,
     row_quant4: |_| None,
     // The portable tile kernel is the definition, not a fast path.
@@ -70,18 +85,31 @@ pub static EXACT: Kernels = Kernels {
     mix_rows_half,
     dot_rows_q8,
     mix_rows_q8,
+    dot_rows_q4,
+    mix_rows_q4,
     to_half,
     silu_mul,
     gelu_mul,
+    gelu_exact,
     softmax,
+    softmax_part,
+    to_q8,
+    to_q4,
+    hadamard: hadamard_blocks,
+    widen_rows_q8,
+    widen_rows_q4,
     gemm,
+    to_panel,
     quantize,
     mul_f32,
     mul_f16,
     mul_bf16,
+    mul_f8,
     lone_rows: 1,
     widen_f16,
     widen_bf16,
+    widen_f8,
+    widen_q8,
     row_quant: exact::row_quant,
     row_quant4: |_| None,
     tile_rows: 0,
@@ -340,6 +368,7 @@ pub(super) const Q8_PIECE: usize = 8 * Q8_GROUP;
 /// sum of the whole block, with a pattern of signs of its own. A second time
 /// it gives the values back, times the length of a block. Blocks are a power
 /// of two long, and no longer than [`Q8_PIECE`].
+#[inline(always)]
 fn hadamard(values: &mut [f32], block: usize) {
     let mut other = [0.0f32; Q8_PIECE];
     for values in values.chunks_exact_mut(block) {
@@ -360,36 +389,44 @@ fn hadamard(values: &mut [f32], block: usize) {
     }
 }
 
+/// [`round_group`] for a group that may be cut short.
+#[inline(always)]
+fn round_part(values: &[f32], out: &mut [i8]) -> f32 {
+    // Whole ones have a length that the compiler knows.
+    if let (Ok(values), Ok(out)) = (values.try_into(), (&mut *out).try_into()) {
+        return round_group(values, out);
+    }
+    let (mut padded, mut integers) = ([0.0f32; Q8_GROUP], [0i8; Q8_GROUP]);
+    padded[..values.len()].copy_from_slice(values);
+    let scale = round_group(&padded, &mut integers);
+    out.copy_from_slice(&integers[..out.len()]);
+    scale
+}
+
 /// Rounds `values` to 8-bit integers, and returns the scale that makes them
 /// `values` again, near enough.
-fn round_group(values: &[f32], out: &mut [i8]) -> f32 {
-    // Kept apart per lane, so that the loop vectorizes.
-    let mut largest = [0.0f32; LANES];
-    let mut chunks = values.chunks_exact(LANES);
-    for chunk in &mut chunks {
-        for (largest, value) in largest.iter_mut().zip(chunk) {
-            *largest = largest.max(value.abs());
-        }
-    }
-    let rest = chunks.remainder().iter().map(|value| value.abs());
-    let largest = largest.into_iter().chain(rest).fold(0.0f32, f32::max);
-    let scale = largest / 127.0;
+#[inline(always)]
+fn round_group(values: &[f32; Q8_GROUP], out: &mut [i8; Q8_GROUP]) -> f32 {
+    // Floats above zero are in the order of their bits. A loop over integers
+    // vectorizes on every machine, and one over floats does not.
+    let largest = values
+        .iter()
+        .fold(0, |most: i32, value| most.max(value.abs().to_bits() as i32));
+    let scale = f32::from_bits(largest as u32) / 127.0;
     let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
     for (out, value) in out.iter_mut().zip(values) {
         // Adding this rounds to the nearest integer, which is then in the
-        // low bits. It is what vectorizes on every machine.
+        // low bits.
         const ROUND: f32 = 12_582_912.0;
-        let bits = (value * inverse + ROUND).to_bits() as i32;
-        *out = ((bits & 0x007f_ffff) - 0x0040_0000) as i8;
+        *out = (value * inverse + ROUND).to_bits() as u8 as i8;
     }
     scale
 }
 
-/// Rounds `values` in groups, see [`Kernels`](super::to_q8), rotated in blocks
-/// of `rotation` first when that is more than one. The same code for every
-/// backend: it runs once per query, next to products with all the keys.
-#[inline(never)]
-pub(super) fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
+/// See [`Kernels::to_q8`]. The row is rotated in blocks of `rotation` when
+/// that is more than one.
+#[inline(always)]
+pub(super) fn to_q8_impl(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
     let mut own = [0.0f32; Q8_PIECE];
     let pieces = values
         .chunks(Q8_PIECE)
@@ -403,9 +440,13 @@ pub(super) fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation
         }
         let groups = own.chunks(Q8_GROUP).zip(out.chunks_mut(Q8_GROUP));
         for ((values, out), scale) in groups.zip(scales) {
-            *scale = round_group(values, out);
+            *scale = round_part(values, out);
         }
     }
+}
+
+pub(super) unsafe fn to_q8(values: &[f32], scales: &mut [f32], out: &mut [i8], rotation: usize) {
+    to_q8_impl(values, scales, out, rotation);
 }
 
 /// The row that [`to_q8`] rounded.
@@ -460,7 +501,7 @@ pub(super) unsafe fn dot_rows_q8_with(
         };
         scores.fill(0.0);
         for (piece, query) in query.chunks(Q8_PIECE).enumerate() {
-            to_q8(query, &mut factors, &mut rounded, rotation);
+            to_q8_impl(query, &mut factors, &mut rounded, rotation);
             factors.iter_mut().for_each(|factor| *factor *= spread);
             let query = &rounded[..query.len()];
             let at = piece * Q8_PIECE;
@@ -539,6 +580,361 @@ pub(super) unsafe fn mix_rows_q8_impl(
             }
         }
     }
+}
+
+/// See [`Kernels::to_q4`].
+#[inline(always)]
+pub(super) fn to_q4_impl(values: &[f32], scales: &mut [u16], out: &mut [u8]) {
+    let groups = values.chunks(Q8_GROUP).zip(out.chunks_exact_mut(Q4_BYTES));
+    for ((values, out), scale) in groups.zip(scales) {
+        let out = out.try_into().expect("groups have as many bytes");
+        // Whole groups have a length that the compiler knows.
+        if let Ok(values) = values.try_into() {
+            *scale = pack_group(values, out);
+            continue;
+        }
+        let mut padded = [0.0f32; Q8_GROUP];
+        padded[..values.len()].copy_from_slice(values);
+        *scale = pack_group(&padded, out);
+    }
+}
+
+/// How much of the way to the element furthest from zero the 8 steps on its
+/// side cover, in each attempt to round a group. Where they cover less, it is
+/// cut off, and the others get finer steps.
+const REACHES: [f32; LANES] = [1.06, 0.985, 0.91, 0.835, 0.76, 0.685, 0.61, 0.535];
+
+/// Rounds a group to integers from -8 to 7, two in a byte, and returns their
+/// scale as the upper half of a float.
+///
+/// The best of some attempts counts, which leaves a tenth less error than the
+/// first scale that comes to mind. In a cache of keys that is worth it: it
+/// takes a third off what 4 bits cost Qwen3 0.6B over 8.
+#[inline(always)]
+fn pack_group(values: &[f32; Q8_GROUP], out: &mut [u8; Q4_BYTES]) -> u16 {
+    // The end that reaches further is below zero, where there is one more
+    // integer.
+    let furthest = furthest(values);
+    if furthest == 0.0 {
+        out.fill(0x88);
+        return 0;
+    }
+    let inverses = REACHES.map(|reach| -8.0 / (furthest * reach));
+    // Each attempt has a lane of its own: the sum of the products of values
+    // and integers, and that of the integers' squares.
+    let (mut products, mut squares) = ([0.0f32; LANES], [0.0f32; LANES]);
+    for &value in values {
+        for lane in 0..LANES {
+            // Adding this and taking it off again rounds to an integer.
+            const ROUND: f32 = 12_582_912.0;
+            let code = (value * inverses[lane] + ROUND) - ROUND;
+            // Compiled to a minimum and a maximum of vectors, which `clamp`
+            // is not.
+            let code = if code > -8.0 { code } else { -8.0 };
+            let code = if code < 7.0 { code } else { 7.0 };
+            products[lane] += value * code;
+            squares[lane] += code * code;
+        }
+    }
+    // With the best scale for the integers of a lane, `product / square`, the
+    // squared error is that of the values less `taken`.
+    let (mut best, mut most) = (0, 0.0);
+    for lane in 0..LANES {
+        let taken = products[lane] * products[lane] / squares[lane];
+        if taken > most {
+            (best, most) = (lane, taken);
+        }
+    }
+    let mut codes = [0u8; Q8_GROUP];
+    for (code, value) in codes.iter_mut().zip(values) {
+        // The same integers and 8 more, in the low bits of this sum.
+        const ROUND: f32 = 12_582_912.0;
+        let sum = value * inverses[best] + ROUND;
+        let sum = if sum > ROUND - 8.0 { sum } else { ROUND - 8.0 };
+        let sum = if sum < ROUND + 7.0 { sum } else { ROUND + 7.0 };
+        *code = (sum.to_bits() as u8).wrapping_add(8);
+    }
+    for (index, out) in out.iter_mut().enumerate() {
+        *out = codes[index] | (codes[Q4_BYTES + index] << 4);
+    }
+    let scale = products[best] / squares[best];
+    (scale.to_bits().wrapping_add(0x8000) >> 16) as u16
+}
+
+/// The element of a group that is furthest from zero.
+#[inline(always)]
+fn furthest(values: &[f32; Q8_GROUP]) -> f32 {
+    // By their bits, as in `round_group`. Floats of the other sign are
+    // integers below zero.
+    let (mut above, mut below) = (0i32, 0i32);
+    for value in values {
+        above = above.max(value.to_bits() as i32);
+        below = below.max((-value).to_bits() as i32);
+    }
+    match below > above {
+        true => -f32::from_bits(below as u32),
+        false => f32::from_bits(above as u32),
+    }
+}
+
+pub(super) unsafe fn to_q4(values: &[f32], scales: &mut [u16], out: &mut [u8]) {
+    to_q4_impl(values, scales, out);
+}
+
+/// Unpacks groups of 4-bit integers to 8-bit integers from -8 to 7.
+#[inline(always)]
+pub(super) unsafe fn unpack_q4(packed: *const u8, groups: usize, out: *mut i8) {
+    // SAFETY: the caller guarantees `groups` packed groups, and room for
+    // their integers.
+    let (packed, out) = unsafe {
+        (
+            slice::from_raw_parts(packed, groups * Q4_BYTES),
+            slice::from_raw_parts_mut(out, groups * Q8_GROUP),
+        )
+    };
+    let groups = packed.chunks_exact(Q4_BYTES);
+    for (packed, out) in groups.zip(out.chunks_exact_mut(Q8_GROUP)) {
+        let (low, high) = out.split_at_mut(Q4_BYTES);
+        for ((byte, low), high) in packed.iter().zip(low).zip(high) {
+            *low = (byte & 15) as i8 - 8;
+            *high = (byte >> 4) as i8 - 8;
+        }
+    }
+}
+
+/// [`Kernels::dot_rows_any`] for rows of 4-bit integers. A piece of a row is
+/// unpacked with `unpack` for a few queries at a time, which are rotated and
+/// rounded as in [`dot_rows_q8_with`], and `product` is the one from there.
+///
+/// What the rows lack gives every score of a query the same, so that takes
+/// one more product for each query.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) unsafe fn dot_rows_q4_with(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+    unpack: impl Fn(*const u8, usize, *mut i8),
+    product: impl Fn(&[i8], &[f32], *const i8, *const f32) -> f32,
+) {
+    /// Queries that share an unpacked piece.
+    const TOGETHER: usize = 4;
+    const GROUPS: usize = Q8_PIECE / Q8_GROUP;
+    let groups = len.div_ceil(Q8_GROUP);
+    // What a rotated product is too large by.
+    let spread = 1.0 / rows.rotation.max(1) as f32;
+    let mut turned = [0.0f32; Q8_PIECE];
+    let mut rounded = [[0i8; Q8_PIECE]; TOGETHER];
+    let mut factors = [[0.0f32; GROUPS]; TOGETHER];
+    let mut row = [0i8; Q8_PIECE];
+    let mut scales = [0.0f32; GROUPS];
+    for first in (0..n_queries).step_by(TOGETHER) {
+        let count = TOGETHER.min(n_queries - first);
+        let mut shared = [0.0f32; TOGETHER];
+        for h in 0..count {
+            // SAFETY: the caller guarantees room for `rows.n` scores of each
+            // query, `stride` apart.
+            unsafe { slice::from_raw_parts_mut(scores.add((first + h) * stride), rows.n) }
+                .fill(0.0);
+        }
+        for at in (0..len).step_by(Q8_PIECE) {
+            let width = Q8_PIECE.min(len - at);
+            for h in 0..count {
+                let turned = &mut turned[..width];
+                // SAFETY: the caller guarantees `n_queries` queries of `len`
+                // floats, and as many behind `center` unless it is null.
+                unsafe {
+                    let query = queries.add((first + h) * len + at);
+                    turned.copy_from_slice(slice::from_raw_parts(query, width));
+                    if rows.rotation > 1 {
+                        hadamard(turned, rows.rotation);
+                    }
+                    if !rows.center.is_null() {
+                        let product = dot_impl(turned.as_ptr(), rows.center.add(at), width);
+                        shared[h] += product * spread;
+                    }
+                }
+                let parts = turned
+                    .chunks(Q8_GROUP)
+                    .zip(rounded[h].chunks_mut(Q8_GROUP))
+                    .zip(&mut factors[h]);
+                for ((values, out), factor) in parts {
+                    *factor = round_part(values, out) * spread;
+                }
+            }
+            let (from, own) = (at / Q8_GROUP, width.div_ceil(Q8_GROUP));
+            for j in 0..rows.n {
+                // SAFETY: the caller guarantees `rows.n` rows of whole
+                // groups, each with a scale.
+                unsafe {
+                    let group = j * groups + from;
+                    unpack(rows.values.add(group * Q4_BYTES), own, row.as_mut_ptr());
+                    let upper = slice::from_raw_parts(rows.scales.add(group), own);
+                    for (scale, &upper) in scales.iter_mut().zip(upper) {
+                        *scale = bf16_to_f32(upper);
+                    }
+                    for h in 0..count {
+                        let score = scores.add((first + h) * stride + j);
+                        let (query, factors) = (&rounded[h][..width], &factors[h]);
+                        *score += product(query, factors, row.as_ptr(), scales.as_ptr());
+                    }
+                }
+            }
+        }
+        if !rows.center.is_null() {
+            for (h, shared) in shared[..count].iter().enumerate() {
+                // SAFETY: as above.
+                let scores =
+                    unsafe { slice::from_raw_parts_mut(scores.add((first + h) * stride), rows.n) };
+                scores.iter_mut().for_each(|score| *score += shared);
+            }
+        }
+    }
+}
+
+/// [`Kernels::mix_rows_any`] for rows of 4-bit integers: unpacks some rows at
+/// a time with `unpack`, and mixes them with `mix`, the backend's kernel for
+/// 8-bit integers. That takes the weights of the first of these rows, and
+/// the rows.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) unsafe fn mix_rows_q4_with(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+    unpack: impl Fn(*const u8, usize, *mut i8),
+    mix: impl Fn(*const f32, &Q8Rows),
+) {
+    /// Integers and scales that are unpacked at a time, unless a row alone
+    /// has more. They stay in the first level of the cache.
+    const ROOM: usize = 4096;
+    const SCALES: usize = ROOM / Q8_GROUP;
+    let groups = len.div_ceil(Q8_GROUP);
+    let at_once = (SCALES / groups).max(1);
+    // Unpacking writes whole groups, which may end behind a row.
+    let mut values = [0i8; ROOM + Q8_GROUP];
+    let mut scales = [0.0f32; SCALES];
+    let mut long = (Vec::new(), Vec::new());
+    let (values, scales) = match groups <= SCALES {
+        true => (&mut values[..], &mut scales[..]),
+        false => {
+            long.0.resize(groups * Q8_GROUP, 0i8);
+            long.1.resize(groups, 0.0f32);
+            (&mut long.0[..], &mut long.1[..])
+        }
+    };
+    for first in (0..rows.n).step_by(at_once) {
+        let n = at_once.min(rows.n - first);
+        // SAFETY: the caller guarantees `rows.n` rows of whole groups, each
+        // with a scale, and a weight for each. The groups of a row that end
+        // behind it are written before the next row is.
+        unsafe {
+            for j in 0..n {
+                let packed = rows.values.add((first + j) * groups * Q4_BYTES);
+                unpack(packed, groups, values.as_mut_ptr().add(j * len));
+            }
+            let upper = slice::from_raw_parts(rows.scales.add(first * groups), n * groups);
+            for (scale, &upper) in scales.iter_mut().zip(upper) {
+                *scale = bf16_to_f32(upper);
+            }
+            let some = Q8Rows {
+                values: values.as_ptr(),
+                scales: scales.as_ptr(),
+                n,
+                rotation: rows.rotation,
+            };
+            mix(weights.add(first), &some);
+        }
+    }
+    if rows.center.is_null() {
+        return;
+    }
+    for h in 0..n_queries {
+        // SAFETY: the caller guarantees `n_queries` outputs of `len` floats,
+        // and as many behind `center`.
+        unsafe {
+            let weights = slice::from_raw_parts(weights.add(h * stride), rows.n);
+            axpy_impl(sum(weights), rows.center, outs.add(h * len), len);
+        }
+    }
+}
+
+/// The sum of `values`, in lanes.
+#[inline(always)]
+fn sum(values: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; LANES];
+    let mut chunks = values.chunks_exact(LANES);
+    for chunk in &mut chunks {
+        for (lane, value) in lanes.iter_mut().zip(chunk) {
+            *lane += value;
+        }
+    }
+    reduce(lanes) + chunks.remainder().iter().sum::<f32>()
+}
+
+/// See [`Kernels::widen_rows`], for rows of 4-bit integers.
+///
+/// # Safety
+///
+/// As [`Kernels::widen_rows`] guarantees it: `rows.n` rows of whole groups,
+/// each with a scale, room for `len` floats of each, and as many behind
+/// `center` unless it is null.
+#[inline(always)]
+pub(super) unsafe fn widen_rows_q4_impl(rows: &Q4Rows, len: usize, out: *mut f32) {
+    let zeros = [0.0f32; Q8_GROUP];
+    let (groups, whole, rest) = (len.div_ceil(Q8_GROUP), len / Q8_GROUP, len % Q8_GROUP);
+    // The center of a last group that is cut short.
+    let mut last_center = zeros;
+    if rest > 0 && !rows.center.is_null() {
+        // SAFETY: the center is as long as a row.
+        let center = unsafe { slice::from_raw_parts(rows.center.add(len - rest), rest) };
+        last_center[..rest].copy_from_slice(center);
+    }
+    for index in 0..rows.n * groups {
+        let (row, group) = (index / groups, index % groups);
+        // SAFETY: the caller guarantees all of this, see above.
+        unsafe {
+            let packed = &*rows.values.add(index * Q4_BYTES).cast();
+            let scale = bf16_to_f32(*rows.scales.add(index));
+            let out = out.add(row * len + group * Q8_GROUP);
+            if group == whole {
+                let last = widen_q4(packed, scale, &last_center);
+                slice::from_raw_parts_mut(out, rest).copy_from_slice(&last[..rest]);
+                continue;
+            }
+            let center = match rows.center.is_null() {
+                true => &zeros,
+                false => &*rows.center.add(group * Q8_GROUP).cast(),
+            };
+            *out.cast() = widen_q4(packed, scale, center);
+        }
+    }
+}
+
+/// A group of 4-bit integers as floats, with its center added.
+///
+/// The floats are made in an array of their own. Written straight to where
+/// they go, the compiler has to assume that they change the input, and takes
+/// them one by one.
+#[inline(always)]
+fn widen_q4(packed: &[u8; Q4_BYTES], scale: f32, center: &[f32; Q8_GROUP]) -> [f32; Q8_GROUP] {
+    let mut integers = [0i8; Q8_GROUP];
+    let (low, high) = integers.split_at_mut(Q4_BYTES);
+    for ((&byte, low), high) in packed.iter().zip(low).zip(high) {
+        *low = (byte & 15) as i8 - 8;
+        *high = (byte >> 4) as i8 - 8;
+    }
+    let mut out = [0.0f32; Q8_GROUP];
+    for ((out, &integer), center) in out.iter_mut().zip(&integers).zip(center) {
+        *out = integer as f32 * scale + center;
+    }
+    out
 }
 
 /// See [`Kernels::mix_rows`].
@@ -666,9 +1062,76 @@ pub(super) unsafe fn gelu_mul_impl(gate: *mut f32, up: *const f32, n: usize) {
     }
 }
 
+/// The approximation of the error function by Abramowitz and Stegun (7.1.26),
+/// good to 1.5e-7: `1 - p(t) t exp(-z^2)` for a positive `z`, with
+/// `t = 1 / (1 + 0.3275911 z)`. The slope here is for `x = sqrt(2) z`, and the
+/// factors of `p` begin with that of the highest power.
+pub(super) const ERF_SLOPE: f32 = 0.231_641_89;
+pub(super) const ERF: [f32; 5] = [
+    1.061_405_4,
+    -1.453_152_1,
+    1.421_413_8,
+    -0.284_496_73,
+    0.254_829_6,
+];
+
+/// Beyond this [`Kernels::gelu_exact`] is the input or zero. What it leaves out
+/// is below 3e-32. Results of 1e-38 and less would be denormal, and a
+/// processor may take a hundred times as long to multiply by those. Most
+/// numbers in the networks of Muse Glimmer's encoder are that far out.
+pub(super) const GELU_END: f32 = 12.0;
+
+/// Powers of `e` below this are zero in [`Kernels::softmax`], for the same
+/// reason. Their share of the sum is less than a float can tell.
+pub(super) const SOFTMAX_END: f32 = -70.0;
+
+/// See [`Kernels::gelu_exact`]: `x / 2 * (1 + erf(x / sqrt(2)))`.
+///
+/// What the approximation takes off one for a positive `x` is all there is
+/// for a negative one. So both are `max(x, 0)` less half of `|x|` times that,
+/// and small results keep their digits.
+#[inline(always)]
+pub(super) unsafe fn gelu_exact_impl(x: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees the pointer is valid for `n` reads and
+    // writes.
+    let x = unsafe { slice::from_raw_parts_mut(x, n) };
+    for value in x.iter_mut() {
+        let size = value.abs();
+        let t = 1.0 / (1.0 + ERF_SLOPE * size);
+        let mut p = ERF[0];
+        for factor in &ERF[1..] {
+            p = p * t + factor;
+        }
+        let rest = 0.5 * size * (p * t) * exp_approx(-0.5 * size * size);
+        let rest = if size > GELU_END { 0.0 } else { rest };
+        *value = value.max(0.0) - rest;
+    }
+}
+
+/// The power of `e` for a score that is `x` from the highest.
+#[inline(always)]
+pub(crate) fn softmax_power(x: f32) -> f32 {
+    let power = exp_approx(x);
+    if x < SOFTMAX_END { 0.0 } else { power }
+}
+
 /// See [`Kernels::softmax`].
 #[inline(always)]
 pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees the pointer is valid for `n` reads and
+    // writes.
+    let (_, sum) = unsafe { softmax_part_impl(x, n, f32::NEG_INFINITY) };
+    // SAFETY: as above.
+    let x = unsafe { slice::from_raw_parts_mut(x, n) };
+    let inverse = 1.0 / sum;
+    for value in x.iter_mut() {
+        *value *= inverse;
+    }
+}
+
+/// See [`Kernels::softmax_part`].
+#[inline(always)]
+pub(super) unsafe fn softmax_part_impl(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
     // SAFETY: the caller guarantees the pointer is valid for `n` reads and
     // writes.
     let x = unsafe { slice::from_raw_parts_mut(x, n) };
@@ -681,7 +1144,7 @@ pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
             }
         }
     }
-    let mut max = f32::NEG_INFINITY;
+    let mut max = top;
     for value in max_lanes.iter().chain(chunks.remainder()) {
         if *value > max {
             max = *value;
@@ -690,7 +1153,7 @@ pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
     // Exponentiate first and sum second: a sum inside the first loop would
     // have to run in order and would stop it from vectorizing.
     for value in x.iter_mut() {
-        *value = exp_approx(*value - max);
+        *value = softmax_power(*value - max);
     }
     let mut lanes = [0.0f32; LANES];
     let mut chunks = x.chunks_exact(LANES);
@@ -703,10 +1166,7 @@ pub(super) unsafe fn softmax_impl(x: *mut f32, n: usize) {
     for value in chunks.remainder() {
         sum += value;
     }
-    let inverse = 1.0 / sum;
-    for value in x.iter_mut() {
-        *value *= inverse;
-    }
+    (max, sum)
 }
 
 /// See [`Kernels::quantize`].
@@ -897,6 +1357,57 @@ pub(super) unsafe fn mix_rows_q8(
 }
 
 /// See [`Kernels::to_half`].
+pub(super) unsafe fn dot_rows_q4(
+    queries: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    scores: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows and scales handed on keep.
+    unsafe {
+        dot_rows_q4_with(
+            queries,
+            n_queries,
+            rows,
+            len,
+            scores,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |query, factors, row, scales| product_q8_impl(query, factors, row, scales, 0),
+        )
+    }
+}
+
+pub(super) unsafe fn mix_rows_q4(
+    weights: *const f32,
+    n_queries: usize,
+    rows: &Q4Rows,
+    len: usize,
+    outs: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: forwarded contract, which the rows handed on keep.
+    unsafe {
+        mix_rows_q4_with(
+            weights,
+            n_queries,
+            rows,
+            len,
+            outs,
+            stride,
+            |packed, groups, out| unpack_q4(packed, groups, out),
+            |weights, some| mix_rows_q8_impl(weights, n_queries, some, len, outs, stride),
+        )
+    }
+}
+
+pub(super) unsafe fn widen_rows_q4(rows: &Q4Rows, len: usize, out: *mut f32) {
+    // SAFETY: forwarded contract.
+    unsafe { widen_rows_q4_impl(rows, len, out) }
+}
+
 pub(super) unsafe fn to_half(x: *const f32, out: *mut u16, n: usize) {
     for i in 0..n {
         // SAFETY: the caller guarantees `n` reads and `n` writes.
@@ -927,9 +1438,84 @@ pub(super) unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
     unsafe { gelu_mul_impl(gate, up, n) }
 }
 
+pub(super) unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { gelu_exact_impl(x, n) }
+}
+
 pub(super) unsafe fn softmax(x: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { softmax_impl(x, n) }
+}
+
+pub(super) unsafe fn softmax_part(x: *mut f32, n: usize, top: f32) -> (f32, f32) {
+    // SAFETY: forwarded contract.
+    unsafe { softmax_part_impl(x, n, top) }
+}
+
+/// See [`Kernels::widen_rows`], for rows of 8-bit integers.
+#[inline(always)]
+pub(super) unsafe fn widen_rows_q8_impl(rows: &Q8Rows, len: usize, out: *mut f32) {
+    let groups = len.div_ceil(Q8_GROUP);
+    // SAFETY: the caller guarantees `n` rows of `len` integers with a scale
+    // for each group of them, and room for as many floats.
+    let (values, scales, out) = unsafe {
+        (
+            slice::from_raw_parts(rows.values, rows.n * len),
+            slice::from_raw_parts(rows.scales, rows.n * groups),
+            slice::from_raw_parts_mut(out, rows.n * len),
+        )
+    };
+    let rows = values.chunks_exact(len).zip(scales.chunks_exact(groups));
+    for ((values, scales), out) in rows.zip(out.chunks_exact_mut(len)) {
+        let groups = values.chunks(Q8_GROUP).zip(out.chunks_mut(Q8_GROUP));
+        for ((values, out), scale) in groups.zip(scales) {
+            // Whole groups have a length that the compiler knows, see
+            // `widen_q4` for the array.
+            if let Ok(values) = <&[i8; Q8_GROUP]>::try_from(values) {
+                let mut wide = [0.0f32; Q8_GROUP];
+                for (out, &value) in wide.iter_mut().zip(values) {
+                    *out = value as f32 * scale;
+                }
+                out.copy_from_slice(&wide);
+                continue;
+            }
+            for (out, &value) in out.iter_mut().zip(values) {
+                *out = value as f32 * scale;
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
+    // SAFETY: forwarded contract.
+    unsafe { widen_rows_q8_impl(rows, len, out) }
+}
+
+/// See [`Kernels::hadamard`]. [`hadamard`] does all of it for short blocks. In
+/// longer ones, elements that lie further apart than it reaches are paired
+/// first, and the pieces between them are blocks of their own from then on.
+#[inline(always)]
+pub(super) fn hadamard_any(values: &mut [f32], block: usize, factor: f32) {
+    // A short row is one piece, so that `hadamard` is called once for it.
+    for piece in values.chunks_mut(block.max(Q8_PIECE)) {
+        let mut apart = block / 2;
+        while apart >= Q8_PIECE {
+            for pairs in piece.chunks_exact_mut(2 * apart) {
+                let (low, high) = pairs.split_at_mut(apart);
+                for (a, b) in low.iter_mut().zip(high) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+            apart /= 2;
+        }
+        hadamard(piece, block.min(Q8_PIECE));
+        piece.iter_mut().for_each(|value| *value *= factor);
+    }
+}
+
+pub(super) unsafe fn hadamard_blocks(values: &mut [f32], block: usize, factor: f32) {
+    hadamard_any(values, block, factor);
 }
 
 /// See [`Kernels::gemm`]. Each output is a sum over the depth in order,
@@ -940,6 +1526,7 @@ pub(super) unsafe fn gemm(
     a_stride: usize,
     rows: usize,
     panel: *const f32,
+    step: usize,
     depth: usize,
     c: *mut f32,
     c_stride: usize,
@@ -949,9 +1536,9 @@ pub(super) unsafe fn gemm(
         let mut sums = [0.0f32; GEMM_COLS];
         for k in 0..depth {
             // SAFETY: the caller guarantees `rows` rows of `depth` floats,
-            // `a_stride` apart, and a panel of `depth` steps.
+            // `a_stride` apart, and a panel of `depth` steps, `step` apart.
             let (x, step) = unsafe {
-                let step = slice::from_raw_parts(panel.add(k * GEMM_COLS), GEMM_COLS);
+                let step = slice::from_raw_parts(panel.add(k * step), GEMM_COLS);
                 (*a.add(i * a_stride + k), step)
             };
             for (sum, &weight) in sums.iter_mut().zip(step) {
@@ -962,6 +1549,17 @@ pub(super) unsafe fn gemm(
             // SAFETY: the caller guarantees `cols` floats in each of the
             // `rows` rows of `c`.
             unsafe { *c.add(i * c_stride + j) += sum };
+        }
+    }
+}
+
+/// See [`Kernels::to_panel`].
+pub(super) unsafe fn to_panel(rows: *const f32, stride: usize, depth: usize, panel: *mut f32) {
+    for k in 0..depth {
+        for lane in 0..GEMM_COLS {
+            // SAFETY: the caller guarantees `GEMM_COLS` rows of `depth`
+            // floats, `stride` apart, and a panel of `depth` steps.
+            unsafe { *panel.add(k * GEMM_COLS + lane) = *rows.add(lane * stride + k) };
         }
     }
 }
@@ -1050,6 +1648,12 @@ unsafe fn row_bf16(row: *const u8, x: *const f32, n: usize) -> f32 {
     }
 }
 
+/// Row of 8-bit floats.
+unsafe fn row_f8(row: *const u8, x: *const f32, n: usize) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { row_float::<1>(row, x, n, |raw| E4M3[usize::from(raw[0])]) }
+}
+
 /// See [`MulFloats`](super::MulFloats): each output alone, with `dot`.
 #[inline(always)]
 pub(super) unsafe fn mul_each(
@@ -1090,6 +1694,12 @@ unsafe fn mul_bf16(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride
     unsafe { mul_each(row_bf16, a, x, n, out, out_stride) }
 }
 
+/// See [`MulFloats`](super::MulFloats).
+unsafe fn mul_f8(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { mul_each(row_f8, a, x, n, out, out_stride) }
+}
+
 /// Calls `convert` with the bytes of each of the `n` 16-bit floats of a row,
 /// and writes what it makes of them to `out`.
 #[inline(always)]
@@ -1117,6 +1727,48 @@ pub(super) unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
 pub(super) unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
     // SAFETY: forwarded contract.
     unsafe { widen(row, out, n, bf16_to_f32) }
+}
+
+/// See [`Widen`](super::Widen).
+pub(super) unsafe fn widen_f8(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: the caller guarantees `n` bytes behind `row` and room for `n`
+    // floats at `out`.
+    let (row, out) = unsafe {
+        (
+            slice::from_raw_parts(row, n),
+            slice::from_raw_parts_mut(out, n),
+        )
+    };
+    for (value, &raw) in out.iter_mut().zip(row) {
+        *value = E4M3[usize::from(raw)];
+    }
+}
+
+/// See [`Widen`](super::Widen): blocks of a scale, a half float, and 32
+/// signed bytes (`Q8_0`).
+#[inline(always)]
+pub(super) unsafe fn widen_q8_impl(row: *const u8, out: *mut f32, n: usize) {
+    const LEN: usize = 32;
+    for index in 0..n / LEN {
+        // SAFETY: the caller guarantees whole blocks of `n` elements behind
+        // `row` and room for `n` floats at `out`.
+        let (block, out) = unsafe {
+            (
+                slice::from_raw_parts(row.add(index * (LEN + 2)), LEN + 2),
+                slice::from_raw_parts_mut(out.add(index * LEN), LEN),
+            )
+        };
+        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (value, &q) in out.iter_mut().zip(&block[2..]) {
+            *value = scale * f32::from(q as i8);
+        }
+    }
+}
+
+/// See [`Widen`](super::Widen).
+pub(super) unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
+    // SAFETY: forwarded contract.
+    unsafe { widen_q8_impl(row, out, n) }
 }
 
 /// Dot product of a quantized row and quantized activations, for any format.
@@ -1164,11 +1816,11 @@ unsafe fn dot_blocks(
 }
 
 /// Dot product for the formats whose blocks span several groups of 32
-/// activations: Q1_0, Q2_0 and NVFP4. ggml multiplies them with Q8_0
-/// activations, and the float steps here follow its order, so the results
+/// activations: Q1_0, Q2_0, PQ2_0, PTQ1_0 and NVFP4. ggml multiplies them with
+/// Q8_0 activations, and the float steps here follow its order, so the results
 /// differ from ggml's only by how the activations were rounded.
 ///
-/// With `PER_BLOCK`, one scale serves the whole block (Q1_0 and Q2_0). Each
+/// With `PER_BLOCK`, one scale serves the whole block (all but NVFP4). Each
 /// group's integer sum is scaled by its activation scale, those are added,
 /// and the block's scale multiplies the total. Otherwise every sub-block of
 /// 16 has a scale of its own (NVFP4), and each sub-block's integer sum is
@@ -1332,6 +1984,8 @@ macro_rules! long_row {
 long_row!(row_nvfp4, quant::decode_nvfp4, 36, 64, false);
 long_row!(row_q1_0, quant::decode_q1_0, 18, 128, true);
 long_row!(row_q2_0, quant::decode_q2_0, 18, 64, true);
+long_row!(row_pq2_0, quant::decode_pq2_0, 34, 128, true);
+long_row!(row_ptq1_0, quant::decode_ptq1_0, 28, 128, true);
 
 /// The scalar row kernel for a quantized type.
 pub(super) fn row_quant(ty: TensorType) -> DotQuant {
@@ -1361,7 +2015,9 @@ pub(super) fn row_quant(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4,
         TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
-        TensorType::F32 | TensorType::F16 | TensorType::BF16 => {
+        TensorType::Pq2_0 => row_pq2_0,
+        TensorType::Ptq1_0 => row_ptq1_0,
+        TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
             unreachable!("float types use the float row kernels")
         }
     }
@@ -1434,6 +2090,8 @@ mod exact {
     exact_row!(row_nvfp4, TensorType::Nvfp4);
     exact_row!(row_q1_0, TensorType::Q1_0);
     exact_row!(row_q2_0, TensorType::Q2_0);
+    exact_row!(row_pq2_0, TensorType::Pq2_0);
+    exact_row!(row_ptq1_0, TensorType::Ptq1_0);
 
     pub fn row_quant(ty: TensorType) -> DotQuant {
         match ty {
@@ -1462,7 +2120,9 @@ mod exact {
             TensorType::Nvfp4 => row_nvfp4,
             TensorType::Q1_0 => row_q1_0,
             TensorType::Q2_0 => row_q2_0,
-            TensorType::F32 | TensorType::F16 | TensorType::BF16 => {
+            TensorType::Pq2_0 => row_pq2_0,
+            TensorType::Ptq1_0 => row_ptq1_0,
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
                 unreachable!("float types use the float row kernels")
             }
         }

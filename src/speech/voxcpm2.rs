@@ -19,9 +19,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{Codes, Options, Spoken};
+use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::Finish;
@@ -41,6 +41,10 @@ const LEAST_PATCHES: usize = 2;
 const PATCHES_PER_TOKEN: usize = 6;
 const MORE_PATCHES: usize = 10;
 const MOST_PATCHES: usize = 4096;
+
+/// The patches that are made into sound at a time where it is heard as it
+/// comes, a third of a second, as in llama.cpp.
+const STREAM_PATCHES: usize = 2;
 
 /// The rows its residual LM reads at most, VoxCPM2's `max_length`.
 const RESIDUAL_ROWS: usize = 8192;
@@ -68,14 +72,15 @@ impl Part<'_> {
 }
 
 /// VoxCPM2's language model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct VoxCpm2 {
-    synth: Box<Synthesizer>,
+    synth: Arc<Synthesizer>,
     /// The tokens of the prompt.
     audio_start: u32,
     voice_start: u32,
     voice_end: u32,
     /// Tokens of several CJK characters, and the tokens of each character.
-    split: HashMap<u32, Vec<u32>>,
+    split: Arc<HashMap<u32, Vec<u32>>>,
     /// The rows of the voice to speak in, empty for a voice that the text
     /// describes or the model makes up.
     voice: Vec<f32>,
@@ -106,8 +111,8 @@ impl VoxCpm2 {
             audio_start: find("<|audio_start|>")?,
             voice_start: find("<|audio_prompt_start|>")?,
             voice_end: find("<|audio_prompt_end|>")?,
-            split: cjk_splits(model),
-            synth,
+            split: Arc::new(cjk_splits(model)),
+            synth: synth.into(),
             voice: Vec::new(),
         })
     }
@@ -153,18 +158,18 @@ impl VoxCpm2 {
         out
     }
 
-    /// Speaks `text` in `session`, in the voice it was given, if any. The context is read anew: the residual LM reads the
-    /// language model's states of the whole prompt. `on_token` is told how
-    /// many patches there are after each, and returning false stops there.
-    /// `options.max_tokens` is the most patches, zero for VoxCPM2's own
-    /// limit.
+    /// Speaks `text` in `session`, in the voice it was given, if any. The
+    /// context is read anew, since the residual LM reads the language model's
+    /// states of the whole prompt. `report` is told how many patches there
+    /// are after each, and says when to stop. `options.max_tokens` is the
+    /// most patches, zero for VoxCPM2's own limit.
     pub(super) fn speak(
         &self,
         session: &mut Session,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let model = Arc::clone(session.model());
         let width = model.config().n_embd;
@@ -267,13 +272,22 @@ impl VoxCpm2 {
         let mut patches = Vec::new();
         let mut input: Option<Vec<f32>> = None;
         let mut generated = 0;
+        let (mut decoder, mut heard) = (self.synth.decoder_carry(), 0);
+        let (mut samples, mut wave_time) = (Vec::new(), Duration::ZERO);
         let finish = loop {
             let frame =
                 self.synth
                     .frame(projector, &mut generation, &state, input.as_deref(), &flow)?;
             patches.extend_from_slice(&frame.patch);
             generated += 1;
-            if !on_token(generated) {
+            if options.stream && patches.len() - heard >= STREAM_PATCHES * self.synth.patch_len() {
+                let start = Instant::now();
+                let new = &patches[heard..];
+                samples.extend(self.synth.decode(projector, &mut decoder, new)?);
+                heard = patches.len();
+                wave_time += start.elapsed();
+            }
+            if !report.tell(generated, &samples) {
                 break Finish::Canceled;
             }
             // The patch of the step that stops is kept.
@@ -292,11 +306,12 @@ impl VoxCpm2 {
             input = Some(frame.next);
         };
         session.rest();
-        let generate_time = start.elapsed();
+        let generate_time = start.elapsed().saturating_sub(wave_time);
 
         let start = Instant::now();
-        let samples = self.synth.wave(projector, &patches)?;
-        let wave_time = start.elapsed();
+        let rest = &patches[heard..];
+        samples.extend(self.synth.decode(projector, &mut decoder, rest)?);
+        wave_time += start.elapsed();
         Ok(Spoken {
             samples,
             rate: self.synth.rate(),

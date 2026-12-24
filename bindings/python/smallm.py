@@ -87,7 +87,7 @@ _PieceCallback = ctypes.CFUNCTYPE(
 
 # The names of smallm_piece values, and of cache_type values, by number.
 _PIECES = ["text", "reasoning", "tool_calls"]
-_CACHE_TYPES = ["f16", "f32", "q8"]
+_CACHE_TYPES = ["f16", "f32", "q8", "q4"]
 
 # The names of smallm_finish values, by number.
 _FINISH = ["end", "length", "stop", "context", "canceled"]
@@ -146,6 +146,7 @@ def _load_library():
         "smallm_token_is_end": ([c_void, c_int], ctypes.c_bool),
         "smallm_session_new": ([c_void, ctypes.POINTER(_SessionParams)], c_void),
         "smallm_session_sibling": ([c_void], c_void),
+        "smallm_session_use_predictor": ([c_void], c_int),
         "smallm_session_free": ([c_void], None),
         "smallm_session_save": ([c_void, c_char], c_int),
         "smallm_session_load": ([c_void, c_char], c_int),
@@ -289,7 +290,8 @@ class Model:
         """Starts an empty conversation. Zero lets the engine choose.
 
         cache_type is what the key/value cache keeps: "f16", "q8" for about
-        half the memory, or "f32" for exactly what was computed.
+        half the memory, "q4" for about a third, or "f32" for exactly what
+        was computed.
         """
         return Session(self, n_ctx, threads, batch, cache_type)
 
@@ -304,6 +306,9 @@ class Model:
 
 class Session:
     """One conversation with a model."""
+
+    # What there is to release when the arguments are refused.
+    _handle = None
 
     def __init__(self, model, n_ctx=0, threads=0, batch=0, cache_type="f16"):
         if cache_type not in _CACHE_TYPES:
@@ -328,6 +333,17 @@ class Session:
         other = Session.__new__(Session)
         other._start(self.model, _lib.smallm_session_sibling(self._handle))
         return other
+
+    def use_predictor(self):
+        """Lets the model's own block for multi-token prediction guess ahead.
+
+        Answers come faster and stay the same. Returns whether the model has
+        such a block, as some files of Qwen3.5 do.
+        """
+        found = _lib.smallm_session_use_predictor(self._handle)
+        if found < 0:
+            raise SmallmError(_last_error())
+        return found > 0
 
     def save(self, path):
         """Writes the context to a file."""

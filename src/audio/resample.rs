@@ -28,60 +28,148 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || from == 0 || to == 0 || samples.is_empty() {
         return samples.to_vec();
     }
-    let common = gcd(from, to);
-    let (up, down) = ((to / common) as u64, (from / common) as u64);
-    // In cycles per old sample, where half a cycle is the highest there is.
-    let cutoff = CUTOFF * (up as f64 / down as f64).min(1.0);
-    let half = (CROSSINGS / cutoff).ceil() as usize;
-    // The weights of the old samples around a new one, at `offset` of the
-    // way from one old sample to the next, made to add up to one.
-    let weights = |offset: f64, out: &mut [f32]| {
-        let mut sum = 0.0;
-        for (tap, weight) in out.iter_mut().enumerate() {
-            let distance = tap as f64 + 1.0 - half as f64 - offset;
-            let x = cutoff * distance;
-            let sinc = if x.abs() < 1e-12 {
-                1.0
-            } else {
-                (PI * x).sin() / (PI * x)
-            };
-            let window = 0.5 * (1.0 + (PI * distance / half as f64).cos());
-            let value = cutoff * sinc * window;
-            *weight = value as f32;
-            sum += value;
-        }
-        out.iter_mut()
-            .for_each(|weight| *weight = (*weight as f64 / sum) as f32);
-    };
-    let taps = 2 * half;
-    // The filter at each offset in the table, one row of taps for each.
-    let phases = up.min(TABLED);
-    let mut table = vec![0.0; phases as usize * taps];
-    for (phase, row) in table.chunks_exact_mut(taps).enumerate() {
-        weights(phase as f64 / phases as f64, row);
-    }
-    // Places are counted in parts of an old sample, `up` parts to each.
-    let count = (samples.len() as u64 * up).div_ceil(down);
-    let mut out = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let place = index * down;
-        let mut whole = (place / up) as usize;
-        // The offset in the table nearest the place, which may be the next
-        // old sample itself.
-        let mut phase = ((place % up) * phases + up / 2) / up;
-        if phase == phases {
-            (whole, phase) = (whole + 1, 0);
-        }
-        let row = &table[phase as usize * taps..(phase as usize + 1) * taps];
-        // The old samples from `whole + 1 - half` on, as far as there are.
-        let first = (whole + 1).saturating_sub(half);
-        let skip = first + half - (whole + 1);
-        let end = (whole + 1 + half).min(samples.len());
-        let near = samples.get(first..end).unwrap_or_default();
-        let sum: f32 = near.iter().zip(&row[skip..]).map(|(s, w)| s * w).sum();
-        out.push(sum);
-    }
+    let mut resampler = Resampler::new(from, to);
+    let mut out = resampler.push(samples);
+    out.extend(resampler.finish());
     out
+}
+
+/// A sound that comes in piece by piece at one rate, made into one at another.
+/// The new samples are those that [`resample`] makes of the whole, however the
+/// old ones are cut. Each comes once the filter has all the old samples around
+/// it, a few hundredths of a second late.
+pub struct Resampler {
+    /// Places are counted in parts of an old sample, `up` parts to each. A
+    /// new sample is `down` parts from the one before it.
+    up: u64,
+    down: u64,
+    /// Old samples on each side of a new one that the filter weighs.
+    half: usize,
+    /// The filter at each offset in the table, one row of weights for each.
+    /// Empty where the rates are the same.
+    table: Vec<f32>,
+    phases: u64,
+    /// The old samples that are still needed, and how many came before them.
+    kept: Vec<f32>,
+    gone: usize,
+    /// How many new samples were made.
+    made: u64,
+}
+
+impl Resampler {
+    /// Makes `to` samples a second of `from`.
+    pub fn new(from: u32, to: u32) -> Resampler {
+        let same = from == to || from == 0 || to == 0;
+        let common = gcd(from, to).max(1);
+        let (up, down) = match same {
+            true => (1, 1),
+            false => ((to / common) as u64, (from / common) as u64),
+        };
+        // In cycles per old sample, where half a cycle is the highest there is.
+        let cutoff = CUTOFF * (up as f64 / down as f64).min(1.0);
+        let half = (CROSSINGS / cutoff).ceil() as usize;
+        // The weights of the old samples around a new one, at `offset` of the
+        // way from one old sample to the next, made to add up to one.
+        let weights = |offset: f64, out: &mut [f32]| {
+            let mut sum = 0.0;
+            for (tap, weight) in out.iter_mut().enumerate() {
+                let distance = tap as f64 + 1.0 - half as f64 - offset;
+                let x = cutoff * distance;
+                let sinc = if x.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (PI * x).sin() / (PI * x)
+                };
+                let window = 0.5 * (1.0 + (PI * distance / half as f64).cos());
+                let value = cutoff * sinc * window;
+                *weight = value as f32;
+                sum += value;
+            }
+            out.iter_mut()
+                .for_each(|weight| *weight = (*weight as f64 / sum) as f32);
+        };
+        let phases = up.min(TABLED);
+        let mut table = Vec::new();
+        if !same {
+            table.resize(phases as usize * 2 * half, 0.0);
+            for (phase, row) in table.chunks_exact_mut(2 * half).enumerate() {
+                weights(phase as f64 / phases as f64, row);
+            }
+        }
+        Resampler {
+            up,
+            down,
+            half,
+            table,
+            phases,
+            kept: Vec::new(),
+            gone: 0,
+            made: 0,
+        }
+    }
+
+    /// Takes `samples` more, and gives the new ones that can be made now.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        if self.table.is_empty() {
+            return samples.to_vec();
+        }
+        self.kept.extend_from_slice(samples);
+        let old = self.gone + self.kept.len();
+        // The last new sample whose old ones are all here.
+        let mut out = Vec::new();
+        while self.place(self.made).0 + 1 + self.half <= old {
+            out.push(self.sample(self.made));
+            self.made += 1;
+        }
+        // The old samples before the next one's go.
+        let first = (self.place(self.made).0 + 1).saturating_sub(self.half);
+        let over = first.min(old).saturating_sub(self.gone);
+        self.kept.drain(..over);
+        self.gone += over;
+        out
+    }
+
+    /// The new samples that are left at the end of the sound, after which
+    /// there is silence. Then another may start.
+    pub fn finish(&mut self) -> Vec<f32> {
+        let old = (self.gone + self.kept.len()) as u64;
+        let count = (old * self.up).div_ceil(self.down);
+        let out = match self.table.is_empty() {
+            true => Vec::new(),
+            false => (self.made..count).map(|index| self.sample(index)).collect(),
+        };
+        self.kept.clear();
+        (self.gone, self.made) = (0, 0);
+        out
+    }
+
+    /// Where the new sample `index` is: the old sample at it or before it,
+    /// and the row of the table nearest to the way from there to the next.
+    fn place(&self, index: u64) -> (usize, usize) {
+        let place = index * self.down;
+        let whole = (place / self.up) as usize;
+        let phase = ((place % self.up) * self.phases + self.up / 2) / self.up;
+        // It may be nearest to the next old sample itself.
+        match phase == self.phases {
+            true => (whole + 1, 0),
+            false => (whole, phase as usize),
+        }
+    }
+
+    /// The new sample `index`, from the old ones around it as far as there
+    /// are.
+    fn sample(&self, index: u64) -> f32 {
+        let (whole, phase) = self.place(index);
+        let taps = 2 * self.half;
+        let row = &self.table[phase * taps..][..taps];
+        // The old samples from `whole + 1 - half` on.
+        let first = (whole + 1).saturating_sub(self.half);
+        let skip = first + self.half - (whole + 1);
+        let end = (whole + 1 + self.half).min(self.gone + self.kept.len());
+        let near = first - self.gone..end.max(first) - self.gone;
+        let near = self.kept.get(near).unwrap_or_default();
+        near.iter().zip(&row[skip..]).map(|(s, w)| s * w).sum()
+    }
 }
 
 /// `samples` at `from` samples a second, as `to`, as torchaudio's `Resample`
@@ -179,6 +267,37 @@ mod tests {
         for from in [44_099, 767_999] {
             let got = resample(&tone(from, 440.0, 0.2), from, 16_000);
             assert!(error(&got, &tone(16_000, 440.0, 0.2)) < 2e-3, "{from}");
+        }
+    }
+
+    #[test]
+    fn a_stream_is_the_same_however_it_is_cut() {
+        let old: Vec<f32> = (0..3000)
+            .map(|i| ((i * i) as f32 * 0.37).sin() * 0.7)
+            .collect();
+        for (from, to) in [
+            (48_000, 24_000),
+            (16_000, 24_000),
+            (44_100, 16_000),
+            (44_099, 24_000),
+            (24_000, 24_000),
+        ] {
+            let whole = resample(&old, from, to);
+            let mut resampler = Resampler::new(from, to);
+            // A second sound after the first starts anew.
+            for lengths in [[1, 700, 3, 160], [480, 480, 1, 2]] {
+                let (mut got, mut rest, mut turn) = (Vec::new(), &old[..], 0);
+                while !rest.is_empty() {
+                    let (piece, after) = rest.split_at(rest.len().min(lengths[turn % 4]));
+                    got.extend(resampler.push(piece));
+                    (rest, turn) = (after, turn + 1);
+                }
+                // Most of it came while the sound did.
+                assert!(got.len() + 60 > whole.len(), "{from} to {to}");
+                got.extend(resampler.finish());
+                assert_eq!(got, whole, "{from} to {to}");
+            }
+            assert!(Resampler::new(from, to).finish().is_empty());
         }
     }
 

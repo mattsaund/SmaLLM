@@ -14,7 +14,7 @@
 //! Both start from characters and merge adjacent pairs (see `merge.rs`). They
 //! differ in how text is prepared and how a pair is ranked. BPE models also
 //! split text into words first, each family in its own way (see
-//! `pretok.rs`).
+//! `pretok.rs`), many of them after composing its characters (`compose.rs`).
 //!
 //! RWKV World vocabularies (`rwkv`, used by RWKV-6 and RWKV-7) merge
 //! nothing. They take the longest token that matches (see `rwkv.rs`). PLaMo's
@@ -23,6 +23,9 @@
 //!
 //! The vocabulary is never copied out of the model file. See `vocab.rs`.
 
+mod compose;
+mod dna;
+mod infill;
 mod merge;
 mod plamo;
 mod pretok;
@@ -38,12 +41,16 @@ mod wordpiece;
 
 /// The letters and numbers of Unicode, for code that reads text as Python
 /// does (`str.isalnum`).
+pub(crate) use compose::decompose_first as without_accent;
+pub(crate) use regex::Regex;
 pub(crate) use unicode::{is_letter, is_number};
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
+pub use infill::{Gap, InfillTokens};
 use pretok::PreTokenizer;
 use vocab::{HASH_SEED, Index, StringTable, hash_more};
 
@@ -117,6 +124,24 @@ enum Fragment {
     Token(u32),
 }
 
+/// The zero width character that keeps two others from joining.
+const JOINER: char = '\u{200C}';
+
+/// Where a text gets a space that it does not have, by the scheme that a file
+/// names (`tokenizer.ggml.metaspace.prepend_scheme`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lead {
+    /// As the kind of the vocabulary has it: a SentencePiece model with
+    /// `add_space_prefix` puts one before text that starts a prompt or
+    /// follows a special token, and a BPE model none.
+    Usual,
+    /// Only before text that starts a prompt, unless it begins with one.
+    First,
+    /// Before every word of a BPE model: each line begins with a space, and
+    /// each space begins a word (mmBERT).
+    Always,
+}
+
 /// A model's tokenizer.
 pub struct Tokenizer {
     kind: Kind,
@@ -140,8 +165,12 @@ pub struct Tokenizer {
     add_bos: bool,
     add_eos: bool,
     add_space_prefix: bool,
+    lead: Lead,
     /// Tokens that end generation.
     end_tokens: Vec<u32>,
+    /// Tokens that are never to be written, sorted.
+    suppressed: Vec<u32>,
+    infill: InfillTokens,
     /// The unknown token, and the separator that ends a WordPiece input.
     unk: Option<u32>,
     sep: Option<u32>,
@@ -151,6 +180,8 @@ pub struct Tokenizer {
     max_token_len: usize,
     /// How WordPiece cleans text.
     normalizer: wordpiece::Normalizer,
+    /// Whether the characters of a text are composed first (NFC).
+    composes: bool,
     /// Whitespace only parts words, and has no tokens (the Chinese
     /// jina-embeddings-v2).
     drops_whitespace: bool,
@@ -163,6 +194,8 @@ pub struct Tokenizer {
     rwkv: Option<rwkv::Escaped>,
     /// The settings of a PLaMo tokenizer.
     plamo: Option<plamo::Plamo>,
+    /// The tokens for DNA in the vocabularies of the Carbon models.
+    dna: Option<dna::Dna>,
 }
 
 impl crate::chat::Vocabulary for Tokenizer {
@@ -206,7 +239,10 @@ impl Tokenizer {
             add_bos: false,
             add_eos: false,
             add_space_prefix: false,
+            lead: Lead::Usual,
             end_tokens: Vec::new(),
+            suppressed: Vec::new(),
+            infill: InfillTokens::default(),
             unk: None,
             sep: None,
             add_sep: false,
@@ -215,11 +251,13 @@ impl Tokenizer {
                 lowercase: false,
                 strip_accents: false,
             },
+            composes: false,
             drops_whitespace: false,
             soprano: false,
             unigram: None,
             rwkv: None,
             plamo: None,
+            dna: None,
         })
     }
 
@@ -228,7 +266,7 @@ impl Tokenizer {
         let model = file.get_str("tokenizer.ggml.model").unwrap_or("llama");
         let kind = match model {
             "llama" => Kind::SentencePiece,
-            "gpt2" | "gemma4" | "whitespace" => Kind::Bpe,
+            "gpt2" | "gemma4" | "whitespace" | "hybriddna" => Kind::Bpe,
             "bert" => Kind::WordPiece,
             "t5" => Kind::Unigram,
             "rwkv" => Kind::Rwkv,
@@ -317,7 +355,7 @@ impl Tokenizer {
             Kind::Unigram => (None, Some(1)),
             Kind::Rwkv => (None, None),
         };
-        let bos = read_id("tokenizer.ggml.bos_token_id", default_bos).filter(|_| !pre.no_bos);
+        let bos = read_id("tokenizer.ggml.bos_token_id", default_bos);
         let eos = read_id("tokenizer.ggml.eos_token_id", default_eos);
         let mut eot = read_id("tokenizer.ggml.eot_token_id", None);
         let eom = read_id("tokenizer.ggml.eom_token_id", None);
@@ -359,17 +397,25 @@ impl Tokenizer {
                 .get_bool("tokenizer.ggml.normalizer.strip_accents")
                 .unwrap_or(lowercase),
         };
-        // llama.cpp composes characters for this kind alone. Files of the other
-        // kinds may ask for it as well, as the converter writes them.
-        let composes = file.get_bool("tokenizer.ggml.normalizer.nfc") == Some(true);
-        if composes && kind == Kind::Unigram {
-            return Err(Error::unsupported(
-                "tokenizers that compose characters (NFC)",
-            ));
-        }
+        let architecture = file.get_str("general.architecture").unwrap_or("");
+        let composes = file
+            .get_bool("tokenizer.ggml.normalizer.nfc")
+            .unwrap_or(kind == Kind::Bpe && compose::composes(&pre_name, architecture));
         let add_space_prefix = file
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(kind == Kind::SentencePiece);
+        let lead = match file.get_str("tokenizer.ggml.metaspace.prepend_scheme") {
+            Some("first") => Lead::First,
+            Some("always") => Lead::Always,
+            Some("never") => Lead::Usual,
+            Some(other) => {
+                return Err(Error::unsupported(format!(
+                    "spaces before words by the scheme {other:?}"
+                )));
+            }
+            None if pre_name == "mmbert" => Lead::Always,
+            None => Lead::Usual,
+        };
         // RoBERTa's vocabularies part a pair of texts.
         let separates = matches!(&pre_name[..], "jina-v1-en" | "jina-v2-code" | "roberta-bpe");
         let soprano = pre_name == "soprano";
@@ -391,7 +437,10 @@ impl Tokenizer {
             add_bos,
             add_eos,
             add_space_prefix,
+            lead,
             end_tokens: Vec::new(),
+            suppressed: Vec::new(),
+            infill: InfillTokens::default(),
             unk,
             sep,
             add_sep: file
@@ -399,12 +448,18 @@ impl Tokenizer {
                 .unwrap_or(kind == Kind::WordPiece || separates),
             max_token_len: 0,
             normalizer,
+            composes,
             drops_whitespace,
             soprano,
             unigram: None,
             rwkv: None,
             plamo: None,
+            dna: None,
         };
+        if model == "hybriddna" {
+            let finds = file.get_bool("tokenizer.ggml.dna_auto_tags");
+            tokenizer.dna = dna::Dna::new(&tokenizer, finds.unwrap_or(false));
+        }
         if matches!(kind, Kind::WordPiece | Kind::Unigram) {
             tokenizer.max_token_len = (0..n_tokens)
                 .map(|id| tokenizer.tokens.get(id).len())
@@ -443,7 +498,10 @@ impl Tokenizer {
         // Generation stops at the model's own end tokens and at any token
         // whose text is a known end marker. Those are control tokens even
         // when the file does not say so.
+        let infill = InfillTokens::find(file, &mut tokenizer);
+        tokenizer.infill = infill;
         let mut end_tokens: Vec<u32> = [eos, eot, eom].into_iter().flatten().collect();
+        end_tokens.extend(infill.ends());
         let marked: Vec<u32> = END_TOKENS
             .iter()
             .filter_map(|text| tokenizer.find(text.as_bytes()))
@@ -490,6 +548,13 @@ impl Tokenizer {
         end_tokens.dedup();
         tokenizer.end_tokens = end_tokens;
         tokenizer.eot = eot;
+        if let Some(array) = file.get_array("tokenizer.ggml.suppress_tokens") {
+            let ids = (0..array.len()).filter_map(|index| array.unsigned(index));
+            let known = ids.filter(|&id| id < n_tokens as u64);
+            tokenizer.suppressed = known.map(|id| id as u32).collect();
+            tokenizer.suppressed.sort_unstable();
+            tokenizer.suppressed.dedup();
+        }
 
         let mut special: Vec<u32> = (0..n_tokens as u32)
             .filter(|&id| tokenizer.attrs[id as usize] & attr::SPECIAL != 0)
@@ -552,6 +617,25 @@ impl Tokenizer {
     /// True when `token` ends generation.
     pub fn is_end(&self, token: u32) -> bool {
         self.end_tokens.contains(&token)
+    }
+
+    /// The tokens that end generation.
+    pub fn end_tokens(&self) -> &[u32] {
+        &self.end_tokens
+    }
+
+    /// The tokens that the file says are never to be written, sorted: they
+    /// stand for an image or a sound (Gemma 4), or were never trained
+    /// (MiniMax). A sampler [for this tokenizer] never picks one.
+    ///
+    /// [for this tokenizer]: crate::sampler::Sampler::for_tokenizer
+    pub fn suppressed(&self) -> &[u32] {
+        &self.suppressed
+    }
+
+    /// The tokens that mark a gap for the model to fill.
+    pub fn infill(&self) -> InfillTokens {
+        self.infill
     }
 
     /// True when `token` is an ordinary token of text, not a control,
@@ -629,21 +713,34 @@ impl Tokenizer {
             out.extend(self.bos);
         }
         // A space is put before text that starts the prompt or follows a
-        // special token, when the model wants one.
+        // special token, when the model wants one, or only before what starts
+        // the prompt.
         let mut after_special = true;
-        for fragment in self.partition(bytes, &trusted) {
+        for (index, fragment) in self.partition(bytes, &trusted).into_iter().enumerate() {
             match fragment {
                 Fragment::Token(id) => {
                     out.push(id);
                     after_special = true;
                 }
                 Fragment::Text(range) => {
+                    let text = self.normalized(&bytes[range]);
+                    let spaced = text.starts_with(b" ") || text.starts_with(SPACE_MARK.as_bytes());
+                    let starts = self.lead == Lead::First && index == 0 && !spaced;
                     match self.kind {
                         Kind::SentencePiece => {
-                            self.encode_sentencepiece(&bytes[range], after_special, &mut out);
+                            let lead = match self.lead {
+                                Lead::First => starts,
+                                _ => after_special,
+                            };
+                            let lead = lead && self.add_space_prefix;
+                            self.encode_sentencepiece(&text, lead, &mut out);
+                        }
+                        Kind::Bpe if starts => {
+                            let text = String::from_utf8_lossy(&text);
+                            self.encode_bpe(&format!("{SPACE_MARK}{text}"), &mut out);
                         }
                         Kind::Bpe if self.drops_whitespace => {
-                            let text = String::from_utf8_lossy(&bytes[range]);
+                            let text = String::from_utf8_lossy(&text);
                             for word in text.split(unicode::is_whitespace) {
                                 match self.normalizer.lowercase {
                                     true => {
@@ -656,30 +753,34 @@ impl Tokenizer {
                             }
                         }
                         Kind::Bpe if self.soprano => {
-                            let text = String::from_utf8_lossy(&bytes[range]);
+                            let text = String::from_utf8_lossy(&text);
                             self.encode_bpe(&soprano_text(&text), &mut out)
                         }
                         Kind::Bpe => {
-                            self.encode_bpe(&String::from_utf8_lossy(&bytes[range]), &mut out)
+                            let text = String::from_utf8_lossy(&text);
+                            match &self.dna {
+                                Some(dna) => self.encode_with_dna(dna, &text, &mut out),
+                                None => self.encode_bpe(&text, &mut out),
+                            }
                         }
                         Kind::WordPiece => self.encode_wordpiece(
-                            &String::from_utf8_lossy(&bytes[range]),
+                            &String::from_utf8_lossy(&text),
                             self.normalizer,
                             &mut out,
                         ),
                         Kind::Unigram => {
                             if let Some(unigram) = &self.unigram {
-                                self.encode_unigram(unigram, &bytes[range], &mut out);
+                                self.encode_unigram(unigram, &text, &mut out);
                             }
                         }
                         Kind::Rwkv => {
                             if let Some(escaped) = &self.rwkv {
-                                self.encode_rwkv(escaped, &bytes[range], &mut out);
+                                self.encode_rwkv(escaped, &text, &mut out);
                             }
                         }
                         Kind::Plamo => {
                             if let Some(plamo) = &self.plamo {
-                                let text = String::from_utf8_lossy(&bytes[range]);
+                                let text = String::from_utf8_lossy(&text);
                                 self.encode_plamo(plamo, &text, &mut out);
                             }
                         }
@@ -696,6 +797,24 @@ impl Tokenizer {
             out.extend(self.sep);
         }
         out
+    }
+
+    /// `text` as the vocabulary has it: its characters composed, where the
+    /// model's own tokenizer composes them.
+    fn normalized<'a>(&self, text: &'a [u8]) -> Cow<'a, [u8]> {
+        match std::str::from_utf8(text) {
+            Ok(text) if self.composes => match compose::compose(text) {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            },
+            // Nemotron's embedding model takes out the joiners that part a
+            // bracket from what follows it.
+            Ok(text) if self.pre_name == "nemotron-3.5-embed" && text.contains(JOINER) => {
+                let text = text.replace(&format!("[{JOINER}"), "[");
+                Cow::Owned(text.replace(&format!("<{JOINER}"), "<").into_bytes())
+            }
+            _ => Cow::Borrowed(text),
+        }
     }
 
     /// The tokens of a pair of texts, such as a query and a document for a
@@ -754,6 +873,8 @@ impl Tokenizer {
                 append_unmarked(text, out);
             } else if self.pre.raw_bytes {
                 out.extend_from_slice(text);
+            } else if let Some(bases) = self.dna.as_ref().and_then(|_| dna::bases(text)) {
+                out.extend_from_slice(bases);
             } else {
                 append_byte_level(text, out);
             }
@@ -833,12 +954,13 @@ impl Tokenizer {
         fragments
     }
 
-    /// Tokenizes plain text the SentencePiece way.
-    fn encode_sentencepiece(&self, text: &[u8], after_special: bool, out: &mut Vec<u32>) {
+    /// Tokenizes plain text the SentencePiece way, as if a space came before
+    /// it where `lead` is set.
+    fn encode_sentencepiece(&self, text: &[u8], lead: bool, out: &mut Vec<u32>) {
         // Spaces become the visible space mark, which is how the vocabulary
         // spells them.
         let mut marked = Vec::with_capacity(text.len() + text.len() / 2 + 4);
-        if self.add_space_prefix && after_special {
+        if lead {
             marked.extend_from_slice(SPACE_MARK.as_bytes());
         }
         for &byte in text {
@@ -900,11 +1022,8 @@ impl Tokenizer {
 
         let mut word = Vec::new();
         let mut pieces = Vec::new();
-        let mut start = 0;
-        for end in self.pre.split(text) {
+        let mut add = |raw: &[u8], out: &mut Vec<u32>| {
             word.clear();
-            let raw = &text.as_bytes()[start..end];
-            start = end;
             if self.pre.raw_bytes {
                 word.extend_from_slice(raw);
             } else {
@@ -927,7 +1046,7 @@ impl Tokenizer {
             if whole {
                 if let Some(id) = self.find(&word) {
                     out.push(id);
-                    continue;
+                    return;
                 }
             }
             merge::merge(&word, merge::char_lengths(&word), rank_of, &mut pieces);
@@ -947,6 +1066,24 @@ impl Tokenizer {
                     ),
                     None => out.extend(piece.iter().filter_map(|&byte| self.find(&[byte]))),
                 }
+            }
+        };
+        let mut start = 0;
+        for end in self.pre.split(text) {
+            let raw = &text[start..end];
+            start = end;
+            if self.lead != Lead::Always || raw.bytes().all(|byte| byte == b'\n') {
+                add(raw.as_bytes(), out);
+                continue;
+            }
+            // Every word begins with a space, also the first of a line that
+            // has none.
+            for word in raw
+                .strip_prefix(SPACE_MARK)
+                .unwrap_or(raw)
+                .split(SPACE_MARK)
+            {
+                add(format!("{SPACE_MARK}{word}").as_bytes(), out);
             }
         }
     }

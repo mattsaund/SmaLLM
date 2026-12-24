@@ -1,12 +1,34 @@
 //! Shared helpers for unit tests: random data and small synthetic models.
 
 mod mixture;
+mod quark;
 
 use crate::gguf::testing::Builder;
 use crate::tensor::TensorType;
 use crate::tensor::f16::f32_to_f16;
 
 pub(crate) use mixture::MIXTURES;
+
+/// Bytes in base64, with padding.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for group in bytes.chunks(3) {
+        let mut word = [0u8; 3];
+        word[..group.len()].copy_from_slice(group);
+        let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+        for index in 0..4 {
+            let six = (bits >> (18 - 6 * index)) & 63;
+            let padding = index > group.len();
+            out.push(if padding {
+                '='
+            } else {
+                alphabet[six as usize] as char
+            });
+        }
+    }
+    out
+}
 
 /// A small deterministic generator, so a failure reproduces exactly.
 pub(crate) struct Rng(pub u64);
@@ -34,6 +56,31 @@ impl Rng {
     }
 }
 
+/// The error function to 13 digits: its series near zero, and the continued
+/// fraction of what is left of one further out.
+pub(crate) fn erf(x: f64) -> f64 {
+    let z = x.abs();
+    let slope = 2.0 / std::f64::consts::PI.sqrt();
+    let value = if z < 3.0 {
+        let (mut term, mut sum, mut n) = (z, z, 0.0);
+        while term.abs() > 1e-17 {
+            n += 1.0;
+            term *= -z * z / n;
+            sum += term / (2.0 * n + 1.0);
+        }
+        slope * sum
+    } else {
+        let fraction = (1..60).rev().fold(0.0, |f, k| k as f64 / 2.0 / (z + f));
+        1.0 - (-z * z).exp() / ((z + fraction) * std::f64::consts::PI.sqrt())
+    };
+    value.copysign(x)
+}
+
+/// GELU with that error function.
+pub fn gelu_exact(x: f64) -> f64 {
+    0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))
+}
+
 /// Byte offsets of the half-float fields inside one block of `ty`.
 fn half_offsets(ty: TensorType) -> &'static [usize] {
     match ty {
@@ -42,7 +89,8 @@ fn half_offsets(ty: TensorType) -> &'static [usize] {
         | TensorType::Q8_0
         | TensorType::Iq4Nl
         | TensorType::Q1_0
-        | TensorType::Q2_0 => &[0],
+        | TensorType::Q2_0
+        | TensorType::Pq2_0 => &[0],
         TensorType::Q4_1 | TensorType::Q5_1 | TensorType::Q4K | TensorType::Q5K => &[0, 2],
         TensorType::Q2K => &[80, 82],
         TensorType::Q3K => &[108],
@@ -56,6 +104,7 @@ fn half_offsets(ty: TensorType) -> &'static [usize] {
         | TensorType::Iq1S => &[0],
         TensorType::Tq2_0 => &[64],
         TensorType::Tq1_0 => &[52],
+        TensorType::Ptq1_0 => &[26],
         _ => &[],
     }
 }
@@ -79,8 +128,8 @@ fn reach(ty: TensorType) -> f32 {
         TensorType::Iq2S | TensorType::Iq2Xs | TensorType::Iq2Xxs => 43.0 * 3.875,
         // A grid value of 1 plus a delta of 1/8, times 2 * 7 + 1.
         TensorType::Iq1M | TensorType::Iq1S => 1.125 * 15.0,
-        TensorType::Tq2_0 | TensorType::Tq1_0 | TensorType::Q1_0 => 1.0,
-        TensorType::Q2_0 => 2.0,
+        TensorType::Tq2_0 | TensorType::Tq1_0 | TensorType::Ptq1_0 | TensorType::Q1_0 => 1.0,
+        TensorType::Q2_0 | TensorType::Pq2_0 => 2.0,
         // The largest FP4 level, doubled. The scale is set directly.
         TensorType::Mxfp4 | TensorType::Nvfp4 => 12.0,
         _ => 127.0,
@@ -141,6 +190,18 @@ pub(crate) fn set_scales(rng: &mut Rng, ty: TensorType, row: &mut [u8], magnitud
     }
 }
 
+/// The 8-bit float (E4M3) nearest to `value`, the even one of two.
+pub(crate) fn f32_to_e4m3(value: f32) -> u8 {
+    let size = value.abs().min(448.0);
+    // The distance of two neighbors, a power of two: an eighth of the largest
+    // power that is not above `size`, or that of the smallest numbers.
+    let power = ((size.to_bits() >> 23) as i32 - 127).max(-6);
+    let steps = (size / 2f32.powi(power - 3)).round_ties_even() as i32;
+    // From 8 on, the steps have the leading one that belongs to the exponent.
+    let byte = (power + 6) * 8 + steps;
+    byte as u8 | if value.is_sign_negative() { 0x80 } else { 0 }
+}
+
 /// The bytes of `n` random weights of type `ty`.
 pub(crate) fn random_weights(rng: &mut Rng, ty: TensorType, n: usize, magnitude: f32) -> Vec<u8> {
     match ty {
@@ -159,6 +220,10 @@ pub(crate) fn random_weights(rng: &mut Rng, ty: TensorType, n: usize, magnitude:
             .iter()
             .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
             .collect(),
+        TensorType::F8E4M3 => {
+            let values = rng.floats(n, -magnitude, magnitude);
+            values.into_iter().map(f32_to_e4m3).collect()
+        }
         _ => {
             let mut bytes = rng.bytes(ty.row_bytes(n).expect("whole blocks"));
             // Quantized values reach about 127, so the scale carries the
@@ -184,7 +249,7 @@ pub(crate) fn fitting(ty: TensorType, cols: usize) -> TensorType {
 
 /// The GGUF type id of a tensor type.
 pub(crate) fn type_id(ty: TensorType) -> u32 {
-    (0..64)
+    (0..256)
         .find(|&id| TensorType::from_id(id) == Some(ty))
         .expect("every type has an id")
 }
@@ -333,9 +398,16 @@ pub(crate) struct TinyModel {
     pub seed: u64,
     /// Texts of some control tokens, instead of plain words.
     pub controls: Vec<(usize, &'static str)>,
+    /// More settings of the file, texts and numbers, by their whole names.
+    pub texts: Vec<(&'static str, &'static str)>,
+    pub numbers: Vec<(&'static str, u32)>,
     /// Leaves out the output matrix, so that the token embeddings serve as
     /// that (Gemma, Llama 3.2).
     pub tied: bool,
+    /// The blocks that weights are folded in, and whether their inputs change
+    /// signs (Bonsai 2). A block of zero for weights that are stored as they
+    /// are.
+    pub folded: (usize, bool),
 }
 
 impl TinyModel {
@@ -361,6 +433,7 @@ impl TinyModel {
             qk_norm: matches!(
                 arch,
                 "qwen3"
+                    | "aion"
                     | "qwen3moe"
                     | "gemma3"
                     | "gemma4"
@@ -425,7 +498,7 @@ impl TinyModel {
             longrope: arch == "phi3",
             yarn: matches!(
                 arch,
-                "qwen3" | "gpt-oss" | "deepseek2" | "olmo2" | "mistral3"
+                "qwen3" | "gpt-oss" | "deepseek2" | "olmo2" | "mistral3" | "aion"
             ),
             expert_groups: 0,
             groups_used: 0,
@@ -469,7 +542,10 @@ impl TinyModel {
             ssm_norms: false,
             seed: 1,
             controls: Vec::new(),
+            texts: Vec::new(),
+            numbers: Vec::new(),
             tied: false,
+            folded: (0, false),
         };
         if matches!(
             arch,
@@ -625,6 +701,11 @@ impl TinyModel {
                 model.n_layer = 4;
                 model.window = 3;
             }
+            // Windowed layers with a base of their own, beside stretched ones.
+            "aion" => {
+                model.n_layer = 4;
+                model.window = 3;
+            }
             // Every fourth layer is left unrotated.
             "smollm3" => model.n_layer = 4,
             "gemma-embedding" => {
@@ -737,6 +818,7 @@ impl TinyModel {
             // Enough tokens for the images it does not answer with.
             "chameleon" => model.n_vocab = 8200,
             _ if MIXTURES.contains(&arch) => model.set_mixture(),
+            "quark" => model.set_quark(),
             _ => {}
         }
         model
@@ -773,6 +855,7 @@ impl TinyModel {
             "domynedge",
             "dots3note",
             "gemma-embedding2",
+            "aion",
         ];
         arches.contains(&self.arch) && self.window > 0
     }
@@ -857,6 +940,9 @@ impl TinyModel {
         if MIXTURES.contains(&self.arch) {
             return self.build_mixture();
         }
+        if self.arch == "quark" {
+            return self.build_quark();
+        }
         let mut rng = Rng(self.seed);
         let arch = self.arch;
         let d = self.n_embd;
@@ -864,6 +950,12 @@ impl TinyModel {
         let n_ctx = if self.positions { 2048 } else { 512 };
         let mut builder = Builder::new();
         self.own_metadata(&mut builder);
+        for (key, text) in &self.texts {
+            builder.string(key, text);
+        }
+        for (key, number) in &self.numbers {
+            builder.u32(key, *number);
+        }
         builder
             .string("general.architecture", arch)
             .string("general.name", "tiny test model")
@@ -1180,12 +1272,11 @@ impl TinyModel {
             .f32s("tokenizer.ggml.scores", &vec![0.0; self.n_vocab])
             .i32s("tokenizer.ggml.token_type", &types);
 
-        let id = type_id(self.ty);
         let mut matrix =
             |builder: &mut Builder, name: &str, rows: usize, cols: usize, magnitude: f32| {
                 let ty = fitting(self.ty, cols);
                 let data = random_weights(&mut rng, ty, rows * cols, magnitude);
-                builder.tensor(name, &[cols as u64, rows as u64], type_id(ty), data);
+                builder.weights(name, &[cols as u64, rows as u64], ty, data);
             };
         let weight_scale = 1.5 / (d as f32).sqrt();
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d, 1.0);
@@ -1335,7 +1426,7 @@ impl TinyModel {
                         let n = n_head * rows * cols;
                         let data = random_weights(&mut head_rng, ty, n, latent_scale);
                         let dims = [cols as u64, rows as u64, n_head as u64];
-                        builder.tensor(&name(part), &dims, type_id(ty), data);
+                        builder.weights(&name(part), &dims, ty, data);
                     };
                     per_head(&mut builder, "attn_k_b.weight", rank, nope);
                     per_head(&mut builder, "attn_v_b.weight", value, rank);
@@ -1441,7 +1532,7 @@ impl TinyModel {
                     let n = count * rows * cols;
                     let data = random_weights(&mut expert_rng, self.ty, n, weight_scale);
                     let dims = [cols as u64, rows as u64, count as u64];
-                    builder.tensor(&name(part), &dims, id, data);
+                    builder.weights(&name(part), &dims, self.ty, data);
                 };
                 if self.fused_experts {
                     stacked(&mut builder, "ffn_gate_up_exps.weight", 2 * n_ff, d);
@@ -1827,7 +1918,84 @@ impl TinyModel {
                 }
             }
         }
+        self.fold(&mut builder);
         builder.build()
+    }
+
+    /// Says of the matrices so far that they are stored folded. They are
+    /// random, so they stand for others then, and need no change.
+    pub(crate) fn fold(&self, builder: &mut Builder) {
+        let (block, signed) = self.folded;
+        if block == 0 {
+            return;
+        }
+        let kinds = [
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_qkv",
+            "attn_gate",
+            "attn_output",
+            "ffn_gate",
+            "ffn_up",
+            "ffn_down",
+            "ffn_gate_exps",
+            "ffn_up_exps",
+            "ffn_down_exps",
+            "ffn_gate_up_exps",
+            "ffn_gate_shexp",
+            "ffn_up_shexp",
+            "ffn_down_shexp",
+            "ssm_out",
+            "shortconv.in_proj",
+            "shortconv.out_proj",
+        ];
+        let of_block = |name: &str| {
+            let (_, kind) = name.strip_prefix("blk.")?.split_once('.')?;
+            Some(kinds.contains(&kind.strip_suffix(".weight")?))
+        };
+        let mut widths = Vec::new();
+        let (mut matrices, mut tables) = (Vec::new(), Vec::new());
+        for (name, width) in builder.tensors() {
+            match name {
+                "token_embd.weight" => tables.push(name.to_string()),
+                "output.weight" => matrices.push(name.to_string()),
+                _ if of_block(name) == Some(true) => matrices.push(name.to_string()),
+                _ => continue,
+            }
+            if !widths.contains(&(width as i32)) {
+                widths.push(width as i32);
+            }
+        }
+        let tied = !matrices.iter().any(|name| name == "output.weight");
+        let key = |name: &str| format!("prism.hadamard.{name}");
+        let matrices: Vec<&[u8]> = matrices.iter().map(|name| name.as_bytes()).collect();
+        let tables: Vec<&[u8]> = tables.iter().map(|name| name.as_bytes()).collect();
+        builder
+            .u32(&key("version"), if tied { 2 } else { 1 })
+            .bool(&key("tied_output"), tied)
+            .u32(&key("block_size"), block as u32)
+            .string(&key("transform"), "normalized-sylvester-walsh-hadamard")
+            .string(&key("axis"), "input-last-dimension")
+            .string(
+                &key("sign_mode"),
+                if signed { "explicit" } else { "identity" },
+            )
+            // Files of Qwen3-Next keep the heads in the order of the model.
+            .bool(
+                &key("gdn_v_grouped"),
+                self.delta_heads > 0 && self.arch != "qwen3next",
+            )
+            .strings(&key("weight_names"), &matrices)
+            .strings(&key("inverse_weight_names"), &tables);
+        if signed {
+            let count = widths.iter().sum::<i32>() as usize;
+            let floats = Rng(self.seed + 40).floats(count, -1.0, 1.0);
+            let signs: Vec<i32> = floats.iter().map(|v| 1 - 2 * (*v < 0.0) as i32).collect();
+            builder
+                .i32s(&key("sign_widths"), &widths)
+                .i32s(&key("sign_values"), &signs);
+        }
     }
 }
 
@@ -2080,7 +2248,7 @@ impl TinyModel {
             };
             let magnitude = 1.5 / (cols as f32).sqrt();
             let data = random_weights(&mut rng, ty, rows * cols, magnitude);
-            builder.tensor(name, &[cols as u64, rows as u64], type_id(ty), data);
+            builder.weights(name, &[cols as u64, rows as u64], ty, data);
         };
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d);
         // Mamba models tie the output to the embeddings.
@@ -2239,12 +2407,11 @@ impl TinyModel {
             .u32("tokenizer.ggml.eos_token_id", 0);
 
         // The large matrices, in the model's type.
-        let id = type_id(self.ty);
         let mut rng = Rng(self.seed);
         let mut matrix =
             |builder: &mut Builder, name: &str, rows: usize, cols: usize, magnitude: f32| {
                 let data = random_weights(&mut rng, self.ty, rows * cols, magnitude);
-                builder.tensor(name, &[cols as u64, rows as u64], id, data);
+                builder.weights(name, &[cols as u64, rows as u64], self.ty, data);
             };
         let scale = |width: usize| 1.5 / (width as f32).sqrt();
         matrix(&mut builder, "token_embd.weight", self.n_vocab, d, 1.0);

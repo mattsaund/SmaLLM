@@ -9,9 +9,8 @@
 //! the unknown token. This follows llama.cpp's WordPiece rules exactly.
 
 use super::Tokenizer;
-use super::unicode::{
-    decompose_first, is_control, is_mark, is_punctuation, is_symbol, is_whitespace, to_lower,
-};
+use super::compose::decompose_first;
+use super::unicode::{is_control, is_mark, is_punctuation, is_symbol, is_whitespace, to_lower};
 
 /// How a WordPiece model cleans text.
 #[derive(Clone, Copy, Debug)]

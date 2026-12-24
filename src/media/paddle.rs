@@ -200,19 +200,7 @@ impl PaddleVision {
         let hidden = self.up.rows;
         let mut up = vec![0.0f32; count * hidden];
         vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut up)]);
-        let ones = vec![1.0f32; hidden];
-        for row in up.chunks_mut(hidden) {
-            match self.activation {
-                Activation::Gelu => projector.kernels().gelu_mul(row, &ones),
-                Activation::Silu => projector.kernels().silu_mul(row, &ones),
-                Activation::GeluQuick => row
-                    .iter_mut()
-                    .for_each(|value| *value /= 1.0 + (-1.702 * *value).exp()),
-                Activation::GeluErf => row
-                    .iter_mut()
-                    .for_each(|value| *value = super::whisper::gelu_exact(*value)),
-            }
-        }
+        vit::activate(projector, self.activation, &mut up);
         let mut rows = vec![0.0f32; count * self.down.rows];
         vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
         let layout = Layout::Grid {

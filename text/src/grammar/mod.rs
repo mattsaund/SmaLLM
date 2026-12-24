@@ -13,15 +13,32 @@
 //! means the grammar is complete. Adding a byte keeps the stacks it fits,
 //! moved past it, with every rule opened that could come next.
 //!
+//! GBNF may also ask for tokens, by number (`<[1000]>`) or by name
+//! (`<think>`), whatever they write. Those stand on a stack like a byte range
+//! does and are passed by a token as a whole. A token that the grammar asks
+//! for anywhere is never met by its text.
+//!
+//! The members of an object may come in any order, each at most once. Rules
+//! for every order would be too many, so there is a step for it. While it is on
+//! a stack, the entries under it say which of the members came.
+//!
 //! A [`Constraint`] follows a grammar over a model's tokens.
 
 mod constraint;
 mod gbnf;
+mod pattern;
+mod prune;
 mod schema;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+mod until;
 
 pub use constraint::{Constraint, TokenBytes};
+pub use schema::Tags;
+pub(crate) use schema::{
+    ANY_WORD, Builder, Notation, is_word, kind_of, literal, marker, optional, repeat, rule, takes,
+    word,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,8 +63,97 @@ enum Element {
     Byte(u8, u8),
     /// Whatever the rule with this number matches.
     Rule(u32),
+    /// A token of the set with this number, in `Grammar::tokens`.
+    Tokens(u32),
+    /// The members with this number, in `Grammar::members`. Three of them
+    /// stand in a row, one for each [`Step`], and then the rule of what
+    /// follows the last member.
+    Members(u32, Step),
     /// The end of the alternative.
     End,
+}
+
+/// Where among the members of an object a stack is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Before the first. There may be none.
+    First,
+    /// After one: another may follow, or the end.
+    Next,
+    /// After what stands between two: another has to follow.
+    Pick,
+}
+
+/// The members of an object, compiled.
+#[derive(Clone, Debug)]
+struct MemberRules {
+    /// The rules of each member: while one is still missing after it that has
+    /// to come, and when none is.
+    rules: Vec<[u32; 2]>,
+    /// Those of any other member, which may come any number of times. It
+    /// counts as one more of `rules`.
+    others: Option<[u32; 2]>,
+    /// Which members have to come, a bit for each.
+    required: Vec<u32>,
+    /// Whether they come in the order of `rules`.
+    ordered: bool,
+    /// The rule of what stands between two.
+    between: u32,
+}
+
+impl MemberRules {
+    /// Whether a member that has to come is not among those that `came`.
+    fn misses(&self, came: &[u32]) -> bool {
+        let mut words = self.required.iter().zip(came);
+        words.any(|(required, came)| required & !came != 0)
+    }
+
+    /// Whether the member with this number may come after those that `came`.
+    fn takes(&self, came: &[u32], index: usize) -> bool {
+        let bit = |index: usize| came[index / 32] >> (index % 32) & 1 == 1;
+        let again = index == self.rules.len();
+        if bit(index) && !again {
+            return false;
+        }
+        // In order, nothing that comes later came yet, and nothing that has
+        // to come is left out.
+        !self.ordered
+            || (!(index + 1..=self.rules.len()).any(bit)
+                && !(0..index).any(|before| {
+                    self.required[before / 32] >> (before % 32) & 1 == 1 && !bit(before)
+                }))
+    }
+
+    /// The numbers of the members that may come after those that `came`, each
+    /// with its rules.
+    fn left<'m>(&'m self, came: &'m [u32]) -> impl Iterator<Item = (usize, [u32; 2])> + 'm {
+        let all = self.rules.iter().chain(&self.others).copied().enumerate();
+        all.filter(|&(index, _)| self.takes(came, index))
+    }
+}
+
+/// Tokens that a grammar asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TokenSet {
+    /// The text of the one token, such as `<think>`, until its number was
+    /// looked up.
+    name: Option<String>,
+    /// Their numbers, as ranges with both ends included.
+    ids: Vec<(u32, u32)>,
+    /// Whether it is every token but these.
+    not: bool,
+}
+
+impl TokenSet {
+    fn names(&self, token: u32) -> bool {
+        self.ids
+            .iter()
+            .any(|&(low, high)| (low..=high).contains(&token))
+    }
+
+    fn matches(&self, token: u32) -> bool {
+        self.names(token) != self.not
+    }
 }
 
 /// A compiled grammar.
@@ -60,32 +166,60 @@ pub struct Grammar {
     rules: Vec<Vec<u32>>,
     /// The rule named `root`.
     root: u32,
+    /// The tokens it asks for.
+    tokens: Vec<TokenSet>,
+    /// The members of its objects.
+    members: Vec<MemberRules>,
 }
 
 /// A place in a grammar: the stacks of positions in `Grammar::elements`
 /// that could come next. The last position of a stack is the next element,
-/// and the others are where to return to. Sorted, without repeats.
+/// and the others are where to return to. The members of an object also have
+/// entries that say which of them came. Sorted, without repeats.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct State {
     stacks: Vec<Vec<u32>>,
 }
 
 impl Grammar {
-    /// Compiles a grammar written in GBNF.
+    /// Compiles a grammar written in GBNF. The numbers of the tokens that it
+    /// asks for by name are up to [`find_tokens`](Self::find_tokens).
     pub fn parse(text: &str) -> Result<Grammar> {
         compile(gbnf::rules(text)?)
+    }
+
+    /// Whether it asks for tokens by name whose numbers are not known yet.
+    pub fn needs_tokens(&self) -> bool {
+        self.tokens.iter().any(|set| set.name.is_some())
+    }
+
+    /// Looks up the tokens that it asks for by name, in the vocabulary of the
+    /// model that will follow it. `find` says which token has a text.
+    pub fn find_tokens(&mut self, find: impl Fn(&str) -> Option<u32>) -> Result<()> {
+        for set in &mut self.tokens {
+            if let Some(name) = &set.name {
+                let token = find(name).ok_or_else(|| {
+                    Error::invalid(format!("grammar: {name} is not one token of this model"))
+                })?;
+                set.ids = vec![(token, token)];
+                set.name = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether it asks for `token`, or for any but that one. Such a token is
+    /// never met by what it writes.
+    pub fn names(&self, token: u32) -> bool {
+        self.tokens.iter().any(|set| set.names(token))
     }
 
     /// Compiles the grammar of the JSON documents a schema describes. An
     /// empty schema, `{}`, stands for any object.
     pub fn from_schema(schema: &Json) -> Result<Grammar> {
-        compile(schema::rules(schema, false)?)
-    }
-
-    /// Like [`from_schema`](Self::from_schema), with a space allowed before
-    /// the document.
-    pub fn from_schema_after_space(schema: &Json) -> Result<Grammar> {
-        compile(schema::rules(schema, true)?)
+        let mut document = Builder::document()?;
+        let root = document.values(schema)?;
+        document.grammar(root)
     }
 
     /// The grammar of any JSON object.
@@ -105,42 +239,70 @@ impl Grammar {
 
     /// The state after one more byte. Empty when the byte does not fit.
     pub fn advance(&self, state: &State, byte: u8) -> State {
+        self.pass(
+            state,
+            |next| matches!(next, Element::Byte(low, high) if (low..=high).contains(&byte)),
+        )
+    }
+
+    /// Like [`advance`](Self::advance), where the grammar has no choice but
+    /// this byte, as in a literal.
+    fn advance_exactly(&self, state: &State, byte: u8) -> State {
+        self.pass(state, |next| next == Element::Byte(byte, byte))
+    }
+
+    /// Whether a literal of the grammar holds `text`.
+    pub fn spells(&self, text: &[u8]) -> bool {
+        let same = |(element, byte): (&Element, &u8)| *element == Element::Byte(*byte, *byte);
+        let mut places = self.elements.windows(text.len().max(1));
+        places.any(|elements| elements.iter().zip(text).all(same))
+    }
+
+    /// The state after a token that the grammar asks for as such.
+    fn advance_token(&self, state: &State, token: u32) -> State {
+        let sets = &self.tokens;
+        self.pass(
+            state,
+            |next| matches!(next, Element::Tokens(set) if sets[set as usize].matches(token)),
+        )
+    }
+
+    /// The state after the stacks whose next element `fits`.
+    fn pass(&self, state: &State, fits: impl Fn(Element) -> bool) -> State {
         let mut work = Vec::new();
         for stack in &state.stacks {
-            let Some(&top) = stack.last() else {
-                continue;
-            };
-            match self.elements[top as usize] {
-                Element::Byte(low, high) if (low..=high).contains(&byte) => {
-                    let mut next = stack.clone();
-                    *next.last_mut().expect("not empty") += 1;
-                    work.push(next);
-                }
-                _ => {}
+            let fits = |&top: &u32| fits(self.elements[top as usize]);
+            if stack.last().is_some_and(fits) {
+                let mut next = stack.clone();
+                *next.last_mut().expect("not empty") += 1;
+                work.push(next);
             }
         }
         self.settle(work, &mut HashSet::new())
     }
 
-    /// Opens rules until every stack has a byte range on top or is empty.
+    /// Opens rules until every stack has a byte range or tokens on top, or is
+    /// empty.
     fn settle(&self, mut work: Vec<Vec<u32>>, seen: &mut HashSet<Vec<u32>>) -> State {
         let mut stacks: Vec<Vec<u32>> = Vec::new();
+        // The stacks that the first element of one leads to.
+        let mut opened: Vec<Vec<u32>> = Vec::new();
         while let Some(mut stack) = work.pop() {
             if stacks.len() >= MAX_STACKS {
                 break;
             }
-            let opened = loop {
+            loop {
                 let Some(&top) = stack.last() else {
                     stacks.push(Vec::new());
-                    break None;
+                    break;
                 };
                 match self.elements[top as usize] {
                     Element::End => {
                         stack.pop();
                     }
-                    Element::Byte(..) => {
+                    Element::Byte(..) | Element::Tokens(_) => {
                         stacks.push(stack);
-                        break None;
+                        break;
                     }
                     Element::Rule(rule) => {
                         // A rule at the end of an alternative is not
@@ -150,16 +312,16 @@ impl Grammar {
                         if self.elements[top as usize + 1] != Element::End {
                             stack.push(top + 1);
                         }
-                        break Some((rule, stack));
+                        self.open(rule, stack, &mut opened);
+                        break;
+                    }
+                    Element::Members(members, step) => {
+                        self.choose(members, step, stack, &mut opened);
+                        break;
                     }
                 }
-            };
-            let Some((rule, stack)) = opened else {
-                continue;
-            };
-            for &start in &self.rules[rule as usize] {
-                let mut next = stack.clone();
-                next.push(start);
+            }
+            for next in opened.drain(..) {
                 if seen.insert(next.clone()) {
                     work.push(next);
                 }
@@ -168,6 +330,54 @@ impl Grammar {
         stacks.sort_unstable();
         stacks.dedup();
         State { stacks }
+    }
+
+    /// Adds the stacks that begin an alternative of `rule` on `stack`.
+    fn open(&self, rule: u32, stack: Vec<u32>, opened: &mut Vec<Vec<u32>>) {
+        opened.extend(self.rules[rule as usize].iter().map(|&start| {
+            let mut next = stack.clone();
+            next.push(start);
+            next
+        }));
+    }
+
+    /// Adds the stacks that follow one that is among the members of an
+    /// object. Its last entry is the step, and those under it say which of the
+    /// members came, once there is one.
+    fn choose(&self, members: u32, step: Step, mut stack: Vec<u32>, opened: &mut Vec<Vec<u32>>) {
+        let members = &self.members[members as usize];
+        let at = stack.pop().expect("the step itself");
+        // Where the steps and what follows them are.
+        let first = at - step as u32;
+        let (next, pick, after) = (first + 1, first + 2, first + 3);
+        let words = members.required.len();
+        let came = match step {
+            Step::First => vec![0; words],
+            Step::Next | Step::Pick => stack.split_off(stack.len() - words),
+        };
+        let on = |entries: &[u32], place: u32| {
+            let mut stack = stack.clone();
+            stack.extend_from_slice(entries);
+            stack.push(place);
+            stack
+        };
+        if step != Step::Pick && !members.misses(&came) {
+            // Without any member there is nothing after the last.
+            let nothing = u32::from(step == Step::First);
+            opened.push(on(&[], after + nothing));
+        }
+        if step == Step::Next {
+            if members.left(&came).next().is_some() {
+                self.open(members.between, on(&came, pick), opened);
+            }
+            return;
+        }
+        for (index, rules) in members.left(&came) {
+            let mut now = came.clone();
+            now[index / 32] |= 1 << (index % 32);
+            let rule = rules[usize::from(!members.misses(&now))];
+            self.open(rule, on(&now, next), opened);
+        }
     }
 }
 
@@ -184,11 +394,13 @@ impl State {
 }
 
 /// An expression as it is written, before it is compiled to bytes.
-enum Node {
+pub(crate) enum Node {
     /// Characters that match one after another.
     Literal(String),
     /// One character from the given ranges, which are sorted and apart.
     Class(Vec<(u32, u32)>),
+    /// One token.
+    Tokens(TokenSet),
     /// What the named rule matches.
     Rule(String),
     /// Everything in order.
@@ -197,6 +409,32 @@ enum Node {
     Choice(Vec<Node>),
     /// A number of copies, with no upper limit when there is none.
     Repeat(Box<Node>, u32, Option<u32>),
+    /// The members of an object.
+    Members(Box<Members>),
+}
+
+/// The members of an object as they are written. None of them is empty.
+pub(crate) struct Members {
+    /// Each comes at most once.
+    named: Vec<Member>,
+    /// What other members look like, if there may be any.
+    others: Option<Member>,
+    /// Whether they come in this order, the others last.
+    ordered: bool,
+    /// What stands between two.
+    between: Node,
+    /// What follows the last, if there is one.
+    after: Node,
+}
+
+/// A member of an object.
+struct Member {
+    node: Node,
+    /// How it is written while a member is still missing after it that has to
+    /// come, if that is another way.
+    early: Option<Node>,
+    /// Whether it has to come.
+    required: bool,
 }
 
 /// The rules of a grammar in the order they were written.
@@ -240,6 +478,10 @@ struct Compiler {
     rules: Vec<Vec<Vec<Element>>>,
     /// How many of `rules` were named.
     elements: usize,
+    /// The sets of tokens so far.
+    tokens: Vec<TokenSet>,
+    /// The members of objects so far.
+    members: Vec<MemberRules>,
 }
 
 /// Compiles the rules of a grammar.
@@ -248,6 +490,8 @@ fn compile(written: Rules) -> Result<Grammar> {
         names: HashMap::new(),
         rules: Vec::new(),
         elements: 0,
+        tokens: Vec::new(),
+        members: Vec::new(),
     };
     for (name, _) in &written {
         let id = compiler.rules.len() as u32;
@@ -278,7 +522,7 @@ fn compile(written: Rules) -> Result<Grammar> {
         }
         rules.push(starts);
     }
-    if let Some(rule) = left_recursive(&compiler.rules) {
+    if let Some(rule) = left_recursive(&compiler.rules, &compiler.members) {
         let name = compiler
             .names
             .iter()
@@ -292,6 +536,8 @@ fn compile(written: Rules) -> Result<Grammar> {
         elements,
         rules,
         root,
+        tokens: compiler.tokens,
+        members: compiler.members,
     })
 }
 
@@ -329,6 +575,14 @@ impl Compiler {
                     _ => vec![Element::Rule(self.rule(sequences)?)],
                 }
             }
+            Node::Tokens(set) => {
+                let known = self.tokens.iter().position(|known| known == set);
+                let at = known.unwrap_or(self.tokens.len());
+                if known.is_none() {
+                    self.tokens.push(set.clone());
+                }
+                vec![Element::Tokens(at as u32)]
+            }
             Node::Rule(name) => vec![Element::Rule(self.names.get(name).copied().ok_or_else(
                 || Error::invalid(format!("grammar: the rule {name} is not defined")),
             )?)],
@@ -347,7 +601,48 @@ impl Compiler {
                 vec![Element::Rule(self.rule(alternatives)?)]
             }
             Node::Repeat(item, min, max) => self.repeat(item, *min, *max)?,
+            Node::Members(members) => self.members(members)?,
         })
+    }
+
+    /// The members of an object: a step for each place among them, and what
+    /// follows the last.
+    fn members(&mut self, members: &Members) -> Result<Vec<Element>> {
+        let mut required = vec![0; (members.named.len() + 1).div_ceil(32)];
+        for (index, _) in members.named.iter().enumerate().filter(|(_, m)| m.required) {
+            required[index / 32] |= 1 << (index % 32);
+        }
+        let mut both = |member: &Member| -> Result<[u32; 2]> {
+            let last = self.rule_of(&member.node)?;
+            let early = member.early.as_ref().map(|node| self.rule_of(node));
+            Ok([early.transpose()?.unwrap_or(last), last])
+        };
+        let rules = members.named.iter().map(&mut both);
+        let rules = rules.collect::<Result<Vec<_>>>()?;
+        let others = members.others.as_ref().map(both).transpose()?;
+        let compiled = MemberRules {
+            rules,
+            others,
+            required,
+            ordered: members.ordered,
+            between: self.rule_of(&members.between)?,
+        };
+        let after = self.rule_of(&members.after)?;
+        let at = self.members.len() as u32;
+        self.members.push(compiled);
+        let steps = [Step::First, Step::Next, Step::Pick];
+        let mut steps: Vec<Element> = steps.map(|step| Element::Members(at, step)).to_vec();
+        steps.push(Element::Rule(after));
+        Ok(steps)
+    }
+
+    /// The number of a rule that matches `node`.
+    fn rule_of(&mut self, node: &Node) -> Result<u32> {
+        let steps = self.lower(node)?;
+        match steps[..] {
+            [Element::Rule(rule)] => Ok(rule),
+            _ => self.rule(vec![steps]),
+        }
     }
 
     /// `item` repeated between `min` and `max` times, or without limit.
@@ -390,17 +685,32 @@ impl Compiler {
 }
 
 /// A rule that can reach itself without reading anything, if there is one.
-fn left_recursive(rules: &[Vec<Vec<Element>>]) -> Option<u32> {
+fn left_recursive(rules: &[Vec<Vec<Element>>], members: &[MemberRules]) -> Option<u32> {
+    // What of an alternative comes after the element at `at`, if that can
+    // match nothing. The steps of members and what follows the last of them are
+    // four elements.
+    let past = |element: &Element, at: usize, nullable: &[bool]| match element {
+        Element::Rule(rule) if nullable[*rule as usize] => Some(at + 1),
+        Element::Members(group, _) => {
+            let required = &members[*group as usize].required;
+            required.iter().all(|&word| word == 0).then_some(at + 4)
+        }
+        _ => None,
+    };
     // The rules that can match nothing.
     let mut nullable = vec![false; rules.len()];
     loop {
         let mut changed = false;
         for (id, alternatives) in rules.iter().enumerate() {
             let can_be_empty = alternatives.iter().any(|alternative| {
-                alternative.iter().all(|element| match element {
-                    Element::Rule(rule) => nullable[*rule as usize],
-                    _ => false,
-                })
+                let mut at = 0;
+                while let Some(element) = alternative.get(at) {
+                    match past(element, at, &nullable) {
+                        Some(next) => at = next,
+                        None => return false,
+                    }
+                }
+                true
             });
             if can_be_empty && !nullable[id] {
                 nullable[id] = true;
@@ -416,15 +726,19 @@ fn left_recursive(rules: &[Vec<Vec<Element>>]) -> Option<u32> {
     let first = |id: usize| -> Vec<u32> {
         let mut next = Vec::new();
         for alternative in &rules[id] {
-            for element in alternative {
+            let mut at = 0;
+            while let Some(element) = alternative.get(at) {
                 match element {
-                    Element::Rule(rule) => {
-                        next.push(*rule);
-                        if !nullable[*rule as usize] {
-                            break;
-                        }
+                    Element::Rule(rule) => next.push(*rule),
+                    Element::Members(group, _) => {
+                        let group = &members[*group as usize];
+                        next.extend(group.rules.iter().chain(&group.others).flatten());
                     }
-                    _ => break,
+                    _ => {}
+                }
+                match past(element, at, &nullable) {
+                    Some(after) => at = after,
+                    None => break,
                 }
             }
         }

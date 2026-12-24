@@ -22,7 +22,6 @@ use std::sync::Arc;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, merge_patches};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -142,9 +141,7 @@ impl MiniMax {
         {
             let middle = &mut middle[..rows.len() / d * hidden];
             vit::multiply(projector, rows, d, &mut [(&self.up, &mut *middle)]);
-            middle
-                .iter_mut()
-                .for_each(|value| *value = gelu_exact(*value));
+            vit::activate(projector, Activation::GeluErf, middle);
             vit::multiply(projector, middle, hidden, &mut [(&self.down, out)]);
         }
         drop(x);
@@ -159,9 +156,7 @@ impl MiniMax {
             &mut [(&self.merge_up, &mut hidden_rows)],
         );
         drop(merged);
-        hidden_rows
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden_rows);
         let mut rows = vec![0.0f32; count * self.width()];
         vit::multiply(
             projector,

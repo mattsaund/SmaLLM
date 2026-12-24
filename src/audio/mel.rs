@@ -47,6 +47,10 @@ pub struct LogMel {
 }
 
 impl LogMel {
+    /// The samples of a frame, and those between the starts of two.
+    pub const FRAME: usize = FRAME;
+    pub const HOP: usize = HOP;
+
     /// Spectrograms of `bands` bands, 80 or 128 for Whisper's encoders.
     pub fn new(bands: usize) -> LogMel {
         let bands = bands.clamp(1, 1024);
@@ -245,33 +249,87 @@ impl LogMel {
             0
         };
         let frames = (n / HOP).min(all.saturating_sub(1)).max(1);
-        let log10 = |power: f32| power.max(FLOOR).ln() * std::f32::consts::LOG10_E;
         let mut logs = vec![log10(0.0); frames * self.bands];
-        let mut frame = vec![0.0; FRAME];
-        let mut spectrum = vec![Complex::default(); FRAME / 2 + 1];
-        let mut power = vec![0.0; FRAME / 2 + 1];
+        let mut scratch = Scratch::default();
         for index in 0..frames.min(all) {
-            for (j, value) in frame.iter_mut().enumerate() {
-                *value = at(index * HOP + j) * self.window[j];
-            }
-            self.fft.forward(&frame, &mut spectrum);
-            for (power, bin) in power.iter_mut().zip(&spectrum) {
-                *power = bin.norm();
-            }
-            for (band, (first, weights)) in self.filters.iter().enumerate() {
-                let bins = &power[*first..*first + weights.len()];
-                let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
-                logs[band * frames + index] = log10(sum);
-            }
+            let sample = |j: usize| at(index * HOP + j);
+            self.frame(&mut scratch, sample, |band, log| {
+                logs[band * frames + index] = log;
+            });
         }
-        let top = peak.unwrap_or_else(|| {
+        let peak = peak.unwrap_or_else(|| {
             logs.iter()
                 .fold(f64::MIN, |top, &value| top.max(f64::from(value)))
-        }) - 8.0;
-        for value in &mut logs {
-            *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
-        }
+        });
+        scale_under(peak, &mut logs);
         (logs, frames)
+    }
+
+    /// The spectrogram of a sound that comes in pieces: `frames` frames, the
+    /// first of which begins with the first of `samples` and each one
+    /// [`HOP`](Self::HOP) samples after the one before it. Silence follows the
+    /// samples. A frame's bands lie side by side, frame after frame, scaled as
+    /// [`centered_peak`](Self::centered_peak) scales them.
+    pub fn following(&self, samples: &[f32], frames: usize, peak: f64) -> Vec<f32> {
+        let mut logs = vec![0.0f32; frames * self.bands];
+        let mut scratch = Scratch::default();
+        for (index, out) in logs.chunks_exact_mut(self.bands).enumerate() {
+            let sample = |j: usize| samples.get(index * HOP + j).copied().unwrap_or(0.0);
+            self.frame(&mut scratch, sample, |band, log| out[band] = log);
+        }
+        scale_under(peak, &mut logs);
+        logs
+    }
+
+    /// The log of each band of one frame, whose samples `sample` gives.
+    fn frame(
+        &self,
+        scratch: &mut Scratch,
+        sample: impl Fn(usize) -> f32,
+        mut each: impl FnMut(usize, f32),
+    ) {
+        for (j, value) in scratch.frame.iter_mut().enumerate() {
+            *value = sample(j) * self.window[j];
+        }
+        self.fft.forward(&scratch.frame, &mut scratch.spectrum);
+        for (power, bin) in scratch.power.iter_mut().zip(&scratch.spectrum) {
+            *power = bin.norm();
+        }
+        for (band, (first, weights)) in self.filters.iter().enumerate() {
+            let bins = &scratch.power[*first..*first + weights.len()];
+            let sum: f32 = bins.iter().zip(weights).map(|(p, w)| p * w).sum();
+            each(band, log10(sum));
+        }
+    }
+}
+
+/// What a frame's spectrum is computed in.
+struct Scratch {
+    frame: Vec<f32>,
+    spectrum: Vec<Complex>,
+    power: Vec<f32>,
+}
+
+impl Default for Scratch {
+    fn default() -> Scratch {
+        Scratch {
+            frame: vec![0.0; FRAME],
+            spectrum: vec![Complex::default(); FRAME / 2 + 1],
+            power: vec![0.0; FRAME / 2 + 1],
+        }
+    }
+}
+
+/// The log of ten of a power, floored.
+fn log10(power: f32) -> f32 {
+    power.max(FLOOR).ln() * std::f32::consts::LOG10_E
+}
+
+/// Whisper's scaling of logs whose largest is `peak`, in double precision.
+fn scale_under(peak: f64, logs: &mut [f32]) {
+    let top = peak - 8.0;
+    for value in logs {
+        *value = ((f64::from(*value).max(top) + 4.0) / 4.0) as f32;
     }
 }
 
@@ -681,6 +739,31 @@ mod tests {
             assert!(made.iter().all(|chunk| chunk.len() == 80 * CHUNK_FRAMES));
             assert!(made.iter().flatten().all(|value| value.is_finite()));
         }
+    }
+
+    #[test]
+    fn a_sound_that_follows_has_the_frames_of_the_whole() {
+        let mel = LogMel::new(80);
+        let samples = crate::testing::Rng(3).floats(8000, -0.5, 0.5);
+        let (whole, frames) = mel.centered_peak(&samples, 1.5);
+        // A frame is centered on its place, and the third is the first that
+        // begins after the sound does.
+        let first = 2;
+        let after = &samples[first * HOP - FRAME / 2..];
+        let count = frames - 2 * first;
+        let following = mel.following(after, count, 1.5);
+        for index in 0..count {
+            for band in 0..80 {
+                let want = whole[band * frames + first + index];
+                let got = following[index * 80 + band];
+                assert!(got == want, "frame {index}, band {band}: {got} {want}");
+            }
+        }
+        // Silence follows the last sample.
+        let quiet = mel.following(&samples[..100], 3, 1.5);
+        let floor = ((1.5f64 - 8.0 + 4.0) / 4.0) as f32;
+        assert!(quiet[..80].iter().any(|&value| value > floor));
+        assert!(quiet[80..].iter().all(|&value| value == floor));
     }
 
     #[test]

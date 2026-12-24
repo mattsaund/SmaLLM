@@ -182,7 +182,9 @@ pub(super) struct Layer {
     network_out_norm: Option<Vec<f32>>,
 }
 
-/// What mixes the rows of a layer.
+/// What mixes the rows of a layer. There are few layers, so its size does not
+/// matter.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Mixer {
     /// Boxed, as it is the larger by far.
     Attention(Box<Attention>),
@@ -531,8 +533,8 @@ impl ShortConv {
     fn bind(projector: &Projector, prefix: &str, index: usize, width: usize) -> Result<ShortConv> {
         let name = |part: &str| layer_name(prefix, index, part);
         let kernel_name = name("conv_dw.weight");
-        let taps = match projector.gguf().tensor(&kernel_name) {
-            Some(tensor) if tensor.dims.len() == 2 && tensor.dims[1] == width => tensor.dims[0],
+        let taps = match projector.shape(&kernel_name)? {
+            [taps, channels] if channels == width => taps,
             _ => 0,
         };
         if taps == 0 {
@@ -697,10 +699,8 @@ impl DepthDecoder {
         // The embeddings are a table of each codebook's codes, codebook
         // after codebook.
         let name = "a.gen.code.embd.weight";
-        let (vocab, codebooks) = match file.tensor(name) {
-            Some(tensor) if tensor.dims.len() == 3 && tensor.dims[0] == width => {
-                (tensor.dims[1], tensor.dims[2])
-            }
+        let (vocab, codebooks) = match projector.shape(name)? {
+            [across, vocab, codebooks] if across == width => (vocab, codebooks),
             _ => {
                 return Err(Error::format(format!(
                     "{name} is not a table of codes {width} wide"

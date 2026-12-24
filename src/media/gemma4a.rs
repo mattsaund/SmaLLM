@@ -39,12 +39,14 @@
 
 use std::sync::Arc;
 
-use super::vit::{self, Clamp};
+use super::convolve::{Conv, Depthwise, Walk};
+use super::vit::{self, Activation, Clamp};
 use super::{Kind, Projector};
 use crate::audio::fft::{Complex, RealFft};
 use crate::audio::mel::{MagnitudeMel, Scale, mel_filters};
 use crate::error::{Error, Result};
-use crate::model::{Layout, Linear, Media};
+use crate::kernels::tanh_approx;
+use crate::model::{Layout, Linear, Media, Norm};
 
 /// Samples of a piece of the sound: 30 seconds.
 const SEGMENT: usize = 30 * 16_000;
@@ -102,9 +104,9 @@ impl Map {
         let mut out = vec![0.0f32; n * self.linear.rows];
         match self.clamp {
             Some(clamp) => {
-                let input = clamp.input(x);
+                let input = clamp.input(projector, x);
                 vit::multiply(projector, &input, cols, &mut [(&self.linear, &mut out)]);
-                clamp.output(&mut out);
+                clamp.output(projector, &mut out);
             }
             None => vit::multiply(projector, x, cols, &mut [(&self.linear, &mut out)]),
         }
@@ -139,10 +141,7 @@ struct Attention {
 struct Convolution {
     norm: Vec<f32>,
     pw1: Map,
-    /// The depthwise kernel: `taps` weights a channel.
-    depthwise: Vec<f32>,
-    taps: usize,
-    bias: Option<Vec<f32>>,
+    depthwise: Depthwise,
     after: Option<Vec<f32>>,
     pw2: Map,
 }
@@ -156,13 +155,11 @@ struct Block {
     out_norm: Option<Vec<f32>>,
 }
 
-/// One of the two convolutions that make a row of four frames: kernels of
-/// 3 by 3 for each channel in, a column after another, and the gains of
-/// the norm over its channels.
+/// One of the two convolutions of 3 by 3 that make a row of four frames, and
+/// the gains of the norm over its channels.
 struct Subsample {
-    kernels: Linear,
-    channels: usize,
-    norm: Option<Vec<f32>>,
+    conv: Conv,
+    norm: Option<Norm>,
 }
 
 /// What Gemma 3n's encoder has beside Gemma 4's.
@@ -326,21 +323,19 @@ impl Gemma4Audio {
         let mut subsample = Vec::new();
         let mut freq = bands;
         for index in 0..2 {
-            let name = format!("a.conv1d.{index}.weight");
-            let tensor = file
-                .tensor(&name)
-                .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-            let channels = tensor.dims.get(3).copied().unwrap_or(0);
-            let kernels = vit::matrix_of(projector, &name, channels)?;
-            if kernels.matrix.cols != inputs * 9 {
+            let name = format!("a.conv1d.{index}");
+            let conv = Conv::bind(projector, &name, 3)?;
+            if conv.inputs != inputs {
                 return Err(Error::format(format!("{name} is not a 3 by 3 convolution")));
             }
-            let mut kernels = kernels;
-            kernels.bias = optional(&format!("a.conv1d.{index}.bias"), channels)?;
+            let channels = conv.kernels.rows;
+            let norm = optional(&format!("{name}.norm.weight"), channels)?;
             subsample.push(Subsample {
-                kernels,
-                channels,
-                norm: optional(&format!("a.conv1d.{index}.norm.weight"), channels)?,
+                conv,
+                norm: norm.map(|gain| Norm {
+                    gain,
+                    bias: Vec::new(),
+                }),
             });
             inputs = channels;
             freq = (freq - 1) / 2 + 1;
@@ -405,22 +400,14 @@ impl Gemma4Audio {
             };
             // llama.cpp reads `conv_norm` before the convolution and
             // `norm_conv` after it, the names being swapped in the files.
-            let depthwise_name = name("conv_dw.weight");
             let taps = file
-                .tensor(&depthwise_name)
-                .and_then(|tensor| tensor.dims.first().copied())
-                .ok_or_else(|| Error::format(format!("missing tensor: {depthwise_name}")))?;
-            let kernel = vit::matrix_of(projector, &depthwise_name, width)?;
-            let mut depthwise = vec![0.0f32; width * taps];
-            for (channel, row) in depthwise.chunks_mut(taps).enumerate() {
-                super::vision::read_row(file.mapping(), &kernel.matrix, channel, row);
-            }
+                .tensor(&name("conv_dw.weight"))
+                .map(|tensor| tensor.cols())
+                .ok_or_else(|| Error::format(format!("block {index} has no convolution")))?;
             let convolution = Convolution {
                 norm: vector("conv_norm.weight")?,
                 pw1: Map::bind(projector, &name("conv_pw1"), 2 * width, width)?,
-                depthwise,
-                taps,
-                bias: optional(&name("conv_dw.bias"), width)?,
+                depthwise: Depthwise::bind(projector, &name("conv_dw"), width, (taps, 1))?,
                 after: optional(&name("norm_conv.weight"), width)?,
                 pw2: Map::bind(projector, &name("conv_pw2"), width, width)?,
             };
@@ -468,6 +455,7 @@ impl Gemma4Audio {
                 let gains = |conv: &mut Subsample| {
                     conv.norm
                         .take()
+                        .map(|norm| norm.gain)
                         .ok_or_else(|| Error::format("missing tensor: a.conv1d.N.norm.weight"))
                 };
                 let group_gains = [gains(&mut subsample[0])?, gains(&mut subsample[1])?];
@@ -593,60 +581,28 @@ impl Gemma4Audio {
         // Gemma 4's convolutions have a frame of silence before the sound,
         // Gemma 3n's none and two after.
         let before = usize::from(self.three_n.is_none());
-        let (mut x, mut time, mut freq, mut channels) = (x, frames, self.bands, 1);
-        for (index, conv) in self.subsample.iter().enumerate() {
-            let (out_time, out_freq) = ((time - 1) / 2 + 1, (freq - 1) / 2 + 1);
-            let cols = channels * 9;
-            let mut patches = vec![0.0f32; out_time * out_freq * cols];
-            for ot in 0..out_time {
-                for of in 0..out_freq {
-                    let row = &mut patches[(ot * out_freq + of) * cols..][..cols];
-                    for kt in 0..3 {
-                        let t = (2 * ot + kt).wrapping_sub(before);
-                        if t >= time {
-                            continue;
-                        }
-                        for kf in 0..3 {
-                            let f = (2 * of + kf).wrapping_sub(1);
-                            if f >= freq {
-                                continue;
-                            }
-                            let at = (t * freq + f) * channels;
-                            for c in 0..channels {
-                                row[c * 9 + kt * 3 + kf] = x[at + c];
-                            }
-                        }
-                    }
-                }
-            }
-            let mut y = vec![0.0f32; out_time * out_freq * conv.channels];
-            vit::multiply(projector, &patches, cols, &mut [(&conv.kernels, &mut y)]);
+        let (mut x, mut time, mut freq) = (x, frames, self.bands);
+        for (index, Subsample { conv, norm }) in self.subsample.iter().enumerate() {
+            let walk = Walk {
+                stride: 2,
+                before: (1, before),
+                out: ((freq - 1) / 2 + 1, (time - 1) / 2 + 1),
+            };
+            let mut y = conv.apply(projector, &x, 1, (freq, time), walk);
+            (freq, time) = walk.out;
             if let Some(three_n) = &self.three_n {
-                cumulative_norm(
-                    &mut y,
-                    out_freq * conv.channels,
-                    &three_n.group_gains[index],
-                );
+                let frame = freq * conv.kernels.rows;
+                cumulative_norm(&mut y, frame, &three_n.group_gains[index]);
             }
-            for row in y.chunks_mut(conv.channels) {
-                if let Some(gains) = &conv.norm {
-                    let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / row.len() as f64;
-                    let var = row
-                        .iter()
-                        .map(|&v| (f64::from(v) - mean).powi(2))
-                        .sum::<f64>()
-                        / row.len() as f64;
-                    let scale = 1.0 / (var + f64::from(EPS)).sqrt();
-                    for (value, gain) in row.iter_mut().zip(gains) {
-                        *value = ((f64::from(*value) - mean) * scale) as f32 * gain;
-                    }
-                }
-                row.iter_mut().for_each(|value| *value = value.max(0.0));
+            if let Some(norm) = norm {
+                let raw = y.clone();
+                vit::layer_norm_rows(projector, &raw, norm, EPS, &mut y);
             }
-            (x, time, freq, channels) = (y, out_time, out_freq, conv.channels);
+            vit::activate(projector, Activation::Relu, &mut y);
+            x = y;
         }
         let d = self.width;
-        let mut h = self.input.apply(projector, &x, freq * channels);
+        let mut h = self.input.apply(projector, &x, x.len() / time);
         let n = time;
         let relative_rows = sines(d);
         for block in &self.blocks {
@@ -665,9 +621,7 @@ impl Gemma4Audio {
             self.convolve(projector, &block.convolution, &mut h, n);
             self.half(projector, &block.second, &mut h);
             if let Some(norm) = &block.out_norm {
-                for row in h.chunks_mut(d) {
-                    vit::rms_norm(row, norm, EPS);
-                }
+                vit::rms_norm_rows(projector, &mut h, d, Some(norm), EPS);
             }
         }
         // Gemma 3n keeps every fourth row.
@@ -684,17 +638,8 @@ impl Gemma4Audio {
             h = out.apply(projector, &h, cols);
             cols = out.linear.rows;
         }
-        for row in h.chunks_mut(cols) {
-            let ones;
-            let gains = match &self.soft_norm {
-                Some(gains) => gains,
-                None => {
-                    ones = vec![1.0f32; cols];
-                    &ones
-                }
-            };
-            vit::rms_norm(row, gains, EPS);
-        }
+        let gains = self.soft_norm.as_deref();
+        vit::rms_norm_rows(projector, &mut h, cols, gains, EPS);
         let mut rows = match &self.projection {
             Some(map) => map.apply(projector, &h, cols),
             None => h,
@@ -703,10 +648,7 @@ impl Gemma4Audio {
         // row of the padding is the padding's row.
         if let Some(three_n) = &self.three_n {
             let width = self.output();
-            let ones = vec![1.0f32; width];
-            for row in rows.chunks_mut(width) {
-                vit::rms_norm(row, &ones, EPS);
-            }
+            vit::rms_norm_rows(projector, &mut rows, width, None, EPS);
             if masked {
                 rows[..width].copy_from_slice(&three_n.padding);
             }
@@ -718,20 +660,14 @@ impl Gemma4Audio {
     fn half(&self, projector: &Projector, net: &HalfNetwork, x: &mut [f32]) {
         let d = self.width;
         let mut normed = x.to_vec();
-        for row in normed.chunks_mut(d) {
-            vit::rms_norm(row, &net.norm, EPS);
-        }
+        vit::rms_norm_rows(projector, &mut normed, d, Some(&net.norm), EPS);
         let mut up = net.up.apply(projector, &normed, d);
-        let n_ff = net.up.linear.rows;
-        up.iter_mut()
-            .for_each(|value| *value = *value / (1.0 + (-*value).exp()));
-        let mut down = net.down.apply(projector, &up, n_ff);
+        vit::activate(projector, Activation::Silu, &mut up);
+        let mut down = net.down.apply(projector, &up, net.up.linear.rows);
         if let Some(post) = &net.post {
-            for row in down.chunks_mut(d) {
-                vit::rms_norm(row, post, EPS);
-            }
+            vit::rms_norm_rows(projector, &mut down, d, Some(post), EPS);
         }
-        x.iter_mut().zip(&down).for_each(|(x, y)| *x += 0.5 * y);
+        vit::add_scaled(projector, x, &down, 0.5);
     }
 
     /// Attention of each of `n` rows to itself and the rows just before it.
@@ -750,9 +686,7 @@ impl Gemma4Audio {
         let head_dim = d / heads;
         let mut normed = x.to_vec();
         if let Some(norm) = &att.norm {
-            for row in normed.chunks_mut(d) {
-                vit::rms_norm(row, norm, EPS);
-            }
+            vit::rms_norm_rows(projector, &mut normed, d, Some(norm), EPS);
         }
         let mut q = att.q.apply(projector, &normed, d);
         let mut k = att.k.apply(projector, &normed, d);
@@ -767,14 +701,14 @@ impl Gemma4Audio {
             (&mut q, q_scale, &att.q_scale),
             (&mut k, k_scale, &att.k_scale),
         ] {
-            for head in values.chunks_mut(head_dim) {
-                head.iter_mut().for_each(|value| *value *= scale);
+            vit::in_pieces(projector, values, d, &|_, row| {
+                row.iter_mut().for_each(|value| *value *= scale);
                 if let Some(dims) = dims {
-                    head.iter_mut()
-                        .zip(dims)
-                        .for_each(|(value, by)| *value *= by);
+                    for head in row.chunks_mut(head_dim) {
+                        head.iter_mut().zip(dims).for_each(|(v, by)| *v *= by);
+                    }
                 }
-            }
+            });
         }
         // The keys of the distances: row `r` for a distance of `PAST - r`.
         let relative = att.relative.as_ref().map(|map| {
@@ -782,97 +716,56 @@ impl Gemma4Audio {
             vit::multiply(projector, sines, d, &mut [(map, &mut out)]);
             out
         });
-        let mut attended = vec![0.0f32; n * d];
-        let mut scores = [0.0f32; KEYS_3N];
-        for query in usize::from(masked)..n {
-            let first = (query + 1)
-                .saturating_sub(self.keys)
-                .max(usize::from(masked));
-            for head in 0..heads {
-                let at = head * head_dim;
-                let qh = &q[query * d + at..][..head_dim];
-                let count = query + 1 - first;
-                let mut top = f32::NEG_INFINITY;
-                for (slot, key) in (first..=query).enumerate() {
-                    let kh = &k[key * d + at..][..head_dim];
-                    let mut score: f32 = qh.iter().zip(kh).map(|(a, b)| a * b).sum();
-                    if let Some(relative) = &relative {
-                        let r = PAST - (query - key);
-                        let rh = &relative[r * d + at..][..head_dim];
-                        score += qh.iter().zip(rh).map(|(a, b)| a * b).sum::<f32>();
-                    }
-                    let capped = (score / SOFTCAP).tanh() * SOFTCAP;
-                    scores[slot] = capped;
-                    top = top.max(capped);
+        // A masked first row is left out on both sides.
+        let skipped = usize::from(masked) * d;
+        let (q, k, v) = (&q[skipped..], &k[skipped..], &v[skipped..]);
+        let kernels = projector.kernels();
+        let near = |head: usize, query: usize, key: usize, scores: &mut [f32]| {
+            let at = head * head_dim;
+            let row = &q[query * d + at..][..head_dim];
+            for (slot, score) in scores.iter_mut().enumerate() {
+                if let Some(relative) = &relative {
+                    let far = PAST - (query - key - slot);
+                    *score += kernels.dot(row, &relative[far * d + at..][..head_dim]);
                 }
-                let mut sum = 0.0f32;
-                for score in &mut scores[..count] {
-                    *score = (*score - top).exp();
-                    sum += *score;
-                }
-                let out = &mut attended[query * d + at..][..head_dim];
-                for (slot, key) in (first..=query).enumerate() {
-                    let weight = scores[slot] / sum;
-                    let vh = &v[key * d + at..][..head_dim];
-                    out.iter_mut()
-                        .zip(vh)
-                        .for_each(|(out, v)| *out += weight * v);
-                }
+                *score = tanh_approx(*score / SOFTCAP) * SOFTCAP;
             }
-        }
+        };
+        let mut attended = vec![0.0f32; n * d];
+        vit::attend_band(
+            projector,
+            q,
+            k,
+            v,
+            (heads, n - usize::from(masked)),
+            (self.keys - 1, 0),
+            1.0,
+            Some(&near),
+            &mut attended[skipped..],
+        );
         let mut out = att.out.apply(projector, &attended, d);
         if let Some(post) = &att.post {
-            for row in out.chunks_mut(d) {
-                vit::rms_norm(row, post, EPS);
-            }
+            vit::rms_norm_rows(projector, &mut out, d, Some(post), EPS);
         }
-        vit::add(x, &out);
+        vit::add_all(projector, x, &out);
     }
 
     /// The convolution module over `n` rows.
     fn convolve(&self, projector: &Projector, conv: &Convolution, x: &mut [f32], n: usize) {
         let d = self.width;
         let mut normed = x.to_vec();
-        for row in normed.chunks_mut(d) {
-            vit::rms_norm(row, &conv.norm, EPS);
-        }
+        vit::rms_norm_rows(projector, &mut normed, d, Some(&conv.norm), EPS);
         let doubled = conv.pw1.apply(projector, &normed, d);
-        // GLU: the first half times the sigmoid of the second.
-        let mut glu = vec![0.0f32; n * d];
-        for (out, row) in glu.chunks_mut(d).zip(doubled.chunks(2 * d)) {
-            let (value, gate) = row.split_at(d);
-            for ((out, value), gate) in out.iter_mut().zip(value).zip(gate) {
-                *out = value * (1.0 / (1.0 + (-gate).exp()));
-            }
+        let gated = vit::glu(projector, &doubled, d);
+        // Each channel over the rows just before each and the row.
+        let walk = Walk::over_time(n, conv.depthwise.across() - 1);
+        let mut y = conv.depthwise.apply(projector, &gated, (n, 1), walk);
+        if let Some(after) = &conv.after {
+            vit::rms_norm_rows(projector, &mut y, d, Some(after), EPS);
         }
-        // Each channel over the `taps - 1` rows before each and the row.
-        let taps = conv.taps;
-        let mut y = vec![0.0f32; n * d];
-        for t in 0..n {
-            for c in 0..d {
-                let kernel = &conv.depthwise[c * taps..(c + 1) * taps];
-                let mut sum = 0.0f32;
-                for (tap, weight) in kernel.iter().enumerate() {
-                    let back = taps - 1 - tap;
-                    if t >= back {
-                        sum += weight * glu[(t - back) * d + c];
-                    }
-                }
-                y[t * d + c] = sum;
-            }
-        }
-        for row in y.chunks_mut(d) {
-            if let Some(bias) = &conv.bias {
-                vit::add(row, bias);
-            }
-            if let Some(after) = &conv.after {
-                vit::rms_norm(row, after, EPS);
-            }
-            row.iter_mut()
-                .for_each(|value| *value = *value / (1.0 + (-*value).exp()));
-        }
+        vit::activate(projector, Activation::Silu, &mut y);
         let out = conv.pw2.apply(projector, &y, d);
-        vit::add(x, &out);
+        vit::add_all(projector, x, &out);
     }
 }
 

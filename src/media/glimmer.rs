@@ -1,5 +1,5 @@
-//! Muse Glimmer's encoder of images (`muse-glimmer`), as llama.cpp's
-//! `mtmd` runs it.
+//! Muse Glimmer's encoder of images (`muse-glimmer`, `muse-glimmer-1.5`), as
+//! llama.cpp's `mtmd` runs it.
 //!
 //! The image is stretched with Pillow's Lanczos filter to the grid of
 //! squares of 2 by 2 patches nearest its shape, at most 4,096 squares. The
@@ -12,6 +12,10 @@
 //! see the whole image. The patches of each square are then shuffled into
 //! one row, each channel's four values together, and three maps with exact
 //! GELUs between them take it to the language model's width.
+//!
+//! Version 1.5 resizes the positions as they are, and its files keep the two
+//! kernels of the patches apart, one for each frame of a pair in a video. A
+//! still image is both frames.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,7 +23,6 @@ use std::sync::Arc;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, bilinear_positions, media_id, read_row};
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -44,6 +47,8 @@ pub(crate) struct Glimmer {
     /// window of attention, in patches.
     positions: Vec<f32>,
     side: usize,
+    /// Whether the positions are resized with height and width swapped.
+    swapped: bool,
     /// The adapter, two maps with an exact GELU after each, and the
     /// language model's own map of images.
     maps: [Linear; 3],
@@ -72,8 +77,12 @@ impl Glimmer {
                 "a head does not split into two halves of pairs",
             ));
         }
-        let patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
+        let mut patches = PatchEmbedding::bind(projector, width, common.patch_size)?;
         let file = projector.gguf();
+        // Files of the first version have the sum of both kernels.
+        if file.tensor("v.patch_embd.weight.1").is_some() {
+            patches = patches.with_second_frame(projector)?;
+        }
         let count = file
             .tensor("v.position_embd.weight")
             .map(|tensor| tensor.rows())
@@ -117,6 +126,7 @@ impl Glimmer {
             patches,
             positions,
             side,
+            swapped: settings.projector == "muse-glimmer",
             maps,
             merge,
         })
@@ -143,9 +153,14 @@ impl Glimmer {
         let d = self.vit.width;
         let (across, down) = (width / patch, height / patch);
         let mut patches = self.patches.apply(projector, &planes, width, height);
-        // Resized with the sides swapped: the table is read as `down` places
+        // Resized with the sides swapped, the table is read as `down` places
         // across and `across` down, and its rows taken in the image's order.
-        let positions = bilinear_positions(&self.positions, self.side, d, down, across);
+        let (columns, lines) = if self.swapped {
+            (down, across)
+        } else {
+            (across, down)
+        };
+        let positions = bilinear_positions(&self.positions, self.side, d, columns, lines);
         for (row, position) in patches.chunks_mut(d).zip(positions.chunks(d)) {
             vit::add(row, position);
         }
@@ -198,7 +213,7 @@ impl Glimmer {
             let mut out = vec![0.0f32; count * map.rows];
             vit::multiply(projector, &rows, cols, &mut [(map, &mut out)]);
             if index < 2 {
-                out.iter_mut().for_each(|value| *value = gelu_exact(*value));
+                vit::activate(projector, Activation::GeluErf, &mut out);
             }
             (rows, cols) = (out, map.rows);
         }

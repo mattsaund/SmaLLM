@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{Codes, Options, Spoken, TtsTemplate};
+use super::{Codes, Options, Reporter, Spoken, TtsTemplate};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::media::Projector;
@@ -32,13 +32,14 @@ use crate::model::{Embedder, Model, Pooling};
 const BREAKS: [&str; 4] = ["!.?…", ":;", ",\u{2014}", " "];
 
 /// Kokoro's text model and its synthesizer.
+#[derive(Clone)]
 pub(super) struct Kokoro {
-    synth: Synth,
-    template: TtsTemplate,
+    synth: Arc<Synth>,
+    template: Arc<TtsTemplate>,
     /// The ALBERT, which reads the tokens of a piece at once.
-    reader: Mutex<Embedder>,
+    reader: Arc<Mutex<Embedder>>,
     /// The token of each phoneme, by its character, sorted by character.
-    phonemes: Vec<(char, u32)>,
+    phonemes: Arc<Vec<(char, u32)>>,
     /// The token that pads a piece on both sides.
     pad: u32,
     /// The most phonemes in a piece.
@@ -88,10 +89,10 @@ impl Kokoro {
         let voice = synth.voices().first().cloned();
         let voice = voice.ok_or_else(|| Error::invalid("this file has no voice to speak in"))?;
         Ok(Kokoro {
-            synth,
-            template,
-            reader: Mutex::new(reader),
-            phonemes,
+            synth: synth.into(),
+            template: Arc::new(template),
+            reader: Arc::new(Mutex::new(reader)),
+            phonemes: Arc::new(phonemes),
             pad: tokenizer.bos().unwrap_or(0),
             longest: places.saturating_sub(2).max(1),
             voice,
@@ -176,17 +177,20 @@ impl Kokoro {
     }
 
     /// Speaks `text` in its voice. The seed of `options` draws the noise of
-    /// the source. `on_token` is told how many pieces are spoken after each, and returning false
-    /// stops there.
+    /// the source. `report` is told how many pieces are spoken after each,
+    /// and says when to stop.
     pub(super) fn say(
         &self,
         projector: &Projector,
         text: &str,
         options: &Options,
-        mut on_token: impl FnMut(usize) -> bool,
+        report: &mut Reporter<'_>,
     ) -> Result<Spoken> {
         let start = Instant::now();
-        let phonemes = self.phonemes(text, &self.language, &self.voice)?;
+        let phonemes = match options.raw {
+            true => text.to_string(),
+            false => self.phonemes(text, &self.language, &self.voice)?,
+        };
         let tokens = self.tokens(&phonemes);
         if tokens.is_empty() {
             return Err(Error::invalid(
@@ -220,7 +224,7 @@ impl Kokoro {
                 .synth
                 .wave(projector, &padded, &style, &states, self.speed, &mut rng)?;
             samples.extend_from_slice(&wave);
-            if !on_token(index + 1) {
+            if !report.tell(index + 1, &samples) {
                 finish = Finish::Canceled;
                 break;
             }

@@ -13,9 +13,9 @@ use std::io::Write;
 use smallm::chat::ToolCall;
 use smallm::generate::{Finish, Stats};
 use smallm::json::Json;
-use smallm::request::{Job, Kind};
+use smallm::request::{CallNews, Job, Kind, SentCalls};
 
-use super::api::{Server, parse_body, run, send_json};
+use super::api::{Server, context, parse_body, run, send_json};
 use super::http::{self, Client, Request};
 
 impl Server {
@@ -28,7 +28,7 @@ impl Server {
             Ok(prepared) => prepared,
             Err(message) => return refuse(out, &message),
         };
-        let mut session = pool.take(&tokens);
+        let mut session = context(pool, &job, &tokens);
         let id = format!("msg_{}", self.unique_id());
         let message = |content: Vec<Json>, stop: Json, usage: Json| {
             Json::object([
@@ -52,10 +52,12 @@ impl Server {
                 open: None,
             };
             blocks.event("message_start", [("message", start)])?;
+            let mut sent_calls = SentCalls::default();
             let result = run(&mut session, &tokens, &job, &job.options, |piece| {
-                let sent = match piece.calls.is_empty() {
+                let calls = [piece.begun, piece.calls].concat();
+                let sent = match calls.is_empty() {
                     true => blocks.piece(piece.reasoning, piece.text),
-                    false => blocks.calls(job.allowed_calls(piece.calls)),
+                    false => blocks.calls(&sent_calls.news(job.allowed_calls(&calls))),
                 };
                 sent.is_ok()
             });
@@ -101,7 +103,11 @@ impl Server {
             if !text.is_empty() {
                 content.push(block(false, &text));
             }
-            content.extend(calls.iter().map(|call| call_block(call, arguments(call))));
+            // One that the answer broke off in cannot be said as an object.
+            content.extend(calls.iter().filter_map(|call| {
+                let input = Json::parse(&call.arguments).ok()?;
+                Some(call_block(call, input))
+            }));
             let mut answer = message(content, stop_reason(&stats), used(&stats));
             if let Json::Object(members) = &mut answer {
                 for (name, value) in members {
@@ -134,7 +140,9 @@ impl Server {
 
     fn read_messages(&self, request: &Request) -> Result<Job, String> {
         let body = translate(&parse_body(request)?)?;
-        Job::from_json(&body, Kind::Chat, &self.sampler, self.seed)
+        let mut job = Job::from_json(&body, Kind::Chat, &self.sampler, self.seed)?;
+        job.live_calls = job.stream;
+        Ok(job)
     }
 }
 
@@ -198,11 +206,6 @@ fn block(reasoning: bool, text: &str) -> Json {
     }
 }
 
-/// The arguments of a call as an object.
-fn arguments(call: &ToolCall) -> Json {
-    Json::parse(&call.arguments).unwrap_or(Json::Object(Vec::new()))
-}
-
 fn call_block(call: &ToolCall, input: Json) -> Json {
     Json::object([
         ("type", Json::string("tool_use")),
@@ -217,8 +220,16 @@ struct Blocks<'a, W: Write> {
     out: &'a mut W,
     /// The number of the block that is open, or of the next.
     index: usize,
-    /// Whether a block is open, and it is reasoning.
-    open: Option<bool>,
+    /// What the open block holds.
+    open: Option<Open>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Open {
+    Text,
+    Reasoning,
+    /// The call of this number.
+    Call(usize),
 }
 
 impl<W: Write> Blocks<'_, W> {
@@ -254,9 +265,14 @@ impl<W: Write> Blocks<'_, W> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.open != Some(reasoning) {
+        let open = Some(if reasoning {
+            Open::Reasoning
+        } else {
+            Open::Text
+        });
+        if self.open != open {
             self.close()?;
-            self.open = Some(reasoning);
+            self.open = open;
             self.about_block("content_block_start", "content_block", block(reasoning, ""))?;
         }
         let (kind, field) = match reasoning {
@@ -267,19 +283,22 @@ impl<W: Write> Blocks<'_, W> {
         self.about_block("content_block_delta", "delta", delta)
     }
 
-    /// Sends tool calls, each a block of its own.
-    fn calls(&mut self, calls: &[ToolCall]) -> std::io::Result<()> {
-        for call in calls {
-            self.close()?;
-            self.open = Some(false);
-            let begun = call_block(call, Json::Object(Vec::new()));
-            self.about_block("content_block_start", "content_block", begun)?;
+    /// Sends what is new of tool calls, each a block of its own. A block stays
+    /// open for more until the next one, or the end.
+    fn calls(&mut self, calls: &[CallNews<'_>]) -> std::io::Result<()> {
+        for news in calls {
+            let open = Some(Open::Call(news.index));
+            if self.open != open {
+                self.close()?;
+                self.open = open;
+                let begun = call_block(news.call, Json::Object(Vec::new()));
+                self.about_block("content_block_start", "content_block", begun)?;
+            }
             let delta = Json::object([
                 ("type", Json::string("input_json_delta")),
-                ("partial_json", Json::string(&call.arguments)),
+                ("partial_json", Json::string(news.arguments)),
             ]);
             self.about_block("content_block_delta", "delta", delta)?;
-            self.close()?;
         }
         Ok(())
     }
@@ -454,7 +473,9 @@ fn translate(body: &Json) -> Result<Json, String> {
     }
     if let Some(config) = body.get("output_config") {
         match config.get("effort").and_then(Json::as_str) {
-            Some(effort @ ("low" | "medium")) => set("reasoning_effort", Json::string(effort)),
+            Some(effort @ ("low" | "medium" | "xhigh" | "max")) => {
+                set("reasoning_effort", Json::string(effort));
+            }
             Some(_) => set("reasoning_effort", Json::string("high")),
             None => {}
         }
@@ -496,7 +517,7 @@ mod tests {
                 "output_config": {"effort": "max", "format": {"type": "json_schema",
                                   "schema": {"type": "array"}}}}"#,
         );
-        let expected = r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather?"},{"role":"assistant","content":"I look.","reasoning_content":"Hm.","tool_calls":[{"id":"a","type":"function","function":{"name":"weather","arguments":{"city":"Oslo"}}}]},{"role":"tool","content":"Rain","tool_call_id":"a"}],"max_tokens":50,"stop":["X"],"stream":true,"tools":[{"type":"function","function":{"name":"weather","description":"d","parameters":{"type":"object"}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"parallel_tool_calls":false,"chat_template_kwargs":{"enable_thinking":true},"reasoning_budget":1024,"reasoning_effort":"high","json_schema":{"type":"array"}}"#;
+        let expected = r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather?"},{"role":"assistant","content":"I look.","reasoning_content":"Hm.","tool_calls":[{"id":"a","type":"function","function":{"name":"weather","arguments":{"city":"Oslo"}}}]},{"role":"tool","content":"Rain","tool_call_id":"a"}],"max_tokens":50,"stop":["X"],"stream":true,"tools":[{"type":"function","function":{"name":"weather","description":"d","parameters":{"type":"object"}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"parallel_tool_calls":false,"chat_template_kwargs":{"enable_thinking":true},"reasoning_budget":1024,"reasoning_effort":"max","json_schema":{"type":"array"}}"#;
         assert_eq!(body.to_text(), expected);
         // And the engine reads it.
         let defaults = smallm::SamplerConfig::default();
@@ -533,7 +554,13 @@ mod tests {
             name: "f".to_string(),
             arguments: "{\"x\":1}".to_string(),
         };
-        blocks.calls(&[call.clone(), call]).unwrap();
+        let mut sent = SentCalls::default();
+        let mut begun = call.clone();
+        begun.arguments.truncate(4);
+        blocks.calls(&sent.news(&[begun])).unwrap();
+        let calls = [call.clone(), call];
+        blocks.calls(&sent.news(&calls)).unwrap();
+        assert!(sent.news(&calls).is_empty());
         blocks.close().unwrap();
         let text = String::from_utf8(out).unwrap();
         let events: Vec<&str> = text
@@ -544,7 +571,7 @@ mod tests {
             format!(r#"{{"type":"content_block_delta","index":{index},"delta":{delta}}}"#)
         };
         let stop = |index: usize| format!(r#"{{"type":"content_block_stop","index":{index}}}"#);
-        assert_eq!(events.len(), 13, "{text}");
+        assert_eq!(events.len(), 14, "{text}");
         assert_eq!(
             events[0],
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#
@@ -561,11 +588,13 @@ mod tests {
         );
         assert_eq!(
             events[8],
-            delta(
-                2,
-                r#"{"type":"input_json_delta","partial_json":"{\"x\":1}"}"#
-            )
+            delta(2, r#"{"type":"input_json_delta","partial_json":"{\"x\""}"#)
         );
-        assert_eq!(events[12], stop(3));
+        assert_eq!(
+            events[9],
+            delta(2, r#"{"type":"input_json_delta","partial_json":":1}"}"#)
+        );
+        assert_eq!(events[10], stop(2));
+        assert_eq!(events[13], stop(3));
     }
 }

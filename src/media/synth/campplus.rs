@@ -108,16 +108,11 @@ impl Conv2d {
     /// Binds `{name}.weight`, `[taps, taps, inputs, outputs]` innermost first.
     fn bind(projector: &Projector, name: &str, inputs: usize, outputs: usize) -> Result<Conv2d> {
         let full = format!("{name}.weight");
-        let tensor = projector
-            .gguf()
-            .tensor(&full)
-            .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-        let taps = match tensor.dims[..] {
+        let taps = match projector.shape(&full)? {
             [w, h, i, o] if w == h && i == inputs && o == outputs => w,
-            _ => {
+            dims => {
                 return Err(Error::format(format!(
-                    "tensor {full} has shape {:?}, not a 2D convolution of {inputs} channels",
-                    tensor.dims
+                    "tensor {full} has shape {dims:?}, not a 2D convolution of {inputs} channels"
                 )));
             }
         };
@@ -227,14 +222,12 @@ impl CamPlus {
     pub(crate) fn bind(projector: &Projector) -> Result<CamPlus> {
         let file = projector.gguf();
         let name = |part: &str| format!("{PREFIX}.{part}");
-        let dims = |part: &str| -> Result<Vec<usize>> {
-            let full = name(part);
-            let tensor = file
-                .tensor(&full)
-                .ok_or_else(|| Error::format(format!("missing tensor: {full}")))?;
-            Ok(tensor.dims.clone())
+        // The outputs of a convolution are the last of its three dimensions.
+        let outputs = |part: &str| -> Result<usize> {
+            let [_, _, outputs] = projector.shape(&name(part))?;
+            Ok(outputs)
         };
-        let channels = dims("head.conv1.weight")?.get(3).copied().unwrap_or(0);
+        let [_, _, _, channels] = projector.shape(&name("head.conv1.weight"))?;
         let res_block = |prefix: &str, stride: usize| -> Result<ResBlock> {
             let part = |what: &str| name(&format!("head.{prefix}.{what}"));
             let shortcut = match file.tensor(&part("shortcut.0.weight")) {
@@ -262,10 +255,7 @@ impl CamPlus {
         ];
         // Three halvings of the frequencies: 80 bands become 10.
         let width = channels * (BANDS / 8);
-        let tdnn_out = dims("xvector.tdnn.linear.weight")?
-            .get(2)
-            .copied()
-            .unwrap_or(0);
+        let tdnn_out = outputs("xvector.tdnn.linear.weight")?;
         let mut channels_now = tdnn_out;
         let mut dense_blocks = Vec::new();
         for (index, &dilation) in DILATIONS.iter().enumerate() {
@@ -276,15 +266,9 @@ impl CamPlus {
                 if file.tensor(&name(&part("linear1.weight"))).is_none() {
                     break;
                 }
-                let bottleneck = dims(&part("linear1.weight"))?.get(2).copied().unwrap_or(0);
-                let growth = dims(&part("cam_layer.linear_local.weight"))?
-                    .get(2)
-                    .copied()
-                    .unwrap_or(0);
-                let reduced = dims(&part("cam_layer.linear1.weight"))?
-                    .get(2)
-                    .copied()
-                    .unwrap_or(0);
+                let bottleneck = outputs(&part("linear1.weight"))?;
+                let growth = outputs(&part("cam_layer.linear_local.weight"))?;
+                let reduced = outputs(&part("cam_layer.linear1.weight"))?;
                 layers.push(CamLayer {
                     norm1: BatchNorm::bind(
                         projector,
@@ -325,10 +309,7 @@ impl CamPlus {
                 channels_now += growth;
             }
             let transit = format!("xvector.transit{block}");
-            let halved = dims(&format!("{transit}.linear.weight"))?
-                .get(2)
-                .copied()
-                .unwrap_or(0);
+            let halved = outputs(&format!("{transit}.linear.weight"))?;
             dense_blocks.push(DenseBlock {
                 layers,
                 transit_norm: BatchNorm::bind(
@@ -345,10 +326,7 @@ impl CamPlus {
             });
             channels_now = halved;
         }
-        let embedding = dims("xvector.dense.linear.weight")?
-            .get(2)
-            .copied()
-            .unwrap_or(0);
+        let embedding = outputs("xvector.dense.linear.weight")?;
         let dense = vit::matrix_of(projector, &name("xvector.dense.linear.weight"), embedding)?;
         if dense.matrix.cols != 2 * channels_now {
             return Err(Error::format(

@@ -27,10 +27,12 @@
 //! Other models speak through the synthesizer of their mmproj file, as
 //! llama.cpp's `llama-tts` runs them: [`Voice`] (`voice.rs`), with a loop
 //! for each family in a file of its name: Soprano's is in `soprano.rs`,
-//! Kokoro's in `kokoro.rs`, and so on. Moshi listens as it speaks, and its
-//! loop is a [`Listener`] (`moshi.rs`).
+//! Kokoro's in `kokoro.rs`, and so on. LFM3-Omni also answers a conversation,
+//! in text and speech by turns ([`Voice::reply`], `reply.rs`). Moshi listens
+//! as it speaks, and its loop is a [`Listener`] (`moshi.rs`).
 
 mod chatterbox;
+mod clean;
 mod drama3;
 mod fish;
 mod kokoro;
@@ -40,17 +42,20 @@ mod music3;
 mod pocket;
 mod prompt;
 mod qwen3tts;
+mod reply;
 mod soprano;
 mod speaker;
 mod text;
 mod tinyvoca;
+mod turns;
 mod voice;
 mod voxcpm2;
 mod yue2;
 mod zonos3;
 
-pub use moshi::{Answer, Listener};
+pub use moshi::{Answer, Exchange, Listener, Said};
 pub use prompt::{Sounds, TtsTemplate};
+pub use reply::{Form, Reply};
 pub use speaker::Speaker;
 pub use voice::Voice;
 
@@ -100,6 +105,16 @@ pub struct Options {
     /// that says nothing: 1 for not at all, and zero for as far as their own
     /// code has it.
     pub guidance: f32,
+    /// Make the sound while the rest is still written, so that it can be
+    /// heard early ([`Progress`]). That takes a little more work than making
+    /// it all at the end. A voice whose synthesizer needs the whole speech at
+    /// once makes it at the end even so.
+    pub stream: bool,
+    /// Take the text for what the model's own template would have written of
+    /// it, and give it to the model as it is. For Kokoro and tiny-voca those
+    /// are phonemes, and for a song the whole prompt. It changes nothing for
+    /// a model without a template.
+    pub raw: bool,
 }
 
 impl Default for Options {
@@ -116,6 +131,58 @@ impl Default for Options {
             guide: false,
             steps: 0,
             guidance: 0.0,
+            stream: false,
+            raw: false,
+        }
+    }
+}
+
+/// How far some speech is, which a [`Voice`] tells after each token.
+#[derive(Clone, Copy, Debug)]
+pub struct Progress<'a> {
+    /// The tokens of speech there are, or the pieces of the text that are
+    /// spoken.
+    pub tokens: usize,
+    /// The sound that came since the last call. All of it comes this way, the
+    /// last when the speech is over.
+    pub samples: &'a [f32],
+}
+
+/// Who listens to a voice, and what they heard of it. The loops of the
+/// families report to it.
+struct Reporter<'a> {
+    listen: &'a mut dyn FnMut(Progress<'_>) -> bool,
+    tokens: usize,
+    /// How many samples were heard.
+    heard: usize,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(listen: &'a mut dyn FnMut(Progress<'_>) -> bool) -> Reporter<'a> {
+        Reporter {
+            listen,
+            tokens: 0,
+            heard: 0,
+        }
+    }
+
+    /// Tells that there are `tokens`, and of the sound in `samples`, all there
+    /// is so far, what is new. Empty where none is made yet. False means to
+    /// stop.
+    fn tell(&mut self, tokens: usize, samples: &[f32]) -> bool {
+        let new = samples.get(self.heard..).unwrap_or_default();
+        self.heard = self.heard.max(samples.len());
+        self.tokens = tokens;
+        (self.listen)(Progress {
+            tokens,
+            samples: new,
+        })
+    }
+
+    /// Tells the rest of the sound, now that all of it is in `samples`.
+    fn end(&mut self, samples: &[f32]) {
+        if samples.len() > self.heard {
+            self.tell(self.tokens, samples);
         }
     }
 }

@@ -233,7 +233,7 @@ impl Pass<'_, '_> {
         for (number, part) in self.parts.iter_mut().enumerate() {
             for token in part.rows.clone() {
                 let position = part.position(token);
-                let state = part.context.recurrent.block(run.index);
+                let state = part.context.recurrent.block(run.index).state;
                 let split = state.len().min(POOL_FLOATS * inputs);
                 let (row_state, index_state) = state.split_at_mut(split);
                 let of = |size: usize| token * size..(token + 1) * size;

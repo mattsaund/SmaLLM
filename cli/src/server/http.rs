@@ -123,6 +123,16 @@ impl Request {
             .find(|(header, _)| header == name)
             .map(|(_, value)| value.as_str())
     }
+
+    /// The values of a header that is a list, by lowercase name. They may come
+    /// between commas and in several headers of the name.
+    pub fn list<'r>(&'r self, name: &'r str) -> impl Iterator<Item = &'r str> {
+        self.headers
+            .iter()
+            .filter(move |(header, _)| header == name)
+            .flat_map(|(_, value)| value.split(','))
+            .map(str::trim)
+    }
 }
 
 /// The standard phrase for the status codes this server sends.
@@ -131,11 +141,14 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         411 => "Length Required",
         413 => "Content Too Large",
+        426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Internal Server Error",
@@ -240,6 +253,10 @@ mod tests {
         assert_eq!(request.body, b"body");
         assert_eq!(request.header("x-key"), Some("v"));
         assert_eq!(request.header("missing"), None);
+        assert_eq!(request.list("missing").count(), 0);
+        let request = read("GET / HTTP/1.1\r\nA: b, c\r\nX: y\r\na: d\r\n\r\n");
+        let request = request.unwrap().unwrap();
+        assert_eq!(request.list("a").collect::<Vec<_>>(), ["b", "c", "d"]);
     }
 
     #[test]

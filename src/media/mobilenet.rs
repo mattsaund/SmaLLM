@@ -23,12 +23,13 @@
 //! the language model's embeddings, between `<start_of_image>` and
 //! `<end_of_image>`.
 
-use std::ops::Range;
 use std::sync::Arc;
 
+use super::convolve::{Conv, Depthwise, Walk};
 use super::resize::{self, Filter};
-use super::vision::{Common, media_id, read_row};
-use super::{Kind, Projector, SharedOut, vit};
+use super::vision::{Common, media_id};
+use super::vit::{self, Activation, Heads, Sight};
+use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::model::{Layout, Linear, Media};
@@ -46,20 +47,6 @@ struct Features {
     height: usize,
     channels: usize,
     data: Vec<f32>,
-}
-
-/// A convolution over every channel in, `size` by `size`, as a matrix of
-/// the outputs' kernels, each channel's square in turn, line by line.
-struct Conv {
-    kernels: Linear,
-    size: usize,
-    inputs: usize,
-}
-
-/// A depthwise convolution: a `size` by `size` kernel for each channel.
-struct Depthwise {
-    weights: Vec<f32>,
-    size: usize,
 }
 
 /// One of the network's blocks.
@@ -117,7 +104,6 @@ impl MobileNet {
         let common = Common::read(projector)?;
         let file = projector.gguf();
         let has = |name: &str| file.tensor(name).is_some();
-        let dims = |name: &str| file.tensor(name).map(|tensor| tensor.dims.clone());
         let vector = |name: &str| -> Result<Option<Vec<f32>>> {
             match file.tensor(name) {
                 Some(tensor) => Ok(Some(projector.vector(name, tensor.n_elements())?)),
@@ -126,11 +112,7 @@ impl MobileNet {
         };
         // A convolution's kernel `[size, size, inputs, outputs]` as a matrix.
         let conv = |name: &str| -> Result<Conv> {
-            let shape =
-                dims(name).ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-            let [size, _, inputs, outputs] = shape[..] else {
-                return Err(Error::format(format!("{name} is not a convolution")));
-            };
+            let [size, _, inputs, outputs] = projector.shape(name)?;
             Ok(Conv {
                 kernels: vit::matrix_of(projector, name, outputs)?,
                 size,
@@ -139,16 +121,9 @@ impl MobileNet {
         };
         let pointwise = |name: &str| -> Result<Linear> { Ok(conv(name)?.kernels) };
         let depthwise = |name: &str| -> Result<Depthwise> {
-            let shape =
-                dims(name).ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-            let size = shape[0];
-            let channels = shape.iter().skip(2).product::<usize>();
-            let matrix = vit::matrix_of(projector, name, channels)?.matrix;
-            let mut weights = vec![0.0f32; channels * size * size];
-            for (channel, row) in weights.chunks_mut(size * size).enumerate() {
-                read_row(file.mapping(), &matrix, channel, row);
-            }
-            Ok(Depthwise { weights, size })
+            let [size, _, one, channels] = projector.shape(name)?;
+            let name = name.trim_end_matches(".weight");
+            Depthwise::bind(projector, name, one * channels, (size, size))
         };
         let normed =
             |conv_name: &str, norm_name: &str| -> Result<Option<(Linear, Option<Vec<f32>>)>> {
@@ -303,7 +278,7 @@ impl MobileNet {
                     gelu(projector, &mut y);
                     let mut y = pointwise(projector, &y, project);
                     norm(projector, &mut y, second.as_deref());
-                    residual(y, &x)
+                    residual(projector, y, &x)
                 }
                 Block::Inverted {
                     start,
@@ -335,9 +310,9 @@ impl MobileNet {
                         norm(projector, &mut y, bn.as_deref());
                     }
                     if let Some(scale) = scale {
-                        scale_channels(&mut y, scale);
+                        vit::scale_rows(projector, &mut y.data, scale);
                     }
-                    residual(y, &x)
+                    residual(projector, y, &x)
                 }
                 Block::Attention(attention) => attend(projector, &x, attention),
             };
@@ -350,17 +325,12 @@ impl MobileNet {
         let c = x.channels;
         let mut rows = x.data;
         let scale = (c as f32).sqrt();
-        for row in rows.chunks_mut(c) {
-            row.iter_mut().for_each(|value| *value *= scale);
-            vit::rms_norm(row, &self.soft_norm, EPS);
-        }
+        rows.iter_mut().for_each(|value| *value *= scale);
+        vit::rms_norm_rows(projector, &mut rows, c, Some(&self.soft_norm), EPS);
         let n = rows.len() / c;
         let mut out = vec![0.0f32; n * self.projection.rows];
         vit::multiply(projector, &rows, c, &mut [(&self.projection, &mut out)]);
-        let ones = vec![1.0f32; self.projection.rows];
-        for row in out.chunks_mut(self.projection.rows) {
-            vit::rms_norm(row, &ones, EPS);
-        }
+        vit::rms_norm_rows(projector, &mut out, self.projection.rows, None, EPS);
         let layout = Layout::Grid {
             width: x.width,
             height: x.height,
@@ -457,9 +427,9 @@ fn copy(x: &Features) -> Features {
 }
 
 /// `y` plus `x` where their shapes match, as the blocks add their input.
-fn residual(mut y: Features, x: &Features) -> Features {
+fn residual(projector: &Projector, mut y: Features, x: &Features) -> Features {
     if (y.width, y.height, y.channels) == (x.width, x.height, x.channels) {
-        vit::add(&mut y.data, &x.data);
+        vit::add_all(projector, &mut y.data, &x.data);
     }
     y
 }
@@ -467,71 +437,32 @@ fn residual(mut y: Features, x: &Features) -> Features {
 /// The RMS norm over the channels of each place, times `gains` where there
 /// are some.
 fn norm(projector: &Projector, x: &mut Features, gains: Option<&[f32]>) {
-    let c = x.channels;
-    let places = x.data.len() / c;
-    let out = SharedOut(x.data.as_mut_ptr());
-    projector
-        .pool()
-        .ranges(places, 256, &|range: Range<usize>| {
-            for place in range {
-                // SAFETY: each place is written by one thread, inside the map.
-                let row = unsafe { out.slice(place * c, c) };
-                let mean = row
-                    .iter()
-                    .map(|&v| f64::from(v) * f64::from(v))
-                    .sum::<f64>()
-                    / c as f64;
-                let scale = (1.0 / (mean + f64::from(EPS)).sqrt()) as f32;
-                match gains {
-                    Some(gains) => row
-                        .iter_mut()
-                        .zip(gains)
-                        .for_each(|(value, gain)| *value *= scale * gain),
-                    None => row.iter_mut().for_each(|value| *value *= scale),
-                }
-            }
-        });
+    vit::rms_norm_rows(projector, &mut x.data, x.channels, gains, EPS);
 }
 
 /// GELU of every value, as ggml's `gelu`.
 fn gelu(projector: &Projector, x: &mut Features) {
-    let c = x.channels;
-    let ones = vec![1.0f32; c];
-    let places = x.data.len() / c;
-    let out = SharedOut(x.data.as_mut_ptr());
-    let kernels = projector.kernels();
-    projector
-        .pool()
-        .ranges(places, 256, &|range: Range<usize>| {
-            for place in range {
-                // SAFETY: each place is written by one thread, inside the map.
-                let row = unsafe { out.slice(place * c, c) };
-                kernels.gelu_mul(row, &ones);
-            }
-        });
+    vit::activate(projector, Activation::Gelu, &mut x.data);
 }
 
-/// Each channel of every place times its scale.
-fn scale_channels(x: &mut Features, scale: &[f32]) {
-    for place in x.data.chunks_mut(x.channels) {
-        place
-            .iter_mut()
-            .zip(scale)
-            .for_each(|(value, by)| *value *= by);
-    }
-}
-
-/// The padding before a side of `input` for a convolution of `size` and
-/// `stride`, and the side out: symmetric for stride one, and TensorFlow's
-/// "same" for more, the odd one after.
-fn padding(input: usize, size: usize, stride: usize) -> (usize, usize) {
-    match stride {
+/// The walk of a kernel over a feature map: with a stride of one the zeros
+/// around it are even, and with more they are TensorFlow's "same", the odd
+/// one after.
+fn walk(x: &Features, (across, down): (usize, usize), stride: usize) -> Walk {
+    let side = |input: usize, size: usize| match stride {
         1 => (size / 2, input),
         _ => {
             let out = input.div_ceil(stride);
             let total = ((out - 1) * stride + size).saturating_sub(input);
             (total / 2, out)
         }
+    };
+    let (left, width) = side(x.width, across);
+    let (top, height) = side(x.height, down);
+    Walk {
+        stride,
+        before: (left, top),
+        out: (width, height),
     }
 }
 
@@ -548,93 +479,25 @@ fn pointwise(projector: &Projector, x: &Features, map: &Linear) -> Features {
     }
 }
 
-/// A convolution over every channel, gathered a band of lines at a time so
-/// that the patches stay small.
+/// A convolution over every channel.
 fn convolve(projector: &Projector, x: &Features, conv: &Conv, stride: usize) -> Features {
-    let k = conv.size;
-    let (pad_y, out_h) = padding(x.height, k, stride);
-    let (pad_x, out_w) = padding(x.width, k, stride);
-    let cols = conv.inputs * k * k;
-    let outputs = conv.kernels.rows;
-    let mut data = vec![0.0f32; out_w * out_h * outputs];
-    let band = (4096 / out_w).max(1);
-    let mut patches = Vec::new();
-    for first in (0..out_h).step_by(band) {
-        let lines = band.min(out_h - first);
-        patches.clear();
-        patches.resize(lines * out_w * cols, 0.0);
-        for line in 0..lines {
-            let oy = first + line;
-            for ox in 0..out_w {
-                let row = &mut patches[(line * out_w + ox) * cols..][..cols];
-                for ky in 0..k {
-                    let y = (oy * stride + ky).wrapping_sub(pad_y);
-                    if y >= x.height {
-                        continue;
-                    }
-                    for kx in 0..k {
-                        let xx = (ox * stride + kx).wrapping_sub(pad_x);
-                        if xx >= x.width {
-                            continue;
-                        }
-                        let at = (y * x.width + xx) * x.channels;
-                        for c in 0..conv.inputs {
-                            row[c * k * k + ky * k + kx] = x.data[at + c];
-                        }
-                    }
-                }
-            }
-        }
-        let out = &mut data[first * out_w * outputs..(first + lines) * out_w * outputs];
-        vit::multiply(projector, &patches, cols, &mut [(&conv.kernels, out)]);
-    }
+    let walk = walk(x, (conv.size, conv.size), stride);
     Features {
-        width: out_w,
-        height: out_h,
-        channels: outputs,
-        data,
+        width: walk.out.0,
+        height: walk.out.1,
+        channels: conv.kernels.rows,
+        data: conv.apply(projector, &x.data, 1, (x.width, x.height), walk),
     }
 }
 
 /// A depthwise convolution: each channel with its own kernel.
-fn depthwise(projector: &Projector, x: &Features, dw: &Depthwise, stride: usize) -> Features {
-    let k = dw.size;
-    let c = x.channels;
-    let (pad_y, out_h) = padding(x.height, k, stride);
-    let (pad_x, out_w) = padding(x.width, k, stride);
-    let mut data = vec![0.0f32; out_w * out_h * c];
-    let out = SharedOut(data.as_mut_ptr());
-    projector.pool().ranges(out_h, 1, &|lines: Range<usize>| {
-        for oy in lines {
-            // SAFETY: each line is written by one thread, inside the map.
-            let line = unsafe { out.slice(oy * out_w * c, out_w * c) };
-            for ox in 0..out_w {
-                let place = &mut line[ox * c..(ox + 1) * c];
-                for ky in 0..k {
-                    let y = (oy * stride + ky).wrapping_sub(pad_y);
-                    if y >= x.height {
-                        continue;
-                    }
-                    for kx in 0..k {
-                        let xx = (ox * stride + kx).wrapping_sub(pad_x);
-                        if xx >= x.width {
-                            continue;
-                        }
-                        let input = &x.data[(y * x.width + xx) * c..][..c];
-                        let tap = ky * k + kx;
-                        for ((out, value), channel) in place.iter_mut().zip(input).zip(0..c) {
-                            *out += dw.weights[channel * k * k + tap] * value;
-                        }
-                    }
-                }
-            }
-        }
-    });
+fn depthwise(projector: &Projector, x: &Features, kernel: &Depthwise, stride: usize) -> Features {
+    let walk = walk(x, (kernel.across(), kernel.across()), stride);
     Features {
-        width: out_w,
-        height: out_h,
-        channels: c,
-        data,
+        width: walk.out.0,
+        height: walk.out.1,
+        channels: x.channels,
+        data: kernel.apply(projector, &x.data, (x.width, x.height), walk),
     }
 }
 
@@ -662,36 +525,21 @@ fn attend(projector: &Projector, x: &Features, att: &Attention) -> Features {
     let m = k.width * k.height;
     let scale = 1.0 / (d as f32).sqrt();
     let mut attended = vec![0.0f32; n * heads * d];
-    let out = SharedOut(attended.as_mut_ptr());
-    projector.pool().ranges(n, 16, &|places: Range<usize>| {
-        let mut scores = vec![0.0f32; m];
-        for place in places {
-            // SAFETY: each place is written by one thread, inside the map.
-            let row = unsafe { out.slice(place * heads * d, heads * d) };
-            for head in 0..heads {
-                let query = &q.data[(place * heads + head) * d..][..d];
-                let mut top = f32::NEG_INFINITY;
-                for (key, score) in scores.iter_mut().enumerate() {
-                    let kh = &k.data[key * d..(key + 1) * d];
-                    *score = query.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
-                    top = top.max(*score);
-                }
-                let mut sum = 0.0f32;
-                for score in scores.iter_mut() {
-                    *score = (*score - top).exp();
-                    sum += *score;
-                }
-                let out = &mut row[head * d..(head + 1) * d];
-                for (key, &score) in scores.iter().enumerate() {
-                    let weight = score / sum;
-                    let vh = &v.data[key * d..(key + 1) * d];
-                    out.iter_mut()
-                        .zip(vh)
-                        .for_each(|(out, v)| *out += weight * v);
-                }
-            }
-        }
-    });
+    let sight = Sight {
+        queries: 0..n,
+        keys: 0..m,
+    };
+    vit::attend_sights(
+        projector,
+        &q.data,
+        &k.data,
+        &v.data,
+        Heads::of(heads * d, d, heads),
+        &[sight],
+        scale,
+        None,
+        &mut attended,
+    );
     let attended = Features {
         width: x.width,
         height: x.height,
@@ -701,9 +549,9 @@ fn attend(projector: &Projector, x: &Features, att: &Attention) -> Features {
     let mut y = pointwise(projector, &attended, &att.output);
     if y.channels == x.channels {
         if let Some(scale) = &att.scale {
-            scale_channels(&mut y, scale);
+            vit::scale_rows(projector, &mut y.data, scale);
         }
-        vit::add(&mut y.data, &x.data);
+        vit::add_all(projector, &mut y.data, &x.data);
     }
     y
 }

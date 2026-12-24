@@ -25,7 +25,7 @@
 //! ten steps on a cosine schedule, each asking the estimator twice, with
 //! and without the conditions, for guidance of 0.7.
 
-use super::super::{Projector, SharedOut, gelu_exact, vit};
+use super::super::{Projector, SharedOut, vit};
 use super::conv::{Conv, Walk};
 use crate::error::{Error, Result};
 use crate::model::{Linear, Norm};
@@ -110,20 +110,18 @@ impl Cfm {
         let file = projector.gguf();
         let name = |part: &str| format!("{PREFIX}.{part}");
         let first = name("down_blocks.0.0.block1.block.0.weight");
-        let width = match file.tensor(&first).map(|t| t.dims.clone()).as_deref() {
-            Some([3, inputs, width]) if *inputs == 4 * MELS => *width,
-            Some(dims) => {
+        let width = match projector.shape(&first)? {
+            [3, inputs, width] if inputs == 4 * MELS => width,
+            dims => {
                 return Err(Error::format(format!(
                     "{first} has shape {dims:?}, not a convolution of {} channels",
                     4 * MELS
                 )));
             }
-            None => return Err(Error::format(format!("missing tensor: {first}"))),
         };
         let time_width = file
             .tensor(&name("time_mlp.linear_1.weight"))
-            .and_then(|t| t.dims.get(1).copied())
-            .unwrap_or(0);
+            .map_or(0, |tensor| tensor.rows());
         let causal = |prefix: &str, inputs: usize| -> Result<Causal> {
             Ok(Causal {
                 conv: Conv::bind(
@@ -153,8 +151,7 @@ impl Cfm {
             let part = |what: &str| name(&format!("{prefix}.{what}"));
             let up = file
                 .tensor(&part("ff.net.0.proj.weight"))
-                .and_then(|t| t.dims.get(1).copied())
-                .unwrap_or(0);
+                .map_or(0, |tensor| tensor.rows());
             Ok(Transformer {
                 norm1: projector.norm(&part("norm1"), width)?,
                 q: projector.linear(&part("attn1.to_q"), inner, width)?,
@@ -445,7 +442,7 @@ fn transformer(projector: &Projector, block: &Transformer, x: &mut [f32], width:
     let mut up = vec![0.0; rows * block.up.rows];
     vit::multiply(projector, &normed, width, &mut [(&block.up, &mut up)]);
     let up_width = block.up.rows;
-    map(projector, &mut up, up_width, &gelu_exact);
+    vit::activate(projector, vit::Activation::GeluErf, &mut up);
     vit::multiply(projector, &up, up_width, &mut [(&block.down, &mut out)]);
     vit::add(x, &out);
 }

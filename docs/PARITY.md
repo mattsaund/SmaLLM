@@ -5,7 +5,7 @@ area. This page tracks the work toward parity, and [TODO.md](TODO.md) turns
 its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
-State as of SmaLLM 0.8.3 (2026-12-22), against llama.cpp b12870 and Ollama
+State as of SmaLLM 0.8.4 (2026-12-24), against llama.cpp b12870 and Ollama
 0.40.18. The tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
 machine, but for the rows of files that were not kept (Llama 3.2 1B in the
 low-bit formats, and LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's
@@ -28,12 +28,13 @@ llama.cpp with `OMP_WAIT_POLICY=active`, `OMP_PROC_BIND=true` and
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Binary size | 3.13 to 6.79 MB (Linux x86-64 5.03, with GPUs 5.42, ARM64 3.81), no dependencies | 8.5 MB of CPU libraries, 27 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
+| Binary size | 3.80 to 7.94 MB (Linux x86-64 6.06, with GPUs 6.47, ARM64 4.56), no dependencies | 8.9 MB of CPU libraries, 29 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
 | A server's own memory, Llama 3.2 1B | 29 MB | 695 MB | 1,041 MB |
 | A server's own memory, gpt-oss-20b | 64 MB | 9,957 MB | 11,810 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.55 times as fast on average, 1.53 times tuned | SmaLLM is 1.60 times as fast |
 | Generation speed | Ahead of llama.cpp on 28, of llama.cpp tuned on 21, of Ollama on 21 and level on 1 | SmaLLM is 1.18 times as fast on average, 1.04 times tuned | SmaLLM is 1.05 times as fast |
 | Four clients at once, Llama 3.2 1B | 174 tokens per second together | 169, 169 tuned | 155 |
+| Reading a photo or a sound, 16 encoders | [Ahead on all 16](BENCHMARKS.md#speed) (0.8.4) | SmaLLM is 1.46 times as fast on average | Not measured |
 
 Tokens per second, the fastest in bold:
 
@@ -284,20 +285,22 @@ seconds (llama.cpp 1.3 and 2.3).
 | Split across machines | No | Yes (RPC) | No |
 | Ready-made programs | Linux (x86-64, ARM64, ARMv7, ARMv6, RISC-V), macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos. [PLATFORMS.md](PLATFORMS.md) has the systems it is built from source on | Linux (x86-64, ARM64, IBM Z), macOS on Apple silicon, Windows and Android (b13598) | Linux, macOS and Windows (0.40.25) |
 | CPU affinity option | Yes (`--cpus`, Linux and Android) | Yes | No |
-| Locking weights in memory | Yes (`--mlock`, Unix) | Yes (`--mlock`) | Yes |
+| Locking weights in memory | Yes (`--mlock`) | Yes (`--mlock`) | Yes |
 
 ## Models and formats
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| Architectures | 182 of llama.cpp's 183 names, GPT-J included, which llama.cpp names but cannot run. The 183rd is `clip`, llama.cpp's encoder files, 99 kinds, all of which run: 78 encoders of images and sounds, and the 21 that speech models need | 183 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
-| Missing from SmaLLM | Gemma 4 with experts, some DFlash draft models | Has them, but GPT-J | Has some |
+| Architectures | 188 of the 191 names of llama.cpp b13642, GPT-J included, which llama.cpp names but cannot run. One more is `clip`, llama.cpp's encoder files, of whose 104 kinds 100 run: 79 encoders of images and sounds, and 21 that speech models need. Open are `cohere_asr_v2` and `nemochonk`, the encoders of Cohere's second ASR model, Fish Realtime and Reverb's speakers, and Reverb's voice | 191 names, including vision, audio and TTS, but no graph for GPT-J | Most popular families |
+| Missing from SmaLLM | Gemma 4 with experts, the DSpark head of Inkling 2 | Has them, but GPT-J | Has some |
 | Image input | Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL, Phi-4-reasoning-vision, Inkling 2, Muse Glimmer and Muse Spark, DeepSeek-V4 and V4.1, GLM-4V and GLM-5.3-Flash, MiniCPM-V 2.5 to 4.7, MiniCPM-OCR 1.0, LFM2-VL, LFM3, D1-Omni, InternVL, Pixtral (with Mistral Small 3.1 and Ministral 3), LightOnOCR and LLaVA's graph (LLaVA 1.5 and 1.6, Yi-VL, MobileVLM and MobileVLM V2, moondream2, Granite Vision, GLM-Edge), Granite Vision 4.1, Nemotron, Kimi-VL, Kimi K2.5 and K3.1, PaddleOCR-VL, dots.ocr, DeepSeek-OCR and OCR 2, HunyuanOCR, Hy4, Step3-VL, dots3-note, MiniMax-M3, Reka Edge, SenseNova U1, Command A, MiMo-V2.5, Nemotron Omni, CogVLM and CogVLM2 (whose files need the converter fix in tools/reference/standard.patch), Mage-VL, Janus Pro, PNG and JPEG, on the CPU. LLaVA 1.5's and Yi-VL's older files, which llama.cpp no longer loads, are read too. CLIP's class row and depth (LLaVA, Yi-VL, MobileVLM), MiniCPM-V's and MiniCPM-OCR's slices, Llama 4's pixel shuffle and tile separators, and DeepSeek-OCR's positions, GELU and padding follow the models and their processors, where llama.cpp departs from them. DeepSeek-OCR's rows match its own code in double precision to 1.000000, llama.cpp's 0.989, and come 1.3 times as fast. DeepSeek-OCR 2's match it to 1.000000 too, llama.cpp's 0.998, and come 1.06 to 1.09 times as fast. HunyuanOCR's match Tencent's code to 1.000000, llama.cpp's 0.996, and come 1.2 times as fast. Encoders keep their rows as floats against quantized weights, where llama.cpp rounds them to 8 bits: that way 31 of 51 encoders tried in Q8_0 leave a row of a photo or a sound under 0.95 of the float row. Encoding an image: 1.3 to 1.7 times as fast as llama.cpp's CPU build computing in floats from the same weights (SmolVLM 1.5, Qwen2.5-VL 1.7, Qwen3-VL 1.3). Against its 8-bit rows SmaLLM takes the same time with SmolVLM's encoder, 12 percent less with Qwen2.5-VL's and 28 percent more with Qwen3-VL's. With Gemma 3's in 16-bit floats it is 1.15 times as fast | Those, and MiniCPM-V and others, on GPUs too | For some models |
 | Audio input | Through Whisper's encoder: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio, MERaLiON and Music Flamingo. Qwen3-ASR, Gemma 4 (a Conformer), LFM2.5-Audio, D1-Omni, Granite Speech and Nemotron (NVIDIA's FastConformer and Parakeet), LFM3, Muse Spark, Gemma 3n (which llama.cpp has no graph for), VibeVoice-ASR, dots3-note, MiMo-V2.5, Nemotron Transcribe and Voxtral Realtime (which transcribes as it hears) through their own. Encoding a sound: 1.4 times as fast as llama.cpp's CPU build with Ultravox's encoder in 16-bit floats, and with Voxtral's in Q8_0 1.4 times as fast as llama.cpp computing in floats, 15 percent slower than its 8-bit rows | Those, and the encoders of Gemma 3n, Granite Speech, LFM and others | For some models |
-| Text to speech | All 14 of llama.cpp's synthesizers through their mmproj files: Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano, songs with YuE2 and MiniMax Music 3, and Moshi's Hibiki, which listens as it speaks, through the library. Seven of them clone a voice from a recording. OuteTTS 0.2 and 0.3 speak through the WavTokenizer vocoder. ZONOS3 and VoxCPM2 take about 12 percent longer than in llama.cpp, and the others measured are 1.2 to 2.2 times as fast ([BENCHMARKS.md](BENCHMARKS.md#speed)) | The same 14, through libmtmd. OuteTTS until August 2026 | For some models |
-| Weight formats | 28: every common one, NVFP4, Q1_0 and Q2_0 included, bit-exact with ggml | Same, plus F8_E4M3 | Same as llama.cpp |
+| Text to speech | All 14 of llama.cpp's synthesizers through their mmproj files: Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni, Soprano, songs with YuE2 and MiniMax Music 3, and Moshi's Hibiki, which speaks while it listens to a recording. LFM3-Omni also answers a conversation aloud (`smallm run --speech`). Seven of them clone a voice from a recording, and three of those read its words too. OuteTTS 0.2 and 0.3 speak through the WavTokenizer vocoder. The ten measured are 1.1 to 1.8 times as fast as in llama.cpp ([BENCHMARKS.md](BENCHMARKS.md#speed)) | The same 14, through libmtmd. OuteTTS until August 2026 | For some models |
+| Weight formats | 31: every common one, NVFP4, Q1_0, Q2_0, PTQ1_0 and F8_E4M3 included, bit-exact with ggml, and Prism ML's PQ2_0 | The same without PQ2_0, which Prism ML's fork has | Same as llama.cpp |
+| Weights stored times a Hadamard matrix (Bonsai 2) | Any matrix, on the CPU | In eight architectures, on GPUs too | For some models |
+| Decision models | Clef, Clef 2 and Clef Omni, with images and sounds, and vLLM's Decision 2 | 18 kinds, some with videos | No |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
-| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2 | Same | Same |
+| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2, Carbon's for DNA. Composes characters (NFC) for all 18 families whose own tokenizers do | Same, but composes for one of those 18 | Same |
 | Embeddings | BERT, nomic-bert, Jina's, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same | Yes |
 | Reranking | Yes | Yes | No |
 
@@ -307,31 +310,32 @@ seconds (llama.cpp 1.3 and 2.3).
 |---|---|---|---|
 | Chat formats | Jinja engine that runs the model's template, and 16 built in | Jinja engine, and 54 built in | Go templates per model |
 | Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, DRY, adaptive-p, penalties, logit bias, in any order | The same | Most of llama.cpp's |
-| Grammar and JSON schema | GBNF (no token literals, no triggers) and JSON schema | GBNF and JSON schema | JSON schema |
-| Tool calls | Yes, syntax learned from the model's template | Yes | Yes |
+| Grammar and JSON schema | GBNF, also from a trigger on (a token or a word), and JSON schema | GBNF, also from a trigger on (a pattern as well), and JSON schema | JSON schema |
+| Tool calls | Yes, syntax learned from the model's template, and held to the tools' schemas | Yes, held to the schemas in most syntaxes | Yes |
 | Reasoning kept separate | Yes | Yes | Yes |
-| Speculative decoding | Lookup (on by default), grammar, draft model, EAGLE-3, DFlash, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction, five kinds of lookup | Draft models |
-| LoRA, control vectors | Yes | Yes | LoRA |
-| Key/value cache | 32- or 16-bit floats or 8-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
+| Speculative decoding | Lookup and Qwen3.5's multi-token prediction (on by default), grammar, draft model, EAGLE-3, DFlash and three kinds made from it, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction of 20 architectures, five kinds of lookup | Draft models |
+| LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | LoRA |
+| Key/value cache | 32- or 16-bit floats, 8- or 4-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
 | Token probabilities | Yes, and scoring a prompt (`echo`) | Yes | Yes |
 | Sampling defaults from the model file | Yes | Yes | Own model parameters |
-| Thinking switch | Qwen3, LFM3, SmolLM3, RWKV-7 G1, Gemma 4, gpt-oss, Inkling 2 | Yes | Yes |
+| Thinking switch | Qwen3, LFM3, SmolLM3, RWKV-7 G1, Gemma 4, gpt-oss, Inkling 2, K2 Horizon, Muse | Yes | Yes |
+| Earlier reasoning in a chat | Kept where the template allows it, with a switch | The same | As the template does by itself |
 
 ## Server and tools
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
-| Other APIs | Embeddings, rerank, Anthropic Messages, Ollama, speech, transcription | Plus OpenAI Responses, realtime, infill, LoRA scales per request, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
+| Other APIs | OpenAI Responses, embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations and live transcripts in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | The same, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Convert and quantize | No | Yes, with importance matrices | Quantize on create |
-| Perplexity and evaluation | Perplexity | Perplexity, HellaSwag and more | No |
+| Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
 | C API | Yes | Yes | No, HTTP only |
 | Bindings | Python | Many, mostly community | HTTP clients |
@@ -347,17 +351,18 @@ of the best llama.cpp build on 14 of 16 measurements of plain models, on 8 of
 and of Ollama on all 12 it was measured on.
 Generation is ahead of llama.cpp's release on 28 of 29 models and formats on
 x86, on all 14 on the A733 and on all 4 on the Raspberry Pi 5, and with four
-clients. On NVIDIA's cards it is ahead of the best llama.cpp build on all 12
-measurements of plain models, by 3 to 29 percent, and of Ollama on all 8, and
-on 8 of 11 mixtures of experts and hybrids, by up to 38 percent. Where a card
-is behind a slow bus, as these are, only the most likely tokens' logits cross
-it. On the M4 it is ahead on Llama 3.2 1B, SmolLM2 and all six hybrids and
-mixtures.
+clients. Encoders of images and sounds are ahead on all 16 measured on x86,
+1.46 times as fast on average. On NVIDIA's cards it is ahead of the best
+llama.cpp build on all 12 measurements of plain models, by 3 to 29 percent, and
+of Ollama on all 8, and on 8 of 11 mixtures of experts and hybrids, by up to 38
+percent. Where a card is behind a slow bus, as these are, only the most likely
+tokens' logits cross it. On the M4 it is ahead on Llama 3.2 1B, SmolLM2 and all
+six hybrids and mixtures.
 
 **At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
 1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on
-one, and on 13 of 13 on ARM). Architectures (182 of 183 names, and all 99 kinds of encoder files that the 183rd stands for), every common
-weight format, tokenizers, chat templates, tools, grammars and JSON schemas,
+one, and on 13 of 13 on ARM). Architectures (189 of 191 names, and 100 of the 104
+kinds of encoder files that one of them stands for), every common weight format, tokenizers, chat templates, tools, grammars and JSON schemas,
 samplers, speculative decoding, LoRA and control vectors, the OpenAI, Anthropic
 and Ollama APIs, requests at the same time, several models in one server,
 embeddings and reranking, reasoning output, and full-context handling.

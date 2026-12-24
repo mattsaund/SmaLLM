@@ -253,7 +253,7 @@ impl Moshi {
         }
         let n_ff = file
             .tensor("a.gen.code.blk.0.ffn_up.weight")
-            .and_then(|tensor| tensor.dims.get(1).copied())
+            .map(|tensor| tensor.dim(1))
             .ok_or_else(|| Error::format("missing tensor: a.gen.code.blk.0.ffn_up.weight"))?;
         let count_blocks = (0..)
             .take_while(|block| {
@@ -269,7 +269,7 @@ impl Moshi {
                 let tensor = file
                     .tensor(&weight)
                     .ok_or_else(|| Error::format(format!("missing tensor: {weight}")))?;
-                if tensor.dims != [cols, rows, sets] {
+                if tensor.shape() != Some([cols, rows, sets]) {
                     return Err(Error::format(format!(
                         "{weight} has shape {:?}",
                         tensor.dims
@@ -546,15 +546,13 @@ impl Moshi {
 
 /// The shape `[width, entries, count]` of a stack of tables (or of maps).
 fn table_shape(projector: &Projector, name: &str) -> Result<(usize, usize, usize)> {
-    let tensor = projector
-        .gguf()
-        .tensor(name)
-        .ok_or_else(|| Error::format(format!("missing tensor: {name}")))?;
-    match tensor.dims[..] {
+    match projector.shape(name)? {
         [width, entries, count] if width > 0 && entries > 0 && count > 0 => {
             Ok((width, entries, count))
         }
-        _ => Err(Error::format(format!("{name} is not a stack of tables"))),
+        _ => Err(Error::format(format!(
+            "the stack of tables {name} is empty"
+        ))),
     }
 }
 

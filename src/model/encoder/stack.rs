@@ -83,6 +83,8 @@ impl Stack {
             cols: d,
             offset: 0,
             row_bytes: d * 4,
+            scales: None,
+            fold: None,
         };
         let encoder = Encoder {
             n_head: heads,
@@ -132,6 +134,8 @@ impl Stack {
             pool,
             map,
             adapters: &adapters,
+            scales: &[],
+            tiles: true,
         };
         let mut acts = ActScratch::default();
         let input = Input::Embeddings(rows);

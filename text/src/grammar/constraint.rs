@@ -33,6 +33,8 @@ struct Machine {
     ids: HashMap<Arc<State>, u32>,
     /// Where each byte leads from a state, once any was asked for.
     moves: Vec<Option<Box<[u32; 256]>>>,
+    /// Where bytes lead that are the only choice, as in a literal.
+    exact: HashMap<(u32, u8), u32>,
 }
 
 impl Machine {
@@ -42,6 +44,7 @@ impl Machine {
             states: Vec::new(),
             ids: HashMap::new(),
             moves: Vec::new(),
+            exact: HashMap::new(),
         };
         machine.intern(State { stacks: Vec::new() });
         machine
@@ -69,6 +72,48 @@ impl Machine {
         let next = moves[byte as usize];
         self.moves[id as usize] = Some(moves);
         next
+    }
+
+    /// Where `text` leads if the grammar spells it out.
+    fn spell(&mut self, mut id: u32, text: &[u8]) -> u32 {
+        for &byte in text {
+            if id == DEAD {
+                break;
+            }
+            id = match self.exact.get(&(id, byte)) {
+                Some(&next) => next,
+                None => {
+                    let state = Arc::clone(&self.states[id as usize]);
+                    let next = self.grammar.advance_exactly(&state, byte);
+                    let next = self.intern(next);
+                    self.exact.insert((id, byte), next);
+                    next
+                }
+            };
+        }
+        id
+    }
+
+    /// Where a token leads that the grammar asks for as such.
+    fn take(&mut self, id: u32, token: u32) -> u32 {
+        if self.grammar.tokens.is_empty() {
+            return DEAD;
+        }
+        let state = Arc::clone(&self.states[id as usize]);
+        let next = self.grammar.advance_token(&state, token);
+        self.intern(next)
+    }
+
+    /// The state with the ways to go on of two.
+    fn both(&mut self, a: u32, b: u32) -> u32 {
+        if a == DEAD || b == DEAD || a == b {
+            return a.max(b);
+        }
+        let mut stacks = self.states[a as usize].stacks.clone();
+        stacks.extend(self.states[b as usize].stacks.iter().cloned());
+        stacks.sort_unstable();
+        stacks.dedup();
+        self.intern(State { stacks })
     }
 
     /// Works out where every byte leads. Bytes between two bounds of the
@@ -154,6 +199,9 @@ pub struct TokenBytes {
     ends: Vec<u32>,
     /// Tokens that write nothing but white space.
     blanks: Vec<u32>,
+    /// Control tokens and their names, by token. They write nothing, but stand
+    /// where a grammar spells their names out.
+    control: Vec<(u32, Vec<u8>)>,
 }
 
 impl TokenBytes {
@@ -171,6 +219,7 @@ impl TokenBytes {
             shared: Vec::new(),
             ends,
             blanks: Vec::new(),
+            control: Vec::new(),
         };
         let mut order = Vec::new();
         for token in tokens {
@@ -200,6 +249,16 @@ impl TokenBytes {
         all
     }
 
+    /// Adds control tokens, each with its name, such as `<|channel|>`.
+    pub fn with_control(mut self, tokens: impl Iterator<Item = (u32, Vec<u8>)>) -> TokenBytes {
+        let ends = &self.ends;
+        self.control = tokens
+            .filter(|(token, name)| !name.is_empty() && !ends.contains(token))
+            .collect();
+        self.control.sort_unstable();
+        self
+    }
+
     /// The longest token that `text` starts with.
     fn longest(&self, text: &[u8]) -> Option<u32> {
         // In sorted order, the tokens that begin `text` come before it, the
@@ -224,8 +283,13 @@ impl TokenBytes {
         None
     }
 
-    /// What a token writes.
-    fn token(&self, token: u32) -> &[u8] {
+    /// Tokens that end the output.
+    pub fn ends(&self) -> &[u32] {
+        &self.ends
+    }
+
+    /// What a token writes. The ends write nothing.
+    pub fn token(&self, token: u32) -> &[u8] {
         let (start, end) = (
             self.starts[token as usize] as usize,
             self.starts[token as usize + 1] as usize,
@@ -296,8 +360,7 @@ impl Constraint {
         if self.tokens.ends.contains(&token) {
             return self.complete();
         }
-        let after = self.after(token);
-        after != DEAD && !self.tokens.token(token).is_empty()
+        self.after(token) != DEAD
     }
 
     /// Adds to `out` up to `limit` tokens that write what must come next, as
@@ -315,20 +378,46 @@ impl Constraint {
         }
         let mut rest = &text[..];
         for _ in 0..limit {
-            let Some(token) = self.tokens.longest(rest) else {
+            let tokens = &self.tokens;
+            let control = tokens.control.iter();
+            let mut control = control.filter(|_| rest.first() == Some(&b'<'));
+            if let Some((token, name)) = control.find(|(_, name)| rest.starts_with(name)) {
+                out.push(*token);
+                rest = &rest[name.len()..];
+                continue;
+            }
+            let Some(token) = tokens.longest(rest) else {
                 break;
             };
             out.push(token);
-            rest = &rest[self.tokens.token(token).len()..];
+            rest = &rest[tokens.token(token).len()..];
         }
     }
 
     /// Follows `token`, which [`allows`](Self::allows) has passed. A token
     /// that ends the output changes nothing.
     pub fn accept(&mut self, token: u32) {
-        if (token as usize) < self.tokens.len() {
+        if (token as usize) < self.tokens.len() && !self.tokens.ends.contains(&token) {
             self.state = self.after(token);
         }
+    }
+
+    /// Follows a token that was not chosen for the grammar, of which `text`
+    /// is what counts. Returns false when it does not fit.
+    pub fn accept_as(&mut self, token: u32, text: &[u8]) -> bool {
+        self.state = self.follow(token, text);
+        self.state != DEAD
+    }
+
+    /// Whether the grammar asks for `token` by name or number, or for any but
+    /// that one.
+    fn names(&self, token: u32) -> bool {
+        self.machine.grammar.names(token)
+    }
+
+    /// The grammar that is followed.
+    pub fn grammar(&self) -> &Grammar {
+        &self.machine.grammar
     }
 
     /// Follows text that did not come as tokens. Returns false when it does
@@ -344,18 +433,39 @@ impl Constraint {
         self.state != DEAD
     }
 
-    /// The state that `token` leads to. One with no bytes leads nowhere.
+    /// The state that `token` leads to.
     fn after(&mut self, token: u32) -> u32 {
-        self.make_room();
         let tokens = Arc::clone(&self.tokens);
+        let after = self.follow(token, tokens.token(token));
+        let control = tokens
+            .control
+            .binary_search_by_key(&token, |&(token, _)| token);
+        match control {
+            Ok(at) if !self.names(token) => {
+                let spelled = self.machine.spell(self.state, &tokens.control[at].1);
+                self.machine.both(after, spelled)
+            }
+            _ => after,
+        }
+    }
+
+    /// The state that a token leads to which writes `text`, as a token that
+    /// the grammar asks for, by its bytes, or as both. One that is neither
+    /// asked for nor writes anything leads nowhere.
+    fn follow(&mut self, token: u32, text: &[u8]) -> u32 {
+        self.make_room();
+        let asked = self.machine.take(self.state, token);
+        if text.is_empty() || self.names(token) {
+            return asked;
+        }
         let mut state = self.state;
-        for &byte in tokens.token(token) {
+        for &byte in text {
             if state == DEAD {
                 break;
             }
             state = self.machine.step(state, byte);
         }
-        state
+        self.machine.both(asked, state)
     }
 
     /// Drops the states that are not in use when there are too many.
@@ -413,6 +523,21 @@ impl Constraint {
         if self.complete() {
             tokens.ends.iter().for_each(|&token| allow(token));
         }
+        let grammar = Arc::clone(&self.machine.grammar);
+        let state = Arc::clone(&self.machine.states[self.state as usize]);
+        for &top in state.stacks.iter().filter_map(|stack| stack.last()) {
+            if let Element::Tokens(set) = grammar.elements[top as usize] {
+                let set = &grammar.tokens[set as usize];
+                (0..tokens.len() as u32)
+                    .filter(|token| set.matches(*token) && !tokens.ends.contains(token))
+                    .for_each(&mut allow);
+            }
+        }
+        for (token, name) in &tokens.control {
+            if !grammar.names(*token) && self.machine.spell(self.state, name) != DEAD {
+                allow(*token);
+            }
+        }
         // `path[d]` is the state after the first `d` bytes of the last token
         // that was tried, as far as they fit.
         let mut path = vec![self.state];
@@ -439,6 +564,7 @@ impl Constraint {
             }
             index += 1;
             match broken {
+                None if grammar.names(token) => {}
                 None => allow(token),
                 // Every token that starts with these bytes breaks too, and
                 // they all come right after this one.

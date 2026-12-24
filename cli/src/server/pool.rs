@@ -8,16 +8,22 @@
 //! Conversations that begin with the same tokens, such as the instructions of
 //! an app, share them: a new one goes on from the start of another, even of
 //! one that is in use, and the two share its memory.
+//!
+//! What was read with LoRA adapters of other scales is as good as other
+//! tokens.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use smallm::Session;
-use smallm::model::Start;
+use smallm::model::{Applied, Scales, Start};
+use smallm::{Model, Session};
 
 /// A new conversation goes on from the start of another for at least this
 /// many tokens. Fewer are read as fast as they are found.
 const SHARED: usize = 64;
+
+/// The longest answer to a request that sets no limit, in contexts.
+const LONGEST: usize = 10;
 
 /// One context.
 struct Slot {
@@ -34,6 +40,10 @@ pub struct Pool {
     slots: Mutex<Vec<Slot>>,
     freed: Condvar,
     n_ctx: usize,
+    model: Arc<Model>,
+    /// How much of each of the model's LoRA adapters is added for requests
+    /// that do not say.
+    scales: Mutex<Scales>,
     /// Conversations each keep a context of their own as long as there are
     /// empty ones. Otherwise a new one takes the context of the one that
     /// rested longest, so that memory grows only with requests at once.
@@ -44,6 +54,7 @@ impl Pool {
     /// Keeps `count` contexts like `session`, which is the first.
     pub fn new(session: Session, count: usize, spread: bool) -> Pool {
         let n_ctx = session.n_ctx();
+        let model = Arc::clone(session.model());
         let mut sessions: Vec<Session> = (1..count).map(|_| session.sibling()).collect();
         sessions.insert(0, session);
         let slots = sessions.into_iter().map(|session| Slot {
@@ -55,6 +66,8 @@ impl Pool {
             slots: Mutex::new(slots.collect()),
             freed: Condvar::new(),
             n_ctx,
+            scales: Mutex::new(Arc::clone(model.adapters().scales())),
+            model,
             spread,
         }
     }
@@ -62,6 +75,11 @@ impl Pool {
     /// The size of every context in tokens.
     pub fn n_ctx(&self) -> usize {
         self.n_ctx
+    }
+
+    /// The tokens of the longest answer to a request that sets no limit.
+    pub fn longest(&self) -> usize {
+        LONGEST * self.n_ctx
     }
 
     /// How many contexts there are.
@@ -75,21 +93,47 @@ impl Pool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Waits for a context to read `prompt` with, and takes it.
-    pub fn take(&self, prompt: &[u32]) -> Taken<'_> {
+    /// The model the contexts are for.
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// How much of each of the model's LoRA adapters is added for requests
+    /// that do not say.
+    pub fn scales(&self) -> Scales {
+        let scales = self.scales.lock();
+        Arc::clone(&scales.unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Sets that. There is a scale for every adapter.
+    pub fn set_scales(&self, scales: Scales) {
+        let held = self.scales.lock();
+        *held.unwrap_or_else(|poisoned| poisoned.into_inner()) = scales;
+    }
+
+    /// Waits for a context to read `prompt` with, and takes it. The model's
+    /// adapters have `scales` in it, one for each, or those of the pool.
+    pub fn take(&self, prompt: &[u32], scales: Option<&Scales>) -> Taken<'_> {
+        let scales = scales.cloned().unwrap_or_else(|| self.scales());
+        let applied = self.model.adapters().over(prompt, &scales);
         let mut slots = self.slots();
         loop {
-            let free: Vec<(usize, &Session, u64)> = slots
+            let free: Vec<Held> = slots
                 .iter()
                 .enumerate()
-                .filter_map(|(index, slot)| Some((index, slot.session.as_ref()?, slot.used)))
+                .filter_map(|(index, slot)| {
+                    let session = slot.session.as_ref()?;
+                    Some(Held {
+                        index,
+                        len: read(session).len(),
+                        shared: session.held(prompt, &applied),
+                        used: slot.used,
+                    })
+                })
                 .collect();
-            let contexts = free
-                .iter()
-                .map(|&(index, session, used)| (index, read(session), used));
-            if let Some(index) = choose(contexts, prompt, self.spread) {
-                let mut taken = self.give(&mut slots, index);
-                go_on(&mut slots, index, &mut taken, prompt);
+            if let Some(index) = choose(&free, prompt.len(), self.spread) {
+                let mut taken = self.give(&mut slots, index, &scales);
+                go_on(&mut slots, index, &mut taken, prompt, &applied);
                 return taken;
             }
             slots = self.wait(slots);
@@ -97,24 +141,33 @@ impl Pool {
     }
 
     /// Takes a context that is free now, an empty one rather than another.
-    pub fn take_free(&self) -> Option<Taken<'_>> {
+    pub fn take_free(&self, scales: &Scales) -> Option<Taken<'_>> {
         let mut slots = self.slots();
-        let free = slots
+        let free: Vec<Held> = slots
             .iter()
             .enumerate()
-            .filter_map(|(index, slot)| Some((index, slot.session.as_ref()?.tokens(), slot.used)));
-        let index = choose(free, &[], true)?;
+            .filter_map(|(index, slot)| {
+                Some(Held {
+                    index,
+                    len: slot.session.as_ref()?.tokens().len(),
+                    shared: 0,
+                    used: slot.used,
+                })
+            })
+            .collect();
+        let index = choose(&free, 0, true)?;
         slots[index].start = None;
-        Some(self.give(&mut slots, index))
+        Some(self.give(&mut slots, index, scales))
     }
 
-    /// Waits for context `index`, and takes it. `None` when there is no such
-    /// context.
-    pub fn take_slot(&self, index: usize) -> Option<Taken<'_>> {
+    /// Waits for context `index`, and takes it, with `scales` as
+    /// [`take`](Self::take) has them. `None` when there is no such context.
+    pub fn take_slot(&self, index: usize, scales: Option<&Scales>) -> Option<Taken<'_>> {
+        let scales = scales.cloned().unwrap_or_else(|| self.scales());
         let mut slots = self.slots();
         loop {
             if slots.get(index)?.session.is_some() {
-                return Some(self.give(&mut slots, index));
+                return Some(self.give(&mut slots, index, &scales));
             }
             slots = self.wait(slots);
         }
@@ -145,33 +198,44 @@ impl Pool {
         self.freed.notify_all();
     }
 
-    fn give(&self, slots: &mut [Slot], index: usize) -> Taken<'_> {
+    fn give(&self, slots: &mut [Slot], index: usize, scales: &Scales) -> Taken<'_> {
         let newest = slots.iter().map(|slot| slot.used).max().unwrap_or(0);
         slots[index].used = newest + 1;
+        let mut session = slots[index].session.take();
+        if let Some(session) = &mut session {
+            let set = session.set_adapters(scales);
+            debug_assert!(set.is_ok(), "there is a scale for every adapter");
+        }
         Taken {
             pool: self,
             index,
-            session: slots[index].session.take(),
+            session,
         }
     }
 }
 
 /// Lets the context at `index`, which was taken, go on from the start of
 /// another when that has more of `prompt` than it has itself.
-fn go_on(slots: &mut [Slot], index: usize, taken: &mut Taken<'_>, prompt: &[u32]) {
+fn go_on(
+    slots: &mut [Slot],
+    index: usize,
+    taken: &mut Taken<'_>,
+    prompt: &[u32],
+    applied: &Applied,
+) {
     let starts = slots.iter().filter_map(|slot| slot.start.as_ref());
     let best = starts
-        .map(|start| (common(start.tokens(), prompt), start))
+        .map(|start| (start.held(prompt, applied), start))
         .max_by_key(|(shared, _)| *shared);
     if let Some((shared, start)) = best {
-        if shared >= common(taken.tokens(), prompt) + SHARED {
+        if shared >= taken.held(prompt, applied) + SHARED {
             taken.go_on_from(start, shared);
         }
     }
     // What it will hold instead is not in its own start any more, which
     // would keep the memory.
     let own = &mut slots[index].start;
-    let kept = own.as_ref().map(|start| common(start.tokens(), prompt));
+    let kept = own.as_ref().map(|start| start.held(prompt, applied));
     match kept {
         Some(kept) if kept >= SHARED => own.iter_mut().for_each(|start| start.truncate(kept)),
         _ => *own = None,
@@ -187,35 +251,34 @@ fn read(session: &Session) -> &[u32] {
     }
 }
 
-/// How many tokens two lists begin with that are the same.
-fn common(held: &[u32], prompt: &[u32]) -> usize {
-    let same = held.iter().zip(prompt).take_while(|(a, b)| a == b);
-    same.count()
+/// A context that is free, for a prompt.
+struct Held {
+    index: usize,
+    /// The tokens it holds, and how many of them the prompt begins with too.
+    len: usize,
+    shared: usize,
+    /// When it was used last.
+    used: u64,
 }
 
-/// Chooses a context for `prompt` among those that are free: the index, the
-/// tokens it holds and when it was used last.
-fn choose<'a>(
-    free: impl Iterator<Item = (usize, &'a [u32], u64)> + Clone,
-    prompt: &[u32],
-    spread: bool,
-) -> Option<usize> {
-    let shared = |held: &[u32]| common(held, prompt);
+/// Chooses a context for a prompt of `len` tokens among those that are free.
+fn choose(free: &[Held], len: usize, spread: bool) -> Option<usize> {
     // One whose conversation the prompt goes on with. That two begin with
     // the same instructions does not make them one.
     let goes_on = free
-        .clone()
-        .filter(|(_, held, _)| shared(held) * 2 > held.len().min(prompt.len()) && !held.is_empty())
-        .max_by_key(|(_, held, used)| (shared(held), *used));
-    if let Some((index, held, _)) = goes_on {
-        if shared(held) * 2 > held.len() || !spread {
-            return Some(index);
+        .iter()
+        .filter(|held| held.shared * 2 > held.len.min(len) && held.len > 0)
+        .max_by_key(|held| (held.shared, held.used));
+    if let Some(held) = goes_on {
+        if held.shared * 2 > held.len || !spread {
+            return Some(held.index);
         }
     }
     // Otherwise the one that rested longest, of the empty ones first or of
     // those that hold something first.
-    free.min_by_key(|(_, held, used)| (held.is_empty() != spread, *used))
-        .map(|(index, ..)| index)
+    free.iter()
+        .min_by_key(|held| ((held.len == 0) != spread, held.used))
+        .map(|held| held.index)
 }
 
 /// A context in use. It goes back when this is dropped.
@@ -251,11 +314,21 @@ mod tests {
 
     /// Chooses among contexts given as their tokens and their last use.
     fn chosen(contexts: &[(&[u32], u64)], prompt: &[u32], spread: bool) -> usize {
-        let free = contexts
+        let common = |tokens: &[u32]| {
+            let same = tokens.iter().zip(prompt).take_while(|(a, b)| a == b);
+            same.count()
+        };
+        let free: Vec<Held> = contexts
             .iter()
             .enumerate()
-            .map(|(index, (held, used))| (index, *held, *used));
-        choose(free, prompt, spread).unwrap()
+            .map(|(index, &(tokens, used))| Held {
+                index,
+                len: tokens.len(),
+                shared: common(tokens),
+                used,
+            })
+            .collect();
+        choose(&free, prompt.len(), spread).unwrap()
     }
 
     #[test]

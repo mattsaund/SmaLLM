@@ -91,10 +91,7 @@ impl Codec {
     pub fn bind(projector: &Projector) -> Result<Codec> {
         let file = projector.gguf();
         let name = "a.gen.wav.quant.first.codebook.weight";
-        let (dims, codes) = match file.tensor(name) {
-            Some(tensor) if tensor.dims.len() == 2 => (tensor.dims[0], tensor.dims[1]),
-            _ => return Err(Error::format(format!("{name} is not a table of codes"))),
-        };
+        let [dims, codes] = projector.shape(name)?;
         let rows = |name: &str| {
             file.tensor(name)
                 .map(|tensor| (tensor.cols(), tensor.rows()))

@@ -25,7 +25,6 @@
 use std::f64::consts::TAU;
 
 use super::super::vision::read_row;
-use super::super::whisper::gelu_exact;
 use super::super::{Projector, SharedOut, vit};
 use super::conv::{Conv, Walk};
 use super::kokoro::voices;
@@ -266,7 +265,7 @@ impl TinyVoca {
         let mut x = states.to_vec();
         for (conv, norm) in &self.durations.convs {
             x = conv.apply(projector, &x, Walk::same(conv.taps(), 1));
-            x.iter_mut().for_each(|value| *value = gelu_exact(*value));
+            vit::activate(projector, vit::Activation::GeluErf, &mut x);
             let mut normalized = vec![0.0; x.len()];
             vit::layer_norm_rows(projector, &x, norm, EPS, &mut normalized);
             x = normalized;

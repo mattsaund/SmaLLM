@@ -27,6 +27,7 @@
 //! | [`generate`]  | The generation loop: prompt in, text out.                |
 //! | [`diffuse`]   | Diffusion models: a whole answer at once.                |
 //! | [`decide`]    | Decision models: questions answered without text.        |
+//! | [`evaluate`]  | Perplexity, KL divergence, and tests with questions.     |
 //! | [`speech`]    | Text to speech: OuteTTS, and models with synthesizers.   |
 //! | [`request`]   | Requests as JSON, in the form of OpenAI's API.           |
 //!
@@ -54,6 +55,7 @@ compile_error!("SmaLLM runs on little-endian machines only, like the GGUF files 
 pub mod audio;
 pub mod decide;
 pub mod diffuse;
+pub mod evaluate;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;

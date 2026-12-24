@@ -43,8 +43,9 @@ use std::ops::Range;
 
 use super::{LayerRun, Pass, Phase, SharedOutput, rms_norm_in_place, rms_norm_unit};
 use crate::kernels::{Kernels, exp_approx};
-use crate::model::config::{Mixer, Ssm};
+use crate::model::config::Ssm;
 use crate::model::matmul::Target;
+use crate::model::recurrent::{move_on, take};
 use crate::model::weights::MambaWeights;
 use crate::threads::ThreadPool;
 
@@ -129,10 +130,7 @@ impl Pass<'_, '_> {
         h: &mut [f32],
         s: &mut MambaScratch,
     ) {
-        let ssm = match (run.spec.mixer, run.spec.beside) {
-            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => ssm,
-            _ => unreachable!("Mamba weights belong to a Mamba block"),
-        };
+        let ssm = run.spec.ssm().expect("a Mamba block");
         let (kernels, pool) = (self.engine.kernels, self.engine.pool);
         let (d, eps) = (self.config.n_embd, self.config.norm_eps);
         let (count, n_active) = (self.count, run.active.len());
@@ -166,10 +164,14 @@ impl Pass<'_, '_> {
 
         let signal = &mut s.signal[..count * channels];
         for part in self.parts.iter_mut() {
-            let state = part.context.recurrent.block(run.index);
+            let block = part.context.recurrent.block(run.index);
             let kernel = (&w.conv[..], &w.conv_bias[..]);
-            let conv_state = &mut state[..rows * channels];
-            convolve_part(pool, &part.rows, history, kernel, 1, conv_state, signal);
+            let state = &mut block.state[..rows * channels];
+            let kept = &mut block.kept.inputs;
+            move_on(state, kept.array(0, channels, block.certain));
+            let guesses = block.guesses;
+            let later = guesses.then(|| kept.room(part.rows.len(), channels));
+            convolve_part(pool, &part.rows, history, kernel, 1, (state, later), signal);
         }
         self.lap(Phase::Attention);
 
@@ -220,6 +222,7 @@ impl Pass<'_, '_> {
             let of = |width: usize| tokens.start * width..tokens.end * width;
             let per = if ssm.mamba2 { 0 } else { ssm.state };
             let (active, outputs) = active_rows(&tokens, &run.active);
+            let block = part.context.recurrent.block(run.index);
             let scan = Scan {
                 kernels,
                 ssm,
@@ -231,13 +234,32 @@ impl Pass<'_, '_> {
                 d: &w.d,
                 count: tokens.len(),
                 active,
+                guesses: block.guesses,
             };
-            let state = &mut part.context.recurrent.block(run.index)[rows * channels..];
+            let kept = |before, width| block.kept.scan.array(before, width, block.certain);
+            let certain = Scan {
+                signal: kept(0, channels),
+                b: kept(channels, per),
+                c: kept(channels + per, per),
+                dt: kept(channels + 2 * per, heads),
+                count: block.certain,
+                active: 0..0,
+                guesses: false,
+                ..scan
+            };
+            let state = &mut block.state[rows * channels..];
             let y = &mut y[outputs.start * inner..outputs.end * inner];
             if ssm.decays_by_head() {
-                scan.mamba2(pool, state, y);
+                scan.mamba2(&certain, pool, state, y);
             } else {
-                scan.mamba1(pool, state, y);
+                scan.mamba1(&certain, pool, state, y);
+            }
+            if block.guesses {
+                let kept = &mut block.kept.scan;
+                let mut room = kept.room(tokens.len(), channels + 2 * per + heads);
+                for rows in [scan.signal, scan.b, scan.c, scan.dt] {
+                    take(&mut room, rows.len()).copy_from_slice(rows);
+                }
             }
         }
 
@@ -275,16 +297,17 @@ pub(super) fn active_rows(
 /// [`convolve`] for the rows of one conversation, `tokens` of the batch.
 ///
 /// `history` has room for the inputs a conversation keeps, then one row per
-/// token of the batch. Those kept are read from `state` and written back. A
-/// later conversation's take the place of the last rows of the one before
-/// it, which is done with them by then.
+/// token of the batch. Those kept are read from `state` and written back. If
+/// the tokens are guesses, `later` takes their inputs instead. A later
+/// conversation's take the place of the last rows of the one before it, which
+/// is done with them by then.
 pub(super) fn convolve_part(
     pool: &ThreadPool,
     tokens: &Range<usize>,
     history: &mut [f32],
     kernel: (&[f32], &[f32]),
     stride: usize,
-    state: &mut [f32],
+    (state, later): (&mut [f32], Option<&mut [f32]>),
     signal: &mut [f32],
 ) {
     let (channels, kept) = (kernel.1.len(), state.len());
@@ -293,7 +316,10 @@ pub(super) fn convolve_part(
     history[..kept].copy_from_slice(state);
     let signal = &mut signal[from..tokens.end * channels];
     convolve(pool, history, kernel, stride, signal);
-    state.copy_from_slice(&history[tokens.len() * channels..]);
+    match later {
+        Some(later) => later.copy_from_slice(&history[kept..]),
+        None => state.copy_from_slice(&history[tokens.len() * channels..]),
+    }
 }
 
 /// Splits `units` independent units of `work` floats each into pieces for
@@ -394,6 +420,9 @@ struct Scan<'a> {
     count: usize,
     /// Tokens whose output is wanted.
     active: Range<usize>,
+    /// Whether the state is to stay without the tokens. They go through a copy
+    /// of a part of it at a time, which stays in the core's cache.
+    guesses: bool,
 }
 
 impl Scan<'_> {
@@ -406,13 +435,16 @@ impl Scan<'_> {
     /// vectorizes, with no sums across lanes. Each channel still adds up
     /// its elements in order, as llama.cpp does. Threads split the
     /// channels, and take them in blocks through every token, so that a
-    /// block's state stays in the core's cache.
-    fn mamba1(&self, pool: &ThreadPool, state: &mut [f32], y: &mut [f32]) {
+    /// block's state stays in the core's cache. The state takes in `certain`
+    /// tokens first.
+    fn mamba1(&self, certain: &Scan, pool: &ThreadPool, state: &mut [f32], y: &mut [f32]) {
         let (inner, width) = (self.ssm.inner, self.ssm.state);
         let states = SharedOutput(state.as_mut_ptr());
         let outputs = SharedOutput(y.as_mut_ptr());
         // An element costs an exponential, about four of Mamba 2's.
-        split(pool, inner, 4 * self.count * width, &|range| {
+        let count = certain.count + self.count;
+        split(pool, inner, 4 * count * width, &|range| {
+            let mut copy = vec![0.0f32; if self.guesses { BLOCK * width } else { 0 }];
             let mut deltas = [0.0f32; BLOCK];
             let mut inputs = [0.0f32; BLOCK];
             let mut sums = [0.0f32; BLOCK];
@@ -420,37 +452,51 @@ impl Scan<'_> {
                 let block = first..(first + BLOCK).min(range.end);
                 let n = block.len();
                 let (deltas, inputs, sums) = (&mut deltas[..n], &mut inputs[..n], &mut sums[..n]);
-                for token in 0..self.count {
-                    let x = &self.signal[token * inner..][block.clone()];
-                    let dt = &self.dt[token * inner..][block.clone()];
-                    for (((delta, input), &dt), &x) in
-                        deltas.iter_mut().zip(&mut *inputs).zip(dt).zip(x)
-                    {
-                        *delta = softplus(dt);
-                        *input = x * *delta;
-                    }
-                    sums.fill(0.0);
-                    let b = &self.b[token * width..(token + 1) * width];
-                    let c = &self.c[token * width..(token + 1) * width];
-                    for (element, (&b, &c)) in b.iter().zip(c).enumerate() {
-                        let at = element * inner + first;
-                        // SAFETY: each piece updates the state of its own
-                        // channels only, and the block lies inside a row.
-                        let state = unsafe { states.slice(at, n) };
-                        let rates = &self.a[at..at + n];
-                        let kernels = self.kernels;
-                        kernels.selective_step(state, rates, deltas, inputs, sums, [b, c]);
-                    }
-                    if self.active.contains(&token) {
-                        let at = (token - self.active.start) * inner + first;
-                        // SAFETY: as above, for the outputs of the block.
-                        let out = unsafe { outputs.slice(at, n) };
-                        let skips = self.d[block.clone()].iter().zip(x);
-                        for ((out, &sum), (&d, &x)) in out.iter_mut().zip(&*sums).zip(skips) {
-                            *out = sum + d * x;
+                // Runs tokens through the block's state, whose elements are
+                // `stride` floats apart in `states`.
+                let mut run = |scan: &Scan, states: &SharedOutput, start, stride| {
+                    for token in 0..scan.count {
+                        let x = &scan.signal[token * inner..][block.clone()];
+                        let dt = &scan.dt[token * inner..][block.clone()];
+                        for (((delta, input), &dt), &x) in
+                            deltas.iter_mut().zip(&mut *inputs).zip(dt).zip(x)
+                        {
+                            *delta = softplus(dt);
+                            *input = x * *delta;
+                        }
+                        sums.fill(0.0);
+                        let b = &scan.b[token * width..(token + 1) * width];
+                        let c = &scan.c[token * width..(token + 1) * width];
+                        for (element, (&b, &c)) in b.iter().zip(c).enumerate() {
+                            // SAFETY: each piece updates the state of its own
+                            // channels only, and the block lies inside a row.
+                            let state = unsafe { states.slice(start + element * stride, n) };
+                            let rates = &self.a[element * inner..][block.clone()];
+                            let kernels = self.kernels;
+                            kernels.selective_step(state, rates, deltas, inputs, sums, [b, c]);
+                        }
+                        if scan.active.contains(&token) {
+                            let at = (token - scan.active.start) * inner + first;
+                            // SAFETY: as above, for the outputs of the block.
+                            let out = unsafe { outputs.slice(at, n) };
+                            let skips = self.d[block.clone()].iter().zip(x);
+                            for ((out, &sum), (&d, &x)) in out.iter_mut().zip(&*sums).zip(skips) {
+                                *out = sum + d * x;
+                            }
                         }
                     }
+                };
+                run(certain, &states, first, inner);
+                if !self.guesses {
+                    run(self, &states, first, inner);
+                    continue;
                 }
+                for (element, copy) in copy.chunks_exact_mut(BLOCK).enumerate() {
+                    // SAFETY: as above.
+                    let state = unsafe { states.slice(element * inner + first, n) };
+                    copy[..n].copy_from_slice(state);
+                }
+                run(self, &SharedOutput(copy.as_mut_ptr()), 0, BLOCK);
             }
         });
     }
@@ -461,45 +507,59 @@ impl Scan<'_> {
     /// 2's B and C are the same for all heads and not part of the signal.
     ///
     /// Threads split the heads. Each takes its heads one at a time through
-    /// every token, so that the head's state stays in the cache.
-    fn mamba2(&self, pool: &ThreadPool, state: &mut [f32], y: &mut [f32]) {
+    /// every token, so that the head's state stays in the cache. The state
+    /// takes in `certain` tokens first.
+    fn mamba2(&self, certain: &Scan, pool: &ThreadPool, state: &mut [f32], y: &mut [f32]) {
         let ssm = self.ssm;
         let (inner, width, heads) = (ssm.inner, ssm.state, ssm.heads());
         let (channels, head_dim) = (ssm.conv_channels(), inner / heads);
         let per_group = heads / ssm.groups;
         let states = SharedOutput(state.as_mut_ptr());
         let outputs = SharedOutput(y.as_mut_ptr());
-        split(pool, heads, self.count * head_dim * width, &|range| {
+        let count = certain.count + self.count;
+        split(pool, heads, count * head_dim * width, &|range| {
+            let mut copy = Vec::new();
             for head in range {
                 let first = head * head_dim;
-                // SAFETY: each piece updates the state rows of its own
-                // heads, and writes their outputs only.
-                let rows = unsafe { states.slice(first * width, head_dim * width) };
                 let group = head / per_group;
-                for token in 0..self.count {
-                    let delta = softplus(self.dt[token * heads + head]);
-                    let decay = (delta * self.a[head]).exp();
-                    let signal = &self.signal[token * channels..(token + 1) * channels];
-                    let (b, c) = match ssm.mamba2 {
-                        true => (
-                            &signal[inner + group * width..][..width],
-                            &signal[inner + (ssm.groups + group) * width..][..width],
-                        ),
-                        false => (
-                            &self.b[token * width..(token + 1) * width],
-                            &self.c[token * width..(token + 1) * width],
-                        ),
-                    };
-                    let x = &signal[first..first + head_dim];
-                    let active = self.active.contains(&token);
-                    for (index, (row, &x)) in rows.chunks_exact_mut(width).zip(x).enumerate() {
-                        let sum = self.kernels.scan_row(row, b, c, decay, x * delta);
-                        if active {
-                            let at = (token - self.active.start) * inner + first + index;
-                            // SAFETY: as above.
-                            unsafe { outputs.slice(at, 1)[0] = sum + self.d[head] * x };
+                // Runs tokens through the head's rows of a state.
+                let run = |scan: &Scan, rows: &mut [f32]| {
+                    for token in 0..scan.count {
+                        let delta = softplus(scan.dt[token * heads + head]);
+                        let decay = (delta * self.a[head]).exp();
+                        let signal = &scan.signal[token * channels..(token + 1) * channels];
+                        let (b, c) = match ssm.mamba2 {
+                            true => (
+                                &signal[inner + group * width..][..width],
+                                &signal[inner + (ssm.groups + group) * width..][..width],
+                            ),
+                            false => (
+                                &scan.b[token * width..(token + 1) * width],
+                                &scan.c[token * width..(token + 1) * width],
+                            ),
+                        };
+                        let x = &signal[first..first + head_dim];
+                        let active = scan.active.contains(&token);
+                        for (index, (row, &x)) in rows.chunks_exact_mut(width).zip(x).enumerate() {
+                            let sum = self.kernels.scan_row(row, b, c, decay, x * delta);
+                            if active {
+                                let at = (token - scan.active.start) * inner + first + index;
+                                // SAFETY: each piece writes the outputs of its
+                                // own heads only.
+                                unsafe { outputs.slice(at, 1)[0] = sum + self.d[head] * x };
+                            }
                         }
                     }
+                };
+                // SAFETY: as above, for the state.
+                let rows = unsafe { states.slice(first * width, head_dim * width) };
+                run(certain, rows);
+                if self.guesses {
+                    copy.clear();
+                    copy.extend_from_slice(rows);
+                    run(self, &mut copy);
+                } else {
+                    run(self, rows);
                 }
             }
         });

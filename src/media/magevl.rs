@@ -165,9 +165,7 @@ impl MageVl {
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &x, cols, &mut [(&self.up, &mut hidden)]);
         drop(x);
-        hidden
-            .iter_mut()
-            .for_each(|value| *value = super::whisper::gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut hidden);
         let mut rows = vec![0.0f32; count * self.down.rows];
         vit::multiply(
             projector,

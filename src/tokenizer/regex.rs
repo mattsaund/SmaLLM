@@ -4,7 +4,8 @@
 //! (see `pretok_table.rs`). The most common ones also have hand-written
 //! scanners in `pretok.rs`, and this engine runs all the others.
 //!
-//! It knows what those patterns use, and no more:
+//! The rules that write a text out in words for a voice use it too
+//! (`speech/clean.rs`). It knows what all those patterns use, and no more:
 //!
 //! | Syntax                                  | Meaning                         |
 //! |-----------------------------------------|---------------------------------|
@@ -26,10 +27,10 @@
 use super::unicode::{Category, category, is_han, is_letter, is_number};
 
 /// Why a pattern could not be compiled.
-pub(super) type ParseError = String;
+pub(crate) type ParseError = String;
 
 /// A compiled expression.
-pub(super) struct Regex {
+pub(crate) struct Regex {
     /// Program 0 is the expression. The others are its lookaheads.
     programs: Vec<Vec<Inst>>,
     classes: Vec<Class>,
@@ -866,6 +867,33 @@ impl Regex {
         };
         stack.truncate(base);
         found
+    }
+
+    /// `text` with what `with` makes of every match, from left to right. A
+    /// match of nothing is none.
+    pub fn replace(&self, text: &str, with: &mut dyn FnMut(&str) -> String) -> String {
+        let text: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let (mut stack, mut found, mut pos) = (Vec::new(), String::new(), 0);
+        while pos < text.len() {
+            let end = match self.first.may_start(text[pos]) {
+                true => self.match_at(0, &text, pos, &mut stack),
+                false => None,
+            };
+            match end.filter(|&end| end > pos) {
+                Some(end) => {
+                    found.clear();
+                    found.extend(&text[pos..end]);
+                    out.push_str(&with(&found));
+                    pos = end;
+                }
+                None => {
+                    out.push(text[pos]);
+                    pos += 1;
+                }
+            }
+        }
+        out
     }
 
     /// Splits `text` into the matches of the expression and the stretches

@@ -1,0 +1,5 @@
+model speech/LFM3-Audio-2B-Q4_K_M.gguf
+mmproj speech/mmproj-LFM3-Audio-2B-Q8_0.gguf
+sound jfk.wav
+tokens 14
+text And so my fellow Americans, ask not

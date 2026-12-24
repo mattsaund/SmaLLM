@@ -10,8 +10,10 @@
 use smallm::tensor::TensorType;
 use smallm::tensor::quant::{DecodedRow, decode_row, dequantize_row};
 
-/// Every quantized format the engine reads, each with its own vectors.
-const FORMATS: [TensorType; 25] = [
+/// Every quantized format that ggml has, each with its own vectors. PQ2_0,
+/// which only Prism ML's fork of llama.cpp has, is Q2_0 in longer blocks and is
+/// tested beside it in `src/tensor/quant.rs`.
+const FORMATS: [TensorType; 26] = [
     TensorType::Q4_0,
     TensorType::Q4_1,
     TensorType::Q5_0,
@@ -37,6 +39,7 @@ const FORMATS: [TensorType; 25] = [
     TensorType::Nvfp4,
     TensorType::Q1_0,
     TensorType::Q2_0,
+    TensorType::Ptq1_0,
 ];
 
 /// One format's vectors: the blocks and the floats ggml made of them.
@@ -76,7 +79,7 @@ fn same(a: f32, b: f32) -> bool {
 
 #[test]
 fn every_format_expands_to_the_floats_of_ggml() {
-    for ty in FORMATS {
+    for ty in FORMATS.into_iter().chain([TensorType::F8E4M3]) {
         let Vectors { blocks, floats } = vectors(ty);
         let mut got = vec![f32::NAN; floats.len()];
         dequantize_row(ty, &blocks, &mut got);
@@ -114,7 +117,7 @@ fn the_tile_route_sees_the_same_weights() {
 #[test]
 fn the_vectors_are_worth_checking() {
     // Guards the vectors themselves: a file of zeros would prove nothing.
-    for ty in FORMATS {
+    for ty in FORMATS.into_iter().chain([TensorType::F8E4M3]) {
         let Vectors { floats, .. } = vectors(ty);
         let nonzero = floats.iter().filter(|v| **v != 0.0).count();
         assert!(2 * nonzero > floats.len(), "{}: mostly zeros", ty.name());

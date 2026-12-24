@@ -324,16 +324,11 @@ impl Lfm2 {
         let count = merged.len() / cols;
         let mut hidden = vec![0.0f32; count * self.up.rows];
         vit::multiply(projector, &normed, cols, &mut [(&self.up, &mut hidden)]);
-        let ones = vec![1.0f32; self.up.rows];
-        let kernels = projector.kernels();
-        for row in hidden.chunks_mut(self.up.rows) {
-            match self.d1 {
-                true => row
-                    .iter_mut()
-                    .for_each(|value| *value = super::whisper::gelu_exact(*value)),
-                false => kernels.gelu_mul(row, &ones),
-            }
-        }
+        let activation = match self.d1 {
+            true => Activation::GeluErf,
+            false => Activation::Gelu,
+        };
+        vit::activate(projector, activation, &mut hidden);
         let mut rows = vec![0.0f32; count * self.down.rows];
         let width_in = self.up.rows;
         vit::multiply(projector, &hidden, width_in, &mut [(&self.down, &mut rows)]);

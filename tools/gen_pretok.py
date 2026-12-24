@@ -13,6 +13,9 @@ Usage:
 Three patterns are names for code inside llama.cpp rather than regular
 expressions. They are replaced with expressions that split the same way:
 see SUBSTITUTES below.
+
+It reads llama.cpp up to b12870. Newer versions build their expressions from
+parts in C++. The families that came since are in LATER below.
 """
 
 import re
@@ -42,8 +45,21 @@ SWITCHES = {
     "ignore_merges = true;": "ignore_merges",
     "add_bos = true;": "add_bos",
     "escape_whitespaces = true;": "escape_spaces",
-    "special_bos_id = LLAMA_TOKEN_NULL;": "no_bos",
 }
+
+# The expressions of the families that came later, by type, and the families:
+# names, type and switches, as `families` gives them.
+LATER_PATTERNS = {
+    # Llama 3's without the English contractions.
+    "BILGE": [
+        "[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*"
+        "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+    ],
+}
+LATER = [
+    (["bilge"], "BILGE", []),
+    (["qwen4"], "QWEN35", ["ignore_merges"]),
+]
 
 
 def cpp_strings(text):
@@ -150,7 +166,8 @@ def main():
         sys.exit("usage: python3 tools/gen_pretok.py path/to/llama.cpp")
     source = (Path(sys.argv[1]) / "src" / "llama-vocab.cpp").read_text(encoding="utf-8")
     by_type = patterns_by_type(source)
-    groups = families(source, by_type)
+    by_type.update({kind: (patterns, False) for kind, patterns in LATER_PATTERNS.items()})
+    groups = families(source, by_type) + LATER
 
     print("//! The pre-tokenizer of every BPE family llama.cpp knows.")
     print("//!")
@@ -178,7 +195,7 @@ def main():
         for pattern in patterns:
             print(f"            {rust_string(ascii_pattern(pattern))},")
         print("        ],")
-        for field in ["ignore_merges", "add_bos", "escape_spaces", "no_bos"]:
+        for field in ["ignore_merges", "add_bos", "escape_spaces"]:
             print(f"        {field}: {'true' if field in switches else 'false'},")
         print(f"        raw_bytes: {'true' if raw else 'false'},")
         print("    },")

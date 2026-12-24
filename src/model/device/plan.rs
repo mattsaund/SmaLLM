@@ -78,6 +78,10 @@ pub fn plan(
     if !model.adapters().is_empty() {
         return Err(unsupported("adapters"));
     }
+    let mut tensors = model.gguf().tensors().iter();
+    if tensors.any(|tensor| tensor.fold.is_some()) {
+        return Err(unsupported("weights that are stored folded"));
+    }
     // The last layers, as far as the GPU knows them and a cut is possible.
     let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
     // A control vector adds to the output of blocks.

@@ -350,7 +350,9 @@ jobs:
             version: '6.4.2'
             # Its packages want each other's newest versions.
             prepare: pkg upgrade -y
-          - { name: illumos (OmniOS), os: omnios, version: r151056 }
+          # It lends out no memory that it does not have, so a compiler that
+          # starts the linker needs its own size once more.
+          - { name: illumos (OmniOS), os: omnios, version: r151056, memory: 12G }
           - { name: Haiku, os: haiku, version: r1beta6 }
     steps:
       - uses: actions/checkout@v7
@@ -365,7 +367,7 @@ jobs:
         with:
           operating_system: ${{ matrix.os }}
           version: ${{ matrix.version }}
-          memory: 8G
+          memory: ${{ matrix.memory || '8G' }}
           cpu_count: 4
           shell: sh
 

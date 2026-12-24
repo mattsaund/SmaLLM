@@ -22,9 +22,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::vision::{Conv, convolve};
+use super::convolve::Conv;
+use super::convolve::rows_of_bands;
+use super::vision::convolve;
 use super::vit::{self, Activation, Pass, Vit};
-use super::whisper::gelu_exact;
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media, Norm};
@@ -152,9 +153,7 @@ impl Dots3Audio {
         let hidden = self.up.rows;
         let mut middle = vec![0.0f32; rows * hidden];
         vit::multiply(projector, &normed, d, &mut [(&self.up, &mut middle)]);
-        middle
-            .iter_mut()
-            .for_each(|value| *value = gelu_exact(*value));
+        vit::activate(projector, Activation::GeluErf, &mut middle);
         let mut out = vec![0.0f32; rows * self.down.rows];
         vit::multiply(projector, &middle, hidden, &mut [(&self.down, &mut out)]);
         Ok(Arc::new(Media::new(out, self.width(), Layout::Line, id)?))
@@ -184,23 +183,18 @@ impl Dots3Audio {
         for conv in &self.convs {
             let (y, (w, h)) = convolve(projector, &x, (across, down), conv, 2, 1);
             (x, across, down) = (y, w, h);
-            x.iter_mut().for_each(|value| *value = gelu_exact(*value));
+            vit::activate(projector, Activation::GeluErf, &mut x);
         }
         // Each row's features, a channel's bands after another's, as the
         // reference flattens them.
         let channels = self.convs[2].kernels.rows;
         let features = channels * down;
         let offset = start / FRAMES_PER_ROW;
-        let mut flat = vec![0.0f32; range.len() * features];
-        for (row, out) in range.clone().zip(flat.chunks_mut(features)) {
-            let column = row - offset;
-            for band in 0..down {
-                let place = &x[(band * across + column) * channels..][..channels];
-                for (channel, &value) in place.iter().enumerate() {
-                    out[channel * down + band] = value;
-                }
-            }
-        }
+        let first = range.start - offset;
+        let steps = (range.len(), down);
+        let flat = rows_of_bands(projector, &x, steps, channels, |row, band| {
+            band * across + first + row
+        });
         drop(x);
         let mut out = vec![0.0f32; range.len() * self.conv_out.rows];
         vit::multiply(

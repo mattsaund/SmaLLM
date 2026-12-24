@@ -5,7 +5,7 @@ use smallm::chat::ToolCall;
 use smallm::generate::{Choice, Finish, Stats};
 use smallm::json::Json;
 
-use smallm::request::{Kind, calls_json};
+use smallm::request::{CallNews, Kind, calls_json};
 
 /// What was generated, as far as a response reports it.
 #[derive(Clone, Default)]
@@ -42,6 +42,8 @@ pub struct Envelope<'a> {
     pub model: &'a str,
     pub kind: Kind,
     pub tokenizer: &'a Tokenizer,
+    /// Whether the probabilities are those after the sampling steps.
+    pub drawn: bool,
 }
 
 impl Envelope<'_> {
@@ -54,8 +56,8 @@ impl Envelope<'_> {
         ]
     }
 
-    /// A whole, unstreamed response.
-    pub fn complete(&self, answers: &[(Answer, Stats)]) -> Json {
+    /// A whole, unstreamed response, with `each` answers to each prompt.
+    pub fn complete(&self, answers: &[(Answer, Stats)], each: usize) -> Json {
         let object = match self.kind {
             Kind::Chat => "chat.completion",
             Kind::Text => "text_completion",
@@ -66,7 +68,7 @@ impl Envelope<'_> {
         let mut members = self.base(object);
         members.push(("choices".to_string(), choices));
         let all: Vec<&Stats> = answers.iter().map(|(_, stats)| stats).collect();
-        members.push(("usage".to_string(), usage(&all)));
+        members.push(("usage".to_string(), usage(&all, each)));
         members.extend(all.first().map(|s| ("timings".to_string(), timings(s))));
         Json::Object(members)
     }
@@ -91,7 +93,7 @@ impl Envelope<'_> {
                     message.push(("reasoning_content".to_string(), reasoning));
                 }
                 if !answer.calls.is_empty() {
-                    message.push(("tool_calls".to_string(), calls_json(&answer.calls, false)));
+                    message.push(("tool_calls".to_string(), calls_json(&answer.calls)));
                 }
                 ("message", Json::Object(message))
             }
@@ -155,28 +157,8 @@ impl Envelope<'_> {
         let number = |value: f32| Json::Number(f64::from(value));
         match self.kind {
             Kind::Chat => {
-                // The token, as text, as a number and in bytes.
-                let spell = |token: u32, log_probability: f32| {
-                    let mut bytes = Vec::new();
-                    self.tokenizer.append_piece(token, true, &mut bytes);
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    let bytes = bytes.iter().map(|&byte| Json::Number(f64::from(byte)));
-                    vec![
-                        ("id".to_string(), Json::Number(f64::from(token))),
-                        ("token".to_string(), Json::string(text)),
-                        ("bytes".to_string(), Json::Array(bytes.collect())),
-                        ("logprob".to_string(), number(log_probability)),
-                    ]
-                };
-                let content = tokens.iter().filter_map(|scored| {
-                    let choice = scored.choice.as_ref()?;
-                    let mut members = spell(choice.token, choice.log_probability);
-                    let top = choice.top.iter();
-                    let top = top.map(|&(token, value)| Json::Object(spell(token, value)));
-                    members.push(("top_logprobs".to_string(), Json::Array(top.collect())));
-                    Some(Json::Object(members))
-                });
-                Json::object([("content", Json::Array(content.collect()))])
+                let content = probabilities(self.tokenizer, tokens, self.drawn);
+                Json::object([("content", content)])
             }
             Kind::Text => {
                 let text = |token: u32| {
@@ -213,9 +195,26 @@ impl Envelope<'_> {
         }
     }
 
-    /// One event of a streamed chat answer that carries tool calls.
-    pub fn calls_chunk(&self, index: usize, calls: &[ToolCall]) -> Json {
-        let delta = Json::object([("tool_calls", calls_json(calls, true))]);
+    /// One event of a streamed chat answer that carries what is new of its
+    /// tool calls: for the first part of one its id and name as well.
+    pub fn calls_chunk(&self, index: usize, news: &[CallNews<'_>]) -> Json {
+        let calls = news.iter().map(|news| {
+            let number = ("index", Json::Number(news.index as f64));
+            let arguments = ("arguments", Json::string(news.arguments));
+            match news.first {
+                true => Json::object([
+                    number,
+                    ("id", Json::string(&news.call.id)),
+                    ("type", Json::string("function")),
+                    (
+                        "function",
+                        Json::object([("name", Json::string(&news.call.name)), arguments]),
+                    ),
+                ]),
+                false => Json::object([number, ("function", Json::object([arguments]))]),
+            }
+        });
+        let delta = Json::object([("tool_calls", Json::Array(calls.collect()))]);
         let choice = Json::object([
             ("index", Json::Number(index as f64)),
             ("delta", delta),
@@ -240,7 +239,7 @@ impl Envelope<'_> {
     }
 
     /// The closing event that carries token counts, when a client asks.
-    pub fn usage_chunk(&self, stats: &[&Stats]) -> Json {
+    pub fn usage_chunk(&self, stats: &[&Stats], each: usize) -> Json {
         let object = if self.kind == Kind::Chat {
             "chat.completion.chunk"
         } else {
@@ -248,19 +247,66 @@ impl Envelope<'_> {
         };
         let mut members = self.base(object);
         members.push(("choices".to_string(), Json::Array(Vec::new())));
-        members.push(("usage".to_string(), usage(stats)));
+        members.push(("usage".to_string(), usage(stats, each)));
         Json::Object(members)
     }
 }
 
-fn usage(answers: &[&Stats]) -> Json {
-    // Several answers to one request share its prompt.
-    let prompt = answers.first().map_or(0, |stats| stats.prompt_tokens);
+/// How likely the model found each of `tokens`, and the most likely ones in
+/// its place, in the shape that llama.cpp's own API and OpenAI's chats share.
+/// A token is given as text, as a number and in bytes. The probabilities
+/// after the sampling steps, `drawn`, are not logarithms, and have names of
+/// their own.
+pub fn probabilities(tokenizer: &Tokenizer, tokens: &[Scored], drawn: bool) -> Json {
+    let names = match drawn {
+        true => ("prob", "top_probs"),
+        false => ("logprob", "top_logprobs"),
+    };
+    let spell = |token: u32, log_probability: f32| {
+        let value = match drawn {
+            true => log_probability.exp(),
+            false => log_probability,
+        };
+        let mut bytes = Vec::new();
+        tokenizer.append_piece(token, true, &mut bytes);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let bytes = bytes.iter().map(|&byte| Json::Number(f64::from(byte)));
+        vec![
+            ("id".to_string(), Json::Number(f64::from(token))),
+            ("token".to_string(), Json::string(text)),
+            ("bytes".to_string(), Json::Array(bytes.collect())),
+            (names.0.to_string(), Json::Number(f64::from(value))),
+        ]
+    };
+    let content = tokens.iter().filter_map(|scored| {
+        let choice = scored.choice.as_ref()?;
+        let mut members = spell(choice.token, choice.log_probability);
+        let top = choice.top.iter();
+        let top = top.map(|&(token, value)| Json::Object(spell(token, value)));
+        members.push((names.1.to_string(), Json::Array(top.collect())));
+        Some(Json::Object(members))
+    });
+    Json::Array(content.collect())
+}
+
+/// The tokens that a request read and had written. The `each` answers to one
+/// prompt share it, and the first of them is the one that read it. The cached
+/// tokens are those that were in its context before.
+fn usage(answers: &[&Stats], each: usize) -> Json {
+    let count = |tokens: usize| Json::Number(tokens as f64);
+    let firsts = || answers.iter().step_by(each);
+    let read: usize = firsts().map(|stats| stats.prompt_tokens).sum();
+    let cached = firsts().map(|stats| stats.reused_tokens).sum();
     let generated: usize = answers.iter().map(|stats| stats.generated_tokens).sum();
+    let reasoning = answers.iter().map(|stats| stats.reasoning_tokens).sum();
+    let details = Json::object([("cached_tokens", count(cached))]);
+    let written = Json::object([("reasoning_tokens", count(reasoning))]);
     Json::object([
-        ("prompt_tokens", Json::Number(prompt as f64)),
-        ("completion_tokens", Json::Number(generated as f64)),
-        ("total_tokens", Json::Number((prompt + generated) as f64)),
+        ("prompt_tokens", count(read)),
+        ("completion_tokens", count(generated)),
+        ("total_tokens", count(read + generated)),
+        ("prompt_tokens_details", details),
+        ("completion_tokens_details", written),
     ])
 }
 
@@ -315,6 +361,16 @@ pub fn finish_reason(finish: Finish) -> &'static str {
     }
 }
 
+/// An object whose members are only known as it is made.
+pub fn object<'n>(members: impl IntoIterator<Item = (&'n str, Json)>) -> Json {
+    let members = members.into_iter();
+    Json::Object(
+        members
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+    )
+}
+
 pub fn error_json(message: &str) -> Json {
     let kind = Json::string("invalid_request_error");
     Json::object([(
@@ -344,7 +400,9 @@ pub fn to_base64(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use smallm::request::SentCalls;
+
     use super::*;
 
     #[test]
@@ -366,7 +424,7 @@ mod tests {
     use std::time::Duration;
 
     /// A tokenizer of four tokens: the three that are special, and "ab".
-    fn tokenizer() -> Tokenizer {
+    pub fn tokenizer() -> Tokenizer {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
         bytes.extend(0u64.to_le_bytes());
@@ -403,10 +461,12 @@ mod tests {
             reused_tokens: 0,
             prompt_time: Duration::ZERO,
             generated_tokens: 3,
+            reasoning_tokens: 2,
             generate_time: Duration::ZERO,
             guessed_tokens: 0,
             accepted_tokens: 0,
             finish: Finish::Length,
+            stop: None,
             context_tokens: 8,
             context_size: 64,
             dropped_tokens: 0,
@@ -423,8 +483,9 @@ mod tests {
             model: "m",
             kind: Kind::Chat,
             tokenizer: &tokenizer,
+            drawn: false,
         };
-        let full = chat.complete(&[(answer("hi", ""), stats())]);
+        let full = chat.complete(&[(answer("hi", ""), stats())], 1);
         assert_eq!(
             full.get("object").unwrap().as_str(),
             Some("chat.completion")
@@ -438,7 +499,7 @@ mod tests {
                 .get("reasoning_content")
                 .is_none()
         );
-        let thought = chat.complete(&[(answer("hi", "plan"), stats())]);
+        let thought = chat.complete(&[(answer("hi", "plan"), stats())], 1);
         let message = thought.get("choices").unwrap().as_array().unwrap()[0]
             .get("message")
             .unwrap();
@@ -501,8 +562,9 @@ mod tests {
             model: "m",
             kind: Kind::Text,
             tokenizer: &tokenizer,
+            drawn: false,
         };
-        let full = text.complete(&[(answer("out", ""), stats())]);
+        let full = text.complete(&[(answer("out", ""), stats())], 1);
         assert_eq!(
             full.get("choices").unwrap().as_array().unwrap()[0]
                 .get("text")
@@ -511,7 +573,7 @@ mod tests {
             Some("out")
         );
         assert!(
-            text.usage_chunk(&[&stats()])
+            text.usage_chunk(&[&stats()], 1)
                 .get("choices")
                 .unwrap()
                 .as_array()
@@ -529,6 +591,7 @@ mod tests {
             model: "m",
             kind,
             tokenizer: &tokenizer,
+            drawn: false,
         };
         let choice = Choice {
             token: 3,
@@ -555,7 +618,7 @@ mod tests {
         // They are part of the choice, whole or streamed.
         let mut whole = answer("ab", "");
         whole.tokens = Some(vec![Scored::from(&choice)]);
-        let full = envelope(Kind::Text).complete(&[(whole.clone(), stats())]);
+        let full = envelope(Kind::Text).complete(&[(whole.clone(), stats())], 1);
         let choice = &full.get("choices").unwrap().as_array().unwrap()[0];
         assert!(choice.get("logprobs").unwrap().get("tokens").is_some());
         let chunk = envelope(Kind::Chat).chunk(0, None, Some("ab"), Some(chat), None);
@@ -572,6 +635,7 @@ mod tests {
             model: "m",
             kind: Kind::Chat,
             tokenizer: &tokenizer,
+            drawn: false,
         };
         let call = ToolCall {
             id: "a1".to_string(),
@@ -580,7 +644,7 @@ mod tests {
         };
         let mut whole = answer("", "");
         whole.calls.push(call.clone());
-        let full = envelope.complete(&[(whole.clone(), stats())]);
+        let full = envelope.complete(&[(whole.clone(), stats())], 1);
         let choice = &full.get("choices").unwrap().as_array().unwrap()[0];
         let message = choice.get("message").unwrap();
         assert_eq!(message.get("content"), Some(&Json::Null));
@@ -588,11 +652,28 @@ mod tests {
             message.get("tool_calls").unwrap().to_text(),
             r#"[{"id":"a1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]"#
         );
-        let chunk = envelope.calls_chunk(0, &[call]).to_text();
-        assert!(
-            chunk.contains(r#""delta":{"tool_calls":[{"index":0,"id":"a1""#),
-            "{chunk}"
-        );
+        // A stream sends each part of a call once.
+        let mut sent = SentCalls::default();
+        let mut begun = call.clone();
+        begun.arguments.truncate(4);
+        for (calls, wanted) in [
+            (
+                vec![begun],
+                r#"{"index":0,"id":"a1","type":"function","function":{"name":"f","arguments":"{\"x\""}}"#,
+            ),
+            (
+                vec![call.clone()],
+                r#"{"index":0,"function":{"arguments":":1}"}}"#,
+            ),
+            (
+                vec![call.clone(), call],
+                r#"{"index":1,"id":"a1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}"#,
+            ),
+        ] {
+            let chunk = envelope.calls_chunk(0, &sent.news(&calls)).to_text();
+            let wanted = format!(r#""delta":{{"tool_calls":[{wanted}]}}"#);
+            assert!(chunk.contains(&wanted), "{chunk}");
+        }
         assert_eq!(finish_reason(Finish::Calls), "tool_calls");
     }
 

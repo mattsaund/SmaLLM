@@ -26,12 +26,11 @@ use std::ops::Range;
 
 use super::hyper::HyperScratch;
 use super::mamba::convolve_part;
-use super::{Pass, Phase, SharedOutput, each_row, read_row, rms_norm_in_place, rms_norm_unit};
+use super::{Pass, Phase, SharedOutput, each_row, rms_norm_in_place, rms_norm_unit};
 use crate::kernels::Kernels;
-use crate::model::engram::{EngramLayerWeights, EngramTable};
+use crate::model::engram::EngramLayerWeights;
 use crate::model::matmul::Target;
 use crate::model::media::is_media;
-use crate::tensor::f16::e4m3_to_f32;
 
 /// What Hy 4 Flash's norms divide by at least.
 const NORM_EPS: f32 = f32::EPSILON;
@@ -76,7 +75,7 @@ impl Pass<'_, '_> {
         // take nothing from the table.
         s.rows.resize(rows.len() * wide, 0.0);
         let (mut picked, mut known) = (Vec::new(), vec![true; rows.len()]);
-        // Rows of media pass through untouched, as the models' codes shut
+        // Rows of media pass through untouched where the models' codes shut
         // their gates (DeepSeek V4.1, Hy 4 Flash).
         let mut media = vec![false; rows.len()];
         let mut before: Vec<u32> = Vec::new();
@@ -92,18 +91,10 @@ impl Pass<'_, '_> {
                 before.extend(&part.tokens[at.saturating_sub(engram.tokens)..at]);
                 let known = &mut known[row - rows.start];
                 *known = engram.hash(own, part.tokens[at], &before, &mut picked);
-                media[row - rows.start] = is_media(part.tokens[at]);
+                media[row - rows.start] = is_media(part.tokens[at]) && !engram.reads_media();
                 let out = &mut s.rows[(row - rows.start) * wide..][..wide];
                 for (&number, out) in picked.iter().zip(out.chunks_exact_mut(width)) {
-                    match &table.table {
-                        EngramTable::Rows(matrix) => read_row(map, matrix, number, out),
-                        EngramTable::Bytes(start) => {
-                            let bytes = &map.as_slice()[start + number * width..][..width];
-                            for (out, &byte) in out.iter_mut().zip(bytes) {
-                                *out = e4m3_to_f32(byte);
-                            }
-                        }
-                    }
+                    table.table.read(map, number, out);
                 }
                 if table.scale != 1.0 {
                     out.iter_mut().for_each(|value| *value *= table.scale);
@@ -163,11 +154,12 @@ impl Pass<'_, '_> {
         });
         if let Some(conv) = &w.conv {
             for part in self.parts.iter_mut() {
-                let state = part.context.recurrent.block(layer);
+                let state = part.context.recurrent.block(layer).state;
                 let (_, state) = state.split_at_mut(state.len() - kept);
                 let kernel = (&conv.kernel[..], &conv.bias[..]);
                 let (history, out) = (&mut s.history, &mut s.convolved);
-                convolve_part(pool, &part.rows, history, kernel, engram.tokens, state, out);
+                let step = engram.tokens;
+                convolve_part(pool, &part.rows, history, kernel, step, (state, None), out);
             }
             for (value, added) in streams.iter_mut().zip(&s.convolved) {
                 *value += added;

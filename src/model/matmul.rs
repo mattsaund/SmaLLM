@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::slice;
 use std::time::{Duration, Instant};
 
-use crate::gguf::Mapping;
+use crate::gguf::{Fold, Mapping};
 use crate::kernels::{self, ActRef, DotQuant4, FloatRows, Kernels, MulFloats, RowDot, Vectors};
 use crate::tensor::quant::{self, Tile};
 use crate::tensor::{Family, TensorType};
@@ -51,9 +51,13 @@ const INLINE_WORK: usize = 128 * 1024;
 /// thread.
 const INLINE_QUANTIZE: usize = 16 * 1024;
 
-/// A batch of at least this many vectors takes the tile route. Below it,
-/// unpacking a row inside each dot product costs less than decoding it up
-/// front.
+/// The same for folding inputs, which takes several times as long for each
+/// element.
+const INLINE_FOLD: usize = 4 * 1024;
+
+/// A batch of at least this many vectors takes the tile route, where it may
+/// ([`Engine::tiles`]). Below it, unpacking a row inside each dot product
+/// costs less than decoding it up front.
 pub const TILE_BATCH: usize = 8;
 
 /// The same for rows of 16-bit floats, which a batch meets widened.
@@ -121,6 +125,11 @@ pub(crate) struct Engine<'a> {
     pub pool: &'a ThreadPool,
     pub map: &'a Mapping,
     pub adapters: &'a Adapters,
+    /// How much of each adapter is added.
+    pub scales: &'a [f32],
+    /// Whether many vectors may take the tile route. It is faster and rounds
+    /// in another way, so a vector gets other digits there than alone.
+    pub tiles: bool,
 }
 
 /// One output of a multiplication: a linear map and where its result goes.
@@ -309,7 +318,9 @@ impl QuantSet {
 pub(crate) struct ActScratch {
     block32: QuantSet,
     block256: QuantSet,
-    /// Time spent quantizing, gathered while `timing` is on.
+    /// The input as folded weights read it ([`Fold`]).
+    folded: Vec<f32>,
+    /// Time spent folding and quantizing, gathered while `timing` is on.
     timing: bool,
     quantize_time: Duration,
 }
@@ -321,7 +332,7 @@ impl ActScratch {
         self.quantize_time = Duration::ZERO;
     }
 
-    /// Time spent quantizing since timing was turned on.
+    /// Time spent quantizing and folding inputs since timing was turned on.
     pub fn quantize_time(&self) -> Duration {
         self.quantize_time
     }
@@ -612,7 +623,8 @@ impl Engine<'_> {
     /// Applies every target's linear map to every vector of `x`.
     ///
     /// `x` holds vectors of `cols` elements back to back. Each target's
-    /// `out` receives one row per vector.
+    /// `out` receives one row per vector. The targets may be left in another
+    /// order.
     pub fn multiply(
         &self,
         scratch: &mut ActScratch,
@@ -620,10 +632,73 @@ impl Engine<'_> {
         cols: usize,
         targets: &mut [Target<'_>],
     ) {
-        let count = x.len() / cols;
-        if count == 0 || targets.is_empty() {
+        if x.is_empty() || targets.is_empty() {
             return;
         }
+        let fold = |target: &Target<'_>| target.linear.matrix.fold;
+        if targets.iter().all(|target| fold(target).is_none()) {
+            self.products(scratch, x, cols, targets);
+        } else {
+            // Weights that are folded the same way read the same input.
+            targets.sort_by_key(fold);
+            let mut folded = std::mem::take(&mut scratch.folded);
+            for group in targets.chunk_by_mut(|a, b| fold(a) == fold(b)) {
+                let input = match fold(&group[0]) {
+                    Some(fold) => self.folded(scratch, fold, x, cols, &mut folded),
+                    None => x,
+                };
+                self.products(scratch, input, cols, group);
+            }
+            scratch.folded = folded;
+        }
+        // Adapters are not folded.
+        if self.scales.iter().any(|&scale| scale != 0.0) {
+            self.adapt(x, cols, targets);
+        }
+    }
+
+    /// Folds every vector of `x` in the way of `fold`, into `out`.
+    fn folded<'o>(
+        &self,
+        scratch: &mut ActScratch,
+        fold: Fold,
+        x: &[f32],
+        cols: usize,
+        out: &'o mut Vec<f32>,
+    ) -> &'o [f32] {
+        let start = scratch.timing.then(Instant::now);
+        out.resize(x.len(), 0.0);
+        let shared = SharedOutput(out.as_mut_ptr());
+        let one = |index: usize| {
+            // SAFETY: the output has a row for every vector, and each vector is
+            // handed to one thread.
+            let row = unsafe { shared.slice(index * cols, cols) };
+            fold.input(self.kernels, self.map, &x[index * cols..][..cols], row);
+        };
+        let count = x.len() / cols;
+        if x.len() <= INLINE_FOLD {
+            (0..count).for_each(one);
+        } else {
+            let grain = (INLINE_FOLD / 2 / cols).max(1);
+            self.pool
+                .ranges(count, grain, &|range| range.for_each(&one));
+        }
+        if let Some(start) = start {
+            scratch.quantize_time += start.elapsed();
+        }
+        out
+    }
+
+    /// [`multiply`](Self::multiply) with the weights as they are stored, and
+    /// without adapters.
+    fn products(
+        &self,
+        scratch: &mut ActScratch,
+        x: &[f32],
+        cols: usize,
+        targets: &mut [Target<'_>],
+    ) {
+        let count = x.len() / cols;
         assert_eq!(x.len(), count * cols);
         let inputs = |target: &Target<'_>| target.inputs.clone().unwrap_or(0..count);
 
@@ -641,6 +716,7 @@ impl Engine<'_> {
         let tiles = |target: &Target<'_>| {
             !exact
                 && height > 0
+                && self.tiles
                 && inputs(target).len() >= TILE_BATCH
                 && target.linear.matrix.ty.family() != Family::Float
         };
@@ -721,6 +797,15 @@ impl Engine<'_> {
         self.pool.ranges(total_rows, grain, &|range| job.run(range));
 
         for target in targets.iter_mut() {
+            let (matrix, first) = (&target.linear.matrix, target.linear.first_row);
+            if matrix.scales.is_some() {
+                let rows = first..first + target.linear.rows;
+                let scales: Vec<f32> = rows.map(|row| matrix.scale(self.map, row)).collect();
+                for row in target.out.chunks_exact_mut(scales.len()) {
+                    let pairs = row.iter_mut().zip(&scales);
+                    pairs.for_each(|(value, scale)| *value *= scale);
+                }
+            }
             if let Some(bias) = &target.linear.bias {
                 for row in target.out.chunks_exact_mut(target.linear.rows) {
                     for (value, bias) in row.iter_mut().zip(bias) {
@@ -728,9 +813,6 @@ impl Engine<'_> {
                     }
                 }
             }
-        }
-        if !self.adapters.is_empty() {
-            self.adapt(x, cols, targets);
         }
     }
 
@@ -742,13 +824,17 @@ impl Engine<'_> {
             let first = target.inputs.as_ref().map_or(0, |inputs| inputs.start);
             let count = target.out.len() / rows.max(1);
             for delta in self.adapters.of(&target.linear.matrix) {
+                let gain = delta.gain(self.scales);
+                if gain == 0.0 {
+                    continue;
+                }
                 let out = SharedOutput(target.out.as_mut_ptr());
                 let one = |index: usize| {
                     let input = &x[(first + index) * cols..][..cols];
                     // SAFETY: the output has a row for every vector, and
                     // each vector is handed to one thread.
                     let out = unsafe { out.slice(index * rows, rows) };
-                    delta.add(self.kernels, input, first_row, out);
+                    delta.add(self.kernels, gain, input, first_row, out);
                 };
                 let work = delta.rank() * (cols + rows);
                 let grain = rows_per_chunk(count, work, self.pool.threads());
@@ -776,7 +862,7 @@ mod tests {
     use super::*;
     use crate::model::Matrix;
     use crate::tensor::f16::f32_to_f16;
-    use crate::testing::Rng;
+    use crate::testing::{Rng, f32_to_e4m3};
 
     /// A matrix of floats gives each vector of a batch the bits it gives
     /// the vector alone, and those are the products, whatever the backend.
@@ -789,17 +875,23 @@ mod tests {
         for (rows, cols) in [(5, 24), (70, 1024), (37, 2500)] {
             let weights = rng.floats(rows * cols, -1.0, 1.0);
             let x = rng.floats(11 * cols, -1.0, 1.0);
-            for ty in [TensorType::F32, TensorType::F16, TensorType::BF16] {
+            for ty in [
+                TensorType::F32,
+                TensorType::F16,
+                TensorType::BF16,
+                TensorType::F8E4M3,
+            ] {
                 let bytes: Vec<u8> = match ty {
                     TensorType::F32 => weights.iter().flat_map(|w| w.to_le_bytes()).collect(),
                     TensorType::F16 => weights
                         .iter()
                         .flat_map(|&w| f32_to_f16(w).to_le_bytes())
                         .collect(),
-                    _ => weights
+                    TensorType::BF16 => weights
                         .iter()
                         .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
                         .collect(),
+                    _ => weights.iter().map(|&w| f32_to_e4m3(w)).collect(),
                 };
                 let mut stored = vec![0.0; rows * cols];
                 quant::dequantize_row(ty, &bytes, &mut stored);
@@ -810,6 +902,8 @@ mod tests {
                         cols,
                         offset: 0,
                         row_bytes: ty.row_bytes(cols).unwrap(),
+                        scales: None,
+                        fold: None,
                     },
                     first_row: 0,
                     rows,
@@ -822,6 +916,8 @@ mod tests {
                         pool: &pool,
                         map: &map,
                         adapters: &adapters,
+                        scales: &[],
+                        tiles: true,
                     };
                     let mut acts = ActScratch::default();
                     let mut together = vec![0.0; 11 * rows];

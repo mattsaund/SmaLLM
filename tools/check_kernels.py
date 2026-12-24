@@ -39,6 +39,15 @@ ALLOWED = re.compile(
     r"|quant::decode_|scalar::to_q8|f16::f32_to_f16|OnceLock|low::tables|store_low_scales"
 )
 
+# What one kernel may call and no other, since it does so once for a whole row
+# or more. `softmax` leaves its row to `softmax_part`. `mix_rows_q4` unpacks
+# about 4096 values at a time and leaves them to the kernel for 8-bit integers.
+# It takes memory only where a row alone has more values than that.
+ONCE = {
+    "softmax": re.compile(r"::softmax_part$"),
+    "mix_rows_q4": re.compile(r"::mix_rows_q8$|Vec<(?:f32|i8)>>::resize$|^free$"),
+}
+
 HEADER = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 # `call` on x86, `bl` on ARM, to a function with a name. The calls without
 # one go through the table of addresses, to `memset` and `memcpy`.
@@ -59,7 +68,8 @@ def main() -> int:
             if kernel:
                 kernels.add(kernel)
         elif kernel and (call := CALL.search(line)):
-            if not ALLOWED.search(call[1]):
+            once = ONCE.get(kernel)
+            if not ALLOWED.search(call[1]) and not (once and once.search(call[1])):
                 calls.append((kernel, call[1]))
     for kernel, target in sorted(set(calls)):
         print(f"{kernel} calls {target}")
