@@ -5,6 +5,21 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **Reasoning is told from the answer for models with marks of their own.** The
+  marks are read off a model's chat template, as those of tool calls are. So
+  what Ministral 3, Granite 3.3, Hunyuan, RWKV-7 G1, Kimi K3, Seed-OSS, Hy 3,
+  Solar Open, Olala, Apertus, Apriel and Cohere's models think is no longer
+  shown as part of the answer. Marks may be a token each, have words between
+  them, or be spelled in letters, and what stands around the answer, such as
+  Granite's `<response>`, is left out as well. With a JSON schema or a grammar such
+  a model may think first now. The first four were tried with real models, the
+  others by their templates.
+- **`--think` and `reasoning_effort` work with more models.** What each choice does
+  is tried on the template when it loads. Qwen 4 and Hy 3 refused a medium effort,
+  which was an error. An effort that a template does not know becomes the nearest
+  one that it does. Off works for Seed-OSS, Solar Open, Olala, MiniMax M3 and
+  Cohere's mixture of experts too, and is the least effort for NemoChonk, which
+  always thinks. `/api/show` lists thinking only for models that do.
 - **Reverb speaks** German, English, Spanish, French, Italian, Polish and
   Portuguese, in 16 voices of its file or in that of a recording:
   `smallm speak Reverb-TTS "Hello there." --voice me.wav --voice-text "What I say

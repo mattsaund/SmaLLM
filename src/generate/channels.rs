@@ -1,5 +1,10 @@
 //! Tells a model's reasoning from its answer.
 
+use std::collections::VecDeque;
+
+use super::marks::{Spelled, ending};
+use crate::chat::Marks;
+use crate::chat::thoughts::pieces;
 use crate::tokenizer::Tokenizer;
 
 /// What a piece of output belongs to.
@@ -17,7 +22,8 @@ const TO: &str = "to=";
 const OTHERS: [&str; 3] = ["self", "user", "commentary"];
 
 /// Follows which part of its output a model is writing: its reasoning or
-/// its answer. Five conventions are known.
+/// its answer. Five conventions are known, and other marks are learned from the
+/// model's template ([`Marks`]).
 ///
 /// - `<think>` and `</think>` around the reasoning (Qwen3, DeepSeek R1).
 ///   A prompt may open the reasoning itself, and then the model starts
@@ -49,8 +55,15 @@ pub(super) struct Channels {
     /// Whether the reasoning is over: the model has ended it, or the prompt
     /// did for a model that is not to think.
     closed: bool,
-    /// K2 Horizon's `<ifm|tool_calls>`, which ends the reasoning too.
+    /// The mark of calls that ends the reasoning too: K2 Horizon's
+    /// `<ifm|tool_calls>`, or the one in [`Marks::call`].
     cut: Option<u32>,
+    /// What the template writes between the reasoning and the answer, with the
+    /// token in it that ends the reasoning.
+    between: Option<(u32, String)>,
+    /// Marks that are more than a token each, and what they have sorted.
+    spelled: Option<Spelled>,
+    sorted: VecDeque<(Vec<u8>, To)>,
     /// Gemma 4's `<|channel>` and `<channel|>`.
     gemma: Option<(u32, u32)>,
     /// True while the name line of a Gemma 4 channel is read.
@@ -81,9 +94,14 @@ pub(super) struct Channels {
 
 impl Channels {
     /// Finds the markers in `tokenizer`. `prompt` tells whether the model
-    /// starts inside its reasoning. A disabled router passes all text on
-    /// as answer.
-    pub fn new(tokenizer: &Tokenizer, prompt: &[u32], enabled: bool) -> Channels {
+    /// starts inside its reasoning. `marks` are those of its template, if they
+    /// are known. A disabled router passes all text on as answer.
+    pub fn new(
+        tokenizer: &Tokenizer,
+        prompt: &[u32],
+        marks: Option<&Marks>,
+        enabled: bool,
+    ) -> Channels {
         let find = |text: &str| tokenizer.find(text.as_bytes()).filter(|_| enabled);
         let tags = [
             "think",
@@ -93,7 +111,7 @@ impl Channels {
             "ifm|think_faster",
         ];
         let pair = |tag| find(&format!("<{tag}>")).zip(find(&format!("</{tag}>")));
-        let think: Vec<(u32, u32)> = tags.into_iter().filter_map(pair).collect();
+        let mut think: Vec<(u32, u32)> = tags.into_iter().filter_map(pair).collect();
         let gemma = find("<|channel>").zip(find("<channel|>"));
         let harmony = match (
             find("<|start|>"),
@@ -122,18 +140,57 @@ impl Channels {
             _ => None,
         };
         let harmony = harmony.filter(|_| muse.is_none());
-        let opened = opens_thought(&think, prompt);
-        let to = match opened {
-            Some(_) => To::Reasoning,
-            None => To::Answer,
+        // Those tell more than reasoning, by marks of their own.
+        let is_own = gemma.is_some() || harmony.or(inkling).is_some() || muse.is_some();
+        let marks = marks.filter(|_| enabled && !is_own);
+        // Two tokens are enough where nothing else around them is shown.
+        let hides = |text: &str| {
+            pieces(text).into_iter().all(|(_, piece)| {
+                let token = find(piece).filter(|&token| tokenizer.is_control(token));
+                piece.trim().is_empty() || token.is_some()
+            })
+        };
+        let is_hidden = |marks: &&Marks| hides(&marks.then) && hides(ending(marks, tokenizer));
+        let learned = marks.filter(is_hidden);
+        let learned = learned.and_then(|marks| find(&marks.open).zip(find(&marks.close)));
+        think.extend(learned.filter(|pair| !think.contains(pair)));
+        let between = learned.zip(marks);
+        let between = between.map(|((_, close), marks)| (close, marks.between.clone()));
+        let spelled = marks.filter(|_| learned.is_none());
+        let spelled = spelled.map(|marks| Spelled::new(marks, tokenizer, prompt));
+        if spelled.is_some() {
+            think.clear();
+        }
+        let call = marks
+            .map(|marks| &marks.call)
+            .filter(|call| !call.is_empty());
+        let cut = find("<ifm|tool_calls>").or(call.and_then(|call| find(call)));
+        let opened = opens_thought(&think, cut, prompt);
+        let begun = spelled.as_ref().is_some_and(Spelled::reasoning);
+        let to = match opened.is_some() || begun {
+            true => To::Reasoning,
+            false => To::Answer,
         };
         let mut closers: Vec<u32> = think.iter().map(|&(_, close)| close).collect();
         closers.extend(gemma.map(|(_, close)| close));
+        // What the template writes after those may be there as well.
+        let then = marks.filter(|_| learned.is_some());
+        let then = then.map_or_else(Vec::new, |marks| pieces(&marks.then));
+        let then: Vec<u32> = then
+            .into_iter()
+            .filter_map(|(_, piece)| find(piece))
+            .collect();
+        // The line breaks after an empty thought are none of the answer.
+        let closed = closes_thought((&closers, &then), prompt, tokenizer)
+            || spelled.as_ref().is_some_and(Spelled::is_closed);
         let mut channels = Channels {
             think,
             pair: opened.unwrap_or(0),
-            closed: closes_thought(&closers, prompt, tokenizer),
-            cut: find("<ifm|tool_calls>"),
+            closed,
+            cut,
+            between,
+            spelled,
+            sorted: VecDeque::new(),
             gemma,
             naming: false,
             harmony,
@@ -145,7 +202,7 @@ impl Channels {
             header: None,
             calls: 0,
             called: String::new(),
-            fresh: false,
+            fresh: closed,
         };
         // A prompt may end inside a message, or in the header of one.
         let framed = harmony.or(inkling).map(|[start, .., end]| (start, end));
@@ -165,7 +222,8 @@ impl Channels {
     /// Whether the next token is part of the answer, rather than reasoning
     /// or a header.
     pub fn answering(&self) -> bool {
-        self.to != To::Reasoning && self.header.is_none() && !self.naming
+        let within = self.spelled.as_ref().is_some_and(Spelled::within);
+        self.to != To::Reasoning && self.header.is_none() && !self.naming && !within
     }
 
     /// Whether the next token is part of the reasoning itself.
@@ -210,7 +268,21 @@ impl Channels {
         if let Some([start, message, end]) = self.muse {
             return [vec![end, start], text("assistant to=user"), vec![message]].concat();
         }
-        match (self.gemma, self.think.get(self.pair)) {
+        // As the template writes it, where that is known.
+        let pair = self.think.get(self.pair);
+        let ends = |(close, _): &&(u32, String)| pair.is_some_and(|pair| pair.1 == *close);
+        let between = match &self.spelled {
+            Some(spelled) => Some(spelled.between()),
+            None => self
+                .between
+                .as_ref()
+                .filter(ends)
+                .map(|(_, text)| &text[..]),
+        };
+        if let Some(between) = between {
+            return tokenizer.encode(between, false, true);
+        }
+        match (self.gemma, pair) {
             (Some((_, close)), _) => vec![close],
             // K2 Horizon goes on right after it.
             (None, Some(&(_, close))) if self.cut.is_some() => vec![close],
@@ -236,6 +308,17 @@ impl Channels {
         markers
     }
 
+    /// Whether a mark of more than a token is begun before the answer.
+    pub fn is_marking(&self) -> bool {
+        self.spelled.as_ref().is_some_and(Spelled::is_begun)
+    }
+
+    /// The tokens that go on with it, or that may begin one.
+    pub fn next_of_mark(&self, tokenizer: &Tokenizer) -> Vec<u32> {
+        let spelled = self.spelled.as_ref();
+        spelled.map_or_else(Vec::new, |spelled| spelled.next_tokens(tokenizer))
+    }
+
     /// The tokens that open the reasoning, `<think>` and those like it.
     fn openers(&self) -> Vec<u32> {
         let mut openers: Vec<u32> = self.think.iter().map(|&(open, _)| open).collect();
@@ -249,7 +332,14 @@ impl Channels {
         around.extend(self.openers());
         around.extend(self.think.iter().map(|&(_, close)| close));
         around.extend(self.gemma.map(|(_, close)| close));
+        around.extend(self.spelled.iter().flat_map(Spelled::around));
         around
+    }
+
+    /// The marks around the reasoning that are more than a token each.
+    pub fn marks(&self) -> impl Iterator<Item = &str> {
+        let marks = self.spelled.iter().flat_map(Spelled::marks);
+        marks.filter(|mark| !mark.is_empty())
     }
 
     /// Where the text of `token`, `piece`, goes: `None` to drop it, or the
@@ -374,6 +464,72 @@ impl Channels {
         Some((text, self.to))
     }
 
+    /// Whether the marks are more than a token each. Then [`spell`](Self::spell)
+    /// takes the place of [`route`](Self::route).
+    pub fn spells(&self) -> bool {
+        self.spelled.is_some()
+    }
+
+    /// Adds the text of a token, `whole`, of which nothing may be shown if it is a
+    /// control token. Returns the next text to show and what it belongs to.
+    /// Text that may be the beginning of a mark comes with a later token.
+    pub fn spell(&mut self, whole: &[u8], shown: bool) -> Option<(Vec<u8>, To)> {
+        self.spelled.as_mut()?.push(whole, shown);
+        self.sort(false);
+        self.sorted.pop_front()
+    }
+
+    /// Whether the last token is held back, since it may be part of a mark.
+    pub fn is_unsure(&self) -> bool {
+        self.spelled.as_ref().is_some_and(Spelled::is_unsure)
+    }
+
+    /// Takes out of `waiting` what belongs to tokens that were held back, and that
+    /// the last one showed to be no part of the answer.
+    pub fn forget<T>(&self, waiting: &mut Vec<T>) {
+        if let Some(spelled) = &self.spelled {
+            spelled.forget(waiting);
+        }
+    }
+
+    /// The text that was held back, one part after the other, when the model
+    /// writes no more.
+    pub fn rest(&mut self) -> Option<(Vec<u8>, To)> {
+        // As after one more token, so that those held back count as before it.
+        self.spelled.as_mut()?.push(&[], false);
+        self.sort(true);
+        self.sorted.pop_front()
+    }
+
+    /// Sorts what the marks tell so far, or all there is once the text `ends`.
+    fn sort(&mut self, ends: bool) {
+        while let Some(spelled) = &mut self.spelled {
+            let next = match spelled.next() {
+                None if ends => spelled.rest(),
+                next => next,
+            };
+            let Some((text, reasoning)) = next else {
+                break;
+            };
+            if text.is_empty() {
+                self.think(reasoning);
+                continue;
+            }
+            let text = match self.fresh {
+                true => text.trim_ascii_start(),
+                false => &text,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            self.fresh = false;
+            match self.sorted.back_mut().filter(|(_, to)| *to == self.to) {
+                Some((before, _)) => before.extend_from_slice(text),
+                None => self.sorted.push_back((text.to_vec(), self.to)),
+            }
+        }
+    }
+
     /// Starts a part of the output, reasoning or not.
     fn think(&mut self, reasoning: bool) {
         self.to = match reasoning {
@@ -394,9 +550,12 @@ impl Channels {
 }
 
 /// Which of the pairs `think` is open at the end of `prompt`, as in DeepSeek
-/// R1's prompts: the last of their tags in it is one that opens.
-fn opens_thought(think: &[(u32, u32)], prompt: &[u32]) -> Option<usize> {
-    let mut tags = prompt.iter().rev().filter_map(|&token| {
+/// R1's prompts: the last of their tags in it is one that opens. A call that
+/// began with `cut` ended it.
+fn opens_thought(think: &[(u32, u32)], cut: Option<u32>, prompt: &[u32]) -> Option<usize> {
+    let since = prompt.iter().rposition(|&token| Some(token) == cut);
+    let since = &prompt[since.unwrap_or(0)..];
+    let mut tags = since.iter().rev().filter_map(|&token| {
         let is_tag = |&(open, close): &(u32, u32)| token == open || token == close;
         think.iter().position(is_tag).map(|pair| (pair, token))
     });
@@ -405,15 +564,20 @@ fn opens_thought(think: &[(u32, u32)], prompt: &[u32]) -> Option<usize> {
 }
 
 /// Whether `prompt` ends with reasoning that is over: with one of `closers`, and
-/// nothing but white space after it. Those of models that can think or not end
-/// that way when they are not to.
-fn closes_thought(closers: &[u32], prompt: &[u32], tokenizer: &Tokenizer) -> bool {
+/// nothing but white space and marks of the answer, `then`, after it. Those of
+/// models that can think or not end that way when they are not to.
+fn closes_thought(
+    (closers, then): (&[u32], &[u32]),
+    prompt: &[u32],
+    tokenizer: &Tokenizer,
+) -> bool {
     let is_blank = |token: u32| {
         let mut piece = Vec::new();
         tokenizer.append_piece(token, true, &mut piece);
         !piece.is_empty() && piece.trim_ascii().is_empty()
     };
-    let last = prompt.iter().rev().find(|&&token| !is_blank(token));
+    let mut last = prompt.iter().rev();
+    let last = last.find(|&&token| !is_blank(token) && !then.contains(&token));
     last.is_some_and(|token| closers.contains(token))
 }
 
@@ -447,6 +611,9 @@ pub(super) mod tests {
             pair: 0,
             closed: false,
             cut: None,
+            between: None,
+            spelled: None,
+            sorted: VecDeque::new(),
             gemma: None,
             naming: false,
             harmony,
@@ -653,7 +820,7 @@ pub(super) mod tests {
         // The third is a line break in the letters of these vocabularies.
         let texts = ["a", "b", "\u{10a}", "<think>", "</think>", "<|im_end|>"];
         let tokenizer = tokenizer("qwen2", &texts, 3);
-        let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, true);
+        let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, None, true);
         // The model may think first, also when it did in an earlier turn.
         for prompt in [&[0, 1][..], &[3, 0, 4, 2, 1, 5, 2], &[4, 1]] {
             let router = after(prompt);
@@ -668,7 +835,122 @@ pub(super) mod tests {
                 "{prompt:?}"
             );
             assert!(router.around().contains(&3));
+            // A line break more is not shown.
+            assert_eq!(route(&mut after(prompt), &[(2, "\n"), (0, "a")]).0, "a");
         }
+    }
+
+    /// The marks of a template: around the reasoning, before the answer and after
+    /// it.
+    fn marks([open, close, then, end]: [&str; 4]) -> Marks {
+        Marks {
+            open: open.to_string(),
+            close: close.to_string(),
+            then: then.to_string(),
+            answer: then.to_string(),
+            end: end.to_string(),
+            between: format!("{close}{then}"),
+            call: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_template_s_marks_may_be_a_token_each() {
+        let texts = [
+            "a", "b", "\u{10a}", "[THINK]", "[/THINK]", "<|text|>", "</s>",
+        ];
+        let tokenizer = tokenizer("qwen2", &texts, 3);
+        let mistral = marks(["[THINK]", "[/THINK]", "", "</s>"]);
+        let after = |marks: &Marks, prompt: &[u32]| {
+            let router = Channels::new(&tokenizer, prompt, Some(marks), true);
+            assert!(!router.spells() && router.marks().next().is_none());
+            router
+        };
+        let written = [(3, ""), (0, "a"), (2, "\n"), (4, ""), (2, "\n"), (1, "b")];
+        let mut router = after(&mistral, &[0]);
+        assert_eq!(router.markers(), [3]);
+        assert_eq!(router.closing(&tokenizer), [4]);
+        let (answer, reasoning) = route(&mut router, &written);
+        assert_eq!((answer.as_str(), reasoning.as_str()), ("b", "a\n"));
+        // Nobody knows them without the template.
+        let mut router = Channels::new(&tokenizer, &[0], None, true);
+        assert_eq!(route(&mut router, &written).1, "");
+        // One that begins the answer with a mark as well, which ends the thought
+        // that a prompt is to have none of.
+        let cohere = marks(["[THINK]", "[/THINK]", "<|text|>", "<|text|></s>"]);
+        assert_eq!(after(&cohere, &[0, 3]).closing(&tokenizer), [4, 5]);
+        assert!(after(&cohere, &[0, 3]).reasoning());
+        for prompt in [&[0, 3, 4][..], &[3, 2, 4, 5], &[3, 4, 5, 2]] {
+            assert!(after(&cohere, prompt).markers().is_empty(), "{prompt:?}");
+        }
+        assert_eq!(after(&cohere, &[3, 4, 5, 0]).markers(), [3]);
+        // A call that ends the reasoning by itself, also in an earlier turn.
+        let mut apertus = mistral;
+        apertus.call = "<|text|>".to_string();
+        let mut router = after(&apertus, &[0, 3]);
+        assert_eq!(
+            route(&mut router, &[(0, "a"), (5, "<|text|>"), (1, "b")]).0,
+            "<|text|>b"
+        );
+        assert!(after(&apertus, &[3, 0, 5, 1]).answering());
+    }
+
+    #[test]
+    fn a_template_s_marks_may_have_words() {
+        let texts = [
+            "t",
+            "s",
+            "a",
+            "b",
+            "<|open|>",
+            "<|close|>",
+            "<|sep|>",
+            "<|end|>",
+        ];
+        let tokenizer = tokenizer("qwen2", &texts, 4);
+        let mut kimi = marks([
+            "<|open|>t<|sep|>",
+            "<|close|>",
+            "t<|sep|><|open|>s<|sep|>",
+            "<|close|>s<|sep|><|end|>",
+        ]);
+        kimi.answer = "<|open|>s<|sep|>".to_string();
+        let mut router = Channels::new(&tokenizer, &[2], Some(&kimi), true);
+        assert!(router.spells() && router.answering());
+        assert!(router.next_of_mark(&tokenizer) == [4, 4] && router.around().contains(&5));
+        assert_eq!(router.closing(&tokenizer), [5, 0, 6, 4, 1, 6]);
+        let said = |router: &mut Channels, tokens: &[u32]| {
+            let mut said = Vec::new();
+            for &token in tokens {
+                let whole = tokenizer.token_text(token);
+                said.extend(router.spell(whole, !tokenizer.is_control(token)));
+            }
+            let text = |(text, to)| (String::from_utf8(text).unwrap(), to);
+            let said: Vec<(String, To)> = said.into_iter().map(text).collect();
+            (said, router.answering(), router.reasoning())
+        };
+        let part = |text: &str, to| vec![(text.to_string(), to)];
+        for (tokens, expected) in [
+            (&[4, 0][..], (vec![], false, false)),
+            (&[6], (vec![], false, true)),
+            (&[2], (part("a", To::Reasoning), false, true)),
+            (&[5, 0, 6, 4, 1], (vec![], false, false)),
+            (&[6], (vec![], true, false)),
+            (&[3], (part("b", To::Answer), true, false)),
+        ] {
+            assert_eq!(said(&mut router, tokens), expected, "{tokens:?}");
+            // Each mark goes on as it has to.
+            let next = match tokens {
+                [4, 0] => vec![6],
+                [5, 0, 6, 4, 1] => vec![6],
+                _ => vec![],
+            };
+            assert_eq!(router.next_of_mark(&tokenizer), next, "{tokens:?}");
+            assert_eq!(router.is_marking(), !next.is_empty());
+        }
+        // What stands after the answer is no part of it.
+        assert_eq!(said(&mut router, &[5, 1, 6]).0, vec![]);
+        assert_eq!(router.rest(), None);
     }
 
     #[test]
@@ -682,7 +964,7 @@ pub(super) mod tests {
         ];
         let tokenizer = tokenizer("inkling2", &texts, 1);
         // The parts of a message that a prompt ends in count as well.
-        let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, true);
+        let after = |prompt: &[u32]| Channels::new(&tokenizer, prompt, None, true);
         assert!(after(&[1, 2, 0]).reasoning() && after(&[1, 3, 0]).answering());
         assert!(after(&[1, 2, 0, 4]).answering() && !after(&[1, 2, 0, 4, 1]).answering());
         assert_eq!(after(&[1, 3, 4, 1, 0]).calling(false), Some("a"));
@@ -691,11 +973,11 @@ pub(super) mod tests {
         assert_eq!(after(&[1]).calling(true), Some(""));
         assert_eq!(after(&[1, 3, 0]).calling(true), None);
 
-        let router = Channels::new(&tokenizer, &[], true);
+        let router = Channels::new(&tokenizer, &[], None, true);
         assert_eq!(router.inkling, Some([1, 2, 3, 4]));
         assert!(router.think.is_empty() && router.gemma.is_none() && router.harmony.is_none());
         // A router that is off finds no markers.
-        assert_eq!(Channels::new(&tokenizer, &[], false).inkling, None);
+        assert_eq!(Channels::new(&tokenizer, &[], None, false).inkling, None);
     }
 
     #[test]
@@ -752,16 +1034,16 @@ pub(super) mod tests {
     #[test]
     fn a_prompt_can_open_the_reasoning() {
         let think = [(10, 11)];
-        assert_eq!(opens_thought(&think, &[1, 10, 12]), Some(0));
-        assert_eq!(opens_thought(&think, &[1, 10, 12, 11]), None);
-        assert_eq!(opens_thought(&think, &[10, 11, 10]), Some(0));
-        assert_eq!(opens_thought(&think, &[1, 2]), None);
-        assert_eq!(opens_thought(&[], &[10]), None);
+        assert_eq!(opens_thought(&think, None, &[1, 10, 12]), Some(0));
+        assert_eq!(opens_thought(&think, None, &[1, 10, 12, 11]), None);
+        assert_eq!(opens_thought(&think, None, &[10, 11, 10]), Some(0));
+        assert_eq!(opens_thought(&think, None, &[1, 2]), None);
+        assert_eq!(opens_thought(&[], None, &[10]), None);
         // One of several pairs.
         let think = [(10, 11), (14, 15)];
-        assert_eq!(opens_thought(&think, &[10, 11, 14, 9]), Some(1));
-        assert_eq!(opens_thought(&think, &[14, 9, 15]), None);
-        assert_eq!(opens_thought(&think, &[14, 11]), None);
+        assert_eq!(opens_thought(&think, None, &[10, 11, 14, 9]), Some(1));
+        assert_eq!(opens_thought(&think, None, &[14, 9, 15]), None);
+        assert_eq!(opens_thought(&think, None, &[14, 11]), None);
     }
 
     #[test]

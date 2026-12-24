@@ -16,6 +16,7 @@
 mod calls;
 mod channels;
 mod guess;
+mod marks;
 mod rail;
 mod stream;
 
@@ -23,7 +24,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::chat::{Format, Message, ToolCall};
+use crate::chat::{Format, Marks, Message, ToolCall};
 use crate::error::{Error, Result};
 use crate::grammar::Grammar;
 use crate::media::{self, Attachment};
@@ -100,6 +101,9 @@ pub struct Options {
     /// Tell the model's reasoning from its answer, and leave out the
     /// markers between them. See [`run_tokens_with`].
     pub reasoning: bool,
+    /// The marks around the reasoning that the model's template writes
+    /// ([`Format::marks`]). Without them only the common ones are known.
+    pub marks: Option<Arc<Marks>>,
     /// What to do when the context window is full.
     pub overflow: Overflow,
     /// Tokens at the start of the context that [`Overflow::Middle`] keeps.
@@ -814,9 +818,14 @@ fn run_loop(
     if options.sampler.order.contains(&Step::Infill) {
         sampler = sampler.with_tokens(model.token_bytes());
     }
+    // The model does not think before a call that the prompt has begun.
+    let is_begun = |tools: &Arc<ToolUse>| !tools.begun.is_empty();
+    let marks = options.marks.as_deref();
+    let marks = marks.filter(|_| !options.tools.as_ref().is_some_and(is_begun));
     let mut channels = Channels::new(
         tokenizer,
         prompt.tokens(),
+        marks,
         options.reasoning && !options.show_special,
     );
     if let Some(rail) = &mut rail {
@@ -1022,7 +1031,19 @@ fn run_loop(
             };
             let special = options.show_special || marker;
             tokenizer.append_piece(token, special, &mut piece);
-            let routed = channels.route(token, &piece);
+            let spelled;
+            let routed = match channels.spells() {
+                false => channels.route(token, &piece),
+                true => {
+                    let mut whole = Vec::new();
+                    tokenizer.append_piece(token, true, &mut whole);
+                    spelled = channels.spell(&whole, !piece.is_empty());
+                    if !options.every {
+                        channels.forget(&mut waiting);
+                    }
+                    spelled.as_ref().map(|(text, to)| (&text[..], *to))
+                }
+            };
             if budget.is_some_and(|budget| reasoned >= budget)
                 && channels.reasoning()
                 && closing.is_empty()
@@ -1048,8 +1069,9 @@ fn run_loop(
             let choice = |top| chosen(options, &sampler, logits, token, top);
             let flow = match routed {
                 None => {
-                    let choice = options.probabilities.filter(|_| options.every).map(choice);
-                    waiting.extend(choice);
+                    // It may still turn out to be part of the answer.
+                    let wanted = options.every || channels.is_unsure();
+                    waiting.extend(options.probabilities.filter(|_| wanted).map(choice));
                     Flow::Continue
                 }
                 Some((text, To::Reasoning)) => thoughts.push(text, &mut |text: &str| {
@@ -1153,11 +1175,35 @@ fn run_loop(
             on_piece(Piece::sound(&samples));
         }
     }
+    // Text that might have become a mark did not.
+    let mut finish = finish;
+    while !matches!(finish, Finish::Stop | Finish::Canceled) {
+        let rest = channels.rest();
+        if !options.every {
+            channels.forget(&mut waiting);
+        }
+        let Some((text, to)) = rest else {
+            break;
+        };
+        let (text, stream) = match (to, &mut watcher) {
+            (To::Reasoning, _) => (text, &mut thoughts),
+            (_, Some(watcher)) => (watcher.push(&text), &mut answer),
+            (_, None) => (text, &mut answer),
+        };
+        let is_reasoning = to == To::Reasoning;
+        match stream.push(&text, &mut |text| on_piece(Piece::text(text, is_reasoning))) {
+            Flow::Continue | Flow::Outdented => {}
+            Flow::Stop(index) => {
+                stop = Some(index);
+                finish = Finish::Stop;
+            }
+            Flow::Cancel => finish = Finish::Canceled,
+        }
+    }
     // What was held back for a call is answer, if it turned out to be none.
     let cut = matches!(finish, Finish::Length | Finish::Context);
     let watched = watcher.map(|watcher| watcher.finish(cut));
     let (rest, calls, whole) = watched.unwrap_or_default();
-    let mut finish = finish;
     if !matches!(finish, Finish::Stop | Finish::Canceled) {
         answer.push(&rest, &mut |text: &str| on_piece(Piece::text(text, false)));
         let held = [(&mut thoughts, true), (&mut answer, false)];
@@ -1742,6 +1788,126 @@ mod tests {
             assert_eq!(choice.top.len(), 2);
             assert!(choice.log_probability < 0.0 && choice.top[1].1 <= choice.top[0].1);
         }
+    }
+
+    /// Marks with words in them, for a model that writes them in its own words,
+    /// and what its answer is made of.
+    #[test]
+    fn marks_with_words_tell_reasoning_from_the_answer() {
+        const TAGS: [(usize, &str); 3] = [(30, "<|open|>"), (31, "<|close|>"), (32, "<|sep|>")];
+        let mut spec = TinyModel::new("llama", TensorType::F32);
+        spec.controls = TAGS.to_vec();
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let config = SessionConfig {
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(model, config).unwrap();
+        let marks = Marks {
+            open: "<|open|>w5<|sep|>".to_string(),
+            close: "<|close|>".to_string(),
+            then: "w5<|sep|><|open|>w6<|sep|>".to_string(),
+            answer: "<|open|>w6<|sep|>".to_string(),
+            end: "<|close|>w6<|sep|>".to_string(),
+            between: "<|close|>w5<|sep|><|open|>w6<|sep|>".to_string(),
+            call: String::new(),
+        };
+        let marks = Some(Arc::new(marks));
+        // What closes a thought that takes too long is one of the model's own.
+        let options = Options {
+            max_tokens: 3,
+            reasoning: true,
+            reasoning_budget: Some(2),
+            marks: marks.clone(),
+            sampler: SamplerConfig {
+                temperature: 0.0,
+                logit_bias: [2, 30, 31, 32].map(|id| (id, f32::NEG_INFINITY)).to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stats = run_tokens(&mut session, &[1, 9, 30, 5, 32], &options, |_| true).unwrap();
+        let written = &session.tokens()[7..];
+        assert_eq!(written[..6], [31, 5, 32, 30, 6, 32], "{written:?}");
+        assert_eq!(
+            (stats.generated_tokens, stats.reasoning_tokens),
+            (2 + 6 + 3, 8)
+        );
+        // A grammar has the model write these tokens.
+        let mut run = |written: &[u32]| {
+            let tokens: Vec<String> = written.iter().map(|id| format!("<[{id}]>")).collect();
+            let grammar = format!("root ::= {}", tokens.join(" "));
+            let options = Options {
+                max_tokens: 40,
+                reasoning: true,
+                marks: marks.clone(),
+                probabilities: Some(0),
+                ids: true,
+                grammar: Some(Arc::new(Grammar::parse(&grammar).unwrap())),
+                ..Default::default()
+            };
+            let mut parts = [String::new(), String::new()];
+            let (mut choices, mut ids) = (Vec::new(), Vec::new());
+            let on_piece = |piece: Piece<'_>| {
+                parts[usize::from(!piece.reasoning)].push_str(piece.text);
+                choices.extend(piece.tokens.iter().map(|choice| choice.token));
+                ids.extend_from_slice(piece.ids);
+                true
+            };
+            run_tokens_with(&mut session, &[1, 5, 9], &options, on_piece).unwrap();
+            assert_eq!(ids, written);
+            (parts, choices)
+        };
+        let part = |reasoning: &str, answer: &str| [reasoning.to_string(), answer.to_string()];
+        let thought = [30, 5, 32, 7, 6, 31, 5, 32];
+        let answer = [30, 6, 32, 9, 5, 31, 6, 32];
+        assert_eq!(
+            run(&[thought, answer].concat()),
+            (part("w7w6", "w9w5"), vec![9, 5])
+        );
+        assert_eq!(run(&answer), (part("", "w9w5"), vec![9, 5]));
+        // One that broke off, and an answer without its mark.
+        assert_eq!(run(&answer[..7]), (part("", "w9w5"), vec![9, 5]));
+        assert_eq!(run(&thought[..7]), (part("w7w6", ""), vec![]));
+        assert_eq!(
+            run(&[&thought[..], &[5, 9]].concat()),
+            (part("w7w6", "w5w9"), vec![5, 9])
+        );
+        assert_eq!(run(&[5, 9]), (part("", "w5w9"), vec![5, 9]));
+        // One for the answer alone lets the marks before it through, and nothing
+        // else.
+        let grammar = Some(Arc::new(Grammar::parse("root ::= \"w9w5\"").unwrap()));
+        let (mut thoughtful, mut done) = (0, 0);
+        for seed in 0..80 {
+            let options = Options {
+                max_tokens: 60,
+                reasoning: true,
+                marks: marks.clone(),
+                sampler: SamplerConfig {
+                    temperature: 3.0,
+                    seed,
+                    // Or it might end while it thinks.
+                    logit_bias: vec![(2, f32::NEG_INFINITY)],
+                    ..Default::default()
+                },
+                grammar: grammar.clone(),
+                ..Default::default()
+            };
+            let mut parts = [String::new(), String::new()];
+            let on_piece = |piece: Piece<'_>| {
+                parts[usize::from(!piece.reasoning)].push_str(piece.text);
+                true
+            };
+            let stats = run_tokens_with(&mut session, &[1, 5, 9], &options, on_piece).unwrap();
+            let [thought, answer] = parts;
+            assert!("w9w5".starts_with(&answer), "{thought:?} {answer:?}");
+            if stats.finish == Finish::End {
+                assert_eq!(answer, "w9w5", "{thought:?}");
+                done += 1;
+                thoughtful += usize::from(!thought.is_empty());
+            }
+        }
+        assert!(done > 20 && thoughtful > 5, "{done} {thoughtful}");
     }
 
     /// What a tiny model says at random, for each of many seeds, with a

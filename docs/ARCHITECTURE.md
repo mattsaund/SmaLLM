@@ -712,9 +712,13 @@ The loop in `generate.rs` does the bookkeeping around it:
   between `<think>` tags, in Gemma 4's `<|channel>thought` block, in
   Inkling 2's `<|content_thinking|>` messages, in OpenAI's Harmony format on a
   channel other than the final one or, in Muse's messages, to themselves
-  (`to=self`). A small state machine
-  follows those markers, so the reasoning can be shown faint, sent as its
-  own field, or left out, and the markers never reach the output.
+  (`to=self`). Others have marks of their own, which are read off the model's
+  chat template. A small state machine follows them, so the reasoning can be
+  shown faint, sent as its own field, or left out, and the marks never reach the
+  output. Most marks are a token each. Where the vocabulary has none for them, or
+  they have a word in them such as Kimi K3's `<|open|>think<|sep|>`, their text is
+  followed (`generate/marks.rs`), and held back while it may be the beginning of
+  one.
 
 ### Answers that follow a grammar
 
@@ -754,7 +758,8 @@ same beginning share its work, and a beginning that does not fit skips all
 of them. For Llama 3's 128,256 tokens that takes 0.7 ms on average and 3 ms
 inside a string (Intel Core i7-14700K), and the masks of 64 states are kept.
 
-Reasoning is not constrained, when it is told from the answer. An answer
+Reasoning is not constrained, when it is told from the answer. A mark before
+the answer that is spelled in letters is let through, and held to its text. An answer
 that nothing can follow ends at once, without evaluating the model again for
 an end token.
 
@@ -906,10 +911,17 @@ text, whichever comes out right.
 Where a file has no template that runs, one of sixteen formats built in is
 used, recognized from the template text and written out by hand
 (`chat/builtin.rs`). Those write each model's switch for thinking themselves.
-For a model's own template the switch is a variable: `enable_thinking`,
-`thinking`, `disable_reasoning` or `reasoning_effort`, which gets the template's
-own word for the most effort. `response_format` tells it what JSON the answer is
-held to.
+For a model's own template the switch is a variable, such as `enable_thinking`,
+`disable_reasoning`, `thinking_mode` or `reasoning_effort`. Templates have words of
+their own for an effort, and some refuse those that they do not know. So each is
+tried when the template loads, and the nearest one that it takes stands for one that
+it does not. `response_format` tells it what JSON the answer is held to.
+
+The template is given an answer with reasoning as well. It may look for that in a
+field of the message, `reasoning_content` or `reasoning`, or in the content, as a part
+(Mistral) or a block (Apertus) of its own. What it writes around the reasoning are
+the marks of the model (`chat/thoughts.rs`). Where it writes none, the marks it
+speaks of are taken.
 
 ### Tool calls
 

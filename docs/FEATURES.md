@@ -133,13 +133,16 @@ stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
 and Metal, without CUDA or another toolkit to install.
 
 **Reasoning output.** For models that emit reasoning before the answer
-(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon, Muse), the
-chat prints it dimmed. Piped output omits it. The server returns it as
+(Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon, Muse,
+Ministral 3, Granite 3.3, Hunyuan and others), the chat prints it dimmed. The
+marks around it are read off the model's chat template. Piped output omits it. The server returns it as
 `reasoning_content`, the field llama.cpp uses. The model's template decides whether the model sees
 it again in later turns. Where that has a switch, it does, and
 `--chat-template-kwargs '{"preserve_reasoning": false}'` turns that off.
-`--think off` makes Qwen3, LFM3 and RWKV-7 G1 answer without reasoning, and
-`--think on` turns it on for Gemma 4. gpt-oss, K2 Horizon and Muse Glimmer
+`--think off` makes Qwen3, LFM3, RWKV-7 G1 and others answer without reasoning, and
+`--think on` turns it on for Gemma 4 and Hy 3. Which choices a model has is found
+by trying them on its template, and an effort that it does not know becomes the
+nearest one that it does. gpt-oss, K2 Horizon and Muse Glimmer
 always reason and take `--think low`, `medium` or `high`, and `max` where a model
 knows of more. Inkling 2 sets its effort from the same choices: off is 0, which
 shortens its reasoning but does not end it. In the

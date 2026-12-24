@@ -212,7 +212,7 @@ impl Server {
         let mut capabilities = vec![Json::string("completion")];
         match &self.template {
             Some(format) => {
-                if format.can_switch_thinking() {
+                if format.can_switch_thinking() || format.marks().is_some() {
                     capabilities.push(Json::string("thinking"));
                 }
                 capabilities.push(Json::string("tools"));

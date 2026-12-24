@@ -285,7 +285,9 @@ impl Server {
             let message = "the prompt does not fit in the context window";
             return Err(smallm::Error::invalid(message));
         }
+        let mut options = options.clone();
+        options.marks = format.marks();
         let mut session = pool.take(prompt.tokens(), None);
-        sound::write_down(&mut session, &prompt, options, on_text)
+        sound::write_down(&mut session, &prompt, &options, on_text)
     }
 }

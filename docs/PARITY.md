@@ -312,7 +312,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Samplers | Temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, dynamic temperature, Mirostat, DRY, adaptive-p, penalties, logit bias, in any order | The same | Most of llama.cpp's |
 | Grammar and JSON schema | GBNF, also from a trigger on (a token or a word), and JSON schema | GBNF, also from a trigger on (a pattern as well), and JSON schema | JSON schema |
 | Tool calls | Yes, syntax learned from the model's template, and held to the tools' schemas | Yes, held to the schemas in most syntaxes | Yes |
-| Reasoning kept separate | Yes | Yes | Yes |
+| Reasoning kept separate | Yes, by marks learned from the model's template | Yes, the same | Yes |
 | Speculative decoding | Lookup and the multi-token prediction of Qwen3.5 and NemoChonk (on by default), grammar, draft model, EAGLE-3, DFlash and three kinds made from it, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction of 20 architectures, five kinds of lookup | Draft models |
 | LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | LoRA |
 | Key/value cache | 32- or 16-bit floats, 8- or 4-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
@@ -320,7 +320,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
 | Token probabilities | Yes, and scoring a prompt (`echo`) | Yes | Yes |
 | Sampling defaults from the model file | Yes | Yes | Own model parameters |
-| Thinking switch | Qwen3, LFM3, SmolLM3, RWKV-7 G1, Gemma 4, gpt-oss, Inkling 2, K2 Horizon, Muse | Yes | Yes |
+| Thinking switch | Yes, learned from the model's template | Yes | Yes |
 | Earlier reasoning in a chat | Kept where the template allows it, with a switch | The same | As the template does by itself |
 
 ## Server and tools

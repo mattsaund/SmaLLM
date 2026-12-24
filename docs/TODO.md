@@ -292,7 +292,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       the encoder tokenizers WordPiece and Unigram, matching it token for token on its test texts
 - [x] Sixteen chat formats, recognized from the model file
 - [x] Embedding and reranking models, from the command line and the server
-- [x] Reasoning output separated from the answer in the chat, in pipes and in the server
+- [x] Reasoning output separated from the answer in the chat, in pipes and in the server, by marks that are read
+      off the model's template: a token each, with words between them, or spelled in letters
 - [x] A context window that slides or keeps its start when it fills, chosen with `--overflow`
 - [x] A context window with no built-in limit, tested at 262,144 tokens
 - [x] A separate thread count for reading prompts, every core by default
@@ -493,7 +494,7 @@ What is left for GPUs and NPUs is at the top of this page.
       server. Off is written the way the model's own template writes it, found in that template: Qwen3's
       `<think>\n\n</think>\n\n`, LFM3's `<think></think>`, SmolLM3's and RWKV-7 G1's. Gemma 4 is turned on with
       `<|think|>`, and gpt-oss takes low, medium or high on its Harmony `Reasoning:` line. On a board, a thinking
-      model can spend tens of seconds before its answer.
+      model can spend tens of seconds before its answer. What each choice does is tried on the template.
 - [x] SmolLM3's system block (`## Metadata`, with its reasoning mode), which its own template writes.
 - [x] `--reasoning-budget`, which ends the reasoning after so many tokens. `--max-tokens` then counts the answer
       alone, so that a small limit does not end before the answer begins.

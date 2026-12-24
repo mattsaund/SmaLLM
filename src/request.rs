@@ -236,6 +236,7 @@ impl Job {
             format.thinking = thinking;
         }
         format.variables.extend(self.variables.iter().cloned());
+        self.options.marks = format.marks();
         if !self.tools.is_empty() && self.tool_choice != ToolChoice::None {
             format.tools = Arc::clone(&self.tools);
             let syntax = format.tool_syntax();

@@ -16,12 +16,14 @@
 
 mod builtin;
 mod own;
+pub mod thoughts;
 pub mod tools;
 
 use std::sync::Arc;
 
 pub use builtin::Template;
 use own::OwnTemplate;
+pub use thoughts::Marks;
 
 use crate::error::Result;
 use crate::json::Json;
@@ -298,6 +300,14 @@ impl Format {
                     )
             }
             Kind::Own(own) => own.can_switch_thinking(),
+        }
+    }
+
+    /// The marks around what the model thinks, as its own template writes them.
+    pub fn marks(&self) -> Option<Arc<Marks>> {
+        match &self.kind {
+            Kind::BuiltIn { .. } => None,
+            Kind::Own(own) => own.marks(),
         }
     }
 

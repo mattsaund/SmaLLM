@@ -6,6 +6,9 @@
 //! loaded, by having it write a few short conversations and looking for the
 //! texts in them. What it cannot do is put another way.
 
+use std::sync::Arc;
+
+use super::thoughts::Marks;
 use super::tools::{self, Syntax};
 use super::{Message, Part, Role, Thinking, ToolCall, Vocabulary};
 use crate::error::{Error, Result};
@@ -22,8 +25,10 @@ pub struct OwnTemplate {
     adds_bos: bool,
     abilities: Abilities,
     syntax: Syntax,
-    /// How the template's source says it switches thinking.
+    /// How the template is told how much to think.
     switches: Switches,
+    /// What stands around the reasoning.
+    marks: Option<Arc<Marks>>,
 }
 
 /// What a template can write.
@@ -54,21 +59,52 @@ struct Abilities {
     marks: bool,
 }
 
-/// The variables a template reads to decide how much to think.
-#[derive(Clone, Copy, Debug)]
+/// How a template is told how much to think. Most have a variable that switches
+/// it, and all of those are set. Words for an effort differ, and some templates
+/// refuse the ones they do not know, so those are found by trying.
+#[derive(Clone, Copy, Debug, Default)]
 struct Switches {
-    on_off: bool,
-    effort: bool,
-    /// The word for the most effort.
-    most: &'static str,
+    /// The words for a low, a medium, a high and the most effort.
+    efforts: [Option<&'static str>; 4],
+    /// The effort for no thinking where nothing else switches it. gpt-oss always
+    /// thinks, and does it least at its low effort.
+    off: Option<&'static str>,
+    /// The effort for thinking, where a template does not think without one
+    /// (Hy 3).
+    on: Option<&'static str>,
+    /// Whether any choice makes a difference to a prompt.
+    any: bool,
     /// Reasoning before a tool call is in a field of its own (gpt-oss).
     thinking_field: bool,
-    /// The model always thinks, and less at a low effort (gpt-oss, K2 Horizon,
-    /// Muse Glimmer).
-    always: bool,
-    /// The markers of Inkling.
-    inkling: bool,
+    /// Where the template looks for the reasoning of an answer.
+    reasoning: Place,
 }
+
+/// Where in a message a template looks for the reasoning before an answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Place {
+    /// In `reasoning_content`, as most do.
+    #[default]
+    Content,
+    /// In `reasoning` (Solar Open).
+    Field,
+    /// In the content, as a part of its own (Mistral).
+    Part,
+    /// In the content, whose blocks each say what they are (Apertus).
+    Block,
+}
+
+/// Words for a low, a medium, a high and the most effort, each with those that come
+/// near it.
+const EFFORTS: [(Thinking, &[&str]); 4] = [
+    (Thinking::Low, &["low", "minimal", "medium", "high"]),
+    (Thinking::Medium, &["medium", "high", "low"]),
+    (Thinking::High, &["high", "xhigh", "max", "medium"]),
+    (Thinking::Max, &["max", "xhigh", "high", "medium"]),
+];
+
+/// Words for no effort, and for one that is next to none.
+const NO_EFFORT: [&str; 5] = ["none", "no_think", "off", "disabled", "minimal"];
 
 /// What to render besides the messages.
 struct Choices<'a> {
@@ -82,7 +118,6 @@ impl OwnTemplate {
     /// Parses a template, and finds out what it can do.
     pub fn new(source: &str, vocabulary: &dyn Vocabulary) -> Result<OwnTemplate> {
         let has = |text: &str| source.contains(text);
-        let quotes = |word: &str| has(&format!("'{word}'")) || has(&format!("\"{word}\""));
         let mut own = OwnTemplate {
             template: jinja::Template::parse(source)?,
             bos: vocabulary.bos_text(),
@@ -104,24 +139,124 @@ impl OwnTemplate {
             },
             syntax: Syntax::generic(),
             switches: Switches {
-                on_off: ["enable_thinking", "thinking", "disable_reasoning"]
-                    .into_iter()
-                    .any(has),
-                effort: has("reasoning_effort") || has("reasoning_strength"),
-                most: match (quotes("max"), quotes("xhigh")) {
-                    (true, _) => "max",
-                    (false, true) => "xhigh",
-                    _ => "high",
-                },
                 thinking_field: has("message.thinking") || has("message['thinking']"),
-                always: has("<|channel|>")
-                    || (has("ifm|think_faster") && !has("enable_thinking"))
-                    || (has("to=self") && !has("disable_reasoning")),
-                inkling: has("<|content_thinking|>"),
+                ..Switches::default()
             },
+            marks: None,
         };
         own.explore(vocabulary)?;
+        own.explore_thinking(source);
+        own.explore_reasoning(source);
         Ok(own)
+    }
+
+    /// Finds out what the template writes around the reasoning of an answer.
+    fn explore_reasoning(&mut self, source: &str) {
+        let mut answer = Message::new(Role::Assistant, "probe answer");
+        answer.reasoning = "probe thought".to_string();
+        let mut talk = [Message::new(Role::User, "probe question"), answer];
+        let tool = tools::probe_tool();
+        // Some templates write reasoning only where a call follows (Gemma 4).
+        for (called, tools) in [(false, &[][..]), (true, std::slice::from_ref(&tool))] {
+            if called {
+                talk[1].tool_calls = vec![tools::probe_call(0)];
+            }
+            for place in [Place::Content, Place::Field, Place::Part, Place::Block] {
+                self.switches.reasoning = place;
+                let choices = Choices {
+                    add_assistant: false,
+                    thinking: Thinking::On,
+                    tools,
+                    variables: &[],
+                };
+                let Ok(text) = self.run(&talk, &choices) else {
+                    continue;
+                };
+                let text = text.as_str();
+                if !text.contains("probe thought") {
+                    continue;
+                }
+                // A content that a template does not know may be written as it is.
+                let marks = Marks::learn(text, "probe thought", "probe answer");
+                if marks.is_some() || matches!(place, Place::Content | Place::Field) {
+                    let mut marks = marks.or_else(|| Marks::mentioned(source));
+                    if let Some(marks) = &mut marks {
+                        // The call is no mark after the answer.
+                        if called {
+                            marks.end.clear();
+                        }
+                        // One may follow the reasoning at once.
+                        talk[1].content.clear();
+                        talk[1].tool_calls = vec![tools::probe_call(0)];
+                        let tools = std::slice::from_ref(&tool);
+                        let text = self.run(&talk, &Choices { tools, ..choices });
+                        if let Some(text) = text.ok().filter(|_| self.abilities.calls) {
+                            marks.look_at_call(text.as_str(), "probe thought");
+                        }
+                    }
+                    self.marks = marks.map(Arc::new);
+                    return;
+                }
+            }
+        }
+        self.switches.reasoning = Place::Content;
+        self.marks = Marks::mentioned(source).map(Arc::new);
+    }
+
+    /// Finds out how the template is told how much to think.
+    fn explore_thinking(&mut self, source: &str) {
+        // Some templates write any word they get. One that the model may not know
+        // is only for those that name it.
+        let names = |word: &&&str| {
+            ["low", "medium", "high"].contains(word)
+                || source.contains(&format!("'{word}'"))
+                || source.contains(&format!("\"{word}\""))
+        };
+        let usual = self.asks(Thinking::Default);
+        for (at, (thinking, words)) in EFFORTS.iter().enumerate() {
+            for word in words.iter().filter(names) {
+                self.switches.efforts[at] = Some(word);
+                if self.asks(*thinking).is_some() {
+                    break;
+                }
+                self.switches.efforts[at] = None;
+            }
+        }
+        // One that nothing but the effort switches.
+        if [Thinking::On, Thinking::Off].map(|choice| self.asks(choice))
+            == [(); 2].map(|_| usual.clone())
+        {
+            for word in NO_EFFORT.iter().filter(names).chain(&["low"]) {
+                self.switches.off = Some(word);
+                match self.asks(Thinking::Off) {
+                    None => self.switches.off = None,
+                    Some(text) if Some(&text) == usual.as_ref() => {
+                        // It does not think unless it is told to.
+                        if *word != "low" {
+                            self.switches.on = self.switches.efforts[2];
+                        }
+                        break;
+                    }
+                    Some(_) => break,
+                }
+            }
+        }
+        let mut choices = Thinking::ALL.into_iter();
+        self.switches.any = choices.any(|choice| self.asks(choice) != usual);
+    }
+
+    /// The prompt for a question with a choice about thinking. Nothing if the
+    /// template refuses it.
+    fn asks(&self, thinking: Thinking) -> Option<String> {
+        let question = [Message::new(Role::User, "probe question")];
+        let choices = Choices {
+            add_assistant: true,
+            thinking,
+            tools: &[],
+            variables: &[],
+        };
+        let text = self.run(&question, &choices).ok()?;
+        Some(text.as_str().to_string())
     }
 
     /// Finds out what the template can write.
@@ -256,7 +391,11 @@ impl OwnTemplate {
     }
 
     pub fn can_switch_thinking(&self) -> bool {
-        self.switches.on_off || self.switches.effort
+        self.switches.any
+    }
+
+    pub fn marks(&self) -> Option<Arc<Marks>> {
+        self.marks.clone()
     }
 
     pub fn tool_syntax(&self) -> Syntax {
@@ -377,20 +516,33 @@ impl OwnTemplate {
                 variables.push(("thinking", on));
                 let off = Value::Bool(chosen == Thinking::Off);
                 variables.push(("disable_reasoning", off));
+                // MiniMax M3 has words for the two, and Seed-OSS counts tokens.
+                let mode = match chosen {
+                    Thinking::Off => "disabled",
+                    _ => "enabled",
+                };
+                variables.push(("thinking_mode", Value::own(mode)));
+                if chosen == Thinking::Off {
+                    variables.push(("thinking_budget", Value::Int(0)));
+                }
             }
         }
+        let [low, medium, high, most] = self.switches.efforts;
         let effort = match choices.thinking {
-            Thinking::Low => Some(Value::own("low")),
-            Thinking::Medium => Some(Value::own("medium")),
-            Thinking::High => Some(Value::own("high")),
-            Thinking::Max => Some(Value::own(self.switches.most)),
-            Thinking::Off if self.switches.always => Some(Value::own("low")),
-            Thinking::Off if self.switches.inkling => Some(Value::Float(0.0)),
-            _ => None,
+            Thinking::Default => None,
+            Thinking::On => self.switches.on,
+            Thinking::Off => self.switches.off,
+            Thinking::Low => low,
+            Thinking::Medium => medium,
+            Thinking::High => high,
+            Thinking::Max => most,
         };
-        // The first Muse Glimmer has another name for it.
-        variables.extend(effort.clone().map(|effort| ("reasoning_strength", effort)));
-        variables.extend(effort.map(|effort| ("reasoning_effort", effort)));
+        if let Some(effort) = effort {
+            // The first Muse Glimmer and Kimi K3 have other names for it.
+            for name in ["reasoning_effort", "reasoning_strength", "thinking_effort"] {
+                variables.push((name, Value::own(effort)));
+            }
+        }
         // Where a template lets one choose, what the model thought in earlier
         // turns stays. So does its context then, which would be read again
         // from there on. Each family has a name of its own for the choice, and
@@ -437,16 +589,41 @@ impl OwnTemplate {
             }
             false => Value::outside(message.content.as_str()),
         };
+        let place = self.switches.reasoning;
+        let is_answer = message.role == Role::Assistant;
+        let thought = !message.reasoning.is_empty();
+        let reasoning = || Value::outside(message.reasoning.as_str());
+        let part =
+            |kind: &str, name, text| Value::dict(vec![("type", Value::own(kind)), (name, text)]);
+        let content = match place {
+            Place::Part if is_answer && thought => {
+                let mut parts = vec![part("thinking", "thinking", reasoning())];
+                match content {
+                    Value::List(others) => parts.extend(others.borrow().iter().cloned()),
+                    text => parts.push(part("text", "text", text)),
+                }
+                Value::list(parts)
+            }
+            // Answers without reasoning too, since the two forms do not mix.
+            Place::Block if is_answer => {
+                let mut blocks = Vec::new();
+                blocks.extend(thought.then(|| part("thoughts", "text", reasoning())));
+                blocks.extend(content.truthy().then(|| part("response", "text", content)));
+                Value::dict(vec![("blocks", Value::list(blocks))])
+            }
+            _ => content,
+        };
         let mut fields = vec![
             ("role", Value::own(message.role.name())),
             ("content", content),
         ];
-        let needed = self.abilities.needs_reasoning && message.role == Role::Assistant;
-        if needed || !message.reasoning.is_empty() {
-            let reasoning = || Value::outside(message.reasoning.as_str());
+        if thought || (self.abilities.needs_reasoning && is_answer) {
             fields.push(("reasoning_content", reasoning()));
             if self.switches.thinking_field {
                 fields.push(("thinking", reasoning()));
+            }
+            if place == Place::Field {
+                fields.push(("reasoning", reasoning()));
             }
         }
         if !message.tool_calls.is_empty() && self.abilities.calls {
@@ -979,6 +1156,97 @@ mod tests {
         let spark = "{{ disable_reasoning }}{{ reasoning_effort }}{# to=self #}";
         assert_eq!(written(spark, Thinking::Off), "qTrue");
         assert_eq!(written(spark, Thinking::Medium), "qFalsemedium");
+        // MiniMax M3 and Seed-OSS have other switches.
+        let other = "{{ thinking_mode }}|{{ thinking_budget }}";
+        for (thinking, wanted) in [
+            (Thinking::Default, "q|"),
+            (Thinking::Off, "qdisabled|0"),
+            (Thinking::On, "qenabled|"),
+        ] {
+            assert_eq!(written(other, thinking), wanted);
+        }
+        // Kimi K3 refuses a medium effort, and has no other word for none.
+        let strict = "{% if thinking_effort is defined and thinking_effort not in \
+             ['low', 'high', 'max'] %}{{ raise_exception('no') }}{% endif %}\
+             {{ thinking_effort | default('max') }}";
+        for (thinking, wanted) in [
+            (Thinking::Default, "qmax"),
+            (Thinking::Off, "qlow"),
+            (Thinking::Medium, "qhigh"),
+            (Thinking::Max, "qmax"),
+        ] {
+            assert_eq!(written(strict, thinking), wanted);
+        }
+        // Hy 3 does not think unless it gets an effort.
+        let silent = "{{ reasoning_effort | default('no_think') }}";
+        assert_eq!(written(silent, Thinking::Off), "qno_think");
+        assert_eq!(written(silent, Thinking::On), "qhigh");
+    }
+
+    /// The choice is only there where it makes a difference.
+    #[test]
+    fn a_switch_is_known_by_what_it_does() {
+        let switches = |source: &str| {
+            let source = format!("{{{{ messages[0].content }}}}{source}");
+            own(&source).can_switch_thinking()
+        };
+        assert!(switches("{% if enable_thinking %}<think>{% endif %}"));
+        assert!(switches("{{ reasoning_effort }}"));
+        assert!(!switches(""));
+        // Words about it do nothing, nor does what is kept of earlier turns.
+        assert!(!switches("{# enable_thinking #}"));
+        assert!(!switches("{% set keep_past_thinking = 'low' %}"));
+    }
+
+    /// Where a template looks for the reasoning is known by where it finds it, and
+    /// then what it writes around it.
+    #[test]
+    fn reasoning_goes_where_the_template_looks_for_it() {
+        let talk = |source: &str, reasoning: &str, called: bool| -> String {
+            let source = format!(
+                "{{% for m in messages %}}{{% if m.role == 'user' %}}<|user|>{{{{ m.content }}}}\
+                 {{% else %}}<|bot|>{source}{{% if m.tool_calls %}}<|call|>\
+                 {{{{ m.tool_calls[0].function | tojson }}}}{{% endif %}}<|end|>{{% endif %}}\
+                 {{% endfor %}}"
+            );
+            let own = own(&source);
+            let mut answer = Message::new(Role::Assistant, if called { "" } else { "Yes." });
+            answer.reasoning = reasoning.to_string();
+            if called {
+                answer.tool_calls = vec![tools::probe_call(0)];
+            }
+            let marks = own.marks().unwrap();
+            assert_eq!([&marks.open[..], &marks.close], ["<|think|>", "<|/think|>"]);
+            // The last form has the call follow the reasoning at once.
+            let is_cut = source.contains("blocks");
+            assert_eq!(marks.call, if is_cut { "<|call|>" } else { "" });
+            let talk = [Message::new(Role::User, "So?"), answer];
+            let parts = own.render(&talk, false, Thinking::Default, &[], &[]);
+            let text: String = parts.unwrap().into_iter().map(|part| part.text).collect();
+            let text = text.strip_prefix("<|user|>So?<|bot|>").unwrap().to_string();
+            text.split("{").next().unwrap().to_string()
+        };
+        let field = "{% if m.reasoning %}<|think|>{{ m.reasoning }}<|/think|>{% endif %}\
+             {{ m.content }}";
+        // Mistral's and Apertus's.
+        let part = "{% if m.content is string %}{{ m.content }}{% else %}\
+             {% for b in m.content %}{% if b.type == 'thinking' %}\
+             <|think|>{{ b.thinking }}<|/think|>{% else %}{{ b.text }}{% endif %}\
+             {% endfor %}{% endif %}";
+        let block = "{% if m.content is string %}{{ m.content }}{% else %}\
+             {% for b in m.content.blocks %}{% if b.type == 'thoughts' %}<|think|>{{ b.text }}\
+             {% else %}{% if not loop.first %}<|/think|>{% endif %}{{ b.text }}{% endif %}\
+             {% endfor %}{% endif %}";
+        for source in [field, part, block] {
+            let thought = "<|think|>Hm.<|/think|>";
+            assert_eq!(talk(source, "Hm.", false), format!("{thought}Yes.<|end|>"));
+            assert_eq!(talk(source, "", false), "Yes.<|end|>");
+            let ends = if source == block { "" } else { "<|/think|>" };
+            assert_eq!(
+                talk(source, "Hm.", true),
+                format!("<|think|>Hm.{ends}<|call|>")
+            );
+        }
     }
 
     /// What was thought in earlier turns stays where a template lets one

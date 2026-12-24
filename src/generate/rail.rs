@@ -90,12 +90,21 @@ impl Rail {
     pub fn look_at(&mut self, channels: &Channels, tokenizer: &Tokenizer) {
         let grammar = self.constraint.grammar();
         let has = |token| grammar.names(token) || grammar.spells(tokenizer.token_text(token));
-        self.whole = channels.around().into_iter().any(has);
+        let mut marks = channels.marks();
+        self.whole = channels.around().into_iter().any(has)
+            || marks.any(|mark| self.constraint.grammar().spells(mark.as_bytes()));
     }
 
     /// Whether the next token is the grammar's concern.
     pub fn holds(&self, channels: &Channels) -> bool {
-        self.whole || self.part || channels.answering()
+        // A mark that was begun before the answer has to be written to its end.
+        let marks = self.is_ahead() && channels.is_marking();
+        self.whole || self.part || marks || channels.answering()
+    }
+
+    /// Whether the answer is still to begin, after the model's reasoning maybe.
+    fn is_ahead(&self) -> bool {
+        self.waiting.is_none() && !self.started && !self.whole
     }
 
     /// Keeps a part of the output to a grammar, of which `begun` is written.
@@ -153,7 +162,11 @@ impl Rail {
         // Before the answer has begun, the model may still open its
         // reasoning. White space between the two is not part of the answer.
         let mut also = Vec::new();
-        if !self.started && !self.whole {
+        if self.is_ahead() {
+            also.extend(channels.next_of_mark(tokenizer));
+            if channels.is_marking() && !also.is_empty() {
+                return Ok(Some(self.one_of(&also, sampler, logits, history)));
+            }
             also.extend(channels.markers());
             if channels.fresh && self.blank {
                 also.extend_from_slice(self.tokens.blanks());
@@ -175,6 +188,26 @@ impl Rail {
             self.blank = false;
         }
         Ok(Some(token))
+    }
+
+    /// Picks one of `tokens`.
+    fn one_of(
+        &mut self,
+        tokens: &[u32],
+        sampler: &mut Sampler,
+        logits: &[f32],
+        history: &[u32],
+    ) -> u32 {
+        let token = sampler.sample(logits, history);
+        if tokens.contains(&token) {
+            return token;
+        }
+        self.logits.clear();
+        self.logits.resize(logits.len(), f32::NEG_INFINITY);
+        for &token in tokens {
+            self.logits[token as usize] = logits[token as usize];
+        }
+        sampler.sample(&self.logits, history)
     }
 
     /// Looks for a trigger once `token` was chosen freely. The grammar holds

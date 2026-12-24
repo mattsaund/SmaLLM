@@ -367,6 +367,7 @@ SmaLLM/
 │   ├── generate.rs          the generation loop
 │   ├── generate/            what the loop is made of
 │   │   ├── channels.rs      tells reasoning from the answer
+│   │   ├── marks.rs         the same by marks that are more than a token each
 │   │   ├── calls.rs         tells tool calls from the answer
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
@@ -473,6 +474,7 @@ SmaLLM/
 │       └── chat/            how conversations are written
 │           ├── own.rs       the template of the model file
 │           ├── builtin.rs   the formats built in
+│           ├── thoughts.rs  the marks that a template writes around reasoning
 │           ├── tools.rs     how tool calls are written, and reading them
 │           ├── tools/elements.rs  reading calls made of elements in elements (MiniMax M3)
 │           ├── tools/live.rs  reading them while they are written

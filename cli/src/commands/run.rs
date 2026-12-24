@@ -572,6 +572,7 @@ fn fitted(
     // In a chat, the start that `middle` keeps is the opening: the system
     // prompt and the first question.
     let mut options = options.clone();
+    options.marks = template.marks();
     options.keep = options.keep.or_else(|| {
         let tokens = prompt.tokens();
         Some(generate::opening_places(
