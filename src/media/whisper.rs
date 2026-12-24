@@ -165,6 +165,15 @@ impl Projector {
             let encoder = Qwen3Audio::bind(self)?;
             let media = encoder.encode(self, samples, id)?;
             pieces.extend(media.into_iter().map(Piece::Media));
+        } else if self.sound_projector() == Some("fish_rt_a") {
+            // Each second stands between marks of its own.
+            let encoder = Qwen3Audio::bind(self)?;
+            for (index, media) in encoder.encode(self, samples, id)?.into_iter().enumerate() {
+                if index > 0 {
+                    pieces.push(Piece::Markup(format!("{end}{begin}")));
+                }
+                pieces.push(Piece::Media(media));
+            }
         } else if self.sound_projector() == Some("muse-spark-audio") {
             let encoder = SparkAudio::bind(self)?;
             pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
@@ -299,6 +308,9 @@ impl Projector {
         // The decoder attends to one piece at a time.
         if self.sound_projector() == Some("cohere_asr_v2") {
             return Ok(cohereasr::rows_for(samples));
+        }
+        if self.sound_projector() == Some("fish_rt_a") {
+            return Ok(qwen3a::fish_rows_for(samples));
         }
         if self.is_qwen3_audio() {
             // A frame every 160 samples, the windows of 800 of them apart.

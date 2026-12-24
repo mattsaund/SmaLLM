@@ -49,7 +49,7 @@
 //! | `gemm.rs`      | Many rows times a matrix, the rows kept as floats.   |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
-//! | `qwen3a.rs`    | Qwen3-ASR's encoder of sounds.                       |
+//! | `qwen3a.rs`    | Qwen3-ASR's and Fish Realtime's encoders of sounds.  |
 //! | `gemma4a.rs`   | Gemma 4's and Gemma 3n's encoders of sounds.         |
 //! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |

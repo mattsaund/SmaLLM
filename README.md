@@ -114,7 +114,7 @@ grammars, LoRA adapters, the context window, and the full list of models.
 - **Models:** 190 of the 191 architectures that llama.cpp b13642 names, GPT-J
   among them. Transformers, mixtures of experts, hybrids, Mamba, RWKV,
   diffusion, draft, embedding and reranking models.
-- **Images and sounds:** 80 of the 81 kinds of encoders that llama.cpp's
+- **Images and sounds:** all 81 kinds of encoders that llama.cpp's
   `mmproj` files have for them, and Gemma 3n's encoder of sounds. PNG, JPEG and WAV
   are read without a library.
 - **Speech:** Kokoro, tiny-voca, Pocket TTS, Phonon, Qwen3-TTS, VoxCPM2,

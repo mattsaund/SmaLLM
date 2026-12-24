@@ -307,8 +307,9 @@ pub(crate) struct Pass<'a> {
     pub rope_split: bool,
     /// How far each row sees in the blocks marked, which attend within a
     /// band of rows rather than the whole image (MiMo-V2.5's windowed
-    /// blocks): no more than this many rows before it or after it.
-    pub band: Option<(usize, &'a [bool])>,
+    /// blocks): no more than this many rows before it and after it. Fish
+    /// Realtime's rows see none after them.
+    pub band: Option<((usize, usize), &'a [bool])>,
 }
 
 impl Vit {
@@ -614,7 +615,7 @@ impl Vit {
             };
             let first_bias = extras.first_bias.as_deref();
             match pass.band.filter(|(_, banded)| banded[index]) {
-                Some((radius, _)) => {
+                Some((reach, _)) => {
                     // The first row's bias, where a query sees that row.
                     let near = |head: usize, _: usize, key: usize, scores: &mut [f32]| {
                         if let (Some(first), 0) = (first_bias, key) {
@@ -627,7 +628,7 @@ impl Vit {
                         &k,
                         &v,
                         (self.heads, n),
-                        (radius, radius),
+                        reach,
                         scale,
                         Some(&near),
                         &mut attended,

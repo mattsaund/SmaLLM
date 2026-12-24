@@ -13,6 +13,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   efficiency cores of an i7-14700K. Of the 28 transcripts that Cohere published
   for each of the two sizes, SmaLLM's are the same but for 6 of about 5,100
   characters, with 8-bit weights.
+- **Fish Realtime's encoder of sounds.** The 35B model behind Fish Audio's voice
+  agent answers what it hears: `smallm run Realtime1-Mini-Thinker --audio
+  question.wav`. The encoder's rows are llama.cpp's. The language model has the
+  architecture of Qwen3.5's mixture of experts, and has not been run yet.
 - **`--language` names the language of a sound** that `smallm run` writes down, by
   its name or its code. Live sessions pass it on to models that can be told.
 - **Mistral's NemoChonk runs,** Nano and Flash. Most of its blocks keep a state

@@ -271,7 +271,7 @@ SmaLLM/
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
 │   │   │                    torchvision resize
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
-│   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds
+│   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds, and Fish Realtime's
 │   │   ├── gemma4a.rs       Gemma 4's and Gemma 3n's encoders of sounds, Conformers
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds

@@ -7,7 +7,7 @@ short version, and `man smallm` has every command, option and chat command.
 
 **Models.** 190 of the 191 architectures that llama.cpp b13642 names, GPT-J
 included, which llama.cpp names but cannot run. One more is `clip`, the encoders
-and synthesizers in `mmproj` files. 101 of its 104 kinds run: 80 encoders of
+and synthesizers in `mmproj` files. 102 of its 104 kinds run: all 81 encoders of
 images and sounds, and 21 that speech models need.
 
 - Transformers: Llama, Mistral 3, Qwen to Qwen3 (the language models of
@@ -46,8 +46,8 @@ images and sounds, and 21 that speech models need.
   MERaLiON and Music Flamingo, through Whisper's encoder in llama.cpp's `mmproj`
   files, and Qwen3-ASR, Gemma 4, Gemma 3n, LFM2.5-Audio, LFM3, D1-Omni, Granite
   Speech, Nemotron's Parakeet, Nemotron Transcribe, VibeVoice-ASR, dots3-note,
-  MiMo-V2.5, Muse Spark, Cohere Transcribe 2 and Voxtral Realtime, which
-  transcribes as it hears, through their own.
+  MiMo-V2.5, Muse Spark, Fish Realtime, Cohere Transcribe 2 and Voxtral Realtime,
+  which transcribes as it hears, through their own.
 - Seeing: Gemma 3, Gemma 3n, Gemma 4, SmolVLM, Llama 4, Qwen2-VL, Qwen2.5-VL,
   Qwen3-VL, Qwen2.5-Omni, Ling 3 VL, EXAONE 4.5, Youtu-VL,
   Phi-4-reasoning-vision, Inkling 2, Muse Glimmer, DeepSeek-V4 and V4.1,

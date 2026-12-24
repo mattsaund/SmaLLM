@@ -214,7 +214,7 @@ impl MimoVl {
                     false => &by_lines,
                 }),
                 rope_parts: 1,
-                band: Some((self.radius, &banded)),
+                band: Some(((self.radius, self.radius), &banded)),
                 blocks: Some(start..end),
                 ..Pass::default()
             };
