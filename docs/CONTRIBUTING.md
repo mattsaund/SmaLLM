@@ -375,7 +375,8 @@ SmaLLM/
 │   │   ├── clean.rs         its texts: numbers, abbreviations and symbols as words
 │   │   ├── lfm3.rs          LFM3's loop: a frame of codes from each state, fed back as a row
 │   │   ├── reply.rs         its answers to a conversation, in text and speech by turns
-│   │   ├── pocket.rs        Pocket TTS's loop: a voice, a text, and a latent of each state
+│   │   ├── pocket.rs        Pocket TTS's and Phonon's loop: a voice, a text, and a latent of each state
+│   │   ├── pocket/text.rs   their texts: what is tidied up, and where a long one is cut
 │   │   ├── qwen3tts.rs      Qwen3-TTS's loop: a prompt of rows, the talker's codes, frames
 │   │   ├── voxcpm2.rs       VoxCPM2's loop: a patch of sound for each state, a voice to clone
 │   │   ├── zonos3.rs        ZONOS3's loop: a voice, the text, and frames of ten codes

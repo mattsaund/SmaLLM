@@ -694,6 +694,36 @@ fn text_is_composed_where_the_model_does() {
 }
 
 #[test]
+fn unigrams_spell_what_they_lack_in_bytes() {
+    // The unknown token, the end, a letter, and the bytes up to `last`.
+    let encode = |last: u8| {
+        let bytes: Vec<String> = (0..=last).map(|byte| format!("<0x{byte:02X}>")).collect();
+        let mut tokens: Vec<&[u8]> = vec![b"<unk>", b"</s>", b"a"];
+        tokens.extend(bytes.iter().map(|text| text.as_bytes()));
+        let mut kinds = vec![2, 3, 1];
+        kinds.resize(tokens.len(), 6);
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "t5")
+            .strings("tokenizer.ggml.tokens", &tokens)
+            .f32s("tokenizer.ggml.scores", &vec![0.0; tokens.len()])
+            .i32s("tokenizer.ggml.token_type", &kinds)
+            .u32("tokenizer.ggml.unknown_token_id", 0);
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&file).unwrap();
+        let ids = tokenizer.encode("a\u{E9}ba", false, false);
+        let text = tokenizer.decode(&ids, false);
+        (ids, text)
+    };
+    // An accented letter has two bytes, and that of the byte 0 is token 3.
+    let byte = |b: u32| 3 + b;
+    let spelled = vec![2, byte(0xC3), byte(0xA9), byte(0x62), 2];
+    assert_eq!(encode(0xFF), (spelled, "a\u{E9}ba".to_string()));
+    // With one byte missing, a run of such letters is one unknown token.
+    assert_eq!(encode(0xFE).0, [2, 0, 2]);
+}
+
+#[test]
 fn nemotrons_brackets_lose_their_joiner() {
     let encode = |family: &str, text: &str| {
         let tokens = ["<", "[", "a", "\u{E2}", "\u{122}", "\u{12E}"];

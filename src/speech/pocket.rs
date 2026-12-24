@@ -1,6 +1,6 @@
-//! Pocket TTS: a transformer reads a voice and a text, then writes speech
-//! as rows of floats, a frame every 80 ms, and its synthesizer turns each
-//! hidden state into a latent and the latents into sound
+//! Pocket TTS and Phonon: a transformer reads a voice and a text, then
+//! writes speech as rows of floats, a frame every 80 ms, and its synthesizer
+//! turns each hidden state into a latent and the latents into sound
 //! (`media/synth/pocket.rs`).
 //!
 //! The prompt is the voice, the text's tokens and `<|audio_bos|>`. The voice
@@ -14,25 +14,21 @@
 //! of the speech. The speech goes on a few frames past the end, as many as
 //! the model's code guesses from the words, or until a budget of frames
 //! that grows with the tokens. The frame of the step that stops is left
-//! out. A long text goes in chunks of up to 50 tokens, cut after the
-//! punctuation that ends a sentence, then after other punctuation, and each
-//! chunk starts again from the voice, with a decoder of its own.
+//! out. A long text goes in pieces of up to 50 tokens, and each starts again
+//! from the voice, with a decoder of its own.
 //!
 //! This is llama.cpp's loop (`pockettts_gen_audio_pipeline` in
 //! `tools/mtmd/mtmd-helper-gen.cpp`), which follows the model's own
-//! (`pocket_tts/models/tts_model.py`). It departs from the model in a few
-//! places, and this follows the model: the frames after the end come from
-//! the number of words, as the model's `prepare_text_prompt` counts them,
-//! where llama.cpp counts tokens; the full stop goes after a text whose last
-//! character is a letter or a digit of any script, and a first letter of any
-//! script is made a capital, where llama.cpp looks only at ASCII; and the
-//! text loses all white space around it and its first double space, where
-//! llama.cpp trims spaces alone. The model's code has since learned more
-//! about quotes and numbers, which neither engine does yet.
+//! (`pocket_tts/models/tts_model.py`). What happens to a text before it is
+//! read, and where it is cut, follows the models' newest code instead, which
+//! `pocket/text.rs` describes.
+
+mod text;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use self::text::Rules;
 use super::{Codes, Options, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
@@ -41,10 +37,6 @@ use crate::media::synth::{MIMI_RATE, Mt19937, Normal, PocketTts, PocketVoice};
 use crate::media::{Kind, Projector};
 use crate::model::{Input, Model, Session};
 use crate::sampler::SamplerConfig;
-use crate::tokenizer::{is_letter, is_number};
-
-/// The most tokens of a chunk, the model's `MAX_TOKEN_PER_CHUNK`.
-const CHUNK_TOKENS: usize = 50;
 
 /// The frames a second.
 const FRAME_RATE: f64 = 12.5;
@@ -53,19 +45,7 @@ const FRAME_RATE: f64 = 12.5;
 /// comes, a third of a second.
 const STREAM_FRAMES: usize = 4;
 
-/// Settings that the packs of the model's weights keep in their own files,
-/// by the name of the weights (`clip.gen.audio.model_variant`), as
-/// llama.cpp's `pockettts_pack` lists them: the frames after the end, where
-/// a pack pins them, and whether a short text is padded with spaces.
-const PACKS: [(&str, usize, bool); 5] = [
-    ("english", 0, false),
-    ("english_2026-01", 0, true),
-    ("english_2026-04", 0, false),
-    ("french_24l", 8, false),
-    ("italian", 0, false),
-];
-
-/// Pocket TTS's language model and its synthesizer.
+/// The language model of Pocket TTS or Phonon, and its synthesizer.
 #[derive(Clone)]
 pub(super) struct Pocket {
     synth: Arc<PocketTts>,
@@ -76,13 +56,8 @@ pub(super) struct Pocket {
     reference: Option<Vec<f32>>,
     audio_bos: u32,
     before_voice: Option<u32>,
-    /// The tokens that end a sentence, and those that end part of one.
-    ends: Vec<u32>,
-    pauses: Vec<u32>,
-    /// The pack's frames after the end (zero for the model's guess), and
-    /// whether it pads a short text.
-    frames_after_end: usize,
-    pad_short: bool,
+    /// What is done with a text, which depends on the weights.
+    rules: Rules,
 }
 
 impl Pocket {
@@ -121,24 +96,7 @@ impl Pocket {
             .iter()
             .find(|(name, _)| Some(name.as_str()) == default);
         let reference = first.or(named.first()).map(|(_, rows)| rows.clone());
-        // The tokens of punctuation, without the first, which is the
-        // tokenizer's space before a word.
-        let marks = |text: &str| -> Vec<u32> {
-            tokenizer
-                .encode(text, false, false)
-                .into_iter()
-                .skip(1)
-                .collect()
-        };
-        let variant = projector
-            .gguf()
-            .get_str("clip.gen.audio.model_variant")
-            .unwrap_or_default();
-        let (_, frames_after_end, pad_short) = PACKS
-            .iter()
-            .find(|(name, ..)| *name == variant)
-            .copied()
-            .unwrap_or(("", 0, false));
+        let variant = projector.gguf().get_str("clip.gen.audio.model_variant");
         Ok(Pocket {
             synth: synth.into(),
             encoder: encoder.map(Arc::new),
@@ -146,15 +104,12 @@ impl Pocket {
             reference,
             audio_bos,
             before_voice: tokenizer.find(b"<|bos_before_voice|>"),
-            ends: marks(".!...?"),
-            pauses: marks(",;:"),
-            frames_after_end,
-            pad_short,
+            rules: Rules::of(variant.unwrap_or_default()),
         })
     }
 
     /// The model's defaults: noise of a temperature of 0.3, and frames up
-    /// to the budget of each chunk.
+    /// to the budget of each piece.
     pub(super) fn options() -> Options {
         Options {
             sampler: SamplerConfig {
@@ -210,34 +165,6 @@ impl Pocket {
         Ok(())
     }
 
-    /// The chunks of `ids`: the whole when it is short, otherwise cut after
-    /// each run of the tokens that end a sentence, a piece too long cut
-    /// again after the other punctuation, and the pieces joined back while
-    /// they fit in a chunk (llama.cpp's `split_chunks`).
-    fn chunks(&self, ids: &[u32]) -> Vec<Vec<u32>> {
-        if ids.len() <= CHUNK_TOKENS {
-            return vec![ids.to_vec()];
-        }
-        let mut pieces = Vec::new();
-        for piece in split_after(ids, &self.ends) {
-            match piece.len() > CHUNK_TOKENS {
-                true => pieces.extend(split_after(&piece, &self.pauses)),
-                false => pieces.push(piece),
-            }
-        }
-        let mut chunks: Vec<Vec<u32>> = Vec::new();
-        for piece in pieces.into_iter().filter(|piece| !piece.is_empty()) {
-            match chunks.last_mut() {
-                Some(last) if last.len() + piece.len() <= CHUNK_TOKENS => last.extend(piece),
-                _ => chunks.push(piece),
-            }
-        }
-        if chunks.is_empty() {
-            chunks.push(ids.to_vec());
-        }
-        chunks
-    }
-
     /// Speaks `text` in `session`, which starts empty for it. `report` is
     /// told how many frames of speech there are after each, and says when to
     /// stop.
@@ -256,18 +183,14 @@ impl Pocket {
                  recording of one",
             ));
         };
-        let Some(text) = prepare(text, self.pad_short) else {
-            return Err(Error::invalid("there is nothing to say"));
-        };
-        let words = text.split_whitespace().count();
-        let ids = model.tokenizer().encode(&text, false, false);
-        if ids.is_empty() {
+        let pieces = self.rules.pieces(model.tokenizer(), text);
+        if pieces.is_empty() {
             return Err(Error::invalid("there is nothing to say"));
         }
         let synth = &self.synth;
         let width = synth.hidden_width();
         let start = Instant::now();
-        // The voice, which every chunk starts from.
+        // The voice, which every piece starts from.
         session.truncate(0);
         session.start_prompt();
         if let Some(token) = self.before_voice {
@@ -290,12 +213,13 @@ impl Pocket {
         let (mut samples, mut frames) = (Vec::new(), 0usize);
         let mut finish = Finish::End;
         let mut hidden = vec![0.0f32; width];
-        'chunks: for (index, chunk) in self.chunks(&ids).into_iter().enumerate() {
+        'pieces: for (index, piece) in pieces.iter().enumerate() {
             let begun = Instant::now();
             if index > 0 {
                 session.truncate(voice_end);
             }
-            let mut prompt = chunk.clone();
+            let mut prompt = model.tokenizer().encode(&piece.text, false, false);
+            let count = prompt.len();
             prompt.push(self.audio_bos);
             if session.tokens().len() + prompt.len() >= n_ctx {
                 return Err(Error::ContextFull {
@@ -314,16 +238,11 @@ impl Pocket {
             prompt_time += begun.elapsed();
 
             let begun = Instant::now();
-            // The budget of frames, and those after the end: the pack's, or
-            // the model's guess from the words of the whole text.
-            let budget = ((chunk.len() as f64 / 3.0 + 2.0) * FRAME_RATE).ceil() as usize;
-            let after = match self.frames_after_end {
-                0 if words <= 4 => 5,
-                0 => 3,
-                pinned => pinned,
-            };
-            // Each chunk's latents go through a decoder of their own, as the
-            // model's code and llama.cpp start one for each chunk.
+            // The budget of frames, and those after the end.
+            let budget = ((count as f64 / 3.0 + 2.0) * FRAME_RATE).ceil() as usize;
+            let after = self.rules.frames_after_end(piece.words);
+            // Each piece's latents go through a decoder of their own, as the
+            // model's code and llama.cpp start one for each piece.
             let (mut decoder, mut heard) = (synth.start(), 0);
             let (mut latents, mut ended) = (Vec::new(), None);
             let mut waited = Duration::ZERO;
@@ -372,7 +291,7 @@ impl Pocket {
             }
             wave_time += waited + begun.elapsed();
             if finish != Finish::End {
-                break 'chunks;
+                break 'pieces;
             }
         }
         session.rest();
@@ -398,34 +317,6 @@ impl Pocket {
     }
 }
 
-/// The text as the model's code prepares it: no white space around, no line
-/// breaks, each double space single (once, as Python's `replace` makes
-/// them), commas for semicolons, a capital first and a full stop after a
-/// last letter or digit; with eight spaces before a short text where the
-/// pack pads one (`pad_short`). `None` for a text with nothing to say.
-fn prepare(text: &str, pad_short: bool) -> Option<String> {
-    let text = text.trim().replace(['\n', '\r'], " ").replace("  ", " ");
-    let mut text = text.replace(';', ",");
-    let first = text.chars().next()?;
-    if first.is_lowercase() {
-        let capital: String = first.to_uppercase().collect();
-        text.replace_range(..first.len_utf8(), &capital);
-    }
-    // A letter or a number of Unicode's, as Python's `isalnum` sees them: a
-    // vowel sign last, a mark, gets no full stop.
-    if text
-        .chars()
-        .last()
-        .is_some_and(|c| is_letter(c) || is_number(c))
-    {
-        text.push('.');
-    }
-    if pad_short && text.split_whitespace().count() < 5 {
-        text.insert_str(0, "        ");
-    }
-    Some(text)
-}
-
 /// The file's own voices, `voice.<name>` tensors of rows of `width`, in
 /// the order of their names.
 fn named_voices(projector: &Projector, width: usize) -> Result<Vec<(String, Vec<f32>)>> {
@@ -446,55 +337,11 @@ fn named_voices(projector: &Projector, width: usize) -> Result<Vec<(String, Vec<
     Ok(named)
 }
 
-/// `ids` cut after each run of the tokens of `marks`, so that punctuation
-/// stays with what it ends.
-fn split_after(ids: &[u32], marks: &[u32]) -> Vec<Vec<u32>> {
-    let mut pieces = Vec::new();
-    let (mut start, mut after_mark) = (0, false);
-    for (at, id) in ids.iter().enumerate() {
-        let is_mark = marks.contains(id);
-        if !is_mark && after_mark {
-            pieces.push(ids[start..at].to_vec());
-            start = at;
-        }
-        after_mark = is_mark;
-    }
-    pieces.push(ids[start..].to_vec());
-    pieces
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
-
-    #[test]
-    fn a_text_is_prepared_as_the_model_prepares_it() {
-        let cases = [
-            ("  hello world\n", "Hello world."),
-            ("one;  two", "One, two."),
-            ("Already done!", "Already done!"),
-            ("école ouverte", "École ouverte."),
-            // A last letter of another script ends the text as well.
-            ("नमस्ते दोस्त", "नमस्ते दोस्त."),
-            ("a\r\nb", "A b."),
-            // A vowel sign last is a mark, as Python sees it.
-            ("नमस्ते दुनिया", "नमस्ते दुनिया"),
-        ];
-        for (text, prepared) in cases {
-            assert_eq!(prepare(text, false).as_deref(), Some(prepared), "{text:?}");
-        }
-        assert_eq!(
-            prepare("hi there", true).as_deref(),
-            Some("        Hi there.")
-        );
-        assert_eq!(
-            prepare("one two three four five", true).as_deref(),
-            Some("One two three four five.")
-        );
-        assert_eq!(prepare(" \n ", false), None);
-    }
 
     #[test]
     fn the_files_own_voices_go_by_name() {
@@ -514,14 +361,5 @@ mod tests {
             named_voices(&projector, 3).is_err(),
             "rows of another width"
         );
-    }
-
-    #[test]
-    fn a_text_is_cut_after_its_punctuation() {
-        // Marks 9 and 8 end sentences: a run of them stays with what it ends.
-        let cut = split_after(&[1, 2, 9, 3, 9, 8, 4, 5], &[9, 8]);
-        assert_eq!(cut, [vec![1, 2, 9], vec![3, 9, 8], vec![4, 5]]);
-        assert_eq!(split_after(&[1, 2], &[9]), [vec![1, 2]]);
-        assert_eq!(split_after(&[9, 1], &[9]), [vec![9], vec![1]]);
     }
 }

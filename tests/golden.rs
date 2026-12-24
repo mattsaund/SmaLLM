@@ -694,6 +694,7 @@ fn voices_stream_what_they_say_at_once() {
             24,
             true,
         ),
+        ("phonon-31m-en-Q8_0", "mmproj-phonon-31m-en-F32", 0, true),
         ("ZONOS3-Mini.Q2_K", "ZONOS3-Mini.mmproj-bf16", 40, true),
         (
             "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M",
@@ -721,8 +722,8 @@ fn voices_stream_what_they_say_at_once() {
         let file = smallm::gguf::Gguf::open(&synth).unwrap();
         let projector = Arc::new(Projector::from_gguf(file, 0).unwrap());
         let mut voice = Voice::new(Arc::clone(&model), projector).unwrap();
-        if voice.kind() == "pockettts_gen" {
-            // It has no voice of its own.
+        if voice.kind() == "pockettts_gen" && voice.voices().is_empty() {
+            // This file has no voice of its own.
             voice.clone_voice(&recording).unwrap();
         }
         if reads_words {

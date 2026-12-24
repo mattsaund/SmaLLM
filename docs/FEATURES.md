@@ -34,9 +34,10 @@ images and sounds, and 21 that speech models need.
   blocks for multi-token prediction that Qwen3.5 to 3.8 have in their own files
   or in one apart), and the text sides of image and speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
-  llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Qwen3-TTS,
-  VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni and Soprano
-  speak through the synthesizers of their mmproj files, as `llama-tts` has them.
+  llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Phonon,
+  Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, LFM3-Omni
+  and Soprano speak through the synthesizers of their mmproj files, as
+  `llama-tts` has them.
   YuE2 and MiniMax Music 3 sing with theirs. Hibiki, made like Moshi, says in
   English what it hears in French.
 - Hearing: Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni, GLM-ASR, Higgs Audio,
@@ -177,6 +178,7 @@ found beside the model or named with `--mmproj`: `smallm speak Kokoro-82M
 | Kokoro | English, American and British | Those of its file, at any `--speed` |
 | tiny-voca | English | The two of its file, at any `--speed` |
 | Pocket TTS | Those of the file | Those of its file, or cloned |
+| Phonon | The one of the file | Those of its file |
 | Qwen3-TTS | 10, with `--lang` | Cloned, or one it makes up |
 | VoxCPM2 | Many | Cloned, or described in parentheses before the text |
 | ZONOS3 | 43 | Those of its file, or cloned, at any `--speed` and `--loudness` |
@@ -254,10 +256,10 @@ English.
 `-o - --stream` writes the sound to standard output while the rest is still
 made, so that a player at the other end of a pipe starts early:
 `smallm speak ZONOS3-Mini "Hello there." -o - --stream | mpv -`. Fish S2 Pro,
-Drama 3, Qwen3-TTS, Pocket TTS, VoxCPM2, ZONOS3 and LFM3-Omni come a third to
-half a second at a time, Kokoro, Soprano and Chatterbox Turbo a sentence or so,
-and MiniMax Music 3 a window of the song. YuE2 needs all of a song for its
-sound, which comes in pieces close to the end.
+Drama 3, Qwen3-TTS, Pocket TTS, Phonon, VoxCPM2, ZONOS3 and LFM3-Omni come a
+third to half a second at a time, Kokoro, Soprano and Chatterbox Turbo a
+sentence or so, and MiniMax Music 3 a window of the song. YuE2 needs all of a
+song for its sound, which comes in pieces close to the end.
 
 **A server that speaks.** `smallm serve ZONOS3-Mini` says texts at
 `/v1/audio/speech` in OpenAI's shape and at `/tts` in llama.cpp's, a WAV file

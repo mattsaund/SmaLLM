@@ -2041,10 +2041,19 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             use_ungated(config, Activation::Gelu);
         }
         // The text side of Pocket TTS.
+        // Phonon is built on it and was trained with the exact GELU. Only the
+        // name of its files tells the two apart.
         "pockettts" => {
             config.rope = Rope::Pairs;
             use_layer_norm(config, meta);
-            use_ungated(config, Activation::Gelu);
+            let phonon = config.name.to_ascii_lowercase().contains("phonon");
+            use_ungated(
+                config,
+                match phonon {
+                    true => Activation::GeluExact,
+                    false => Activation::Gelu,
+                },
+            );
         }
         "orion" => use_layer_norm(config, meta),
         "nemotron" | "jais2" => {

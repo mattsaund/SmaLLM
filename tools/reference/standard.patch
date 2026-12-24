@@ -1,6 +1,6 @@
 --- a/common/jinja/runtime.cpp
 +++ b/common/jinja/runtime.cpp
-@@ -865,7 +865,7 @@
+@@ -900,7 +900,7 @@
              if (is_val<value_array>(object)) {
                  arr_size = static_cast<int64_t>(object->as_array().size());
              } else if (is_val<value_string>(object)) {
@@ -9,9 +9,9 @@
              }
              auto s = cast_stmt<slice_expression>(this->property);
              value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
-@@ -952,7 +952,8 @@
-                 }
+@@ -988,7 +988,8 @@
              } else { // value_string
+                 // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
                  const auto * str = cast_val<value_string>(object);
 -                const auto len = str->val_str.length();
 +                const auto chars = str->val_str.characters();
@@ -19,7 +19,7 @@
                  if (index < 0) {
                      // Avoid negating INT64_MIN.
                      const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
-@@ -961,10 +962,7 @@
+@@ -997,10 +998,7 @@
                          : -1;
                  }
                  if (index >= 0 && static_cast<uint64_t>(index) < len) {
@@ -33,7 +33,7 @@
  
 --- a/common/jinja/string.cpp
 +++ b/common/jinja/string.cpp
-@@ -70,6 +70,18 @@
+@@ -71,6 +71,18 @@
      return {};
  }
  
@@ -54,18 +54,18 @@
      for (const auto & left : parts) {
 --- a/common/jinja/string.h
 +++ b/common/jinja/string.h
-@@ -42,6 +42,8 @@
+@@ -54,6 +54,8 @@
      bool empty() const;
      bool equals(const string & other) const;
      std::optional<char> byte_at(size_t index) const;
 +    // the characters, as Python counts them: a lead byte and the continuation bytes after it
 +    std::vector<std::string> characters() const;
      void hash_update(hasher & hash) const noexcept;
-     bool all_parts_are_input() const;
-     bool is_uppercase() const;
+     // bits set in ALL parts, 0 if there is no part
+     uint32_t common_mark() const;
 --- a/common/jinja/value.cpp
 +++ b/common/jinja/value.cpp
-@@ -805,7 +805,7 @@
+@@ -852,7 +852,7 @@
          {"length", [](const func_args & args) -> value {
              args.ensure_vals<value_string>();
              jinja::string str = args.get_pos(0)->as_string();
@@ -74,19 +74,10 @@
          }},
          {"startswith", [](const func_args & args) -> value {
              args.ensure_vals<value_string, value_string>();
-@@ -954,7 +954,7 @@
-             }
-             std::string str = val_input->as_string().str();
-             try {
--                return mk_val<value_int>(std::stoi(str, nullptr, base));
-+                return mk_val<value_int>(std::stoll(str, nullptr, base));
-             } catch (...) {
-                 return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
-             }
-@@ -1016,7 +1016,10 @@
-                 throw raised_exception("slice step cannot be zero");
+@@ -1112,7 +1112,10 @@
              }
              auto input = args.get_pos(0);
+             // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
 -            auto sliced = slice(input->as_string().str(), start, stop, step);
 +            std::string sliced;
 +            for (const auto & c : slice(input->as_string().characters(), start, stop, step)) {
@@ -97,7 +88,7 @@
              return res;
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4652,7 +4652,7 @@
+@@ -4691,7 +4691,7 @@
          int                   s0,
          int                   p0,
          int                   d0) {
@@ -106,7 +97,7 @@
  
      struct ggml_tensor * result =
          ggml_mul_mat(ctx,
-@@ -4687,7 +4687,7 @@
+@@ -4726,7 +4726,7 @@
          int                   d0) {
      struct ggml_tensor * new_b = ggml_reshape_4d(ctx, b, b->ne[0], 1, b->ne[1], b->ne[2]);
  
@@ -115,7 +106,7 @@
  
      struct ggml_tensor * result = ggml_mul_mat(ctx, im2col, a);
  
-@@ -4793,7 +4793,7 @@
+@@ -4832,7 +4832,7 @@
          int                   p1,
          int                   d0,
          int                   d1) {
@@ -124,7 +115,7 @@
  
      struct ggml_tensor * result =
          ggml_mul_mat(ctx,
-@@ -4875,7 +4875,7 @@
+@@ -4914,7 +4914,7 @@
          int                   d1, // dilation height
          int                   d2  // dilation depth
          ) {
@@ -133,7 +124,7 @@
  
      int64_t OC = a->ne[3] / IC;
      int64_t N = b->ne[3] / IC;
-@@ -4925,7 +4925,7 @@
+@@ -4964,7 +4964,7 @@
      struct ggml_tensor * new_a = ggml_reshape_4d(ctx, a, a->ne[0], a->ne[1], 1, a->ne[2] * a->ne[3]);
      struct ggml_tensor * im2col = ggml_im2col(ctx, new_a,
                                          ggml_reshape_4d(ctx, b, b->ne[0], b->ne[1], 1, b->ne[2] * b->ne[3]),
@@ -142,7 +133,7 @@
      struct ggml_tensor * new_b = ggml_reshape_4d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1], b->ne[2], b->ne[3]); // [N * IC, OH, OW, KH * KW] => [N, IC, OH * OW, KH * KW]
  
      new_a = ggml_reshape_4d(ctx, new_a, (new_a->ne[0] * new_a->ne[1]), new_a->ne[2],  new_a->ne[3], 1);                       // [OC，1, KH, KW] => [1, OC, 1, KH * KW]
-@@ -5195,8 +5195,8 @@
+@@ -5234,8 +5234,8 @@
          int64_t               ne3,
          uint32_t              mode) {
      GGML_ASSERT((mode & 0xFF) < GGML_SCALE_MODE_COUNT);
@@ -155,7 +146,7 @@
      struct ggml_tensor * result = ggml_new_tensor_4d(ctx, a->type, ne0, ne1, ne2, ne3);
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -8429,6 +8429,65 @@
+@@ -8397,6 +8397,65 @@
                  }
              }
          }
@@ -292,7 +283,7 @@
      cur = build_norm(cur, model.mm_post_fc_norm_w, model.mm_post_fc_norm_b, NORM_TYPE_NORMAL, 1e-5, -1);
  
 -    // Apply GELU
--    cur = ggml_gelu_inplace(ctx0, cur);
+-    cur = ggml_gelu(ctx0, cur);
 +    // Apply GELU, the model's nn.GELU() (exact)
 +    cur = ggml_gelu_erf(ctx0, cur);
  
@@ -322,7 +313,7 @@
  
          // residual 2
          cur = ggml_add(ctx0, cur, inpFF);
-@@ -328,14 +330,18 @@
+@@ -341,14 +343,18 @@
              ggml_tensor * old_pos_embd;
              ggml_tensor * cls_tok;
  
@@ -534,7 +525,7 @@
      nx = ggml_cont(ctx0, nx);
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
-@@ -1096,7 +1096,9 @@
+@@ -1122,7 +1122,9 @@
                      } else if (minicpmv_version != 0) {
                          throw std::runtime_error(mtmd_format("unsupported minicpmv version: %d\n", minicpmv_version));
                      }
@@ -545,7 +536,7 @@
                  } break;
              case PROJECTOR_TYPE_MINICPMV4_6:
              case PROJECTOR_TYPE_MINICPMV4_7:
-@@ -1386,7 +1388,8 @@
+@@ -1415,7 +1417,8 @@
              case PROJECTOR_TYPE_DEEPSEEKOCR:
              case PROJECTOR_TYPE_DEEPSEEKOCR2:
                  {
@@ -555,7 +546,7 @@
                      image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
                      ov_img_first = false;
                  } break;
-@@ -2103,6 +2106,11 @@
+@@ -2212,6 +2215,11 @@
                      for (const auto & e : cur.entries) {
                          n_past += mtmd_input_chunk_get_n_tokens(&e);
                      }
@@ -569,7 +560,7 @@
  
 --- a/tools/mtmd/mtmd-image.cpp
 +++ b/tools/mtmd/mtmd-image.cpp
-@@ -68,8 +68,17 @@
+@@ -127,8 +127,17 @@
  
              int new_width, new_height;
              if (padding == PAD_NEAREST) {
@@ -589,7 +580,7 @@
              } else {
                  new_width  = std::min(static_cast<int>(std::ceil(src.get_size().width * scale)), target_resolution.width);
                  new_height = std::min(static_cast<int>(std::ceil(src.get_size().height * scale)), target_resolution.height);
-@@ -82,8 +91,8 @@
+@@ -141,8 +150,8 @@
  
              int offset_x, offset_y;
              if (padding == PAD_NEAREST) {
@@ -600,7 +591,7 @@
              } else {
                  offset_x = (target_resolution.width  - new_width)  / 2;
                  offset_y = (target_resolution.height - new_height) / 2;
-@@ -1556,6 +1565,15 @@
+@@ -1649,6 +1658,15 @@
      }
  
      out.append(hparams, resized);
@@ -616,7 +607,7 @@
      return out;
  }
  
-@@ -1744,40 +1762,73 @@
+@@ -1837,40 +1855,73 @@
          return;
      }
  
@@ -722,7 +713,7 @@
      }
 --- a/tools/mtmd/mtmd-image.h
 +++ b/tools/mtmd/mtmd-image.h
-@@ -232,6 +232,16 @@
+@@ -236,6 +236,16 @@
      }
  };
  
@@ -764,25 +755,16 @@
                      } break;
                  case PROJECTOR_TYPE_GLM_EDGE:
                      {
-@@ -323,6 +332,8 @@
-                         if (hparams.minicpmv_version == 0) {
-                             hparams.minicpmv_version = 2; // default to 2 if not set
+@@ -353,6 +362,8 @@
+                             }
+                             hparams.insert_layer_id = insert_lid;
                          }
 +                        // the processor stretches the image of the slices to its size
 +                        hparams.image_pad_rf = PAD_NONE;
                      } break;
-                 case PROJECTOR_TYPE_MINICPMV4_6:
-                 case PROJECTOR_TYPE_MINICPMV4_7:
-@@ -331,6 +342,8 @@
-                         // MiniCPM-V 4.6/4.7 unified merger projector
-                         // ViT merger 2x2 + final merger 2x2 = 4x spatial merge per dimension
-                         hparams.n_merge = 4;
-+                        // the processors stretch the image of the slices to its size
-+                        hparams.image_pad_rf = PAD_NONE;
-                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
-                         GGML_ASSERT(hparams.n_merge == 2 || hparams.n_merge == 4);
- 
-@@ -422,6 +435,8 @@
+                 case PROJECTOR_TYPE_INTERNVL:
+                     {
+@@ -445,6 +456,8 @@
                  case PROJECTOR_TYPE_COHERE2V:
                      {
                          hparams.image_pad_rf = PAD_NONE;
@@ -791,7 +773,7 @@
                          get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                          get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles);
                          if (hparams.preproc_max_tiles <= 0 || hparams.preproc_max_tiles > 256) {
-@@ -522,6 +537,9 @@
+@@ -552,6 +565,9 @@
                      {
                          hparams.rope_theta = 10000.0f;
                          hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
@@ -801,7 +783,7 @@
                          get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
                          get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                          get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-@@ -705,7 +723,12 @@
+@@ -737,7 +753,12 @@
                          get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                          get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
                          hparams.rope_theta = 10000.0f;
@@ -815,7 +797,7 @@
                          if (hparams.n_merge != 2) {
                              throw std::runtime_error(mtmd_format("%s: SenseNova U1 requires spatial_merge_size=2, got %u", __func__, hparams.n_merge));
                          }
-@@ -747,7 +770,9 @@
+@@ -780,7 +801,9 @@
                  case PROJECTOR_TYPE_MINIMAX_M3:
                      {
                          hparams.n_merge = 2; // spatial_merge_size
@@ -826,17 +808,16 @@
                          hparams.image_resize_pad  = PAD_NONE;
                          get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                          // n_merge is used as a divisor in mtmd_subcontext::encode()
-@@ -755,7 +780,8 @@
+@@ -788,7 +811,7 @@
                          GGML_ASSERT(hparams.n_merge > 0);
                          hparams.rope_theta = 10000.0f; // vision_config.rope_theta
                          // MiniMax-M3: max_pixels 451584 (=672^2) -> 576 merged tokens (image_seq_length)
 -                        hparams.set_limit_image_tokens(8, 576);
-+                        // the processor's min_pixels is 4 * 28 * 28
 +                        hparams.set_limit_image_tokens(4, 576);
-                         hparams.set_warmup_n_tokens(16*16);
+                         hparams.set_default_max_tokens(576); // image_seq_length, fixed by the model
                      } break;
                  case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
-@@ -915,7 +941,8 @@
+@@ -966,7 +989,8 @@
                          // glm4v tower with clamped SwiGLU, ceil-aligned resize and its own token budget
                          hparams.rope_theta = 10000.0f;
                          hparams.n_merge = 2;
@@ -846,7 +827,7 @@
                          get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                          get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
                          get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
-@@ -1254,9 +1281,11 @@
+@@ -1350,9 +1374,11 @@
                  case PROJECTOR_TYPE_HUNYUANVL:
                      {
                          hparams.n_merge = 2;
@@ -860,7 +841,7 @@
                          hparams.set_limit_image_tokens(256, 16384);
                          get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                          get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
-@@ -5078,7 +5107,7 @@
+@@ -5398,7 +5424,7 @@
                  // conv1(s=1) + conv2(s=2) -> RVQ-encoder downsample conv(k=2,s=2)
                  int n = img->nx();
                  n = (n - 1) / 2 + 1;         // conv1 + conv2
@@ -871,7 +852,7 @@
              } break;
 --- a/tools/mtmd/mtmd-subcontext.cpp
 +++ b/tools/mtmd/mtmd-subcontext.cpp
-@@ -2287,7 +2287,7 @@
+@@ -2936,7 +2936,7 @@
  
                  // input_local_transformer: block-diagonal mask + in-group positions
                  {
@@ -968,7 +949,7 @@
          min_pixels = int(vision_config.get("min_pixels", 65536))
 --- a/gguf-py/gguf/tensor_mapping.py
 +++ b/gguf-py/gguf/tensor_mapping.py
-@@ -2575,6 +2575,7 @@
+@@ -2620,6 +2620,7 @@
              "multi_modal_projector.patch_merger.merging_layer", # mistral small 3.1 - hf
              "patch_merger.merging_layer", # mistral
              "visual.downsample", # glm4v
@@ -976,7 +957,7 @@
          ),
  
          MODEL_TENSOR.V_MM_MERGER_FC1: (
-@@ -2843,6 +2844,7 @@
+@@ -2889,6 +2890,7 @@
  
          MODEL_TENSOR.A_ENC_CONV1D_NORM: (
              "conformer.subsample_conv_projection.layer{bid}.norm", # gemma4
@@ -986,19 +967,16 @@
          MODEL_TENSOR.A_ENC_INP_PROJ: (
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -691,9 +691,8 @@
+@@ -1000,7 +1000,7 @@
                  }
              }
-             word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+             word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
 -        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
--            // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
--            // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
 +        } else if (vocab.get_normalizer_opts().nfc) {
-+            // The model's own tokenizer applies an NFC normalizer before pre-tokenization.
+             // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
+             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
              std::string normalized_text;
-             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
-                 normalized_text += unicode_cpt_to_utf8(cpt);
-@@ -3023,6 +3022,14 @@
+@@ -3359,6 +3359,14 @@
          }
  
          // Tokenizer normalizer options
@@ -1013,3 +991,28 @@
          ml.get_key(LLM_KV_TOKENIZER_NORMALIZER_NFC, normalizer_opts.nfc, false);
          ml.get_key(LLM_KV_TOKENIZER_NORMALIZER_LOWERCASE,     normalizer_opts.lowercase,     false);
          normalizer_opts.strip_accents = normalizer_opts.lowercase;
+--- a/src/models/pockettts.cpp
++++ b/src/models/pockettts.cpp
+@@ -107,7 +107,8 @@
+                     NULL,                      NULL,
+                     model.layers[il].ffn_down, NULL,
+                     NULL,
+-                    LLM_FFN_GELU, LLM_FFN_SEQ, il);
++                    // Phonon's hidden_act is the exact "gelu", Pocket TTS's the tanh one
++                    model.name.find("phonon") != std::string::npos ? LLM_FFN_GELU_ERF : LLM_FFN_GELU, LLM_FFN_SEQ, il);
+             cb(cur, "ffn_out", il);
+         }
+ 
+--- a/tools/mtmd/models/pockettts-seanet.cpp
++++ b/tools/mtmd/models/pockettts-seanet.cpp
+@@ -251,7 +251,9 @@
+ 
+         inp = cur;
+         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
+-        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, FFN_GELU, il);
++        // Phonon's codec has the exact GELU ("gelu": "erf" in its config.json)
++        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr,
++                        hparams.flow_time_rms_norm ? FFN_GELU_ERF : FFN_GELU, il);
+         cur = ggml_mul(ctx0, cur, layer.ls_2_w);
+         cur = ggml_add(ctx0, cur, inp);
+     }

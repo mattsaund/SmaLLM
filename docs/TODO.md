@@ -248,8 +248,10 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] The decision models Clef 2 and Clef Omni, images and sounds in Clef's questions, and images for Qwen 4 Exp.
 - [x] The architecture `quark`, whose blocks run a short convolution beside attention and take parts of the first
       block's values.
+- [x] Gradium's Phonon, a small speech model made like Pocket TTS, with its own rules for texts.
 - [ ] The rest of it: the architectures `cohere_asr_v2` and `nemochonk`, the encoders `cohere_asr_v2`, `fish_rt_a` and
-      `reverb_spkenc`, and the voices of Reverb and Phonon.
+      `reverb_spkenc`, and the voices of Reverb.
+- [ ] Numbers, amounts and dates as words before Phonon and Pocket TTS read them, as Phonon's own runtime does.
 - [ ] The other 15 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
       to read the options and a calibration of its own. SmaLLM has Clef, Clef Omni and vLLM's Decision 2.
 - [x] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's

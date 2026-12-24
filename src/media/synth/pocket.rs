@@ -24,6 +24,13 @@
 //! The noise is the caller's: zeros at a temperature of zero, otherwise
 //! normal with a deviation of the root of the temperature, as the model's
 //! code and llama.cpp draw it.
+//!
+//! Gradium's Phonon is built on Pocket TTS and has the same files. Three
+//! things differ in its synthesizer. The norm of a time's embedding is a
+//! plain one, the score that ends the speech is its own, and the decoder's
+//! transformer was trained with the exact GELU, where llama.cpp computes
+//! Pocket TTS's. A bias on the map to the next row holds what Phonon knows of
+//! its speakers. It has no encoder of voices.
 
 use super::super::{Kind, Projector, vit};
 use super::mimi::{self, Gelu};
@@ -42,9 +49,12 @@ struct Time {
     freqs: Vec<f32>,
     up: Linear,
     down: Linear,
-    /// The gains of the norm, which divides by the root of the unbiased
-    /// variance of the values, not by their root mean square.
+    /// The gains of the norm.
     alpha: Vec<f32>,
+    /// Whether the norm divides by the root mean square of the values, as
+    /// Phonon's does. Pocket TTS's, of the same name, divides by the root of
+    /// their unbiased variance.
+    plain: bool,
 }
 
 /// A block of the flow: a layer norm whose output is shifted and scaled by
@@ -75,8 +85,9 @@ struct Flow {
 /// Pocket TTS's synthesizer, bound to its file.
 pub struct PocketTts {
     flow: Flow,
-    /// The end-of-speech head.
+    /// The end-of-speech head, and the score above which the speech ends.
     end: Linear,
+    threshold: f32,
     /// The map of a latent to the next row the language model reads.
     input: Linear,
     /// The model's statistics of its latents.
@@ -103,15 +114,15 @@ pub struct PocketStep {
     pub latent: Vec<f32>,
     /// The row the language model reads next.
     pub row: Vec<f32>,
-    /// The end-of-speech head's score, and whether it is past
-    /// [`PocketTts::END_THRESHOLD`].
+    /// The end-of-speech head's score, and whether it ends the speech.
     pub score: f32,
     pub end: bool,
 }
 
 impl PocketTts {
     /// The score of the end-of-speech head above which the speech ends, the
-    /// model's `eos_threshold`.
+    /// model's `eos_threshold`, where the file has none of its own
+    /// (`clip.gen.audio.eos_threshold`).
     pub const END_THRESHOLD: f32 = -4.0;
 
     /// The temperature of the noise the flow starts from, by default.
@@ -128,10 +139,16 @@ impl PocketTts {
             .filter(|&heads| heads > 0)
             .ok_or_else(|| Error::format("the synthesizer's heads are missing"))?;
         let [latent, hidden] = projector.shape("a.gen.input_linear.weight")?;
-        let decoder = mimi::Decoder::bind(projector, heads, Gelu::Tanh)?;
+        let gelu = match file.get_str("clip.gen.audio.model_variant") {
+            Some("phonon") => Gelu::Erf,
+            _ => Gelu::Tanh,
+        };
+        let decoder = mimi::Decoder::bind(projector, heads, gelu)?;
+        let threshold = file.get_f32("clip.gen.audio.eos_threshold");
         Ok(PocketTts {
             flow: Flow::bind(projector, latent, hidden)?,
             end: projector.linear("a.gen.out_eos", 1, hidden)?,
+            threshold: threshold.unwrap_or(Self::END_THRESHOLD),
             input: projector.linear("a.gen.input_linear", hidden, latent)?,
             mean: projector.vector("a.gen.emb_mean", latent)?,
             std: projector.vector("a.gen.emb_std", latent)?,
@@ -202,7 +219,7 @@ impl PocketTts {
             latent,
             row,
             score: score[0],
-            end: score[0] > Self::END_THRESHOLD,
+            end: score[0] > self.threshold,
         })
     }
 
@@ -259,6 +276,7 @@ impl Flow {
             .tensor("a.gen.flow.input_proj.weight")
             .map(|tensor| tensor.rows())
             .ok_or_else(|| Error::format("missing tensor: a.gen.flow.input_proj.weight"))?;
+        let plain = file.get_bool("clip.gen.audio.flow.time_rms_norm");
         let mut times = Vec::new();
         for index in 0..2 {
             let name = |part: &str| format!("a.gen.flow.time.{index}.{part}");
@@ -271,6 +289,7 @@ impl Flow {
                 up: projector.linear(&name("up"), width, 2 * freqs)?,
                 down: projector.linear(&name("down"), width, width)?,
                 alpha: projector.vector(&name("norm"), width)?,
+                plain: plain.unwrap_or(false),
             });
         }
         let count = (0..)
@@ -392,16 +411,17 @@ impl Time {
         middle.iter_mut().for_each(|value| *value = silu(*value));
         let mut out = vec![0.0f32; width];
         vit::multiply(projector, &middle, width, &mut [(&self.down, &mut out)]);
-        // The model's RMSNorm: the values over the root of their unbiased
-        // variance, not of their mean square, times the gains.
+        // The values over the root of their mean square or of their unbiased
+        // variance, times the gains.
         let n = out.len() as f64;
-        let mean = out.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-        let variance = out
-            .iter()
-            .map(|&v| (f64::from(v) - mean).powi(2))
-            .sum::<f64>()
-            / (n - 1.0);
-        let scale = 1.0 / (variance + TIME_EPS).sqrt();
+        let sum = out.iter().map(|&v| f64::from(v)).sum::<f64>();
+        let (mean, count) = if self.plain {
+            (0.0, n)
+        } else {
+            (sum / n, n - 1.0)
+        };
+        let squares = out.iter().map(|&v| (f64::from(v) - mean).powi(2));
+        let scale = 1.0 / (squares.sum::<f64>() / count + TIME_EPS).sqrt();
         for (value, &alpha) in out.iter_mut().zip(&self.alpha) {
             *value = (f64::from(*value) * scale) as f32 * alpha;
         }
@@ -493,10 +513,22 @@ mod tests {
     /// A tiny Pocket TTS: the tiny Mimi of `mimi.rs`, its flow of two
     /// blocks, its heads and maps.
     fn tiny(seed: u64) -> Tensors {
+        tiny_of(seed, false)
+    }
+
+    /// A tiny Pocket TTS, or a tiny Phonon.
+    fn tiny_of(seed: u64, phonon: bool) -> Tensors {
         let mut tensors = Tensors::new(seed);
         tensors
             .builder
             .u32("clip.gen.audio.attention.head_count", 2);
+        if phonon {
+            tensors
+                .builder
+                .string("clip.gen.audio.model_variant", "phonon")
+                .f32("clip.gen.audio.eos_threshold", 4.0)
+                .bool("clip.gen.audio.flow.time_rms_norm", true);
+        }
         codec(&mut tensors, LATENT);
         let w = (-0.6, 0.6);
         let b = (-0.2, 0.2);
@@ -528,8 +560,10 @@ mod tests {
         // A bias near the threshold, so that some hidden states end the
         // speech and some do not.
         map(&mut tensors, "a.gen.out_eos", HIDDEN, 1, false);
-        tensors.add("a.gen.out_eos.bias", &[1], (-4.1, -3.9), false);
-        map(&mut tensors, "a.gen.input_linear", LATENT, HIDDEN, false);
+        let threshold = if phonon { 4.0 } else { -4.0 };
+        let near = (threshold - 0.1, threshold + 0.1);
+        tensors.add("a.gen.out_eos.bias", &[1], near, false);
+        map(&mut tensors, "a.gen.input_linear", LATENT, HIDDEN, phonon);
         tensors.add("a.gen.emb_mean", &[LATENT], (-0.5, 0.5), false);
         // Wide enough that some samples pass one, and are clamped.
         tensors.add("a.gen.emb_std", &[LATENT], (3.0, 6.0), false);
@@ -548,8 +582,15 @@ mod tests {
         x / (1.0 + (-x).exp())
     }
 
-    /// The flow's velocity, as the model's `SimpleMLPAdaLN` makes it.
-    fn velocity(values: &Values, hidden: &[f64], x: &[f64], times: [f64; 2]) -> Vec<f64> {
+    /// The flow's velocity, as the model's `SimpleMLPAdaLN` makes it, with
+    /// Phonon's norm of the times where it is `plain`.
+    fn velocity(
+        values: &Values,
+        hidden: &[f64],
+        x: &[f64],
+        times: [f64; 2],
+        plain: bool,
+    ) -> Vec<f64> {
         let mut h = apply(values, "a.gen.flow.input_proj", &[x.to_vec()]).remove(0);
         let mut y = apply(values, "a.gen.flow.cond_embd", &[hidden.to_vec()]).remove(0);
         for (index, t) in times.into_iter().enumerate() {
@@ -564,7 +605,10 @@ mod tests {
             up.iter_mut().for_each(|v| *v = silu(*v));
             let down = apply(values, &name("down"), &[up]).remove(0);
             let mean = down.iter().sum::<f64>() / FLOW as f64;
-            let var = down.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (FLOW - 1) as f64;
+            let var = match plain {
+                true => down.iter().map(|v| v * v).sum::<f64>() / FLOW as f64,
+                false => down.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (FLOW - 1) as f64,
+            };
             let alpha = tensor(values, &name("norm"));
             for (i, v) in down.iter().enumerate() {
                 y[i] += v * alpha[i] / (var + 1e-5).sqrt() / 2.0;
@@ -595,7 +639,13 @@ mod tests {
 
     #[test]
     fn a_hidden_state_becomes_a_latent_and_a_row() {
-        let tensors = tiny(21);
+        [false, true].into_iter().for_each(steps_as_the_model);
+    }
+
+    /// Compares steps of a tiny Pocket TTS, or of a tiny Phonon, with the
+    /// model's math.
+    fn steps_as_the_model(phonon: bool) {
+        let tensors = tiny_of(21, phonon);
         let projector = tensors.open();
         let values = &tensors.values;
         let synth = PocketTts::bind(&projector).unwrap();
@@ -617,7 +667,7 @@ mod tests {
             let mut x: Vec<f64> = noise.iter().map(|&v| f64::from(v)).collect();
             for i in 0..steps {
                 let times = [i as f64 / steps as f64, (i + 1) as f64 / steps as f64];
-                let v = velocity(values, &h, &x, times);
+                let v = velocity(values, &h, &x, times, phonon);
                 x.iter_mut()
                     .zip(v)
                     .for_each(|(x, v)| *x += v / steps as f64);
@@ -631,7 +681,11 @@ mod tests {
             assert!(error(&step.row, &row) < 1e-4);
             let score = apply(values, "a.gen.out_eos", &[h]).remove(0)[0];
             assert!((f64::from(step.score) - score).abs() < 1e-4);
-            assert_eq!(step.end, score > f64::from(PocketTts::END_THRESHOLD));
+            let threshold = match phonon {
+                true => 4.0,
+                false => f64::from(PocketTts::END_THRESHOLD),
+            };
+            assert_eq!(step.end, score > threshold);
             ends[usize::from(step.end)] = true;
         }
         assert_eq!(
@@ -653,7 +707,14 @@ mod tests {
 
     #[test]
     fn latents_become_sound_within_one() {
-        let tensors = tiny(23);
+        speaks_as_the_model(false, Gelu::Tanh);
+        speaks_as_the_model(true, Gelu::Erf);
+    }
+
+    /// Compares the sound of a tiny Pocket TTS, or of a tiny Phonon, with
+    /// the model's math, whose transformer has the activation `gelu`.
+    fn speaks_as_the_model(phonon: bool, gelu: Gelu) {
+        let tensors = tiny_of(23, phonon);
         let projector = tensors.open();
         let values = &tensors.values;
         let synth = PocketTts::bind(&projector).unwrap();
@@ -673,7 +734,7 @@ mod tests {
             })
             .collect();
         let rows = apply(values, "a.gen.wav.quant_out", &scaled);
-        let plain = decode_plain(values, &rows, 250, Gelu::Tanh);
+        let plain = decode_plain(values, &rows, 250, gelu);
         assert!(plain.iter().any(|v| v.abs() > 1.0), "a sample to clamp");
         let expected: Vec<f64> = plain.iter().map(|v| v.clamp(-1.0, 1.0)).collect();
         assert_eq!(synth.frame_samples() * frames, expected.len());

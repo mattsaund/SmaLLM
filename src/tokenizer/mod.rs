@@ -157,7 +157,8 @@ pub struct Tokenizer {
     pre_name: String,
     /// Special tokens, longest text first: the order they are searched in.
     special: Vec<u32>,
-    /// SentencePiece fallback token for each byte value.
+    /// SentencePiece fallback token for each byte value. Empty for a Unigram
+    /// vocabulary that does not have them all.
     byte_tokens: Vec<Option<u32>>,
     bos: Option<u32>,
     eos: Option<u32>,
@@ -572,6 +573,12 @@ impl Tokenizer {
                         .or_else(|| tokenizer.find(&[byte]))
                 })
                 .collect();
+        }
+        if kind == Kind::Unigram {
+            let is_byte = |&id: &u32| tokenizer.attrs[id as usize] & attr::BYTE != 0;
+            let spelled = |byte: u8| tokenizer.find(format!("<0x{byte:02X}>").as_bytes());
+            let bytes: Option<Vec<u32>> = (0..=255u8).map(|b| spelled(b).filter(is_byte)).collect();
+            tokenizer.byte_tokens = bytes.into_iter().flatten().map(Some).collect();
         }
         Ok(tokenizer)
     }

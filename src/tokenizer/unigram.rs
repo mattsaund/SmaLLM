@@ -5,8 +5,9 @@
 //! strings. Spaces then become `▁`. The tokens are chosen by the Viterbi
 //! algorithm: of all the ways to cover the text with tokens, the one whose
 //! token scores add up highest. A character no token covers becomes the
-//! unknown token, at a penalty. This follows llama.cpp's Unigram tokenizer
-//! exactly, down to adding scores in double precision.
+//! unknown token, at a penalty, or its bytes where the vocabulary has a token
+//! for each (Pocket TTS and Phonon). This follows llama.cpp's Unigram
+//! tokenizer exactly, down to adding scores in double precision.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -301,14 +302,18 @@ impl Tokenizer {
             offset += char_len;
         }
 
-        // Back from the end, joining runs of unknown tokens into one.
+        // Back from the end. What no token covers is spelled in bytes, or a
+        // run of it becomes one unknown token.
         let first = out.len();
         let mut at = len;
         let mut previous_unknown = false;
         loop {
             let step = best[at];
             let unknown = step.token == unk;
-            if !(previous_unknown && unknown) {
+            if unknown && !self.byte_tokens.is_empty() {
+                let bytes = normalized[step.start..at].iter().rev();
+                out.extend(bytes.filter_map(|&byte| self.byte_tokens[byte as usize]));
+            } else if !(previous_unknown && unknown) {
                 out.push(step.token);
             }
             if step.start == 0 {

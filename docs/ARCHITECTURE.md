@@ -1212,6 +1212,14 @@ the rows that Mimi's encoder and a map make of a recording, or one of the
 file's own. Given the same latents, the waves of the two engines agree to
 65 dB. llama.cpp rounds the rows to 16 bits before its convolutions.
 
+Gradium's Phonon is the same model with a third of the weights. Its flow has
+another norm of the times, its end of speech another threshold, and both of
+its transformers the exact GELU, where llama.cpp computes Pocket TTS's tanh
+form. The texts of both are tidied up and cut into pieces of up to 50 tokens
+by the rules of the models' own code (`speech/pocket/text.rs`). They know that
+"Dr." and "3.14" end no sentence, and that a closing quote stays with what it
+closes.
+
 Moshi listens and speaks at once. Mimi's encoder turns each 80 ms of what it
 hears into a code of each of its codebooks, eight for Hibiki, and its
 language model reads the rows of those codes and of the text token it

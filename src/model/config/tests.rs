@@ -1431,6 +1431,18 @@ fn only_windowed_layers_rotate_where_the_others_have_no_positions() {
 }
 
 #[test]
+fn phonon_is_known_by_its_name() {
+    let activation = |name: &str| {
+        let mut builder = base("pockettts");
+        builder.string("general.name", name);
+        config(&builder).unwrap().activation
+    };
+    assert_eq!(activation("Pocket Tts"), Activation::Gelu);
+    assert_eq!(activation("phonon-31m-en"), Activation::GeluExact);
+    assert_eq!(activation("Phonon 40m Fr"), Activation::GeluExact);
+}
+
+#[test]
 fn quark_convolves_beside_its_windows() {
     let mut builder = base("quark");
     builder

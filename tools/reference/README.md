@@ -318,6 +318,11 @@ exact GELU of Microsoft's code, where llama.cpp has the tanh form.
   zero before its inverse transform, as Soprano's own code does
   (`spectral_ops.py`). llama.cpp keeps them.
 
+Since 0.8.4, Phonon's language model and codec have the exact GELU, which its
+settings name. llama.cpp gives it the tanh form, as it does Pocket TTS, whose
+own code has that one. The first state after the prompt differs by one part in
+80, and the speech that comes of it soon by much more.
+
 The patch also makes ggml's CPU backend compute the tanh GELU in single
 precision, where it reads it from a table of half floats. That moves no row
 by much, but SmaLLM computes it in single precision, so the comparisons of
@@ -346,7 +351,8 @@ all of them, and for files that ask for it. `texts/mixed.txt` has an `é` that i
 written as two characters, so the token lines of their golden files are the
 patched build's.
 
-Build it beside the release's libraries and point the harness at it:
+The patch fits b13642. Build it beside the release's libraries and point the
+harness at it:
 
 ```sh
 cd llama.cpp && patch -p1 < ../SmaLLM/tools/reference/standard.patch

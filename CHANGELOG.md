@@ -3,6 +3,19 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## Unreleased
+
+- **Phonon speaks.** Gradium's speech model has 31 million weights and files of
+  94 MB: `smallm speak phonon-31m-en "Hello there."`. It is made like Pocket TTS.
+  It computes the exact GELU that it was trained with.
+- **Pocket TTS reads texts better.** Its texts are tidied up and cut by the
+  newest rules of its own code. "Dr. Miller", "3.14" and "e.g." no longer end
+  a sentence, a closing quote stays with its sentence, and each piece of a long
+  text gets its own capital and full stop. Signs that the weights of a language
+  never met are left out.
+- **Rare characters reach Pocket TTS as bytes** where its vocabulary has a token
+  for each byte, as in llama.cpp. They were one unknown token.
+
 ## 0.8.4 - 2026-12-24
 
 - **Files made with the newest llama.cpp load.** Since December 15, 2026, its
