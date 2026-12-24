@@ -329,7 +329,7 @@ fn table(unit: Unit) -> Kernels {
         softmax_part,
         to_q8: scalar::to_q8,
         to_q4: scalar::to_q4,
-        rotate: scalar::rotate,
+        hadamard: scalar::hadamard_blocks,
         widen_rows_q8,
         widen_rows_q4,
         gemm,
@@ -1903,6 +1903,9 @@ unsafe fn row_decoded(
     act: ActRef,
 ) -> f32 {
     let (block_bytes, group) = (ty.block_bytes(), ty.block_len());
+    // How many sums share a scale of the activations. PTQ1_0 has four such
+    // groups in a block, the other formats one.
+    let shared = ty.family().group() / 16;
     let mut decoded = Group::new();
     let mut integers = [0i32; 16];
     let mut total = 0.0f32;
@@ -1922,12 +1925,14 @@ unsafe fn row_decoded(
                 integers.as_mut_ptr(),
             );
             let sums = slice::from_raw_parts(act.sums.add(g * subs), subs);
-            let mut partial = 0.0f32;
-            for (sub, sum) in sums.iter().enumerate() {
-                partial +=
-                    decoded.scale[sub] * integers[sub] as f32 + decoded.offset[sub] * *sum as f32;
+            for first in (0..subs).step_by(shared) {
+                let mut partial = 0.0f32;
+                for sub in first..first + shared {
+                    partial += decoded.scale[sub] * integers[sub] as f32
+                        + decoded.offset[sub] * sums[sub] as f32;
+                }
+                total += partial * *act.scale.add((g * subs + first) / shared);
             }
-            total += partial * *act.scale.add(g);
         }
     }
     total
@@ -2176,16 +2181,20 @@ macro_rules! block_kernels {
                 total
             }
 
-            /// Q2_0: blocks of a scale and 64 values of 2 bits, 1 above the
-            /// weight.
-            unsafe fn row_q2_0(row: *const u8, n: usize, act: ActRef) -> f32 {
+            /// Q2_0 and PQ2_0: a scale, then `GROUPS` groups of 32 values of 2
+            /// bits, 1 above the weight. Q2_0 has two of them, and PQ2_0 four.
+            unsafe fn row_pairs<const GROUPS: usize>(
+                row: *const u8,
+                n: usize,
+                act: ActRef,
+            ) -> f32 {
                 let mut total = 0.0f32;
-                for b in 0..n / 64 {
-                    // SAFETY: as in `row_q8_0`, with blocks of 64 weights.
+                for b in 0..n / (32 * GROUPS) {
+                    // SAFETY: as in `row_q8_0`, with longer blocks.
                     unsafe {
-                        let block = row.add(b * 18);
+                        let block = row.add(b * (2 + 8 * GROUPS));
                         let mut partial = 0.0f32;
-                        for g in 0..2 {
+                        for g in 0..GROUPS {
                             let sum: i64;
                             rvv!([
                                 concat!("vsetivli zero, 8, e32, ", $m8, ", ta, ma"),
@@ -2202,10 +2211,10 @@ macro_rules! block_kernels {
                                 "vmv.x.s {sum}, v16",
                             ],
                                 w = in(reg) block.add(2 + 8 * g), pair = in(reg) 0x0303_0303usize,
-                                a = in(reg) act.q.add(b * 64 + g * 32),
+                                a = in(reg) act.q.add((b * GROUPS + g) * 32),
                                 c32 = in(reg) 32usize, sum = out(reg) sum,
                             );
-                            partial += *act.scale.add(2 * b + g) * sum as f32;
+                            partial += *act.scale.add(b * GROUPS + g) * sum as f32;
                         }
                         total += half(block) * partial;
                     }
@@ -2445,8 +2454,9 @@ macro_rules! block_kernels {
             decoded!(row_iq2_xxs, Iq2Xxs, quant::decode_iq2_xxs);
             decoded!(row_iq1_m, Iq1M, quant::decode_iq1_m);
             decoded!(row_iq1_s, Iq1S, quant::decode_iq1_s);
-            decoded!(row_tq2_0, Tq2_0, quant::decode_tq2_0);
-            decoded!(row_tq1_0, Tq1_0, quant::decode_tq1_0);
+            decoded!(row_tq2_0, Tq2_0, decode_tq2_0);
+            decoded!(row_tq1_0, Tq1_0, decode_tq1_0);
+            decoded!(row_ptq1_0, Ptq1_0, decode_ptq1_0);
 
             /// The row kernel for a quantized type.
             pub fn row_quant(ty: TensorType) -> DotQuant {
@@ -2461,7 +2471,8 @@ macro_rules! block_kernels {
                     TensorType::Mxfp4 => row_mxfp4,
                     TensorType::Nvfp4 => row_nvfp4,
                     TensorType::Q1_0 => row_q1_0,
-                    TensorType::Q2_0 => row_q2_0,
+                    TensorType::Q2_0 => row_pairs::<2>,
+                    TensorType::Pq2_0 => row_pairs::<4>,
                     TensorType::Q4_1 => row_q4_1,
                     TensorType::Q5_0 => row_q5_0,
                     TensorType::Q5_1 => row_q5_1,
@@ -2476,6 +2487,7 @@ macro_rules! block_kernels {
                     TensorType::Iq1S => row_iq1_s,
                     TensorType::Tq2_0 => row_tq2_0,
                     TensorType::Tq1_0 => row_tq1_0,
+                    TensorType::Ptq1_0 => row_ptq1_0,
                     // Floats, which are no quantized type.
                     other => scalar::row_quant(other),
                 }
@@ -2694,12 +2706,14 @@ macro_rules! block_kernels {
                 out.offset[..8].fill(0.0);
             }
 
-            /// [`quant::decode_q2_0`].
-            fn decode_q2_0(block: &[u8], out: &mut Group) {
-                assert!(block.len() == 18);
-                // SAFETY: the block holds 16 bytes of values after its scale,
-                // and the group has room for 64 weights.
-                unsafe {
+            /// [`quant::decode_q2_0`] and [`quant::decode_pq2_0`], whose blocks
+            /// have `PARTS` parts of 64 weights: one and two.
+            fn decode_pairs<const PARTS: usize>(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 2 + 16 * PARTS && PARTS <= 4);
+                for part in 0..PARTS {
+                    // SAFETY: the block holds 16 bytes of values for each part
+                    // after its scale, and the group has room for 256 weights.
+                    unsafe {
                     rvv!([
                         // The registers of 16 words are those of 64 bytes.
                         concat!("vsetivli zero, 16, e32, ", $h32, ", ta, ma"),
@@ -2708,12 +2722,108 @@ macro_rules! block_kernels {
                         "vadd.vi v4, v4, -1",
                         "vse8.v v4, ({out})",
                     ],
-                        w = in(reg) block.as_ptr().add(2), pair = in(reg) 0x0303_0303usize,
-                        out = in(reg) out.q.as_mut_ptr(), c64 = in(reg) 64usize,
+                        w = in(reg) block.as_ptr().add(2 + 16 * part),
+                        pair = in(reg) 0x0303_0303usize,
+                        out = in(reg) out.q.as_mut_ptr().add(64 * part),
+                        c64 = in(reg) 64usize,
                     );
-                    out.scale[..4].fill(half(block.as_ptr()));
+                    }
                 }
-                out.offset[..4].fill(0.0);
+                // SAFETY: the scale is the first two bytes.
+                let scale = unsafe { half(block.as_ptr()) };
+                out.scale[..4 * PARTS].fill(scale);
+                out.offset[..4 * PARTS].fill(0.0);
+            }
+
+            /// [`quant::decode_tq2_0`].
+            fn decode_tq2_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 66);
+                // SAFETY: the block holds 64 bytes of values before its scale,
+                // and the group has room for 256 weights.
+                unsafe {
+                    rvv!([
+                        concat!("vsetvli zero, {c32}, e8, ", $m8, ", ta, ma"),
+                        "2:",
+                        "vle8.v v0, ({from})",
+                        "addi {from}, {from}, 32",
+                        "li {n}, 4",
+                        "3:",
+                        "vand.vi v2, v0, 3",
+                        "vsrl.vi v0, v0, 2",
+                        "vadd.vi v2, v2, -1",
+                        "vse8.v v2, ({out})",
+                        "addi {out}, {out}, 32",
+                        "addi {n}, {n}, -1",
+                        "bnez {n}, 3b",
+                        "addi {k}, {k}, -1",
+                        "bnez {k}, 2b",
+                    ],
+                        from = inout(reg) block.as_ptr() => _,
+                        out = inout(reg) out.q.as_mut_ptr() => _,
+                        k = inout(reg) 2usize => _, n = out(reg) _, c32 = in(reg) 32usize,
+                    );
+                    out.scale.fill(half(block.as_ptr().add(64)));
+                }
+                out.offset.fill(0.0);
+            }
+
+            /// Writes `digits` digits of each of the `len` bytes at `from`,
+            /// 32 at most, less one: digit `n` of byte `m` goes to
+            /// `out[n * len + m]`.
+            ///
+            /// The bytes are fractions of 256, as in [`quant::decode_tq1_0`].
+            /// The high byte of three times one is its first digit, and the
+            /// low byte is the fraction that the others make.
+            unsafe fn trits(from: *const u8, len: usize, digits: usize, out: *mut i8) {
+                // SAFETY: the caller guarantees `len` bytes at `from` and room
+                // for `digits` times as many at `out`.
+                unsafe {
+                    rvv!([
+                        concat!("vsetvli zero, {len}, e8, ", $m8, ", ta, ma"),
+                        "vle8.v v0, ({from})",
+                        "2:",
+                        "vmulhu.vx v2, v0, {three}",
+                        "vmul.vx v0, v0, {three}",
+                        "vadd.vi v2, v2, -1",
+                        "vse8.v v2, ({out})",
+                        "add {out}, {out}, {len}",
+                        "addi {digits}, {digits}, -1",
+                        "bnez {digits}, 2b",
+                    ],
+                        from = in(reg) from, len = in(reg) len, three = in(reg) 3usize,
+                        digits = inout(reg) digits => _, out = inout(reg) out => _,
+                    );
+                }
+            }
+
+            /// [`quant::decode_tq1_0`].
+            fn decode_tq1_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 54);
+                // SAFETY: 52 bytes of digits before the scale, and room for
+                // 256 weights.
+                unsafe {
+                    let (from, q) = (block.as_ptr(), out.q.as_mut_ptr());
+                    trits(from, 32, 5, q);
+                    trits(from.add(32), 16, 5, q.add(160));
+                    trits(from.add(48), 4, 4, q.add(240));
+                    out.scale.fill(half(from.add(52)));
+                }
+                out.offset.fill(0.0);
+            }
+
+            /// [`quant::decode_ptq1_0`].
+            fn decode_ptq1_0(block: &[u8], out: &mut Group) {
+                assert!(block.len() == 28);
+                // SAFETY: 26 bytes of digits before the scale, and room for
+                // more than 128 weights.
+                unsafe {
+                    let (from, q) = (block.as_ptr(), out.q.as_mut_ptr());
+                    trits(from, 16, 5, q);
+                    trits(from.add(16), 8, 5, q.add(80));
+                    trits(from.add(24), 2, 4, q.add(120));
+                    out.scale[..8].fill(half(from.add(26)));
+                }
+                out.offset[..8].fill(0.0);
             }
 
             /// The decoders written for vectors.
@@ -2726,7 +2836,11 @@ macro_rules! block_kernels {
                     TensorType::Q6K => decode_q6_k,
                     TensorType::Nvfp4 => decode_nvfp4,
                     TensorType::Q1_0 => decode_q1_0,
-                    TensorType::Q2_0 => decode_q2_0,
+                    TensorType::Q2_0 => decode_pairs::<1>,
+                    TensorType::Pq2_0 => decode_pairs::<2>,
+                    TensorType::Tq2_0 => decode_tq2_0,
+                    TensorType::Tq1_0 => decode_tq1_0,
+                    TensorType::Ptq1_0 => decode_ptq1_0,
                     _ => return None,
                 })
             }

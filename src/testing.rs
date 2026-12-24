@@ -67,7 +67,8 @@ fn half_offsets(ty: TensorType) -> &'static [usize] {
         | TensorType::Q8_0
         | TensorType::Iq4Nl
         | TensorType::Q1_0
-        | TensorType::Q2_0 => &[0],
+        | TensorType::Q2_0
+        | TensorType::Pq2_0 => &[0],
         TensorType::Q4_1 | TensorType::Q5_1 | TensorType::Q4K | TensorType::Q5K => &[0, 2],
         TensorType::Q2K => &[80, 82],
         TensorType::Q3K => &[108],
@@ -81,6 +82,7 @@ fn half_offsets(ty: TensorType) -> &'static [usize] {
         | TensorType::Iq1S => &[0],
         TensorType::Tq2_0 => &[64],
         TensorType::Tq1_0 => &[52],
+        TensorType::Ptq1_0 => &[26],
         _ => &[],
     }
 }
@@ -104,8 +106,8 @@ fn reach(ty: TensorType) -> f32 {
         TensorType::Iq2S | TensorType::Iq2Xs | TensorType::Iq2Xxs => 43.0 * 3.875,
         // A grid value of 1 plus a delta of 1/8, times 2 * 7 + 1.
         TensorType::Iq1M | TensorType::Iq1S => 1.125 * 15.0,
-        TensorType::Tq2_0 | TensorType::Tq1_0 | TensorType::Q1_0 => 1.0,
-        TensorType::Q2_0 => 2.0,
+        TensorType::Tq2_0 | TensorType::Tq1_0 | TensorType::Ptq1_0 | TensorType::Q1_0 => 1.0,
+        TensorType::Q2_0 | TensorType::Pq2_0 => 2.0,
         // The largest FP4 level, doubled. The scale is set directly.
         TensorType::Mxfp4 | TensorType::Nvfp4 => 12.0,
         _ => 127.0,
@@ -225,7 +227,7 @@ pub(crate) fn fitting(ty: TensorType, cols: usize) -> TensorType {
 
 /// The GGUF type id of a tensor type.
 pub(crate) fn type_id(ty: TensorType) -> u32 {
-    (0..64)
+    (0..256)
         .find(|&id| TensorType::from_id(id) == Some(ty))
         .expect("every type has an id")
 }
@@ -380,6 +382,10 @@ pub(crate) struct TinyModel {
     /// Leaves out the output matrix, so that the token embeddings serve as
     /// that (Gemma, Llama 3.2).
     pub tied: bool,
+    /// The blocks that weights are folded in, and whether their inputs change
+    /// signs (Bonsai 2). A block of zero for weights that are stored as they
+    /// are.
+    pub folded: (usize, bool),
 }
 
 impl TinyModel {
@@ -517,6 +523,7 @@ impl TinyModel {
             texts: Vec::new(),
             numbers: Vec::new(),
             tied: false,
+            folded: (0, false),
         };
         if matches!(
             arch,
@@ -1885,7 +1892,84 @@ impl TinyModel {
                 }
             }
         }
+        self.fold(&mut builder);
         builder.build()
+    }
+
+    /// Says of the matrices so far that they are stored folded. They are
+    /// random, so they stand for others then, and need no change.
+    pub(crate) fn fold(&self, builder: &mut Builder) {
+        let (block, signed) = self.folded;
+        if block == 0 {
+            return;
+        }
+        let kinds = [
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_qkv",
+            "attn_gate",
+            "attn_output",
+            "ffn_gate",
+            "ffn_up",
+            "ffn_down",
+            "ffn_gate_exps",
+            "ffn_up_exps",
+            "ffn_down_exps",
+            "ffn_gate_up_exps",
+            "ffn_gate_shexp",
+            "ffn_up_shexp",
+            "ffn_down_shexp",
+            "ssm_out",
+            "shortconv.in_proj",
+            "shortconv.out_proj",
+        ];
+        let of_block = |name: &str| {
+            let (_, kind) = name.strip_prefix("blk.")?.split_once('.')?;
+            Some(kinds.contains(&kind.strip_suffix(".weight")?))
+        };
+        let mut widths = Vec::new();
+        let (mut matrices, mut tables) = (Vec::new(), Vec::new());
+        for (name, width) in builder.tensors() {
+            match name {
+                "token_embd.weight" => tables.push(name.to_string()),
+                "output.weight" => matrices.push(name.to_string()),
+                _ if of_block(name) == Some(true) => matrices.push(name.to_string()),
+                _ => continue,
+            }
+            if !widths.contains(&(width as i32)) {
+                widths.push(width as i32);
+            }
+        }
+        let tied = !matrices.iter().any(|name| name == "output.weight");
+        let key = |name: &str| format!("prism.hadamard.{name}");
+        let matrices: Vec<&[u8]> = matrices.iter().map(|name| name.as_bytes()).collect();
+        let tables: Vec<&[u8]> = tables.iter().map(|name| name.as_bytes()).collect();
+        builder
+            .u32(&key("version"), if tied { 2 } else { 1 })
+            .bool(&key("tied_output"), tied)
+            .u32(&key("block_size"), block as u32)
+            .string(&key("transform"), "normalized-sylvester-walsh-hadamard")
+            .string(&key("axis"), "input-last-dimension")
+            .string(
+                &key("sign_mode"),
+                if signed { "explicit" } else { "identity" },
+            )
+            // Files of Qwen3-Next keep the heads in the order of the model.
+            .bool(
+                &key("gdn_v_grouped"),
+                self.delta_heads > 0 && self.arch != "qwen3next",
+            )
+            .strings(&key("weight_names"), &matrices)
+            .strings(&key("inverse_weight_names"), &tables);
+        if signed {
+            let count = widths.iter().sum::<i32>() as usize;
+            let floats = Rng(self.seed + 40).floats(count, -1.0, 1.0);
+            let signs: Vec<i32> = floats.iter().map(|v| 1 - 2 * (*v < 0.0) as i32).collect();
+            builder
+                .i32s(&key("sign_widths"), &widths)
+                .i32s(&key("sign_values"), &signs);
+        }
     }
 }
 

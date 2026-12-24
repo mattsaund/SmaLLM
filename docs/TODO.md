@@ -215,6 +215,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] MXFP4 in its own layout on Vulkan, so gpt-oss-20b fits a 16 GB card, and as the file has it on Metal.
 - [ ] The other compact formats in their own layouts on GPUs: IQ1 to IQ4, NVFP4 and the ternary ones. They are kept
       as 8-bit integers there today, which takes more memory.
+- [ ] Weights stored times a Hadamard matrix (Bonsai 2) on GPUs, which takes a shader for the transform.
 - [x] Generation with hybrids on GPUs as fast as llama.cpp's CUDA build: norms taken apart before recurrent blocks,
       and a single row convolved inside the scan.
 - [x] Only the most likely tokens read from a GPU behind a slow bus, where the sampler needs no more.
@@ -241,9 +242,14 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 ### Later, for models
 
-- [ ] What llama.cpp has gained between b12870 and b13642: the architectures `aion`, `bienenelfe1`, `clef2`,
-      `clef-omni`, `cohere_asr_v2`, `ergo`, `nemochonk` and `quark`, the encoders `cohere_asr_v2`, `fish_rt_a`,
-      `reverb_spkenc` and `voxcpm2_spkenc`, and the voice `reverb_gen`.
+- [x] The first part of what llama.cpp has gained between b12870 and b13642: the architectures `aion` and
+      `bienenelfe1`, the weight format PTQ1_0, and weights stored times a Hadamard matrix (Bonsai 2).
+- [ ] The rest of it: the architectures `clef2`, `clef-omni`, `cohere_asr_v2`, `ergo`, `nemochonk` and `quark`, the
+      encoders `cohere_asr_v2`, `fish_rt_a` and `reverb_spkenc`, and the voices of Reverb and Phonon.
+- [ ] The other 16 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
+      to read the options and a calibration of its own. SmaLLM has Clef and vLLM's Decision 2.
+- [ ] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's
+      do.
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
       them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
       Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
@@ -261,7 +267,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       attention, hyper-connections, diffusion, decision, draft and speech models
 - [x] GPUs: Vulkan and Metal, several at once, and models split between GPUs and the CPU, without a dependency
 - [x] The numbers of llama.cpp's Vulkan, CUDA and Metal builds and of Ollama, on the same GPUs, in PARITY.md
-- [x] Twenty-eight weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
+- [x] 31 weight formats, float, quantized, i-quants, ternary, MXFP4, NVFP4, Q1_0 and Q2_0, each expanding
       exactly as in ggml
 - [x] Kernels for AVX2, AVX-VNNI, AVX-512 VNNI, NEON and the ARM dot product extension
 - [x] Prompt reading in packed tiles

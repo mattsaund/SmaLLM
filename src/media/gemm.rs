@@ -265,6 +265,7 @@ mod tests {
                         offset: 0,
                         row_bytes,
                         scales: None,
+                        fold: None,
                     },
                     first_row: 1,
                     rows: outputs,

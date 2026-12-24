@@ -22,6 +22,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   percent slower. Keys are packed without their mean and the first tokens keep 8
   bits. The perplexity of the nine models measured moves by less than half a
   percent. 3 is its number in the C API.
+- **Prism ML's ternary models run**, Bonsai 2 and 2.5, in each packing of their
+  files: PTQ1_0, PQ2_0 and Q2_0. Their weights are stored folded. Signs and a
+  Hadamard matrix spread each one over a block, so that -1, 0 and 1 hold it well,
+  and what a layer reads is folded the same way. SmaLLM 0.8.3 writes nonsense
+  from the Q2_0 files and refuses the others. The 27B model is a file of 6.3 GB
+  and writes 5.3 tokens a second on 8 cores of an i7-14700K.
 - **Aion 1.0 and Aleph Alpha's Bienenelfe run.**
 - **GroveMoE answers rightly.** Its second set of experts read what the first
   had put out, where it was trained to read what came into the block. That was

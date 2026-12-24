@@ -109,7 +109,7 @@ const ARCHS: [&str; 84] = [
     "step35",
 ];
 
-const QUANT_TYPES: [TensorType; 25] = [
+const QUANT_TYPES: [TensorType; 27] = [
     TensorType::Q4_0,
     TensorType::Q4_1,
     TensorType::Q5_0,
@@ -135,6 +135,8 @@ const QUANT_TYPES: [TensorType; 25] = [
     TensorType::Nvfp4,
     TensorType::Q1_0,
     TensorType::Q2_0,
+    TensorType::Ptq1_0,
+    TensorType::Pq2_0,
 ];
 
 const PROMPT: [u32; 9] = [1, 5, 9, 12, 7, 30, 8, 8, 21];
@@ -276,17 +278,67 @@ mod oracle {
         }
     }
 
+    /// The row that a stored one stands for in a file whose weights are
+    /// folded, by the definition: each weight is a sum over a block of the
+    /// stored ones, with the signs of a Hadamard matrix, times a sign of its
+    /// own. Rows of tensors that are not folded stay as they are.
+    pub fn unfolded(file: &Gguf, name: &str, row: Vec<f64>) -> Vec<f64> {
+        let key = |name: &str| format!("prism.hadamard.{name}");
+        let Some(block) = file.get_usize(&key("block_size")) else {
+            return row;
+        };
+        let listed = |list: &str| {
+            let mut names = file.get_array(&key(list)).unwrap().strings();
+            names.any(|own| own == name.as_bytes())
+        };
+        if !listed("weight_names") && !listed("inverse_weight_names") {
+            return row;
+        }
+        let cols = row.len();
+        let mut signs = vec![1.0; cols];
+        if let Some(widths) = file.get_array(&key("sign_widths")) {
+            let widths: Vec<usize> = (0..widths.len())
+                .map(|i| widths.unsigned(i).unwrap() as usize)
+                .collect();
+            let own = widths.iter().position(|&width| width == cols).unwrap();
+            let before: usize = widths[..own].iter().sum();
+            let values = file.get_array(&key("sign_values")).unwrap();
+            for (col, sign) in signs.iter_mut().enumerate() {
+                *sign = values.number(before + col).unwrap();
+            }
+        }
+        let weight = |col: usize| {
+            let start = col / block * block;
+            let entry = |k: usize| match (k & (col - start)).count_ones() % 2 {
+                0 => row[start + k],
+                _ => -row[start + k],
+            };
+            let sum: f64 = (0..block).map(entry).sum();
+            sum / (block as f64).sqrt() * signs[col]
+        };
+        let weights: Vec<f64> = (0..cols).map(weight).collect();
+        let grouped = file.get_bool(&key("gdn_v_grouped")).unwrap();
+        if !grouped || !name.contains("ssm_out") {
+            return weights;
+        }
+        // The heads of a delta net were side by side when they shared a key
+        // head. Now the first of all key heads come first.
+        let arch = file.get_str("general.architecture").unwrap();
+        let number = |name: &str| file.get_usize(&format!("{arch}.ssm.{name}")).unwrap();
+        let (values, keys) = (number("time_step_rank"), number("group_count"));
+        let width = cols / values;
+        let head = |own: usize| own % keys * (values / keys) + own / keys;
+        (0..cols)
+            .map(|col| weights[head(col / width) * width + col % width])
+            .collect()
+    }
+
     /// Applies a linear map to one vector.
     fn apply(model: &Model, linear: &Linear, x: &[f64]) -> Vec<f64> {
-        let matrix = &linear.matrix;
-        let data = model.gguf().mapping().as_slice();
-        let mut row = vec![0.0f32; matrix.cols];
         (0..linear.rows)
             .map(|r| {
-                let start = matrix.offset + (linear.first_row + r) * matrix.row_bytes;
-                dequantize_row(matrix.ty, &data[start..start + matrix.row_bytes], &mut row);
-                let dot: f64 = row.iter().zip(x).map(|(w, v)| *w as f64 * v).sum();
-                let dot = dot * factor(model, matrix, linear.first_row + r);
+                let row = row_of(model, &linear.matrix, linear.first_row + r);
+                let dot: f64 = row.iter().zip(x).map(|(w, v)| w * v).sum();
                 dot + linear.bias.as_ref().map_or(0.0, |bias| bias[r] as f64)
             })
             .collect()
@@ -299,16 +351,23 @@ mod oracle {
         let start = matrix.offset + row * matrix.row_bytes;
         dequantize_row(matrix.ty, &data[start..start + matrix.row_bytes], &mut out);
         let factor = factor(model, matrix, row);
-        out.iter().map(|v| *v as f64 * factor).collect()
+        let row = out.iter().map(|v| *v as f64 * factor).collect();
+        let mut tensors = model.gguf().tensors().iter();
+        let weights = tensors.find(|tensor| tensor.offset == matrix.offset);
+        let name = &weights.expect("the matrix is there").name;
+        unfolded(model.gguf(), name, row)
     }
 
-    /// A whole tensor of the file, as stored.
-    fn tensor(model: &Model, name: &str) -> Vec<f64> {
+    /// A whole tensor of the file.
+    pub fn tensor(model: &Model, name: &str) -> Vec<f64> {
         let file = model.gguf();
         let info = file.tensor(name).expect("tensor exists");
         let mut out = vec![0.0f32; info.n_elements()];
         dequantize_row(info.ty.unwrap(), file.tensor_data(info), &mut out);
-        out.iter().map(|v| *v as f64).collect()
+        let rows = out.chunks_exact(info.cols());
+        rows.map(|row| row.iter().map(|v| *v as f64).collect())
+            .flat_map(|row| unfolded(file, name, row))
+            .collect()
     }
 
     fn rms_norm(x: &[f64], weight: Option<&[f32]>, eps: f32) -> Vec<f64> {
@@ -2310,6 +2369,53 @@ fn small_float_models_match_the_oracle() {
     }
 }
 
+/// Models whose weights are stored folded, those that are published so and
+/// others: with signs and without, with an output of their own and without,
+/// with experts, and with delta nets whose heads were in another order.
+fn folded_models(ty: TensorType) -> Vec<TinyModel> {
+    let mut models = Vec::new();
+    for (arch, block, signed) in [
+        ("llama", 8, true),
+        ("qwen3", 32, false),
+        ("lfm3", 16, true),
+        ("qwen3moe", 16, true),
+        ("qwen35", 16, true),
+        ("qwen35moe", 32, true),
+        ("qwen3next", 8, false),
+        ("gemma3", 4, true),
+    ] {
+        for tied in [false, true] {
+            let mut model = TinyModel::new(arch, ty);
+            (model.folded, model.tied) = ((block, signed), tied);
+            models.push(model);
+        }
+    }
+    models
+}
+
+#[test]
+fn folded_models_match_the_oracle() {
+    for spec in folded_models(TensorType::F32) {
+        let what = format!("{} tied {}", spec.arch, spec.tied);
+        let model = load(&spec);
+        let expected = oracle::logits(&model, &PROMPT);
+        for (threads, batch) in [(1, 1), (1, 4), (3, 32)] {
+            let error = relative_error(&logits(&model, &PROMPT, threads, batch), &expected);
+            assert!(
+                error < 2e-4,
+                "{what} threads {threads} batch {batch}: error {error}"
+            );
+        }
+        // The same weights without the note stand for another model.
+        let plain = TinyModel {
+            folded: (0, false),
+            ..spec
+        };
+        let other = logits(&load(&plain), &PROMPT, 1, 4);
+        assert!(relative_error(&other, &expected) > 0.02, "{what}");
+    }
+}
+
 /// Weights in 8-bit floats mean nothing without the factors of their rows.
 #[test]
 fn small_floats_need_their_factors() {
@@ -2350,6 +2456,37 @@ fn exact_kernels_match_the_oracle_on_quantized_models() {
         session.eval(&PROMPT).unwrap();
         let error = relative_error(session.logits(), &expected);
         assert!(error < 2e-4, "{}: error {error}", ty.name());
+    }
+}
+
+#[test]
+fn quantized_folded_models_match_the_oracle() {
+    // The formats that folded weights are published in, and one more.
+    for ty in [
+        TensorType::Ptq1_0,
+        TensorType::Pq2_0,
+        TensorType::Q2_0,
+        TensorType::Q4K,
+    ] {
+        for spec in folded_models(ty) {
+            // Every kind in one format, and two in the others.
+            if ty != TensorType::Ptq1_0 && (spec.tied || !["llama", "qwen35"].contains(&spec.arch))
+            {
+                continue;
+            }
+            let what = format!("{} {} tied {}", spec.arch, ty.name(), spec.tied);
+            let model = load(&spec);
+            let expected = oracle::logits(&model, &PROMPT);
+            let mut exact = session(&model, 2, 4, Some(kernels::exact()));
+            exact.eval(&PROMPT).unwrap();
+            let error = relative_error(exact.logits(), &expected);
+            assert!(error < 2e-4, "{what}, exact: error {error}");
+            // Rounded activations may choose another expert.
+            if !spec.arch.ends_with("moe") && spec.arch != "qwen3next" {
+                let error = relative_error(&logits(&model, &PROMPT, 2, 4), &expected);
+                assert!(error < 0.1, "{what}: error {error}");
+            }
+        }
     }
 }
 
@@ -2395,8 +2532,8 @@ fn every_backend_matches_the_scalar_one() {
 
 #[test]
 fn blocks_longer_than_an_activation_group_take_both_routes() {
-    // A block of NVFP4 or Q2_0 spans two groups of quantized activations,
-    // and a block of Q1_0 four, each group with a scale of its own. Small
+    // A block of NVFP4 or Q2_0 spans two groups of quantized activations, and
+    // one of Q1_0 or PTQ1_0 four, each group with a scale of its own. Small
     // batches take the row kernels, and a batch of the long prompt the tile
     // route where the backend has one. Every vector of a batch must find
     // the scales of its own groups. The scales of the wrong groups are off
@@ -2406,7 +2543,13 @@ fn blocks_longer_than_an_activation_group_take_both_routes() {
     // orders, and in these models a last-bit difference can move an
     // activation across a rounding step of the 8-bit quantization, which
     // then shows in the logits.
-    for ty in [TensorType::Nvfp4, TensorType::Q1_0, TensorType::Q2_0] {
+    for ty in [
+        TensorType::Nvfp4,
+        TensorType::Q1_0,
+        TensorType::Q2_0,
+        TensorType::Pq2_0,
+        TensorType::Ptq1_0,
+    ] {
         let model = load(&TinyModel::new("llama", ty));
         let expected = oracle::logits(&model, &LONG_PROMPT);
         for batch in [1, 4, 32] {

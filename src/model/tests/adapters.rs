@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use super::oracle::unfolded;
 use super::{LONG_PROMPT, PROMPT, load, logits, relative_error, saved, session};
 use crate::generate::{Options, run_tokens};
 use crate::gguf::Gguf;
@@ -149,6 +150,54 @@ fn adapters_do_what_changed_weights_do() {
                 .restore(&mut &file[..])
                 .is_ok()
         );
+    }
+}
+
+/// Adapters are trained on the weights before those are folded, so they read
+/// an input that is not.
+#[test]
+fn adapters_of_folded_weights_read_the_plain_input() {
+    for arch in ["llama", "qwen35", "qwen3moe"] {
+        let mut tiny = TinyModel::new(arch, TensorType::F32);
+        tiny.folded = (16, true);
+        let folded = tiny.build();
+        // The same model with the weights that the folded ones stand for.
+        let file = Gguf::from_bytes(folded.clone()).unwrap();
+        let mut plain = folded.clone();
+        for tensor in file.tensors().iter().filter(|tensor| tensor.fold.is_some()) {
+            let cols = tensor.shape::<3>().unwrap()[0];
+            let stored = &mut plain[tensor.offset..][..tensor.size];
+            for row in stored.chunks_exact_mut(4 * cols) {
+                let floats = row.chunks_exact(4);
+                let floats = floats.map(|float| f32::from_le_bytes(float.try_into().unwrap()));
+                let own = unfolded(&file, &tensor.name, floats.map(f64::from).collect());
+                for (float, own) in row.chunks_exact_mut(4).zip(own) {
+                    float.copy_from_slice(&(own as f32).to_le_bytes());
+                }
+            }
+        }
+        let note = b"prism.hadamard.version";
+        let at = plain.windows(note.len()).position(|bytes| bytes == note);
+        plain[at.unwrap()] = b'x';
+        let (adapter, merged) = adapter_and_merged(&plain, 0.7, 0, changed);
+        let mut adapted = Model::from_bytes(folded.clone()).unwrap();
+        adapted.adapt_from(gguf(adapter), 0.7).unwrap();
+        let [adapted, merged, plain, folded] = [
+            adapted,
+            Model::from_bytes(merged).unwrap(),
+            Model::from_bytes(plain).unwrap(),
+            Model::from_bytes(folded).unwrap(),
+        ]
+        .map(Arc::new);
+        let run = |model, batch| logits(model, &LONG_PROMPT, 2, batch);
+        for batch in [1, 5, 32] {
+            let error = relative_error(&run(&folded, batch), &exact(&run(&plain, 1)));
+            assert!(error < 2e-4, "{arch} batch {batch}: error {error}");
+            let expected = exact(&run(&merged, 1));
+            let error = relative_error(&run(&adapted, batch), &expected);
+            assert!(error < 2e-4, "{arch} batch {batch}: error {error}");
+            assert!(relative_error(&run(&folded, batch), &expected) > 1e-2);
+        }
     }
 }
 

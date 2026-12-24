@@ -1666,6 +1666,7 @@ pub(crate) mod tests {
                     offset: 0,
                     row_bytes: ty.row_bytes(outputs).unwrap(),
                     scales: None,
+                    fold: None,
                 };
                 let mut out = vec![0.0f32; n * outputs];
                 multiply_columns(&projector, &bytes, &x, &matrix, &mut out);

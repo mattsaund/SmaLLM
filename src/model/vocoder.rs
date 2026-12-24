@@ -352,6 +352,7 @@ fn conv(file: &Gguf, name: &str, taps: usize, from: usize, to: usize) -> Result<
             offset: tensor.offset,
             row_bytes: ty.row_bytes(cols)?,
             scales: None,
+            fold: None,
         })
     };
     let wrong = || Error::format(format!("tensor {full} is not a convolution of {taps} rows"));

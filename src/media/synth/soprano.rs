@@ -289,6 +289,7 @@ fn convolution(
             offset: tensor.offset,
             row_bytes: ty.row_bytes(cols)?,
             scales: None,
+            fold: None,
         })
     };
     let file = projector.gguf();

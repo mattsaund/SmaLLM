@@ -6,7 +6,7 @@ use crate::tensor::f16::{bf16_to_f32, e4m3_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{Tile, dequantize_row};
 use crate::testing::{Rng, erf, f32_to_e4m3, gelu_exact, random_weights, set_scales};
 
-const QUANT_TYPES: [TensorType; 25] = [
+const QUANT_TYPES: [TensorType; 27] = [
     TensorType::Q4_0,
     TensorType::Q4_1,
     TensorType::Q5_0,
@@ -32,6 +32,8 @@ const QUANT_TYPES: [TensorType; 25] = [
     TensorType::Nvfp4,
     TensorType::Q1_0,
     TensorType::Q2_0,
+    TensorType::Ptq1_0,
+    TensorType::Pq2_0,
 ];
 
 /// An activation vector quantized by one backend.
@@ -1900,6 +1902,45 @@ fn rotated_rows_keep_their_products() {
                 let exact: f32 = query.iter().zip(row).map(|(a, b)| a * b).sum();
                 let bound = 0.012 * size(query) * size(row);
                 assert!((score - exact).abs() <= bound, "{} len {len}", kernels.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn hadamard_transforms_are_the_ones_of_the_definition() {
+    let mut rng = Rng(43);
+    // Published models have blocks of 512 to 4,096.
+    for bits in 0..14 {
+        let block = 1usize << bits;
+        let values = rng.floats(3 * block, -1.0, 1.0);
+        for kernels in available() {
+            let mut turned = values.clone();
+            kernels.hadamard(&mut turned, block);
+            for (own, sums) in values.chunks(block).zip(turned.chunks(block)) {
+                // All of a short block, and some of a long one.
+                for i in (0..block).step_by((block / 32).max(1) + block / 64) {
+                    let entry = |j: usize| match (i & j).count_ones() % 2 {
+                        0 => f64::from(own[j]),
+                        _ => -f64::from(own[j]),
+                    };
+                    let exact = (0..block).map(entry).sum::<f64>() / (block as f64).sqrt();
+                    let error = (f64::from(sums[i]) - exact).abs();
+                    assert!(
+                        error < 3e-6,
+                        "{} block {block} element {i}: {error}",
+                        kernels.name
+                    );
+                }
+            }
+            // The transform undoes itself.
+            kernels.hadamard(&mut turned, block);
+            for (value, back) in values.iter().zip(&turned) {
+                assert!(
+                    (value - back).abs() < 3e-6,
+                    "{} block {block}",
+                    kernels.name
+                );
             }
         }
     }

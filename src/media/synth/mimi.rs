@@ -1162,6 +1162,7 @@ fn transposed(
             offset: 0,
             row_bytes,
             scales: None,
+            fold: None,
         },
         first_row: 0,
         rows,

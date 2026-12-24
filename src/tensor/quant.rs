@@ -13,7 +13,8 @@
 //! ```
 //!
 //! A group is one block: 32 weights for the simple formats and MXFP4, 64
-//! for Q2_0 and NVFP4, 128 for Q1_0, and 256 for the K, IQ and TQ formats.
+//! for Q2_0 and NVFP4, 128 for Q1_0, PQ2_0 and PTQ1_0, and 256 for the K, IQ
+//! and TQ formats.
 //!
 //! The IQ formats look weights up in grids of allowed patterns, which live
 //! in `iq_tables.rs`. Each decoder here follows ggml's dequantization in
@@ -126,8 +127,10 @@ pub fn scales_pair_up(ty: TensorType) -> bool {
             | TensorType::Iq4Xs
             | TensorType::Q1_0
             | TensorType::Q2_0
+            | TensorType::Pq2_0
             | TensorType::Tq1_0
             | TensorType::Tq2_0
+            | TensorType::Ptq1_0
     )
 }
 
@@ -149,9 +152,10 @@ pub fn unsigned_range(ty: TensorType) -> Option<(i8, u8)> {
         TensorType::Q6K => Some((32, 63)),
         // The small formats are stored with a bias of one. Kept that way, the
         // shift costs a tile an offset term and saves the sign handling of
-        // every multiply. TQ2_0 has no use for a three, but room for it.
-        TensorType::Q1_0 | TensorType::Tq1_0 => Some((1, 2)),
-        TensorType::Q2_0 | TensorType::Tq2_0 => Some((1, 3)),
+        // every multiply. The ternary models in formats of two bits have no use
+        // for a three, but there is room for it.
+        TensorType::Q1_0 | TensorType::Tq1_0 | TensorType::Ptq1_0 => Some((1, 2)),
+        TensorType::Q2_0 | TensorType::Pq2_0 | TensorType::Tq2_0 => Some((1, 3)),
         TensorType::Q8_0 | TensorType::Iq4Nl | TensorType::Iq4Xs => None,
         // Grid and FP4 weights are signed, and they stay that way.
         TensorType::Iq3S
@@ -430,10 +434,12 @@ pub fn decoder(ty: TensorType) -> Option<Decoder> {
         TensorType::Iq1S => decode_iq1_s,
         TensorType::Tq2_0 => decode_tq2_0,
         TensorType::Tq1_0 => decode_tq1_0,
+        TensorType::Ptq1_0 => decode_ptq1_0,
         TensorType::Mxfp4 => decode_mxfp4,
         TensorType::Nvfp4 => decode_nvfp4,
         TensorType::Q1_0 => decode_q1_0,
         TensorType::Q2_0 => decode_q2_0,
+        TensorType::Pq2_0 => decode_pq2_0,
     })
 }
 
@@ -1064,8 +1070,22 @@ pub(crate) fn decode_tq1_0(block: &[u8], out: &mut Group) {
     set_affine(out, 0, 16, half(b, 52), 0.0);
 }
 
-/// Writes `digits` digits of each byte of a TQ1_0 run as -1, 0 or 1: digit
-/// `n` of byte `m` goes to `out[n * LEN + m]`.
+/// PTQ1_0, 28 bytes: TQ1_0 with half as many weights. 24 bytes of five
+/// weights each, 2 bytes of four weights each, then a half scale. The bytes
+/// come in runs of 16, 8 and 2.
+/// weight = d * digit
+pub(crate) fn decode_ptq1_0(block: &[u8], out: &mut Group) {
+    let b: &[u8; 28] = block.try_into().expect("PTQ1_0 block is 28 bytes");
+    let (first, rest) = out.q.split_at_mut(80);
+    let (second, third) = rest.split_at_mut(40);
+    put_trits::<16>(b[..16].try_into().expect("a run of 16"), 5, first);
+    put_trits::<8>(b[16..24].try_into().expect("a run of 8"), 5, second);
+    put_trits::<2>(b[24..26].try_into().expect("a run of 2"), 4, third);
+    set_affine(out, 0, 8, half(b, 26), 0.0);
+}
+
+/// Writes `digits` digits of each byte of a run of TQ1_0 or PTQ1_0 as -1, 0
+/// or 1: digit `n` of byte `m` goes to `out[n * LEN + m]`.
 ///
 /// A byte holds its digits as a fraction of 256, the first digit most
 /// significant. Tripling the byte carries the next digit into the high
@@ -1188,11 +1208,25 @@ pub(crate) fn decode_q1_0(block: &[u8], out: &mut Group) {
 /// weight = d * (value - 1)
 #[inline]
 pub(crate) fn decode_q2_0(block: &[u8], out: &mut Group) {
-    let b: &[u8; 18] = block.try_into().expect("Q2_0 block is 18 bytes");
-    for (j, q) in out.q[..64].iter_mut().enumerate() {
+    decode_pairs::<18, 64>(block, out);
+}
+
+/// PQ2_0, 34 bytes: as Q2_0, with 32 bytes of values for 128 weights. Prism ML
+/// packs its ternary models so. ggml does not have the format, only their copy
+/// of it.
+#[inline]
+pub(crate) fn decode_pq2_0(block: &[u8], out: &mut Group) {
+    decode_pairs::<34, 128>(block, out);
+}
+
+/// The weights of a block of 2-bit values, `WEIGHTS` of them.
+#[inline(always)]
+fn decode_pairs<const BYTES: usize, const WEIGHTS: usize>(block: &[u8], out: &mut Group) {
+    let b: &[u8; BYTES] = block.try_into().expect("a block of 2-bit values");
+    for (j, q) in out.q[..WEIGHTS].iter_mut().enumerate() {
         *q = ((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i8 - 1;
     }
-    set_affine(out, 0, 4, half(b, 0), 0.0);
+    set_affine(out, 0, WEIGHTS / 16, half(b, 0), 0.0);
 }
 
 #[cfg(test)]
@@ -1473,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn tq1_0_reads_the_digits_ggml_packs() {
+    fn ternary_blocks_read_the_digits_ggml_packs() {
         // Packs base-3 digits the way ggml's quantize_row_tq1_0_ref does:
         // the first digit most significant, scaled up to a fraction of 256
         // and rounded up.
@@ -1484,24 +1518,30 @@ mod tests {
             let value = value * 3u16.pow(5 - digits.len() as u32);
             (value * 256).div_ceil(243) as u8
         };
-        let weights: Vec<u8> = (0..256).map(|i| ((i * 7 + i / 5) % 3) as u8).collect();
-        let mut block = [0u8; 54];
-        for m in 0..32 {
-            let digits: Vec<u8> = (0..5).map(|n| weights[n * 32 + m]).collect();
-            block[m] = pack(&digits);
-        }
-        for m in 0..16 {
-            let digits: Vec<u8> = (0..5).map(|n| weights[160 + n * 16 + m]).collect();
-            block[32 + m] = pack(&digits);
-        }
-        for m in 0..4 {
-            let digits: Vec<u8> = (0..4).map(|n| weights[240 + n * 4 + m]).collect();
-            block[48 + m] = pack(&digits);
-        }
-        put_half(&mut block, 52, 0.5);
-        let out = row(TensorType::Tq1_0, &block);
-        for (i, weight) in weights.iter().enumerate() {
-            assert_eq!(out[i], 0.5 * (*weight as f32 - 1.0), "weight {i}");
+        // The bytes of each run, and how many weights one holds.
+        let runs = [
+            (TensorType::Tq1_0, [(32, 5), (16, 5), (4, 4)]),
+            (TensorType::Ptq1_0, [(16, 5), (8, 5), (2, 4)]),
+        ];
+        for (ty, runs) in runs {
+            let len = ty.block_len();
+            let weights: Vec<u8> = (0..len).map(|i| ((i * 7 + i / 5) % 3) as u8).collect();
+            let (mut block, mut first) = (Vec::new(), 0);
+            for (bytes, held) in runs {
+                for m in 0..bytes {
+                    let digits: Vec<u8> =
+                        (0..held).map(|n| weights[first + n * bytes + m]).collect();
+                    block.push(pack(&digits));
+                }
+                first += bytes * held;
+            }
+            assert_eq!((first, block.len() + 2), (len, ty.block_bytes()));
+            block.extend(f32_to_f16(0.5).to_le_bytes());
+            let out = row(ty, &block);
+            for (i, weight) in weights.iter().enumerate() {
+                let expected = 0.5 * (*weight as f32 - 1.0);
+                assert_eq!(out[i], expected, "{} weight {i}", ty.name());
+            }
         }
     }
 
@@ -1577,6 +1617,11 @@ mod tests {
         assert_eq!(out[..4], [-0.5, 0.0, 0.5, 1.0]);
         assert_eq!(out[60..], [0.5, 0.0, 1.0, -0.5]);
         assert_eq!(out[4], -0.5);
+        // The longer block has as many again behind them.
+        let mut long = [0u8; 34];
+        long[..18].copy_from_slice(&block);
+        long[18..].copy_from_slice(&block[2..]);
+        assert_eq!(row(TensorType::Pq2_0, &long), [&out[..], &out[..]].concat());
     }
 
     #[test]

@@ -12,10 +12,12 @@
 //! A large model may come in several files, each a GGUF of its own with some
 //! of the tensors. They are read as if they were one.
 
+mod fold;
 mod mmap;
 mod reader;
 mod split;
 
+pub use fold::Fold;
 pub use mmap::Mapping;
 pub use split::{Part, parts};
 
@@ -339,6 +341,8 @@ pub struct TensorInfo {
     pub offset: usize,
     /// Size of the data in bytes. Zero when the type is not supported.
     pub size: usize,
+    /// How its rows are folded, for a matrix that is stored so.
+    pub fold: Option<Fold>,
 }
 
 impl TensorInfo {
@@ -399,7 +403,7 @@ impl Gguf {
         let file = Gguf::parse_files(Arc::new(Mapping::open(path)?))?;
         let count = file.get_usize("split.count").unwrap_or(1);
         if count <= 1 {
-            return Ok(file);
+            return file.marked();
         }
         match parts(path) {
             Some(paths) if paths.len() == count => {
@@ -468,7 +472,14 @@ impl Gguf {
                 "the files are not the parts of one model, or not all of them",
             ));
         }
-        Ok(file)
+        file.marked()
+    }
+
+    /// The same file with what its metadata says of single tensors in their
+    /// entries. All of the tensors have to be there for that.
+    fn marked(mut self) -> Result<Gguf> {
+        fold::mark(&mut self)?;
+        Ok(self)
     }
 
     /// [`parse`](Self::parse), without checking that the files belong
@@ -611,6 +622,7 @@ impl Gguf {
                 ty,
                 offset: 0,
                 size,
+                fold: None,
             });
         }
 
@@ -967,6 +979,20 @@ pub(crate) mod testing {
                 self.entries.push(u8::from(*value));
             }
             self
+        }
+
+        /// Puts the metadata of `other` before its own. Where both have a key,
+        /// that of `other` counts.
+        pub fn put_before(&mut self, other: &Builder) -> &mut Builder {
+            self.entries.splice(0..0, other.entries.iter().copied());
+            self.n_entries += other.n_entries;
+            self
+        }
+
+        /// The names of the tensors so far, with their widths.
+        pub fn tensors(&self) -> impl Iterator<Item = (&str, u64)> {
+            let tensors = self.tensors.iter();
+            tensors.map(|(name, dims, ..)| (&name[..], dims[0]))
         }
 
         /// Adds a tensor. `dims` are innermost first, as GGUF stores them.

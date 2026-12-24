@@ -115,6 +115,10 @@ impl Projector {
         if file.tensors().iter().any(|tensor| tensor.ty == small) {
             return Err(Error::unsupported("encoders in 8-bit floats"));
         }
+        // Encoders multiply some of their weights without folding the input.
+        if file.tensors().iter().any(|tensor| tensor.fold.is_some()) {
+            return Err(Error::unsupported("encoders with folded weights"));
+        }
         let has = |key: &str| file.get_bool(key).unwrap_or(false);
         let image = match has("clip.has_vision_encoder") {
             true => Some(settings(&file, Kind::Image)?),

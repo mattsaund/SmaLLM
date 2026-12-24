@@ -823,6 +823,7 @@ fn patch_kernels(
             offset: 0,
             row_bytes: cols * 4,
             scales: None,
+            fold: None,
         },
         first_row: 0,
         rows: width,

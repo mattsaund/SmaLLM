@@ -40,7 +40,7 @@ pub static KERNELS: Kernels = Kernels {
     softmax_part,
     to_q8,
     to_q4,
-    rotate,
+    hadamard: hadamard_blocks,
     widen_rows_q8,
     widen_rows_q4,
     gemm,
@@ -95,7 +95,7 @@ pub static EXACT: Kernels = Kernels {
     softmax_part,
     to_q8,
     to_q4,
-    rotate,
+    hadamard: hadamard_blocks,
     widen_rows_q8,
     widen_rows_q4,
     gemm,
@@ -1492,22 +1492,30 @@ pub(super) unsafe fn widen_rows_q8(rows: &Q8Rows, len: usize, out: *mut f32) {
     unsafe { widen_rows_q8_impl(rows, len, out) }
 }
 
-/// See [`Kernels::rotate`]. The rotated products are too large by the length
-/// of a block, which the queries take off.
+/// See [`Kernels::hadamard`]. [`hadamard`] does all of it for short blocks. In
+/// longer ones, elements that lie further apart than it reaches are paired
+/// first, and the pieces between them are blocks of their own from then on.
 #[inline(always)]
-pub(super) fn rotate_impl(queries: &mut [f32], len: usize, rotation: usize) {
-    if rotation <= 1 {
-        return;
-    }
-    let spread = 1.0 / rotation as f32;
-    for query in queries.chunks_exact_mut(len) {
-        hadamard(query, rotation);
-        query.iter_mut().for_each(|value| *value *= spread);
+pub(super) fn hadamard_any(values: &mut [f32], block: usize, factor: f32) {
+    // A short row is one piece, so that `hadamard` is called once for it.
+    for piece in values.chunks_mut(block.max(Q8_PIECE)) {
+        let mut apart = block / 2;
+        while apart >= Q8_PIECE {
+            for pairs in piece.chunks_exact_mut(2 * apart) {
+                let (low, high) = pairs.split_at_mut(apart);
+                for (a, b) in low.iter_mut().zip(high) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+            apart /= 2;
+        }
+        hadamard(piece, block.min(Q8_PIECE));
+        piece.iter_mut().for_each(|value| *value *= factor);
     }
 }
 
-pub(super) unsafe fn rotate(queries: &mut [f32], len: usize, rotation: usize) {
-    rotate_impl(queries, len, rotation);
+pub(super) unsafe fn hadamard_blocks(values: &mut [f32], block: usize, factor: f32) {
+    hadamard_any(values, block, factor);
 }
 
 /// See [`Kernels::gemm`]. Each output is a sum over the depth in order,
@@ -1808,11 +1816,11 @@ unsafe fn dot_blocks(
 }
 
 /// Dot product for the formats whose blocks span several groups of 32
-/// activations: Q1_0, Q2_0 and NVFP4. ggml multiplies them with Q8_0
-/// activations, and the float steps here follow its order, so the results
+/// activations: Q1_0, Q2_0, PQ2_0, PTQ1_0 and NVFP4. ggml multiplies them with
+/// Q8_0 activations, and the float steps here follow its order, so the results
 /// differ from ggml's only by how the activations were rounded.
 ///
-/// With `PER_BLOCK`, one scale serves the whole block (Q1_0 and Q2_0). Each
+/// With `PER_BLOCK`, one scale serves the whole block (all but NVFP4). Each
 /// group's integer sum is scaled by its activation scale, those are added,
 /// and the block's scale multiplies the total. Otherwise every sub-block of
 /// 16 has a scale of its own (NVFP4), and each sub-block's integer sum is
@@ -1976,6 +1984,8 @@ macro_rules! long_row {
 long_row!(row_nvfp4, quant::decode_nvfp4, 36, 64, false);
 long_row!(row_q1_0, quant::decode_q1_0, 18, 128, true);
 long_row!(row_q2_0, quant::decode_q2_0, 18, 64, true);
+long_row!(row_pq2_0, quant::decode_pq2_0, 34, 128, true);
+long_row!(row_ptq1_0, quant::decode_ptq1_0, 28, 128, true);
 
 /// The scalar row kernel for a quantized type.
 pub(super) fn row_quant(ty: TensorType) -> DotQuant {
@@ -2005,6 +2015,8 @@ pub(super) fn row_quant(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4,
         TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
+        TensorType::Pq2_0 => row_pq2_0,
+        TensorType::Ptq1_0 => row_ptq1_0,
         TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
             unreachable!("float types use the float row kernels")
         }
@@ -2078,6 +2090,8 @@ mod exact {
     exact_row!(row_nvfp4, TensorType::Nvfp4);
     exact_row!(row_q1_0, TensorType::Q1_0);
     exact_row!(row_q2_0, TensorType::Q2_0);
+    exact_row!(row_pq2_0, TensorType::Pq2_0);
+    exact_row!(row_ptq1_0, TensorType::Ptq1_0);
 
     pub fn row_quant(ty: TensorType) -> DotQuant {
         match ty {
@@ -2106,6 +2120,8 @@ mod exact {
             TensorType::Nvfp4 => row_nvfp4,
             TensorType::Q1_0 => row_q1_0,
             TensorType::Q2_0 => row_q2_0,
+            TensorType::Pq2_0 => row_pq2_0,
+            TensorType::Ptq1_0 => row_ptq1_0,
             TensorType::F32 | TensorType::F16 | TensorType::BF16 | TensorType::F8E4M3 => {
                 unreachable!("float types use the float row kernels")
             }

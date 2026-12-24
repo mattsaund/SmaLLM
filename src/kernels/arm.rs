@@ -87,7 +87,7 @@ const fn kernels(
         // NEON is always on, so these vectorize.
         to_q8: scalar::to_q8,
         to_q4: scalar::to_q4,
-        rotate: scalar::rotate,
+        hadamard: scalar::hadamard_blocks,
         widen_rows_q8: scalar::widen_rows_q8,
         widen_rows_q4: scalar::widen_rows_q4,
         gemm,
@@ -129,7 +129,9 @@ fn row_quant_widening(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4,
         TensorType::Q1_0 => row_q1_0,
         TensorType::Q2_0 => row_q2_0,
+        TensorType::Pq2_0 => row_pq2_0,
         TensorType::Tq1_0 => row_tq1_0,
+        TensorType::Ptq1_0 => row_ptq1_0,
         TensorType::Tq2_0 => row_tq2_0,
         TensorType::Q4K => row_q4_k,
         TensorType::Q5K => row_q5_k,
@@ -161,7 +163,9 @@ fn row_quant_sdot(ty: TensorType) -> DotQuant {
         TensorType::Nvfp4 => row_nvfp4_sdot,
         TensorType::Q1_0 => row_q1_0_sdot,
         TensorType::Q2_0 => row_q2_0_sdot,
+        TensorType::Pq2_0 => row_pq2_0_sdot,
         TensorType::Tq1_0 => row_tq1_0_sdot,
+        TensorType::Ptq1_0 => row_ptq1_0_sdot,
         TensorType::Tq2_0 => row_tq2_0_sdot,
         TensorType::Q4K => row_q4_k_sdot,
         TensorType::Q5K => row_q5_k_sdot,
@@ -2467,7 +2471,7 @@ unsafe fn nvfp4_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
 }
 
 /// Picks byte `4 * m + i / 4` of 16 bytes for position `i` of register `m`:
-/// each byte of a Q2_0 block four times, for its four values.
+/// each byte of 2-bit values four times, for its four values.
 static Q2_0_SPREAD: [[u8; 16]; 4] = {
     let mut masks = [[0u8; 16]; 4];
     let mut m = 0;
@@ -2486,8 +2490,8 @@ static Q2_0_SPREAD: [[u8; 16]; 4] = {
 /// which brings its own value to the bottom. Negative counts shift right.
 static Q2_0_SHIFTS: [i8; 16] = [0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6];
 
-/// The 64 values of the Q2_0 block whose values start at `p`, 0 to 3 each,
-/// in order, 16 to a register.
+/// The 64 values of 2 bits in the 16 bytes at `p`, 0 to 3 each, in order, 16 to
+/// a register. They are those of a block of Q2_0, or half of one of PQ2_0.
 ///
 /// A byte holds four neighboring values, lowest bits first. A table lookup
 /// copies each byte to its four positions, and a shift by register moves
@@ -2537,24 +2541,25 @@ unsafe fn q1_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
     }
 }
 
-/// Row kernel for Q2_0: 18-byte blocks of 64 weights, each a 2-bit value
-/// of 0 to 3 that stands for one less, and a half scale per block.
-/// `weight = d * (value - 1)`.
+/// Row kernel for Q2_0 and PQ2_0: a half scale, then `PARTS` parts of 16 bytes
+/// for 64 weights, each a 2-bit value of 0 to 3 that stands for one less.
+/// `weight = d * (value - 1)`. Q2_0 has one part and PQ2_0 two.
 ///
 /// The values are multiplied as they are. The sums of the activations per
 /// 16, which their quantizer already computed, then take the 1 back off
 /// every weight, in integers. Pairwise adds leave each group's sum in two
 /// lanes, so one multiply applies both activation scales.
 #[inline(always)]
-unsafe fn q2_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
-    // SAFETY: the caller guarantees `row` holds `n / 64` blocks of 18 bytes
-    // and `act` describes `n` activations in groups of 32.
+unsafe fn pairs_row<const PARTS: usize, D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: the caller guarantees whole blocks for `n` weights at `row`, and
+    // `act` describes `n` activations in groups of 32.
     unsafe {
         let mut acc = vdupq_n_f32(0.0);
-        for b in 0..n / 64 {
-            let p = row.add(b * 18);
-            let a = act.q.add(b * 64);
-            let [v0, v1, v2, v3] = q2_0_values(p.add(2)).map(|v| vreinterpretq_s8_u8(v));
+        for part in 0..n / 64 {
+            let p = row.add(part / PARTS * (2 + 16 * PARTS));
+            let a = act.q.add(part * 64);
+            let values = q2_0_values(p.add(2 + 16 * (part % PARTS)));
+            let [v0, v1, v2, v3] = values.map(|v| vreinterpretq_s8_u8(v));
             let zero = vdupq_n_s32(0);
             let first = D::add_products(zero, v0, vld1q_s8(a));
             let first = D::add_products(first, v1, vld1q_s8(a.add(16)));
@@ -2563,12 +2568,26 @@ unsafe fn q2_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
             // Lanes 0 and 1 hold the first group, 2 and 3 the second. Each
             // lane gives back one of the four sums of 16 activations.
             let sums = vpaddq_s32(first, second);
-            let sums = vsubq_s32(sums, vmovl_s16(vld1_s16(act.sums.add(b * 4))));
-            let scales = vmulq_n_f32(group_scales(act.scale.add(2 * b)), half(p));
+            let sums = vsubq_s32(sums, vmovl_s16(vld1_s16(act.sums.add(part * 4))));
+            let scales = vmulq_n_f32(group_scales(act.scale.add(2 * part)), half(p));
             acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), scales);
         }
         vaddvq_f32(acc)
     }
+}
+
+/// [`pairs_row`] for Q2_0.
+#[inline(always)]
+unsafe fn q2_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { pairs_row::<1, D>(row, n, act) }
+}
+
+/// [`pairs_row`] for PQ2_0.
+#[inline(always)]
+unsafe fn pq2_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: forwarded contract.
+    unsafe { pairs_row::<2, D>(row, n, act) }
 }
 
 // ---------------------------------------------------------------------------
@@ -2576,15 +2595,17 @@ unsafe fn q2_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
 // ---------------------------------------------------------------------------
 
 /// A format whose weights are minus one, zero or one times a half scale, which
-/// is the end of each block of 256.
+/// is the end of each block.
 trait Ternary {
     /// Bytes in one block.
     const BYTES: usize;
+    /// Runs of 16 weights in one block.
+    const RUNS: usize;
     /// What makes the weights plus one of [`digits`](Self::digits).
     const SIGN: i32;
 
-    /// What run `run` of 16 weights, of 16, of the block at `p` is unpacked to
-    /// with the least work: the weights plus one, times [`SIGN`](Self::SIGN).
+    /// What run `run` of 16 weights of the block at `p` is unpacked to with the
+    /// least work: the weights plus one, times [`SIGN`](Self::SIGN).
     unsafe fn digits(p: *const u8, run: usize) -> uint8x16_t;
 
     /// The weights themselves, of what `digits` returned.
@@ -2598,6 +2619,7 @@ struct Tq2_0;
 
 impl Ternary for Tq2_0 {
     const BYTES: usize = 66;
+    const RUNS: usize = 16;
     const SIGN: i32 = 1;
 
     #[inline(always)]
@@ -2635,8 +2657,22 @@ const POWERS: [u8; 5] = [1, 3, 9, 27, 81];
 /// Those of the last 16 weights, of which each four are one digit.
 static LAST_POWERS: [u8; 16] = [1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27];
 
+/// The digits of 16 fractions: zero, or minus one or two.
+#[inline(always)]
+unsafe fn trits(fractions: uint8x16_t) -> uint8x16_t {
+    // A comparison that holds is minus one.
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe {
+        vaddq_u8(
+            vcgtq_u8(fractions, vdupq_n_u8(85)),
+            vcgtq_u8(fractions, vdupq_n_u8(170)),
+        )
+    }
+}
+
 impl Ternary for Tq1_0 {
     const BYTES: usize = 54;
+    const RUNS: usize = 16;
     const SIGN: i32 = -1;
 
     #[inline(always)]
@@ -2652,12 +2688,7 @@ impl Ternary for Tq1_0 {
                     vld1q_u8(LAST_POWERS.as_ptr()),
                 ),
             };
-            let fraction = vmulq_u8(bytes, powers);
-            // A comparison that holds is minus one.
-            vaddq_u8(
-                vcgtq_u8(fraction, vdupq_n_u8(85)),
-                vcgtq_u8(fraction, vdupq_n_u8(170)),
-            )
+            trits(vmulq_u8(bytes, powers))
         }
     }
 
@@ -2669,7 +2700,52 @@ impl Ternary for Tq1_0 {
     }
 }
 
-/// Row kernel for the ternary formats.
+/// PTQ1_0, 28 bytes for 128 weights: as TQ1_0, with a run of 16 bytes of five
+/// weights each, one of 8, and one of 2 bytes of four weights each.
+struct Ptq1_0;
+
+/// Three to the number of the digit of each of the 48 weights after the first
+/// 80: eight to a digit five times, and two to a digit four times.
+static PTQ1_0_POWERS: [u8; 48] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 9, 9, 9, 9, 9, 9, 9, 9, 27, 27, 27, 27, 27, 27,
+    27, 27, 81, 81, 81, 81, 81, 81, 81, 81, 1, 1, 3, 3, 9, 9, 27, 27,
+];
+
+impl Ternary for Ptq1_0 {
+    const BYTES: usize = 28;
+    const RUNS: usize = 8;
+    const SIGN: i32 = -1;
+
+    #[inline(always)]
+    unsafe fn digits(p: *const u8, run: usize) -> uint8x16_t {
+        // SAFETY: the caller guarantees a whole block at `p`, and `run` is
+        // below 8. The table is 48 bytes.
+        unsafe {
+            let (bytes, powers) = if run < 5 {
+                (vld1q_u8(p), vdupq_n_u8(POWERS[run]))
+            } else {
+                let eight = vld1_u8(p.add(16));
+                let rest = if run < 7 {
+                    eight
+                } else {
+                    let two = (p.add(24) as *const u16).read_unaligned();
+                    vreinterpret_u8_u16(vdup_n_u16(two))
+                };
+                let powers = PTQ1_0_POWERS.as_ptr().add((run - 5) * 16);
+                (vcombine_u8(eight, rest), vld1q_u8(powers))
+            };
+            trits(vmulq_u8(bytes, powers))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn weights(digits: uint8x16_t) -> uint8x16_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vmvnq_u8(digits) }
+    }
+}
+
+/// Row kernel for the ternary formats with blocks of 256.
 ///
 /// The digits are multiplied as they are unpacked. The sums of the activations
 /// per 16, which their quantizer already computed, then take the one back off
@@ -2696,6 +2772,38 @@ unsafe fn ternary_row<F: Ternary, D: ByteDot>(row: *const u8, n: usize, act: Act
         }
     }
     total
+}
+
+/// Row kernel for PTQ1_0, whose blocks span four groups of activations, each
+/// with a scale of its own. Otherwise it is made like [`ternary_row`].
+#[inline(always)]
+unsafe fn ptq1_0_row<D: ByteDot>(row: *const u8, n: usize, act: ActRef) -> f32 {
+    // SAFETY: the caller guarantees `row` holds `n / 128` blocks and `act`
+    // describes `n` activations in groups of 32.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        for block in 0..n / 128 {
+            let p = row.add(block * Ptq1_0::BYTES);
+            let q = act.q.add(block * 128);
+            let mut groups = [vdupq_n_s32(0); 4];
+            for run in 0..Ptq1_0::RUNS {
+                let digits = vreinterpretq_s8_u8(Ptq1_0::digits(p, run));
+                let sum = &mut groups[run / 2];
+                *sum = D::add_products(*sum, digits, vld1q_s8(q.add(16 * run)));
+            }
+            // One sum per group and lane. The digits are negative.
+            let sums = vpaddq_s32(
+                vpaddq_s32(groups[0], groups[1]),
+                vpaddq_s32(groups[2], groups[3]),
+            );
+            let all = vpaddlq_s16(vld1q_s16(act.sums.add(block * 8)));
+            let sums = vnegq_s32(vaddq_s32(sums, all));
+            let scale = half(p.add(Ptq1_0::BYTES - 2));
+            let scales = vmulq_n_f32(vld1q_f32(act.scale.add(4 * block)), scale);
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), scales);
+        }
+        vaddvq_f32(acc)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3141,8 +3249,10 @@ unsafe fn tile_fill(tile: &mut Tile, ty: TensorType, height: usize, data: &[u8],
         TensorType::Q4_1 => fill_block32::<Q4_1>,
         TensorType::Q5_1 => fill_block32::<Q5_1>,
         TensorType::Q1_0 => fill_q1_0,
-        TensorType::Q2_0 => fill_q2_0,
+        TensorType::Q2_0 => fill_pairs::<1>,
+        TensorType::Pq2_0 => fill_pairs::<2>,
         TensorType::Tq1_0 => fill_ternary::<Tq1_0>,
+        TensorType::Ptq1_0 => fill_ternary::<Ptq1_0>,
         TensorType::Tq2_0 => fill_ternary::<Tq2_0>,
         TensorType::Q4K => fill_k4::<false>,
         TensorType::Q5K => fill_k4::<true>,
@@ -3508,39 +3618,39 @@ unsafe fn store_block_scales(
     }
 }
 
-/// The fill of Q2_0: blocks of 64 values of 0 to 3, stored with a bias of
-/// one, which is how the tile wants them, and one half scale per block.
-/// Returns whether any offset is not zero.
-unsafe fn fill_q2_0(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
-    const BYTES: usize = 18;
+/// The fill of Q2_0 and PQ2_0: a half scale, then `PARTS` parts of 16 bytes for
+/// 64 weights, each a value of 0 to 3 that stands for one less. Returns whether
+/// any offset is not zero.
+unsafe fn fill_pairs<const PARTS: usize>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
     let (q, scale, offset) = (
         tile.q.as_mut_ptr(),
         tile.scale.as_mut_ptr(),
         tile.offset.as_mut_ptr(),
     );
     let mut any = false;
-    // SAFETY: the caller guarantees `tile.cols / 64` blocks behind every
-    // row pointer and a tile sized for them.
+    // SAFETY: the caller guarantees whole blocks for `tile.cols` weights
+    // behind every row pointer and a tile sized for them.
     unsafe {
-        for block in 0..tile.cols / 64 {
-            let at = rows.map(|row| row.add(block * BYTES));
+        for part in 0..tile.cols / 64 {
+            let at = rows.map(|row| row.add(part / PARTS * (2 + 16 * PARTS)));
             let mut subs = [[vdupq_n_u8(0); 4]; 4];
             for r in 0..4 {
                 // Stored with a bias of one, which comes off the weights.
-                for (s, values) in q2_0_values(at[r].add(2)).into_iter().enumerate() {
+                let values = q2_0_values(at[r].add(2 + 16 * (part % PARTS)));
+                for (s, values) in values.into_iter().enumerate() {
                     subs[s][r] = vsubq_u8(values, vdupq_n_u8(1));
                 }
             }
             for (s, values) in subs.into_iter().enumerate() {
-                store_columns(q.add((block * 4 + s) * 64), values);
+                store_columns(q.add((part * 4 + s) * 64), values);
             }
-            any |= store_block_scales(scale, offset, at, block * 4..block * 4 + 4);
+            any |= store_block_scales(scale, offset, at, part * 4..part * 4 + 4);
         }
     }
     any
 }
 
-/// The fill of the ternary formats: blocks of 256 weights with one half scale.
+/// The fill of the ternary formats: blocks with one half scale at the end.
 /// Returns whether any offset is not zero.
 unsafe fn fill_ternary<F: Ternary>(tile: &mut Tile, rows: [*const u8; 4]) -> bool {
     let (q, scale, offset) = (
@@ -3549,17 +3659,18 @@ unsafe fn fill_ternary<F: Ternary>(tile: &mut Tile, rows: [*const u8; 4]) -> boo
         tile.offset.as_mut_ptr(),
     );
     let mut any = false;
-    // SAFETY: the caller guarantees `tile.cols / 256` blocks behind every
-    // row pointer and a tile sized for them.
+    // SAFETY: the caller guarantees whole blocks for `tile.cols` weights
+    // behind every row pointer and a tile sized for them.
     unsafe {
-        for block in 0..tile.cols / 256 {
+        for block in 0..tile.cols / (16 * F::RUNS) {
             let at = rows.map(|row| row.add(block * F::BYTES));
-            for run in 0..16 {
+            let first = block * F::RUNS;
+            for run in 0..F::RUNS {
                 let weights = at.map(|p| F::weights(F::digits(p, run)));
-                store_columns(q.add((block * 16 + run) * 64), weights);
+                store_columns(q.add((first + run) * 64), weights);
             }
             let scales = at.map(|p| p.add(F::BYTES - 2));
-            any |= store_block_scales(scale, offset, scales, block * 16..block * 16 + 16);
+            any |= store_block_scales(scale, offset, scales, first..first + F::RUNS);
         }
     }
     any
@@ -4093,7 +4204,9 @@ variants!(row_iq4_xs, row_iq4_xs_sdot, iq4_xs_row);
 variants!(row_nvfp4, row_nvfp4_sdot, nvfp4_row);
 variants!(row_q1_0, row_q1_0_sdot, q1_0_row);
 variants!(row_q2_0, row_q2_0_sdot, q2_0_row);
+variants!(row_pq2_0, row_pq2_0_sdot, pq2_0_row);
 variants!(row_tq1_0, row_tq1_0_sdot, ternary_row, Tq1_0);
+variants!(row_ptq1_0, row_ptq1_0_sdot, ptq1_0_row);
 variants!(row_tq2_0, row_tq2_0_sdot, ternary_row, Tq2_0);
 variants!(row_q4_k, row_q4_k_sdot, q4_k_row);
 variants!(row_q5_k, row_q5_k_sdot, q5_k_row);

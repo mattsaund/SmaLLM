@@ -26,6 +26,8 @@ images and sounds, and 21 that speech models need.
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
   attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
   RWKV-7.
+- Ternary models: BitNet, and Prism ML's Bonsai 2 and 2.5, whose weights are
+  stored times a Hadamard matrix.
 - Diffusion models (Dream, LLaDA), decision models (Clef), draft models
   (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's assistant, and the
   blocks for multi-token prediction that Qwen3.5 to 3.8 have in their own files
@@ -71,10 +73,12 @@ uses one of these, and on RWKV's.
 
 **Weights.** F32, F16, BF16, F8_E4M3, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
 Q4_K, Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-IQ3_S, IQ4_NL and IQ4_XS, the ternary TQ1_0 and TQ2_0, MXFP4, NVFP4, and the
-1- and 2-bit Q1_0 and Q2_0.
-Dequantization is bit-exact with ggml for every format, checked by
-`tests/quant.rs`. Weights stay in the file's format and are memory mapped.
+IQ3_S, IQ4_NL and IQ4_XS, the ternary TQ1_0, TQ2_0 and PTQ1_0, MXFP4, NVFP4, and
+the 1- and 2-bit Q1_0, Q2_0 and PQ2_0.
+Dequantization is bit-exact with ggml for every format it has, checked by
+`tests/quant.rs`. PQ2_0 is Prism ML's alone, and holds the same weights as their
+Q2_0 files, number for number. Weights stay in the file's format and are memory
+mapped.
 Loading takes milliseconds and allocates no memory for weights.
 
 **Platforms.** Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD

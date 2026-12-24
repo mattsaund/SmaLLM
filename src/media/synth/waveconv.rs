@@ -152,6 +152,7 @@ impl Conv {
                 offset: tensor.offset,
                 row_bytes: ty.row_bytes(cols)?,
                 scales: None,
+                fold: None,
             })
         };
         let matrix = bind(tensor).ok_or_else(|| {
@@ -457,6 +458,7 @@ impl UpConv {
                 offset: 0,
                 row_bytes: cols * 4,
                 scales: None,
+                fold: None,
             },
             first_row: 0,
             rows,

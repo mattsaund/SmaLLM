@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::slice;
 use std::time::{Duration, Instant};
 
-use crate::gguf::Mapping;
+use crate::gguf::{Fold, Mapping};
 use crate::kernels::{self, ActRef, DotQuant4, FloatRows, Kernels, MulFloats, RowDot, Vectors};
 use crate::tensor::quant::{self, Tile};
 use crate::tensor::{Family, TensorType};
@@ -50,6 +50,10 @@ const INLINE_WORK: usize = 128 * 1024;
 /// A batch with fewer elements than this is quantized on the calling
 /// thread.
 const INLINE_QUANTIZE: usize = 16 * 1024;
+
+/// The same for folding inputs, which takes several times as long for each
+/// element.
+const INLINE_FOLD: usize = 4 * 1024;
 
 /// A batch of at least this many vectors takes the tile route, where it may
 /// ([`Engine::tiles`]). Below it, unpacking a row inside each dot product
@@ -314,7 +318,9 @@ impl QuantSet {
 pub(crate) struct ActScratch {
     block32: QuantSet,
     block256: QuantSet,
-    /// Time spent quantizing, gathered while `timing` is on.
+    /// The input as folded weights read it ([`Fold`]).
+    folded: Vec<f32>,
+    /// Time spent folding and quantizing, gathered while `timing` is on.
     timing: bool,
     quantize_time: Duration,
 }
@@ -326,7 +332,7 @@ impl ActScratch {
         self.quantize_time = Duration::ZERO;
     }
 
-    /// Time spent quantizing since timing was turned on.
+    /// Time spent quantizing and folding inputs since timing was turned on.
     pub fn quantize_time(&self) -> Duration {
         self.quantize_time
     }
@@ -617,7 +623,8 @@ impl Engine<'_> {
     /// Applies every target's linear map to every vector of `x`.
     ///
     /// `x` holds vectors of `cols` elements back to back. Each target's
-    /// `out` receives one row per vector.
+    /// `out` receives one row per vector. The targets may be left in another
+    /// order.
     pub fn multiply(
         &self,
         scratch: &mut ActScratch,
@@ -625,10 +632,73 @@ impl Engine<'_> {
         cols: usize,
         targets: &mut [Target<'_>],
     ) {
-        let count = x.len() / cols;
-        if count == 0 || targets.is_empty() {
+        if x.is_empty() || targets.is_empty() {
             return;
         }
+        let fold = |target: &Target<'_>| target.linear.matrix.fold;
+        if targets.iter().all(|target| fold(target).is_none()) {
+            self.products(scratch, x, cols, targets);
+        } else {
+            // Weights that are folded the same way read the same input.
+            targets.sort_by_key(fold);
+            let mut folded = std::mem::take(&mut scratch.folded);
+            for group in targets.chunk_by_mut(|a, b| fold(a) == fold(b)) {
+                let input = match fold(&group[0]) {
+                    Some(fold) => self.folded(scratch, fold, x, cols, &mut folded),
+                    None => x,
+                };
+                self.products(scratch, input, cols, group);
+            }
+            scratch.folded = folded;
+        }
+        // Adapters are not folded.
+        if self.scales.iter().any(|&scale| scale != 0.0) {
+            self.adapt(x, cols, targets);
+        }
+    }
+
+    /// Folds every vector of `x` in the way of `fold`, into `out`.
+    fn folded<'o>(
+        &self,
+        scratch: &mut ActScratch,
+        fold: Fold,
+        x: &[f32],
+        cols: usize,
+        out: &'o mut Vec<f32>,
+    ) -> &'o [f32] {
+        let start = scratch.timing.then(Instant::now);
+        out.resize(x.len(), 0.0);
+        let shared = SharedOutput(out.as_mut_ptr());
+        let one = |index: usize| {
+            // SAFETY: the output has a row for every vector, and each vector is
+            // handed to one thread.
+            let row = unsafe { shared.slice(index * cols, cols) };
+            fold.input(self.kernels, self.map, &x[index * cols..][..cols], row);
+        };
+        let count = x.len() / cols;
+        if x.len() <= INLINE_FOLD {
+            (0..count).for_each(one);
+        } else {
+            let grain = (INLINE_FOLD / 2 / cols).max(1);
+            self.pool
+                .ranges(count, grain, &|range| range.for_each(&one));
+        }
+        if let Some(start) = start {
+            scratch.quantize_time += start.elapsed();
+        }
+        out
+    }
+
+    /// [`multiply`](Self::multiply) with the weights as they are stored, and
+    /// without adapters.
+    fn products(
+        &self,
+        scratch: &mut ActScratch,
+        x: &[f32],
+        cols: usize,
+        targets: &mut [Target<'_>],
+    ) {
+        let count = x.len() / cols;
         assert_eq!(x.len(), count * cols);
         let inputs = |target: &Target<'_>| target.inputs.clone().unwrap_or(0..count);
 
@@ -744,9 +814,6 @@ impl Engine<'_> {
                 }
             }
         }
-        if self.scales.iter().any(|&scale| scale != 0.0) {
-            self.adapt(x, cols, targets);
-        }
     }
 
     /// Adds what adapters make of the input to each target's output. A
@@ -836,6 +903,7 @@ mod tests {
                         offset: 0,
                         row_bytes: ty.row_bytes(cols).unwrap(),
                         scales: None,
+                        fold: None,
                     },
                     first_row: 0,
                     rows,

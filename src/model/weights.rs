@@ -8,10 +8,11 @@
 //! Binding checks every shape against the configuration, so the forward
 //! pass can index without further checks.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::gguf::{Gguf, Mapping, TensorInfo};
+use crate::gguf::{Fold, Gguf, Mapping, TensorInfo};
 use crate::kernels;
 use crate::tensor::TensorType;
 use crate::tensor::quant::dequantize_row;
@@ -46,6 +47,8 @@ pub struct Matrix {
     pub row_bytes: usize,
     /// The factors of its rows, for weights in 8-bit floats.
     pub scales: Option<RowScales>,
+    /// How its rows are folded, for weights that are stored so.
+    pub fold: Option<Fold>,
 }
 
 /// Factors of a matrix's rows. 8-bit floats need them, since they reach from
@@ -55,7 +58,7 @@ pub struct Matrix {
 pub struct RowScales {
     /// Byte offset of the first from the start of the file.
     offset: usize,
-    count: usize,
+    count: NonZeroU32,
 }
 
 impl RowScales {
@@ -74,12 +77,13 @@ impl RowScales {
         }
         let (tensor, ty) = supported(file, &name)?;
         let count = tensor.n_elements();
-        match ty == TensorType::F32 && [1, stacked, rows].contains(&count) {
-            true => Ok(Some(RowScales {
+        let fits = ty == TensorType::F32 && [1, stacked, rows].contains(&count);
+        match u32::try_from(count).map(NonZeroU32::new) {
+            Ok(Some(count)) if fits => Ok(Some(RowScales {
                 offset: tensor.offset,
                 count,
             })),
-            false => Err(Error::format(format!(
+            _ => Err(Error::format(format!(
                 "tensor {name} has {count} numbers, expected 1 or {rows} in 32-bit floats"
             ))),
         }
@@ -103,7 +107,8 @@ impl Matrix {
         let Some(scales) = self.scales else {
             return 1.0;
         };
-        let start = scales.offset + row * scales.count / self.rows * 4;
+        let count = scales.count.get() as usize;
+        let start = scales.offset + row * count / self.rows * 4;
         let bytes = &map.as_slice()[start..start + 4];
         f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
@@ -116,6 +121,9 @@ impl Matrix {
         if self.scales.is_some() {
             let scale = self.scale(map, row);
             out.iter_mut().for_each(|value| *value *= scale);
+        }
+        if let Some(fold) = self.fold {
+            fold.undo(kernels::best(), map, out);
         }
     }
 }
@@ -1841,6 +1849,7 @@ fn ends(file: &Gguf, config: &mut Config, vocab_rows: usize) -> Result<(Matrix, 
             offset: 0,
             row_bytes: 0,
             scales: None,
+            fold: None,
         };
         let output = Linear {
             matrix: none,
@@ -1951,6 +1960,7 @@ fn cca(file: &Gguf, index: usize, d: usize, spec: &LayerSpec) -> Result<CcaWeigh
             .row_bytes(width)
             .ok_or_else(|| Error::format(format!("tensor {part} has a bad row size")))?,
         scales: None,
+        fold: None,
     };
     Ok(CcaWeights {
         q,
@@ -2912,6 +2922,7 @@ pub(crate) fn stacked(
             offset: tensor.offset,
             row_bytes,
             scales: RowScales::bind(file, (name, ty), rows * count, count)?,
+            fold: tensor.fold,
         },
     )
 }
@@ -2928,17 +2939,22 @@ pub(super) fn whole(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result
 }
 
 /// Looks up a tensor and requires a type this engine computes with. 8-bit
-/// floats have factors for their rows, which go with whole matrices only.
+/// floats have factors for their rows, which go with whole matrices only, and
+/// so does a [`Fold`].
 fn supported<'a>(file: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, TensorType)> {
     match weights(file, name)? {
         (_, TensorType::F8E4M3) => Err(Error::unsupported(format!(
             "tensor {name} is in 8-bit floats"
         ))),
+        (tensor, _) if tensor.fold.is_some() => Err(Error::unsupported(format!(
+            "tensor {name} is stored folded (prism.hadamard)"
+        ))),
         found => Ok(found),
     }
 }
 
-/// [`supported`] for a matrix, whose [`RowScales`] the caller binds.
+/// [`supported`] for a matrix, whose [`RowScales`] and [`Fold`] the caller
+/// binds.
 fn weights<'a>(file: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, TensorType)> {
     let tensor = file
         .tensor(name)
@@ -2990,6 +3006,7 @@ pub(super) fn table(file: &Gguf, name: &str, rows: usize, cols: usize) -> Result
         offset: tensor.offset,
         row_bytes,
         scales: RowScales::bind(file, (name, ty), rows, 1)?,
+        fold: tensor.fold,
     })
 }
 

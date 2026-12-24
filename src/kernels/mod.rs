@@ -168,7 +168,7 @@ pub struct Kernels {
     softmax_part: unsafe fn(x: *mut f32, n: usize, top: f32) -> (f32, f32),
     to_q8: ToQ8Fn,
     to_q4: ToQ4Fn,
-    rotate: RotateFn,
+    hadamard: HadamardFn,
     widen_rows_q8: unsafe fn(rows: &Q8Rows, len: usize, out: *mut f32),
     widen_rows_q4: unsafe fn(rows: &Q4Rows, len: usize, out: *mut f32),
     gemm: GemmFn,
@@ -323,8 +323,9 @@ type ToQ8Fn = unsafe fn(values: &[f32], scales: &mut [f32], out: &mut [i8], rota
 /// See [`Kernels::to_q4`].
 type ToQ4Fn = unsafe fn(values: &[f32], scales: &mut [u16], out: &mut [u8]);
 
-/// See [`Kernels::rotate`].
-type RotateFn = unsafe fn(queries: &mut [f32], len: usize, rotation: usize);
+/// The Hadamard transform of every block of `block` elements, a power of two,
+/// times `factor`. See [`Kernels::rotate`] and [`Kernels::hadamard`].
+type HadamardFn = unsafe fn(values: &mut [f32], block: usize, factor: f32);
 
 /// The row that [`Kernels::to_q8`] rounded, near enough.
 pub fn from_q8(values: &[i8], scales: &[f32], out: &mut [f32], rotated: bool) {
@@ -907,8 +908,25 @@ impl Kernels {
     /// so that their products with such rows are those with the rows before.
     /// It also turns sums of rotated rows back into sums of the rows.
     pub fn rotate(&self, queries: &mut [f32], len: usize) {
+        let block = rotation(len, true);
+        if block > 1 {
+            assert!(queries.len() % len == 0);
+            // The rotated products are too large by the length of a block,
+            // which the queries take off.
+            // SAFETY: as in `to_q8`.
+            unsafe { (self.hadamard)(queries, block, 1.0 / block as f32) }
+        }
+    }
+
+    /// The Hadamard transform of every block of `block` elements, a power of
+    /// two, divided by the root of that number. Element `i` of a block becomes
+    /// the sum of its elements `j`, with a minus where `i & j` has an odd
+    /// number of bits. That keeps the size of the block, and a second transform
+    /// gives the values back.
+    pub fn hadamard(&self, values: &mut [f32], block: usize) {
+        assert!(block.is_power_of_two() && values.len() % block == 0);
         // SAFETY: as in `to_q8`.
-        unsafe { (self.rotate)(queries, len, rotation(len, true)) }
+        unsafe { (self.hadamard)(values, block, 1.0 / (block as f32).sqrt()) }
     }
 
     /// Writes rows of `len` elements as 32-bit floats. Those that were

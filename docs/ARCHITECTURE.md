@@ -341,7 +341,9 @@ TQ1_0 packs five ternary digits in a byte, as a fraction of 256 whose first
 digit is the most significant. A digit is zero below a third and two above two
 thirds, so two comparisons count it, for every byte of a register at once.
 Three times the byte, without what goes over, is the fraction that begins with
-the next digit.
+the next digit. PTQ1_0 packs them the same way in blocks of 128 weights, whose
+last 8 are in two bytes of four digits. PQ2_0 is Q2_0 in blocks of 128. Both
+come from Prism ML, and ggml has only the first.
 
 The low-bit formats with blocks of 256 weights (Q2_K, Q3_K, IQ1, IQ2 and
 IQ3) share one kernel shape on each CPU. Their weights are small integers
@@ -474,6 +476,29 @@ from memory faster than many short ones.
 Qwen2.5 0.5B in 16-bit floats reads its prompt at 1,104 tokens per second this
 way on eight cores of an i7-14700K. One row and one vector at a time gave 532,
 and llama.cpp's 712.
+
+### Folded weights
+
+When a weight may only be -1, 0 or 1 times a scale that a group shares, one
+large weight sets the scale and its neighbors become zero. The ternary models
+of Prism ML (Bonsai 2) avoid that. Each row was multiplied by signs and by a
+Hadamard matrix, block by block, before it was rounded. All entries of such a
+matrix have the same size, so every weight is spread over its whole block and
+none stands out.
+
+Signs and a Hadamard matrix undo themselves. So a matrix times `x` is the
+stored matrix times `x` with the same signs and the same transform, and the
+weights are used as they are. `gguf/fold.rs` reads from the metadata
+(`prism.hadamard`) which matrices are stored so and how. `Engine::multiply`
+folds an input before it is rounded to 8 bits, once for all matrices that read
+it. The fast transform takes one addition per element for each time a block can
+be halved, 10 for blocks of 1,024. That is 2 percent of the time of a token
+with the 27B model, and with the rounding 6 percent of a prompt's.
+
+Adapters read the input as it is, since they are trained on weights that are not
+folded. A row that is read alone, as the embedding of a token, is folded back
+instead. The value heads of a gated delta net are in another order in the file
+than they were when its output was folded, so they change places first.
 
 ## Attention and the key/value cache
 

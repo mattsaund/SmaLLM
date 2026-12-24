@@ -84,6 +84,7 @@ impl Stack {
             offset: 0,
             row_bytes: d * 4,
             scales: None,
+            fold: None,
         };
         let encoder = Encoder {
             n_head: heads,

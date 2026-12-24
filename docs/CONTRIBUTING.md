@@ -85,6 +85,7 @@ SmaLLM/
 │   ├── gguf/                reads model files
 │   │   ├── mod.rs           header, metadata and the tensor table
 │   │   ├── reader.rs        bounds-checked little-endian cursor
+│   │   ├── fold.rs          weights stored times a Hadamard matrix, and their inputs
 │   │   ├── split.rs         the names of models in several files
 │   │   └── mmap.rs          memory maps the files on each system
 │   ├── tensor/              weight formats

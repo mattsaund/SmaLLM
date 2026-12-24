@@ -776,6 +776,7 @@ pub(crate) fn convolution(
             offset: tensor.offset,
             row_bytes: ty.row_bytes(cols)?,
             scales: None,
+            fold: None,
         })
     };
     let wrong = || Error::format(format!("tensor {full} is not a convolution of 3 rows"));

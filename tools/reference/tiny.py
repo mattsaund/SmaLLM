@@ -285,6 +285,41 @@ def loud(model, part=".ffn_up."):
     return model
 
 
+FOLDED = ("attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_output",
+          "ffn_gate", "ffn_up", "ffn_down", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+          "ffn_gate_up_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ssm_out",
+          "shortconv.in_proj", "shortconv.out_proj")
+
+
+def folded(model, block=16, signed=True):
+    """The same file with weights that are said to be stored times signs and a Hadamard matrix, as
+    Prism ML's ternary models are. They are random, so they stand for others then."""
+    parts = [(name, name.split(".", 2)[-1].removesuffix(".weight"), dims[0])
+             for name, dims, _ in model.tensors if name.endswith(".weight")]
+    names = [name for name, part, _ in parts
+             if name == "output.weight" or name.startswith("blk.") and part in FOLDED]
+    tied = "output.weight" not in names
+    model.meta.update({
+        "prism.hadamard.version": 2 if tied else 1,
+        "prism.hadamard.tied_output": tied,
+        "prism.hadamard.block_size": block,
+        "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard",
+        "prism.hadamard.axis": "input-last-dimension",
+        "prism.hadamard.sign_mode": "explicit" if signed else "identity",
+        "prism.hadamard.weight_names": names,
+        "prism.hadamard.inverse_weight_names": ["token_embd.weight"],
+        # The converter leaves the value heads of these in the order of the model.
+        "prism.hadamard.gdn_v_grouped": model.arch != "qwen3next",
+    })
+    if signed:
+        widths = sorted({width for name, _, width in parts if name in names} | {D})
+        chooser = random.Random(11)
+        model.meta["prism.hadamard.sign_widths"] = widths
+        model.meta["prism.hadamard.sign_values"] = [
+            chooser.choice((1, -1)) for _ in range(sum(widths))]
+    return model
+
+
 def lfm3():
     """Short convolutions between layers of attention, one of which has a window."""
     model = base("lfm3", head=HEAD)
@@ -327,7 +362,15 @@ LOOSE = {"gemma3n": 0.03, "deepseek41": 0.03, "deepseek41-plain": 0.03, "deepsee
 
 ENTRIES = {
     "llama": lambda: decoder("llama"),
+    "llama-folded": lambda: folded(decoder("llama")),
+    "llama-folded-tied": lambda: folded(decoder("llama", tied=True), block=32),
+    "llama-folded-plain": lambda: folded(decoder("llama"), block=4, signed=False),
+    "llama-folded-moe": lambda: folded(decoder("llama", moe={"count": 6, "ff": FF})),
+    "qwen3-folded": lambda: folded(decoder("qwen3", attn={"norm": "head"})),
+    "qwen3moe-folded": lambda: folded(decoder("qwen3moe", attn={"norm": "head"},
+                                              moe={"count": 6})),
     "lfm3": lfm3,
+    "lfm3-folded": lambda: folded(lfm3()),
     "gemma": lambda: decoder("gemma", tied=True, base_args={"head": 24, "kv": 1}),
     "olmo": lambda: decoder("olmo", norms=(), layer_norm=True, gains=False,
                             meta={"attention__clamp_kqv": 0.5}),
@@ -680,6 +723,12 @@ ENTRIES = {
     "nemotron3-super": lambda: nemotron_h("nemotron_h_moe", latent=32),
     "nemotron3-puzzle": lambda: nemotron_h("nemotron_h_moe", latent=32, puzzle=True),
     "qwen35": lambda: delta_net("qwen35"),
+    "qwen35-folded": lambda: folded(delta_net("qwen35")),
+    "qwen35-folded-plain": lambda: folded(delta_net("qwen35", tied=True), block=8, signed=False),
+    "qwen35-folded-fused": lambda: folded(delta_net("qwen35", fused=True, tied=True), block=32),
+    "qwen35moe-folded": lambda: folded(delta_net("qwen35moe", moe=True)),
+    "qwen3next-folded": lambda: folded(delta_net("qwen3next", moe=True, grouped=True)),
+    "qwen4exp-folded": lambda: folded(qwen4exp(fused=True)),
     "qwen35-fused": lambda: delta_net("qwen35", fused=True, tied=True),
     "qwen35moe": lambda: delta_net("qwen35moe", moe=True),
     "qwen4exp": lambda: qwen4exp(fused=True, nextn=1),
@@ -3048,6 +3097,10 @@ def with_predictor(model, own=False, alone=False, listed=0):
 # block in the model's own file guesses.
 DRAFTS = {
     "qwen35-mtp": (lambda: with_predictor(delta_net("qwen35")), None),
+    # The block itself is not folded.
+    "qwen35-mtp-folded": (lambda: with_predictor(folded(delta_net("qwen35"))), None),
+    "qwen35-mtp-folded-tied": (
+        lambda: with_predictor(folded(delta_net("qwen35", tied=True))), None),
     "qwen35-mtp-own": (lambda: with_predictor(delta_net("qwen35", tied=True), own=True), None),
     "qwen35-mtp-alone": (lambda: delta_net("qwen35"),
                          lambda: with_predictor(delta_net("qwen35"), alone=True)),
@@ -3136,6 +3189,8 @@ ELSEWHERE = {
 # Models that also run with an adapter, and the matrices it changes.
 LORA = {
     "llama": "token_embd. attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down. output.",
+    # llama.cpp has no adapters for folded embeddings.
+    "llama-folded": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down. output.",
     "minicpm": "token_embd. attn_q. ffn_down.",
     "mistral3-moe": "attn_q. ffn_gate_inp. ffn_gate_exps. ffn_up_exps. ffn_down_exps.",
     "bailingmoe": "attn_v. ffn_up_exps. ffn_down_exps. ffn_gate_shexp. ffn_down_shexp.",

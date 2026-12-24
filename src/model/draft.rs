@@ -252,6 +252,7 @@ pub(super) fn ends(file: &Gguf, config: &Config, draft: &Draft) -> Result<(Matri
         offset: 0,
         row_bytes: 0,
         scales: None,
+        fold: None,
     };
     let assists = draft.kind == DraftKind::Assistant;
     let token_embd = match file.tensor("token_embd.weight") {
